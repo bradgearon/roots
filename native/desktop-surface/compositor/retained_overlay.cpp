@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -42,6 +43,7 @@ struct Layout {
     uint16_t font16{};
     LONG width{},height{};
     ComPtr<IDWriteTextLayout> layout;
+    float offsetX{},offsetY{};
 };
 class Graphics {
     ComPtr<ID3D11Device> device;
@@ -93,32 +95,41 @@ class Graphics {
         old=SelectObject(dc,dib);if(!old||old==HGDI_ERROR){old=nullptr;return false;}
         width=w;height=h;return true;
     }
-    IDWriteTextLayout* layout(OverlayElement const& e,std::wstring const& text){
+    Layout* layout(OverlayElement const& e,std::wstring const& text){
         const LONG w=e.bounds.right-e.bounds.left,h=e.bounds.bottom-e.bounds.top;
         if(w<2||h<2)return nullptr;
         auto& entry=layouts[e.id];
         if(entry.layout&&entry.text==text&&entry.font16==e.font16&&entry.width==w&&entry.height==h)
-            return entry.layout.Get();
-        entry={text,e.font16,w,h,{}};
+            return &entry;
+        entry={text,e.font16,w,h,{},0,0};
         float size=std::max(4.f,e.font16/16.f);
-        // Keep the measured em size whenever it fits; shrink only as needed
-        // to avoid painting neighboring content. DirectWrite supplies script fallback.
-        for(int attempt=0;attempt<8;++attempt){
+        const bool multiline=e.original.find_first_of(L"\r\n")!=std::wstring::npos;
+        // Fit ink, not the font's line-height box. A normal line includes
+        // ascender/descender/leading that need not occupy any painted pixels.
+        for(int attempt=0;attempt<10;++attempt){
             ComPtr<IDWriteTextFormat> format;
             if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"en-us", &format)))return nullptr;
-            format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"en-us",&format)))return nullptr;
+            format->SetWordWrapping(multiline?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             ComPtr<IDWriteTextLayout> result;
-            if(FAILED(fonts->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format.Get(),
-                static_cast<float>(w),static_cast<float>(h),&result)))return nullptr;
-            DWRITE_TEXT_METRICS metrics{};
-            if(SUCCEEDED(result->GetMetrics(&metrics))&&metrics.height<=h+0.5f&&
-               metrics.widthIncludingTrailingWhitespace<=w+0.5f){entry.layout=result;return entry.layout.Get();}
-            size*=0.83f;
-            if(size<4.f)break;
+            const float lw=multiline?float(w):8192.f,lh=2048.f;
+            if(FAILED(fonts->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format.Get(),lw,lh,&result)))return nullptr;
+            DWRITE_TEXT_METRICS metrics{};DWRITE_OVERHANG_METRICS over{};
+            if(FAILED(result->GetMetrics(&metrics))||FAILED(result->GetOverhangMetrics(&over)))return nullptr;
+            const float inkW=lw+over.left+over.right,inkH=lh+over.top+over.bottom;
+            if(!std::isfinite(inkW)||!std::isfinite(inkH)||inkW<=0||inkH<=0)return nullptr;
+            if(inkW<=w+0.5f&&inkH<=h+0.5f){
+                entry.offsetX=over.left+std::min(1.f,std::max(0.f,(w-inkW)/2.f));
+                entry.offsetY=over.top+std::max(0.f,(h-inkH)/2.f);
+                entry.layout=result;return &entry;
+            }
+            const float ratio=std::min(float(w)/inkW,float(h)/inkH);
+            const float next=size*std::clamp(ratio*.99f,.5f,.97f);
+            if(next<4.f)break;
+            size=next;
         }
-        return nullptr; // keep original readable rather than clip untranslated meaning
+        return nullptr; // retain original if the translation cannot fit
     }
 public:
     ~Graphics(){releaseFrame();}
@@ -160,7 +171,8 @@ public:
                 FAILED(canvas->CreateSolidColorBrush(rgba(e.background),&bg)))continue;
             canvas->PushAxisAlignedClip(box,D2D1_ANTIALIAS_MODE_ALIASED);
             canvas->FillRectangle(box,bg.Get());
-            canvas->DrawTextLayout(D2D1::Point2F(box.left,box.top),text,fg.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            canvas->DrawTextLayout(D2D1::Point2F(box.left+text->offsetX,box.top+text->offsetY),
+                text->layout.Get(),fg.Get(),D2D1_DRAW_TEXT_OPTIONS_NONE);
             canvas->PopAxisAlignedClip();populated=true;
         }
         if(FAILED(canvas->EndDraw()))return false;
