@@ -121,6 +121,23 @@ static std::wstring textKey(const std::wstring& value) {
     }
     return out;
 }
+static bool ownDiagnosticText(const std::wstring& value){
+    auto s=textKey(value);
+    return s.starts_with(L"surface: overlay ")||s.starts_with(L"surface translation:")||
+        s.starts_with(L"surface: process ")||s.starts_with(L"surface: tesseract ")||
+        s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||
+        s.starts_with(L"roots overlay ok")||
+        s.find(L"activity intervals committed.")!=std::wstring::npos;
+}
+static std::wstring exactTextKey(const std::wstring& value){
+    std::wstring result;bool space=false;
+    for(auto c:value){
+        if(iswspace(c)){space=!result.empty();continue;}
+        if(space){result+=L' ';space=false;}
+        result+=c;
+    }
+    return result;
+}
 static bool sameTextAt(const SurfaceText& a,const SurfaceText& b) {
     if(textKey(a.text)!=textKey(b.text))return false;
     RECT overlap{};
@@ -418,6 +435,8 @@ static std::wstring unhex(const std::string& value){
 static void readPresentation(std::shared_ptr<RetainedOverlay> overlay){
     std::string line;
     while(std::getline(std::cin,line)){
+        if(line.starts_with("\xef\xbb\xbf"))line.erase(0,3);
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
         if(line.size()>16500||!line.starts_with("T\t"))continue;
         const auto sep=line.find('\t',2);if(sep==std::string::npos||sep>24)continue;
         try{
@@ -430,7 +449,7 @@ static void readPresentation(std::shared_ptr<RetainedOverlay> overlay){
 }
 int wmain(int argc,wchar_t** argv) {
     std::set<std::wstring> excluded;
-    bool present=false,softwareOverlay=false;
+    bool present=false,softwareOverlay=false,overlayProbe=false;
 #ifdef ROOTS_SURFACE_OCR
     bool useOcr=true;
 #else
@@ -440,6 +459,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring a=lower(argv[i]);
         if(a==L"--present")present=true;
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
+        else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}
         else if(a==L"--ocr")useOcr=true;
         else if(a==L"--no-ocr")useOcr=false;
         else if(a==L"--exclude" && i+1<argc){
@@ -487,7 +507,7 @@ int wmain(int argc,wchar_t** argv) {
     // One byte or EOF from the supervising receiver stops acquisition.
     std::shared_ptr<RetainedOverlay> overlay;
     if(present){
-        overlay=std::make_shared<RetainedOverlay>(softwareOverlay);
+        overlay=std::make_shared<RetainedOverlay>(softwareOverlay,overlayProbe);
         std::thread([overlay]{readPresentation(overlay);}).detach();
     }else std::thread([]{char c;DWORD n=0;ReadFile(GetStdHandle(STD_INPUT_HANDLE),&c,1,&n,nullptr);PostThreadMessageW(ownerThread,Stop,0,0);}).detach();
     std::vector<OverlayElement> lastElements;
@@ -502,7 +522,7 @@ int wmain(int argc,wchar_t** argv) {
         OverlayScene scene{targetWindow.hwnd,targetWindow.pid,windowBounds,{}};
         std::unordered_set<uint64_t> reused;
         for(auto const& row:rows){
-            if(scene.elements.size()>=256||!row.style.valid)continue;
+            if(scene.elements.size()>=256||!row.style.valid||ownDiagnosticText(row.text))continue;
             RECT ink{row.style.inkLeft,row.style.inkTop,row.style.inkRight,row.style.inkBottom};
             if(IsRectEmpty(&ink))continue;
             // Use the actual printed glyph area, not the enclosing button,
@@ -521,20 +541,31 @@ int wmain(int argc,wchar_t** argv) {
                     if(std::abs(int((a>>shift)&255u)-int((b>>shift)&255u))>12)return false;
                 return true;
             };
+            const auto key=exactTextKey(e.original);
+            const OverlayElement* best=nullptr;double bestScore=0;
+            auto area=[](RECT const& r){return double(r.right-r.left)*(r.bottom-r.top);};
+            const auto h=e.bounds.bottom-e.bounds.top;
             for(auto const& prior:lastElements){
-                if(reused.contains(prior.id)||prior.original!=e.original)continue;
-                bool nearBounds=std::abs(prior.bounds.left-e.bounds.left)<=1&&
-                    std::abs(prior.bounds.top-e.bounds.top)<=1&&
-                    std::abs(prior.bounds.right-e.bounds.right)<=1&&
-                    std::abs(prior.bounds.bottom-e.bounds.bottom)<=1;
-                if(!nearBounds)continue;
-                e.id=prior.id;
-                // Keep a stable occurrence stable across antialiasing/color
-                // noise. Substantial style updates may repaint the same ID.
-                if(std::abs(int(prior.font16)-int(e.font16))<=16&&
-                   nearColor(prior.foreground,e.foreground)&&nearColor(prior.background,e.background)&&
-                   EqualRect(&prior.bounds,&e.bounds))e=prior;
-                break;
+                if(reused.contains(prior.id)||exactTextKey(prior.original)!=key)continue;
+                RECT overlap{};
+                const double smaller=std::min(area(prior.bounds),area(e.bounds));
+                double overlapRatio=0;
+                if(smaller>0&&IntersectRect(&overlap,&prior.bounds,&e.bounds))
+                    overlapRatio=area(overlap)/smaller;
+                const LONG tolerance=std::clamp<LONG>(h/5,3,8);
+                const bool nearBounds=std::abs(prior.bounds.left-e.bounds.left)<=tolerance&&
+                    std::abs(prior.bounds.top-e.bounds.top)<=tolerance&&
+                    std::abs(prior.bounds.right-e.bounds.right)<=tolerance&&
+                    std::abs(prior.bounds.bottom-e.bounds.bottom)<=tolerance;
+                if(!nearBounds&&overlapRatio<0.65)continue;
+                const double score=overlapRatio+(nearBounds?1.0:0.0);
+                if(score>bestScore){best=&prior;bestScore=score;}
+            }
+            if(best){
+                e.id=best->id;e.original=best->original;
+                if(std::abs(int(best->font16)-int(e.font16))<=16&&
+                   nearColor(best->foreground,e.foreground)&&nearColor(best->background,e.background)&&
+                   EqualRect(&best->bounds,&e.bounds))e=*best;
             }
             if(!e.id)e.id=++nextElement;
             reused.insert(e.id);scene.elements.push_back(std::move(e));
@@ -661,7 +692,14 @@ int wmain(int argc,wchar_t** argv) {
                     }))renderRows.push_back(row);
                 }
                 publishPresentation(current,sourceBounds,renderRows);
-            }else if(std::string(opticalState)!="waiting-for-fresh-frame")clearPresentation();
+            }else if(std::string(opticalState)!="waiting-for-fresh-frame"){
+                clearPresentation();
+                // Explicit probe needs no captured text. Keep it tied to the
+                // verified foreground source and never enable it by default.
+                if(overlayProbe&&!scan.ownView&&target(excluded)==current&&
+                   GetWindowRect(current.hwnd,&sourceBounds)&&!IsRectEmpty(&sourceBounds))
+                    overlay->publish({current.hwnd,current.pid,sourceBounds,{}});
+            }
             // A transient absence of a fresh frame does not redraw or clear a
             // stable scene. The render thread independently hides expired or
             // invalid geometry, so a stalled capture never leaves it forever.
