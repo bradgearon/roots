@@ -14,7 +14,7 @@
   function render(s){
     state=s;
     button.textContent=!s.watcherRunning
-      ? (s.enabled?"Disable capture on next launch":"Enable capture on next launch")
+      ? (s.enabled?"Disable Experience on next launch":"Enable Experience on next launch")
       : (s.enabled?"Pause Experience capture":"Resume Experience capture");
     button.disabled=busy;
     if(s.watcherRunning&&!s.supportsPause){
@@ -24,16 +24,17 @@
         ?"Off — Surface is not running. Capture resumes on the next Surface launch."
         :"Off — Surface is not running and automatic capture is disabled.";
     }else if(!s.enabled){
-      label.textContent=s.workerActive?"Pausing — new writes blocked; stopping native reader…":"Paused — desktop and webpage capture off.";
+      label.textContent=s.translationActive?"Paused — Experience recording off; live translation remains on.":
+        s.workerActive?"Pausing — new Experience writes blocked; stopping observation-only reader…":"Paused — Experience recording off.";
     }else if(s.captureActive??(s.workerActive&&s.currentEpoch)){
-      label.textContent="Active — desktop and webpage capture available.";
+      label.textContent=s.translationActive?"Active — Experience recording and live translation on.":"Active — Experience recording available.";
     }else{
-      label.textContent="Starting Experience capture…";
+      label.textContent=s.translationActive?"Resuming Experience recording — live translation stays on.":"Starting Experience recording…";
     }
   }
   function unavailable(){
     state=null;button.textContent="Pause Experience capture";button.disabled=busy;
-    label.textContent="Capture status unavailable. Use launch-surface.cmd --pause, or Ctrl+C in the Surface console.";
+    label.textContent="Experience status unavailable. Use launch-surface.cmd --pause to stop recording; Ctrl+C stops both recording and live translation.";
   }
   async function refresh(){
     if(busy||reading)return;
