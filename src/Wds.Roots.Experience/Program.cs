@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Wds.Roots.Tree;
 using Wds.Roots.Host.Runtime;
+using Wds.Roots.Api.Surface;
 
 if (!OperatingSystem.IsWindows()) { Console.Error.WriteLine("Surface requires Windows."); return 2; }
 var home = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -62,17 +63,21 @@ try
     }
     if (args[0] != "--capture" || Console.IsInputRedirected || Console.IsOutputRedirected) return Usage();
     var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    bool noOcr = false, diagnostics = false;
+    bool noOcr = false, diagnostics = false, softwareOverlay = false;
+    string? targetLanguage=null;
     for (int i = 1; i < args.Length; i++)
     {
-        if (args[i] == "--diagnostics") diagnostics = true;
+        if (args[i] == "--translate" && i+1<args.Length && SurfaceWire.LanguageValid(args[i+1].ToLowerInvariant()))
+            targetLanguage=args[++i].ToLowerInvariant();
+        else if (args[i] == "--software-overlay") softwareOverlay=true;
+        else if (args[i] == "--diagnostics") diagnostics = true;
         else if (args[i] == "--no-ocr") noOcr = true;
         else if (args[i] == "--ocr") noOcr = false;
         else if (args[i] == "--exclude" && i + 1 < args.Length && SurfaceObservation.ValidProcess(args[i + 1]))
             excluded.Add(args[++i]);
         else return Usage();
     }
-    if (excluded.Count > 64) return Usage();
+    if (excluded.Count > 64 || (targetLanguage!=null&&noOcr) || (softwareOverlay&&targetLanguage==null)) return Usage();
     Console.WriteLine("Roots will follow eligible foreground windows automatically and retain text and activity locally.");
     Console.WriteLine("No applications are excluded by name unless you explicitly specify an exclusion. Protected surfaces and sensitive controls remain excluded.");
     Console.WriteLine("Screen text can contain confidential information. Stop capture before opening private content.");
@@ -94,6 +99,7 @@ try
     Console.WriteLine("Roots Surface — ready. Ctrl+C stops the watcher.");
     Console.WriteLine("Pause or resume Experience capture from the Roots extension or launch-surface.cmd --pause / --resume.");
     Console.WriteLine(noOcr ? "UI Automation static text only." : "UI Automation and window OCR where available.");
+    if(targetLanguage!=null)Console.WriteLine("Live visual replacement: "+targetLanguage+" (requires local Roots host on 8224).");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
     var backupTask=Task.Run(()=>MaintainBackups(database,cancellation.Token));
@@ -118,9 +124,11 @@ try
                 RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=new UTF8Encoding(false,true)
             };
             if(noOcr)start.ArgumentList.Add("--no-ocr");
+            if(targetLanguage!=null)start.ArgumentList.Add(softwareOverlay?"--software-overlay":"--present");
             foreach(var name in excluded){start.ArgumentList.Add("--exclude");start.ArgumentList.Add(name);}
             Process? child=null;
             Task? monitor=null;
+            SurfaceTextClient? presentation=null;
             try{
                 bool started=control.TryCommit(policy.Epoch,()=>{
                     child=Process.Start(start)??throw new InvalidOperationException("Cannot start Surface agent.");
@@ -129,6 +137,8 @@ try
                 });
                 if(!started)continue;
                 var active=child!;
+                if(targetLanguage!=null)presentation=new SurfaceTextClient(active.StandardInput,targetLanguage,
+                    Path.Combine(home,"Roots","translation-token.txt"),pass.Token);
                 active.ErrorDataReceived+=(_,e)=>{
                     if(e.Data is { } line&&line.StartsWith("Surface: ",StringComparison.Ordinal)){
                         var message=line.Length<=512?line:line[..512];
@@ -142,6 +152,7 @@ try
                 while(!pass.IsCancellationRequested){
                     var line=await active.StandardOutput.ReadLineAsync().WaitAsync(pass.Token);
                     if(line==null)break;
+                    if(presentation?.Consume(line)==true)continue;
                     var observation=SurfaceObservation.Parse(line,excluded);
                     if(pass.IsCancellationRequested)break;
                     if(observation.IsOwnDiagnostic())continue;
@@ -163,6 +174,9 @@ try
                 // database writes. Discard in-flight and buffered old-epoch text.
                 pass.Cancel();
                 try{
+                    if(presentation!=null)await presentation.DisposeAsync();
+                }finally{
+                try{
                     if(child!=null){
                         try{child.StandardInput.Close();}catch(IOException){}
                         if(!child.HasExited){
@@ -178,6 +192,7 @@ try
                                 throw new InvalidOperationException("Native Surface reader did not stop.");
                         }finally{child.Dispose();}
                     }
+                }
                 }
                 // Report paused only after native acquisition has ended.
                 control.PublishWorker(descriptor with {Active=false});
@@ -240,7 +255,7 @@ static async Task MaintainBackups(string database,CancellationToken ct)
 static string SafeConsole(string s) => string.Concat(s.Select(c => char.IsControl(c) ? ' ' : c));
 static int Usage()
 {
-    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--exclude app.exe]]");
+    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--translate en [--software-overlay]] [--exclude app.exe]]");
     Console.WriteLine("launch-surface.cmd --status");
     Console.WriteLine("launch-surface.cmd --pause");
     Console.WriteLine("launch-surface.cmd --resume");
