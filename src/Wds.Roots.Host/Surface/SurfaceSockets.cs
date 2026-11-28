@@ -1,0 +1,125 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Net;
+using System.Net.WebSockets;
+using Microsoft.AspNetCore.Http;
+using Wds.Roots.Api.LanguageDetection;
+using Wds.Roots.Api.Surface;
+using Wds.Roots.Api.Translation;
+
+namespace Wds.Roots.Host;
+
+internal sealed class SurfaceSockets
+{
+    private readonly object gate=new();
+    private AudioPair? audioPair;
+    private readonly SemaphoreSlim textSlots=new(2,2);
+
+    private static bool Authorize(HttpContext context,string secret)
+    {
+        var ip=context.Connection.RemoteIpAddress;
+        if(ip?.IsIPv4MappedToIPv6==true)ip=ip.MapToIPv4();
+        if(!context.WebSockets.IsWebSocketRequest||
+            !IPAddress.IsLoopback(ip??IPAddress.None)||
+            !string.IsNullOrEmpty(context.Request.Headers["Origin"].ToString())||
+            !LocalTranslationGateway.IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(),secret)){
+            context.Response.StatusCode=403;return false;
+        }
+        return true;
+    }
+
+    public async Task TextAsync(HttpContext context,string secret,ITranslationService translator,
+        ILanguageDetectionService detector)
+    {
+        if(!Authorize(context,secret))return;
+        if(!textSlots.Wait(0)){context.Response.StatusCode=503;return;}
+        try{
+            using var ws=await context.WebSockets.AcceptWebSocketAsync();
+            var token=context.RequestAborted;
+            // One request per element. No polling, no screen bitmap, no audio on this lane.
+            // A bounded cache avoids rerunning PLaMo when a visible label moves or returns.
+            var cache=new Dictionary<(string Text,string Language),(byte Kind,string Text)>();
+            while(!token.IsCancellationRequested){
+                var bytes=await SurfaceWire.ReceiveAsync(ws,token);
+                if(bytes==null)break;
+                var p=SurfaceWire.DecodeText(bytes);
+                if(p.Kind!=SurfaceWire.Observe)throw new InvalidDataException();
+                var key=(p.Text,p.Language);
+                if(!cache.TryGetValue(key,out var result)){
+                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(25));
+                    var detected=await detector.DetectAsync(p.Text,deadline.Token);
+                    if(string.Equals(detected.Language,p.Language,StringComparison.OrdinalIgnoreCase))
+                        result=(SurfaceWire.Original,"");
+                    else{
+                        string? source=SurfaceWire.LanguageValid(detected.Language??"")?detected.Language:null;
+                        var response=await translator.TranslateAsync(new TranslationRequest {
+                            Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
+                        },deadline.Token);
+                        string value=response.Translation;
+                        result=string.Equals(value,p.Text,StringComparison.Ordinal)?
+                            (SurfaceWire.Original,""):(SurfaceWire.Translated,value);
+                    }
+                    if(cache.Count>=512)cache.Clear();
+                    cache[key]=result;
+                }
+                await SurfaceWire.SendAsync(ws,SurfaceWire.EncodeText(p with {Kind=result.Kind,Text=result.Text}),token);
+            }
+        }catch(OperationCanceledException){}
+         catch(Exception e){Console.Error.WriteLine("Surface text lane closed: "+e.GetType().Name);}
+        finally{textSlots.Release();}
+    }
+
+    // One explicit, authenticated local provider/renderer pair. This is a
+    // bounded relay, not an invented Six Stars service or a virtual sound card.
+    // No audio storage, broadcasting, or waiting for a slow peer indefinitely.
+    public async Task AudioAsync(HttpContext context,string secret)
+    {
+        if(!Authorize(context,secret))return;
+        string role=context.Request.Headers["X-Roots-Surface-Role"].ToString();
+        if(role is not ("renderer" or "provider")){context.Response.StatusCode=400;return;}
+        bool renderer=role=="renderer";
+        using var ws=await context.WebSockets.AcceptWebSocketAsync();
+        AudioPair pair;
+        lock(gate){
+            if(audioPair==null||audioPair.Stop.IsCancellationRequested)audioPair=new AudioPair();
+            pair=audioPair;
+            if(!(renderer?pair.Renderer:pair.Provider).TrySetResult(ws)){ws.Abort();return;}
+        }
+        using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted,pair.Stop.Token);
+        try{
+            WebSocket peer;
+            using(var deadline=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)){
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                peer=await (renderer?pair.Provider.Task:pair.Renderer.Task).WaitAsync(deadline.Token);
+            }
+            while(!lifetime.IsCancellationRequested){
+                var bytes=await SurfaceWire.ReceiveAsync(ws,lifetime.Token);
+                if(bytes==null)break;
+                var packet=SurfaceWire.DecodeAudio(bytes);
+                if(renderer?packet.Kind is not (SurfaceWire.OriginalPcm or SurfaceWire.Reset):
+                   packet.Kind is not (SurfaceWire.Pcm or SurfaceWire.Silence or SurfaceWire.End or SurfaceWire.BackgroundPcm or SurfaceWire.Reset))
+                    throw new InvalidDataException("Wrong audio direction.");
+                lock(pair){
+                    if(renderer&&packet.Kind==SurfaceWire.Reset)pair.Epoch=packet.Epoch;
+                    else if(pair.Epoch!=packet.Epoch)continue; // old capture epoch
+                }
+                using var send=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                send.CancelAfter(TimeSpan.FromSeconds(2));
+                await SurfaceWire.SendAsync(peer,bytes,send.Token);
+            }
+        }catch(OperationCanceledException){}
+         catch(Exception e){Console.Error.WriteLine("Surface audio lane closed: "+e.GetType().Name);}
+        finally{
+            pair.Stop.Cancel();ws.Abort();
+            lock(gate){if(ReferenceEquals(audioPair,pair))audioPair=null;}
+        }
+    }
+
+    private sealed class AudioPair
+    {
+        public readonly TaskCompletionSource<WebSocket> Renderer=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<WebSocket> Provider=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly CancellationTokenSource Stop=new();
+        public ulong Epoch;
+    }
+}
