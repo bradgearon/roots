@@ -20,6 +20,7 @@
 #endif
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -432,12 +433,31 @@ static std::wstring unhex(const std::string& value){
     if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),text.data(),n))return {};
     return text;
 }
-static void readPresentation(std::shared_ptr<RetainedOverlay> overlay){
+// Experience is a durable-intake permission, not an overlay lifetime.
+// Only the capture thread publishes epoch boundaries on stdout.
+static bool validEpoch(const std::string& value){
+    return value=="-"||(value.size()==32&&std::all_of(value.begin(),value.end(),[](char ch){
+        return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='f');
+    }));
+}
+struct ExperienceEpoch{
+    std::mutex gate;
+    std::string value;
+    explicit ExperienceEpoch(std::string initial):value(std::move(initial)){}
+    std::string read(){std::lock_guard lock(gate);return value;}
+    void set(std::string next){std::lock_guard lock(gate);value=std::move(next);}
+};
+static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr<ExperienceEpoch> experience){
     std::string line;
     while(std::getline(std::cin,line)){
         if(line.starts_with("\xef\xbb\xbf"))line.erase(0,3);
         if(!line.empty()&&line.back()=='\r')line.pop_back();
-        if(line.size()>16500||!line.starts_with("T\t"))continue;
+        if(line.starts_with("E\t")){
+            auto value=line.substr(2);
+            if(validEpoch(value)){experience->set(std::move(value));PostThreadMessageW(ownerThread,Tick,0,0);}
+            continue;
+        }
+        if(!overlay||line.size()>16500||!line.starts_with("T\t"))continue;
         const auto sep=line.find('\t',2);if(sep==std::string::npos||sep>24)continue;
         try{
             size_t consumed=0;auto id=std::stoull(line.substr(2,sep-2),&consumed);
@@ -445,11 +465,13 @@ static void readPresentation(std::shared_ptr<RetainedOverlay> overlay){
             overlay->translate(id,unhex(line.substr(sep+1)));
         }catch(...){}
     }
-    overlay->clear();PostThreadMessageW(ownerThread,Stop,0,0);
+    if(overlay)overlay->clear();
+    PostThreadMessageW(ownerThread,Stop,0,0);
 }
 int wmain(int argc,wchar_t** argv) {
     std::set<std::wstring> excluded;
     bool present=false,softwareOverlay=false,overlayProbe=false;
+    std::string initialExperience="-";
 #ifdef ROOTS_SURFACE_OCR
     bool useOcr=true;
 #else
@@ -457,7 +479,11 @@ int wmain(int argc,wchar_t** argv) {
 #endif
     for(int i=1;i<argc;++i){
         std::wstring a=lower(argv[i]);
-        if(a==L"--present")present=true;
+        if(a==L"--experience-epoch"&&i+1<argc){
+            std::wstring arg=argv[++i];initialExperience.assign(arg.begin(),arg.end());
+            if(!validEpoch(initialExperience))return 2;
+        }
+        else if(a==L"--present")present=true;
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
         else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}
         else if(a==L"--ocr")useOcr=true;
@@ -504,12 +530,12 @@ int wmain(int argc,wchar_t** argv) {
     if(!signalWindow||!WTSRegisterSessionNotification(signalWindow,NOTIFY_FOR_THIS_SESSION))return 3;
     auto hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foreground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     if(!hook||!SetTimer(signalWindow,1,1000,nullptr))return 3;
-    // One byte or EOF from the supervising receiver stops acquisition.
+    // One pipe carries serialized storage-policy and translation-result
+    // commands. EOF still stops the owned native process.
     std::shared_ptr<RetainedOverlay> overlay;
-    if(present){
-        overlay=std::make_shared<RetainedOverlay>(softwareOverlay,overlayProbe);
-        std::thread([overlay]{readPresentation(overlay);}).detach();
-    }else std::thread([]{char c;DWORD n=0;ReadFile(GetStdHandle(STD_INPUT_HANDLE),&c,1,&n,nullptr);PostThreadMessageW(ownerThread,Stop,0,0);}).detach();
+    if(present)overlay=std::make_shared<RetainedOverlay>(softwareOverlay,overlayProbe);
+    auto experience=std::make_shared<ExperienceEpoch>(initialExperience);
+    std::thread([overlay,experience]{readControl(overlay,experience);}).detach();
     std::vector<OverlayElement> lastElements;
     uint64_t nextElement=0;
     auto clearPresentation=[&]{
@@ -589,10 +615,12 @@ int wmain(int argc,wchar_t** argv) {
     Target current;unsigned long long session=0;
     auto previous=Clock::now(), spanStart=previous;long long startUtc=utc(),lastUtc=startUtc;
     bool wasIdle=false;std::vector<SurfaceText> seenUia,seenOcr;
+    std::string appliedExperience;
+    bool needFreshExperienceOcr=true;
     auto lastReport=Clock::time_point{};
     unsigned long long textUia=0,textOcr=0;
     auto close=[&](Clock::time_point end,long long endUtc){
-        if(current.hwnd&&end>spanStart&&endUtc>=startUtc)
+        if(!appliedExperience.empty()&&appliedExperience!="-"&&current.hwnd&&end>spanStart&&endUtc>=startUtc)
             emit(wasIdle?"idle":"focused",session,current,startUtc,endUtc,spanStart,end,{},L"Foreground activity");
         spanStart=end;startUtc=endUtc;
     };
@@ -603,6 +631,17 @@ int wmain(int argc,wchar_t** argv) {
         // Coalesce timer / foreground notifications; no background capture queue.
         MSG redundant{};while(PeekMessageW(&redundant,nullptr,Tick,Tick,PM_REMOVE)){}
         auto now=Clock::now();auto wall=utc();auto next=target(excluded);bool isIdle=idle();
+        const auto requestedExperience=experience->read();
+        if(requestedExperience!=appliedExperience){
+            appliedExperience=requestedExperience;
+            // No interval or deduplication state crosses a storage boundary.
+            // Do NOT clear the retained scene, restart OCR, or reset the
+            // translation connection merely because recording was toggled.
+            seenUia.clear();seenOcr.clear();needFreshExperienceOcr=true;
+            spanStart=now;startUtc=wall;
+            std::cout<<"@experience\t"<<appliedExperience<<'\n'<<std::flush;
+        }
+        const bool recording=appliedExperience!="-";
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-previous).count();
         const bool gap=elapsed>3000||wall<lastUtc||std::llabs((wall-lastUtc)-elapsed)>3000;
         if(!(next==current)||isIdle!=wasIdle) {
@@ -624,14 +663,14 @@ int wmain(int argc,wchar_t** argv) {
 #endif
             continue;
         }
-        for(const auto& row:scan.rows){
+        if(recording)for(const auto& row:scan.rows){
             if(std::none_of(seenUia.begin(),seenUia.end(),[&](const auto& prior){return sameTextAt(prior,row);}))
                 {emit("uia",session,current,wall,wall,now,now,row.bounds,row.text);++textUia;}
         }
         // Keep the original scan for cross-lane deduplication. UIA has already
         // been committed if a game cutscene or window change interrupts OCR.
-        if(scan.complete)seenUia=scan.rows;
-        else {
+        if(recording&&scan.complete)seenUia=scan.rows;
+        else if(recording) {
             for(const auto& row:scan.rows)
                 if(std::none_of(seenUia.begin(),seenUia.end(),[&](const auto& prior){return sameTextAt(prior,row);}))
                     seenUia.push_back(row);
@@ -657,7 +696,10 @@ int wmain(int argc,wchar_t** argv) {
 #endif
             continue;
         }
-        if(opticalReady){
+        // Quiet-retained OCR belongs to the earlier reading pass. After a
+        // resume, wait for verified fresh pixels before retaining it again.
+        if(opticalReady&&std::string(opticalState)!="quiet-retained")needFreshExperienceOcr=false;
+        if(recording&&opticalReady&&!needFreshExperienceOcr){
             std::vector<SurfaceText> unique;
             for(const auto& row:optical){
                 SurfaceText mapped=row;
