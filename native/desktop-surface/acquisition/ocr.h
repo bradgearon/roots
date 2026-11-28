@@ -11,6 +11,7 @@ struct SurfaceText {
     roots::surface::TextStyle style{};
     float confidence=-1.f; // unavailable for UIA/Windows OCR; Tesseract reports 0..100
     bool retained=false; // fresh pixels matched a previously recognized label
+    bool optical=false; // distinguish OCR from trusted UI Automation labels
     bool operator==(const SurfaceText& r) const {
         return text == r.text && EqualRect(&bounds, &r.bounds);
     }
