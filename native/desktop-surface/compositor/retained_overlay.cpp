@@ -46,7 +46,8 @@ struct DrawReport {
     unsigned long error{};
 };
 bool aboveSource(HWND window,HWND source){
-    for(HWND p=GetWindow(source,GW_HWNDPREV);p;p=GetWindow(p,GW_HWNDPREV)){
+    HWND p=GetWindow(source,GW_HWNDPREV);
+    for(unsigned i=0;p&&i<2048;++i,p=GetWindow(p,GW_HWNDPREV)){
         if(p==window)return true;
     }
     return false;
@@ -313,7 +314,7 @@ struct RetainedOverlay::Impl {
             if(version==rendered){
                 if(visible&&Clock::now()-lastRaise>=std::chrono::milliseconds(250)){
                     lastRaise=Clock::now();
-                    if(!aboveSource(window,next.source)&&!showAbove(window,next.source)){
+                    if((!IsWindowVisible(window)||!aboveSource(window,next.source))&&!showAbove(window,next.source)){
                         ShowWindow(window,SW_HIDE);visible=false;rendered=0;
                         report(next.pid,{},"topmost-reassert-failed");
                     }
@@ -332,10 +333,10 @@ struct RetainedOverlay::Impl {
                 rejectedObservation=seen;continue;
             }
             if(d.presented&&sourceValid(next)){
-                if(!visible||!aboveSource(window,next.source)){
+                if(!visible||!IsWindowVisible(window)||!aboveSource(window,next.source)){
                     visible=showAbove(window,next.source);
                     lastRaise=Clock::now();
-                    if(!visible){d.error=GetLastError();report(next.pid,d,"show-topmost-failed");}
+                    if(!visible){d.error=GetLastError();report(next.pid,d,"show-topmost-failed");rendered=0;rejectedObservation=seen;continue;}
                 }
                 if(visible){++frames;report(next.pid,d,"presented");}
             }else{
