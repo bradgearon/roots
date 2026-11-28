@@ -14,8 +14,8 @@ public sealed class ExperienceCaptureControl
 {
     public sealed record Setting(bool Enabled,string Epoch);
     public sealed record Worker(string Run,string[] Excluded,string Epoch,bool Active,int ControlVersion=1,
-        int ProcessId=0,long ProcessStartTicks=0);
-    public sealed record CaptureStatus(bool Enabled,bool WatcherRunning,bool WorkerActive,bool SupportsPause,bool CurrentEpoch)
+        int ProcessId=0,long ProcessStartTicks=0,bool TranslationActive=false,bool ExperienceReady=true);
+    public sealed record CaptureStatus(bool Enabled,bool WatcherRunning,bool WorkerActive,bool SupportsPause,bool CurrentEpoch,bool TranslationActive=false)
     {
         // Enabled is the saved preference, not proof of a live capture.
         public bool CaptureActive=>Enabled&&WatcherRunning&&WorkerActive&&CurrentEpoch;
@@ -113,7 +113,7 @@ public sealed class ExperienceCaptureControl
     {
         try{
             var worker=JsonSerializer.Deserialize<Worker>(ReadSharedText(WorkerPath));
-            if(worker is {ControlVersion:1,Excluded.Length:<=64}&&Guid.TryParseExact(worker.Run,"N",out _)&&Guid.TryParseExact(worker.Epoch,"N",out _))
+            if(worker is {ControlVersion:1 or 2,Excluded.Length:<=64}&&Guid.TryParseExact(worker.Run,"N",out _)&&Guid.TryParseExact(worker.Epoch,"N",out _))
                 return worker;
         }catch(IOException){}
         catch(UnauthorizedAccessException){}
@@ -151,7 +151,7 @@ public sealed class ExperienceCaptureControl
         if(!WatcherRunning())return null;
         var worker=ReadWorker();
         var state=ReadUnlocked();
-        return state.Enabled&&worker!=null&&worker.Epoch==state.Epoch&&WorkerAlive(worker)&&WatcherRunning()?worker:null;
+        return state.Enabled&&worker is {ExperienceReady:true}&&worker.Epoch==state.Epoch&&WorkerAlive(worker)&&WatcherRunning()?worker:null;
     }
 
     public CaptureStatus Status()
@@ -161,6 +161,8 @@ public sealed class ExperienceCaptureControl
         var state=ReadUnlocked();
         running=running&&WatcherRunning();
         if(!running)worker=null;
-        return new CaptureStatus(state.Enabled,running,WorkerAlive(worker),!running||worker!=null,worker!=null&&worker.Epoch==state.Epoch);
+        bool alive=WorkerAlive(worker);
+        return new CaptureStatus(state.Enabled,running,alive,!running||worker!=null,
+            worker is {ExperienceReady:true}&&worker.Epoch==state.Epoch,alive&&worker!.TranslationActive);
     }
 }
