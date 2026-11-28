@@ -56,12 +56,13 @@ struct TesseractOcr::Impl {
     using Iterator=void* (__cdecl*)(void*);
     using IteratorNext=int (__cdecl*)(void*,int);
     using Text=char* (__cdecl*)(const void*,int);
+    using Confidence=float (__cdecl*)(const void*,int);
     using DeleteText=void (__cdecl*)(const char*);
     using Page=const void* (__cdecl*)(const void*);
     using Box=int (__cdecl*)(const void*,int,int*,int*,int*,int*);
     Create create{};Delete destroy{},clear{},deleteIterator{};Init init{};Version version{};
     SetMode mode{},resolution{};SetImage image{};SetVariable variable{};Recognize run{};
-    Iterator iterator{};IteratorNext next{};Text text{};DeleteText deleteText{};Page page{};Box box{};
+    Iterator iterator{};IteratorNext next{};Text text{};Confidence confidence{};DeleteText deleteText{};Page page{};Box box{};
     template<class T> bool symbol(T& fn,const char* name) {
         fn=reinterpret_cast<T>(GetProcAddress(library,name));
         if(!fn)std::cerr<<"Surface: Tesseract missing C API "<<name<<"\n";
@@ -153,6 +154,8 @@ struct TesseractOcr::Impl {
                 if(parsed.starts_with("tesseract "))parsed.remove_prefix(10);
                 if(parsed.starts_with("v")||parsed.starts_with("V"))parsed.remove_prefix(1);
                 if(exports&&parsed.starts_with("5.")){
+                    // Optional evidence: don't reject valid older v5 DLLs that omit it.
+                    confidence=reinterpret_cast<Confidence>(GetProcAddress(library,"TessResultIteratorConfidence"));
                     api=create();
                     int result=api?init(api,data.c_str(),language.c_str()):-1;
                     if(api&&result==0){
@@ -187,7 +190,11 @@ struct TesseractOcr::Impl {
                 std::wstring value;
                 try{value=wide(result);}catch(...){deleteText(result);throw;}
                 deleteText(result);
-                if(!value.empty())rows.push_back({std::move(value),{l,t,r,b}});
+                if(!value.empty()){
+                    SurfaceText row{std::move(value),{l,t,r,b}};
+                    if(confidence)row.confidence=confidence(cleanup.it,line);
+                    rows.push_back(std::move(row));
+                }
             }
             if(rows.size()>=512)break;
         }while(next(cleanup.it,line));
