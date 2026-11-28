@@ -119,7 +119,7 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
                         if(IntersectRect(&intersection,&box,&r)){
                             const auto area=[](RECT const& q){return double(q.right-q.left)*(q.bottom-q.top);};
                             const double smaller=std::min(area(box),area(r));
-                            if(smaller>0&&area(intersection)/smaller>=0.7)continue;
+                            if(smaller>0&&area(intersection)/smaller>=0.7&&other.text==row.text)continue;
                         }
                         fence(r);
                     }
@@ -131,14 +131,14 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
                 if(limit>start&&fullyOnMonitor(spareScreen)&&!blocked(spare)){
                     const int br=(st.background>>16)&255,bg=(st.background>>8)&255,bb=st.background&255;
                     for(int x=start;x<limit;++x){
-                        unsigned matching=0;
-                        for(int sample=0;sample<7;++sample){
-                            const int y=st.inkTop+(st.inkBottom-st.inkTop-1)*sample/6;
+                        unsigned matching=0,tested=0;bool obstacle=false;
+                        for(int y=st.inkTop;y<st.inkBottom;++y){
                             const auto* px=data+p.StartIndex+size_t(y)*p.Stride+size_t(x)*4;
-                            if(std::abs(int(px[2])-br)+std::abs(int(px[1])-bg)+std::abs(int(px[0])-bb)<=54)
-                                ++matching;
+                            int delta=std::abs(int(px[2])-br)+std::abs(int(px[1])-bg)+std::abs(int(px[0])-bb);
+                            ++tested;if(delta<=54)++matching;
+                            if(delta>100){obstacle=true;break;}
                         }
-                        if(matching<6)break;
+                        if(obstacle||!tested||matching*10<tested*9)break;
                         st.fitRight=x+1;
                     }
                 }
@@ -552,6 +552,9 @@ struct OcrLane::Impl {
             state="unchanged";
             if(!semantic){bitmap.Close();return false;}
             output=lastOptical;
+            // Fresh pixels with an identical fingerprint permit one scheduled
+            // detail crop without repeating the full-screen OCR pass.
+            recoverDetail(pixels,output,frameMasks);
             styles(bitmap,output,semantic,before,frameMasks);
             bitmap.Close();
             const RECT verified=screenBounds(hwnd);
@@ -565,6 +568,7 @@ struct OcrLane::Impl {
             if(maximum>0)limit=std::min(limit,static_cast<int>(maximum));
         }
         if(limit<256){state="unsupported-ocr-dimension";return false;}
+        const auto primaryStarted=std::chrono::steady_clock::now();
         bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false,usedCli=false;
         // Full-resolution overlapping tiles keep 4K/ultrawide windows
         // readable instead of silently rejecting them at the OCR size limit.
@@ -601,7 +605,10 @@ struct OcrLane::Impl {
         if(!EqualRect(&before,&after)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
         if(!anyBackend){state="ocr-engine-failed";return false;}
         if(semantic){
-            recoverDetail(pixels,output,frameMasks);
+            // The supplementary crop is optional when the primary scan is
+            // already expensive. Keep the foreground/render loop responsive.
+            if(std::chrono::steady_clock::now()-primaryStarted<std::chrono::milliseconds(1800))
+                recoverDetail(pixels,output,frameMasks);
             retainVerified(pixels,output,frameMasks);
             styles(bitmap,output,semantic,before,frameMasks);
         }
