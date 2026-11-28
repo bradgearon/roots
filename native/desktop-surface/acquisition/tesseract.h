@@ -15,7 +15,7 @@ public:
     bool nativeAvailable() const noexcept;
     bool cliAvailable() const noexcept;
     bool recognizeCli(const uint8_t* pixels,int width,int height,int stride,
-                      std::vector<SurfaceText>& rows);
+                      std::vector<SurfaceText>& rows,int pageMode=11);
     bool recognize(const uint8_t* pixels,int width,int height,int stride,
                    std::vector<SurfaceText>& rows);
 private:
