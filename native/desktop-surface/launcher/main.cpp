@@ -233,6 +233,9 @@ struct UiaScan {
     std::vector<RECT> masks;
     bool complete=false,maskReady=false,ownView=false;
     RECT inspectedBounds{};
+    double largestMaskPercent=0;
+    CONTROLTYPEID largestMaskType=0;
+    bool largestMaskPassword=false;
 };
 // Build small cached queries rather than walking Chrome's entire tree with
 // several cross-process COM calls per element. Never ask for edit values.
@@ -350,7 +353,18 @@ static UiaScan uia(IUIAutomation* automation,HWND hwnd) {
                     scan.maskReady=false;break;
                 }
             }
-            if(IntersectRect(&clip,&bounds,&rect))scan.masks.push_back(clip);
+            if(IntersectRect(&clip,&bounds,&rect)){
+                scan.masks.push_back(clip);
+                const double windowArea=double(rect.right-rect.left)*(rect.bottom-rect.top);
+                const double fraction=windowArea>0?
+                    double(clip.right-clip.left)*(clip.bottom-clip.top)*100.0/windowArea:0;
+                if(fraction>scan.largestMaskPercent){
+                    scan.largestMaskPercent=fraction;
+                    CONTROLTYPEID type=0;BOOL password=FALSE;
+                    node->get_CachedControlType(&type);node->get_CachedIsPassword(&password);
+                    scan.largestMaskType=type;scan.largestMaskPassword=password!=FALSE;
+                }
+            }
         }
     }
     // Do not fall back to unredacted pixels when the safety query failed.
@@ -749,9 +763,20 @@ int wmain(int argc,wchar_t** argv) {
         if(lastReport==Clock::time_point{}||now-lastReport>=std::chrono::seconds(5)){
             lastReport=now;
             // Counts and state only, never captured text.
-            std::cerr<<"Surface: process "<<current.pid<<"; UIA "<<scan.rows.size()<<" visible, "<<(scan.complete?"complete":"partial")
-                <<"; masks "<<scan.masks.size()<<"; OCR "<<opticalState
-                <<" ("<<optical.size()<<" lines); overlay "<<lastElements.size()<<" live elements; totals UIA "<<textUia<<", OCR "<<textOcr<<"\n";
+            const auto cjk=std::count_if(optical.begin(),optical.end(),[](const auto& row){
+                return std::any_of(row.text.begin(),row.text.end(),[](wchar_t ch){
+                    return (ch>=0x3040&&ch<=0x30ff)||(ch>=0x3400&&ch<=0x9fff);
+                });
+            });
+            const auto styled=std::count_if(optical.begin(),optical.end(),[](const auto& row){return row.style.valid;});
+            std::ostringstream diagnostic;
+            diagnostic<<"Surface: process "<<current.pid<<"; UIA "<<scan.rows.size()<<" visible, "<<(scan.complete?"complete":"partial")
+                <<"; masks "<<scan.masks.size()<<"; largest mask "<<std::lround(scan.largestMaskPercent)
+                <<"% type "<<scan.largestMaskType<<" password "<<(scan.largestMaskPassword?1:0)
+                <<"; OCR "<<opticalState<<" ("<<optical.size()<<" lines, "<<cjk<<" CJK, "<<styled<<" styled)"
+                <<"; overlay "<<lastElements.size()<<" live elements; Experience "<<(recording?"on":"off")
+                <<"; totals UIA "<<textUia<<", OCR "<<textOcr<<'\n';
+            std::cerr<<diagnostic.str();
         }
 
     }
