@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 #include "../acquisition/ocr.h"
+#include "../acquisition/ocr_quality.h"
 #include "../compositor/retained_overlay.h"
 #include <sstream>
 #include <unordered_set>
@@ -555,14 +556,15 @@ int wmain(int argc,wchar_t** argv) {
     auto clearPresentation=[&]{
         if(!overlay)return;
         overlay->clear();
-        if(!lastElements.empty()){lastElements.clear();std::cout<<"@begin\n@end\n"<<std::flush;}
+        if(!lastElements.empty()){lastElements.clear();std::cout<<"@begin\t0\t0\t0\n@end\n"<<std::flush;}
     };
     auto publishPresentation=[&](Target const& targetWindow,RECT windowBounds,std::vector<SurfaceText> const& rows){
         if(!overlay)return;
         OverlayScene scene{targetWindow.hwnd,targetWindow.pid,windowBounds,{}};
         std::unordered_set<uint64_t> reused;
         for(auto const& row:rows){
-            if(scene.elements.size()>=256||!row.style.valid||ownDiagnosticText(row.text))continue;
+            if(scene.elements.size()>=256||!row.style.valid||ownDiagnosticText(row.text)||
+               !roots::surface::translationCandidate(row.text,row.confidence,row.optical))continue;
             RECT ink{row.style.inkLeft,row.style.inkTop,row.style.inkRight,row.style.inkBottom};
             if(IsRectEmpty(&ink))continue;
             // Use the actual printed glyph area, not the enclosing button,
@@ -605,18 +607,21 @@ int wmain(int argc,wchar_t** argv) {
                 e.id=best->id;e.original=best->original;
                 if(std::abs(int(best->font16)-int(e.font16))<=16&&
                    nearColor(best->foreground,e.foreground)&&nearColor(best->background,e.background)&&
-                   EqualRect(&best->bounds,&e.bounds))e=*best;
+                   std::abs(best->bounds.left-e.bounds.left)<=2&&std::abs(best->bounds.top-e.bounds.top)<=2&&
+                   std::abs(best->bounds.right-e.bounds.right)<=2&&std::abs(best->bounds.bottom-e.bounds.bottom)<=2)e=*best;
             }
             if(!e.id)e.id=++nextElement;
             reused.insert(e.id);scene.elements.push_back(std::move(e));
         }
+        std::sort(scene.elements.begin(),scene.elements.end(),[](auto const& a,auto const& b){return a.id<b.id;});
         bool changed=scene.elements.size()!=lastElements.size();
         if(!changed)for(size_t i=0;i<lastElements.size();++i)
             if(lastElements[i].id!=scene.elements[i].id||!lastElements[i].same(scene.elements[i])){changed=true;break;}
         if(changed){
             // Full live membership snapshot only on a change; the WebSocket
             // client sends new element requests, not the repeated snapshot.
-            std::ostringstream wire;wire<<"@begin\n";
+            std::ostringstream wire;wire<<"@begin\t"<<targetWindow.pid<<'\t'<<targetWindow.created<<'\t'
+                <<reinterpret_cast<uintptr_t>(targetWindow.hwnd)<<'\n';
             for(auto const& e:scene.elements)wire<<"@item\t"<<e.id<<'\t'<<e.bounds.left<<'\t'<<e.bounds.top
                 <<'\t'<<e.bounds.right-e.bounds.left<<'\t'<<e.bounds.bottom-e.bounds.top<<'\t'<<e.font16
                 <<'\t'<<e.foreground<<'\t'<<e.background<<'\t'<<hex(e.original)<<'\n';
