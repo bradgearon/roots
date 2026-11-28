@@ -45,22 +45,38 @@ internal sealed class SurfaceSockets
                 if(p.Kind!=SurfaceWire.Observe)throw new InvalidDataException();
                 var key=(p.Text,p.Language);
                 if(!cache.TryGetValue(key,out var result)){
-                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(25));
-                    var detected=await detector.DetectAsync(p.Text,deadline.Token);
-                    if(string.Equals(detected.Language,p.Language,StringComparison.OrdinalIgnoreCase))
-                        result=(SurfaceWire.Original,"");
-                    else{
-                        string? source=SurfaceWire.LanguageValid(detected.Language??"")?detected.Language:null;
-                        var response=await translator.TranslateAsync(new TranslationRequest {
-                            Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
-                        },deadline.Token);
-                        string value=response.Translation;
-                        result=string.Equals(value,p.Text,StringComparison.Ordinal)?
-                            (SurfaceWire.Original,""):(SurfaceWire.Translated,value);
+                    try{
+                        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
+                        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+                        // FastText is the existing shared lid.176.ftz model.
+                        // Unknown/short/low-margin labels must not be skipped or
+                        // sent to PLaMo as a bogus source language ("und").
+                        var detected=await detector.DetectAsync(p.Text,deadline.Token);
+                        bool reliable=detected.Reliable&&detected.Language!="und"&&
+                            SurfaceWire.LanguageValid(detected.Language);
+                        if(!p.Text.Any(char.IsLetter)||(reliable&&string.Equals(
+                            detected.Language,p.Language,StringComparison.OrdinalIgnoreCase)))
+                            result=(SurfaceWire.Original,"");
+                        else{
+                            string? source=reliable?detected.Language:null; // PLaMo automatic source
+                            var response=await translator.TranslateAsync(new TranslationRequest {
+                                Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
+                            },deadline.Token);
+                            string value=response.Translation;
+                            result=string.Equals(value,p.Text,StringComparison.Ordinal)?
+                                (SurfaceWire.Original,""):(SurfaceWire.Translated,value);
+                        }
+                        // Validate even a bad/oversized model result before caching.
+                        _=SurfaceWire.EncodeText(p with{Kind=result.Kind,Text=result.Text});
+                        if(cache.Count>=512)cache.Clear();
+                        cache[key]=result;
+                    }catch(OperationCanceledException) when(token.IsCancellationRequested){throw;}
+                     catch(Exception e){
+                        // A single bad label or inference timeout must not
+                        // disconnect the other visible elements.
+                        Console.Error.WriteLine("Surface text element retry: "+e.GetType().Name);
+                        result=(SurfaceWire.Retry,"");
                     }
-                    if(cache.Count>=512)cache.Clear();
-                    cache[key]=result;
                 }
                 await SurfaceWire.SendAsync(ws,SurfaceWire.EncodeText(p with {Kind=result.Kind,Text=result.Text}),token);
             }
