@@ -632,7 +632,10 @@ int wmain(int argc,wchar_t** argv) {
                     }))renderRows.push_back(row);
                 }
                 publishPresentation(current,sourceBounds,renderRows);
-            }else clearPresentation(); // no verified pixels/style means no stale cover
+            }else if(std::string(opticalState)!="waiting-for-fresh-frame")clearPresentation();
+            // A transient absence of a fresh frame does not redraw or clear a
+            // stable scene. The render thread independently hides expired or
+            // invalid geometry, so a stalled capture never leaves it forever.
         }
         if(lastReport==Clock::time_point{}||now-lastReport>=std::chrono::seconds(5)){
             lastReport=now;
