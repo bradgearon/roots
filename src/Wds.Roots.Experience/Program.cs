@@ -141,6 +141,7 @@ try
                 bool started=control.TryCommit(policy.Epoch,()=>{
                     child=Process.Start(start)??throw new InvalidOperationException("Cannot start Surface agent.");
                     childJob.Attach(child);
+                    descriptor=descriptor with {ProcessId=child.Id,ProcessStartTicks=child.StartTime.ToUniversalTime().Ticks};
                     control.PublishWorker(descriptor);
                 });
                 if(!started)continue;
@@ -226,9 +227,11 @@ catch (Exception e)
 static string CaptureStatusText(ExperienceCaptureControl.CaptureStatus state)
 {
     if(state.WatcherRunning&&!state.SupportsPause)return "Experience watcher needs restart to support pause.";
+    if(!state.WatcherRunning)return state.Enabled
+        ?"Experience capture off; Surface stopped. Capture will resume on next launch."
+        :"Experience capture off; Surface stopped and automatic capture disabled.";
     if(!state.Enabled)return state.WorkerActive?"Experience capture off; native reader stopping.":"Experience capture paused.";
-    return state.WorkerActive&&state.CurrentEpoch?"Experience capture active.":
-        state.WatcherRunning?"Experience capture starting.":"Experience capture enabled; watcher not running.";
+    return state.CaptureActive?"Experience capture active.":"Experience capture starting.";
 }
 
 static async Task WatchCapturePolicy(ExperienceCaptureControl control,string epoch,CancellationTokenSource pass)

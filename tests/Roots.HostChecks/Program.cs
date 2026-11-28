@@ -66,6 +66,8 @@ try
         var other=new ExperienceCaptureControl(directory);
         var initial=control.Read();
         Require(initial.Enabled,"First launch should retain the existing default.");
+        Require(other.Status() is {Enabled:true,WatcherRunning:false,CaptureActive:false},
+            "Saved capture preference was mistaken for live capture.");
         int writes=0;
         Require(control.TryCommit(initial.Epoch,()=>writes++),"Initial capture denied.");
         var paused=other.SetEnabled(false);
@@ -81,19 +83,28 @@ try
         Require(writes==2,"Unexpected write count.");
 
         if(OperatingSystem.IsWindows()){
-            var descriptor=new ExperienceCaptureControl.Worker(Guid.NewGuid().ToString("N"),[],resumed.Epoch,true);
+            using var native=System.Diagnostics.Process.GetCurrentProcess();
+            var descriptor=new ExperienceCaptureControl.Worker(Guid.NewGuid().ToString("N"),[],resumed.Epoch,true,
+                ProcessId:native.Id,ProcessStartTicks:native.StartTime.ToUniversalTime().Ticks);
             using(var lease=new FileStream(Path.Combine(directory,"capture.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
                 control.PublishWorker(descriptor);
                 Require(other.ActiveSession()==descriptor||other.ActiveSession()?.Run==descriptor.Run,"Running native session not visible.");
                 var running=other.Status();
-                Require(running.WatcherRunning&&running.WorkerActive&&running.CurrentEpoch&&running.SupportsPause,"Active worker status incorrect.");
+                Require(running.WatcherRunning&&running.WorkerActive&&running.CurrentEpoch&&running.SupportsPause&&running.CaptureActive,"Active worker status incorrect.");
+                control.PublishWorker(descriptor with{ProcessStartTicks=descriptor.ProcessStartTicks+1});
+                Require(other.Status() is {WatcherRunning:true,WorkerActive:false,CaptureActive:false}&&other.ActiveSession()==null,
+                    "Stale or reused native process identity was accepted.");
+                control.PublishWorker(descriptor);
                 other.SetEnabled(false);
                 Require(other.ActiveSession()==null,"Paused browser was still authorized.");
-                Require(other.Status().WorkerActive,"Pause reported completion before child exit.");
+                Require(other.Status() is {WorkerActive:true,CaptureActive:false},"Pause reported completion before child exit or kept effective capture on.");
                 control.PublishWorker(descriptor with{Active=false});
                 Require(!other.Status().WorkerActive,"Stopped child still shown as active.");
             }
-            Require(!other.Status().WatcherRunning&&other.ActiveSession()==null,"Stale descriptor treated as a live session.");
+            other.SetEnabled(true);
+            control.PublishWorker(descriptor with{Epoch=other.Read().Epoch,Active=true});
+            Require(other.Status() is {Enabled:true,WatcherRunning:false,CaptureActive:false}&&other.ActiveSession()==null,
+                "Stale descriptor treated as a live session after watcher exit.");
         }
         // A pause must wait for an already-authorized atomic write, and must
         // reject every later write from that epoch.
@@ -107,6 +118,8 @@ try
         Task<ExperienceCaptureControl.Setting>? pauseTask=null;
         try{
             Require(entered.Wait(TimeSpan.FromSeconds(5)),"Fixture writer never acquired gate.");
+            var observed=await Task.Run(()=>other.Status()).WaitAsync(TimeSpan.FromSeconds(2));
+            Require(observed.Enabled&&!observed.CaptureActive,"Status must respond without waiting for a Tree write.");
             pauseTask=Task.Run(()=>{requested.Set();return other.SetEnabled(false);});
             Require(requested.Wait(TimeSpan.FromSeconds(5)),"Pause task never started.");
             await Task.Delay(75);

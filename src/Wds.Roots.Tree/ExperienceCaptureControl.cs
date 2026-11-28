@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -12,8 +13,13 @@ namespace Wds.Roots.Tree;
 public sealed class ExperienceCaptureControl
 {
     public sealed record Setting(bool Enabled,string Epoch);
-    public sealed record Worker(string Run,string[] Excluded,string Epoch,bool Active,int ControlVersion=1);
-    public sealed record CaptureStatus(bool Enabled,bool WatcherRunning,bool WorkerActive,bool SupportsPause,bool CurrentEpoch);
+    public sealed record Worker(string Run,string[] Excluded,string Epoch,bool Active,int ControlVersion=1,
+        int ProcessId=0,long ProcessStartTicks=0);
+    public sealed record CaptureStatus(bool Enabled,bool WatcherRunning,bool WorkerActive,bool SupportsPause,bool CurrentEpoch)
+    {
+        // Enabled is the saved preference, not proof of a live capture.
+        public bool CaptureActive=>Enabled&&WatcherRunning&&WorkerActive&&CurrentEpoch;
+    }
 
     private readonly string directory, mutexName;
     private string PolicyPath=>Path.Combine(directory,"capture.control.json");
@@ -50,12 +56,21 @@ public sealed class ExperienceCaptureControl
         }finally{if(File.Exists(temporary))File.Delete(temporary);}
     }
 
+    // The writer publishes immutable files by atomic rename. Share deletion so
+    // read-only status checks cannot prevent that rename on Windows.
+    private static string ReadSharedText(string path)
+    {
+        using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+        using var reader=new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
     private Setting ReadUnlocked()
     {
         // Preserve the preexisting behavior on first launch. Only an explicit
         // resume can recover an invalid policy; never silently enable it.
         try{
-            var value=JsonSerializer.Deserialize<Setting>(File.ReadAllText(PolicyPath));
+            var value=JsonSerializer.Deserialize<Setting>(ReadSharedText(PolicyPath));
             return value!=null&&Guid.TryParseExact(value.Epoch,"N",out _)?value:new(false,"");
         }catch(FileNotFoundException){return new(true,Guid.Empty.ToString("N"));}
         catch(DirectoryNotFoundException){return new(true,Guid.Empty.ToString("N"));}
@@ -85,7 +100,9 @@ public sealed class ExperienceCaptureControl
     private bool WatcherRunning()
     {
         try{
-            using var unused=new FileStream(Path.Combine(directory,"capture.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+            // Concurrent status probes must not lock each other out and
+            // impersonate the exclusive lease held by the watcher.
+            using var unused=new FileStream(Path.Combine(directory,"capture.lock"),FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
             return false;
         }catch(FileNotFoundException){return false;}
         catch(DirectoryNotFoundException){return false;}
@@ -95,7 +112,7 @@ public sealed class ExperienceCaptureControl
     private Worker? ReadWorker()
     {
         try{
-            var worker=JsonSerializer.Deserialize<Worker>(File.ReadAllText(WorkerPath));
+            var worker=JsonSerializer.Deserialize<Worker>(ReadSharedText(WorkerPath));
             if(worker is {ControlVersion:1,Excluded.Length:<=64}&&Guid.TryParseExact(worker.Run,"N",out _)&&Guid.TryParseExact(worker.Epoch,"N",out _))
                 return worker;
         }catch(IOException){}
@@ -109,16 +126,41 @@ public sealed class ExperienceCaptureControl
         WriteAtomic(WorkerPath,worker);return true;
     });
 
-    public Worker? ActiveSession()=>Locked(()=>{
-        var state=ReadUnlocked();
-        if(!state.Enabled||!WatcherRunning())return null;
-        var worker=ReadWorker();
-        return worker is {Active:true}&&worker.Epoch==state.Epoch?worker:null;
-    });
+    private static bool WorkerAlive(Worker? worker)
+    {
+        if(worker is not {Active:true})return false;
+        // Earlier watchers did not publish native child identity; preserve
+        // their lease-based behavior until the updated watcher is restarted.
+        if(worker.ProcessId==0&&worker.ProcessStartTicks==0)return true;
+        if(worker.ProcessId<=0||worker.ProcessStartTicks<=0)return false;
+        try{
+            using var process=Process.GetProcessById(worker.ProcessId);
+            return !process.HasExited&&process.StartTime.ToUniversalTime().Ticks==worker.ProcessStartTicks;
+        }catch(ArgumentException){return false;}
+        catch(InvalidOperationException){return false;}
+        catch(System.ComponentModel.Win32Exception){return false;}
+        catch(NotSupportedException){return false;}
+    }
 
-    public CaptureStatus Status()=>Locked(()=>{
-        var state=ReadUnlocked();bool running=WatcherRunning();
+    // Status is observational, not an authorization to write. It must never
+    // wait for a Tree transaction holding the cross-process capture gate.
+    // The final TryCommit still fences old epochs, and DOM writes recheck the
+    // foreground and live session inside that gate.
+    public Worker? ActiveSession()
+    {
+        if(!WatcherRunning())return null;
+        var worker=ReadWorker();
+        var state=ReadUnlocked();
+        return state.Enabled&&worker!=null&&worker.Epoch==state.Epoch&&WorkerAlive(worker)&&WatcherRunning()?worker:null;
+    }
+
+    public CaptureStatus Status()
+    {
+        bool running=WatcherRunning();
         var worker=running?ReadWorker():null;
-        return new CaptureStatus(state.Enabled,running,worker?.Active==true,!running||worker!=null,worker!=null&&worker.Epoch==state.Epoch);
-    });
+        var state=ReadUnlocked();
+        running=running&&WatcherRunning();
+        if(!running)worker=null;
+        return new CaptureStatus(state.Enabled,running,WorkerAlive(worker),!running||worker!=null,worker!=null&&worker.Epoch==state.Epoch);
+    }
 }

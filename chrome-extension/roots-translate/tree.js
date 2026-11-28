@@ -432,5 +432,9 @@ handle("knowledgeSource","change",async()=>{
 });
 handle("branchFilter","change",()=>load(true));
 handle("search","submit",()=>load(true));handle("view","change",()=>load(true));handle("language","change",()=>load(true));handle("more","click",()=>load());
-chrome.storage.local.get(["targetLang"]).then(s=>{if([...el("language").options].some(o=>o.value===s.targetLang))el("language").value=s.targetLang;}).catch(()=>{}).finally(async()=>{await Promise.all([refresh(),refreshSelected(true)]);await load(true);});
+// Render and load the selected Tree immediately; neither the Mesh summary
+// nor the independent Experience status may gate the initial timeline.
+void refresh();
+void refreshSelected(true);
+chrome.storage.local.get(["targetLang"]).then(s=>{if([...el("language").options].some(o=>o.value===s.targetLang))el("language").value=s.targetLang;}).catch(()=>{}).finally(()=>{void load(true);});
 setInterval(()=>{if(document.visibilityState==="visible"){refresh();refreshSelected();}},3000);

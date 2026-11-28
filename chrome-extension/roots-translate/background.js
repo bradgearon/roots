@@ -335,7 +335,7 @@ chrome.permissions.onRemoved.addListener(()=>{
 
 async function treeCommand(request){
   switch(request.operation){
-    case "experienceCaptureStatus":return treeCall("/experience/capture");
+    case "experienceCaptureStatus":return treeCall("/experience/capture","GET",undefined,2500);
     case "experienceCaptureSet":
       return typeof request.enabled==="boolean"?treeCall("/experience/capture","POST",{enabled:request.enabled},20000):{ok:false,error:"invalid_setting"};
     case "experienceDomStatus":return {ok:true,enabled:await browserExperienceEnabled()};
@@ -401,7 +401,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ok:false,error:"capture_off"});return;
       }
       if(request.type==="rootsExperienceSettings"){
-        sendResponse(await treeCall("/experience/browser/status"));return;
+        sendResponse(await treeCall("/experience/browser/status","GET",undefined,2500));return;
       }
       const snapshot=cleanExperienceSnapshot(request.snapshot,sender);
       if(!snapshot){sendResponse({ok:false,error:"invalid_snapshot"});return;}
