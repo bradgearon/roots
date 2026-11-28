@@ -2,6 +2,7 @@
 #include "ocr_language.h"
 #include "tesseract.h"
 #include "ocr_pixels.h"
+#include "ocr_quality.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dwmapi.h>
@@ -169,6 +170,15 @@ struct OcrLane::Impl {
     RECT lastDesktop{};
     bool havePresentation=false;
     unsigned staleFrames=0;
+    struct TrackedLine {
+        SurfaceText row;
+        roots::surface::RegionSignature pixels;
+        std::chrono::steady_clock::time_point recognized;
+    };
+    std::vector<TrackedLine> tracked;
+    std::chrono::steady_clock::time_point lastDetail{};
+    unsigned detailRegion=0,filtered=0,carried=0,recovered=0;
+
     Impl() {
         // Windows.Media.Ocr is best-effort for an unpackaged Win32 app.
         // Tesseract is a supported, resident, optional native fallback.
@@ -218,6 +228,7 @@ struct OcrLane::Impl {
         session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
         haveFingerprint=false;lastOptical.clear();lastSemantic.clear();lastMasks.clear();
         lastDesktop={};havePresentation=false;staleFrames=0;
+        tracked.clear();lastDetail={};detailRegion=0;filtered=carried=recovered=0;
     }
     bool begin(HWND hwnd) {
         reset();
@@ -272,6 +283,117 @@ struct OcrLane::Impl {
         for(auto const& m:masks)
             if(std::none_of(lastMasks.begin(),lastMasks.end(),[&](auto const& old){return EqualRect(&m,&old)!=FALSE;}))return false;
         return true;
+    }
+    static double overlapFraction(const RECT& a,const RECT& b){
+        RECT overlap{};
+        if(!IntersectRect(&overlap,&a,&b))return 0;
+        auto area=[](RECT const& r){return double(r.right-r.left)*(r.bottom-r.top);};
+        const double smaller=std::min(area(a),area(b));
+        return smaller>0?area(overlap)/smaller:0;
+    }
+    bool accept(const SurfaceText& row){
+        return roots::surface::plausibleOcr(row.text,row.confidence,
+            row.bounds.right-row.bounds.left,row.bounds.bottom-row.bounds.top);
+    }
+    void mergeLine(std::vector<SurfaceText>& output,SurfaceText row,bool detail,
+                   std::vector<RECT> const& masks){
+        if(!accept(row)){++filtered;return;}
+        if(std::any_of(masks.begin(),masks.end(),[&](const RECT& m){return overlaps(m,row.bounds);}))return;
+        for(auto& prior:output){
+            if(duplicate(prior,row)){
+                if(row.confidence>prior.confidence+8.f)prior=std::move(row);
+                return;
+            }
+            // A detail pass must not paint a second, conflicting translation
+            // over the same line. Prefer a materially stronger recognition.
+            if(overlapFraction(prior.bounds,row.bounds)>=0.82){
+                const auto old=roots::surface::textEvidence(prior.text);
+                const auto next=roots::surface::textEvidence(row.text);
+                if((row.confidence>=prior.confidence+12.f&&next.letters>=old.letters)||
+                   (detail&&next.cjk>old.cjk&&row.confidence>=prior.confidence-5.f&&
+                    next.letters>=old.letters&&row.confidence>=65.f)){
+                    prior=std::move(row);if(detail)++recovered;
+                }
+                return;
+            }
+        }
+        if(output.size()<512){output.push_back(std::move(row));if(detail)++recovered;}
+    }
+    // A single bounded crop at a higher effective resolution recovers small
+    // menu/HUD text missed by the full-screen sparse pass. Rotate through
+    // center and four quadrants; no full-frame second pass every tick.
+    void recoverDetail(const Pixels& pixels,std::vector<SurfaceText>& output,
+            std::vector<RECT> const& masks){
+        using Clock=std::chrono::steady_clock;
+        const auto now=Clock::now();
+        if(!portable.nativeAvailable()||now-lastDetail<std::chrono::seconds(3))return;
+        lastDetail=now;
+        const unsigned region=detailRegion++%5;
+        const int cw=std::min(1050,std::max(1,pixels.width*3/5));
+        const int ch=std::min(800,std::max(1,pixels.height*3/4));
+        const int x=region==0?(pixels.width-cw)/2:((region-1)%2?pixels.width-cw:0);
+        const int y=region==0?(pixels.height-ch)/2:((region-1)/2?pixels.height-ch:0);
+        if(cw<40||ch<24)return;
+        const int ww=cw*3/2,hh=ch*3/2;
+        if(ww<=0||hh<=0||uint64_t(ww)*hh>2200000)return;
+        std::vector<uint8_t> detail(size_t(ww)*hh);
+        for(int iy=0;iy<hh;++iy){
+            const int sy=iy*ch/hh,sy2=std::min(ch-1,sy+1);
+            const unsigned wy=unsigned((iy*ch)%hh)*256u/unsigned(hh);
+            for(int ix=0;ix<ww;++ix){
+                const int sx=ix*cw/ww,sx2=std::min(cw-1,sx+1);
+                const unsigned wx=unsigned((ix*cw)%ww)*256u/unsigned(ww);
+                auto at=[&](int px,int py){return unsigned(pixels.data[size_t(y+py)*pixels.width+x+px]);};
+                const unsigned top=at(sx,sy)*(256-wx)+at(sx2,sy)*wx;
+                const unsigned bottom=at(sx,sy2)*(256-wx)+at(sx2,sy2)*wx;
+                detail[size_t(iy)*ww+ix]=uint8_t((top*(256-wy)+bottom*wy+32768)/65536);
+            }
+        }
+        std::vector<SurfaceText> rows;
+        if(!portable.recognize(detail.data(),ww,hh,ww,rows,11))return;
+        for(auto& row:rows){
+            if(row.confidence>=0&&row.confidence<55.f)continue;
+            auto& r=row.bounds;
+            r={x+LONG(int64_t(r.left)*cw/ww),y+LONG(int64_t(r.top)*ch/hh),
+               x+LONG((int64_t(r.right)*cw+ww-1)/ww),y+LONG((int64_t(r.bottom)*ch+hh-1)/hh)};
+            mergeLine(output,std::move(row),true,masks);
+        }
+    }
+    void retainVerified(const Pixels& pixels,std::vector<SurfaceText>& output,
+            std::vector<RECT> const& masks){
+        using Clock=std::chrono::steady_clock;
+        const auto now=Clock::now();
+        auto sig=[&](const RECT& r){
+            return roots::surface::signature(pixels.data.data(),pixels.width,pixels.height,pixels.width,
+                r.left,r.top,r.right,r.bottom);
+        };
+        std::vector<TrackedLine> next;
+        next.reserve(std::min<size_t>(512,output.size()+tracked.size()));
+        // Prefer fresh, credible OCR. Retain a missing line only when its
+        // same-position pixels still verify; never resurrect a disappeared
+        // label just because it was seen recently.
+        for(auto& row:output){
+            if(!roots::surface::translationCandidate(row.text,row.confidence,true))continue;
+            auto pixelsNow=sig(row.bounds);
+            if(!pixelsNow.valid)continue;
+            if(row.retained){
+                auto prior=std::find_if(tracked.begin(),tracked.end(),[&](auto const& old){
+                    return old.row==row;
+                });
+                if(prior!=tracked.end())next.push_back(*prior);
+            }else next.push_back({row,pixelsNow,now});
+        }
+        for(auto const& old:tracked){
+            if(output.size()>=512||next.size()>=512||now-old.recognized>std::chrono::seconds(10))continue;
+            if(std::any_of(masks.begin(),masks.end(),[&](const RECT& m){return overlaps(m,old.row.bounds);}))continue;
+            if(std::any_of(output.begin(),output.end(),[&](const SurfaceText& row){
+                return duplicate(row,old.row)||overlapFraction(row.bounds,old.row.bounds)>=0.75;
+            }))continue;
+            if(!roots::surface::sameSignature(old.pixels,sig(old.row.bounds)))continue;
+            auto row=old.row;row.retained=true;
+            output.push_back(std::move(row));next.push_back(old);++carried;
+        }
+        tracked=std::move(next);
     }
     bool restoreQuiet(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,
             const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic){
@@ -337,7 +459,7 @@ struct OcrLane::Impl {
             frame.Close();
             if(!fits(actual)){state="window-over-pixel-budget";reset();return false;}
             size=actual;pool.Recreate(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
-            haveFingerprint=false;havePresentation=false;lastOptical.clear();lastSemantic.clear();state="resized";return false;
+            haveFingerprint=false;havePresentation=false;lastOptical.clear();lastSemantic.clear();tracked.clear();lastDetail={};detailRegion=0;state="resized";return false;
         }
         RECT before=screenBounds(hwnd);
         if(IsRectEmpty(&before)){frame.Close();state="unverified-window-geometry";return false;}
@@ -360,7 +482,9 @@ struct OcrLane::Impl {
             frameMasks.push_back(mask);pixels.fill(mask);
         }
         const auto hash=fingerprint(pixels);
-        if(haveFingerprint&&hash==lastFingerprint){
+        const bool identical=haveFingerprint&&hash==lastFingerprint;
+        filtered=carried=recovered=0;
+        if(identical){
             state="unchanged";
             if(!semantic){bitmap.Close();return false;}
             output=lastOptical;
@@ -404,9 +528,7 @@ struct OcrLane::Impl {
             anyBackend=true;
             for(auto& row:rows){
                 OffsetRect(&row.bounds,x,y);
-                if(std::any_of(frameMasks.begin(),frameMasks.end(),[&](const RECT& m){return overlaps(m,row.bounds);}))continue;
-                if(std::none_of(output.begin(),output.end(),[&](const auto& prior){return duplicate(prior,row);}))
-                    output.push_back(std::move(row));
+                mergeLine(output,std::move(row),false,frameMasks);
                 if(output.size()>=512)break;
             }
             if(output.size()>=512)break;
@@ -414,7 +536,11 @@ struct OcrLane::Impl {
         const RECT after=screenBounds(hwnd);
         if(!EqualRect(&before,&after)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
         if(!anyBackend){state="ocr-engine-failed";return false;}
-        if(semantic)styles(bitmap,output,semantic,before,frameMasks);
+        if(semantic){
+            recoverDetail(pixels,output,frameMasks);
+            retainVerified(pixels,output,frameMasks);
+            styles(bitmap,output,semantic,before,frameMasks);
+        }
         bitmap.Close();
         const RECT verified=screenBounds(hwnd);
         if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
@@ -422,6 +548,14 @@ struct OcrLane::Impl {
         else haveFingerprint=false;
         rememberPresentation(output,before,masks,semantic);
         desktopBounds=before;
+        if(semantic&&(filtered||carried||recovered)){
+            static auto reported=std::chrono::steady_clock::time_point{};
+            const auto now=std::chrono::steady_clock::now();
+            if(now-reported>=std::chrono::seconds(5)){
+                reported=now;
+                std::cerr<<"Surface: OCR quality filtered "<<filtered<<"; pixel-retained "<<carried<<"; detail-recovered "<<recovered<<"\n";
+            }
+        }
         state=allTiles?(usedCli?"tesseract-cli":usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
         return true;
     }
