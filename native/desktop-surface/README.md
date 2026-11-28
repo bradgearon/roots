@@ -66,8 +66,9 @@ background-window acquisition and visual scene understanding remain separate
 work. No process-name blacklist has been reintroduced.
 
 This milestone is experimental, not a broad desktop capture release. Keep the
-visible console open and press Ctrl+C to stop. Pause or stop capture before opening private content; OCR cannot reliably
-recognize every sensitive surface. There are no built-in process-name exclusions.
+visible console open and press Ctrl+C to stop. Experience pause disables durable
+recording only. Stop Surface entirely before opening private content if live
+translation is enabled; OCR cannot reliably recognize every sensitive surface. There are no built-in process-name exclusions.
 The optional --exclude argument is the only name-based exclusion. The collector
 still checks foreground visibility, current Windows session, secure desktop and
 capture protection, and fences sensitive accessibility controls. Browsers are
@@ -226,14 +227,23 @@ inside each acquisition lane.
 ### Pause or resume Experience capture
 
 The Tree page and toolbar popup have a separate **Pause Experience capture** /
-**Resume Experience capture** button. This master switch governs native UIA/OCR,
-foreground activity and authorized browser DOM capture. It does not change the
-X-post Knowledge capture setting, Mesh exchange, translation, or saved data.
-The setting is saved in the local Experience directory and survives restart.
-Pausing stops the owned native reader and blocks new writes through the shared
-capture epoch; a paused receiver remains ready to resume. Wait until the UI
-reports **Paused** (not **Pausing**) before exposing content you want to keep out
-of Experience. Ctrl+C still fully stops the Surface receiver and its child.
+**Resume Experience capture** button. It controls durable Experience recording:
+desktop text and activity, and authorized webpage DOM observations. It does not
+change X-post Knowledge capture, Mesh exchange, saved data or live translation.
+The setting survives restart.
+
+When live translation is enabled, the same native reader, compositor,
+translation socket and translation cache remain running across pause/resume.
+Paused content is not submitted to the Experience Tree. Translation can still
+read the visible screen transiently in memory. Ordered native epoch boundaries
+and the cross-process commit gate reject pre-pause or delayed observations.
+Resuming starts a fresh storage generation; quiet OCR retained solely for
+presentation is not recorded until a fresh frame is verified. When translation
+is not enabled, pausing stops the observation-only native reader.
+
+Ctrl+C fully stops Surface, both acquisition and live translation. To stop all
+screen reading, do not rely on the Experience pause button while translation
+is enabled.
 
 The same control works without the browser or Roots host:
 
@@ -299,7 +309,8 @@ when it fits and reduces it only if necessary; native font fallback handles
 other scripts. Complex or low-confidence backgrounds, unreadable/protected
 surfaces, and unverified geometry are left original. The original font and
 occluded background cannot always be reconstructed from pixels. Movement,
-focus change, pause, stale source and device loss hide invalid presentation.
+focus change, Surface shutdown, stale source and device loss hide invalid presentation.
+Pausing Experience recording alone does not hide the live overlay.
 Observation-only Tree records remain separate from transient render updates.
 
 ### Audio reader and routing boundary
@@ -334,11 +345,15 @@ For Japanese source text translated to English, stop the old watcher, rebuild
 both the ordinary host and the Surface receiver, start the host, then run:
 
 ```cmd
-launch-surface.cmd --capture --translate en --ocr-lang ja --diagnostics --overlay-probe
+launch-surface.cmd --capture --translate en --diagnostics --overlay-probe
 ```
 
-`--ocr-lang ja` selects Japanese OCR independently of the target language.
-The launcher provisions missing explicitly requested Japanese tessdata_fast
+Live visual replacement defaults to the bilingual `jpn+eng` OCR profile for
+Japanese/English game text. `--ocr-lang ja` explicitly selects that profile;
+`--ocr-lang en` selects English only. An existing `ROOTS_OCR_LANG` environment
+setting is respected unless an explicit option overrides it. Observation-only
+startup keeps its existing default. The launcher provisions missing requested
+Japanese tessdata_fast
 4.1.0 files in the local Roots model cache using pinned Git blob hashes;
 it reuses installed data when available and never overwrites custom
 Tesseract data or updates PLaMo/llama.cpp/CUDA. The preferred OCR backend is
@@ -361,7 +376,10 @@ ticks.
 Read the new diagnostics for the game's PID:
 
 * `OCR backend ...` and recognizer language identify the active engine;
-  DLL load/missing export and initialization errors identify fallback reasons.
+  DLL load/missing export, actual version and initialization errors identify fallback reasons.
+* `largest mask ...%` reports the largest protected rectangle; `CJK` counts
+  OCR lines containing kana or Han characters, and `styled` counts verified
+  renderable text styles. These diagnostics do not contain captured text.
 * `overlay N live elements` is the number of verified candidate regions.
 * `translated on current screen` counts currently resolved replacements,
   unlike the cumulative translated counter.
