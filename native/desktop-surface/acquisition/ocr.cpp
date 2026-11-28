@@ -78,12 +78,75 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
             if(screen)OffsetRect(&box,-desktop.left,-desktop.top);
             else OffsetRect(&shown,desktop.left,desktop.top);
             if(!fullyOnMonitor(shown))return;
-            for(auto const& mask:masks){RECT hit{};if(IntersectRect(&hit,&mask,&box))return;}
+            auto blocked=[&](RECT const& r){
+                for(auto const& mask:masks){RECT hit{};if(IntersectRect(&hit,&mask,&r))return true;}
+                return false;
+            };
+            if(blocked(box))return;
+            RECT expanded=box;
+            const int ring=std::clamp<int>((box.bottom-box.top)/8,2,4);
+            InflateRect(&expanded,ring,ring);
+            RECT ringScreen=expanded;OffsetRect(&ringScreen,desktop.left,desktop.top);
+            const bool safeRing=expanded.left>=0&&expanded.top>=0&&expanded.right<=w&&expanded.bottom<=h&&
+                fullyOnMonitor(ringScreen)&&!blocked(expanded);
             row.style=roots::surface::sampleStyle(data+p.StartIndex,w,h,p.Stride,
-                box.left,box.top,box.right,box.bottom,row.text);
-            if(row.style.valid&&screen){
-                row.style.inkLeft+=desktop.left;row.style.inkRight+=desktop.left;
-                row.style.inkTop+=desktop.top;row.style.inkBottom+=desktop.top;
+                box.left,box.top,box.right,box.bottom,row.text,safeRing?ring:0);
+            if(!row.style.valid&&safeRing)
+                row.style=roots::surface::sampleStyle(data+p.StartIndex,w,h,p.Stride,
+                    box.left,box.top,box.right,box.bottom,row.text);
+            if(row.style.valid){
+                // Find unused, near-uniform pixels to the right of the ink.
+                // This is only layout space; the compositor still masks the
+                // original glyph rectangle, not the full expanded width.
+                auto& st=row.style;
+                const int start=st.inkRight;
+                int limit=std::min(w,start+std::min(180,std::max(12,(st.inkRight-st.inkLeft)*3/4)));
+                auto fence=[&](RECT r){
+                    if(r.bottom>st.inkTop&&r.top<st.inkBottom&&r.left>=start)
+                        limit=std::min(limit,std::max(start,int(r.left)-2));
+                    else if(r.bottom>st.inkTop&&r.top<st.inkBottom&&r.left<start&&r.right>start)
+                        limit=start;
+                };
+                for(auto const& mask:masks)fence(mask);
+                auto neighbors=[&](std::vector<SurfaceText> const& rows,bool desktopSpace){
+                    for(auto const& other:rows){
+                        if(&other==&row)continue;
+                        RECT r=other.bounds;
+                        if(desktopSpace)OffsetRect(&r,-desktop.left,-desktop.top);
+                        RECT intersection{};
+                        // Duplicate semantic/optical observations of this
+                        // same label are not separate neighboring controls.
+                        if(IntersectRect(&intersection,&box,&r)){
+                            const auto area=[](RECT const& q){return double(q.right-q.left)*(q.bottom-q.top);};
+                            const double smaller=std::min(area(box),area(r));
+                            if(smaller>0&&area(intersection)/smaller>=0.7)continue;
+                        }
+                        fence(r);
+                    }
+                };
+                neighbors(optical,false);
+                if(semantic)neighbors(*semantic,true);
+                RECT spare{start,st.inkTop,limit,st.inkBottom};
+                RECT spareScreen=spare;OffsetRect(&spareScreen,desktop.left,desktop.top);
+                if(limit>start&&fullyOnMonitor(spareScreen)&&!blocked(spare)){
+                    const int br=(st.background>>16)&255,bg=(st.background>>8)&255,bb=st.background&255;
+                    for(int x=start;x<limit;++x){
+                        unsigned matching=0;
+                        for(int sample=0;sample<7;++sample){
+                            const int y=st.inkTop+(st.inkBottom-st.inkTop-1)*sample/6;
+                            const auto* px=data+p.StartIndex+size_t(y)*p.Stride+size_t(x)*4;
+                            if(std::abs(int(px[2])-br)+std::abs(int(px[1])-bg)+std::abs(int(px[0])-bb)<=54)
+                                ++matching;
+                        }
+                        if(matching<6)break;
+                        st.fitRight=x+1;
+                    }
+                }
+                if(screen){
+                    st.inkLeft+=desktop.left;st.inkRight+=desktop.left;
+                    st.inkTop+=desktop.top;st.inkBottom+=desktop.top;
+                    st.fitRight+=desktop.left;
+                }
             }
         };
         for(auto& row:optical){row.style={};sample(row,false);}
