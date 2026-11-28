@@ -3,10 +3,12 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "surface_style.h"
 
 struct SurfaceText {
     std::wstring text;
     RECT bounds{};
+    roots::surface::TextStyle style{};
     bool operator==(const SurfaceText& r) const {
         return text == r.text && EqualRect(&bounds, &r.bounds);
     }
@@ -22,7 +24,7 @@ public:
     // desktopBounds is nonempty only when the capture-to-screen transform
     // was verified. OCR output itself retains capture-frame coordinates.
     bool read(HWND window, std::vector<SurfaceText>& output, RECT& desktopBounds,
-              const std::vector<RECT>& masks);
+              const std::vector<RECT>& masks, std::vector<SurfaceText>* semantic=nullptr);
     // Stable diagnostics; contains no captured pixels or text.
     const char* status() const noexcept;
 private:
