@@ -81,6 +81,8 @@ try
         else return Usage();
     }
     if (excluded.Count > 64 || (targetLanguage!=null&&noOcr) || ((softwareOverlay||overlayProbe)&&targetLanguage==null)) return Usage();
+    string? ocrProfile=ocrLanguage==null?Environment.GetEnvironmentVariable("ROOTS_OCR_LANG"):ocrLanguage=="ja"?"jpn+eng":"eng";
+    if(string.IsNullOrWhiteSpace(ocrProfile)&&targetLanguage!=null)ocrProfile="jpn+eng";
     Console.WriteLine("Roots follows eligible foreground windows automatically. Experience recording is independent of live translation.");
     Console.WriteLine("No applications are excluded by name unless you explicitly specify an exclusion. Protected surfaces and sensitive controls remain excluded.");
     Console.WriteLine("Screen text can contain confidential information. Stop Surface entirely to stop both recording and live translation.");
@@ -104,7 +106,7 @@ try
     Console.WriteLine("Pause or resume Experience recording from the Roots extension or launch-surface.cmd --pause / --resume. This does not stop live translation.");
     Console.WriteLine(noOcr ? "UI Automation static text only." : "UI Automation and window OCR where available.");
     if(targetLanguage!=null)Console.WriteLine("Live visual replacement: "+targetLanguage+" (requires local Roots host on 8224).");
-    if(ocrLanguage!=null)Console.WriteLine("Roots OCR source language: "+ocrLanguage+" (not the translation target).");
+    if(!string.IsNullOrWhiteSpace(ocrProfile))Console.WriteLine("Roots OCR source profile: "+ocrProfile+" (not the translation target).");
     if(overlayProbe)Console.WriteLine("Roots overlay probe enabled: a small marker tests display independently of translation.");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
@@ -139,7 +141,7 @@ try
             start.ArgumentList.Add("--experience-epoch");start.ArgumentList.Add(requestedEpoch);
             if(noOcr)start.ArgumentList.Add("--no-ocr");
             if(targetLanguage!=null)start.ArgumentList.Add(softwareOverlay?"--software-overlay":"--present");
-            if(ocrLanguage!=null)start.Environment["ROOTS_OCR_LANG"]=ocrLanguage=="ja"?"jpn+eng":"eng";
+            if(!string.IsNullOrWhiteSpace(ocrProfile))start.Environment["ROOTS_OCR_LANG"]=ocrProfile;
             if(overlayProbe)start.ArgumentList.Add("--overlay-probe");
             foreach(var name in excluded){start.ArgumentList.Add("--exclude");start.ArgumentList.Add(name);}
             Process? child=null;
