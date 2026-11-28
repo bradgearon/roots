@@ -18,9 +18,10 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private long lastReport,requests,translated,unchanged,retries,stale;
     private Dictionary<ulong,SurfaceTextPacket>? incoming;
     private Dictionary<ulong,SurfaceTextPacket> scene=new();
-    private readonly HashSet<ulong> completed=new();
+    private readonly Dictionary<ulong,byte> completed=new();
     private readonly Dictionary<ulong,long> retryAt=new();
     private readonly Dictionary<string,(byte Kind,string Text)> cache=new(StringComparer.Ordinal);
+    private readonly Queue<string> cacheOrder=new();
 
     public SurfaceTextClient(StreamWriter native,string target,string tokenPath,CancellationToken ct)
     {
@@ -36,11 +37,14 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         if(line=="@end"){
             if(incoming==null)throw new InvalidDataException("Missing scene start.");
             lock(gate){
-                scene=incoming;incoming=null;
-                // Do not make the new window wait for the old window's LLM call.
-                if(inFlightRequest is { } old&&!scene.ContainsKey(old.Element))
+                var previous=scene;scene=incoming;incoming=null;
+                // Geometry changes do not invalidate translations. Finish a
+                // request if any current occurrence still needs the same text.
+                if(inFlightRequest is { } old&&!scene.Values.Any(p=>SameText(old,p)))
                     inFlight?.Cancel();
-                completed.RemoveWhere(id=>!scene.ContainsKey(id));
+                foreach(var id in completed.Keys.Where(id=>!scene.TryGetValue(id,out var current)||
+                    !previous.TryGetValue(id,out var prior)||!SameText(prior,current)).ToArray())
+                    completed.Remove(id);
                 foreach(var id in retryAt.Keys.Where(id=>!scene.ContainsKey(id)).ToArray())retryAt.Remove(id);
             }
             Wake();return true;
@@ -58,6 +62,15 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         if(!incoming.TryAdd(packet.Element,packet))throw new InvalidDataException("Repeated scene element.");
         return true;
     }
+    private static bool SameText(SurfaceTextPacket a,SurfaceTextPacket b)=>
+        a.Text==b.Text&&a.Language==b.Language;
+    private static bool JapaneseScript(string text)=>
+        text.Any(c=>c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
+    private void Remember(string text,(byte Kind,string Text) result){
+        if(cache.TryAdd(text,result))cacheOrder.Enqueue(text);
+        else cache[text]=result;
+        while(cache.Count>2048&&cacheOrder.Count>0)cache.Remove(cacheOrder.Dequeue());
+    }
     private void Wake(){try{signal.Release();}catch(SemaphoreFullException){}}
     private SurfaceTextPacket? Pending(out bool waiting)
     {
@@ -65,8 +78,9 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             waiting=false;long now=Environment.TickCount64;
             // Complete already cached labels first, then fairly advance through
             // stable visible IDs. New labels cannot starve older visible ones.
-            foreach(var p in scene.Values.OrderBy(p=>!cache.ContainsKey(p.Text)).ThenBy(p=>p.Element)){
-                if(completed.Contains(p.Element))continue;
+            foreach(var p in scene.Values.OrderBy(p=>!cache.ContainsKey(p.Text))
+                .ThenBy(p=>target!="ja"&&!JapaneseScript(p.Text)).ThenBy(p=>p.Element)){
+                if(completed.ContainsKey(p.Element))continue;
                 waiting=true;
                 if(!retryAt.TryGetValue(p.Element,out long until)||until<=now)return p;
             }
@@ -75,7 +89,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     }
     private bool Live(SurfaceTextPacket request)
     {
-        lock(gate)return scene.TryGetValue(request.Element,out var current)&&current==request&&!completed.Contains(request.Element);
+        lock(gate)return scene.TryGetValue(request.Element,out var current)&&SameText(current,request)&&!completed.ContainsKey(request.Element);
     }
     private async Task DeliverAsync(SurfaceTextPacket request,(byte Kind,string Text) result,CancellationToken ct)
     {
@@ -88,13 +102,13 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             await native.WriteLineAsync(text.AsMemory(),ct);
             await native.FlushAsync(ct);
         }
-        lock(gate){if(scene.ContainsKey(request.Element))completed.Add(request.Element);retryAt.Remove(request.Element);}
+        lock(gate){if(scene.TryGetValue(request.Element,out var current)&&SameText(current,request))completed[request.Element]=result.Kind;retryAt.Remove(request.Element);}
     }
     private void Report(){
         long now=Environment.TickCount64;
         if(now-lastReport<5000)return;
         lastReport=now;
-        lock(gate)Console.WriteLine($"Surface translation: {scene.Count} visible; {completed.Count} resolved; requests {requests}; translated {translated}; original {unchanged}; retries {retries}; stale {stale}.");
+        lock(gate)Console.WriteLine($"Surface translation: {scene.Count} visible; {completed.Count} resolved ({completed.Values.Count(x=>x==SurfaceWire.Translated)} translated on current screen); requests {requests}; translated {translated}; original {unchanged}; retries {retries}; stale {stale}.");
     }
     private async Task RunAsync()
     {
@@ -112,7 +126,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(24));
                 lock(gate){
-                    if(!scene.TryGetValue(request.Element,out var active)||active!=request)continue;
+                    if(!scene.TryGetValue(request.Element,out var active)||!SameText(active,request))continue;
                     inFlight=deadline;inFlightRequest=request;
                 }
                 try{
@@ -138,8 +152,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                             lock(gate){if(scene.ContainsKey(request.Element))retryAt[request.Element]=Environment.TickCount64+5000;}
                             Report();continue;
                         }
-                        if(cache.Count>=512)cache.Clear();
-                        cache[request.Text]=result;
+                        Remember(request.Text,result);
                     }
                     if(Live(request)){
                         await DeliverAsync(request,result,local);
