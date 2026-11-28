@@ -16,7 +16,7 @@ public sealed record SurfaceAudioPacket(byte Kind, ulong Epoch, ulong Element, u
 
 public static class SurfaceWire
 {
-    public const byte Observe=1, Translated=2, Original=3;
+    public const byte Observe=1, Translated=2, Original=3, Retry=4;
     public const byte Pcm=1, Silence=2, End=3, Reset=4, OriginalPcm=5, BackgroundPcm=6;
     public const int AudioRate=48000, AudioChannels=2, MaxAudioFrames=4800;
     public const int MaxText=8192, MaxMessage=65536;
@@ -72,11 +72,11 @@ public static class SurfaceWire
     }
     private static void ValidateText(SurfaceTextPacket p)
     {
-        if(p.Kind is not (Observe or Translated or Original)||p.Element==0||
+        if(p.Kind is not (Observe or Translated or Original or Retry)||p.Element==0||
            p.X is <-32768 or >32768||p.Y is <-32768 or >32768||
            p.Width is <1 or >8192||p.Height is <1 or >8192||p.Font16 is <64 or >4096||
            !LanguageValid(p.Language)||p.Text.Contains('\0')||Utf8.GetByteCount(p.Text)>MaxText||
-           (p.Kind==Original?p.Text.Length!=0:string.IsNullOrWhiteSpace(p.Text)))
+           (p.Kind is Original or Retry?p.Text.Length!=0:string.IsNullOrWhiteSpace(p.Text)))
             throw new InvalidDataException("Invalid text element.");
     }
     // Audio is always signed little-endian PCM16, 48 kHz stereo. Silence
