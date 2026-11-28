@@ -23,7 +23,18 @@ if /i "%~1"=="--pause" goto run
 if /i "%~1"=="--resume" goto run
 if /i "%~1"=="--backup" goto run
 if /i "%~1"=="--search" goto run
-for %%A in (%*) do if /i "%%~A"=="--no-ocr" goto run
+rem Scan only the launcher options; SHIFT does not change %*.
+:scanocr
+if "%~1"=="" goto provisionocr
+if /i "%~1"=="--no-ocr" goto run
+if /i "%~1"=="--ocr-lang" (
+    if /i "%~2"=="ja" set "ROOTS_OCR_LANG=jpn+eng"
+    if /i "%~2"=="en" set "ROOTS_OCR_LANG=eng"
+    shift /1
+)
+shift /1
+goto scanocr
+:provisionocr
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Ensure-DesktopOcr.ps1"
 if errorlevel 1 echo Roots OCR provisioning unavailable. Continuing with installed OCR or UI Automation.
 :run
