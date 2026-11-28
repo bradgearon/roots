@@ -17,6 +17,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private SurfaceTextPacket? inFlightRequest;
     private long lastReport,requests,translated,unchanged,retries,stale;
     private Dictionary<ulong,SurfaceTextPacket>? incoming;
+    private string sceneSource="",incomingSource="";
     private Dictionary<ulong,SurfaceTextPacket> scene=new();
     private readonly Dictionary<ulong,byte> completed=new();
     private readonly Dictionary<ulong,long> retryAt=new();
@@ -33,14 +34,29 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     public bool Consume(string line)
     {
         if(!line.StartsWith('@'))return false;
-        if(line=="@begin"){incoming=new();return true;}
+        if(line=="@begin"||line.StartsWith("@begin\t",StringComparison.Ordinal)){
+            incoming=new();incomingSource="";
+            if(line.Length>6){
+                var source=line.Split('\t');
+                if(source.Length!=4||!uint.TryParse(source[1],NumberStyles.None,CultureInfo.InvariantCulture,out _)||
+                   !ulong.TryParse(source[2],NumberStyles.None,CultureInfo.InvariantCulture,out _)||
+                   !ulong.TryParse(source[3],NumberStyles.None,CultureInfo.InvariantCulture,out _))
+                    throw new InvalidDataException("Invalid presentation source.");
+                incomingSource=line[7..];
+            }
+            return true;
+        }
         if(line=="@end"){
             if(incoming==null)throw new InvalidDataException("Missing scene start.");
             lock(gate){
                 var previous=scene;scene=incoming;incoming=null;
-                // Geometry changes do not invalidate translations. Finish a
-                // request if any current occurrence still needs the same text.
-                if(inFlightRequest is { } old&&!scene.Values.Any(p=>SameText(old,p)))
+                // A brief OCR miss within the same window is not a reason to
+                // cancel translation. Finish and cache it even if the element
+                // briefly disappears. Actual foreground changes still cancel.
+                bool sourceChanged=incomingSource.Length>0&&sceneSource!=incomingSource;
+                sceneSource=incomingSource;
+                if(inFlightRequest is { } old&&
+                    (sourceChanged||(sceneSource.Length==0&&!scene.Values.Any(p=>SameText(old,p)))))
                     inFlight?.Cancel();
                 foreach(var id in completed.Keys.Where(id=>!scene.TryGetValue(id,out var current)||
                     !previous.TryGetValue(id,out var prior)||!SameText(prior,current)).ToArray())
@@ -78,8 +94,9 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             waiting=false;long now=Environment.TickCount64;
             // Complete already cached labels first, then fairly advance through
             // stable visible IDs. New labels cannot starve older visible ones.
-            foreach(var p in scene.Values.OrderBy(p=>!cache.ContainsKey(p.Text))
-                .ThenBy(p=>target!="ja"&&!JapaneseScript(p.Text)).ThenBy(p=>p.Element)){
+            foreach(var p in scene.Values.OrderBy(p=>cache.TryGetValue(p.Text,out var saved)&&saved.Kind==SurfaceWire.Translated?0:
+                    target!="ja"&&JapaneseScript(p.Text)?1:cache.ContainsKey(p.Text)?2:3)
+                .ThenBy(p=>p.Element)){
                 if(completed.ContainsKey(p.Element))continue;
                 waiting=true;
                 if(!retryAt.TryGetValue(p.Element,out long until)||until<=now)return p;
