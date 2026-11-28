@@ -12,9 +12,10 @@ struct OverlayElement {
     uint16_t font16{}; // em size in sixteenths of a pixel
     uint32_t foreground{}, background{}; // AARRGGBB
     std::wstring original;
+    LONG layoutRight{}; // verified text extension; mask remains bounds
     bool same(const OverlayElement& other) const {
         return EqualRect(&bounds,&other.bounds)&&font16==other.font16&&
-            foreground==other.foreground&&background==other.background&&original==other.original;
+            foreground==other.foreground&&background==other.background&&original==other.original&&layoutRight==other.layoutRight;
     }
 };
 
