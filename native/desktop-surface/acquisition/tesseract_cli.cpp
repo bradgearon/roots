@@ -1,6 +1,7 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 #include "tesseract_cli.h"
 #include <array>
+#include <cmath>
 #include <charconv>
 #include <map>
 #include <string_view>
@@ -42,7 +43,8 @@ bool parseTsv(std::string_view text,int w,int h,std::vector<SurfaceText>& rows){
     if(text.starts_with("\xef\xbb\xbf"))text.remove_prefix(3);
     if(!text.starts_with("level\tpage_num\tblock_num\tpar_num\tline_num\t"))return false;
     using Key=std::tuple<int,int,int,int>;
-    std::map<Key,SurfaceText> lines;
+    struct LineEvidence{SurfaceText row;double score{};unsigned weight{};};
+    std::map<Key,LineEvidence> lines;
     size_t position=0;
     while(position<text.size()){
         size_t end=text.find('\n',position);
@@ -65,23 +67,34 @@ bool parseTsv(std::string_view text,int w,int h,std::vector<SurfaceText>& rows){
            !number(fields[8],ww)||!number(fields[9],hh)||x<0||y<0||ww<=0||hh<=0||
            x>w||y>h||ww>w-x||hh>h-y)continue;
         auto word=wide(fields[11]);if(word.empty())continue;
+        float confidence=-1.f;
+        auto parsed=std::from_chars(fields[10].data(),fields[10].data()+fields[10].size(),confidence);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=fields[10].data()+fields[10].size()||!std::isfinite(confidence))confidence=-1.f;
+        const unsigned weight=static_cast<unsigned>(word.size());
+        if(confidence>=0&&confidence<15.f)continue;
         Key key{page,block,paragraph,linen};
         auto it=lines.find(key);
         if(it==lines.end()){
             if(lines.size()>=512)continue;
-            lines.emplace(key,SurfaceText{std::move(word),{x,y,x+ww,y+hh}});
+            LineEvidence item{SurfaceText{std::move(word),{x,y,x+ww,y+hh}}};
+            if(confidence>=0){item.score=double(confidence)*weight;item.weight=weight;}
+            lines.emplace(key,std::move(item));
         }else{
-            auto& row=it->second;
+            auto& item=it->second;auto& row=item.row;
             if(row.text.size()+word.size()+1>2000)continue;
             if(!row.text.empty()&&!(cjk(row.text.back())&&cjk(word.front())))row.text+=L' ';
             row.text+=word;
+            if(confidence>=0){item.score+=double(confidence)*weight;item.weight+=weight;}
             row.bounds.left=std::min<LONG>(row.bounds.left,x);
             row.bounds.top=std::min<LONG>(row.bounds.top,y);
             row.bounds.right=std::max<LONG>(row.bounds.right,x+ww);
             row.bounds.bottom=std::max<LONG>(row.bounds.bottom,y+hh);
         }
     }
-    for(auto& [key,row]:lines)rows.push_back(std::move(row));
+    for(auto& [key,item]:lines){
+        if(item.weight)item.row.confidence=static_cast<float>(item.score/item.weight);
+        rows.push_back(std::move(item.row));
+    }
     return true;
 }
 }
