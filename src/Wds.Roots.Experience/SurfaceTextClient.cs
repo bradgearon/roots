@@ -9,7 +9,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly object gate=new();
     private readonly SemaphoreSlim signal=new(0,1);
     private readonly CancellationTokenSource stop;
-    private readonly StreamWriter native;
+    private readonly SurfaceCommandWriter native;
     private readonly string target;
     private readonly string tokenPath;
     private readonly Task worker;
@@ -23,7 +23,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly Dictionary<string,(byte Kind,string Text)> cache=new(StringComparer.Ordinal);
     private readonly Queue<string> cacheOrder=new();
 
-    public SurfaceTextClient(StreamWriter native,string target,string tokenPath,CancellationToken ct)
+    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct)
     {
         if(!SurfaceWire.LanguageValid(target))throw new ArgumentException("Invalid target language.");
         this.native=native;this.target=target;this.tokenPath=tokenPath;
@@ -99,8 +99,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             // still in its scene. A delayed response cannot create a new item.
             string text="T\t"+request.Element.ToString(CultureInfo.InvariantCulture)+"\t"+
                 Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text));
-            await native.WriteLineAsync(text.AsMemory(),ct);
-            await native.FlushAsync(ct);
+            await native.SendAsync(text,ct);
         }
         lock(gate){if(scene.TryGetValue(request.Element,out var current)&&SameText(current,request))completed[request.Element]=result.Kind;retryAt.Remove(request.Element);}
     }
@@ -155,7 +154,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                         Remember(request.Text,result);
                     }
                     if(Live(request)){
-                        await DeliverAsync(request,result,local);
+                        await DeliverAsync(request,result,ct);
                         if(result.Kind==SurfaceWire.Translated)++translated;else ++unchanged;
                     }else ++stale;
                     Report();
