@@ -1,0 +1,43 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+#pragma once
+#include <windows.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct OverlayElement {
+    uint64_t id{};
+    RECT bounds{}; // physical desktop pixels
+    uint16_t font16{}; // em size in sixteenths of a pixel
+    uint32_t foreground{}, background{}; // AARRGGBB
+    std::wstring original;
+    bool same(const OverlayElement& other) const {
+        return EqualRect(&bounds,&other.bounds)&&font16==other.font16&&
+            foreground==other.foreground&&background==other.background&&original==other.original;
+    }
+};
+
+struct OverlayScene {
+    HWND source{};
+    DWORD pid{};
+    RECT sourceBounds{};
+    std::vector<OverlayElement> elements;
+};
+
+// A mailbox, not a queue of paint commands. Capture owns source identity;
+// the render thread owns every graphics/window resource. Translation may only
+// fill a still-live element ID; no incoming packet can move the element.
+class RetainedOverlay {
+public:
+    explicit RetainedOverlay(bool software);
+    ~RetainedOverlay();
+    RetainedOverlay(const RetainedOverlay&)=delete;
+    RetainedOverlay& operator=(const RetainedOverlay&)=delete;
+    void publish(OverlayScene scene);
+    void translate(uint64_t id,std::wstring text);
+    void clear();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
