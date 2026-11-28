@@ -54,11 +54,14 @@ internal sealed class SurfaceSockets
                         var detected=await detector.DetectAsync(p.Text,deadline.Token);
                         bool reliable=detected.Reliable&&detected.Language!="und"&&
                             SurfaceWire.LanguageValid(detected.Language);
-                        if(!p.Text.Any(char.IsLetter)||(reliable&&string.Equals(
+                        // Kana is strong Japanese script evidence even for
+                        // tiny UI labels (where FastText may be unreliable).
+                        bool kana=p.Text.Any(c=>c is >= '\u3041' and <= '\u3096' or >= '\u30a1' and <= '\u30fa');
+                        if(!p.Text.Any(char.IsLetter)||(kana&&p.Language=="ja")||(!kana&&reliable&&string.Equals(
                             detected.Language,p.Language,StringComparison.OrdinalIgnoreCase)))
                             result=(SurfaceWire.Original,"");
                         else{
-                            string? source=reliable?detected.Language:null; // PLaMo automatic source
+                            string? source=kana?"ja":reliable?detected.Language:null; // PLaMo automatic source if uncertain
                             var response=await translator.TranslateAsync(new TranslationRequest {
                                 Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
                             },deadline.Token);
