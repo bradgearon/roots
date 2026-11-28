@@ -192,7 +192,7 @@ struct OcrLane::Impl {
             std::cerr<<"Surface: no OCR engine available; install local Tesseract 5 or a supported Windows OCR language. UIA remains active.\n";
             return;
         }
-        std::cerr<<"Surface: OCR backend "<<(portable.available()?"Tesseract 5":"Windows OCR (best effort)")<<"\n";
+        std::cerr<<"Surface: OCR backend "<<(portable.nativeAvailable()?"Tesseract 5 native":engine?"Windows OCR (matching language)":"Tesseract executable fallback")<<"\n";
         try{
             if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
             com_ptr<ID3D11Device> d3d;
@@ -377,7 +377,7 @@ struct OcrLane::Impl {
             if(maximum>0)limit=std::min(limit,static_cast<int>(maximum));
         }
         if(limit<256){state="unsupported-ocr-dimension";return false;}
-        bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false;
+        bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false,usedCli=false;
         // Full-resolution overlapping tiles keep 4K/ultrawide windows
         // readable instead of silently rejecting them at the OCR size limit.
         for(int y:roots::surface::tileStarts(pixels.height,limit))for(int x:roots::surface::tileStarts(pixels.width,limit)){
@@ -389,12 +389,16 @@ struct OcrLane::Impl {
                     pixels.data.data()+static_cast<size_t>(y+row)*pixels.width+x,width);
             const auto* src=tilePixels.data();
             std::vector<SurfaceText> rows;
-            bool ok=portable.available()&&portable.recognize(src,width,height,width,rows);
+            bool ok=portable.nativeAvailable()&&portable.recognize(src,width,height,width,rows);
             if(ok)usedPortable=true;
             if(!ok&&engine){
                 rows.clear();
                 try{ok=windowsRecognize(src,width,height,width,rows);if(ok)usedWindows=true;}
                 catch(...){engine=nullptr;rows.clear();}
+            }
+            if(!ok&&portable.cliAvailable()){
+                rows.clear();ok=portable.recognizeCli(src,width,height,width,rows);
+                if(ok)usedCli=true;
             }
             if(!ok){allTiles=false;continue;}
             anyBackend=true;
@@ -418,7 +422,7 @@ struct OcrLane::Impl {
         else haveFingerprint=false;
         rememberPresentation(output,before,masks,semantic);
         desktopBounds=before;
-        state=allTiles?(usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
+        state=allTiles?(usedCli?"tesseract-cli":usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
         return true;
     }
 };
