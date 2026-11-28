@@ -106,6 +106,42 @@ try
             Require(other.Status() is {Enabled:true,WatcherRunning:false,CaptureActive:false}&&other.ActiveSession()==null,
                 "Stale descriptor treated as a live session after watcher exit.");
         }
+        // A live translation worker can exist independently of durable
+        // Experience intake, including when the saved setting is already off.
+        if(OperatingSystem.IsWindows()){
+            using var lease=new FileStream(Path.Combine(directory,"capture.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+            using var native=System.Diagnostics.Process.GetCurrentProcess();
+            var disabled=other.SetEnabled(false);
+            var live=new ExperienceCaptureControl.Worker(Guid.NewGuid().ToString("N"),[],disabled.Epoch,true,
+                ControlVersion:2,ProcessId:native.Id,ProcessStartTicks:native.StartTime.ToUniversalTime().Ticks,
+                TranslationActive:true,ExperienceReady:false);
+            control.PublishWorker(live);
+            Require(other.Status() is {Enabled:false,WatcherRunning:true,WorkerActive:true,TranslationActive:true,CaptureActive:false},
+                "Starting translation with Experience paused activated recording.");
+            Require(other.ActiveSession()==null,"Paused translation-only worker authorized DOM capture.");
+            var next=other.SetEnabled(true);
+            Require(other.Status() is {Enabled:true,WorkerActive:true,TranslationActive:true,CaptureActive:false},
+                "Resume authorized recording before native epoch acknowledgement.");
+            Require(!control.TryCommit(disabled.Epoch,()=>writes++),"Old disabled epoch committed after resume.");
+            live=live with{Run=Guid.NewGuid().ToString("N"),Epoch=next.Epoch,ExperienceReady=true};
+            Require(control.TryCommit(next.Epoch,()=>control.PublishWorker(live)),"Native epoch acknowledgement rejected.");
+            Require(other.Status() is {CaptureActive:true,TranslationActive:true},"Recording and translation cannot coexist.");
+            Require(other.ActiveSession()?.Run==live.Run,"New DOM generation not authorized.");
+            other.SetEnabled(false);
+            Require(other.Status() is {WorkerActive:true,TranslationActive:true,CaptureActive:false},
+                "Experience pause affected live translation status.");
+            Require(!control.TryCommit(next.Epoch,()=>writes++),"Pre-pause native write committed.");
+            control.PublishWorker(live with{ExperienceReady=false});
+            Require(other.ActiveSession()==null,"Paused browser intake remained authorized.");
+            var again=other.SetEnabled(true);
+            Require(other.Status() is {WorkerActive:true,TranslationActive:true,CaptureActive:false},"Resume activated stale epoch.");
+            var fresh=live with{Run=Guid.NewGuid().ToString("N"),Epoch=again.Epoch,ExperienceReady=true};
+            control.PublishWorker(fresh);
+            Require(fresh.ProcessId==live.ProcessId&&fresh.ProcessStartTicks==live.ProcessStartTicks&&
+                other.Status() is {CaptureActive:true,TranslationActive:true},"Recording resume changed native process lifetime.");
+            control.PublishWorker(fresh with{Active=false,ExperienceReady=false,TranslationActive=false});
+        }
+
         // A pause must wait for an already-authorized atomic write, and must
         // reject every later write from that epoch.
         var active=control.SetEnabled(true);
