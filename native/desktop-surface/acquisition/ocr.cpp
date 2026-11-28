@@ -77,7 +77,11 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
             if(!fullyOnMonitor(shown))return;
             for(auto const& mask:masks){RECT hit{};if(IntersectRect(&hit,&mask,&box))return;}
             row.style=roots::surface::sampleStyle(data+p.StartIndex,w,h,p.Stride,
-                box.left,box.top,box.right,box.bottom);
+                box.left,box.top,box.right,box.bottom,row.text);
+            if(row.style.valid&&screen){
+                row.style.inkLeft+=desktop.left;row.style.inkRight+=desktop.left;
+                row.style.inkTop+=desktop.top;row.style.inkBottom+=desktop.top;
+            }
         };
         for(auto& row:optical){row.style={};sample(row,false);}
         if(semantic)for(auto& row:*semantic){row.style={};sample(row,true);}
@@ -158,7 +162,11 @@ struct OcrLane::Impl {
     const char* state="initializing";
     bool haveFingerprint=false;
     uint64_t lastFingerprint=0;
-    std::vector<SurfaceText> lastOptical;
+    std::vector<SurfaceText> lastOptical,lastSemantic;
+    std::vector<RECT> lastMasks;
+    RECT lastDesktop{};
+    bool havePresentation=false;
+    unsigned staleFrames=0;
     Impl() {
         // Windows.Media.Ocr is best-effort for an unpackaged Win32 app.
         // Tesseract is a supported, resident, optional native fallback.
@@ -192,7 +200,8 @@ struct OcrLane::Impl {
         try { if(session)session.Close(); }catch(...){}
         try { if(pool)pool.Close(); }catch(...){}
         session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
-        haveFingerprint=false;lastOptical.clear();
+        haveFingerprint=false;lastOptical.clear();lastSemantic.clear();lastMasks.clear();
+        lastDesktop={};havePresentation=false;staleFrames=0;
     }
     bool begin(HWND hwnd) {
         reset();
@@ -242,14 +251,42 @@ struct OcrLane::Impl {
         }
         return true;
     }
+    bool sameMasks(const std::vector<RECT>& masks)const {
+        if(masks.size()!=lastMasks.size())return false;
+        for(auto const& m:masks)
+            if(std::none_of(lastMasks.begin(),lastMasks.end(),[&](auto const& old){return EqualRect(&m,&old)!=FALSE;}))return false;
+        return true;
+    }
+    bool restoreQuiet(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,
+            const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic){
+        if(!semantic||!havePresentation||GetForegroundWindow()!=hwnd||!sameMasks(masks))return false;
+        RECT bounds=screenBounds(hwnd);
+        if(IsRectEmpty(&bounds)||!EqualRect(&bounds,&lastDesktop))return false;
+        // A quiet WGC source does not emit frames every second. Only reuse
+        // text/style, never pixels, and only if current semantic geometry and
+        // safety masks agree with the last successful capture.
+        if(semantic->size()!=lastSemantic.size())return false;
+        for(auto const& row:*semantic)
+            if(std::none_of(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return old==row;}))return false;
+        for(auto& row:*semantic){
+            auto it=std::find_if(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return old==row;});
+            if(it!=lastSemantic.end())row.style=it->style;
+        }
+        output=lastOptical;desktopBounds=bounds;state="quiet-retained";return true;
+    }
+    void rememberPresentation(std::vector<SurfaceText> const& output,RECT bounds,
+            std::vector<RECT> const& masks,std::vector<SurfaceText>* semantic){
+        if(!semantic)return;
+        lastOptical=output;lastSemantic=*semantic;lastMasks=masks;lastDesktop=bounds;havePresentation=true;
+    }
     bool read(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic) {
         desktopBounds={};output.clear();
         if(window!=hwnd&&!begin(hwnd))return false;
         // Consume the newest available capture; drain both buffers and wait
         // briefly for a fresh frame if they contain old images. Never reuse
         // an old screenshot with newly measured sensitive-control bounds.
-        Direct3D11CaptureFrame frame{nullptr};
-        for(int attempt=0;attempt<9;++attempt){
+        Direct3D11CaptureFrame frame{nullptr};bool sawStale=false;
+        for(int attempt=0;attempt<17;++attempt){
             for(int i=0;i<2;++i){
                 auto next=pool.TryGetNextFrame();
                 if(!next)break;
@@ -263,17 +300,28 @@ struct OcrLane::Impl {
                         static_cast<double>(frame.SystemRelativeTime().count())/10000000.0;
                     if(age>=-0.05&&age<=0.35)break;
                 }
-                frame.Close();frame=nullptr;
+                sawStale=true;frame.Close();frame=nullptr;
             }
-            if(attempt<8)Sleep(15);
+            // Give a newly attached source time to produce an initial frame.
+            // For a known quiet source, avoid 250ms of pointless waiting.
+            if(!sawStale&&attempt>=2&&restoreQuiet(hwnd,output,desktopBounds,masks,semantic))return true;
+            if(attempt<16)Sleep(15);
         }
-        if(!frame){state="waiting-for-fresh-frame";return false;}
+        if(!frame){
+            if(!sawStale&&restoreQuiet(hwnd,output,desktopBounds,masks,semantic))return true;
+            // Changed semantics/masks with no fresh pixels: drop the old
+            // presentation and reattach, rather than keep showing stale text.
+            if(sawStale||havePresentation||++staleFrames>=3){reset();state="recapture-pending";}
+            else state="waiting-for-fresh-frame";
+            return false;
+        }
+        staleFrames=0;
         const auto actual=frame.ContentSize();
         if(actual.Width!=size.Width||actual.Height!=size.Height){
             frame.Close();
             if(!fits(actual)){state="window-over-pixel-budget";reset();return false;}
             size=actual;pool.Recreate(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
-            haveFingerprint=false;state="resized";return false;
+            haveFingerprint=false;havePresentation=false;lastOptical.clear();lastSemantic.clear();state="resized";return false;
         }
         RECT before=screenBounds(hwnd);
         if(IsRectEmpty(&before)){frame.Close();state="unverified-window-geometry";return false;}
@@ -304,6 +352,7 @@ struct OcrLane::Impl {
             bitmap.Close();
             const RECT verified=screenBounds(hwnd);
             if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();return false;}
+            rememberPresentation(output,before,masks,semantic);
             desktopBounds=before;return true;
         }
         int limit=2200;
@@ -350,6 +399,8 @@ struct OcrLane::Impl {
         const RECT verified=screenBounds(hwnd);
         if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
         if(allTiles){haveFingerprint=true;lastFingerprint=hash;lastOptical=output;}
+        else haveFingerprint=false;
+        rememberPresentation(output,before,masks,semantic);
         desktopBounds=before;
         state=allTiles?(usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
         return true;
