@@ -8,6 +8,7 @@
 #include <utility>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs=std::filesystem;
@@ -145,7 +146,13 @@ struct TesseractOcr::Impl {
                 if(!library){
                     std::cerr<<"Surface: Tesseract DLL load failed Win32="<<GetLastError()<<"\n";continue;
                 }
-                if(bind()&&version()&&std::strncmp(version(),"5.",2)==0){
+                const bool exports=bind();
+                const char* rawVersion=exports?version():nullptr;
+                std::string_view reported=rawVersion?std::string_view(rawVersion):std::string_view{};
+                auto parsed=reported;
+                if(parsed.starts_with("tesseract "))parsed.remove_prefix(10);
+                if(parsed.starts_with("v")||parsed.starts_with("V"))parsed.remove_prefix(1);
+                if(exports&&parsed.starts_with("5.")){
                     api=create();
                     int result=api?init(api,data.c_str(),language.c_str()):-1;
                     if(api&&result==0){
@@ -156,7 +163,8 @@ struct TesseractOcr::Impl {
                         return;
                     }
                     std::cerr<<"Surface: Tesseract initialization failed code="<<result<<" language="<<language<<"\n";
-                }else std::cerr<<"Surface: Tesseract DLL is missing required v5 exports\n";
+                }else if(!exports)std::cerr<<"Surface: Tesseract DLL is missing required C API exports\n";
+                else std::cerr<<"Surface: Tesseract DLL reported unsupported version "<<reported.substr(0,64)<<"\n";
                 close();
             }
             if(!cli.empty())std::cerr<<"Surface: Tesseract executable compatibility path available\n";
