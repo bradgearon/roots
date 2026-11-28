@@ -117,7 +117,7 @@ class Graphics {
         width=w;height=h;return true;
     }
     Layout* layout(OverlayElement const& e,std::wstring const& text){
-        const LONG w=e.bounds.right-e.bounds.left,h=e.bounds.bottom-e.bounds.top;
+        const LONG w=std::max(e.bounds.right,e.layoutRight)-e.bounds.left,h=e.bounds.bottom-e.bounds.top;
         if(w<2||h<2)return nullptr;
         auto& entry=layouts[e.id];
         if(entry.layout&&entry.text==text&&entry.font16==e.font16&&entry.width==w&&entry.height==h)
@@ -129,7 +129,7 @@ class Graphics {
         // ascender/descender/leading that need not occupy any painted pixels.
         for(int attempt=0;attempt<10;++attempt){
             ComPtr<IDWriteTextFormat> format;
-            if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+            if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"en-us",&format)))return nullptr;
             format->SetWordWrapping(multiline?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP);
             format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -194,7 +194,9 @@ public:
             ComPtr<ID2D1SolidColorBrush> fg,bg;
             if(FAILED(canvas->CreateSolidColorBrush(rgba(e.foreground),&fg))||
                 FAILED(canvas->CreateSolidColorBrush(rgba(e.background),&bg)))continue;
-            canvas->PushAxisAlignedClip(box,D2D1_ANTIALIAS_MODE_ALIASED);
+            D2D1_RECT_F layoutBox=box;
+            layoutBox.right=float(std::min(r.right,std::max(e.bounds.right,e.layoutRight))-r.left);
+            canvas->PushAxisAlignedClip(layoutBox,D2D1_ANTIALIAS_MODE_ALIASED);
             canvas->FillRectangle(box,bg.Get());
             canvas->DrawTextLayout(D2D1::Point2F(box.left+text->offsetX,box.top+text->offsetY),
                 text->layout.Get(),fg.Get(),D2D1_DRAW_TEXT_OPTIONS_NONE);
