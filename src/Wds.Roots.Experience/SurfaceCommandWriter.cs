@@ -1,0 +1,18 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+// Both live translation results and Experience policy use the same native
+// stdin pipe. Serialize complete commands; one lane never closes the other.
+internal sealed class SurfaceCommandWriter(StreamWriter writer)
+{
+    private readonly SemaphoreSlim gate=new(1,1);
+
+    public async Task SendAsync(string line,CancellationToken ct)
+    {
+        if(line.Contains('\r')||line.Contains('\n')||line.Length>16500)
+            throw new ArgumentException("Invalid Surface command.");
+        await gate.WaitAsync(ct);
+        try{
+            await writer.WriteLineAsync(line.AsMemory(),ct);
+            await writer.FlushAsync(ct);
+        }finally{gate.Release();}
+    }
+}
