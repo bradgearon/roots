@@ -50,6 +50,40 @@ template<class F> void withGray(SoftwareBitmap const& image,BitmapBufferAccessMo
         throw std::runtime_error("Invalid grayscale plane");
     fn(data+plane.StartIndex,w,h,plane.Stride);
 }
+// Styles are derived only from verified, visible, unmasked text rectangles.
+// The source bitmap remains in memory for this reading pass only.
+bool fullyOnMonitor(RECT r){
+    HMONITOR monitor=MonitorFromRect(&r,MONITOR_DEFAULTTONULL);
+    MONITORINFO info{sizeof(info)};RECT clip{};
+    return monitor&&GetMonitorInfoW(monitor,&info)&&
+        IntersectRect(&clip,&r,&info.rcMonitor)&&EqualRect(&clip,&r);
+}
+void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
+        std::vector<SurfaceText>* semantic,RECT desktop,std::vector<RECT> const& masks) {
+    auto color=SoftwareBitmap::Convert(image,BitmapPixelFormat::Bgra8,BitmapAlphaMode::Ignore);
+    {
+        auto lock=color.LockBuffer(BitmapBufferAccessMode::Read);
+        auto reference=lock.CreateReference();auto bytes=reference.as<MemoryBytes>();
+        uint8_t* data=nullptr;uint32_t capacity=0;check_hresult(bytes->GetBuffer(&data,&capacity));
+        const auto p=lock.GetPlaneDescription(0);
+        int w=color.PixelWidth(),h=color.PixelHeight();
+        if(!data||w<=0||h<=0||p.StartIndex<0||p.Stride<w*4||
+           static_cast<uint64_t>(p.StartIndex)+static_cast<uint64_t>(p.Stride)*(h-1)+uint64_t(w)*4>capacity)
+            throw std::runtime_error("Invalid color plane");
+        auto sample=[&](SurfaceText& row,bool screen){
+            RECT box=row.bounds,shown=box;
+            if(screen)OffsetRect(&box,-desktop.left,-desktop.top);
+            else OffsetRect(&shown,desktop.left,desktop.top);
+            if(!fullyOnMonitor(shown))return;
+            for(auto const& mask:masks){RECT hit{};if(IntersectRect(&hit,&mask,&box))return;}
+            row.style=roots::surface::sampleStyle(data+p.StartIndex,w,h,p.Stride,
+                box.left,box.top,box.right,box.bottom);
+        };
+        for(auto& row:optical){row.style={};sample(row,false);}
+        if(semantic)for(auto& row:*semantic){row.style={};sample(row,true);}
+    }
+    color.Close();
+}
 struct Pixels {
     int width{},height{};
     std::vector<uint8_t> data;
@@ -124,6 +158,7 @@ struct OcrLane::Impl {
     const char* state="initializing";
     bool haveFingerprint=false;
     uint64_t lastFingerprint=0;
+    std::vector<SurfaceText> lastOptical;
     Impl() {
         // Windows.Media.Ocr is best-effort for an unpackaged Win32 app.
         // Tesseract is a supported, resident, optional native fallback.
@@ -157,7 +192,7 @@ struct OcrLane::Impl {
         try { if(session)session.Close(); }catch(...){}
         try { if(pool)pool.Close(); }catch(...){}
         session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
-        haveFingerprint=false;
+        haveFingerprint=false;lastOptical.clear();
     }
     bool begin(HWND hwnd) {
         reset();
@@ -207,7 +242,7 @@ struct OcrLane::Impl {
         }
         return true;
     }
-    bool read(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks) {
+    bool read(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic) {
         desktopBounds={};output.clear();
         if(window!=hwnd&&!begin(hwnd))return false;
         // Consume the newest available capture; drain both buffers and wait
@@ -246,7 +281,6 @@ struct OcrLane::Impl {
         auto bitmap=SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();
         frame.Close();
         auto gray=SoftwareBitmap::Convert(bitmap,BitmapPixelFormat::Gray8);
-        bitmap.Close();
         Pixels pixels(gray);gray.Close();
         const RECT afterCopy=screenBounds(hwnd);
         if(!EqualRect(&before,&afterCopy)||pixels.width!=size.Width||pixels.height!=size.Height||GetForegroundWindow()!=hwnd){
@@ -262,7 +296,16 @@ struct OcrLane::Impl {
             frameMasks.push_back(mask);pixels.fill(mask);
         }
         const auto hash=fingerprint(pixels);
-        if(haveFingerprint&&hash==lastFingerprint){state="unchanged";return false;}
+        if(haveFingerprint&&hash==lastFingerprint){
+            state="unchanged";
+            if(!semantic){bitmap.Close();return false;}
+            output=lastOptical;
+            styles(bitmap,output,semantic,before,frameMasks);
+            bitmap.Close();
+            const RECT verified=screenBounds(hwnd);
+            if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();return false;}
+            desktopBounds=before;return true;
+        }
         int limit=2200;
         if(engine){
             const auto maximum=OcrEngine::MaxImageDimension();
@@ -302,7 +345,11 @@ struct OcrLane::Impl {
         const RECT after=screenBounds(hwnd);
         if(!EqualRect(&before,&after)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
         if(!anyBackend){state="ocr-engine-failed";return false;}
-        if(allTiles){haveFingerprint=true;lastFingerprint=hash;}
+        if(semantic)styles(bitmap,output,semantic,before,frameMasks);
+        bitmap.Close();
+        const RECT verified=screenBounds(hwnd);
+        if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
+        if(allTiles){haveFingerprint=true;lastFingerprint=hash;lastOptical=output;}
         desktopBounds=before;
         state=allTiles?(usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
         return true;
@@ -312,7 +359,7 @@ OcrLane::OcrLane():impl(std::make_unique<Impl>()){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}
-bool OcrLane::read(HWND window,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks){
-    try{return impl->read(window,output,desktopBounds,masks);}
+bool OcrLane::read(HWND window,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic){
+    try{return impl->read(window,output,desktopBounds,masks,semantic);}
     catch(...){impl->reset();impl->state="capture-or-ocr-error";output.clear();desktopBounds={};return false;}
 }
