@@ -25,6 +25,9 @@
 #include <thread>
 #include <vector>
 #include "../acquisition/ocr.h"
+#include "../compositor/retained_overlay.h"
+#include <sstream>
+#include <unordered_set>
 
 using Microsoft::WRL::ComPtr;
 using Clock=std::chrono::steady_clock;
@@ -397,8 +400,37 @@ static void emit(const char* kind,unsigned long long session,const Target& t,lon
         <<'\t'<<startUtc<<'\t'<<endUtc<<'\t'<<mono(start)<<'\t'<<mono(end)<<'\t'<<process
         <<'\t'<<b.left<<','<<b.top<<','<<b.right<<','<<b.bottom<<'\t'<<text<<'\n'<<std::flush;
 }
+// Translation results enter the render mailbox; this is not a command or
+// a window-control protocol. All placement remains owned by current capture.
+static std::wstring unhex(const std::string& value){
+    if(value.empty()||value.size()>16384||value.size()%2)return {};
+    auto digit=[](char ch)->int{if(ch>='0'&&ch<='9')return ch-'0';if(ch>='a'&&ch<='f')return ch-'a'+10;
+        if(ch>='A'&&ch<='F')return ch-'A'+10;return -1;};
+    std::string bytes;bytes.reserve(value.size()/2);
+    for(size_t i=0;i<value.size();i+=2){int a=digit(value[i]),b=digit(value[i+1]);if(a<0||b<0)return {};
+        bytes.push_back(static_cast<char>((a<<4)|b));}
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),nullptr,0);
+    if(n<=0)return {};
+    std::wstring text(n,L'\0');
+    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),text.data(),n))return {};
+    return text;
+}
+static void readPresentation(std::shared_ptr<RetainedOverlay> overlay){
+    std::string line;
+    while(std::getline(std::cin,line)){
+        if(line.size()>16500||!line.starts_with("T\t"))continue;
+        const auto sep=line.find('\t',2);if(sep==std::string::npos||sep>24)continue;
+        try{
+            size_t consumed=0;auto id=std::stoull(line.substr(2,sep-2),&consumed);
+            if(!id||consumed!=sep-2)continue;
+            overlay->translate(id,unhex(line.substr(sep+1)));
+        }catch(...){}
+    }
+    overlay->clear();PostThreadMessageW(ownerThread,Stop,0,0);
+}
 int wmain(int argc,wchar_t** argv) {
     std::set<std::wstring> excluded;
+    bool present=false,softwareOverlay=false;
 #ifdef ROOTS_SURFACE_OCR
     bool useOcr=true;
 #else
@@ -406,7 +438,9 @@ int wmain(int argc,wchar_t** argv) {
 #endif
     for(int i=1;i<argc;++i){
         std::wstring a=lower(argv[i]);
-        if(a==L"--ocr")useOcr=true;
+        if(a==L"--present")present=true;
+        else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
+        else if(a==L"--ocr")useOcr=true;
         else if(a==L"--no-ocr")useOcr=false;
         else if(a==L"--exclude" && i+1<argc){
             std::wstring name=lower(argv[++i]);
@@ -451,7 +485,51 @@ int wmain(int argc,wchar_t** argv) {
     auto hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foreground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     if(!hook||!SetTimer(signalWindow,1,1000,nullptr))return 3;
     // One byte or EOF from the supervising receiver stops acquisition.
-    std::thread([]{char c;DWORD n=0;ReadFile(GetStdHandle(STD_INPUT_HANDLE),&c,1,&n,nullptr);PostThreadMessageW(ownerThread,Stop,0,0);}).detach();
+    std::shared_ptr<RetainedOverlay> overlay;
+    if(present){
+        overlay=std::make_shared<RetainedOverlay>(softwareOverlay);
+        std::thread([overlay]{readPresentation(overlay);}).detach();
+    }else std::thread([]{char c;DWORD n=0;ReadFile(GetStdHandle(STD_INPUT_HANDLE),&c,1,&n,nullptr);PostThreadMessageW(ownerThread,Stop,0,0);}).detach();
+    std::vector<OverlayElement> lastElements;
+    uint64_t nextElement=0;
+    auto clearPresentation=[&]{
+        if(!overlay)return;
+        overlay->clear();
+        if(!lastElements.empty()){lastElements.clear();std::cout<<"@begin\n@end\n"<<std::flush;}
+    };
+    auto publishPresentation=[&](Target const& targetWindow,RECT windowBounds,std::vector<SurfaceText> const& rows){
+        if(!overlay)return;
+        OverlayScene scene{targetWindow.hwnd,targetWindow.pid,windowBounds,{}};
+        std::unordered_set<uint64_t> reused;
+        for(auto const& row:rows){
+            if(scene.elements.size()>=256||!row.style.valid)continue;
+            RECT clip{};
+            if(!IntersectRect(&clip,&row.bounds,&windowBounds)||!EqualRect(&clip,&row.bounds))continue;
+            if(row.bounds.left< -32768||row.bounds.top< -32768||row.bounds.left>32768||row.bounds.top>32768||
+               row.bounds.right-row.bounds.left>8192||row.bounds.bottom-row.bounds.top>8192||hex(row.text).empty())continue;
+            OverlayElement e{0,row.bounds,row.style.font16,row.style.foreground,row.style.background,row.text};
+            for(auto const& prior:lastElements){
+                if(!reused.contains(prior.id)&&prior.same(e)){e.id=prior.id;break;}
+            }
+            if(!e.id)e.id=++nextElement;
+            reused.insert(e.id);scene.elements.push_back(std::move(e));
+        }
+        bool changed=scene.elements.size()!=lastElements.size();
+        if(!changed)for(size_t i=0;i<lastElements.size();++i)
+            if(lastElements[i].id!=scene.elements[i].id){changed=true;break;}
+        if(changed){
+            // Full live membership snapshot only on a change; the WebSocket
+            // client sends new element requests, not the repeated snapshot.
+            std::ostringstream wire;wire<<"@begin\n";
+            for(auto const& e:scene.elements)wire<<"@item\t"<<e.id<<'\t'<<e.bounds.left<<'\t'<<e.bounds.top
+                <<'\t'<<e.bounds.right-e.bounds.left<<'\t'<<e.bounds.bottom-e.bounds.top<<'\t'<<e.font16
+                <<'\t'<<e.foreground<<'\t'<<e.background<<'\t'<<hex(e.original)<<'\n';
+            wire<<"@end\n";
+            // Publish native membership before a very fast cached reply can arrive.
+            lastElements=scene.elements;overlay->publish(std::move(scene));
+            std::cout<<wire.str()<<std::flush;
+        }else overlay->publish(std::move(scene)); // freshness without repaint
+    };
     Target current;unsigned long long session=0;
     auto previous=Clock::now(), spanStart=previous;long long startUtc=utc(),lastUtc=startUtc;
     bool wasIdle=false;std::vector<SurfaceText> seenUia,seenOcr;
@@ -464,7 +542,7 @@ int wmain(int argc,wchar_t** argv) {
     };
     PostThreadMessageW(ownerThread,Tick,0,0);
     while(GetMessageW(&msg,nullptr,0,0)>0) {
-        if(msg.message==Stop){close(previous,lastUtc);break;}
+        if(msg.message==Stop){clearPresentation();close(previous,lastUtc);break;}
         if(msg.message!=Tick){TranslateMessage(&msg);DispatchMessageW(&msg);continue;}
         // Coalesce timer / foreground notifications; no background capture queue.
         MSG redundant{};while(PeekMessageW(&redundant,nullptr,Tick,Tick,PM_REMOVE)){}
@@ -472,7 +550,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-previous).count();
         const bool gap=elapsed>3000||wall<lastUtc||std::llabs((wall-lastUtc)-elapsed)>3000;
         if(!(next==current)||isIdle!=wasIdle) {
-            close(previous,lastUtc);current=next;++session;spanStart=now;startUtc=wall;seenUia.clear();seenOcr.clear();wasIdle=isIdle;lastReport={};
+            clearPresentation();close(previous,lastUtc);current=next;++session;spanStart=now;startUtc=wall;seenUia.clear();seenOcr.clear();wasIdle=isIdle;lastReport={};
 #ifdef ROOTS_SURFACE_OCR
             if(ocr)ocr->reset();
 #endif
@@ -481,10 +559,10 @@ int wmain(int argc,wchar_t** argv) {
         if(current.hwnd && now-spanStart>=std::chrono::seconds(5))close(now,wall);
         previous=now;lastUtc=wall;
         // Idle is an activity label, not a reason to stop observing an unlocked screen.
-        if(!current.hwnd)continue;
+        if(!current.hwnd){clearPresentation();continue;}
         auto scan=uia(automation.Get(),current.hwnd);
         if(scan.ownView||!(target(excluded)==current)){
-            seenUia.clear();seenOcr.clear();
+            clearPresentation();seenUia.clear();seenOcr.clear();
 #ifdef ROOTS_SURFACE_OCR
             if(ocr)ocr->reset();
 #endif
@@ -512,12 +590,12 @@ int wmain(int argc,wchar_t** argv) {
         RECT currentBounds{};
         if(ocr&&scan.maskReady&&!scan.ownView&&target(excluded)==current&&
            GetWindowRect(current.hwnd,&currentBounds)&&EqualRect(&currentBounds,&scan.inspectedBounds)){
-            opticalReady=ocr->read(current.hwnd,optical,captureDesktop,scan.masks);
+            opticalReady=ocr->read(current.hwnd,optical,captureDesktop,scan.masks,overlay?&scan.rows:nullptr);
             opticalState=ocr->status();
         } else if(ocr){ocr->reset();seenOcr.clear();}
 #endif
         if(!(target(excluded)==current)){
-            seenOcr.clear();
+            clearPresentation();seenOcr.clear();
 #ifdef ROOTS_SURFACE_OCR
             if(ocr)ocr->reset();
 #endif
@@ -536,6 +614,26 @@ int wmain(int argc,wchar_t** argv) {
             }
             seenOcr=std::move(unique);
         }
+        if(overlay){
+            RECT sourceBounds{};
+            if(opticalReady&&!IsRectEmpty(&captureDesktop)&&GetWindowRect(current.hwnd,&sourceBounds)&&
+               EqualRect(&sourceBounds,&scan.inspectedBounds)&&target(excluded)==current){
+                std::vector<SurfaceText> renderRows;
+                for(auto row:optical){
+                    OffsetRect(&row.bounds,captureDesktop.left,captureDesktop.top);
+                    if(row.style.valid)renderRows.push_back(std::move(row));
+                }
+                // OCR line geometry is more specific than a UIA button or
+                // paragraph rectangle. Never cover it with a duplicate mask.
+                for(auto const& row:scan.rows){
+                    if(!row.style.valid)continue;
+                    if(std::none_of(renderRows.begin(),renderRows.end(),[&](auto const& r){
+                        RECT overlap{};return IntersectRect(&overlap,&r.bounds,&row.bounds)!=FALSE;
+                    }))renderRows.push_back(row);
+                }
+                publishPresentation(current,sourceBounds,renderRows);
+            }else clearPresentation(); // no verified pixels/style means no stale cover
+        }
         if(lastReport==Clock::time_point{}||now-lastReport>=std::chrono::seconds(5)){
             lastReport=now;
             // Counts and state only, never captured text.
@@ -548,6 +646,7 @@ int wmain(int argc,wchar_t** argv) {
 #ifdef ROOTS_SURFACE_OCR
     ocr.reset();
 #endif
+    if(overlay)overlay->clear();
     KillTimer(signalWindow,1);UnhookWinEvent(hook);
     WTSUnRegisterSessionNotification(signalWindow);DestroyWindow(signalWindow);
     automation2.Reset();automation.Reset();
