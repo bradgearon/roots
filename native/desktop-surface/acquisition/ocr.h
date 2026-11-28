@@ -9,6 +9,8 @@ struct SurfaceText {
     std::wstring text;
     RECT bounds{};
     roots::surface::TextStyle style{};
+    float confidence=-1.f; // unavailable for UIA/Windows OCR; Tesseract reports 0..100
+    bool retained=false; // fresh pixels matched a previously recognized label
     bool operator==(const SurfaceText& r) const {
         return text == r.text && EqualRect(&bounds, &r.bounds);
     }
