@@ -22,8 +22,8 @@ try
         var state=control.Status();
         if(state.WatcherRunning&&!state.SupportsPause)
             Console.WriteLine("Setting saved. Restart the older Surface watcher with Ctrl+C to apply it.");
-        else if(!state.Enabled&&state.WorkerActive)
-            Console.WriteLine("Experience capture off. Native reader is stopping; check --status for confirmation.");
+        else if(!state.Enabled&&state.WorkerActive&&!state.TranslationActive)
+            Console.WriteLine("Experience recording off. Observation-only reader is stopping.");
         else
             Console.WriteLine(CaptureStatusText(state));
         return 0;
@@ -81,9 +81,9 @@ try
         else return Usage();
     }
     if (excluded.Count > 64 || (targetLanguage!=null&&noOcr) || ((softwareOverlay||overlayProbe)&&targetLanguage==null)) return Usage();
-    Console.WriteLine("Roots will follow eligible foreground windows automatically and retain text and activity locally.");
+    Console.WriteLine("Roots follows eligible foreground windows automatically. Experience recording is independent of live translation.");
     Console.WriteLine("No applications are excluded by name unless you explicitly specify an exclusion. Protected surfaces and sensitive controls remain excluded.");
-    Console.WriteLine("Screen text can contain confidential information. Stop capture before opening private content.");
+    Console.WriteLine("Screen text can contain confidential information. Stop Surface entirely to stop both recording and live translation.");
     var executable = Environment.GetEnvironmentVariable("ROOTS_SURFACE_AGENT");
     if (string.IsNullOrWhiteSpace(executable) || !Path.IsPathFullyQualified(executable) || !File.Exists(executable))
         throw new InvalidOperationException("Surface agent missing; use launch-surface.cmd.");
@@ -98,9 +98,10 @@ try
     using var shutdown = new ConsoleShutdown(cancellation, "Roots Surface", TimeSpan.FromSeconds(5));
     var initial=control.Read();
     string watcherRun=Guid.NewGuid().ToString("N");
-    control.PublishWorker(new(watcherRun,excluded.ToArray(),initial.Epoch==""?Guid.Empty.ToString("N"):initial.Epoch,false));
+    control.PublishWorker(new(watcherRun,excluded.ToArray(),initial.Epoch==""?Guid.Empty.ToString("N"):initial.Epoch,false,
+        ControlVersion:2,ExperienceReady:false));
     Console.WriteLine("Roots Surface — ready. Ctrl+C stops the watcher.");
-    Console.WriteLine("Pause or resume Experience capture from the Roots extension or launch-surface.cmd --pause / --resume.");
+    Console.WriteLine("Pause or resume Experience recording from the Roots extension or launch-surface.cmd --pause / --resume. This does not stop live translation.");
     Console.WriteLine(noOcr ? "UI Automation static text only." : "UI Automation and window OCR where available.");
     if(targetLanguage!=null)Console.WriteLine("Live visual replacement: "+targetLanguage+" (requires local Roots host on 8224).");
     if(ocrLanguage!=null)Console.WriteLine("Roots OCR source language: "+ocrLanguage+" (not the translation target).");
@@ -113,15 +114,21 @@ try
     try{
         while(!cancellation.IsCancellationRequested){
             var policy=control.Read();
-            if(!policy.Enabled){
-                if(!announcedPause){Console.WriteLine("Experience capture paused.");announcedPause=true;}
+            bool translating=targetLanguage!=null;
+            if(!policy.Enabled&&!translating){
+                if(!announcedPause){Console.WriteLine("Experience recording paused; no live translation requested.");announcedPause=true;}
                 await Task.Delay(200,cancellation.Token);continue;
             }
             announcedPause=false;
-            // Each active epoch has a new run identity, so restarting the
-            // native child cannot reuse its previous session/sequence keys.
-            var run=Guid.NewGuid();
-            var descriptor=new ExperienceCaptureControl.Worker(watcherRun,excluded.ToArray(),policy.Epoch,true);
+            // The process and translation cache survive recording changes.
+            // Storage gets a distinct run only when the native reader applies
+            // a new epoch, never when an old queued observation arrives.
+            Guid run=Guid.Empty;
+            string appliedEpoch="-";
+            string requestedEpoch=policy.Enabled?policy.Epoch:"-";
+            var descriptor=new ExperienceCaptureControl.Worker(watcherRun,excluded.ToArray(),
+                policy.Epoch==""?Guid.Empty.ToString("N"):policy.Epoch,true,
+                ControlVersion:2,TranslationActive:translating,ExperienceReady:false);
             using var childJob=ChildProcessJob.Create();
             using var pass=CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
             var start=new ProcessStartInfo(executable){
@@ -129,6 +136,7 @@ try
                 RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=new UTF8Encoding(false,true),
                 StandardInputEncoding=new UTF8Encoding(false,true)
             };
+            start.ArgumentList.Add("--experience-epoch");start.ArgumentList.Add(requestedEpoch);
             if(noOcr)start.ArgumentList.Add("--no-ocr");
             if(targetLanguage!=null)start.ArgumentList.Add(softwareOverlay?"--software-overlay":"--present");
             if(ocrLanguage!=null)start.Environment["ROOTS_OCR_LANG"]=ocrLanguage=="ja"?"jpn+eng":"eng";
@@ -138,15 +146,19 @@ try
             Task? monitor=null;
             SurfaceTextClient? presentation=null;
             try{
-                bool started=control.TryCommit(policy.Epoch,()=>{
+                void StartChild(){
                     child=Process.Start(start)??throw new InvalidOperationException("Cannot start Surface agent.");
                     childJob.Attach(child);
                     descriptor=descriptor with {ProcessId=child.Id,ProcessStartTicks=child.StartTime.ToUniversalTime().Ticks};
                     control.PublishWorker(descriptor);
-                });
-                if(!started)continue;
+                }
+                // Observation-only mode still stops the reader when paused.
+                // A translation-enabled watcher is not gated by storage.
+                if(translating)StartChild();
+                else if(!control.TryCommit(policy.Epoch,StartChild))continue;
                 var active=child!;
-                if(targetLanguage!=null)presentation=new SurfaceTextClient(active.StandardInput,targetLanguage,
+                var commands=new SurfaceCommandWriter(active.StandardInput);
+                if(translating)presentation=new SurfaceTextClient(commands,targetLanguage!,
                     Path.Combine(home,"Roots","translation-token.txt"),pass.Token);
                 active.ErrorDataReceived+=(_,e)=>{
                     if(e.Data is { } line&&line.StartsWith("Surface: ",StringComparison.Ordinal)){
@@ -156,18 +168,49 @@ try
                     }
                 };
                 active.BeginErrorReadLine();
-                Console.WriteLine($"Experience capture active. Native agent PID {active.Id}.");
-                monitor=WatchCapturePolicy(control,policy.Epoch,pass);
+                Console.WriteLine($"Surface reader active. Native agent PID {active.Id}. Live translation {(translating?"on":"off")}.");
+                monitor=WatchCapturePolicy(control,requestedEpoch,translating,commands,pass);
                 while(!pass.IsCancellationRequested){
                     var line=await active.StandardOutput.ReadLineAsync().WaitAsync(pass.Token);
                     if(line==null)break;
+                    // Native stdout is ordered: a boundary precedes every
+                    // observation of that epoch. No old frame is relabeled.
+                    if(line.StartsWith("@experience\t",StringComparison.Ordinal)){
+                        var epoch=line[12..];
+                        if(epoch!="-"&&!Guid.TryParseExact(epoch,"N",out _))
+                            throw new InvalidDataException("Invalid native Experience epoch.");
+                        appliedEpoch=epoch;run=Guid.Empty;
+                        if(epoch=="-"){
+                            descriptor=descriptor with {ExperienceReady=false};
+                            control.PublishWorker(descriptor);
+                            Console.WriteLine(translating?"Experience recording paused; live translation remains active.":"Experience recording paused.");
+                        }else{
+                            var nextRun=Guid.NewGuid();
+                            // Only authorize the browser/desktop generation if
+                            // this acknowledgement is still the saved epoch.
+                            if(control.TryCommit(epoch,()=>{
+                                descriptor=descriptor with{Run=nextRun.ToString("N"),Epoch=epoch,ExperienceReady=true};
+                                control.PublishWorker(descriptor);
+                            })){
+                                run=nextRun;
+                                Console.WriteLine("Experience recording active.");
+                            }
+                        }
+                        continue;
+                    }
                     if(presentation?.Consume(line)==true)continue;
-                    var observation=SurfaceObservation.Parse(line,excluded);
                     if(pass.IsCancellationRequested)break;
+                    // Paused content is not parsed, queued or persisted.
+                    if(appliedEpoch=="-"||run==Guid.Empty)continue;
+                    var observation=SurfaceObservation.Parse(line,excluded);
                     if(observation.IsOwnDiagnostic())continue;
-                    var rows=observation.ToRows(device,run,++sequence);
-                    if(!control.TryCommit(policy.Epoch,()=>privateTree.Observe(rows))){
-                        pass.Cancel();break;
+                    if(!control.TryCommit(appliedEpoch,()=>{
+                        privateTree.Observe(observation.ToRows(device,run,++sequence));
+                    })){
+                        if(!translating){pass.Cancel();break;}
+                        // Stay alive; the next ordered boundary will install
+                        // a new run when recording resumes.
+                        run=Guid.Empty;continue;
                     }
                     if(observation.Kind is "uia" or "ocr")textEvents++;else activityEvents++;
                     if(diagnostics&&(sequence==1||sequence%100==0))
@@ -179,8 +222,8 @@ try
                 }
             }catch(OperationCanceledException) when(pass.IsCancellationRequested){}
             finally{
-                // Stop the owned native acquisition process, not merely its
-                // database writes. Discard in-flight and buffered old-epoch text.
+                // Actual Surface shutdown only: Experience pause does not
+                // reach this path when live translation is enabled.
                 pass.Cancel();
                 try{
                     if(presentation!=null)await presentation.DisposeAsync();
@@ -203,8 +246,7 @@ try
                     }
                 }
                 }
-                // Report paused only after native acquisition has ended.
-                control.PublishWorker(descriptor with {Active=false});
+                control.PublishWorker(descriptor with {Active=false,ExperienceReady=false,TranslationActive=false});
                 if(monitor!=null)await monitor;
             }
         }
@@ -230,20 +272,31 @@ static string CaptureStatusText(ExperienceCaptureControl.CaptureStatus state)
     if(!state.WatcherRunning)return state.Enabled
         ?"Experience capture off; Surface stopped. Capture will resume on next launch."
         :"Experience capture off; Surface stopped and automatic capture disabled.";
-    if(!state.Enabled)return state.WorkerActive?"Experience capture off; native reader stopping.":"Experience capture paused.";
+    if(!state.Enabled)return state.TranslationActive
+        ?"Experience recording paused; live translation remains active."
+        :state.WorkerActive?"Experience recording off; observation-only reader stopping.":"Experience recording paused.";
     return state.CaptureActive?"Experience capture active.":"Experience capture starting.";
 }
 
-static async Task WatchCapturePolicy(ExperienceCaptureControl control,string epoch,CancellationTokenSource pass)
+static async Task WatchCapturePolicy(ExperienceCaptureControl control,string epoch,bool translating,
+    SurfaceCommandWriter commands,CancellationTokenSource pass)
 {
     try{
         while(!pass.IsCancellationRequested){
             await Task.Delay(150,pass.Token);
-            var state=control.Read();
-            if(!state.Enabled||state.Epoch!=epoch){pass.Cancel();return;}
+            ExperienceCaptureControl.Setting state;
+            try{state=control.Read();}
+            catch(TimeoutException){state=new(false,"");}
+            string next=state.Enabled?state.Epoch:"-";
+            if(next==epoch)continue;
+            if(!translating){pass.Cancel();return;}
+            // Only the native Experience lane changes. Translation's lifetime
+            // and socket token are never cancelled by a policy transition.
+            await commands.SendAsync("E\t"+next,pass.Token);
+            epoch=next;
         }
     }catch(OperationCanceledException) when(pass.IsCancellationRequested){}
-    catch(Exception){pass.Cancel();} // Fail closed if capture policy is unreadable.
+    catch(Exception){pass.Cancel();} // a broken control pipe is a reader failure
 }
 
 static async Task MaintainBackups(string database,CancellationToken ct)
