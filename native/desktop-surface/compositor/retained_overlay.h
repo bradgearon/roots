@@ -30,7 +30,7 @@ struct OverlayScene {
 // fill a still-live element ID; no incoming packet can move the element.
 class RetainedOverlay {
 public:
-    explicit RetainedOverlay(bool software);
+    explicit RetainedOverlay(bool software,bool probe=false);
     ~RetainedOverlay();
     RetainedOverlay(const RetainedOverlay&)=delete;
     RetainedOverlay& operator=(const RetainedOverlay&)=delete;
