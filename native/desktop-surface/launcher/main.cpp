@@ -503,20 +503,45 @@ int wmain(int argc,wchar_t** argv) {
         std::unordered_set<uint64_t> reused;
         for(auto const& row:rows){
             if(scene.elements.size()>=256||!row.style.valid)continue;
-            RECT clip{};
-            if(!IntersectRect(&clip,&row.bounds,&windowBounds)||!EqualRect(&clip,&row.bounds))continue;
-            if(row.bounds.left< -32768||row.bounds.top< -32768||row.bounds.left>32768||row.bounds.top>32768||
-               row.bounds.right-row.bounds.left>8192||row.bounds.bottom-row.bounds.top>8192||hex(row.text).empty())continue;
-            OverlayElement e{0,row.bounds,row.style.font16,row.style.foreground,row.style.background,row.text};
+            RECT ink{row.style.inkLeft,row.style.inkTop,row.style.inkRight,row.style.inkBottom};
+            if(IsRectEmpty(&ink))continue;
+            // Use the actual printed glyph area, not the enclosing button,
+            // document or paragraph. Leave room for antialiasing inside the
+            // verified capture rectangle, without covering adjacent controls.
+            const LONG pad=std::clamp<LONG>((ink.bottom-ink.top)/12,1,3);
+            InflateRect(&ink,pad,pad);
+            RECT box{},clip{};
+            if(!IntersectRect(&box,&ink,&row.bounds)||
+               !IntersectRect(&clip,&box,&windowBounds)||!EqualRect(&clip,&box))continue;
+            if(box.left< -32768||box.top< -32768||box.left>32768||box.top>32768||
+               box.right-box.left>8192||box.bottom-box.top>8192||hex(row.text).empty())continue;
+            OverlayElement e{0,box,row.style.font16,row.style.foreground,row.style.background,row.text};
+            auto nearColor=[](uint32_t a,uint32_t b){
+                for(unsigned shift:{0u,8u,16u})
+                    if(std::abs(int((a>>shift)&255u)-int((b>>shift)&255u))>12)return false;
+                return true;
+            };
             for(auto const& prior:lastElements){
-                if(!reused.contains(prior.id)&&prior.same(e)){e.id=prior.id;break;}
+                if(reused.contains(prior.id)||prior.original!=e.original)continue;
+                bool nearBounds=std::abs(prior.bounds.left-e.bounds.left)<=1&&
+                    std::abs(prior.bounds.top-e.bounds.top)<=1&&
+                    std::abs(prior.bounds.right-e.bounds.right)<=1&&
+                    std::abs(prior.bounds.bottom-e.bounds.bottom)<=1;
+                if(!nearBounds)continue;
+                e.id=prior.id;
+                // Keep a stable occurrence stable across antialiasing/color
+                // noise. Substantial style updates may repaint the same ID.
+                if(std::abs(int(prior.font16)-int(e.font16))<=16&&
+                   nearColor(prior.foreground,e.foreground)&&nearColor(prior.background,e.background)&&
+                   EqualRect(&prior.bounds,&e.bounds))e=prior;
+                break;
             }
             if(!e.id)e.id=++nextElement;
             reused.insert(e.id);scene.elements.push_back(std::move(e));
         }
         bool changed=scene.elements.size()!=lastElements.size();
         if(!changed)for(size_t i=0;i<lastElements.size();++i)
-            if(lastElements[i].id!=scene.elements[i].id){changed=true;break;}
+            if(lastElements[i].id!=scene.elements[i].id||!lastElements[i].same(scene.elements[i])){changed=true;break;}
         if(changed){
             // Full live membership snapshot only on a change; the WebSocket
             // client sends new element requests, not the repeated snapshot.
@@ -621,7 +646,11 @@ int wmain(int argc,wchar_t** argv) {
                 std::vector<SurfaceText> renderRows;
                 for(auto row:optical){
                     OffsetRect(&row.bounds,captureDesktop.left,captureDesktop.top);
-                    if(row.style.valid)renderRows.push_back(std::move(row));
+                    if(row.style.valid){
+                        row.style.inkLeft+=captureDesktop.left;row.style.inkRight+=captureDesktop.left;
+                        row.style.inkTop+=captureDesktop.top;row.style.inkBottom+=captureDesktop.top;
+                        renderRows.push_back(std::move(row));
+                    }
                 }
                 // OCR line geometry is more specific than a UIA button or
                 // paragraph rectangle. Never cover it with a duplicate mask.
@@ -642,7 +671,7 @@ int wmain(int argc,wchar_t** argv) {
             // Counts and state only, never captured text.
             std::cerr<<"Surface: process "<<current.pid<<"; UIA "<<scan.rows.size()<<" visible, "<<(scan.complete?"complete":"partial")
                 <<"; masks "<<scan.masks.size()<<"; OCR "<<opticalState
-                <<" ("<<optical.size()<<" lines); totals UIA "<<textUia<<", OCR "<<textOcr<<"\n";
+                <<" ("<<optical.size()<<" lines); overlay "<<lastElements.size()<<" live elements; totals UIA "<<textUia<<", OCR "<<textOcr<<"\n";
         }
 
     }
