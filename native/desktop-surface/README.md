@@ -247,3 +247,83 @@ If the watcher has already stopped, resume only enables the setting; run
 `launch-surface.cmd` to start the receiver. The first upgrade requires stopping
 the old watcher, rebuilding, and reloading the extension and webpage tabs.
 An older watcher is explicitly reported as not supporting pause.
+
+
+## Live translated desktop presentation (experimental)
+
+Start the ordinary Roots host (`launch.cmd`) for PLaMo and the existing
+local gateway. In a second console, run:
+
+```cmd
+build-surface.cmd
+launch-surface.cmd --capture --translate en
+```
+
+Choose any supported two- or three-letter target language. To force software
+rendering, add `--software-overlay`. Starting Surface without --translate
+keeps observation-only behavior. No other applications are launched.
+
+The existing 8224 local gateway now accepts two independent authenticated
+native WebSockets (no browser Origin, no LAN route):
+
+* `/api/surface/v1/text` — RST1 binary request/reply for a visible element.
+  44-byte header contains type, element ID, physical pixel bounds, em-size
+  in sixteenths of a pixel, foreground/background AARRGGBB, target-language
+  length and UTF-8 payload length. Brotli is used per text payload only when
+  it saves bytes. Short messages remain uncompressed. Same-language content
+  is acknowledged without painting. No screenshot data travels over this lane.
+* `/api/surface/v1/audio` — RSA1 binary stream, 36-byte header. Authenticated
+  renderer and provider roles pair on the existing gateway. PCM is 48 kHz,
+  signed 16-bit little-endian stereo, typically 20 ms. Silence messages have
+  only a frame count; translated PCM can carry head/tail silence counts.
+  Original and background packet ordinals are source frame offsets; speech
+  packets use an element ID and zero-based per-element packet ordinal.
+  Reset changes the epoch; a provider echoes it only after its route,
+  separator and speech capabilities are actually ready. No secondary
+  payload encryption or persistent audio storage.
+
+The text client gets a live membership snapshot from the native watcher only
+when elements change. It caches translation by source text for the active
+language, prioritizes newly visible items, and rejects stale replies. Native
+capture remains authoritative for geometry. A separate frame thread keeps
+each active element and DirectWrite layout resident; it coalesces dirty
+updates, tries hardware D3D11/Direct2D and falls back to WARP. It does not
+redraw an unchanged scene. The first implementation draws the retained scene
+into one offscreen target on a dirty frame, then copies it to a click-through
+layered window (no GPU readback on unchanged ticks). No injected renderer
+or exclusive-fullscreen hook. Windows DWM retains the last committed frame.
+
+Text colors are sampled from the verified unmasked BGRA capture, and font
+size is estimated from the text bounds. The renderer preserves that size
+when it fits and reduces it only if necessary; native font fallback handles
+other scripts. Complex or low-confidence backgrounds, unreadable/protected
+surfaces, and unverified geometry are left original. The original font and
+occluded background cannot always be reconstructed from pixels. Movement,
+focus change, pause, stale source and device loss hide invalid presentation.
+Observation-only Tree records remain separate from transient render updates.
+
+### Audio reader and routing boundary
+
+SmartSurfaceAudioReader and SurfaceAudioSession are the reusable continuous
+PCM receiver/mixer and socket connection for an explicitly routed application.
+The original stream and Inworld background are aligned by source sample
+offset only; translated phrases are played in order with adaptive startup
+lead, short head/tail/gap silence, and refill on speech starvation. Background
+continues during silence. There is no lip synchronization, video delay or
+per-phrase player. InworldStereoSeparator wraps the existing pinned local
+streaming worker and subtracts its mono estimate from both original stereo
+channels, preserving their difference except for clipping; this is an
+experimental center-dialogue estimate, not guaranteed stereo separation.
+
+The audio socket, receiver, mixer and separator adapter are implemented
+building blocks. **The Windows audio routing/device adapter and actual
+Six Stars ASR/TTS provider session are not yet connected.** Do not switch
+or mute an application's original playback until an explicit route has
+been verified. Ordinary WASAPI process loopback is read-only. The route
+owner must restore original audio on failure, pause or disconnect. No new
+audio driver, Python packages or model files are installed by this change.
+
+Model-free checks: `dotnet run --project tests/Roots.SurfaceChecks -c Release`;
+the desktop CI also builds the native renderer and runs OCR/style fixtures.
+Actual Windows graphics, multilingual rendering and hardware timing still
+require testing on the target machine.
