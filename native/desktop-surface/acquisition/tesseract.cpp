@@ -173,8 +173,9 @@ struct TesseractOcr::Impl {
             if(!cli.empty())std::cerr<<"Surface: Tesseract executable compatibility path available\n";
         }catch(...){std::cerr<<"Surface: Tesseract initialization exception\n";close();}
     }
-    bool recognize(const uint8_t* pixels,int w,int h,int stride,std::vector<SurfaceText>& rows){
+    bool recognize(const uint8_t* pixels,int w,int h,int stride,std::vector<SurfaceText>& rows,int pageMode){
         if(!api||!pixels||w<=0||h<=0||stride<w)return false;
+        mode(api,pageMode);
         image(api,pixels,w,h,1,stride);resolution(api,144);
         struct Cleanup{Impl* owner;void* it{};~Cleanup(){if(it)owner->deleteIterator(it);owner->clear(owner->api);}} cleanup{this};
         if(run(api,nullptr)!=0)return false;
@@ -209,6 +210,6 @@ bool TesseractOcr::cliAvailable()const noexcept{return impl&&!impl->cli.empty();
 bool TesseractOcr::recognizeCli(const uint8_t* pixels,int width,int height,int stride,std::vector<SurfaceText>& rows){
     return cliAvailable()&&tesseractCli(impl->cli,impl->cliData,impl->cliLanguage,pixels,width,height,stride,rows);
 }
-bool TesseractOcr::recognize(const uint8_t* pixels,int width,int height,int stride,std::vector<SurfaceText>& rows){
-    return impl->recognize(pixels,width,height,stride,rows);
+bool TesseractOcr::recognize(const uint8_t* pixels,int width,int height,int stride,std::vector<SurfaceText>& rows,int pageMode){
+    return impl->recognize(pixels,width,height,stride,rows,pageMode);
 }
