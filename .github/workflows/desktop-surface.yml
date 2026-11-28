@@ -4,6 +4,10 @@ on:
     paths:
       - 'native/desktop-surface/**'
       - 'src/Wds.Roots.Experience/**'
+      - 'src/Wds.Roots.Api/Surface/**'
+      - 'src/Wds.Roots.Host/Surface/**'
+      - 'src/Wds.Roots.Host/LocalTranslationGateway.cs'
+      - 'tests/Roots.SurfaceChecks/**'
       - 'src/Wds.Roots.Host/Tree/**'
       - 'tests/Roots.HostChecks/**'
       - 'src/Wds.Roots.Tree/**'
@@ -46,6 +50,8 @@ jobs:
         run: dotnet build src/Wds.Roots.Host -c Release
       - name: Run host and archive regression checks
         run: dotnet run --project tests/Roots.HostChecks -c Release
+      - name: Run binary Surface and continuous PCM checks
+        run: dotnet run --project tests/Roots.SurfaceChecks -c Release
       - name: Validate extension JavaScript
         run: |
           node --check chrome-extension/roots-translate/tree.js
