@@ -1,4 +1,5 @@
 #include "ocr.h"
+#include "ocr_language.h"
 #include "tesseract.h"
 #include "ocr_pixels.h"
 #include <d3d11.h>
@@ -7,6 +8,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
@@ -170,7 +172,21 @@ struct OcrLane::Impl {
     Impl() {
         // Windows.Media.Ocr is best-effort for an unpackaged Win32 app.
         // Tesseract is a supported, resident, optional native fallback.
-        try{engine=OcrEngine::TryCreateFromUserProfileLanguages();}catch(...){engine=nullptr;}
+        const auto requested=roots::surface::ocrLanguages();
+        try{
+            if(requested.empty())engine=OcrEngine::TryCreateFromUserProfileLanguages();
+            else {
+                auto tag=roots::surface::windowsOcrLanguage(requested);
+                if(!tag.empty()){
+                    winrt::Windows::Globalization::Language language{winrt::hstring(tag)};
+                    if(OcrEngine::IsLanguageSupported(language))engine=OcrEngine::TryCreateFromLanguage(language);
+                }
+                if(!engine)std::cerr<<"Surface: requested Windows OCR language unavailable; not falling back to unrelated languages\n";
+            }
+        }catch(...){engine=nullptr;}
+        if(engine){
+            std::cerr<<"Surface: Windows OCR language "<<winrt::to_string(engine.RecognizerLanguage().LanguageTag())<<"\n";
+        }
         if(!portable.available()&&!engine){
             state="no-ocr-engine";
             std::cerr<<"Surface: no OCR engine available; install local Tesseract 5 or a supported Windows OCR language. UIA remains active.\n";
