@@ -394,3 +394,40 @@ Read the new diagnostics for the game's PID:
 
 No in-game injection or protected-surface bypass is performed. These changes
 still require live Windows verification.
+
+### Live game OCR tuning
+
+The primary OCR pass now uses Tesseract confidence where available and
+Unicode character/geometry evidence. Numbers (including dates, timers,
+currency counters) may remain valid Experience observations but do not
+require translation. Decorative symbols, weak OCR fragments and isolated
+optical Latin glyphs are rejected before inference. Legitimate short CJK
+labels remain eligible with stronger recognition evidence; UI Automation
+text is not subject to the optical confidence thresholds. FastText and
+PLaMo remain the existing language and translation engines.
+
+A bounded optional native OCR pass magnifies one rotating crop by 1.5x
+every three seconds, subject to primary-scan cost. It first checks the
+center, then the four surrounding regions. Candidates are deduplicated
+against existing OCR; conflicting overlaps do not both become overlays.
+The fallback executable and Windows OCR do not get this additional pass.
+
+A missing label can be retained for up to ten seconds across changed
+frames only when the new frame's same-position intensity signature
+matches the earlier recognition and no newly recognized text or protected
+mask conflicts with it. This is not a blanket stale-text timeout.
+Geometry jitter and ordering changes no longer discard all translation
+work. Actual source switches cancel obsolete requests; same-source
+membership changes can finish a request and reuse its cached answer.
+
+The compositor estimates the background from a small verified ring around
+tight OCR boxes, favors high-contrast ink and uses medium-weight text.
+Where flat, unoccupied pixels to the right are verified, the translated
+layout may extend into them while masking only the original glyph box.
+Complex backgrounds and insufficient room can still force smaller text
+or a rejected overlay. There is no texture inpainting in this version.
+
+Diagnostics include `OCR quality filtered`, `pixel-retained`, and
+`detail-recovered`. Model-free confidence and signature checks are
+registered in the native CTest suite; actual game recognition and timing
+still require a Windows test. Experience pause remains independent.
