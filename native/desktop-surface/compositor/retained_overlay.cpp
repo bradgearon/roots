@@ -1,0 +1,286 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+#include "retained_overlay.h"
+#include <d3d11.h>
+#include <dxgi.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+using Microsoft::WRL::ComPtr;
+using Clock=std::chrono::steady_clock;
+namespace {
+LRESULT CALLBACK overlayWindow(HWND hwnd,UINT m,WPARAM w,LPARAM l){
+    if(m==WM_NCHITTEST)return HTTRANSPARENT;
+    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(m==WM_ERASEBKGND)return 1;
+    if(m==WM_PAINT){PAINTSTRUCT ps{};BeginPaint(hwnd,&ps);EndPaint(hwnd,&ps);return 0;}
+    return DefWindowProcW(hwnd,m,w,l);
+}
+D2D1_COLOR_F rgba(uint32_t c){
+    return D2D1::ColorF(((c>>16)&255)/255.f,((c>>8)&255)/255.f,(c&255)/255.f,((c>>24)&255)/255.f);
+}
+bool sourceValid(OverlayScene const& s){
+    if(!s.source||GetForegroundWindow()!=s.source||!IsWindowVisible(s.source)||IsIconic(s.source))return false;
+    DWORD pid=0;GetWindowThreadProcessId(s.source,&pid);
+    RECT r{};if(pid!=s.pid||!GetWindowRect(s.source,&r)||!EqualRect(&r,&s.sourceBounds))return false;
+    HDESK desktop=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
+    if(!desktop)return false;
+    wchar_t name[64]{};DWORD needed=0;
+    const bool active=GetUserObjectInformationW(desktop,UOI_NAME,name,sizeof(name),&needed)&&_wcsicmp(name,L"Default")==0;
+    CloseDesktop(desktop);return active;
+}
+struct Layout {
+    std::wstring text;
+    uint16_t font16{};
+    LONG width{},height{};
+    ComPtr<IDWriteTextLayout> layout;
+};
+class Graphics {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> immediate;
+    ComPtr<ID2D1DeviceContext> canvas;
+    ComPtr<IDWriteFactory> fonts;
+    ComPtr<ID3D11Texture2D> texture, staging;
+    ComPtr<ID2D1Bitmap1> target;
+    HDC dc{};
+    HBITMAP dib{};
+    HGDIOBJ old{};
+    void* pixels{};
+    UINT width{},height{};
+    std::unordered_map<uint64_t,Layout> layouts;
+    void releaseFrame(){
+        if(canvas)canvas->SetTarget(nullptr);
+        target.Reset();texture.Reset();staging.Reset();
+        if(dc&&old)SelectObject(dc,old);
+        if(dib)DeleteObject(dib);
+        if(dc)DeleteDC(dc);
+        dc=nullptr;dib=nullptr;old=nullptr;pixels=nullptr;width=height=0;
+    }
+    bool resize(UINT w,UINT h){
+        if(width==w&&height==h)return true;
+        releaseFrame();
+        if(!w||!h||w>8192||h>8192||uint64_t(w)*h>16777216)return false;
+        D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;
+        td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;td.SampleDesc.Count=1;
+        td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        if(FAILED(device->CreateTexture2D(&td,nullptr,&texture)))return false;
+        td.Usage=D3D11_USAGE_STAGING;td.BindFlags=0;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        if(FAILED(device->CreateTexture2D(&td,nullptr,&staging)))return false;
+        ComPtr<IDXGISurface> surface;
+        if(FAILED(texture.As(&surface)))return false;
+        D2D1_BITMAP_PROPERTIES1 bp{};
+        bp.pixelFormat={DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED};
+        bp.dpiX=bp.dpiY=96.f;bp.bitmapOptions=D2D1_BITMAP_OPTIONS_TARGET|D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        if(FAILED(canvas->CreateBitmapFromDxgiSurface(surface.Get(),&bp,&target)))return false;
+        canvas->SetTarget(target.Get());canvas->SetDpi(96.f,96.f);
+        // Layered windows provide reliable cross-process mouse passthrough.
+        // Read back only when a dirty frame is presented, not on idle ticks.
+        BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=static_cast<LONG>(w);info.bmiHeader.biHeight=-static_cast<LONG>(h);
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+        dc=CreateCompatibleDC(nullptr);
+        if(!dc)return false;
+        dib=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        if(!dib||!pixels)return false;
+        old=SelectObject(dc,dib);if(!old||old==HGDI_ERROR){old=nullptr;return false;}
+        width=w;height=h;return true;
+    }
+    IDWriteTextLayout* layout(OverlayElement const& e,std::wstring const& text){
+        const LONG w=e.bounds.right-e.bounds.left,h=e.bounds.bottom-e.bounds.top;
+        if(w<2||h<2)return nullptr;
+        auto& entry=layouts[e.id];
+        if(entry.layout&&entry.text==text&&entry.font16==e.font16&&entry.width==w&&entry.height==h)
+            return entry.layout.Get();
+        entry={text,e.font16,w,h,{}};
+        float size=std::max(4.f,e.font16/16.f);
+        // Keep the measured em size whenever it fits; shrink only as needed
+        // to avoid painting neighboring content. DirectWrite supplies script fallback.
+        for(int attempt=0;attempt<8;++attempt){
+            ComPtr<IDWriteTextFormat> format;
+            if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"", &format)))return nullptr;
+            format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ComPtr<IDWriteTextLayout> result;
+            if(FAILED(fonts->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format.Get(),
+                static_cast<float>(w),static_cast<float>(h),&result)))return nullptr;
+            DWRITE_TEXT_METRICS metrics{};
+            if(SUCCEEDED(result->GetMetrics(&metrics))&&metrics.height<=h+0.5f&&
+               metrics.widthIncludingTrailingWhitespace<=w+0.5f){entry.layout=result;return entry.layout.Get();}
+            size*=0.83f;
+            if(size<4.f)break;
+        }
+        return nullptr; // keep original readable rather than clip untranslated meaning
+    }
+public:
+    ~Graphics(){releaseFrame();}
+    bool init(bool software){
+        releaseFrame();layouts.clear();device.Reset();immediate.Reset();canvas.Reset();fonts.Reset();
+        HRESULT hr=D3D11CreateDevice(nullptr,software?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&immediate);
+        if(FAILED(hr))return false;
+        ComPtr<IDXGIDevice> dxgi;ComPtr<ID2D1Factory1> factory;ComPtr<ID2D1Device> d2d;
+        D2D1_FACTORY_OPTIONS opts{};
+        return SUCCEEDED(device.As(&dxgi))&&SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1),&opts,reinterpret_cast<void**>(factory.GetAddressOf())))&&
+            SUCCEEDED(factory->CreateDevice(dxgi.Get(),&d2d))&&
+            SUCCEEDED(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&canvas))&&
+            SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(fonts.GetAddressOf())));
+    }
+    // Return false for a device/presentation failure, true for a successfully
+    // committed transparent or populated frame.
+    bool draw(HWND window,OverlayScene const& scene,std::unordered_map<uint64_t,std::wstring> const& translations,
+              bool& populated){
+        populated=false;
+        const RECT r=scene.sourceBounds;
+        const LONG w=r.right-r.left,h=r.bottom-r.top;
+        if(w<=0||h<=0||!resize(static_cast<UINT>(w),static_cast<UINT>(h)))return false;
+        for(auto it=layouts.begin();it!=layouts.end();){
+            if(std::none_of(scene.elements.begin(),scene.elements.end(),[&](auto const& e){return e.id==it->first;}))
+                it=layouts.erase(it);else ++it;
+        }
+        canvas->BeginDraw();canvas->Clear(D2D1::ColorF(0,0.f));
+        for(auto const& e:scene.elements){
+            auto found=translations.find(e.id);if(found==translations.end()||found->second.empty())continue;
+            auto* text=layout(e,found->second);if(!text)continue;
+            RECT clip{};if(!IntersectRect(&clip,&e.bounds,&r)||!EqualRect(&clip,&e.bounds))continue;
+            D2D1_RECT_F box=D2D1::RectF(float(e.bounds.left-r.left),float(e.bounds.top-r.top),
+                float(e.bounds.right-r.left),float(e.bounds.bottom-r.top));
+            ComPtr<ID2D1SolidColorBrush> fg,bg;
+            if(FAILED(canvas->CreateSolidColorBrush(rgba(e.foreground),&fg))||
+                FAILED(canvas->CreateSolidColorBrush(rgba(e.background),&bg)))continue;
+            canvas->PushAxisAlignedClip(box,D2D1_ANTIALIAS_MODE_ALIASED);
+            canvas->FillRectangle(box,bg.Get());
+            canvas->DrawTextLayout(D2D1::Point2F(box.left,box.top),text,fg.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            canvas->PopAxisAlignedClip();populated=true;
+        }
+        if(FAILED(canvas->EndDraw()))return false;
+        if(!populated)return true;
+        immediate->CopyResource(staging.Get(),texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(FAILED(immediate->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))return false;
+        for(UINT y=0;y<height;++y)
+            std::memcpy(static_cast<uint8_t*>(pixels)+size_t(y)*width*4,
+                static_cast<uint8_t*>(mapped.pData)+size_t(y)*mapped.RowPitch,size_t(width)*4);
+        immediate->Unmap(staging.Get(),0);
+        if(!sourceValid(scene)){populated=false;return true;}
+        POINT dest{r.left,r.top},src{};SIZE extent{w,h};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+        return UpdateLayeredWindow(window,nullptr,&dest,&extent,dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
+    }
+};
+}
+
+struct RetainedOverlay::Impl {
+    std::mutex mutex;
+    OverlayScene scene;
+    std::unordered_map<uint64_t,std::wstring> translations;
+    uint64_t revision=1, observation=0;
+    Clock::time_point refreshed{};
+    bool stopping=false,software=false;
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    std::thread render;
+    explicit Impl(bool sw):software(sw){
+        if(wake)render=std::thread([this]{run();});
+    }
+    ~Impl(){
+        {std::lock_guard lock(mutex);stopping=true;}
+        if(wake)SetEvent(wake);
+        if(render.joinable())render.join();
+        if(wake)CloseHandle(wake);
+    }
+    void run(){
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        WNDCLASSW wc{};wc.lpfnWndProc=overlayWindow;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=L"RootsRetainedOverlay";
+        if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+        HWND window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
+            wc.lpszClassName,L"Roots visual translation",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
+        if(!window)return;
+        SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE);
+        Graphics graphics;
+        bool warp=software;
+        if(!graphics.init(warp)){
+            warp=true;if(!graphics.init(true)){DestroyWindow(window);return;}
+        }
+        std::cerr<<"Surface: overlay renderer "<<(warp?"WARP software":"Direct2D hardware")<<"\n";
+        uint64_t rendered=0,rejectedObservation=0;
+        bool visible=false;
+        while(true){
+            // Pump input independently; do not redraw just because the frame
+            // clock ticks. DWM retains the most recent layer while unchanged.
+            MsgWaitForMultipleObjectsEx(1,&wake,visible?16:100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+            OverlayScene next;
+            std::unordered_map<uint64_t,std::wstring> text;
+            uint64_t version=0,seen=0;Clock::time_point latest;
+            {
+                std::lock_guard lock(mutex);if(stopping)break;
+                version=revision;seen=observation;latest=refreshed;
+                next.source=scene.source;next.pid=scene.pid;next.sourceBounds=scene.sourceBounds;
+                if(version!=rendered){next.elements=scene.elements;text=translations;}
+            }
+            bool valid=seen!=rejectedObservation&&sourceValid(next)&&Clock::now()-latest<std::chrono::seconds(3);
+            if(!valid){
+                if(visible){ShowWindow(window,SW_HIDE);visible=false;}
+                rejectedObservation=seen;rendered=0;continue;
+            }
+            if(version==rendered)continue;
+            if(text.empty()){
+                if(visible)ShowWindow(window,SW_HIDE);
+                visible=false;rendered=version;continue;
+            }
+            bool populated=false;
+            if(!graphics.draw(window,next,text,populated)){
+                ShowWindow(window,SW_HIDE);visible=false;
+                if(!warp){warp=true;if(graphics.init(true))continue;}
+                // Device failure is not permission to cover the source with an old frame.
+                rejectedObservation=seen;continue;
+            }
+            if(populated){
+                if(!visible)ShowWindow(window,SW_SHOWNOACTIVATE);
+                visible=true;
+            }else{
+                if(visible)ShowWindow(window,SW_HIDE);visible=false;
+            }
+            rendered=version;
+        }
+        ShowWindow(window,SW_HIDE);DestroyWindow(window);
+    }
+};
+RetainedOverlay::RetainedOverlay(bool software):impl(std::make_unique<Impl>(software)){}
+RetainedOverlay::~RetainedOverlay()=default;
+void RetainedOverlay::publish(OverlayScene next){
+    std::lock_guard lock(impl->mutex);
+    bool same=next.source==impl->scene.source&&next.pid==impl->scene.pid&&
+        EqualRect(&next.sourceBounds,&impl->scene.sourceBounds)&&next.elements.size()==impl->scene.elements.size();
+    if(same)for(size_t i=0;i<next.elements.size();++i)
+        if(next.elements[i].id!=impl->scene.elements[i].id||!next.elements[i].same(impl->scene.elements[i])){same=false;break;}
+    ++impl->observation;impl->refreshed=Clock::now();
+    if(!same){
+        for(auto it=impl->translations.begin();it!=impl->translations.end();){
+            if(std::none_of(next.elements.begin(),next.elements.end(),[&](auto const& e){return e.id==it->first;}))
+                it=impl->translations.erase(it);else ++it;
+        }
+        impl->scene=std::move(next);++impl->revision;
+    }
+    if(impl->wake)SetEvent(impl->wake);
+}
+void RetainedOverlay::translate(uint64_t id,std::wstring text){
+    if(text.empty()||text.size()>8192||text.find(L'\0')!=std::wstring::npos)return;
+    std::lock_guard lock(impl->mutex);
+    if(std::none_of(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;}))return;
+    auto it=impl->translations.find(id);
+    if(it!=impl->translations.end()&&it->second==text)return;
+    impl->translations[id]=std::move(text);++impl->revision;
+    if(impl->wake)SetEvent(impl->wake);
+}
+void RetainedOverlay::clear(){publish({});}
