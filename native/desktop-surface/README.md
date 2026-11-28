@@ -327,3 +327,52 @@ Model-free checks: `dotnet run --project tests/Roots.SurfaceChecks -c Release`;
 the desktop CI also builds the native renderer and runs OCR/style fixtures.
 Actual Windows graphics, multilingual rendering and hardware timing still
 require testing on the target machine.
+
+### Japanese game OCR and display troubleshooting
+
+For Japanese source text translated to English, stop the old watcher, rebuild
+both the ordinary host and the Surface receiver, start the host, then run:
+
+```cmd
+launch-surface.cmd --capture --translate en --ocr-lang ja --diagnostics --overlay-probe
+```
+
+`--ocr-lang ja` selects Japanese OCR independently of the target language.
+The launcher provisions missing explicitly requested Japanese tessdata_fast
+4.1.0 files in the local Roots model cache using pinned Git blob hashes;
+it reuses installed data when available and never overwrites custom
+Tesseract data or updates PLaMo/llama.cpp/CUDA. The preferred OCR backend is
+resident Tesseract C API, then Windows OCR using the selected recognition
+language, then the installed Tesseract executable via private memory pipes.
+The last option is slower and runs only on changed OCR tiles. No screenshot
+files are created. Existing Windows language availability is not assumed.
+FastText still checks recognized text; kana also identifies Japanese UI labels
+when a short string is not reliably identified by FastText.
+
+The optional green ROOTS OVERLAY OK marker is independent of translation and
+tests the actual click-through surface. Remove `--overlay-probe` for normal
+use. If needed, repeat with `--software-overlay` to compare WARP.
+The overlay restores topmost position without activating itself, uses an
+8-second maximum scene freshness lease, and still hides promptly on foreground
+or geometry invalidation. Stable translated elements survive minor position,
+style and OCR whitespace variation. No frame is drawn merely because the clock
+ticks.
+
+Read the new diagnostics for the game's PID:
+
+* `OCR backend ...` and recognizer language identify the active engine;
+  DLL load/missing export and initialization errors identify fallback reasons.
+* `overlay N live elements` is the number of verified candidate regions.
+* `translated on current screen` counts currently resolved replacements,
+  unlike the cumulative translated counter.
+* `overlay frame pid ... presented; replies ... painted ... alpha 1;
+  committed ... visible 1` means the compositor drew and successfully handed
+  a nonempty layered frame to Windows. Layout rejects, geometry rejects and
+  presentation errors are distinct. This is not proof a game/display actually
+  showed the frame; the marker tests that visually.
+* Marker visible but painted 0: inspect OCR language/translation and layout
+  counters. Marker absent even with a committed visible frame: investigate
+  Windows/game display ordering or presentation compatibility.
+
+No in-game injection or protected-surface bypass is performed. These changes
+still require live Windows verification.
