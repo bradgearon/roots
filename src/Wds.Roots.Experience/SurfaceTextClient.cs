@@ -13,6 +13,9 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly string target;
     private readonly string tokenPath;
     private readonly Task worker;
+    private CancellationTokenSource? inFlight;
+    private SurfaceTextPacket? inFlightRequest;
+    private long lastReport,requests,translated,unchanged,retries,stale;
     private Dictionary<ulong,SurfaceTextPacket>? incoming;
     private Dictionary<ulong,SurfaceTextPacket> scene=new();
     private readonly HashSet<ulong> completed=new();
@@ -34,6 +37,9 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             if(incoming==null)throw new InvalidDataException("Missing scene start.");
             lock(gate){
                 scene=incoming;incoming=null;
+                // Do not make the new window wait for the old window's LLM call.
+                if(inFlightRequest is { } old&&!scene.ContainsKey(old.Element))
+                    inFlight?.Cancel();
                 completed.RemoveWhere(id=>!scene.ContainsKey(id));
                 foreach(var id in retryAt.Keys.Where(id=>!scene.ContainsKey(id)).ToArray())retryAt.Remove(id);
             }
@@ -57,8 +63,9 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     {
         lock(gate){
             waiting=false;long now=Environment.TickCount64;
-            // Prefer the newest still-visible elements after a scroll/change.
-            foreach(var p in scene.Values.Reverse()){
+            // Complete already cached labels first, then fairly advance through
+            // stable visible IDs. New labels cannot starve older visible ones.
+            foreach(var p in scene.Values.OrderBy(p=>!cache.ContainsKey(p.Text)).ThenBy(p=>p.Element)){
                 if(completed.Contains(p.Element))continue;
                 waiting=true;
                 if(!retryAt.TryGetValue(p.Element,out long until)||until<=now)return p;
@@ -83,6 +90,12 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         }
         lock(gate){if(scene.ContainsKey(request.Element))completed.Add(request.Element);retryAt.Remove(request.Element);}
     }
+    private void Report(){
+        long now=Environment.TickCount64;
+        if(now-lastReport<5000)return;
+        lastReport=now;
+        lock(gate)Console.WriteLine($"Surface translation: {scene.Count} visible; {completed.Count} resolved; requests {requests}; translated {translated}; original {unchanged}; retries {retries}; stale {stale}.");
+    }
     private async Task RunAsync()
     {
         ClientWebSocket? ws=null;
@@ -96,9 +109,13 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                     continue;
                 }
                 if(!Live(request))continue;
+                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(24));
+                lock(gate){
+                    if(!scene.TryGetValue(request.Element,out var active)||active!=request)continue;
+                    inFlight=deadline;inFlightRequest=request;
+                }
                 try{
-                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(30));
                     var local=deadline.Token;
                     if(!cache.TryGetValue(request.Text,out var result)){
                         if(ws==null||ws.State!=WebSocketState.Open){
@@ -108,22 +125,38 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                             ws.Options.SetRequestHeader("X-SixStars-Token",secret);
                             await ws.ConnectAsync(new Uri("ws://127.0.0.1:8224/api/surface/v1/text"),local);
                         }
+                        ++requests;
                         await SurfaceWire.SendAsync(ws,SurfaceWire.EncodeText(request),local);
                         var bytes=await SurfaceWire.ReceiveAsync(ws,local)??throw new IOException("Text socket ended.");
                         var response=SurfaceWire.DecodeText(bytes);
-                        if(response.Kind is not (SurfaceWire.Translated or SurfaceWire.Original)||
+                        if(response.Kind is not (SurfaceWire.Translated or SurfaceWire.Original or SurfaceWire.Retry)||
                            (response with {Kind=request.Kind,Text=request.Text})!=request)
                             throw new InvalidDataException("Text element reply does not match its request.");
                         result=(response.Kind,response.Text);
+                        if(result.Kind==SurfaceWire.Retry){
+                            ++retries;
+                            lock(gate){if(scene.ContainsKey(request.Element))retryAt[request.Element]=Environment.TickCount64+5000;}
+                            Report();continue;
+                        }
                         if(cache.Count>=512)cache.Clear();
                         cache[request.Text]=result;
                     }
-                    await DeliverAsync(request,result,local);
+                    if(Live(request)){
+                        await DeliverAsync(request,result,local);
+                        if(result.Kind==SurfaceWire.Translated)++translated;else ++unchanged;
+                    }else ++stale;
+                    Report();
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                  catch(Exception){
                     ws?.Abort();ws?.Dispose();ws=null;
-                    lock(gate){if(scene.ContainsKey(request.Element))retryAt[request.Element]=Environment.TickCount64+2500;}
-                    await Task.Delay(250,ct);
+                    if(Live(request)){
+                        ++retries;
+                        lock(gate){if(scene.ContainsKey(request.Element))retryAt[request.Element]=Environment.TickCount64+2500;}
+                        await Task.Delay(250,ct);
+                    }else ++stale;
+                    Report();
+                }finally{
+                    lock(gate){inFlight=null;inFlightRequest=null;}
                 }
             }
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
