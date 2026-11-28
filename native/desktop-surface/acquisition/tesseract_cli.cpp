@@ -39,6 +39,8 @@ std::wstring wide(std::string_view s){
 }
 bool cjk(wchar_t c){return (c>=0x3000&&c<=0x9fff)||(c>=0xac00&&c<=0xd7af);}
 bool parseTsv(std::string_view text,int w,int h,std::vector<SurfaceText>& rows){
+    if(text.starts_with("\xef\xbb\xbf"))text.remove_prefix(3);
+    if(!text.starts_with("level\tpage_num\tblock_num\tpar_num\tline_num\t"))return false;
     using Key=std::tuple<int,int,int,int>;
     std::map<Key,SurfaceText> lines;
     size_t position=0;
@@ -126,22 +128,28 @@ bool tesseractCli(const std::filesystem::path& executable,const std::filesystem:
     std::thread writer,reader;
     try{
         writer=std::thread([&]{
+            try{
             std::string header="P5\n"+std::to_string(w)+" "+std::to_string(h)+"\n255\n";
             bool ok=writeAll(inWrite.value,header.data(),header.size());
             for(int y=0;y<h&&ok;++y)ok=writeAll(inWrite.value,gray+size_t(y)*stride,size_t(w));
             if(!ok)failed=true;
+            }catch(...){failed=true;TerminateProcess(process.value,1);}
             inWrite.close(); // EOF
         });
         reader=std::thread([&]{
+            try{
             char buffer[8192];DWORD got=0;
             while(ReadFile(outRead.value,buffer,sizeof(buffer),&got,nullptr)&&got){
                 if(tsv.size()+got>2*1024*1024){failed=true;TerminateProcess(process.value,1);break;}
                 tsv.append(buffer,got);
             }
+            }catch(...){failed=true;TerminateProcess(process.value,1);}
         });
     }catch(...){failed=true;TerminateProcess(process.value,1);}
     if(WaitForSingleObject(process.value,8000)!=WAIT_OBJECT_0){
         failed=true;TerminateProcess(process.value,1);WaitForSingleObject(process.value,1000);
+        if(writer.joinable())CancelSynchronousIo(writer.native_handle());
+        if(reader.joinable())CancelSynchronousIo(reader.native_handle());
     }
     if(writer.joinable())writer.join();
     if(reader.joinable())reader.join();
