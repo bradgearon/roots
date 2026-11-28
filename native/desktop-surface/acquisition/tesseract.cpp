@@ -1,5 +1,6 @@
 #include "tesseract.h"
 #include "ocr_language.h"
+#include "tesseract_cli.h"
 #include <iostream>
 #include <algorithm>
 #include <cstring>
@@ -41,6 +42,8 @@ std::wstring wide(const char* value) {
 struct TesseractOcr::Impl {
     HMODULE library{};
     void* api{};
+    fs::path cli,cliData;
+    std::wstring cliLanguage;
     using Create=void* (__cdecl*)();
     using Delete=void (__cdecl*)(void*);
     using Init=int (__cdecl*)(void*,const char*,const char*);
@@ -120,6 +123,8 @@ struct TesseractOcr::Impl {
             if(!complete(dataDir)){
                 std::cerr<<"Surface: Tesseract missing OCR data for "<<language<<"\n";return;
             }
+            auto executable=dir/L"tesseract.exe";
+            if(fs::is_regular_file(executable)){cli=executable;cliData=dataDir;cliLanguage=requested;}
             auto data=utf8(dataDir.wstring());
             if(data.empty())return;
             if(data.back()!='/'&&data.back()!='\\')data+='/';
@@ -154,6 +159,7 @@ struct TesseractOcr::Impl {
                 }else std::cerr<<"Surface: Tesseract DLL is missing required v5 exports\n";
                 close();
             }
+            if(!cli.empty())std::cerr<<"Surface: Tesseract executable compatibility path available\n";
         }catch(...){std::cerr<<"Surface: Tesseract initialization exception\n";close();}
     }
     bool recognize(const uint8_t* pixels,int w,int h,int stride,std::vector<SurfaceText>& rows){
@@ -182,7 +188,12 @@ struct TesseractOcr::Impl {
 };
 TesseractOcr::TesseractOcr():impl(std::make_unique<Impl>()){}
 TesseractOcr::~TesseractOcr()=default;
-bool TesseractOcr::available()const noexcept{return impl&&impl->api;}
+bool TesseractOcr::available()const noexcept{return nativeAvailable()||cliAvailable();}
+bool TesseractOcr::nativeAvailable()const noexcept{return impl&&impl->api;}
+bool TesseractOcr::cliAvailable()const noexcept{return impl&&!impl->cli.empty();}
+bool TesseractOcr::recognizeCli(const uint8_t* pixels,int width,int height,int stride,std::vector<SurfaceText>& rows){
+    return cliAvailable()&&tesseractCli(impl->cli,impl->cliData,impl->cliLanguage,pixels,width,height,stride,rows);
+}
 bool TesseractOcr::recognize(const uint8_t* pixels,int width,int height,int stride,std::vector<SurfaceText>& rows){
     return impl->recognize(pixels,width,height,stride,rows);
 }
