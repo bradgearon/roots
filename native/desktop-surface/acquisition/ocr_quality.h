@@ -60,7 +60,7 @@ inline bool translationCandidate(std::wstring_view text,float confidence,bool op
     auto e=textEvidence(text);
     if(!e.letters||e.symbols>e.letters||e.longestRepeat>=7)return false;
     if(!optical)return true;
-    if(e.cjk)return confidence<0||confidence>=(e.letters==1?60.f:45.f);
+    if(e.cjk)return confidence<0||confidence>=(e.letters==1?65.f:e.cjk*2<e.letters?65.f:52.f);
     if(e.letters<=1)return false; // isolated Latin glyph/button icon
     if(e.symbols+e.punctuation>e.letters&&e.letters<5)return false;
     return confidence<0||confidence>=(e.letters<=3?78.f:65.f);
@@ -106,6 +106,6 @@ inline bool sameSignature(const RegionSignature& a,const RegionSignature& b){
         const auto delta=unsigned(std::abs(int(a.cells[i])-int(b.cells[i])));
         distance+=delta;changed+=delta>48;
     }
-    return distance<=128*15&&changed<=12;
+    return distance<=128*11&&changed<=9;
 }
 }
