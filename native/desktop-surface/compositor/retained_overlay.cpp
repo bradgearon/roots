@@ -106,7 +106,7 @@ class Graphics {
         for(int attempt=0;attempt<8;++attempt){
             ComPtr<IDWriteTextFormat> format;
             if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"", &format)))return nullptr;
+                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"en-us", &format)))return nullptr;
             format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             ComPtr<IDWriteTextLayout> result;
