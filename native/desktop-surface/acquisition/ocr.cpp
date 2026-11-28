@@ -297,6 +297,7 @@ struct OcrLane::Impl {
     }
     void mergeLine(std::vector<SurfaceText>& output,SurfaceText row,bool detail,
                    std::vector<RECT> const& masks){
+        row.optical=true;
         if(!accept(row)){++filtered;return;}
         if(std::any_of(masks.begin(),masks.end(),[&](const RECT& m){return overlaps(m,row.bounds);}))return;
         for(auto& prior:output){
