@@ -12,6 +12,10 @@ public:
     TesseractOcr(const TesseractOcr&)=delete;
     TesseractOcr& operator=(const TesseractOcr&)=delete;
     bool available() const noexcept;
+    bool nativeAvailable() const noexcept;
+    bool cliAvailable() const noexcept;
+    bool recognizeCli(const uint8_t* pixels,int width,int height,int stride,
+                      std::vector<SurfaceText>& rows);
     bool recognize(const uint8_t* pixels,int width,int height,int stride,
                    std::vector<SurfaceText>& rows);
 private:
