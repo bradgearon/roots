@@ -577,7 +577,8 @@ int wmain(int argc,wchar_t** argv) {
                !IntersectRect(&clip,&box,&windowBounds)||!EqualRect(&clip,&box))continue;
             if(box.left< -32768||box.top< -32768||box.left>32768||box.top>32768||
                box.right-box.left>8192||box.bottom-box.top>8192||hex(row.text).empty())continue;
-            OverlayElement e{0,box,row.style.font16,row.style.foreground,row.style.background,row.text};
+            const LONG fitRight=std::clamp<LONG>(row.style.fitRight,box.right,windowBounds.right);
+            OverlayElement e{0,box,row.style.font16,row.style.foreground,row.style.background,row.text,fitRight};
             auto nearColor=[](uint32_t a,uint32_t b){
                 for(unsigned shift:{0u,8u,16u})
                     if(std::abs(int((a>>shift)&255u)-int((b>>shift)&255u))>12)return false;
@@ -608,7 +609,8 @@ int wmain(int argc,wchar_t** argv) {
                 if(std::abs(int(best->font16)-int(e.font16))<=16&&
                    nearColor(best->foreground,e.foreground)&&nearColor(best->background,e.background)&&
                    std::abs(best->bounds.left-e.bounds.left)<=2&&std::abs(best->bounds.top-e.bounds.top)<=2&&
-                   std::abs(best->bounds.right-e.bounds.right)<=2&&std::abs(best->bounds.bottom-e.bounds.bottom)<=2)e=*best;
+                   std::abs(best->bounds.right-e.bounds.right)<=2&&std::abs(best->bounds.bottom-e.bounds.bottom)<=2&&
+                   std::abs(best->layoutRight-e.layoutRight)<=2)e=*best;
             }
             if(!e.id)e.id=++nextElement;
             reused.insert(e.id);scene.elements.push_back(std::move(e));
@@ -741,6 +743,7 @@ int wmain(int argc,wchar_t** argv) {
                     if(row.style.valid){
                         row.style.inkLeft+=captureDesktop.left;row.style.inkRight+=captureDesktop.left;
                         row.style.inkTop+=captureDesktop.top;row.style.inkBottom+=captureDesktop.top;
+                        row.style.fitRight+=captureDesktop.left;
                         renderRows.push_back(std::move(row));
                     }
                 }
