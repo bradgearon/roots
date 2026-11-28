@@ -1,4 +1,6 @@
 #include "tesseract.h"
+#include "ocr_language.h"
+#include <iostream>
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
@@ -57,7 +59,9 @@ struct TesseractOcr::Impl {
     SetMode mode{},resolution{};SetImage image{};SetVariable variable{};Recognize run{};
     Iterator iterator{};IteratorNext next{};Text text{};DeleteText deleteText{};Page page{};Box box{};
     template<class T> bool symbol(T& fn,const char* name) {
-        fn=reinterpret_cast<T>(GetProcAddress(library,name));return fn!=nullptr;
+        fn=reinterpret_cast<T>(GetProcAddress(library,name));
+        if(!fn)std::cerr<<"Surface: Tesseract missing C API "<<name<<"\n";
+        return fn!=nullptr;
     }
     bool bind() {
         return symbol(create,"TessBaseAPICreate")&&symbol(destroy,"TessBaseAPIDelete")&&
@@ -84,12 +88,41 @@ struct TesseractOcr::Impl {
                 if(programFiles.empty())return;
                 dir=fs::path(programFiles)/L"Tesseract-OCR";
             }
-            if(!dir.is_absolute()||!fs::is_directory(dir))return;
-            const auto data=utf8((dir/L"tessdata").wstring());
-            if(data.empty()||!fs::is_directory(dir/L"tessdata"))return;
-            auto language=utf8(environment(L"ROOTS_OCR_LANG"));
-            if(language.empty())language="eng";
+            if(!dir.is_absolute()||!fs::is_directory(dir)){std::cerr<<"Surface: Tesseract installation directory unavailable\n";return;}
+            auto requested=roots::surface::ocrLanguages();
+            if(requested.empty())requested=L"eng";
+            auto language=utf8(requested);
             if(language.size()>96||language.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+")!=std::string::npos)return;
+            auto complete=[&](const fs::path& dataDir){
+                if(!fs::is_directory(dataDir))return false;
+                size_t start=0;
+                while(start<requested.size()){
+                    size_t end=requested.find(L'+',start);
+                    auto lang=requested.substr(start,end==std::wstring::npos?end:end-start);
+                    if(lang.empty()||!fs::is_regular_file(dataDir/(lang+L".traineddata")))return false;
+                    if(end==std::wstring::npos)return true;
+                    start=end+1;
+                }
+                return false;
+            };
+            fs::path dataDir=dir/L"tessdata";
+            const auto customData=environment(L"ROOTS_TESSDATA_DIR");
+            if(!customData.empty()){
+                dataDir=customData;
+                if(!dataDir.is_absolute())return;
+            }else if(!complete(dataDir)){
+                auto local=environment(L"LOCALAPPDATA");
+                if(!local.empty()){
+                    auto cached=fs::path(local)/L"Roots"/L"models"/L"tessdata";
+                    if(complete(cached))dataDir=std::move(cached);
+                }
+            }
+            if(!complete(dataDir)){
+                std::cerr<<"Surface: Tesseract missing OCR data for "<<language<<"\n";return;
+            }
+            auto data=utf8(dataDir.wstring());
+            if(data.empty())return;
+            if(data.back()!='/'&&data.back()!='\\')data+='/';
             std::vector<fs::path> candidates;
             for(const auto& entry:fs::directory_iterator(dir)){
                 if(!entry.is_regular_file())continue;
@@ -99,23 +132,29 @@ struct TesseractOcr::Impl {
                     candidates.push_back(entry.path());
             }
             std::sort(candidates.begin(),candidates.end());
+            if(candidates.empty())std::cerr<<"Surface: Tesseract no candidate C API DLL\n";
             for(const auto& candidate:candidates){
                 // Never search the working directory or load an arbitrary DLL
                 // named in captured text. Only the explicitly configured/installed directory.
                 library=LoadLibraryExW(candidate.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                if(!library)continue;
+                if(!library){
+                    std::cerr<<"Surface: Tesseract DLL load failed Win32="<<GetLastError()<<"\n";continue;
+                }
                 if(bind()&&version()&&std::strncmp(version(),"5.",2)==0){
                     api=create();
-                    if(api&&init(api,data.c_str(),language.c_str())==0){
+                    int result=api?init(api,data.c_str(),language.c_str()):-1;
+                    if(api&&result==0){
                         mode(api,11); // sparse text, suitable for UI/screens
                         variable(api,"tessedit_write_images","0");
                         variable(api,"debug_file","NUL");
+                        std::cerr<<"Surface: Tesseract "<<version()<<" initialized language "<<language<<"\n";
                         return;
                     }
-                }
+                    std::cerr<<"Surface: Tesseract initialization failed code="<<result<<" language="<<language<<"\n";
+                }else std::cerr<<"Surface: Tesseract DLL is missing required v5 exports\n";
                 close();
             }
-        }catch(...){close();}
+        }catch(...){std::cerr<<"Surface: Tesseract initialization exception\n";close();}
     }
     bool recognize(const uint8_t* pixels,int w,int h,int stride,std::vector<SurfaceText>& rows){
         if(!api||!pixels||w<=0||h<=0||stride<w)return false;
