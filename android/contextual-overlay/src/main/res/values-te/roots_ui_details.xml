@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"సేకరణ సమ్మతి మరియు Android సేవ"</string>
+    <string name="roots_ui_diagnostics_detail">"స్కాన్ మరియు రవాణా స్థితి"</string>
+    <string name="roots_ui_storage_detail">"స్థానిక పరిశీలనలు, శాఖలు మరియు సేకరణ"</string>
+    <string name="roots_ui_models_detail">"పరికరంలోని మోడల్, త్వరణం మరియు పరీక్షలు"</string>
+    <string name="roots_ui_desktop_detail">"డెస్క్‌టాప్‌ను జత చేసి తెలిసిన నెట్‌వర్క్‌లను గుర్తుంచుకోండి"</string>
+    <string name="roots_ui_appearance_detail">"మీ X థీమ్‌కు సరిపోల్చండి"</string>
+    <string name="roots_ui_intelligence_detail">"సాధారణ తార్కికత · ఫోన్ లేదా జతచేసిన డెస్క్‌టాప్"</string>
+    <string name="roots_ui_flow_detail">"పరిశీలించిన మోడల్ అంశాలు · ఐచ్ఛిక డెన్స్ ఇన్‌ఫరెన్స్ ప్రొఫైలింగ్"</string>
+    <string name="roots_ui_function_detail">"ప్రత్యేక ఆపరేషన్ ప్రతిపాదనలు"</string>
+    <string name="roots_ui_connection_detail">"ఈ పరికరం మరియు ఎంచుకున్న పియర్‌లను తనిఖీ చేయండి."</string>
+    <string name="roots_ui_tree_sub">"స్థానిక పరిశీలనలు మరియు శాఖలు"</string>
+    <string name="roots_ui_mesh_sub">"జ్ఞానాన్ని పంచుకోండి · సమీప పియర్‌ల నుండి స్వీకరించండి"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth ద్వారా స్వయంచాలక జ్ఞాన మార్పిడి"</string>
+    <string name="roots_ui_network_sub">"బాహ్య Mesh · భాగస్వామ్య మెదడు"</string>
+    <string name="roots_ui_external_sub">"భాగస్వామ్య మెదడు · ప్రజా ప్రచురణలు"</string>
+    <string name="roots_ui_poetic_sub">"Forge ల్యాబ్ · రెండు స్థానిక ఇన్‌ఫరెన్స్ అభ్యర్థనలు"</string>
+    <string name="roots_ui_history_sub">"ప్రత్యక్షం · ఈ ఫోన్ నుండి వాస్తవ అభ్యర్థనలు"</string>
+    <string name="roots_ui_desktop_key_help">"కీ మరియు TLS సర్టిఫికెట్ వేలిముద్రను కలిపి కాపీ చేయడానికి డెస్క్‌టాప్‌లో get-key.cmd నడపండి. కింద ఒక్కసారి పేస్ట్ చేయండి."</string>
+    <string name="roots_ui_desktop_test_help">"స్థిర నమూనాతో డెస్క్‌టాప్‌ను మాత్రమే పరీక్షిస్తుంది. ఎప్పుడూ ఫోన్‌కు మారదు."</string>
+    <string name="roots_ui_mesh_listening_help">"కనెక్షన్ల కోసం వేచి ఉండటం మీ వృక్షాన్ని అనుసంధానిత పియర్‌లతో పంచుతుంది."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axonలను కనుగొని జత చేస్తుంది. స్వీకరణ అత్యుత్తమ అందుబాటు రవాణాను స్వయంచాలకంగా ఉపయోగిస్తుంది."</string>
+    <string name="roots_ui_mesh_test_help">"ఎంచుకున్న మోడల్‌తో విశ్లేషణ ప్రారంభించడానికి పరీక్ష నడపండి."</string>
+</resources>

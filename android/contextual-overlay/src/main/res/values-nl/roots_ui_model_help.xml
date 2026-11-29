@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"De standaard ARM64-build heeft voor ARM geoptimaliseerde CPU-kernels ingeschakeld. Gebruik hetzelfde voorbeeld twee of drie keer per instelling, laat de eerste modellading buiten beschouwing en controleer de uitvoer. GPU is optioneel omdat drivercompatibiliteit en snelheid variëren."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M selecteert een begrensde bewerking en stelt argumenten voor. Het voert geen tools uit, wijzigt de boom niet en stelt geen feiten vast. Hier ingevoerde tekst wordt op dit apparaat verwerkt; de CPU wordt onafhankelijk van de GPU-instelling voor vertaling gebruikt."</string>
+    <string name="roots_ui_mesh_serve_help">"Begin eenmaal met luisteren om automatisch op de achtergrond en na herstarts te dienen. Stoppen met luisteren schakelt delen uit; opgeslagen uitnodigingen blijven geldig."</string>
+</resources>

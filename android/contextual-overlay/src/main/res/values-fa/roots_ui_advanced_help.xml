@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"هوشمندی رایانه از Internal Mesh خصوصی استفاده می‌کند، نه Axonهای عمومی. بیرون از خانه launch-intelligence-remote.cmd یا برای LAN، launch-intelligence.cmd را اجرا کنید؛ با get-intelligence-key.cmd جفت کنید. با فعال‌سازی، درخواست‌های هوشمندی عمومی، گزارش‌های عیب‌یابی Mesh و یادداشت‌های مرجع Axon تأییدشده به رایانهٔ جفت‌شده ارسال می‌شوند. Poetic Movement و پروفایل‌گیری جریان عناصر روی گوشی ادامه دارند."</string>
+    <string name="roots_ui_flow_help">"انرژی نسبی فعال‌سازی را در گروه‌های ۳۲ کانالهٔ FFN، خروجی توجه و باقیمانده، طی یک سطر prefill و حداکثر هشت سطر decode اندازه می‌گیرد. مقادیر پایه خصوصی و مختص مدل دقیق و وظیفه‌اند. استنتاج متراکم کامل حفظ می‌شود. پروفایل‌گیری ممکن است تولید را کند کند."</string>
+    <string name="roots_ui_mesh_receive_help">"دریافت، Axonهای ذخیره‌شده از جمله همتایان نزدیکی که خودکار متصل شده‌اند را همگام می‌کند. Wi-Fi برای انتقال حجیم ترجیح دارد؛ Bluetooth جایگزین آفلاین است. فقط برای همتای اضافی LAN خصوصی دعوت وارد کنید."</string>
+</resources>

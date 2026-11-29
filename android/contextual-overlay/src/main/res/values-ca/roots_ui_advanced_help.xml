@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"La intel·ligència a l\'ordinador utilitza la Internal Mesh privada, no els Axon públics. Executa launch-intelligence-remote.cmd fora de casa o launch-intelligence.cmd per a LAN; vincula amb get-intelligence-key.cmd. Si està activada, les peticions d\'intel·ligència general, els informes de diagnòstic de Mesh i les notes de referència Axon aprovades s\'envien a l\'ordinador vinculat. Poetic Movement i el perfilatge del flux d\'elements continuen al telèfon."</string>
+    <string name="roots_ui_flow_help">"Mesura l\'energia relativa d\'activació en grups de 32 canals FFN, sortida d\'atenció i residual durant una fila prefill i fins a vuit files decode. Les línies base són privades, per model i tasca exactes. Es conserva tota la inferència densa. El perfilatge pot alentir la generació."</string>
+    <string name="roots_ui_mesh_receive_help">"La recepció sincronitza els Axon desats, inclosos els iguals propers vinculats automàticament. Es prefereix Wi-Fi per a transferències grans; Bluetooth és l\'alternativa fora de línia. Introdueix una invitació només per a un igual LAN privat addicional."</string>
+</resources>

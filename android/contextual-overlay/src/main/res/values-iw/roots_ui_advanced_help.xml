@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"בינה במחשב משתמשת ב-Internal Mesh הפרטית ולא ב-Axon ציבוריים. מחוץ לבית הפעילו launch-intelligence-remote.cmd או ל-LAN הפעילו launch-intelligence.cmd; בצעו צימוד דרך get-intelligence-key.cmd. כשהאפשרות מופעלת, בקשות בינה כללית, דוחות אבחון Mesh והערות ייחוס Axon מאושרות נשלחות למחשב המצומד. Poetic Movement ופרופיילינג של זרימת רכיבים נשארים בטלפון."</string>
+    <string name="roots_ui_flow_help">"מודד אנרגיית אקטיבציה יחסית בקבוצות של 32 ערוצים של FFN, פלט קשב ושארית בשורת prefill אחת ועד שמונה שורות decode. קווי הבסיס פרטיים לפי המודל המדויק והמשימה. ההסקה הצפופה המלאה נשמרת. הפרופיילינג עלול להאט את היצירה."</string>
+    <string name="roots_ui_mesh_receive_help">"הקבלה מסנכרנת Axon שמורים, כולל עמיתים קרובים שנקשרו אוטומטית. Wi-Fi מועדף להעברה בכמות גדולה; Bluetooth הוא חלופה במצב לא מקוון. הזינו הזמנה רק עבור עמית LAN פרטי נוסף."</string>
+</resources>

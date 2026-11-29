@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"સંગ્રહ માટે સંમતિ અને Android સેવા"</string>
+    <string name="roots_ui_diagnostics_detail">"સ્કેન અને ટ્રાન્સપોર્ટની સ્થિતિ"</string>
+    <string name="roots_ui_storage_detail">"સ્થાનિક અવલોકનો, શાખાઓ અને સંગ્રહ"</string>
+    <string name="roots_ui_models_detail">"ઉપકરણ પરનું મોડેલ, પ્રવેગ અને પરીક્ષણો"</string>
+    <string name="roots_ui_desktop_detail">"ડેસ્કટોપ જોડો અને પરિચિત નેટવર્ક યાદ રાખો"</string>
+    <string name="roots_ui_appearance_detail">"તમારી X થીમ સાથે મેળવો"</string>
+    <string name="roots_ui_intelligence_detail">"સામાન્ય તર્ક · ફોન અથવા જોડાયેલ ડેસ્કટોપ"</string>
+    <string name="roots_ui_flow_detail">"અવલોકિત મોડેલ તત્વો · વૈકલ્પિક ડેન્સ ઇન્ફરન્સ પ્રોફાઇલિંગ"</string>
+    <string name="roots_ui_function_detail">"વિશિષ્ટ કામગીરીના પ્રસ્તાવો"</string>
+    <string name="roots_ui_connection_detail">"આ ઉપકરણ અને પસંદ કરેલા પિયર તપાસો."</string>
+    <string name="roots_ui_tree_sub">"સ્થાનિક અવલોકનો અને શાખાઓ"</string>
+    <string name="roots_ui_mesh_sub">"જ્ઞાન શેર કરો · નજીકના પિયર પાસેથી મેળવો"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth દ્વારા સ્વચાલિત જ્ઞાન વિનિમય"</string>
+    <string name="roots_ui_network_sub">"બાહ્ય Mesh · સહિયારું મગજ"</string>
+    <string name="roots_ui_external_sub">"સહિયારું મગજ · જાહેર પ્રકાશનો"</string>
+    <string name="roots_ui_poetic_sub">"Forge લેબ · બે સ્થાનિક ઇન્ફરન્સ વિનંતીઓ"</string>
+    <string name="roots_ui_history_sub">"લાઇવ · આ ફોનની વાસ્તવિક વિનંતીઓ"</string>
+    <string name="roots_ui_desktop_key_help">"કી અને TLS પ્રમાણપત્રની ફિંગરપ્રિન્ટ સાથે કૉપી કરવા ડેસ્કટોપ પર get-key.cmd ચલાવો. નીચે એક વાર પેસ્ટ કરો."</string>
+    <string name="roots_ui_desktop_test_help">"નિશ્ચિત નમૂનાથી માત્ર ડેસ્કટોપની તપાસ કરે છે. ફોન પર ક્યારેય પાછું ફરતું નથી."</string>
+    <string name="roots_ui_mesh_listening_help">"સાંભળવાનું ચાલુ હોય ત્યારે જોડાયેલા પિયર સાથે તમારું વૃક્ષ શેર થાય છે."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon શોધે છે અને જોડે છે. પ્રાપ્ત કરતી વખતે શ્રેષ્ઠ ઉપલબ્ધ ટ્રાન્સપોર્ટ આપમેળે વપરાય છે."</string>
+    <string name="roots_ui_mesh_test_help">"પસંદ કરેલા મોડેલથી વિશ્લેષણ સક્ષમ કરવા પરીક્ષણ ચલાવો."</string>
+</resources>

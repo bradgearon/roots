@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"الموافقة على الالتقاط وخدمة Android"</string>
+    <string name="roots_ui_diagnostics_detail">"حالة الفحص والاتصال"</string>
+    <string name="roots_ui_storage_detail">"الملاحظات المحلية والفروع والالتقاط"</string>
+    <string name="roots_ui_models_detail">"النموذج على الجهاز والتسريع والاختبارات"</string>
+    <string name="roots_ui_desktop_detail">"إقران الحاسوب وتذكّر الشبكات المألوفة"</string>
+    <string name="roots_ui_appearance_detail">"مطابقة مظهر X"</string>
+    <string name="roots_ui_intelligence_detail">"الاستدلال العام · الهاتف أو الحاسوب المقترن"</string>
+    <string name="roots_ui_flow_detail">"عناصر النموذج المرصودة · تحليل اختياري للاستدلال الكثيف"</string>
+    <string name="roots_ui_function_detail">"اقتراحات العمليات المتخصصة"</string>
+    <string name="roots_ui_connection_detail">"افحص هذا الجهاز والأجهزة النظيرة المحددة."</string>
+    <string name="roots_ui_tree_sub">"الملاحظات المحلية والفروع"</string>
+    <string name="roots_ui_mesh_sub">"شارك المعرفة · استقبلها من الأجهزة القريبة"</string>
+    <string name="roots_ui_encounter_sub">"تبادل المعرفة تلقائيًا عبر Bluetooth"</string>
+    <string name="roots_ui_network_sub">"الشبكة الخارجية · العقل المشترك"</string>
+    <string name="roots_ui_external_sub">"العقل المشترك · المنشورات العامة"</string>
+    <string name="roots_ui_poetic_sub">"مختبر Forge · طلبا استدلال محليان"</string>
+    <string name="roots_ui_history_sub">"مباشر · الطلبات الفعلية من هذا الهاتف"</string>
+    <string name="roots_ui_desktop_key_help">"شغّل get-key.cmd على الحاسوب لنسخ المفتاح وبصمة شهادة TLS معًا. ألصقهما مرة واحدة أدناه."</string>
+    <string name="roots_ui_desktop_test_help">"يختبر الحاسوب فقط بعينة ثابتة، ولا يعود إلى الهاتف أبدًا."</string>
+    <string name="roots_ui_mesh_listening_help">"يؤدي الاستماع إلى مشاركة شجرتك مع الأجهزة المتصلة."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"يكتشف Bluetooth روابط Axon ويربطها. يستخدم الاستقبال أفضل وسيلة نقل متاحة تلقائيًا."</string>
+    <string name="roots_ui_mesh_test_help">"أجرِ اختبارًا لتمكين التحليل باستخدام النموذج المحدد."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Kernel za CPU zilizoboreshwa kwa ARM zimewezeshwa katika toleo la kawaida la ARM64. Tumia sampuli ileile mara mbili au tatu kwa kila mpangilio, usihesabu upakiaji wa kwanza wa modeli na kagua matokeo. GPU ni ya hiari kwa sababu uoanifu wa viendeshi na kasi hutofautiana."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M huchagua operesheni yenye mipaka na kupendekeza hoja. Haitekelezi zana, haibadilishi mti, wala haithibitishi ukweli. Maandishi yaliyoingizwa hapa huchakatwa kwenye kifaa hiki; CPU hutumiwa bila kutegemea mpangilio wa GPU wa tafsiri."</string>
+    <string name="roots_ui_mesh_serve_help">"Anza kusikiliza miunganisho mara moja ili kutoa huduma kiotomatiki chinichini na baada ya kuwasha upya. Kusimamisha kusikiliza huzima ushiriki; mialiko iliyohifadhiwa hubaki halali."</string>
+</resources>

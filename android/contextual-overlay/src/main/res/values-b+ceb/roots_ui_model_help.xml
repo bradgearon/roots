@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Ang standard ARM64 build adunay mga CPU kernel nga gi-optimize alang sa ARM. Gamita ang samang sample duha o tulo ka beses matag setting; ayaw iapil ang unang model load ug susiha ang output. Opsyonal ang GPU tungod kay lainlain ang driver compatibility ug katulin."</string>
+    <string name="roots_ui_function_help">"Ang FunctionGemma 270M mopili og limitadong operasyon ug mosugyot og mga argumento. Dili kini mopadagan og mga tool, mag-usab sa Kahoy, o magtukod og mga kamatuoran. Ang teksto dinhi giproseso sa device; gigamit ang CPU nga independente sa GPU setting sa paghubad."</string>
+    <string name="roots_ui_mesh_serve_help">"Sugdi ang pagpaminaw kausa aron awtomatikong moserbisyo sa background ug human sa restart. Ang paghunong sa pagpaminaw mopalong sa pagpaambit; balido gihapon ang gitipig nga mga imbitasyon."</string>
+</resources>

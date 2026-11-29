@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Kernel CPU yang dioptimumkan untuk ARM didayakan dalam binaan ARM64 standard. Gunakan sampel yang sama dua atau tiga kali bagi setiap tetapan, kecualikan pemuatan model pertama dan semak output. GPU pilihan kerana keserasian pemacu dan kelajuan berbeza-beza."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M memilih operasi terhad dan mencadangkan argumen. Ia tidak melaksanakan alat, mengubah Pohon atau menetapkan fakta. Teks yang dimasukkan di sini diproses pada peranti ini; CPU digunakan secara bebas daripada tetapan GPU terjemahan."</string>
+    <string name="roots_ui_mesh_serve_help">"Mula mendengar sekali untuk memberikan perkhidmatan secara automatik di latar belakang dan selepas mula semula. Berhenti mendengar mematikan perkongsian; jemputan tersimpan kekal sah."</string>
+</resources>

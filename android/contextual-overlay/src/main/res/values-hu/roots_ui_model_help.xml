@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"A szabványos ARM64 build ARM-ra optimalizált CPU-kerneleket engedélyez. Beállításonként kétszer vagy háromszor használja ugyanazt a mintát, az első modellbetöltést ne számítsa bele, és ellenőrizze a kimenetet. A GPU opcionális, mivel az illesztőprogram-kompatibilitás és a sebesség változó."</string>
+    <string name="roots_ui_function_help">"A FunctionGemma 270M korlátozott műveletet választ és argumentumokat javasol. Nem futtat eszközöket, nem módosítja a fát és nem állapít meg tényeket. Az itt bevitt szöveg ezen az eszközön kerül feldolgozásra; a CPU használata független a fordítás GPU-beállításától."</string>
+    <string name="roots_ui_mesh_serve_help">"Egyszer indítsa el a kapcsolatok figyelését az automatikus háttérszolgáltatáshoz és újraindítás után. A figyelés leállítása kikapcsolja a megosztást; a mentett meghívók érvényesek maradnak."</string>
+</resources>

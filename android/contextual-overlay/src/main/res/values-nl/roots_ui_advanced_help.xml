@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Desktopintelligentie gebruikt het private Internal Mesh, niet openbare Axons. Voer buitenshuis launch-intelligence-remote.cmd uit of launch-intelligence.cmd voor LAN; koppel via get-intelligence-key.cmd. Na inschakeling worden algemene intelligentieverzoeken, Mesh-diagnoserapporten en goedgekeurde Axon-referentienotities naar de gekoppelde pc gestuurd. Poetic Movement en elementstroomprofilering blijven op de telefoon."</string>
+    <string name="roots_ui_flow_help">"Meet relatieve activatie-energie in groepen van 32 kanalen voor FFN, attention-output en residual tijdens één prefill-rij en maximaal acht decode-rijen. Baselines zijn privé per exact model en taak. Volledige dichte inferentie blijft behouden. Profilering kan generatie vertragen."</string>
+    <string name="roots_ui_mesh_receive_help">"Ontvangen synchroniseert opgeslagen Axons, inclusief automatisch gekoppelde nabije peers. Wi-Fi heeft de voorkeur voor bulkoverdracht; Bluetooth is de offline terugvaloptie. Voer alleen voor een extra private LAN-peer een uitnodiging in."</string>
+</resources>

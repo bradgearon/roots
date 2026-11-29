@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots donne la priorité aux publications lisibles en fonction de la direction de défilement mesurée et de la latence apprise du moteur. Les noms passent après les corps de publication exploitables ; à l\'arrêt, le contenu récemment vu est traité à moindre priorité. Une seule requête fournisseur est en cours afin de pouvoir réordonner le travail en attente au lieu de l\'accumuler dans une file FIFO. Les requêtes manuelles prennent le prochain créneau libre."</string>
+    <string name="roots_ui_overlay_help">"Le mode automatique superpose la traduction au texte original de la publication en laissant passer les interactions tactiles, sans ajouter de carte en dessous. Les commandes de déploiement ouvrent les traductions tronquées. Les mentions J\'aime, médias et actions restent accessibles. Les traductions longues sont raccourcies pour tenir dans la zone d\'origine. Le mode manuel conserve les commandes ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B est le modèle par défaut. Les modèles du téléphone sont chargés à la demande, libèrent le contexte inactif après 30 secondes et déchargent leurs poids après deux minutes. La traduction reste indépendante."</string>
+</resources>

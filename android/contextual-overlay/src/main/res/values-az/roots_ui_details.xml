@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Qeyd etməyə razılıq və Android xidməti"</string>
+    <string name="roots_ui_diagnostics_detail">"Skan və ötürmə vəziyyəti"</string>
+    <string name="roots_ui_storage_detail">"Yerli müşahidələr, budaqlar və qeyd"</string>
+    <string name="roots_ui_models_detail">"Cihazdakı model, sürətləndirmə və sınaqlar"</string>
+    <string name="roots_ui_desktop_detail">"Kompüteri qoş və tanış şəbəkələri yadda saxla"</string>
+    <string name="roots_ui_appearance_detail">"X mövzusuna uyğunlaşdır"</string>
+    <string name="roots_ui_intelligence_detail">"Ümumi mühakimə · telefon və ya qoşulmuş kompüter"</string>
+    <string name="roots_ui_flow_detail">"Müşahidə olunan model elementləri · sıx çıxarımın seçimli profillənməsi"</string>
+    <string name="roots_ui_function_detail">"Xüsusi əməliyyat təklifləri"</string>
+    <string name="roots_ui_connection_detail">"Bu cihazı və seçilmiş qovşaqları yoxla."</string>
+    <string name="roots_ui_tree_sub">"Yerli müşahidələr və budaqlar"</string>
+    <string name="roots_ui_mesh_sub">"Bilik paylaş · yaxın qovşaqlardan qəbul et"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth ilə avtomatik bilik mübadiləsi"</string>
+    <string name="roots_ui_network_sub">"Xarici Mesh · ortaq beyin"</string>
+    <string name="roots_ui_external_sub">"Ortaq beyin · açıq nəşrlər"</string>
+    <string name="roots_ui_poetic_sub">"Forge laboratoriyası · iki yerli çıxarım sorğusu"</string>
+    <string name="roots_ui_history_sub">"Canlı · bu telefonun faktiki sorğuları"</string>
+    <string name="roots_ui_desktop_key_help">"Açarı və TLS sertifikatının barmaq izini birlikdə köçürmək üçün kompüterdə get-key.cmd işlət. Aşağıya bir dəfə yapışdır."</string>
+    <string name="roots_ui_desktop_test_help">"Yalnız kompüteri sabit nümunə ilə yoxlayır. Telefona keçmir."</string>
+    <string name="roots_ui_mesh_listening_help">"Dinləmə ağacını bağlı qovşaqlarla paylaşır."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon-ları tapır və bağlayır. Qəbul avtomatik ən yaxşı mövcud nəqliyyatdan istifadə edir."</string>
+    <string name="roots_ui_mesh_test_help">"Seçilmiş modellə təhlili aktiv etmək üçün sınaq keçir."</string>
+</resources>

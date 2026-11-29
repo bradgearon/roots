@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"ความยินยอมในการเก็บข้อมูลและบริการ Android"</string>
+    <string name="roots_ui_diagnostics_detail">"สถานะการสแกนและการรับส่งข้อมูล"</string>
+    <string name="roots_ui_storage_detail">"การสังเกตในเครื่อง กิ่ง และการเก็บข้อมูล"</string>
+    <string name="roots_ui_models_detail">"โมเดลบนอุปกรณ์ การเร่งความเร็ว และการทดสอบ"</string>
+    <string name="roots_ui_desktop_detail">"จับคู่คอมพิวเตอร์และจดจำเครือข่ายที่คุ้นเคย"</string>
+    <string name="roots_ui_appearance_detail">"ให้ตรงกับธีม X ของคุณ"</string>
+    <string name="roots_ui_intelligence_detail">"การให้เหตุผลทั่วไป · โทรศัพท์หรือคอมพิวเตอร์ที่จับคู่"</string>
+    <string name="roots_ui_flow_detail">"องค์ประกอบโมเดลที่สังเกต · การทำโปรไฟล์การอนุมานแบบหนาแน่นตามต้องการ"</string>
+    <string name="roots_ui_function_detail">"ข้อเสนอการดำเนินการเฉพาะทาง"</string>
+    <string name="roots_ui_connection_detail">"ตรวจสอบอุปกรณ์นี้และเพียร์ที่เลือก"</string>
+    <string name="roots_ui_tree_sub">"การสังเกตในเครื่องและกิ่ง"</string>
+    <string name="roots_ui_mesh_sub">"แชร์ความรู้ · รับจากเพียร์ใกล้เคียง"</string>
+    <string name="roots_ui_encounter_sub">"แลกเปลี่ยนความรู้อัตโนมัติผ่าน Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh ภายนอก · สมองร่วม"</string>
+    <string name="roots_ui_external_sub">"สมองร่วม · สิ่งพิมพ์สาธารณะ"</string>
+    <string name="roots_ui_poetic_sub">"ห้องทดลอง Forge · คำขออนุมานในเครื่องสองครั้ง"</string>
+    <string name="roots_ui_history_sub">"สด · คำขอจริงจากโทรศัพท์นี้"</string>
+    <string name="roots_ui_desktop_key_help">"เรียกใช้ get-key.cmd บนคอมพิวเตอร์เพื่อคัดลอกคีย์และลายนิ้วมือใบรับรอง TLS พร้อมกัน วางด้านล่างหนึ่งครั้ง"</string>
+    <string name="roots_ui_desktop_test_help">"ทดสอบเฉพาะคอมพิวเตอร์ด้วยตัวอย่างคงที่ ไม่สลับไปใช้โทรศัพท์เด็ดขาด"</string>
+    <string name="roots_ui_mesh_listening_help">"การรอรับการเชื่อมต่อจะแชร์ต้นไม้ของคุณกับเพียร์ที่เชื่อมต่ออยู่"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth ค้นหาและผูก Axon การรับจะใช้ช่องทางส่งข้อมูลที่ดีที่สุดที่มีโดยอัตโนมัติ"</string>
+    <string name="roots_ui_mesh_test_help">"เรียกใช้การทดสอบเพื่อเปิดใช้งานการวิเคราะห์ด้วยโมเดลที่เลือก"</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"La inteligencia de escritorio utiliza la red privada Internal Mesh, no los Axon públicos. Ejecuta launch-intelligence-remote.cmd fuera de casa o launch-intelligence.cmd para LAN; vincula mediante get-intelligence-key.cmd. Al activarla, tus solicitudes de inteligencia general, informes de diagnóstico de Mesh y notas de referencia Axon aprobadas se envían al PC vinculado. Poetic Movement y el perfilado del flujo de elementos siguen en el teléfono."</string>
+    <string name="roots_ui_flow_help">"Mide la energía relativa de activación en grupos de 32 canales de FFN, salida de atención y residuales durante una fila prefill y hasta ocho filas decode. Las referencias son privadas por modelo y tarea exactos. Se conserva la inferencia densa completa. El perfilado puede ralentizar la generación."</string>
+    <string name="roots_ui_mesh_receive_help">"La recepción sincroniza los Axon guardados, incluidos los pares cercanos vinculados automáticamente. Se prefiere Wi-Fi para transferencias masivas; Bluetooth es la alternativa sin conexión. Introduce una invitación solo para un par LAN privado adicional."</string>
+</resources>

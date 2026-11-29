@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Standart ARM64 yig‘ilmasida ARM uchun optimallashtirilgan CPU yadrolari yoqilgan. Har bir sozlamada bir xil namunani ikki yoki uch marta ishlating, modelning ilk yuklanishini hisobga olmang va natijani tekshiring. Drayver mosligi va tezlik turlicha bo‘lgani uchun GPU ixtiyoriy."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M cheklangan amalni tanlaydi va argumentlarni taklif qiladi. U vositalarni ishlatmaydi, daraxtni o‘zgartirmaydi va faktlarni tasdiqlamaydi. Bu yerda kiritilgan matn shu qurilmada ishlanadi; CPU tarjimaning GPU sozlamasidan mustaqil ishlatiladi."</string>
+    <string name="roots_ui_mesh_serve_help">"Orqa fonda va qayta ishga tushgandan keyin avtomatik xizmat ko‘rsatish uchun bir marta ulanishlarni tinglashni boshlang. Tinglashni to‘xtatish ulashishni o‘chiradi; saqlangan takliflar amal qilishda davom etadi."</string>
+</resources>

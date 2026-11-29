@@ -45,7 +45,7 @@ public final class RootsStreamActivity extends Activity {
         if(revision==shownWave)return;
         // Avoid jumping the list while the user is reading or a search is in progress.
         if(!loading&&rows.isEmpty())reset();
-        else status.setText("Coordination changed · tap Rank / refresh");
+        else status.setText(getString(R.string.roots_ui_coordination_changed_tap_rank_refresh));
     });
     private final android.os.Handler externalHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable refreshExternal=new Runnable(){
@@ -53,7 +53,7 @@ public final class RootsStreamActivity extends Activity {
             if(closed||!resumed||runtime==null)return;
             if(loading){externalHandler.postDelayed(this,500);return;}
             if(feed.getFirstVisiblePosition()<=0)reset();
-            else status.setText("New external knowledge retained · tap Rank / refresh when ready");
+            else status.setText(getString(R.string.roots_ui_new_external_knowledge_retained_tap_rank));
         }
     };
     private final Runnable externalListener=()->runOnUiThread(()->{
@@ -126,8 +126,8 @@ public final class RootsStreamActivity extends Activity {
         setContentView(shell);
         if(NativeTree.available())runtime=TreeRuntime.get(this);
         else {
-            status.setText("Native Tree unavailable");
-            empty.setText(NativeTree.unavailableReason()+"\n\nBuild Roots with Tree support to retain and browse timeline text. Open Tree of Life for build instructions.");
+            status.setText(getString(R.string.roots_ui_native_tree_unavailable));
+            empty.setText(getString(R.string.roots_ui_1_s_build_roots_with_tree, NativeTree.unavailableReason()));
             capture.setText(getString(R.string.roots_ui_settings));capture.setOnClickListener(v->startActivity(new Intent(this,OverlayTranslationSettingsActivity.class)));
             more.setVisibility(View.GONE);
         }
@@ -144,13 +144,13 @@ public final class RootsStreamActivity extends Activity {
         if(runtime==null)return;
         if(runtime.enabled()){runtime.setEnabled(false);reset();return;}
         if(!new OverlayPreferences(this).enabled()){
-            new AlertDialog.Builder(this).setTitle("Accessibility consent required")
-                .setMessage("First enable X text processing in Settings. Local knowledge retention is a separate choice.")
+            new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_accessibility_consent_required))
+                .setMessage(getString(R.string.roots_ui_first_enable_x_text_processing_in))
                 .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_settings,(d,w)->startActivity(new Intent(this,OverlayTranslationSettingsActivity.class))).show();
             return;
         }
-        new AlertDialog.Builder(this).setTitle("Retain all visible X text locally?")
-            .setMessage("Roots will retain accessible text displayed in foreground X across Home, profiles, replies, search and other screens, including potentially private messages and sensitive content. Editable fields and passwords are excluded. Text is stored in a private local database and derived GGUF; capture does not upload it. No screenshots or other apps are captured. Pause stops new capture; an in-flight write may finish. Clear removes retained records and generated snapshots.")
+        new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_retain_all_visible_x_text_locally))
+            .setMessage(getString(R.string.roots_ui_roots_will_retain_accessible_text_displayed))
             .setNegativeButton(R.string.roots_ui_later,null).setPositiveButton(R.string.roots_ui_capture_on,(d,w)->{runtime.setEnabled(true);reset();}).show();
     }
     private void reset(){
@@ -160,7 +160,7 @@ public final class RootsStreamActivity extends Activity {
         adapter.notifyDataSetChanged();
         showEmpty(true);
         more.setEnabled(true);
-        empty.setText("Reading local knowledge…");
+        empty.setText(getString(R.string.roots_ui_reading_local_knowledge));
         capture.setText(runtime.enabled()?getString(R.string.roots_ui_capture_pause):getString(R.string.roots_ui_capture_on));
         load();
     }
@@ -172,13 +172,13 @@ public final class RootsStreamActivity extends Activity {
         int end=Math.min(ranked.size(),rows.size()+PAGE);
         while(rows.size()<end)rows.add(ranked.get(rows.size()).record());
         ended=rows.size()>=ranked.size();adapter.notifyDataSetChanged();showEmpty(rows.isEmpty());
-        more.setText(ended?"All matching knowledge shown":getString(R.string.roots_ui_more));
+        more.setText(ended ? getString(R.string.roots_ui_all_matching_knowledge_shown) : getString(R.string.roots_ui_more));
         more.setEnabled(!ended);
     }
     private void load(){
         if(runtime==null||closed||loading||ended)return;
         if(!ranked.isEmpty()){showNext();return;}
-        loading=true;more.setText("Ranking…");long g=generation;String q=term;
+        loading=true;more.setText(getString(R.string.roots_ui_ranking));long g=generation;String q=term;
         String language=new OverlayPreferences(this).targetLanguage();
         reader.execute(()->{
             try{
@@ -193,16 +193,14 @@ public final class RootsStreamActivity extends Activity {
                     for(KnowledgeRank.Ranked rank:result)rankByKey.put(rank.record().key(),rank);
                     loading=false;showNext();
                     shownWave=field.revision();
-                    status.setText(result.size()+" knowledge records · "+count+" fragments · "+(runtime.enabled()?"capture on":"capture off")+
-                        "\n"+(field.revision()<0?"Coordination awaiting localized GGUF":"Wave · "+field.weights().size()+" records · "+field.edges()+" links · rev "+field.revision())+
-                        (runtime.coordination().revision()!=shownWave?" · refresh for new wave":""));
-                    empty.setText(count==0?"Your Tree is empty. Receive knowledge from Roots Mesh or enable local capture.":"No grouped records match. Search another term or browse X.");
+                    status.setText(getString(R.string.roots_ui_1_s_knowledge_records_2_s, result.size(), count, (runtime.enabled()?"capture on":"capture off"), (field.revision()<0?"Coordination awaiting localized GGUF":"Wave · "+field.weights().size()+" records · "+field.edges()+" links · rev "+field.revision()), (runtime.coordination().revision()!=shownWave?" · refresh for new wave":"")));
+                    empty.setText(count==0 ? getString(R.string.roots_ui_your_tree_is_empty_receive_knowledge) : getString(R.string.roots_ui_no_grouped_records_match_search_another));
                 });
             }catch(Exception|LinkageError error){runOnUiThread(()->{
                 if(closed||generation!=g)return;
-                loading=false;more.setText("Retry");more.setEnabled(true);
-                status.setText("Could not rank the local Tree");
-                empty.setText("Local knowledge unavailable. Check Tree of Life and build configuration.");
+                loading=false;more.setText(getString(R.string.roots_ui_retry));more.setEnabled(true);
+                status.setText(getString(R.string.roots_ui_could_not_rank_the_local_tree));
+                empty.setText(getString(R.string.roots_ui_local_knowledge_unavailable_check_tree_of));
             });}
         });
     }

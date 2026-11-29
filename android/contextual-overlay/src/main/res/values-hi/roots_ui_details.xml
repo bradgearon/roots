@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"संग्रह की सहमति और Android सेवा"</string>
+    <string name="roots_ui_diagnostics_detail">"स्कैन और ट्रांसपोर्ट की स्थिति"</string>
+    <string name="roots_ui_storage_detail">"स्थानीय अवलोकन, शाखाएँ और संग्रह"</string>
+    <string name="roots_ui_models_detail">"डिवाइस पर मॉडल, त्वरण और परीक्षण"</string>
+    <string name="roots_ui_desktop_detail">"डेस्कटॉप जोड़ें और परिचित नेटवर्क याद रखें"</string>
+    <string name="roots_ui_appearance_detail">"अपने X थीम से मिलाएँ"</string>
+    <string name="roots_ui_intelligence_detail">"सामान्य तर्क · फ़ोन या जोड़ा गया डेस्कटॉप"</string>
+    <string name="roots_ui_flow_detail">"देखे गए मॉडल तत्व · डेंस इन्फ़रेंस की वैकल्पिक प्रोफ़ाइलिंग"</string>
+    <string name="roots_ui_function_detail">"विशिष्ट संचालन के प्रस्ताव"</string>
+    <string name="roots_ui_connection_detail">"इस डिवाइस और चुने गए पीयर की जाँच करें।"</string>
+    <string name="roots_ui_tree_sub">"स्थानीय अवलोकन और शाखाएँ"</string>
+    <string name="roots_ui_mesh_sub">"ज्ञान साझा करें · पास के पीयर से प्राप्त करें"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth से स्वचालित ज्ञान आदान-प्रदान"</string>
+    <string name="roots_ui_network_sub">"बाहरी Mesh · साझा मस्तिष्क"</string>
+    <string name="roots_ui_external_sub">"साझा मस्तिष्क · सार्वजनिक प्रकाशन"</string>
+    <string name="roots_ui_poetic_sub">"Forge लैब · दो स्थानीय इन्फ़रेंस अनुरोध"</string>
+    <string name="roots_ui_history_sub">"लाइव · इस फ़ोन के वास्तविक अनुरोध"</string>
+    <string name="roots_ui_desktop_key_help">"कुंजी और TLS प्रमाणपत्र का फ़िंगरप्रिंट एक साथ कॉपी करने के लिए डेस्कटॉप पर get-key.cmd चलाएँ। नीचे एक बार पेस्ट करें।"</string>
+    <string name="roots_ui_desktop_test_help">"निश्चित नमूने से केवल डेस्कटॉप की जाँच करता है। फ़ोन पर कभी वापस नहीं जाता।"</string>
+    <string name="roots_ui_mesh_listening_help">"सुनना चालू होने पर आपका वृक्ष जुड़े हुए पीयर से साझा होता है।"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon खोजकर जोड़ता है। प्राप्ति में उपलब्ध सबसे अच्छा ट्रांसपोर्ट अपने आप इस्तेमाल होता है।"</string>
+    <string name="roots_ui_mesh_test_help">"चुने गए मॉडल से विश्लेषण सक्षम करने के लिए परीक्षण चलाएँ।"</string>
+</resources>

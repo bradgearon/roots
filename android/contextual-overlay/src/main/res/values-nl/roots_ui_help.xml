@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots geeft leesbare berichten voorrang op basis van gemeten scrollrichting en geleerde backendlatentie. Namen volgen geschikte berichtteksten; in rust krijgt recent geziene inhoud een lagere prioriteit. Er is één actief providerverzoek zodat wachtend werk opnieuw kan worden geprioriteerd in plaats van zich in een FIFO op te stapelen. Handmatige verzoeken krijgen de volgende vrije plek."</string>
+    <string name="roots_ui_overlay_help">"De automatische modus legt vertaalde tekst over de oorspronkelijke berichttekst en laat aanrakingen door, zonder eronder een kaart toe te voegen. Uitvouwknoppen openen afgekapte vertalingen. Likes, media en berichtacties blijven beschikbaar. Langere vertalingen worden ingekort om in het oorspronkelijke tekstgebied te passen. Handmatige modus behoudt de ⇄-knoppen."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B is standaard. Telefoonmodellen worden op verzoek geladen, geven na 30 seconden de ongebruikte context vrij en verwijderen na twee minuten de gewichten uit het geheugen. Vertaling blijft onafhankelijk."</string>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Consenso alla raccolta e servizio Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Stato della scansione e del trasporto"</string>
+    <string name="roots_ui_storage_detail">"Osservazioni locali, rami e raccolta"</string>
+    <string name="roots_ui_models_detail">"Modello sul dispositivo, accelerazione e test"</string>
+    <string name="roots_ui_desktop_detail">"Associa un computer e ricorda le reti conosciute"</string>
+    <string name="roots_ui_appearance_detail">"Adatta al tema di X"</string>
+    <string name="roots_ui_intelligence_detail">"Ragionamento generale · telefono o computer associato"</string>
+    <string name="roots_ui_flow_detail">"Elementi del modello osservati · profilazione facoltativa dell\'inferenza densa"</string>
+    <string name="roots_ui_function_detail">"Proposte di operazioni specializzate"</string>
+    <string name="roots_ui_connection_detail">"Controlla questo dispositivo e i peer selezionati."</string>
+    <string name="roots_ui_tree_sub">"Osservazioni locali e rami"</string>
+    <string name="roots_ui_mesh_sub">"Condividi conoscenza · ricevi dai peer vicini"</string>
+    <string name="roots_ui_encounter_sub">"Scambio automatico di conoscenza tramite Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh esterna · cervello condiviso"</string>
+    <string name="roots_ui_external_sub">"Cervello condiviso · pubblicazioni pubbliche"</string>
+    <string name="roots_ui_poetic_sub">"Laboratorio Forge · due richieste di inferenza locali"</string>
+    <string name="roots_ui_history_sub">"In diretta · richieste effettive da questo telefono"</string>
+    <string name="roots_ui_desktop_key_help">"Esegui get-key.cmd sul computer per copiare insieme la chiave e l\'impronta del certificato TLS. Incolla una sola volta qui sotto."</string>
+    <string name="roots_ui_desktop_test_help">"Verifica solo il computer con un esempio fisso. Non passa mai al telefono."</string>
+    <string name="roots_ui_mesh_listening_help">"L\'ascolto di rete condivide il tuo albero con i peer connessi."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth rileva e associa gli Axon. La ricezione usa automaticamente il trasporto migliore disponibile."</string>
+    <string name="roots_ui_mesh_test_help">"Esegui un test per abilitare l\'analisi con il modello selezionato."</string>
+</resources>

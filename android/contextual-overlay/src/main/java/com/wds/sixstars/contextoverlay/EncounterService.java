@@ -82,11 +82,11 @@ public final class EncounterService extends Service {
         if(running)return START_STICKY;
         try{
             NotificationManager notifications=getSystemService(NotificationManager.class);
-            notifications.createNotificationChannel(new NotificationChannel(CHANNEL,"Roots nearby exchange",NotificationManager.IMPORTANCE_LOW));
+            notifications.createNotificationChannel(new NotificationChannel(CHANNEL,getString(R.string.roots_ui_roots_nearby_exchange_2),NotificationManager.IMPORTANCE_LOW));
             PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,EncounterActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,EncounterService.class).setAction(ACTION_STOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             Notification notice=new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("Roots · nearby exchange").setContentText("Automatically discovering and exchanging published knowledge")
+                .setContentTitle(getString(R.string.roots_ui_roots_nearby_exchange)).setContentText(getString(R.string.roots_ui_automatically_discovering_and_exchanging_published_know))
                 .setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null,"Turn off",stop).build()).build();
             startForeground(NOTIFICATION,notice,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
             running=true;started=true;instance=this;

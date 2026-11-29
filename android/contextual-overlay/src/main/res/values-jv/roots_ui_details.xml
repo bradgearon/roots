@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Idin pangumpulan lan layanan Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Status pindai lan transportasi"</string>
+    <string name="roots_ui_storage_detail">"Pengamatan lokal, pang, lan pangumpulan"</string>
+    <string name="roots_ui_models_detail">"Model ing piranti, akselerasi lan tes"</string>
+    <string name="roots_ui_desktop_detail">"Pasangake desktop lan elinga jaringan sing dikenal"</string>
+    <string name="roots_ui_appearance_detail">"Cocogake karo tema X"</string>
+    <string name="roots_ui_intelligence_detail">"Nalar umum · telpon utawa desktop sing dipasangake"</string>
+    <string name="roots_ui_flow_detail">"Unsur model sing diamati · profiling inferensi padhet opsional"</string>
+    <string name="roots_ui_function_detail">"Usulan operasi khusus"</string>
+    <string name="roots_ui_connection_detail">"Priksa piranti iki lan peer sing dipilih."</string>
+    <string name="roots_ui_tree_sub">"Pengamatan lokal lan pang"</string>
+    <string name="roots_ui_mesh_sub">"Nuduhake kawruh · tampa saka peer sacedhake"</string>
+    <string name="roots_ui_encounter_sub">"Ijol kawruh otomatis liwat Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh eksternal · otak bebarengan"</string>
+    <string name="roots_ui_external_sub">"Otak bebarengan · publikasi umum"</string>
+    <string name="roots_ui_poetic_sub">"Lab Forge · rong panjaluk inferensi lokal"</string>
+    <string name="roots_ui_history_sub">"Langsung · panjaluk nyata saka telpon iki"</string>
+    <string name="roots_ui_desktop_key_help">"Jalanake get-key.cmd ing desktop kanggo nyalin kunci lan sidik driji sertifikat TLS bebarengan. Tempel sepisan ing ngisor iki."</string>
+    <string name="roots_ui_desktop_test_help">"Mung nguji desktop nganggo conto tetep. Ora tau bali menyang telpon."</string>
+    <string name="roots_ui_mesh_listening_help">"Ngrungokake sambungan nuduhake Witmu karo peer sing nyambung."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth nemokake lan ngiket Axon. Panampa otomatis nganggo transportasi paling apik sing kasedhiya."</string>
+    <string name="roots_ui_mesh_test_help">"Jalanake tes kanggo ngaktifake analisis nganggo model sing dipilih."</string>
+</resources>

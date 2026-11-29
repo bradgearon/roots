@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Idhini ya ukusanyaji na huduma ya Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Hali ya uchanganuzi na usafirishaji"</string>
+    <string name="roots_ui_storage_detail">"Uchunguzi wa ndani, matawi na ukusanyaji"</string>
+    <string name="roots_ui_models_detail">"Modeli kwenye kifaa, kuongeza kasi na majaribio"</string>
+    <string name="roots_ui_desktop_detail">"Oanisha kompyuta na ukumbuke mitandao inayojulikana"</string>
+    <string name="roots_ui_appearance_detail">"Linganisha na mandhari ya X"</string>
+    <string name="roots_ui_intelligence_detail">"Ufikiri wa jumla · simu au kompyuta iliyooanishwa"</string>
+    <string name="roots_ui_flow_detail">"Vipengele vya modeli vilivyoangaliwa · uchanganuzi wa hiari wa ukokotoaji mnene"</string>
+    <string name="roots_ui_function_detail">"Mapendekezo ya operesheni maalumu"</string>
+    <string name="roots_ui_connection_detail">"Kagua kifaa hiki na washirika waliochaguliwa."</string>
+    <string name="roots_ui_tree_sub">"Uchunguzi wa ndani na matawi"</string>
+    <string name="roots_ui_mesh_sub">"Shiriki maarifa · pokea kutoka kwa washirika wa karibu"</string>
+    <string name="roots_ui_encounter_sub">"Ubadilishanaji wa maarifa kiotomatiki kwa Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh ya nje · ubongo wa pamoja"</string>
+    <string name="roots_ui_external_sub">"Ubongo wa pamoja · machapisho ya umma"</string>
+    <string name="roots_ui_poetic_sub">"Maabara ya Forge · maombi mawili ya ukokotoaji wa ndani"</string>
+    <string name="roots_ui_history_sub">"Moja kwa moja · maombi halisi kutoka simu hii"</string>
+    <string name="roots_ui_desktop_key_help">"Endesha get-key.cmd kwenye kompyuta ili kunakili ufunguo na alama ya kidole ya cheti cha TLS pamoja. Bandika mara moja hapa chini."</string>
+    <string name="roots_ui_desktop_test_help">"Hujaribu kompyuta pekee kwa sampuli isiyobadilika. Hairudi kwenye simu kamwe."</string>
+    <string name="roots_ui_mesh_listening_help">"Kusikiliza miunganisho hushiriki mti wako na washirika waliounganishwa."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth hugundua na kuunganisha Axon. Upokeaji hutumia usafirishaji bora unaopatikana kiotomatiki."</string>
+    <string name="roots_ui_mesh_test_help">"Endesha jaribio ili kuwezesha uchanganuzi kwa modeli iliyochaguliwa."</string>
+</resources>

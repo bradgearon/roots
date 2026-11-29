@@ -43,7 +43,7 @@ public final class MeshServingService extends Service {
 
     private static SharedPreferences prefs(Context c){return c.getApplicationContext().getSharedPreferences(PREFS,Context.MODE_PRIVATE);}
     static boolean enabled(Context c){return prefs(c).getBoolean(ENABLED,false);}
-    static String status(Context c){return enabled(c)?state:"Sharing off";}
+    static String status(Context c){return enabled(c)?state:c.getString(R.string.roots_ui_sharing_off);}
     static void addObserver(Runnable observer){observers.addIfAbsent(observer);}
     static void removeObserver(Runnable observer){observers.remove(observer);}
     private static void publish(String next){
@@ -83,7 +83,7 @@ public final class MeshServingService extends Service {
     @Override public void onCreate(){
         super.onCreate();current=this;
         NotificationManager manager=getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL,"Roots Mesh sharing",NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL,getString(R.string.roots_ui_roots_mesh_sharing),NotificationManager.IMPORTANCE_LOW));
         // Enter the foreground before any Keystore, database or socket work.
         if(Build.VERSION.SDK_INT>=29)startForeground(NOTIFICATION,notification("Restoring listener"),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         else startForeground(NOTIFICATION,notification("Restoring listener"));

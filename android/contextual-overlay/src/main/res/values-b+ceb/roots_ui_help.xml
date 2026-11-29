@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Giprayoridad sa Roots ang mabasang mga post sumala sa nasukod nga direksiyon sa scroll ug nakat-onang latency sa backend. Ang mga ngalan sunod sa angay nga teksto; kon mihunong, mas ubos ang prayoridad sa bag-ong nakita nga sulod. Usa ra ka provider request ang aktibo aron mahan-ay pag-usab ang naghulat imbes matapok sa FIFO. Ang manwal nga mga hangyo makakuha sa sunod nga libre nga puwesto."</string>
+    <string name="roots_ui_overlay_help">"Ang awtomatikong paagi nagbutang sa hubad ibabaw sa orihinal nga teksto sa post ug nagpaagi sa mga paghikap, nga walay card sa ubos. Ang mga kontrol sa pagpalapad moabli sa giputol nga hubad. Ma-access gihapon ang likes, media, ug mga aksiyon sa post. Ang mas taas nga hubad gipamubo aron mohaom sa orihinal nga lugar. Gipabilin sa manwal nga paagi ang ⇄ nga mga kontrol."</string>
+    <string name="roots_ui_intelligence_help">"Ang default mao ang Qwen3.5 0.8B. Ang mga modelo sa telepono i-load kon gikinahanglan, i-release ang idle context human sa 30 segundos ug i-unload ang mga weight human sa duha ka minuto. Lahi gihapon ang paghubad."</string>
+</resources>

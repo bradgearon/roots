@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ਡੈਸਕਟਾਪ ਬੁੱਧੀ ਜਨਤਕ Axon ਦੀ ਬਜਾਏ ਨਿੱਜੀ Internal Mesh ਵਰਤਦੀ ਹੈ। ਘਰ ਤੋਂ ਬਾਹਰ launch-intelligence-remote.cmd ਜਾਂ LAN ਲਈ launch-intelligence.cmd ਚਲਾਓ; get-intelligence-key.cmd ਨਾਲ ਜੋੜੋ। ਚਾਲੂ ਹੋਣ ਉੱਤੇ ਆਮ ਬੁੱਧੀ ਦੀਆਂ ਬੇਨਤੀਆਂ, Mesh ਨਿਦਾਨ ਰਿਪੋਰਟਾਂ ਅਤੇ ਮਨਜ਼ੂਰ Axon ਹਵਾਲਾ ਨੋਟ ਜੋੜੇ PC ਨੂੰ ਭੇਜੇ ਜਾਂਦੇ ਹਨ। Poetic Movement ਅਤੇ ਐਲੀਮੈਂਟ-ਫਲੋ ਪ੍ਰੋਫਾਈਲਿੰਗ ਫੋਨ ਉੱਤੇ ਰਹਿੰਦੇ ਹਨ।"</string>
+    <string name="roots_ui_flow_help">"ਇੱਕ prefill ਕਤਾਰ ਅਤੇ ਅੱਠ ਤੱਕ decode ਕਤਾਰਾਂ ਵਿੱਚ 32-ਚੈਨਲ FFN, attention-output ਅਤੇ residual ਸਮੂਹਾਂ ਦੀ ਸਾਪੇਖ ਸਰਗਰਮੀ ਊਰਜਾ ਮਾਪਦਾ ਹੈ। ਬੇਸਲਾਈਨ ਨਿੱਜੀ ਅਤੇ ਸਹੀ ਮਾਡਲ ਤੇ ਕੰਮ ਅਨੁਸਾਰ ਹਨ। ਪੂਰਾ ਡੈਂਸ ਇਨਫਰੈਂਸ ਬਰਕਰਾਰ ਰਹਿੰਦਾ ਹੈ। ਪ੍ਰੋਫਾਈਲਿੰਗ ਜਨਰੇਸ਼ਨ ਹੌਲੀ ਕਰ ਸਕਦੀ ਹੈ।"</string>
+    <string name="roots_ui_mesh_receive_help">"ਪ੍ਰਾਪਤੀ ਸੰਭਾਲੇ Axon, ਆਪੇ ਜੁੜੇ ਨੇੜਲੇ ਪੀਅਰ ਸਮੇਤ, ਸਿੰਕ ਕਰਦੀ ਹੈ। ਵੱਡੇ ਟ੍ਰਾਂਸਫਰ ਲਈ Wi-Fi ਪਹਿਲ ਹੈ; Bluetooth ਆਫਲਾਈਨ ਬਦਲ ਹੈ। ਸਿਰਫ਼ ਵਾਧੂ ਨਿੱਜੀ LAN ਪੀਅਰ ਲਈ ਸੱਦਾ ਦਿਓ।"</string>
+</resources>

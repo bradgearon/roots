@@ -35,14 +35,14 @@ final class PublicTreePublishing {
     static void confirmOne(Activity activity,NativeTree.Master record,Runnable changed){
         try{
             MeshItem item=project(record);
-            if(item==null){toast(activity,"Only an original X post with an exact source link can use this shortcut. Write a shareable remembrance for other items.");return;}
-            new AlertDialog.Builder(activity).setTitle("Publish original public post?")
-                .setMessage(item.text()+"\n\n"+item.link()+"\n\nConfirm this is public and you have permission to redistribute it. It may be copied permanently. No private understanding or other observations will be included.")
-                .setNegativeButton("Cancel",null).setPositiveButton("Publish",(d,w)->publish(activity,Collections.singletonList(item),changed)).show();
-        }catch(Exception failure){toast(activity,"Record is not eligible for public projection.");}
+            if(item==null){toast(activity,activity.getString(R.string.roots_ui_only_an_original_x_post_with));return;}
+            new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.roots_ui_publish_original_public_post_2))
+                .setMessage(activity.getString(R.string.roots_ui_publish_original_confirmation, item.text(), item.link()))
+                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_publish,(d,w)->publish(activity,Collections.singletonList(item),changed)).show();
+        }catch(Exception failure){toast(activity,activity.getString(R.string.roots_ui_record_is_not_eligible_for_public));}
     }
     static void choose(Activity activity,Runnable changed){
-        if(!NativeTree.available()){toast(activity,"Native Tree unavailable.");return;}
+        if(!NativeTree.available()){toast(activity,activity.getString(R.string.roots_ui_native_tree_unavailable_2));return;}
         WORK.execute(()->{
             try{
                 TreeRuntime tree=TreeRuntime.get(activity);List<MeshItem> items=new ArrayList<>();
@@ -53,23 +53,23 @@ final class PublicTreePublishing {
                 }
                 activity.runOnUiThread(()->{
                     if(activity.isDestroyed())return;
-                    if(items.isEmpty()){toast(activity,"No recent original posts with exact links. Attach a source link or write a shareable remembrance.");return;}
+                    if(items.isEmpty()){toast(activity,activity.getString(R.string.roots_ui_no_recent_original_posts_with_exact));return;}
                     String[] labels=new String[items.size()];boolean[] chosen=new boolean[items.size()];
                     for(int i=0;i<items.size();i++){
                         MeshItem item=items.get(i);String body=item.text().replace('\n',' ');
                         labels[i]=(body.length()>160?body.substring(0,160)+"…":body)+"\n"+item.link();
                     }
-                    new AlertDialog.Builder(activity).setTitle("Select public records to publish")
+                    new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.roots_ui_select_public_records_to_publish))
                         .setMultiChoiceItems(labels,chosen,(d,i,on)->chosen[i]=on)
-                        .setNegativeButton("Cancel",null).setPositiveButton("Review selection",(d,w)->{
+                        .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_review_selection,(d,w)->{
                             List<MeshItem> selected=new ArrayList<>();for(int i=0;i<items.size();i++)if(chosen[i])selected.add(items.get(i));
-                            if(selected.isEmpty()){toast(activity,"No records selected.");return;}
-                            new AlertDialog.Builder(activity).setTitle("Publish "+selected.size()+" public records?")
-                                .setMessage("Confirm all selected original posts are public and you have permission to redistribute them. Only original text and exact source links will be shared; private notes and raw captures remain private. Recipients may retain and forward copies.")
-                                .setNegativeButton("Cancel",null).setPositiveButton("Publish",(confirm,which)->publish(activity,selected,changed)).show();
+                            if(selected.isEmpty()){toast(activity,activity.getString(R.string.roots_ui_no_records_selected));return;}
+                            new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.roots_ui_publish_records_title, selected.size()))
+                                .setMessage(activity.getString(R.string.roots_ui_confirm_all_selected_original_posts_are))
+                                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_publish,(confirm,which)->publish(activity,selected,changed)).show();
                         }).show();
                 });
-            }catch(Exception|LinkageError error){activity.runOnUiThread(()->toast(activity,"Could not load recent Tree records."));}
+            }catch(Exception|LinkageError error){activity.runOnUiThread(()->toast(activity,activity.getString(R.string.roots_ui_could_not_load_recent_tree_records)));}
         });
     }
     private static void publish(Activity activity,List<MeshItem> selected,Runnable changed){
@@ -79,7 +79,7 @@ final class PublicTreePublishing {
             try{for(MeshItem item:selected){item.store(tree,epoch);done++;}}
             catch(Exception|LinkageError failure){/* Report partial completion, never claim all published. */}
             int count=done;MeshPeer.get(activity).invalidateEncounterPublicationCount();EncounterService.refreshDiscovery();
-            activity.runOnUiThread(()->{if(!activity.isDestroyed()){changed.run();toast(activity,count+" of "+selected.size()+" records published for automatic exchange.");}});
+            activity.runOnUiThread(()->{if(!activity.isDestroyed()){changed.run();toast(activity,activity.getString(R.string.roots_ui_publish_records_result, count, selected.size()));}});
         });
     }
     private static void toast(Activity activity,String text){if(!activity.isDestroyed())Toast.makeText(activity,text,Toast.LENGTH_LONG).show();}

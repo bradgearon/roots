@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"标准 ARM64 构建已启用针对 ARM 优化的 CPU 内核。每种设置使用相同样本测试两到三次，排除首次模型加载时间，并检查输出。由于驱动程序兼容性和速度各不相同，GPU 加速需要主动启用。"</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M 选择受限操作并提出参数建议。它不会执行工具、修改树或确立事实。此处输入的文本在本设备上处理；CPU 的使用独立于翻译的 GPU 设置。"</string>
+    <string name="roots_ui_mesh_serve_help">"启动一次监听后，设备将在后台以及重启后自动提供服务。停止监听会关闭共享，但已保存的邀请仍有效。"</string>
+</resources>

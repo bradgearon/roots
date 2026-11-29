@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Consentiment de captura i servei d\'Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Estat de l\'escaneig i del transport"</string>
+    <string name="roots_ui_storage_detail">"Observacions locals, branques i captura"</string>
+    <string name="roots_ui_models_detail">"Model al dispositiu, acceleració i proves"</string>
+    <string name="roots_ui_desktop_detail">"Vincula un ordinador i recorda xarxes conegudes"</string>
+    <string name="roots_ui_appearance_detail">"Adapta\'t al tema de X"</string>
+    <string name="roots_ui_intelligence_detail">"Raonament general · telèfon o ordinador vinculat"</string>
+    <string name="roots_ui_flow_detail">"Elements observats del model · perfilatge opcional d\'inferència densa"</string>
+    <string name="roots_ui_function_detail">"Propostes d\'operacions especialitzades"</string>
+    <string name="roots_ui_connection_detail">"Comprova aquest dispositiu i els iguals seleccionats."</string>
+    <string name="roots_ui_tree_sub">"Observacions locals i branques"</string>
+    <string name="roots_ui_mesh_sub">"Comparteix coneixement · rep-ne d\'iguals propers"</string>
+    <string name="roots_ui_encounter_sub">"Intercanvi automàtic de coneixement per Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh externa · cervell compartit"</string>
+    <string name="roots_ui_external_sub">"Cervell compartit · publicacions públiques"</string>
+    <string name="roots_ui_poetic_sub">"Laboratori Forge · dues peticions d\'inferència locals"</string>
+    <string name="roots_ui_history_sub">"En directe · peticions reals d\'aquest telèfon"</string>
+    <string name="roots_ui_desktop_key_help">"Executa get-key.cmd a l\'ordinador per copiar junts la clau i l\'empremta del certificat TLS. Enganxa\'ls una vegada a sota."</string>
+    <string name="roots_ui_desktop_test_help">"Prova només l\'ordinador amb una mostra fixa. No recorre mai al telèfon."</string>
+    <string name="roots_ui_mesh_listening_help">"L\'escolta comparteix el teu arbre amb els iguals connectats."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth detecta i vincula els Axon. La recepció utilitza automàticament el millor transport disponible."</string>
+    <string name="roots_ui_mesh_test_help">"Executa una prova per habilitar l\'anàlisi amb el model seleccionat."</string>
+</resources>

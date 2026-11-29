@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Kompyuter intellekti ochiq Axon emas, xususiy Internal Mesh ishlatadi. Uydan tashqarida launch-intelligence-remote.cmd yoki LAN uchun launch-intelligence.cmd ni ishga tushiring; get-intelligence-key.cmd bilan juftlang. Yoqilganda umumiy intellekt so‘rovlari, Mesh tashxis hisobotlari va tasdiqlangan Axon havola qaydlari juftlangan PC ga yuboriladi. Poetic Movement va element oqimini profillash telefonda qoladi."</string>
+    <string name="roots_ui_flow_help">"Bitta prefill qatori va sakkiztagacha decode qatorida 32 kanalli FFN, attention-output va residual guruhlarining nisbiy aktivlashuv energiyasini o‘lchaydi. Asosiy qiymatlar xususiy va aniq model hamda vazifaga bog‘liq. To‘liq zich inferensiya saqlanadi. Profillash generatsiyani sekinlashtirishi mumkin."</string>
+    <string name="roots_ui_mesh_receive_help">"Qabul saqlangan Axonlarni, jumladan avtomatik bog‘langan yaqin tengdoshlarni sinxronlaydi. Katta uzatish uchun Wi-Fi afzal, Bluetooth oflayn zaxira. Faqat qo‘shimcha xususiy LAN tengdoshi uchun taklif kiriting."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Интелигентността на компютъра използва частната Internal Mesh, а не публични Axon. Изпълнете launch-intelligence-remote.cmd извън дома или launch-intelligence.cmd за LAN; сдвоете чрез get-intelligence-key.cmd. При включване общите заявки, отчетите за диагностика на Mesh и одобрените Axon справочни бележки се изпращат на сдвоения компютър. Poetic Movement и профилирането на потока на елементите остават на телефона."</string>
+    <string name="roots_ui_flow_help">"Измерва относителната енергия на активация в 32-канални групи FFN, attention-output и residual за един prefill ред и до осем decode реда. Базовите показатели са частни за точния модел и задача. Пълната плътна инференция се запазва. Профилирането може да забави генерирането."</string>
+    <string name="roots_ui_mesh_receive_help">"Получаването синхронизира запазените Axon, включително автоматично свързаните близки партньори. Wi-Fi се предпочита за обемен пренос; Bluetooth е офлайн резервен вариант. Въведете покана само за допълнителен частен LAN партньор."</string>
+</resources>

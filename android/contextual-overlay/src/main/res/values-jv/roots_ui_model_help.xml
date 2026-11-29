@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Kernel CPU sing dioptimalake kanggo ARM aktif ing build ARM64 standar. Gunakake conto sing padha kaping loro utawa telu saben setelan; aja ngitung muat model kapisan lan priksa asil. GPU opsional amarga kompatibilitas driver lan kacepetan beda-beda."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M milih operasi winates lan ngusulake argumen. Ora nglakokake alat, ngowahi Wit, utawa netepake fakta. Teks sing dilebokake ing kene diproses ing piranti iki; CPU digunakake kanthi mandiri saka setelan GPU terjemahan."</string>
+    <string name="roots_ui_mesh_serve_help">"Wiwiti ngrungokake sepisan kanggo nglayani otomatis ing latar mburi lan sawise restart. Mandheg ngrungokake mateni enggo bareng; undhangan sing disimpen tetep sah."</string>
+</resources>

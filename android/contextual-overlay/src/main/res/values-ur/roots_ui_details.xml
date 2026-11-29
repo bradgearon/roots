@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"جمع آوری کی رضامندی اور Android سروس"</string>
+    <string name="roots_ui_diagnostics_detail">"اسکین اور نقل و حمل کی حالت"</string>
+    <string name="roots_ui_storage_detail">"مقامی مشاہدات، شاخیں اور جمع آوری"</string>
+    <string name="roots_ui_models_detail">"آلے پر ماڈل، رفتار میں اضافہ اور آزمائشیں"</string>
+    <string name="roots_ui_desktop_detail">"ڈیسک ٹاپ جوڑیں اور مانوس نیٹ ورک یاد رکھیں"</string>
+    <string name="roots_ui_appearance_detail">"اپنی X تھیم سے ملائیں"</string>
+    <string name="roots_ui_intelligence_detail">"عمومی استدلال · فون یا جوڑا گیا ڈیسک ٹاپ"</string>
+    <string name="roots_ui_flow_detail">"مشاہدہ شدہ ماڈل عناصر · اختیاری گھنے استنباط کی پروفائلنگ"</string>
+    <string name="roots_ui_function_detail">"خصوصی کارروائیوں کی تجاویز"</string>
+    <string name="roots_ui_connection_detail">"اس آلے اور منتخب پیئرز کو جانچیں۔"</string>
+    <string name="roots_ui_tree_sub">"مقامی مشاہدات اور شاخیں"</string>
+    <string name="roots_ui_mesh_sub">"علم بانٹیں · قریبی پیئرز سے وصول کریں"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth کے ذریعے خودکار علم کا تبادلہ"</string>
+    <string name="roots_ui_network_sub">"بیرونی Mesh · مشترکہ دماغ"</string>
+    <string name="roots_ui_external_sub">"مشترکہ دماغ · عوامی اشاعتیں"</string>
+    <string name="roots_ui_poetic_sub">"Forge لیب · دو مقامی استنباط کی درخواستیں"</string>
+    <string name="roots_ui_history_sub">"براہ راست · اس فون کی حقیقی درخواستیں"</string>
+    <string name="roots_ui_desktop_key_help">"کلید اور TLS سرٹیفکیٹ کا فنگر پرنٹ اکٹھا کاپی کرنے کے لیے ڈیسک ٹاپ پر get-key.cmd چلائیں۔ نیچے ایک بار پیسٹ کریں۔"</string>
+    <string name="roots_ui_desktop_test_help">"مقررہ نمونے سے صرف ڈیسک ٹاپ کی جانچ کرتا ہے۔ کبھی فون پر واپس نہیں جاتا۔"</string>
+    <string name="roots_ui_mesh_listening_help">"کنکشنز سننے سے آپ کا درخت جڑے ہوئے پیئرز کے ساتھ شیئر ہوتا ہے۔"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth، Axon دریافت اور منسلک کرتا ہے۔ وصولی خود بخود بہترین دستیاب نقل و حمل استعمال کرتی ہے۔"</string>
+    <string name="roots_ui_mesh_test_help">"منتخب ماڈل کے ساتھ تجزیہ فعال کرنے کے لیے آزمائش چلائیں۔"</string>
+</resources>

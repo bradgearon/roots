@@ -63,16 +63,9 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         scroll.addView(sections);
         shell.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout content=RootsUi.section(this,sections,getString(R.string.roots_ui_accessibility),
-                "Capture consent and Android service",true);
+                getString(R.string.roots_ui_permissions_detail),true);
         TextView disclosure = text(
-            "If enabled, Roots can read text and on-screen positions exposed by the X (Twitter) Android app while it is in the foreground. " +
-            "This may include sensitive text shown inside X, including private messages. Small translation badges are drawn over the X screen using an Android accessibility overlay. " +
-            "The feature does not take screenshots, press buttons in X, read other apps' text, or persist translation input. The optional Tree feature separately asks permission to retain local timeline fragments. " +
-            "With desktop translation enabled, the text you tap may be sent to your configured Roots desktop over the local network for PLaMo inference. " +
-            "If automatic translation is also enabled, eligible visible X text may be sent automatically. The X content could include private messages. " +
-            "Automatic routing uses a TLS WebSocket with the paired desktop certificate. An outdated desktop bridge is not used. " +
-            "By default translation runs on this device. Nothing is sent unless you separately enable desktop translation. " +
-            "You can stop processing below, and disable the service at any time in Android Accessibility settings.",
+            getString(R.string.roots_ui_if_enabled_roots_can_read_text),
             14, 0xFFE5EFF4);
         disclosure.setPadding(0, dp(8), 0, dp(14));
         content.addView(disclosure);
@@ -81,14 +74,14 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         content.addView(status);
 
         LinearLayout permissions=content;
-        LinearLayout diagnosticSection=RootsUi.section(this,sections,getString(R.string.roots_ui_diagnostics),"Scan and transport status",false);
+        LinearLayout diagnosticSection=RootsUi.section(this,sections,getString(R.string.roots_ui_diagnostics),getString(R.string.roots_ui_diagnostics_detail),false);
         content=diagnosticSection;
         diagnostics = text("", 13, 0xFF9BCAD8);
         content.addView(diagnostics);
-        Button refreshDiagnostics = button("Refresh scan diagnostics");
+        Button refreshDiagnostics = button(getString(R.string.roots_ui_refresh_scan_diagnostics));
         refreshDiagnostics.setOnClickListener(v -> refreshStatus());
         content.addView(refreshDiagnostics);
-        Button inspectPost=button("X timeline inspector");
+        Button inspectPost=button(getString(R.string.roots_ui_x_timeline_inspector));
         inspectPost.setOnClickListener(v->showPostInspector());
         content.addView(inspectPost);
         content=permissions;
@@ -111,18 +104,18 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         });
         content.addView(stop);
 
-        content=RootsUi.section(this,sections,getString(R.string.roots_ui_storage),"Local observations, branches and capture",false);
+        content=RootsUi.section(this,sections,getString(R.string.roots_ui_storage),getString(R.string.roots_ui_storage_detail),false);
         Button tree = button(getString(R.string.roots_ui_tree));
         tree.setOnClickListener(v -> startActivity(new Intent(this, TreeActivity.class)));
         content.addView(tree);
 
-        LinearLayout models=RootsUi.section(this,sections,getString(R.string.roots_ui_models),"On-device model, acceleration and tests",false);
+        LinearLayout models=RootsUi.section(this,sections,getString(R.string.roots_ui_models),getString(R.string.roots_ui_models_detail),false);
         content=models;
-        Button download = button("Download local PLaMo model (~550 MB)");
+        Button download = button(getString(R.string.roots_ui_download_local_plamo_model_550_mb));
         download.setOnClickListener(v -> LocalPLaMoTranslationProvider.downloadModel(this, (message, error) -> runOnUiThread(() -> new AlertDialog.Builder(this).setMessage(error == null ? message : error).setPositiveButton(android.R.string.ok, null).show())));
         content.addView(download);
-        content=RootsUi.section(this,sections,getString(R.string.roots_ui_desktop),"Pair a desktop and remember familiar networks",false);
-        content.addView(text("Desktop bridge address (https://YOUR-PC:8223)", 13, 0xFFAAC8D4));
+        content=RootsUi.section(this,sections,getString(R.string.roots_ui_desktop),getString(R.string.roots_ui_desktop_detail),false);
+        content.addView(text(getString(R.string.roots_ui_desktop_bridge_address_https_your_pc), 13, 0xFFAAC8D4));
         bridgeAddress = new EditText(this);
         bridgeAddress.setSingleLine(true);
         bridgeAddress.setText(prefs.bridgeUrl());
@@ -131,7 +124,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         bridgeAddress.setHintTextColor(0xFF8AADB6);
         bridgeAddress.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         content.addView(bridgeAddress);
-        Button remember=button("Remember current network for desktop");
+        Button remember=button(getString(R.string.roots_ui_remember_current_network_for_desktop));
         remember.setOnClickListener(v->{
             try{
                 prefs.setBridgeUrl(bridgeAddress.getText().toString());
@@ -142,11 +135,10 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             }catch(IllegalArgumentException e){status.setText(e.getMessage());}
         });
         content.addView(remember);
-        content.addView(text("Run get-key.cmd on the desktop to copy the key and TLS certificate fingerprint together. Paste once below.", 13, 0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_desktop_key_help), 13, 0xFFAAC8D4));
         translationKey = new EditText(this);
         translationKey.setSingleLine(true);
-        translationKey.setHint(OverlayTranslationKeyStore.isConfigured(this)
-                ? "Key saved securely — leave blank to keep" : "Run get-key.cmd on desktop, paste key");
+        translationKey.setHint(OverlayTranslationKeyStore.isConfigured(this) ? getString(R.string.roots_ui_key_saved_securely_leave_blank_to) : getString(R.string.roots_ui_run_get_key_cmd_on_desktop));
         translationKey.setHintTextColor(0xFF8AADB6);
         translationKey.setTextColor(Color.WHITE);
         translationKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -155,18 +147,18 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         Button saveKey = button(getString(R.string.roots_ui_save_connection));
         saveKey.setOnClickListener(v -> saveTranslationConnection());
         content.addView(saveKey);
-        TextView desktopTestStatus=text("Tests only the desktop, with a fixed sample. Never falls back to phone.",13,0xFFAAC8D4);
-        Button testDesktop=button("Test desktop only");
+        TextView desktopTestStatus=text(getString(R.string.roots_ui_desktop_test_help),13,0xFFAAC8D4);
+        Button testDesktop=button(getString(R.string.roots_ui_test_desktop_only));
         content.addView(testDesktop);
         content.addView(desktopTestStatus);
         testDesktop.setOnClickListener(v->{
             // Do not silently test an older saved destination when an edit is pending.
             String entered=bridgeAddress.getText().toString().trim().replaceAll("/+$","").replaceFirst("^http://","https://");
             if(!entered.equals(prefs.bridgeUrl())||!translationKey.getText().toString().trim().isEmpty()){
-                desktopTestStatus.setText("Save translation connection first, then test "+entered);
+                desktopTestStatus.setText(getString(R.string.roots_ui_save_translation_connection_first_then_test, entered));
                 return;
             }
-            testDesktop.setEnabled(false);desktopTestStatus.setText("Sending sample to "+prefs.bridgeUrl()+"…");
+            testDesktop.setEnabled(false);desktopTestStatus.setText(getString(R.string.roots_ui_sending_sample_to_1_s, prefs.bridgeUrl()));
             FastestComputeRouter.testDesktop(this,(message,error)->runOnUiThread(()->{
                 if(isDestroyed())return;
                 testDesktop.setEnabled(true);desktopTestStatus.setText(error==null?message:error);
@@ -210,7 +202,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         content.addView(targetLanguage);
 
         desktopTranslation = new CheckBox(this);
-        desktopTranslation.setText("Automatically use fastest paired compute (phone or desktop)");
+        desktopTranslation.setText(getString(R.string.roots_ui_automatically_use_fastest_paired_compute_phone));
         desktopTranslation.setTextColor(0xFFE5EFF4);
         desktopTranslation.setChecked(prefs.desktopTranslationEnabled());
         desktopTranslation.setOnCheckedChangeListener((button, checked) -> {
@@ -226,16 +218,14 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             }
             button.setChecked(false);
             if (!OverlayTranslationKeyStore.isConfigured(this)) {
-                status.setText("Save the desktop translation key first.");
+                status.setText(getString(R.string.roots_ui_save_the_desktop_translation_key_first));
                 return;
             }
             new AlertDialog.Builder(this)
-                    .setTitle("Allow sending X text to your desktop?")
-                    .setMessage("Roots may send selected visible X text to your paired desktop when it is available and faster, including in automatic mode. " +
-                            "Content may include sensitive posts or private messages. Requests are encrypted with the paired key. " +
-                            "The phone remains available as a fallback. No location or Wi-Fi name is required. Continue?")
+                    .setTitle(getString(R.string.roots_ui_allow_sending_x_text_to_your))
+                    .setMessage(getString(R.string.roots_ui_roots_may_send_selected_visible_x))
                     .setNegativeButton(R.string.roots_ui_later, null)
-                    .setPositiveButton("I consent to desktop translation", (dialog, which) -> {
+                    .setPositiveButton(R.string.roots_ui_i_consent_to_desktop_translation, (dialog, which) -> {
                         prefs.setDesktopTranslationEnabled(true);
                         TranslationRuntime.disconnect();
                         TranslationRuntime.startCompute(this);
@@ -268,25 +258,25 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         translationMode.setOnCheckedChangeListener((group, selectedId) -> {
             if (selectedId == autoModeId && !prefs.translationEnabled()) {
                 group.check(manualModeId);
-                status.setText("Grant X text processing consent before using Automatic mode.");
+                status.setText(getString(R.string.roots_ui_grant_x_text_processing_consent_before));
                 return;
             }
             prefs.setAutoPreview(selectedId == autoModeId);
             refreshStatus();
         });
         content.addView(translationMode);
-        content.addView(text("Predictive translation scheduling", 13, 0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_predictive_translation_scheduling), 13, 0xFFAAC8D4));
         CheckBox activity = new CheckBox(this);
-        activity.setText("Show translation activity dot");
+        activity.setText(getString(R.string.roots_ui_show_translation_activity_dot));
         activity.setTextColor(0xFFE5EFF4);
         activity.setChecked(prefs.showTranslationActivity());
         activity.setOnCheckedChangeListener((button,checked)->prefs.setShowTranslationActivity(checked));
         content.addView(activity);
-        content.addView(text("Roots prioritizes readable posts using measured scroll direction and learned backend latency. Names follow viable bodies; recently seen content is a lower-priority rollup at rest. One provider request is outstanding so waiting work can be reprioritized instead of piling up in a FIFO. Manual requests take the next available slot.", 12, 0xFFAAC8D4));
-        content=RootsUi.section(this,sections,getString(R.string.roots_ui_appearance),"Match your X theme",false);
-        content.addView(text("Inline overlay theme", 13, 0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_scheduling_help), 12, 0xFFAAC8D4));
+        content=RootsUi.section(this,sections,getString(R.string.roots_ui_appearance),getString(R.string.roots_ui_appearance_detail),false);
+        content.addView(text(getString(R.string.roots_ui_inline_overlay_theme), 13, 0xFFAAC8D4));
         inlineAppearance = new Spinner(this);
-        String[] appearanceLabels = { "Follow Android system", "X Black", "X Dim", "X Light" };
+        String[] appearanceLabels = { getString(R.string.roots_ui_follow_android_system), getString(R.string.roots_ui_x_black), getString(R.string.roots_ui_x_dim), getString(R.string.roots_ui_x_light) };
         String[] appearanceValues = {
                 AutoInlineThemeService.SYSTEM, AutoInlineThemeService.BLACK,
                 AutoInlineThemeService.DIM, AutoInlineThemeService.LIGHT
@@ -305,10 +295,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         });
         content.addView(inlineAppearance);
         content.addView(text(
-            "Automatic mode places touch-through translated text over the original " +
-            "post body, without adding a card below it. Expansion controls open clipped translations. Likes, media, and post " +
-            "actions remain accessible. Longer translations are shortened to fit " +
-            "the original text area. Manual mode keeps the existing ⇄ controls.",
+            getString(R.string.roots_ui_overlay_help),
             12, 0xFFAAC8D4));
 
         content=permissions;
@@ -317,20 +304,20 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         content.addView(system);
 
         content=models;
-        content.addView(text("Local inference acceleration", 16, 0xFFFFFFFF));
+        content.addView(text(getString(R.string.roots_ui_local_inference_acceleration), 16, 0xFFFFFFFF));
         boolean vulkanBuilt=LocalPLaMoTranslationProvider.vulkanBuilt();
         CheckBox vulkan = new CheckBox(this);
-        vulkan.setText(vulkanBuilt ? "Vulkan GPU (experimental; compare latency and output)" : "Vulkan GPU (not included in this APK)");
+        vulkan.setText(vulkanBuilt ? getString(R.string.roots_ui_vulkan_gpu_experimental_compare_latency_and) : getString(R.string.roots_ui_vulkan_gpu_not_included_in_this));
         vulkan.setTextColor(0xFFE5EFF4);
         vulkan.setEnabled(vulkanBuilt);
         if(!vulkanBuilt && prefs.localVulkanEnabled()) prefs.setLocalVulkanEnabled(false);
         vulkan.setChecked(prefs.localVulkanEnabled());
         vulkan.setOnCheckedChangeListener((button,checked)->prefs.setLocalVulkanEnabled(checked));
         content.addView(vulkan);
-        content.addView(text("CPU thread count (also used for GPU fallback operations)", 13, 0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_cpu_thread_count_also_used_for), 13, 0xFFAAC8D4));
         Spinner threads = new Spinner(this);
         int[] threadValues={0,2,4,6,8};
-        String[] threadLabels={"Auto (up to 6)", "2 threads", "4 threads", "6 threads", "8 threads"};
+        String[] threadLabels={getString(R.string.roots_ui_auto_up_to_6), getString(R.string.roots_ui_2_threads), getString(R.string.roots_ui_4_threads), getString(R.string.roots_ui_6_threads), getString(R.string.roots_ui_8_threads)};
         RootsUi.styleSpinner(this, threads, threadLabels);
         for(int i=0;i<threadValues.length;i++)if(threadValues[i]==prefs.localThreadSetting())threads.setSelection(i);
         threads.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
@@ -338,15 +325,15 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             @Override public void onNothingSelected(AdapterView<?> parent){}
         });
         content.addView(threads);
-        content.addView(text("ARM-optimized CPU kernels are enabled in the standard ARM64 build. Use the same sample twice or three times per setting; exclude first model load, and check the output. GPU is opt-in because driver compatibility and speed vary.",12,0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_acceleration_help),12,0xFFAAC8D4));
 
-        content.addView(text("PLaMo translation connection test", 18, 0xFFFFFFFF));
+        content.addView(text(getString(R.string.roots_ui_plamo_translation_connection_test), 18, 0xFFFFFFFF));
         Button sample = button(getString(R.string.roots_ui_test_translation));
         content.addView(sample);
-        preview = text("Sample: Bonjour à tous!", 14, 0xFFE5EFF4);
+        preview = text(getString(R.string.roots_ui_sample_bonjour_a_tous), 14, 0xFFE5EFF4);
         content.addView(preview);
         sample.setOnClickListener(v -> {
-            preview.setText("Translating with PLaMo…");
+            preview.setText(getString(R.string.roots_ui_translating_with_plamo));
             sample.setEnabled(false);
             long start=android.os.SystemClock.elapsedRealtime();
             String acceleration=prefs.desktopTranslationEnabled()?"Automatic paired compute":
@@ -357,22 +344,21 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 @Override public void completed(String result,String error){runOnUiThread(() -> {
                     if(isDestroyed())return;
                     sample.setEnabled(true);
-                    preview.setText((error == null ? "PLaMo: " + result : "Cannot translate: " + error) +
-                        "\nTransport: " + TranslationRuntime.transportStatus() + "\n" + acceleration + "\nElapsed: " + (android.os.SystemClock.elapsedRealtime()-start) + " ms");
+                    preview.setText(getString(R.string.roots_ui_1_s_transport_2_s_3, (error == null ? "PLaMo: " + result : "Cannot translate: " + error), TranslationRuntime.transportStatus(), acceleration, (android.os.SystemClock.elapsedRealtime()-start)));
                 });}
                 });
         });
 
-        content=RootsUi.section(this,sections,getString(R.string.roots_ui_intelligence),"General reasoning · phone or paired desktop",true);
-        content.addView(text("Qwen3.5 0.8B is the default. Phone models load on request, release idle context after 30 seconds and unload weights after two minutes. Translation remains independent.",13,0xFFAAC8D4));
+        content=RootsUi.section(this,sections,getString(R.string.roots_ui_intelligence),getString(R.string.roots_ui_intelligence_detail),true);
+        content.addView(text(getString(R.string.roots_ui_intelligence_help),13,0xFFAAC8D4));
         Spinner intelligence=new Spinner(this);
         RootsUi.styleSpinner(this,intelligence,IntelligenceModel.labels());
         intelligence.setSelection(IntelligenceModel.selected(this).ordinal());
         content.addView(intelligence);
         TextView intelligenceStatus=text(LocalIntelligenceProvider.status(this,IntelligenceModel.selected(this)),14,0xFFE5EFF4);
-        content.addView(text("Desktop intelligence uses the private Internal Mesh, not public Axons. Run launch-intelligence-remote.cmd for away-from-home use or launch-intelligence.cmd for LAN; pair using get-intelligence-key.cmd. When enabled, your general intelligence requests, Mesh diagnosis reports and approved Axon reference notes are sent to that paired PC. Poetic Movement and element-flow profiling continue on the phone.",13,0xFFAAC8D4));
+        content.addView(text(getString(R.string.roots_ui_desktop_intelligence_help),13,0xFFAAC8D4));
         CheckBox desktopIntelligence=new CheckBox(this);
-        desktopIntelligence.setText("Use desktop intelligence");desktopIntelligence.setTextColor(0xFFE5EFF4);
+        desktopIntelligence.setText(getString(R.string.roots_ui_use_desktop_intelligence));desktopIntelligence.setTextColor(0xFFE5EFF4);
         desktopIntelligence.setChecked(prefs.desktopIntelligenceEnabled());content.addView(desktopIntelligence);
         EditText intelligenceAddress=new EditText(this);intelligenceAddress.setSingleLine(true);
         intelligenceAddress.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
@@ -381,15 +367,15 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         intelligenceKey.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         if(android.os.Build.VERSION.SDK_INT>=26)intelligenceKey.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         intelligenceKey.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(129)});
-        intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this)?"Intelligence key saved — leave blank to keep":"Paste key from get-intelligence-key.cmd");content.addView(intelligenceKey);
+        intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this) ? getString(R.string.roots_ui_intelligence_key_saved_leave_blank_to) : getString(R.string.roots_ui_paste_key_from_get_intelligence_key));content.addView(intelligenceKey);
         desktopIntelligence.setOnCheckedChangeListener((button,checked)->{
             if(checked&&(prefs.desktopIntelligenceUrl().isEmpty()||!DesktopIntelligenceKeyStore.configured(this))){
-                desktopIntelligence.setChecked(false);intelligenceStatus.setText("Save the PC intelligence address and its connection key first.");return;
+                desktopIntelligence.setChecked(false);intelligenceStatus.setText(getString(R.string.roots_ui_save_the_pc_intelligence_address_and));return;
             }
             prefs.setDesktopIntelligenceEnabled(checked);
             intelligenceStatus.setText(LocalIntelligenceProvider.status(this,IntelligenceModel.selected(this)));
         });
-        Button saveIntelligence=button("Save intelligence connection");content.addView(saveIntelligence);
+        Button saveIntelligence=button(getString(R.string.roots_ui_save_intelligence_connection));content.addView(saveIntelligence);
         saveIntelligence.setOnClickListener(v->{
             try{
                 String base=DesktopIntelligenceProtocol.baseUrl(intelligenceAddress.getText().toString());
@@ -398,11 +384,11 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 DesktopIntelligenceProvider.disconnect();
                 if(!typed.isEmpty())DesktopIntelligenceKeyStore.save(this,typed);
                 prefs.setDesktopIntelligenceUrl(base);intelligenceAddress.setText(base);intelligenceKey.setText("");
-                intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this)?"Intelligence key saved — leave blank to keep":"Paste key from get-intelligence-key.cmd");
-                intelligenceStatus.setText("Intelligence connection saved. Test it, then enable Use desktop intelligence.");
+                intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this) ? getString(R.string.roots_ui_intelligence_key_saved_leave_blank_to) : getString(R.string.roots_ui_paste_key_from_get_intelligence_key));
+                intelligenceStatus.setText(getString(R.string.roots_ui_intelligence_connection_saved_test_it_then));
             }catch(Exception error){intelligenceStatus.setText(error.getMessage());}
         });
-        Button copyInternalIdentity=button("Copy my Internal Mesh device identity");content.addView(copyInternalIdentity);
+        Button copyInternalIdentity=button(getString(R.string.roots_ui_copy_my_internal_mesh_device_identity));content.addView(copyInternalIdentity);
         copyInternalIdentity.setOnClickListener(v->{
             // Public device keys only; no bearer or private key in clipboard.
             new Thread(()->{
@@ -411,30 +397,30 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                     runOnUiThread(()->{
                         android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
                         if(clipboard!=null)clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Internal Mesh device identity",identity));
-                        intelligenceStatus.setText("Internal device identity copied. On your PC run allow-internal-device.cmd and paste these two lines. Only approved devices may connect.");
+                        intelligenceStatus.setText(getString(R.string.roots_ui_internal_device_identity_copied_on_your));
                     });
-                }catch(Exception e){runOnUiThread(()->intelligenceStatus.setText("Could not create Internal Mesh identity. Build the Whirlwind Android library first."));}
+                }catch(Exception e){runOnUiThread(()->intelligenceStatus.setText(getString(R.string.roots_ui_could_not_create_internal_mesh_identity)));}
             },"RootsInternalIdentity").start();
         });
-        Button testIntelligenceConnection=button("Test desktop intelligence connection");content.addView(testIntelligenceConnection);
+        Button testIntelligenceConnection=button(getString(R.string.roots_ui_test_desktop_intelligence_connection));content.addView(testIntelligenceConnection);
         testIntelligenceConnection.setOnClickListener(v->{
             try{
                 if(!DesktopIntelligenceProtocol.baseUrl(intelligenceAddress.getText().toString()).equals(prefs.desktopIntelligenceUrl())||
                     !intelligenceKey.getText().toString().trim().isEmpty()){
-                    intelligenceStatus.setText("Save intelligence connection first, then test the saved address.");return;
+                    intelligenceStatus.setText(getString(R.string.roots_ui_save_intelligence_connection_first_then_test));return;
                 }
             }catch(IllegalArgumentException error){intelligenceStatus.setText(error.getMessage());return;}
-            testIntelligenceConnection.setEnabled(false);intelligenceStatus.setText("Checking the intelligence listener on port 8221…");
+            testIntelligenceConnection.setEnabled(false);intelligenceStatus.setText(getString(R.string.roots_ui_checking_the_intelligence_listener_on_port));
             DesktopIntelligenceProvider.testConnection(this,IntelligenceModel.selected(this),(message,error)->runOnUiThread(()->{
                 if(isDestroyed())return;testIntelligenceConnection.setEnabled(true);intelligenceStatus.setText(error==null?message:error);
             }));
         });
-        Button clearIntelligence=button("Clear intelligence connection key");content.addView(clearIntelligence);
+        Button clearIntelligence=button(getString(R.string.roots_ui_clear_intelligence_connection_key));content.addView(clearIntelligence);
         clearIntelligence.setOnClickListener(v->{
             prefs.setDesktopIntelligenceEnabled(false);desktopIntelligence.setChecked(false);
             try{
-                DesktopIntelligenceKeyStore.clear(this);intelligenceKey.setText("");intelligenceKey.setHint("Paste key from get-intelligence-key.cmd");
-                intelligenceStatus.setText("Desktop intelligence key removed. Intelligence now runs on the phone.");
+                DesktopIntelligenceKeyStore.clear(this);intelligenceKey.setText("");intelligenceKey.setHint(getString(R.string.roots_ui_paste_key_from_get_intelligence_key));
+                intelligenceStatus.setText(getString(R.string.roots_ui_desktop_intelligence_key_removed_intelligence_now));
             }catch(Exception error){intelligenceStatus.setText(error.getMessage());}
         });
         intelligence.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
@@ -444,14 +430,14 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             }
             public void onNothingSelected(AdapterView<?> parent){}
         });
-        Button intelligenceDownload=button("Download selected intelligence model");
+        Button intelligenceDownload=button(getString(R.string.roots_ui_download_selected_intelligence_model));
         content.addView(intelligenceDownload);
         intelligenceDownload.setOnClickListener(v->{
             IntelligenceModel model=IntelligenceModel.values()[intelligence.getSelectedItemPosition()];
             new AlertDialog.Builder(this).setTitle(model.label)
-                .setMessage("Download verified GGUF weights for on-device intelligence over unmetered network. Model terms: "+model.terms()+". The desktop uses its own model installation.")
-                .setNeutralButton("Review terms",(d,w)->startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(model.terms()))))
-                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton("Agree and download",(d,w)->
+                .setMessage(getString(R.string.roots_ui_download_verified_gguf_weights_for_on, model.terms()))
+                .setNeutralButton(R.string.roots_ui_review_terms,(d,w)->startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(model.terms()))))
+                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_agree_and_download,(d,w)->
                     LocalIntelligenceProvider.download(this,model,(message,error)->runOnUiThread(()->{
                         if(!isDestroyed())intelligenceStatus.setText(error==null?message:error);
                     }))).show();
@@ -461,11 +447,11 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         intelligenceInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(3000)});
         intelligenceInput.setText("Explain the relationship in this image: the root listens for rain before the sky speaks.");
         content.addView(intelligenceInput);
-        Button intelligenceTest=button("Test general intelligence");
+        Button intelligenceTest=button(getString(R.string.roots_ui_test_general_intelligence));
         content.addView(intelligenceTest);
         intelligenceTest.setOnClickListener(v->{
             IntelligenceModel model=IntelligenceModel.values()[intelligence.getSelectedItemPosition()];
-            intelligenceTest.setEnabled(false);intelligenceStatus.setText("Queued…");
+            intelligenceTest.setEnabled(false);intelligenceStatus.setText(getString(R.string.roots_ui_queued));
             LocalIntelligenceProvider.generate(this,model,intelligenceInput.getText().toString(),new LocalIntelligenceProvider.Result(){
                 @Override public void partial(String prefix){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(intelligenceStatus,prefix);});}
                 @Override public void completed(String message,String error){runOnUiThread(()->{
@@ -473,13 +459,13 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 });}
             });
         });
-        Button runtimeNeed=button("Resolve request through Axon");
+        Button runtimeNeed=button(getString(R.string.roots_ui_resolve_request_through_axon));
         runtimeNeed.setOnClickListener(v->{
             IntelligenceModel model=IntelligenceModel.values()[intelligence.getSelectedItemPosition()];
             String request=intelligenceInput.getText().toString();
-            if(request.trim().isEmpty()||request.length()>1500||request.indexOf('<')>=0){intelligenceStatus.setText("Enter plain text (up to 1500 characters).");return;}
+            if(request.trim().isEmpty()||request.length()>1500||request.indexOf('<')>=0){intelligenceStatus.setText(getString(R.string.roots_ui_enter_plain_text_up_to_1500));return;}
             AxonRuntime.choose(this,request,plan->{
-                runtimeNeed.setEnabled(false);intelligenceTest.setEnabled(false);intelligenceStatus.setText("Preparing intelligence and Axon references…");
+                runtimeNeed.setEnabled(false);intelligenceTest.setEnabled(false);intelligenceStatus.setText(getString(R.string.roots_ui_preparing_intelligence_and_axon_references));
                 LocalIntelligenceProvider.generateWithAxon(this,model,request,plan,new LocalIntelligenceProvider.Result(){
                     @Override public void partial(String prefix){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(intelligenceStatus,prefix);});}
                     @Override public void completed(String message,String error){runOnUiThread(()->{
@@ -488,7 +474,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 });
             },error->intelligenceStatus.setText(error),()->{});
         });content.addView(runtimeNeed);
-        Button intelligenceRelease=button("Release intelligence memory");
+        Button intelligenceRelease=button(getString(R.string.roots_ui_release_intelligence_memory));
         intelligenceRelease.setOnClickListener(v->LocalIntelligenceProvider.release((message,error)->runOnUiThread(()->{
             if(!isDestroyed())intelligenceStatus.setText(error==null?message:error);
         })));
@@ -498,47 +484,47 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         movement.setOnClickListener(view->startActivity(new Intent(this,PoeticMovementActivity.class)));
         content.addView(movement);
 
-        content=RootsUi.section(this,sections,"Gemma flow analyzer","Observed model elements · optional dense inference profiling",false);
-        content.addView(text("Measures relative activation energy in 32-channel FFN, attention-output and residual groups during one prefill row and up to eight decode rows. Baselines are private, per exact model and task. Full dense inference is preserved. Profiling may slow generation.",13,0xFFAAC8D4));
+        content=RootsUi.section(this,sections,getString(R.string.roots_ui_gemma_flow_analyzer),getString(R.string.roots_ui_flow_detail),false);
+        content.addView(text(getString(R.string.roots_ui_flow_help),13,0xFFAAC8D4));
         android.widget.CheckBox observe=new android.widget.CheckBox(this);
-        observe.setText("Observe intelligence requests and advise hot FFN pages");observe.setTextColor(0xFFE5EFF4);
+        observe.setText(getString(R.string.roots_ui_observe_intelligence_requests_and_advise_hot));observe.setTextColor(0xFFE5EFF4);
         observe.setChecked(ElementFlow.enabled(this));
         observe.setOnCheckedChangeListener((v,checked)->ElementFlow.setEnabled(this,checked));content.addView(observe);
-        TextView flowStatus=text("Select a model above and run a general intelligence or Poetic Movement request.",13,0xFFE5EFF4);
-        Button inspectFlow=button("Read selected model flow");
+        TextView flowStatus=text(getString(R.string.roots_ui_select_a_model_above_and_run),13,0xFFE5EFF4);
+        Button inspectFlow=button(getString(R.string.roots_ui_read_selected_model_flow));
         inspectFlow.setOnClickListener(v->{
             IntelligenceModel chosen=IntelligenceModel.values()[intelligence.getSelectedItemPosition()];
             inspectFlow.setEnabled(false);
             java.util.concurrent.CompletableFuture.supplyAsync(()->ElementFlow.report(this,chosen)).whenComplete((result,error)->runOnUiThread(()->{
-                if(isDestroyed())return;inspectFlow.setEnabled(true);flowStatus.setText(error==null?result:"Flow report unavailable");
+                if(isDestroyed())return;inspectFlow.setEnabled(true);flowStatus.setText(error==null ? result : getString(R.string.roots_ui_flow_report_unavailable));
             }));
         });
         content.addView(inspectFlow);
         content.addView(flowStatus);
-        Button resetFlow=button("Clear selected model baseline");
+        Button resetFlow=button(getString(R.string.roots_ui_clear_selected_model_baseline));
         resetFlow.setOnClickListener(v->{
             IntelligenceModel chosen=IntelligenceModel.values()[intelligence.getSelectedItemPosition()];
-            new AlertDialog.Builder(this).setTitle("Clear measured flow?")
-                .setMessage("Clears aggregate observations for "+chosen.label+". Model weights and Tree are unchanged.")
+            new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_clear_measured_flow))
+                .setMessage(getString(R.string.roots_ui_clears_aggregate_observations_for_1_s, chosen.label))
                 .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_clear,(d,w)->{
                     try{LocalPLaMoTranslationProvider.WORK.execute(()->{
-                        try{ElementFlow.clear(this,chosen);runOnUiThread(()->{if(!isDestroyed())flowStatus.setText("Baseline cleared");});}
-                        catch(Exception e){runOnUiThread(()->{if(!isDestroyed())flowStatus.setText("Could not clear baseline");});}
-                    });}catch(java.util.concurrent.RejectedExecutionException e){flowStatus.setText("Local inference queue busy");}
+                        try{ElementFlow.clear(this,chosen);runOnUiThread(()->{if(!isDestroyed())flowStatus.setText(getString(R.string.roots_ui_baseline_cleared));});}
+                        catch(Exception e){runOnUiThread(()->{if(!isDestroyed())flowStatus.setText(getString(R.string.roots_ui_could_not_clear_baseline));});}
+                    });}catch(java.util.concurrent.RejectedExecutionException e){flowStatus.setText(getString(R.string.roots_ui_local_inference_queue_busy));}
                 }).show();
         });content.addView(resetFlow);
 
-        content=RootsUi.section(this,sections,"FunctionGemma","Specialized operation proposals",false);
-        content.addView(text("FunctionGemma 270M selects a bounded operation and proposes arguments. It does not execute tools, modify the Tree, or establish facts. Text entered here is processed on this device; CPU is used independently of the translation GPU setting.",13,0xFFAAC8D4));
-        Button functionDownload=button("Download FunctionGemma Q8 (~292 MB)");
+        content=RootsUi.section(this,sections,"FunctionGemma",getString(R.string.roots_ui_function_detail),false);
+        content.addView(text(getString(R.string.roots_ui_function_help),13,0xFFAAC8D4));
+        Button functionDownload=button(getString(R.string.roots_ui_download_functiongemma_q8_292_mb));
         content.addView(functionDownload);
-        TextView functionStatus=text("Download the model, then test a request.",14,0xFFE5EFF4);
+        TextView functionStatus=text(getString(R.string.roots_ui_download_the_model_then_test_a),14,0xFFE5EFF4);
         functionDownload.setOnClickListener(v -> new AlertDialog.Builder(this)
-            .setTitle("FunctionGemma model terms")
-            .setMessage("Google Gemma terms apply. Review https://ai.google.dev/gemma/terms before downloading. Model weights are downloaded from Hugging Face over Wi-Fi; your requests remain on-device.")
-            .setNeutralButton("Review terms",(d,w)->startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(LocalFunctionGemmaProvider.TERMS))))
+            .setTitle(getString(R.string.roots_ui_functiongemma_model_terms))
+            .setMessage(getString(R.string.roots_ui_google_gemma_terms_apply_review_https))
+            .setNeutralButton(R.string.roots_ui_review_terms,(d,w)->startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(LocalFunctionGemmaProvider.TERMS))))
             .setNegativeButton(R.string.roots_ui_cancel,null)
-            .setPositiveButton("Agree and download",(d,w)->LocalFunctionGemmaProvider.download(this,(message,error)->runOnUiThread(()->functionStatus.setText(error==null?message:error))))
+            .setPositiveButton(R.string.roots_ui_agree_and_download,(d,w)->LocalFunctionGemmaProvider.download(this,(message,error)->runOnUiThread(()->functionStatus.setText(error==null?message:error))))
             .show());
         EditText functionInput=new EditText(this);
         functionInput.setTextColor(0xFFE5EFF4);
@@ -548,11 +534,11 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         functionInput.setMinLines(2);
         functionInput.setText("Examine the semantic displacement: your eyes disturb the sea when it feels too rough.");
         content.addView(functionInput);
-        Button functionSample=button("Test FunctionGemma operation proposal");
+        Button functionSample=button(getString(R.string.roots_ui_test_functiongemma_operation_proposal));
         content.addView(functionSample);
         functionSample.setOnClickListener(v->{
             functionSample.setEnabled(false);
-            functionStatus.setText("Inspecting the request locally…");
+            functionStatus.setText(getString(R.string.roots_ui_inspecting_the_request_locally));
             LocalFunctionGemmaProvider.propose(this,functionInput.getText().toString(),new LocalFunctionGemmaProvider.Result(){
                 @Override public void partial(String prefix){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(functionStatus,prefix);});}
                 @Override public void completed(String message,String error){runOnUiThread(()->{
@@ -562,16 +548,13 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 });}
             });
         });
-        Button functionRelease=button("Release FunctionGemma memory");
+        Button functionRelease=button(getString(R.string.roots_ui_release_functiongemma_memory));
         content.addView(functionRelease);
         functionRelease.setOnClickListener(v->LocalFunctionGemmaProvider.release(this,(message,error)->runOnUiThread(()->functionStatus.setText(error==null?message:error))));
         content.addView(functionStatus);
 
         content.addView(text(
-            "In Manual mode, tap the ⇄ button positioned next to each post body. " +
-            "In Automatic mode, translated text appears directly over the original post text, " +
-            "with touches passed through to X. Only the small expansion controls intercept taps. " +
-            "Text disappears when the original post moves off-screen or you leave X.",
+            getString(R.string.roots_ui_in_manual_mode_tap_the_button),
             13, 0xFFAAC8D4));
         // Put everyday controls first, leave maintenance and disclosure accessible.
         View translationCard=(View)translation.getParent();
@@ -589,7 +572,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             if (!typed.isEmpty()) {
                 OverlayTranslationKeyStore.save(this, typed);
                 translationKey.setText("");
-                translationKey.setHint("Key saved securely — leave blank to keep");
+                translationKey.setHint(getString(R.string.roots_ui_key_saved_securely_leave_blank_to));
             }
             int selected = targetLanguage.getSelectedItemPosition();
             String[] codes = TranslationLanguages.settingCodes();
@@ -598,20 +581,18 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             TranslationRuntime.startCompute(this);
             boolean remembered=FastestComputeRouter.rememberCurrent(this);
             refreshStatus();
-            status.setText(status.getText() + "\nTranslation connection saved."+(remembered?" Current network remembered.":""));
+            status.setText(getString(R.string.roots_ui_1_s_translation_connection_saved_2, status.getText(), (remembered?" Current network remembered.":"")));
         } catch (Exception error) {
-            status.setText("Could not save translation settings: " + error.getMessage());
+            status.setText(getString(R.string.roots_ui_could_not_save_translation_settings_1, error.getMessage()));
         }
     }
 
     private void showConsentDialog() {
         new AlertDialog.Builder(this)
-            .setTitle("Allow X screen text reading?")
-            .setMessage("Roots will inspect visible X text and screen coordinates and show an overlay. X may expose private or sensitive text. " +
-                "Only accessible X text is read. No text is transmitted to the desktop until you also enable the separate desktop translation consent. " +
-                "Do you consent to reading visible X text for translation?")
+            .setTitle(getString(R.string.roots_ui_allow_x_screen_text_reading))
+            .setMessage(getString(R.string.roots_ui_roots_will_inspect_visible_x_text))
             .setNegativeButton(R.string.roots_ui_later, null)
-            .setPositiveButton("I consent", (dialog, which) -> {
+            .setPositiveButton(R.string.roots_ui_i_consent, (dialog, which) -> {
                 prefs.setEnabled(true);
                 openAndroidSettings();
             })
@@ -644,16 +625,9 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         } else {
             guidance = "\nFirst grant consent here, then enable the service in Android settings.";
         }
-        status.setText("In-app consent: " + (on ? "ON" : "OFF") +
-                " | Android service: " + (granted ? "ON" : "OFF") +
-                guidance + "\nPaired compute permission: " +
-                (prefs.desktopTranslationEnabled() ? "ON" : "OFF") +
-                " · key: " + (OverlayTranslationKeyStore.isConfigured(this) ? "saved" : "missing") +
-                "\nDisplay mode: " + (prefs.autoPreview()
+        status.setText(getString(R.string.roots_ui_in_app_consent_1_s_android, (on ? "ON" : "OFF"), (granted ? "ON" : "OFF"), guidance, (prefs.desktopTranslationEnabled() ? "ON" : "OFF"), (OverlayTranslationKeyStore.isConfigured(this) ? "saved" : "missing"), (prefs.autoPreview()
                         ? "Automatic — show translations while scrolling"
-                        : "Manual — tap ⇄ to translate") +
-                "\nScheduling: predictive, one outstanding request\nBridge: " + prefs.bridgeUrl() +
-                "\nTransport: " + TranslationRuntime.transportStatus());
+                        : "Manual — tap ⇄ to translate"), prefs.bridgeUrl(), TranslationRuntime.transportStatus()));
         if (diagnostics != null) {
             diagnostics.setText(OverlayDiagnostics.summary(this));
         }
@@ -662,18 +636,18 @@ public final class OverlayTranslationSettingsActivity extends Activity {
     private void showPostInspector(){
         XAccessibilityInspector.Snapshot snapshot=XAccessibilityInspector.snapshot();
         AlertDialog.Builder dialog=new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("X timeline inspector");
+            .setTitle(getString(R.string.roots_ui_x_timeline_inspector));
         LinearLayout panel=RootsUi.column(this);
         panel.setBackgroundColor(RootsUi.BG);
         panel.setPadding(dp(16),dp(12),dp(16),dp(12));
         panel.addView(RootsUi.text(this,snapshot.status(),14,RootsUi.TEXT,true));
-        panel.addView(RootsUi.text(this,"Automatically records recent snapshots while local capture is on. Scroll X normally. Copy report shows post text first. Copy node attributes exports a recent snapshot, preferring settled post text and span payloads.",13,RootsUi.MUTED,false));
-        Button copy=button("Copy report");
+        panel.addView(RootsUi.text(this,getString(R.string.roots_ui_automatically_records_recent_snapshots_while_local),13,RootsUi.MUTED,false));
+        Button copy=button(getString(R.string.roots_ui_copy_report));
         copy.setEnabled(!snapshot.report().isEmpty());
         copy.setAlpha(copy.isEnabled()?1f:0.45f);
         copy.setOnClickListener(v->copyInspectorReport("X timeline report",snapshot.report()));
         panel.addView(copy);
-        Button attributes=button("Copy node attributes (JSON)");
+        Button attributes=button(getString(R.string.roots_ui_copy_node_attributes_json));
         attributes.setEnabled(!snapshot.attributes().isEmpty());
         attributes.setAlpha(attributes.isEnabled()?1f:0.45f);
         attributes.setOnClickListener(v->copyInspectorReport("X accessibility node attributes",snapshot.attributes()));
@@ -691,12 +665,12 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             panel.addView(scroll,new LinearLayout.LayoutParams(-1,height));
         }
         dialog.setView(panel).setNegativeButton(R.string.roots_ui_close,null);
-        dialog.setNeutralButton("Record 90 seconds",(d,w)->{
+        dialog.setNeutralButton(R.string.roots_ui_record_90_seconds,(d,w)->{
             if(!prefs.enabled()||!accessibilityEnabled()){
-                android.widget.Toast.makeText(this,"Enable Roots X accessibility first.",android.widget.Toast.LENGTH_LONG).show();return;
+                android.widget.Toast.makeText(this,getString(R.string.roots_ui_enable_roots_x_accessibility_first),android.widget.Toast.LENGTH_LONG).show();return;
             }
             XAccessibilityInspector.arm();
-            android.widget.Toast.makeText(this,"Scroll X normally, then return to the inspector.",android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this,getString(R.string.roots_ui_scroll_x_normally_then_return_to),android.widget.Toast.LENGTH_LONG).show();
         }).show();
     }
 
@@ -706,9 +680,9 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         try{
             // Diagnostic reports are plain text, not password/secret clips.
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label,report));
-            android.widget.Toast.makeText(this,"Report copied",android.widget.Toast.LENGTH_SHORT).show();
+            android.widget.Toast.makeText(this,getString(R.string.roots_ui_report_copied),android.widget.Toast.LENGTH_SHORT).show();
         }catch(RuntimeException error){
-            android.widget.Toast.makeText(this,"Could not copy the report.",android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this,getString(R.string.roots_ui_could_not_copy_the_report),android.widget.Toast.LENGTH_LONG).show();
         }
     }
 

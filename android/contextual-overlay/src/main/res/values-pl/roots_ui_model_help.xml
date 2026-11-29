@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Standardowa kompilacja ARM64 włącza jądra CPU zoptymalizowane dla ARM. Użyj tej samej próbki dwa lub trzy razy dla każdego ustawienia, pomiń pierwsze ładowanie modelu i sprawdź wynik. GPU jest opcjonalne ze względu na różną zgodność sterowników i szybkość."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M wybiera ograniczoną operację i proponuje argumenty. Nie wykonuje narzędzi, nie zmienia drzewa ani nie ustala faktów. Tekst wprowadzony tutaj jest przetwarzany na tym urządzeniu; CPU działa niezależnie od ustawienia GPU tłumaczenia."</string>
+    <string name="roots_ui_mesh_serve_help">"Uruchom nasłuchiwanie raz, aby automatycznie świadczyć usługę w tle i po ponownym uruchomieniu. Zatrzymanie nasłuchiwania wyłącza udostępnianie; zapisane zaproszenia pozostają ważne."</string>
+</resources>

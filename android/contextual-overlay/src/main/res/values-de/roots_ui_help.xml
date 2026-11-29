@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots priorisiert lesbare Beiträge anhand der gemessenen Scrollrichtung und der erlernten Backend-Latenz. Namen folgen geeigneten Beitragstexten; im Ruhezustand werden kürzlich gesehene Inhalte nachrangig verarbeitet. Es ist nur eine Anbieteranfrage aktiv, damit wartende Arbeit neu priorisiert werden kann, statt sich in einer FIFO-Warteschlange anzusammeln. Manuelle Anfragen erhalten den nächsten freien Platz."</string>
+    <string name="roots_ui_overlay_help">"Der automatische Modus legt übersetzten Text über den ursprünglichen Beitragstext und lässt Berührungen durch, ohne darunter eine Karte einzufügen. Bedienelemente zum Erweitern öffnen abgeschnittene Übersetzungen. Likes, Medien und Beitragsaktionen bleiben zugänglich. Längere Übersetzungen werden gekürzt, damit sie in den ursprünglichen Textbereich passen. Der manuelle Modus behält die ⇄-Bedienelemente bei."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B ist das Standardmodell. Telefonmodelle werden bei Bedarf geladen, geben nach 30 Sekunden den ungenutzten Kontext frei und entladen nach zwei Minuten die Gewichte. Die Übersetzung bleibt unabhängig."</string>
+</resources>

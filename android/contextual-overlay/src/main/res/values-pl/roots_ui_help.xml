@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots nadaje priorytet czytelnym wpisom według zmierzonego kierunku przewijania i wyuczonego opóźnienia silnika. Nazwy są przetwarzane po odpowiednich treściach wpisów; po zatrzymaniu ostatnio widziane treści mają niższy priorytet. Jednocześnie trwa jedno żądanie dostawcy, aby można było zmieniać kolejność oczekujących zadań zamiast gromadzić je w FIFO. Żądania ręczne zajmują następne wolne miejsce."</string>
+    <string name="roots_ui_overlay_help">"Tryb automatyczny nakłada tłumaczenie na oryginalną treść wpisu i przepuszcza dotknięcia, bez dodatkowej karty pod spodem. Przyciski rozwijania otwierają ucięte tłumaczenia. Polubienia, multimedia i działania pozostają dostępne. Dłuższe tłumaczenia są skracane, aby zmieścić się w oryginalnym obszarze. Tryb ręczny zachowuje kontrolki ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Domyślny model to Qwen3.5 0.8B. Modele telefonu są ładowane na żądanie, zwalniają bezczynny kontekst po 30 sekundach i usuwają wagi z pamięci po dwóch minutach. Tłumaczenie pozostaje niezależne."</string>
+</resources>

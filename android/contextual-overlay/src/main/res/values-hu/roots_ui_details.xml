@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Hozzájárulás a gyűjtéshez és Android-szolgáltatás"</string>
+    <string name="roots_ui_diagnostics_detail">"Vizsgálat és adatátvitel állapota"</string>
+    <string name="roots_ui_storage_detail">"Helyi megfigyelések, ágak és gyűjtés"</string>
+    <string name="roots_ui_models_detail">"Eszközön futó modell, gyorsítás és tesztek"</string>
+    <string name="roots_ui_desktop_detail">"Számítógép párosítása és ismert hálózatok megjegyzése"</string>
+    <string name="roots_ui_appearance_detail">"Igazodás az X témájához"</string>
+    <string name="roots_ui_intelligence_detail">"Általános érvelés · telefon vagy párosított számítógép"</string>
+    <string name="roots_ui_flow_detail">"Megfigyelt modellelemek · opcionális sűrűinferencia-profilozás"</string>
+    <string name="roots_ui_function_detail">"Specializált műveleti javaslatok"</string>
+    <string name="roots_ui_connection_detail">"Ellenőrizze ezt az eszközt és a kiválasztott partnereket."</string>
+    <string name="roots_ui_tree_sub">"Helyi megfigyelések és ágak"</string>
+    <string name="roots_ui_mesh_sub">"Tudás megosztása · fogadás közeli partnerektől"</string>
+    <string name="roots_ui_encounter_sub">"Automatikus tudáscsere Bluetooth-on"</string>
+    <string name="roots_ui_network_sub">"Külső Mesh · közös agy"</string>
+    <string name="roots_ui_external_sub">"Közös agy · nyilvános közzétételek"</string>
+    <string name="roots_ui_poetic_sub">"Forge labor · két helyi inferenciakérés"</string>
+    <string name="roots_ui_history_sub">"Élő · a telefon tényleges kérései"</string>
+    <string name="roots_ui_desktop_key_help">"Futtassa a get-key.cmd parancsot a számítógépen a kulcs és a TLS-tanúsítvány ujjlenyomatának együttes másolásához. Illessze be egyszer alább."</string>
+    <string name="roots_ui_desktop_test_help">"Csak a számítógépet teszteli rögzített mintával. Soha nem vált a telefonra."</string>
+    <string name="roots_ui_mesh_listening_help">"A figyelés megosztja a fát a csatlakoztatott partnerekkel."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"A Bluetooth felfedezi és összekapcsolja az Axonokat. A fogadás automatikusan a legjobb elérhető átvitelt használja."</string>
+    <string name="roots_ui_mesh_test_help">"Futtasson tesztet a kiválasztott modell elemzésének engedélyezéséhez."</string>
+</resources>

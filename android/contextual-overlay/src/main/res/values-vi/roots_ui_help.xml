@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots ưu tiên bài đăng đọc được theo hướng cuộn đo được và độ trễ của bộ xử lý đã học. Tên được xử lý sau nội dung bài đăng phù hợp; khi dừng, nội dung vừa xem được xử lý với ưu tiên thấp hơn. Chỉ có một yêu cầu nhà cung cấp đang xử lý để có thể sắp xếp lại công việc chờ thay vì dồn vào hàng đợi FIFO. Yêu cầu thủ công nhận vị trí trống tiếp theo."</string>
+    <string name="roots_ui_overlay_help">"Chế độ tự động phủ bản dịch lên nội dung bài đăng gốc và cho phép thao tác chạm xuyên qua, không thêm thẻ bên dưới. Nút mở rộng hiển thị bản dịch bị cắt. Lượt thích, phương tiện và thao tác bài đăng vẫn truy cập được. Bản dịch dài được rút ngắn để vừa vùng văn bản gốc. Chế độ thủ công giữ các nút ⇄ hiện có."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B là mặc định. Mô hình trên điện thoại được tải theo yêu cầu, giải phóng ngữ cảnh không hoạt động sau 30 giây và dỡ trọng số sau hai phút. Dịch thuật vẫn hoạt động độc lập."</string>
+</resources>

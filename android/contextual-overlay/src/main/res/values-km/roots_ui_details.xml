@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"ការយល់ព្រមប្រមូលទិន្នន័យ និងសេវា Android"</string>
+    <string name="roots_ui_diagnostics_detail">"ស្ថានភាពស្កេន និងការដឹកជញ្ជូនទិន្នន័យ"</string>
+    <string name="roots_ui_storage_detail">"ការសង្កេតក្នុងឧបករណ៍ មែកធាង និងការប្រមូល"</string>
+    <string name="roots_ui_models_detail">"ម៉ូដែលក្នុងឧបករណ៍ ការបង្កើនល្បឿន និងការសាកល្បង"</string>
+    <string name="roots_ui_desktop_detail">"ភ្ជាប់គូកុំព្យូទ័រ និងចងចាំបណ្តាញដែលស្គាល់"</string>
+    <string name="roots_ui_appearance_detail">"ផ្គូផ្គងស្បែក X របស់អ្នក"</string>
+    <string name="roots_ui_intelligence_detail">"ការវែកញែកទូទៅ · ទូរស័ព្ទ ឬកុំព្យូទ័រដែលបានភ្ជាប់គូ"</string>
+    <string name="roots_ui_flow_detail">"ធាតុម៉ូដែលដែលបានសង្កេត · ការវាស់វែងការសន្និដ្ឋានក្រាស់ជាជម្រើស"</string>
+    <string name="roots_ui_function_detail">"សំណើប្រតិបត្តិការជាក់លាក់"</string>
+    <string name="roots_ui_connection_detail">"ពិនិត្យឧបករណ៍នេះ និងឧបករណ៍ដៃគូដែលបានជ្រើស។"</string>
+    <string name="roots_ui_tree_sub">"ការសង្កេតក្នុងឧបករណ៍ និងមែកធាង"</string>
+    <string name="roots_ui_mesh_sub">"ចែករំលែកចំណេះដឹង · ទទួលពីឧបករណ៍នៅក្បែរ"</string>
+    <string name="roots_ui_encounter_sub">"ការផ្លាស់ប្តូរចំណេះដឹងដោយស្វ័យប្រវត្តិតាម Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh ខាងក្រៅ · ខួរក្បាលរួម"</string>
+    <string name="roots_ui_external_sub">"ខួរក្បាលរួម · ការបោះពុម្ពសាធារណៈ"</string>
+    <string name="roots_ui_poetic_sub">"មន្ទីរពិសោធន៍ Forge · សំណើសន្និដ្ឋានក្នុងឧបករណ៍ពីរ"</string>
+    <string name="roots_ui_history_sub">"ផ្ទាល់ · សំណើពិតពីទូរស័ព្ទនេះ"</string>
+    <string name="roots_ui_desktop_key_help">"ដំណើរការ get-key.cmd លើកុំព្យូទ័រដើម្បីចម្លងសោ និងស្នាមម្រាមដៃវិញ្ញាបនបត្រ TLS ជាមួយគ្នា។ បិទភ្ជាប់ម្តងនៅខាងក្រោម។"</string>
+    <string name="roots_ui_desktop_test_help">"សាកល្បងតែកុំព្យូទ័រដោយគំរូថេរ។ មិនប្តូរទៅទូរស័ព្ទទេ។"</string>
+    <string name="roots_ui_mesh_listening_help">"ការរង់ចាំការតភ្ជាប់ចែករំលែកដើមឈើរបស់អ្នកជាមួយឧបករណ៍ដែលបានភ្ជាប់។"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth រកឃើញ និងភ្ជាប់ Axon។ ការទទួលប្រើមធ្យោបាយដឹកជញ្ជូនល្អបំផុតដែលមានដោយស្វ័យប្រវត្តិ។"</string>
+    <string name="roots_ui_mesh_test_help">"ដំណើរការការសាកល្បងដើម្បីបើកការវិភាគជាមួយម៉ូដែលដែលបានជ្រើស។"</string>
+</resources>

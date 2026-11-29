@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"収集への同意と Android サービス"</string>
+    <string name="roots_ui_diagnostics_detail">"スキャンと通信の状態"</string>
+    <string name="roots_ui_storage_detail">"ローカルの観測記録、ブランチ、収集"</string>
+    <string name="roots_ui_models_detail">"端末内モデル、アクセラレーション、テスト"</string>
+    <string name="roots_ui_desktop_detail">"デスクトップをペアリングし、既知のネットワークを記憶"</string>
+    <string name="roots_ui_appearance_detail">"X のテーマに合わせる"</string>
+    <string name="roots_ui_intelligence_detail">"汎用推論 · スマートフォンまたはペアリング済みのデスクトップ"</string>
+    <string name="roots_ui_flow_detail">"観測されたモデル要素 · オプションの密な推論プロファイリング"</string>
+    <string name="roots_ui_function_detail">"特化した操作の提案"</string>
+    <string name="roots_ui_connection_detail">"この端末と選択したピアを確認します。"</string>
+    <string name="roots_ui_tree_sub">"ローカルの観測記録とブランチ"</string>
+    <string name="roots_ui_mesh_sub">"知識を共有 · 近くのピアから受信"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth による自動知識交換"</string>
+    <string name="roots_ui_network_sub">"外部 Mesh · 共有ブレイン"</string>
+    <string name="roots_ui_external_sub">"共有ブレイン · 公開された知識"</string>
+    <string name="roots_ui_poetic_sub">"Forge ラボ · 2 回のローカル推論リクエスト"</string>
+    <string name="roots_ui_history_sub">"リアルタイム · このスマートフォンからの実際のリクエスト"</string>
+    <string name="roots_ui_desktop_key_help">"デスクトップで get-key.cmd を実行して、キーと TLS 証明書のフィンガープリントをまとめてコピーします。下の欄に一度貼り付けてください。"</string>
+    <string name="roots_ui_desktop_test_help">"固定サンプルでデスクトップのみをテストします。スマートフォンへのフォールバックは行いません。"</string>
+    <string name="roots_ui_mesh_listening_help">"待ち受けを開始すると、接続したピアとあなたのツリーを共有します。"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth で Axon を検出してバインドします。受信には利用可能な最適の通信手段が自動的に選ばれます。"</string>
+    <string name="roots_ui_mesh_test_help">"テストを実行すると、選択したモデルで分析できるようになります。"</string>
+</resources>

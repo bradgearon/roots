@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"පරිගණක බුද්ධිය පොදු Axon වෙනුවට පුද්ගලික Internal Mesh භාවිතා කරයි. නිවසින් පිටත launch-intelligence-remote.cmd හෝ LAN සඳහා launch-intelligence.cmd ධාවනය කර get-intelligence-key.cmd මගින් යුගල කරන්න. සක්‍රිය විට සාමාන්‍ය බුද්ධි ඉල්ලීම්, Mesh දෝෂ විනිශ්චය වාර්තා සහ අනුමත Axon යොමු සටහන් යුගල කළ PC වෙත යවයි. Poetic Movement සහ අංග ප්‍රවාහ පැතිකඩකරණය දුරකථනයේ පවතී."</string>
+    <string name="roots_ui_flow_help">"එක් prefill පේළියක සහ decode පේළි අටක් දක්වා නාලිකා 32 ක FFN, attention-output සහ residual කණ්ඩායම්වල සාපේක්ෂ සක්‍රියකරණ ශක්තිය මනී. මූලික අගයන් පුද්ගලික වන අතර නිශ්චිත ආකෘතියට සහ කාර්යයට අදාළ වේ. සම්පූර්ණ ඝන අනුමානය පවත්වා ගනී. පැතිකඩකරණය ජනනය මන්දගාමී කළ හැකිය."</string>
+    <string name="roots_ui_mesh_receive_help">"ලබාගැනීම ස්වයංක්‍රීයව බැඳුණු ළඟ උපාංග ඇතුළු සුරැකි Axon සමමුහුර්ත කරයි. විශාල මාරු සඳහා Wi-Fi ප්‍රමුඛය; Bluetooth නොබැඳි විකල්පයයි. අමතර පුද්ගලික LAN සම උපාංගයකට පමණක් ආරාධනාව ඇතුළත් කරන්න."</string>
+</resources>

@@ -28,11 +28,11 @@ public final class InferenceHistoryActivity extends Activity {
         super.onCreate(state);
         history=InferenceHistory.get(this);
         LinearLayout shell=RootsUi.shell(this);
-        shell.addView(RootsUi.header(this,getString(R.string.roots_ui_history),"Live · actual requests from this phone"));
+        shell.addView(RootsUi.header(this,getString(R.string.roots_ui_history),getString(R.string.roots_ui_history_sub)));
         LinearLayout top=RootsUi.column(this);top.setPadding(dp(16),0,dp(16),dp(8));shell.addView(top);
         summary=RootsUi.text(this,"",14,RootsUi.TEXT,true);top.addView(summary);
-        TextView hint=RootsUi.text(this,"Last 100 attempts · desktop completion means an authenticated response. No source text is saved here.",12,RootsUi.MUTED,false);top.addView(hint);
-        top.addView(RootsUi.action(this,"Clear history",()->new AlertDialog.Builder(this).setMessage("Clear the saved inference history?").setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_clear,(d,w)->history.clear()).show()));
+        TextView hint=RootsUi.text(this,getString(R.string.roots_ui_last_100_attempts_desktop_completion_means),12,RootsUi.MUTED,false);top.addView(hint);
+        top.addView(RootsUi.action(this,getString(R.string.roots_ui_clear_history),()->new AlertDialog.Builder(this).setMessage(getString(R.string.roots_ui_clear_the_saved_inference_history)).setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_clear,(d,w)->history.clear()).show()));
         list=new ListView(this);list.setDivider(null);list.setClipToPadding(false);list.setPadding(dp(16),dp(4),dp(16),dp(8));
         adapter=new BaseAdapter(){
             public int getCount(){return rows.size();}
@@ -70,7 +70,7 @@ public final class InferenceHistoryActivity extends Activity {
             else if("Failed".equals(e.state()))failed++;
             else if(!"Interrupted".equals(e.state()))active++;
         }
-        summary.setText(snapshot.isEmpty()?"No recorded requests yet.":("Desktop "+pc+"  ·  Phone "+phone+"  ·  Failed "+failed+"  ·  Active "+active));
+        summary.setText(snapshot.isEmpty() ? getString(R.string.roots_ui_no_recorded_requests_yet) : ("Desktop "+pc+"  ·  Phone "+phone+"  ·  Failed "+failed+"  ·  Active "+active));
         int first=list.getFirstVisiblePosition();String anchor=first>0&&first<rows.size()?rows.get(first).id():null;
         View child=list.getChildAt(0);int offset=child==null?0:child.getTop();
         rows.clear();rows.addAll(snapshot);adapter.notifyDataSetChanged();

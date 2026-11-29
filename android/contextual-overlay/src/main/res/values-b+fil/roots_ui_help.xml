@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Inuuna ng Roots ang mga nababasang post ayon sa nasukat na direksiyon ng pag-scroll at natutunang latency ng backend. Ang mga pangalan ay sumusunod sa angkop na teksto ng post; kapag nakahinto, mas mababa ang prayoridad ng kamakailang nakitang content. Isang provider request lang ang aktibo upang maayos muli ang prayoridad ng naghihintay na trabaho sa halip na matambak sa FIFO. Ang manwal na request ay kumukuha ng susunod na libreng puwesto."</string>
+    <string name="roots_ui_overlay_help">"Inilalagay ng awtomatikong mode ang salin sa ibabaw ng orihinal na teksto ng post at pinapadaan ang mga touch, nang walang card sa ilalim. Binubuksan ng mga expansion control ang putol na salin. Naa-access pa rin ang likes, media at mga aksiyon ng post. Pinaiikli ang mahahabang salin upang magkasya sa orihinal na lugar. Pinapanatili ng manwal na mode ang ⇄ controls."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B ang default. Nilo-load ang mga modelo ng telepono kapag hiniling, inilalabas ang idle context pagkalipas ng 30 segundo at inaalis ang weights sa memory pagkalipas ng dalawang minuto. Hiwalay pa rin ang pagsasalin."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ความฉลาดบนเดสก์ท็อปใช้ Internal Mesh ส่วนตัว ไม่ใช่ Axon สาธารณะ เรียกใช้ launch-intelligence-remote.cmd เมื่อนอกบ้าน หรือ launch-intelligence.cmd สำหรับ LAN และจับคู่ด้วย get-intelligence-key.cmd เมื่อเปิดใช้ คำขอความฉลาดทั่วไป รายงานการวินิจฉัย Mesh และบันทึกอ้างอิง Axon ที่อนุมัติแล้วจะถูกส่งไปยัง PC ที่จับคู่ ส่วน Poetic Movement และการทำโปรไฟล์การไหลขององค์ประกอบยังทำงานบนโทรศัพท์"</string>
+    <string name="roots_ui_flow_help">"วัดพลังงานการกระตุ้นสัมพัทธ์ในกลุ่ม FFN เอาต์พุต attention และ residual ขนาด 32 ช่องสัญญาณ ระหว่างหนึ่งแถว prefill และสูงสุดแปดแถว decode ค่าฐานเป็นส่วนตัวตามโมเดลและงานที่เจาะจง ยังคงการอนุมานแบบหนาแน่นเต็มรูปแบบ การทำโปรไฟล์อาจทำให้การสร้างช้าลง"</string>
+    <string name="roots_ui_mesh_receive_help">"การรับจะซิงค์ Axon ที่บันทึกไว้ รวมถึงเพียร์ใกล้เคียงที่ผูกโดยอัตโนมัติ ใช้ Wi-Fi เป็นหลักสำหรับการถ่ายโอนจำนวนมาก ส่วน Bluetooth เป็นทางเลือกเมื่อออฟไลน์ ป้อนคำเชิญเฉพาะเมื่อเพิ่มเพียร์ LAN ส่วนตัว"</string>
+</resources>

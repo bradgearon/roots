@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"수집 동의 및 Android 서비스"</string>
+    <string name="roots_ui_diagnostics_detail">"스캔 및 전송 상태"</string>
+    <string name="roots_ui_storage_detail">"로컬 관찰, 가지 및 수집"</string>
+    <string name="roots_ui_models_detail">"기기 내 모델, 가속 및 테스트"</string>
+    <string name="roots_ui_desktop_detail">"데스크톱 페어링 및 익숙한 네트워크 기억"</string>
+    <string name="roots_ui_appearance_detail">"X 테마에 맞추기"</string>
+    <string name="roots_ui_intelligence_detail">"일반 추론 · 휴대전화 또는 페어링된 데스크톱"</string>
+    <string name="roots_ui_flow_detail">"관찰된 모델 요소 · 선택적 밀집 추론 프로파일링"</string>
+    <string name="roots_ui_function_detail">"특수 작업 제안"</string>
+    <string name="roots_ui_connection_detail">"이 기기와 선택한 피어를 확인합니다."</string>
+    <string name="roots_ui_tree_sub">"로컬 관찰 및 가지"</string>
+    <string name="roots_ui_mesh_sub">"지식 공유 · 주변 피어에서 받기"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth를 통한 자동 지식 교환"</string>
+    <string name="roots_ui_network_sub">"외부 Mesh · 공유 두뇌"</string>
+    <string name="roots_ui_external_sub">"공유 두뇌 · 공개 게시물"</string>
+    <string name="roots_ui_poetic_sub">"Forge 실험실 · 두 번의 로컬 추론 요청"</string>
+    <string name="roots_ui_history_sub">"실시간 · 이 휴대전화의 실제 요청"</string>
+    <string name="roots_ui_desktop_key_help">"데스크톱에서 get-key.cmd를 실행해 키와 TLS 인증서 지문을 함께 복사하세요. 아래에 한 번 붙여넣으세요."</string>
+    <string name="roots_ui_desktop_test_help">"고정된 샘플로 데스크톱만 테스트합니다. 휴대전화로 대체 실행하지 않습니다."</string>
+    <string name="roots_ui_mesh_listening_help">"수신 대기를 시작하면 연결된 피어와 트리를 공유합니다."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth가 Axon을 발견하고 연결합니다. 수신 시 사용 가능한 최적의 전송 방식을 자동으로 사용합니다."</string>
+    <string name="roots_ui_mesh_test_help">"테스트를 실행하면 선택한 모델로 분석할 수 있습니다."</string>
+</resources>

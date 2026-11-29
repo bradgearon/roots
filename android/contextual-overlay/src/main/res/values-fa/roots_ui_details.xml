@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"رضایت به گردآوری و سرویس Android"</string>
+    <string name="roots_ui_diagnostics_detail">"وضعیت پویش و انتقال"</string>
+    <string name="roots_ui_storage_detail">"مشاهدات محلی، شاخه‌ها و گردآوری"</string>
+    <string name="roots_ui_models_detail">"مدل روی دستگاه، شتاب‌دهی و آزمون‌ها"</string>
+    <string name="roots_ui_desktop_detail">"جفت‌کردن رایانه و به‌خاطر سپردن شبکه‌های آشنا"</string>
+    <string name="roots_ui_appearance_detail">"هماهنگ با تم X"</string>
+    <string name="roots_ui_intelligence_detail">"استدلال عمومی · گوشی یا رایانه جفت‌شده"</string>
+    <string name="roots_ui_flow_detail">"عناصر مشاهده‌شده مدل · پروفایل‌گیری اختیاری از استنتاج متراکم"</string>
+    <string name="roots_ui_function_detail">"پیشنهاد عملیات تخصصی"</string>
+    <string name="roots_ui_connection_detail">"این دستگاه و همتایان انتخاب‌شده را بررسی کنید."</string>
+    <string name="roots_ui_tree_sub">"مشاهدات محلی و شاخه‌ها"</string>
+    <string name="roots_ui_mesh_sub">"اشتراک دانش · دریافت از همتایان نزدیک"</string>
+    <string name="roots_ui_encounter_sub">"تبادل خودکار دانش از طریق Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh بیرونی · مغز مشترک"</string>
+    <string name="roots_ui_external_sub">"مغز مشترک · انتشارهای عمومی"</string>
+    <string name="roots_ui_poetic_sub">"آزمایشگاه Forge · دو درخواست استنتاج محلی"</string>
+    <string name="roots_ui_history_sub">"زنده · درخواست‌های واقعی این گوشی"</string>
+    <string name="roots_ui_desktop_key_help">"در رایانه get-key.cmd را اجرا کنید تا کلید و اثر انگشت گواهی TLS با هم کپی شوند. یک بار در پایین جای‌گذاری کنید."</string>
+    <string name="roots_ui_desktop_test_help">"فقط رایانه را با نمونه ثابت آزمایش می‌کند و هرگز به گوشی برنمی‌گردد."</string>
+    <string name="roots_ui_mesh_listening_help">"گوش‌دادن به اتصال‌ها درخت شما را با همتایان متصل به اشتراک می‌گذارد."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth، Axonها را کشف و متصل می‌کند. دریافت به‌طور خودکار از بهترین روش انتقال موجود استفاده می‌کند."</string>
+    <string name="roots_ui_mesh_test_help">"برای فعال‌کردن تحلیل با مدل انتخاب‌شده، آزمون را اجرا کنید."</string>
+</resources>

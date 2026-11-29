@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"桌面智能使用私有 Internal Mesh，而非公共 Axon。在外使用时运行 launch-intelligence-remote.cmd，局域网使用 launch-intelligence.cmd；通过 get-intelligence-key.cmd 配对。启用后，通用智能请求、Mesh 诊断报告和获准的 Axon 参考笔记将发送到已配对的电脑。Poetic Movement 和元素流性能分析仍在手机上运行。"</string>
+    <string name="roots_ui_flow_help">"在一个 prefill 行和最多八个 decode 行中，测量 32 通道 FFN、注意力输出和残差组的相对激活能量。基线是私有的，按确切模型和任务区分。保留完整的稠密推理。性能分析可能减慢生成速度。"</string>
+    <string name="roots_ui_mesh_receive_help">"接收会同步已保存的 Axon，包括自动绑定的附近对等设备。批量传输优先使用 Wi-Fi，Bluetooth 是离线备用方式。仅在添加其他私有局域网对等设备时输入邀请。"</string>
+</resources>

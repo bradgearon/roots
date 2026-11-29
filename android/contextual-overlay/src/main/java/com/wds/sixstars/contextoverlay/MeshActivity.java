@@ -72,102 +72,102 @@ public final class MeshActivity extends Activity {
         super.onCreate(saved);
         mesh=MeshPeer.get(this);
         LinearLayout shell=RootsUi.shell(this);
-        shell.addView(RootsUi.header(this,"Roots Mesh","Share knowledge · receive from nearby peers"));
+        shell.addView(RootsUi.header(this,"Roots Mesh",getString(R.string.roots_ui_mesh_sub)));
         ScrollView scroll=new ScrollView(this);
         LinearLayout content=RootsUi.column(this);content.setPadding(dp(16),0,dp(16),dp(16));scroll.addView(content);
         shell.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout subscriptions=RootsUi.card(this,content);
         subscriptions.addView(RootsUi.text(this,getString(R.string.roots_ui_axons),18,RootsUi.TEXT,true));
-        subscriptionStatus=RootsUi.text(this,"Loading subscriptions…",14,RootsUi.ACCENT,true);subscriptions.addView(subscriptionStatus);
+        subscriptionStatus=RootsUi.text(this,getString(R.string.roots_ui_loading_subscriptions),14,RootsUi.ACCENT,true);subscriptions.addView(subscriptionStatus);
         subscriptionRows=RootsUi.column(this);subscriptions.addView(subscriptionRows);
-        subscriptions.addView(RootsUi.action(this,"Manage Axon subscriptions",()->startActivity(new Intent(this,EncounterActivity.class))));
+        subscriptions.addView(RootsUi.action(this,getString(R.string.roots_ui_manage_axon_subscriptions),()->startActivity(new Intent(this,EncounterActivity.class))));
         LinearLayout publish=RootsUi.card(this,content);
-        publish.addView(RootsUi.text(this,"Tree graph",18,RootsUi.TEXT,true));
-        publish.addView(RootsUi.text(this,"Listening shares your Tree with connected peers.",13,RootsUi.MUTED,false));
-        publish.addView(RootsUi.action(this,"Write a remembrance",()->publish(this,null,this::refresh)));
-        publish.addView(RootsUi.action(this,"Publish existing public Tree items",()->PublicTreePublishing.choose(this,this::refresh)));
-        publish.addView(RootsUi.action(this,"Automatic publication settings",()->startActivity(new Intent(this,EncounterActivity.class))));
+        publish.addView(RootsUi.text(this,getString(R.string.roots_ui_tree_graph),18,RootsUi.TEXT,true));
+        publish.addView(RootsUi.text(this,getString(R.string.roots_ui_mesh_listening_help),13,RootsUi.MUTED,false));
+        publish.addView(RootsUi.action(this,getString(R.string.roots_ui_write_a_remembrance),()->publish(this,null,this::refresh)));
+        publish.addView(RootsUi.action(this,getString(R.string.roots_ui_publish_existing_public_tree_items),()->PublicTreePublishing.choose(this,this::refresh)));
+        publish.addView(RootsUi.action(this,getString(R.string.roots_ui_automatic_publication_settings),()->startActivity(new Intent(this,EncounterActivity.class))));
         LinearLayout nearby=RootsUi.card(this,content);
-        nearby.addView(RootsUi.text(this,"Nearby encounters",18,RootsUi.TEXT,true));
-        nearby.addView(RootsUi.text(this,"Bluetooth discovers and binds Axons. Receive uses the best available transport automatically.",13,RootsUi.MUTED,false));
+        nearby.addView(RootsUi.text(this,getString(R.string.roots_ui_nearby_encounters),18,RootsUi.TEXT,true));
+        nearby.addView(RootsUi.text(this,getString(R.string.roots_ui_mesh_bluetooth_help),13,RootsUi.MUTED,false));
         nearbyStatus=RootsUi.text(this,"",13,RootsUi.MUTED,false);nearby.addView(nearbyStatus);
-        nearby.addView(RootsUi.action(this,"External receipt history",()->startActivity(new Intent(this,ExternalKnowledgeActivity.class))));
+        nearby.addView(RootsUi.action(this,getString(R.string.roots_ui_external_receipt_history),()->startActivity(new Intent(this,ExternalKnowledgeActivity.class))));
         nearby.addView(RootsUi.action(this,getString(R.string.roots_ui_nearby),()->startActivity(new Intent(this,EncounterActivity.class))));
         nearby.addView(RootsUi.action(this,getString(R.string.roots_ui_network),()->startActivity(new Intent(this,NetworkExplorerActivity.class))));
         LinearLayout listener=RootsUi.card(this,content);
-        listener.addView(RootsUi.text(this,"Serve on this Wi-Fi",18,RootsUi.TEXT,true));
-        listener.addView(RootsUi.text(this,"Start listening once to serve automatically in the background and after restarts. Stop listening turns sharing off; saved invitations remain valid.",13,RootsUi.MUTED,false));
-        servingStatus=RootsUi.text(this,"Sharing off",14,RootsUi.ACCENT,true);listener.addView(servingStatus);
+        listener.addView(RootsUi.text(this,getString(R.string.roots_ui_serve_on_this_wi_fi),18,RootsUi.TEXT,true));
+        listener.addView(RootsUi.text(this,getString(R.string.roots_ui_mesh_serve_help),13,RootsUi.MUTED,false));
+        servingStatus=RootsUi.text(this,getString(R.string.roots_ui_sharing_off),14,RootsUi.ACCENT,true);listener.addView(servingStatus);
         serve=RootsUi.action(this,getString(R.string.roots_ui_listen_start),this::start);listener.addView(serve);
-        copy=RootsUi.action(this,"Copy private invitation",this::copy);listener.addView(copy);
-        listener.addView(RootsUi.action(this,"Share invitation…",this::share));
+        copy=RootsUi.action(this,getString(R.string.roots_ui_copy_private_invitation),this::copy);listener.addView(copy);
+        listener.addView(RootsUi.action(this,getString(R.string.roots_ui_share_invitation),this::share));
         stop=RootsUi.action(this,getString(R.string.roots_ui_listen_stop),()->{try{MeshServingService.disable(this);invalidateDiagnostics("Listener state changed. Test again for current details.");refresh();}catch(Exception e){status.setText(e.getMessage());}});listener.addView(stop);
         // One shared connection control, outside the optional Axon section.
-        LinearLayout connection=RootsUi.section(this,content,getString(R.string.roots_ui_connection),"Check this device and any selected peers.",true);
-        connectionSummary=RootsUi.text(this,"Checking local network…",13,RootsUi.MUTED,false);
+        LinearLayout connection=RootsUi.section(this,content,getString(R.string.roots_ui_connection),getString(R.string.roots_ui_connection_detail),true);
+        connectionSummary=RootsUi.text(this,getString(R.string.roots_ui_checking_local_network),13,RootsUi.MUTED,false);
         connectionSummary.setTextIsSelectable(true);connection.addView(connectionSummary);
-        testConnection=RootsUi.action(this,"Refresh / test private LAN connection",this::testConnection);connection.addView(testConnection);
-        connectionStatus=RootsUi.text(this,"No connection test yet.",14,RootsUi.ACCENT,true);connection.addView(connectionStatus);
+        testConnection=RootsUi.action(this,getString(R.string.roots_ui_refresh_test_private_lan_connection),this::testConnection);connection.addView(testConnection);
+        connectionStatus=RootsUi.text(this,getString(R.string.roots_ui_no_connection_test_yet),14,RootsUi.ACCENT,true);connection.addView(connectionStatus);
         connectionDetails=RootsUi.text(this,"",13,RootsUi.TEXT,false);
         connectionDetails.setTextIsSelectable(true);
-        copyConnectionReport=RootsUi.action(this,"Copy connection report",this::copyConnectionReport);connection.addView(copyConnectionReport);
-        analyzeConnection=RootsUi.action(this,"Analyze connection with intelligence",this::analyzeConnection);connection.addView(analyzeConnection);
-        connection.addView(RootsUi.action(this,"Intelligence model settings",()->{
+        copyConnectionReport=RootsUi.action(this,getString(R.string.roots_ui_copy_connection_report),this::copyConnectionReport);connection.addView(copyConnectionReport);
+        analyzeConnection=RootsUi.action(this,getString(R.string.roots_ui_analyze_connection_with_intelligence),this::analyzeConnection);connection.addView(analyzeConnection);
+        connection.addView(RootsUi.action(this,getString(R.string.roots_ui_intelligence_model_settings),()->{
             if(!busy)startActivity(new Intent(this,OverlayTranslationSettingsActivity.class));
         }));
         connection.addView(connectionDetails);
-        analysisOutput=RootsUi.text(this,"Run a test to enable analysis with your selected model.",13,RootsUi.MUTED,false);
+        analysisOutput=RootsUi.text(this,getString(R.string.roots_ui_mesh_test_help),13,RootsUi.MUTED,false);
         analysisOutput.setTextIsSelectable(true);connection.addView(analysisOutput);
         LinearLayout inbound=RootsUi.card(this,content);
         inbound.addView(RootsUi.text(this,getString(R.string.roots_ui_receive),18,RootsUi.TEXT,true));
-        inbound.addView(RootsUi.text(this,"Receive synchronizes saved Axons, including automatically bound nearby peers. Wi-Fi is preferred for bulk transfer; Bluetooth is the offline fallback. Enter an invitation only for an additional private LAN peer.",13,RootsUi.MUTED,false));
-        invitations=new EditText(this);invitations.setHint("Optional: new or refreshed peer invitations");invitations.setMinLines(2);
+        inbound.addView(RootsUi.text(this,getString(R.string.roots_ui_mesh_receive_help),13,RootsUi.MUTED,false));
+        invitations=new EditText(this);invitations.setHint(getString(R.string.roots_ui_optional_new_or_refreshed_peer_invitations));invitations.setMinLines(2);
         invitations.setSaveEnabled(false); // Credentials use encrypted private storage, never Android view state.
         if(android.os.Build.VERSION.SDK_INT>=26)invitations.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         invitations.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         invitations.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8192)});inbound.addView(invitations);
-        interests=new EditText(this);interests.setHint("Wanted topics, separated by commas (optional)");interests.setSingleLine(true);
+        interests=new EditText(this);interests.setHint(getString(R.string.roots_ui_wanted_topics_separated_by_commas_optional));interests.setSingleLine(true);
         interests.setFilters(new InputFilter[]{new InputFilter.LengthFilter(512)});inbound.addView(interests);
         useAxon=new android.widget.CheckBox(this);
-        useAxon.setText("Use saved private LAN .axon subscription");useAxon.setTextColor(RootsUi.TEXT);
+        useAxon.setText(getString(R.string.roots_ui_use_saved_private_lan_axon_subscription));useAxon.setTextColor(RootsUi.TEXT);
         useAxon.setChecked(new java.io.File(getNoBackupFilesDir(),"subscription.axon").isFile());
         inbound.addView(useAxon);
-        savedAxonStatus=RootsUi.text(this,"Loading saved Axon…",13,RootsUi.MUTED,false);
+        savedAxonStatus=RootsUi.text(this,getString(R.string.roots_ui_loading_saved_axon),13,RootsUi.MUTED,false);
         inbound.addView(savedAxonStatus);
-        boundConnectionStatus=RootsUi.text(this,"Bound connection: not checked",13,RootsUi.MUTED,false);
+        boundConnectionStatus=RootsUi.text(this,getString(R.string.roots_ui_bound_connection_not_checked),13,RootsUi.MUTED,false);
         inbound.addView(boundConnectionStatus);
-        inbound.addView(RootsUi.action(this,"Bind / edit .axon",this::editAxon));
-        inbound.addView(RootsUi.action(this,"View current flow allocation",this::showAxon));
-        inbound.addView(RootsUi.action(this,"Arm runtime Axon (30 minutes)",this::armRuntime));
-        inbound.addView(RootsUi.action(this,"Revoke runtime access",()->{if(busy)return;AxonRuntime.revoke();axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}));
-        inbound.addView(RootsUi.action(this,"Remove .axon binding",()->{
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_bind_edit_axon),this::editAxon));
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_view_current_flow_allocation),this::showAxon));
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_arm_runtime_axon_30_minutes),this::armRuntime));
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_revoke_runtime_access),()->{if(busy)return;AxonRuntime.revoke();axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}));
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_remove_axon_binding),()->{
             if(busy)return;
-            new AlertDialog.Builder(this).setTitle("Remove saved Axon?")
-                .setMessage("Removes the local subscription and saved peer access. Retained knowledge stays here.")
+            new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_remove_saved_axon))
+                .setMessage(getString(R.string.roots_ui_removes_the_local_subscription_and_saved))
                 .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_remove,(d,w)->{
                     AxonRuntime.revoke();
-                    try{AxonSubscription.clear(this);useAxon.setChecked(false);axonStatus.setText("No saved Axon");invalidateDiagnostics("Axon binding removed. Test again for current details.");}
-                    catch(Exception e){axonStatus.setText("Could not finish removing saved peer access. Try Remove again.");}
+                    try{AxonSubscription.clear(this);useAxon.setChecked(false);axonStatus.setText(getString(R.string.roots_ui_no_saved_axon));invalidateDiagnostics("Axon binding removed. Test again for current details.");}
+                    catch(Exception e){axonStatus.setText(getString(R.string.roots_ui_could_not_finish_removing_saved_peer));}
                     refresh();
                 }).show();
         }));
-        axonStatus=RootsUi.text(this,"View current flow allocation to inspect your subscribed topics.",13,RootsUi.MUTED,false);
+        axonStatus=RootsUi.text(this,getString(R.string.roots_ui_view_current_flow_allocation_to_inspect),13,RootsUi.MUTED,false);
         inbound.addView(axonStatus);
-        receive=RootsUi.action(this,"Receive missing knowledge",this::receive);inbound.addView(receive);
+        receive=RootsUi.action(this,getString(R.string.roots_ui_receive_missing_knowledge),this::receive);inbound.addView(receive);
         status=RootsUi.text(this,"",14,RootsUi.ACCENT,true);content.addView(status);
         shell.addView(RootsUi.action(this,getString(R.string.roots_ui_home),()->{startActivity(new Intent(this,RootsStreamActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));finish();}));
         invitations.addTextChangedListener(new TextWatcher(){
             @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             @Override public void onTextChanged(CharSequence s,int start,int before,int count){
                 if(clearingSavedInvite)return;
-                lastBoundHealth="";boundConnectionStatus.setText(s.toString().trim().isEmpty()?"Bound connection: awaiting refresh":"Invitation draft: tap Refresh / test connection to apply it.");
+                lastBoundHealth="";boundConnectionStatus.setText(s.toString().trim().isEmpty() ? getString(R.string.roots_ui_bound_connection_awaiting_refresh) : getString(R.string.roots_ui_invitation_draft_tap_refresh_test_connection));
                 invalidateDiagnostics("Invitation changed. Test the current connection.");
                 if(s.toString().trim().isEmpty())scheduleBoundRefresh(500);
             }
             @Override public void afterTextChanged(Editable s){}
         });
         useAxon.setOnCheckedChangeListener((button,checked)->{
-            lastBoundHealth="";boundConnectionStatus.setText(checked?"Bound connection: awaiting refresh":"Bound connection: not selected");
+            lastBoundHealth="";boundConnectionStatus.setText(checked ? getString(R.string.roots_ui_bound_connection_awaiting_refresh) : getString(R.string.roots_ui_bound_connection_not_selected));
             invalidateDiagnostics("Subscription selection changed. Test the current connection.");
             if(checked)scheduleBoundRefresh(500);
         });
@@ -184,8 +184,8 @@ public final class MeshActivity extends Activity {
         try{
             if(raw.length()>1024)throw new IllegalArgumentException("Invalid invitation");
             MeshPeer.Invite.parse(raw);invitations.setText(raw);
-            status.setText("Invitation ready. Tap Test connection or Receive.");
-        }catch(Exception e){status.setText("Invalid Roots Mesh invitation.");}
+            status.setText(getString(R.string.roots_ui_invitation_ready_tap_test_connection_or));
+        }catch(Exception e){status.setText(getString(R.string.roots_ui_invalid_roots_mesh_invitation));}
     }
     @Override protected void onResume(){
         super.onResume();foreground=true;foregroundGeneration++;MeshServingService.addObserver(servingObserver);EncounterBindings.get(this).addListener(subscriptionObserver);MeshServingService.restore(this);refresh();scheduleBoundRefresh(0);refreshHandler.removeCallbacks(refreshNearbyTick);refreshHandler.post(refreshNearbyTick);
@@ -229,7 +229,7 @@ public final class MeshActivity extends Activity {
         if(!new java.io.File(getNoBackupFilesDir(),"subscription.axon").isFile())return;
         final int revision=diagnosticRevision,generation=foregroundGeneration;
         final String network=mesh.connectionStateKey();
-        refreshing=true;boundConnectionStatus.setText("Bound connection: refreshing…");
+        refreshing=true;boundConnectionStatus.setText(getString(R.string.roots_ui_bound_connection_refreshing));
         CONNECTION_REFRESH.execute(()->{
             MeshConnectionDiagnostics.Report report=null;
             try{report=mesh.refreshBoundConnections(()->foreground&&generation==foregroundGeneration&&revision==diagnosticRevision);}
@@ -240,7 +240,7 @@ public final class MeshActivity extends Activity {
                 if(isDestroyed()||!foreground||busy||!useAxon.isChecked()||!invitations.getText().toString().trim().isEmpty())return;
                 if(generation!=foregroundGeneration||revision!=diagnosticRevision){scheduleBoundRefresh(500);return;}
                 if(!network.equals(mesh.connectionStateKey())){scheduleBoundRefresh(500);return;}
-                if(result==null){boundConnectionStatus.setText("Bound connection: refresh failed; tap Refresh / test connection.");return;}
+                if(result==null){boundConnectionStatus.setText(getString(R.string.roots_ui_bound_connection_refresh_failed_tap_refresh));return;}
                 String health=updateBoundHealth(result);
                 if(connectionReport==null||reportStale||!health.equals(lastBoundHealth))showConnectionReport(result);
                 lastBoundHealth=health;
@@ -254,7 +254,7 @@ public final class MeshActivity extends Activity {
         String health=connected+"/"+bound+" bound peers connected";
         if(connected<bound||bound==0)health+=" · "+(connected==0?MeshConnectionDiagnostics.failureSummary(report):
             "Some bound peers are unavailable or not checked; see connection details.");
-        boundConnectionStatus.setText(health+"\nChecked "+java.text.DateFormat.getTimeInstance().format(new java.util.Date(report.checkedAtMillis())));
+        boundConnectionStatus.setText(getString(R.string.roots_ui_1_s_checked_2_s, health, java.text.DateFormat.getTimeInstance().format(new java.util.Date(report.checkedAtMillis()))));
         return health;
     }
     private void refresh(){
@@ -269,29 +269,29 @@ public final class MeshActivity extends Activity {
         String summary=mesh.connectionSummary();
         String state=mesh.connectionStateKey();
         if(!lastConnectionState.isEmpty()&&!lastConnectionState.equals(state)){
-            lastBoundHealth="";boundConnectionStatus.setText("Bound connection: network changed; awaiting refresh");
+            lastBoundHealth="";boundConnectionStatus.setText(getString(R.string.roots_ui_bound_connection_network_changed_awaiting_refresh));
             invalidateDiagnostics("Local connection state changed. Test again for current details.");
         }
         lastConnectionState=state;
-        connectionSummary.setText(summary+"\n"+AxonRuntime.status()+"\nAnalysis model: "+IntelligenceModel.selected(this).label+"\nAnalysis runs on: "+intelligenceLocation());
+        connectionSummary.setText(getString(R.string.roots_ui_1_s_2_s_analysis_model, summary, AxonRuntime.status(), IntelligenceModel.selected(this).label, intelligenceLocation()));
         refreshSavedAxon();
         updateDiagnosticActions();
         // Keep completed receive/start errors visible when returning to this screen.
-        if(!busy&&status.getText().length()==0)status.setText(NativeTree.available()?mesh.status():"Native Tree unavailable. Connection testing is still available.");
+        if(!busy&&status.getText().length()==0)status.setText(NativeTree.available() ? mesh.status() : getString(R.string.roots_ui_native_tree_unavailable_connection_testing_is));
     }
     private void refreshNearbyStatus(){
         if(nearbyStatus==null)return;
         AxonRegistry.Snapshot registry=AxonRegistry.load(this);
-        nearbyStatus.setText(registry.nearbyCount()+" nearby Axon subscription(s) · "+EncounterService.status()+"\n"+EncounterService.lastResult());
+        nearbyStatus.setText(getString(R.string.roots_ui_1_s_nearby_axon_subscription_s, registry.nearbyCount(), EncounterService.status(), EncounterService.lastResult()));
         subscriptionStatus.setText(registry.summary());
         List<String> labels=new ArrayList<>();
         for(var entry:registry.entries())labels.add(AxonRegistry.display(entry));
         String fingerprint=String.join("\n",labels);
         if(!fingerprint.equals(shownSubscriptions)||subscriptionRows.getChildCount()==0){
             shownSubscriptions=fingerprint;subscriptionRows.removeAllViews();
-            if(labels.isEmpty())subscriptionRows.addView(RootsUi.text(this,"No subscriptions yet. Nearby peers bind automatically.",13,RootsUi.MUTED,false));
+            if(labels.isEmpty())subscriptionRows.addView(RootsUi.text(this,getString(R.string.roots_ui_no_subscriptions_yet_nearby_peers_bind),13,RootsUi.MUTED,false));
             for(int i=0;i<Math.min(12,labels.size());i++)subscriptionRows.addView(RootsUi.text(this,labels.get(i),13,RootsUi.TEXT,false));
-            if(labels.size()>12)subscriptionRows.addView(RootsUi.text(this,"+"+(labels.size()-12)+" more · manage subscriptions",13,RootsUi.MUTED,false));
+            if(labels.size()>12)subscriptionRows.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_more_manage_subscriptions, (labels.size()-12)),13,RootsUi.MUTED,false));
         }
     }
     private void refreshSavedAxon(){
@@ -299,16 +299,16 @@ public final class MeshActivity extends Activity {
             AxonSubscription policy=AxonSubscription.load(this);
             if(policy==null){
                 int nearby=EncounterBindings.get(this).availableCount();
-                savedAxonStatus.setText(nearby>0?nearby+" automatic nearby subscription(s) · all Root knowledge. Private LAN: not configured.":"No Axon subscriptions yet. Nearby Axons bind automatically; private LAN uses invitations.");
-                boundConnectionStatus.setText(nearby>0?"Nearby Axons: "+EncounterService.status():"Private LAN: no saved binding");return;
+                savedAxonStatus.setText(nearby>0 ? getString(R.string.roots_ui_1_s_automatic_nearby_subscription_s, nearby) : getString(R.string.roots_ui_no_axon_subscriptions_yet_nearby_axons));
+                boundConnectionStatus.setText(nearby>0 ? getString(R.string.roots_ui_nearby_axons_1_s, EncounterService.status()) : getString(R.string.roots_ui_private_lan_no_saved_binding));return;
             }
             String binding=AxonRegistry.load(this).summary()+"\nPrivate LAN: "+policy.pins.size()+" bound peer(s), "+policy.lanes.size()+" topic(s).";
             try{
                 int count=AxonPeerStore.load(this,policy).size();
                 savedAxonStatus.setText(binding+"\n"+(count==0?"This older binding has no saved connection details. Paste a current invitation once and tap Test connection to save access.":
                     count+" encrypted peer connection(s) saved. "+(useAxon.isChecked()?"Leave the invitation box empty to use them.":"Select Use saved .axon subscription to use them.")));
-            }catch(Exception e){savedAxonStatus.setText(binding+"\nSaved access could not be opened. Paste a current invitation and Test connection to replace it.");}
-        }catch(Exception e){savedAxonStatus.setText("Saved Axon could not be loaded. Use Bind / edit .axon with a current invitation to repair it.");}
+            }catch(Exception e){savedAxonStatus.setText(getString(R.string.roots_ui_1_s_saved_access_could_not, binding));}
+        }catch(Exception e){savedAxonStatus.setText(getString(R.string.roots_ui_saved_axon_could_not_be_loaded));}
     }
     private String intelligenceLocation(){
         OverlayPreferences preferences=new OverlayPreferences(this);
@@ -324,8 +324,8 @@ public final class MeshActivity extends Activity {
     private void invalidateDiagnostics(String reason){
         diagnosticRevision++;
         if(connectionReport!=null){
-            reportStale=true;connectionStatus.setText(reason+" Previous results are shown below.");
-            analysisOutput.setText("Run a fresh connection test before analyzing the changed setup.");
+            reportStale=true;connectionStatus.setText(getString(R.string.roots_ui_1_s_previous_results_are_shown, reason));
+            analysisOutput.setText(getString(R.string.roots_ui_run_a_fresh_connection_test_before));
         }
         updateDiagnosticActions();
     }
@@ -335,11 +335,11 @@ public final class MeshActivity extends Activity {
         try{
             renderedReport=MeshDiagnosticTemplates.report(this,report);
             connectionDetails.setText(renderedReport);
-            connectionStatus.setText("Connection report ready.");
-            analysisOutput.setText("Ready to analyze with "+IntelligenceModel.selected(this).label+" on "+intelligenceLocation()+". The model receives connection checks; invitation credentials and graph content are excluded.");
+            connectionStatus.setText(getString(R.string.roots_ui_connection_report_ready));
+            analysisOutput.setText(getString(R.string.roots_ui_ready_to_analyze_with_1_s, IntelligenceModel.selected(this).label, intelligenceLocation()));
         }catch(Exception e){
             renderedReport="";connectionDetails.setText("");
-            connectionStatus.setText("Could not render the connection report ("+e.getClass().getSimpleName()+").");
+            connectionStatus.setText(getString(R.string.roots_ui_could_not_render_the_connection_report, e.getClass().getSimpleName()));
         }
         updateDiagnosticActions();
     }
@@ -350,8 +350,8 @@ public final class MeshActivity extends Activity {
         final boolean localCheck=!savedAxon&&raw.trim().isEmpty();
         busy=true;refresh();
         final int revision=++diagnosticRevision;
-        reportStale=true;connectionStatus.setText(localCheck?"Checking this device…":"Testing the selected peer connections…");
-        analysisOutput.setText("Waiting for connection checks…");
+        reportStale=true;connectionStatus.setText(localCheck ? getString(R.string.roots_ui_checking_this_device) : getString(R.string.roots_ui_testing_the_selected_peer_connections));
+        analysisOutput.setText(getString(R.string.roots_ui_waiting_for_connection_checks));
         WORK.execute(()->{
             MeshConnectionDiagnostics.Report report=null;String error=null;
             try{report=localCheck?mesh.testLocal():mesh.testConnections(raw,savedAxon,progress->runOnUiThread(()->{
@@ -384,34 +384,33 @@ public final class MeshActivity extends Activity {
         refresh();if(reportStale)return;
         final String request;
         try{request=MeshDiagnosticTemplates.analysis(this,connectionReport);}
-        catch(Exception e){analysisOutput.setText("Could not prepare the diagnosis request ("+e.getClass().getSimpleName()+").");return;}
+        catch(Exception e){analysisOutput.setText(getString(R.string.roots_ui_could_not_prepare_the_diagnosis_request, e.getClass().getSimpleName()));return;}
         final int revision=diagnosticRevision;
         IntelligenceModel model=IntelligenceModel.selected(this);
-        busy=true;refresh();analysisOutput.setText("Queued for "+model.label+"…");
+        busy=true;refresh();analysisOutput.setText(getString(R.string.roots_ui_queued_for_1_s, model.label));
         LocalIntelligenceProvider.generate(this,model,request,new LocalIntelligenceProvider.Result(){
             @Override public void partial(String prefix){runOnUiThread(()->{
                 if(!isDestroyed()&&revision==diagnosticRevision)StreamText.reveal(analysisOutput,prefix);
             });}
             @Override public void completed(String message,String error){runOnUiThread(()->{
                 if(isDestroyed())return;busy=false;refresh();
-                if(revision!=diagnosticRevision){analysisOutput.setText("Setup changed during analysis. Run a fresh connection test.");return;}
-                analysisOutput.setText(error==null?"Intelligence interpretation\n"+message:
-                    "Intelligence unavailable: "+error+"\nThe measured connection report remains above. Check the selected model and connection in Intelligence model settings.");
+                if(revision!=diagnosticRevision){analysisOutput.setText(getString(R.string.roots_ui_setup_changed_during_analysis_run_a));return;}
+                analysisOutput.setText(error==null ? getString(R.string.roots_ui_intelligence_interpretation_1_s, message) : getString(R.string.roots_ui_intelligence_unavailable_1_s_the_measured, error));
             });}
         });
     }
     private void copyConnectionReport(){
         if(busy||renderedReport.isEmpty())return;
         ClipboardManager clipboard=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-        if(clipboard==null){connectionStatus.setText("Clipboard unavailable.");return;}
+        if(clipboard==null){connectionStatus.setText(getString(R.string.roots_ui_clipboard_unavailable));return;}
         String report=(reportStale?"Previous snapshot; setup has changed.\n":"")+renderedReport;
         clipboard.setPrimaryClip(ClipData.newPlainText("Roots Mesh connection report",report));
-        connectionStatus.setText("Connection report copied. Invitation credentials are excluded.");
+        connectionStatus.setText(getString(R.string.roots_ui_connection_report_copied_invitation_credentials_are));
     }
     private void start(){
         if(busy)return;
         try{MeshServingService.enable(this);refresh();}
-        catch(Exception error){status.setText("Could not enable sharing: "+error.getMessage());}
+        catch(Exception error){status.setText(getString(R.string.roots_ui_could_not_enable_sharing_1_s, error.getMessage()));}
     }
     private void copy(){
         String invitation=mesh.invitation();if(invitation.isEmpty())return;
@@ -419,11 +418,11 @@ public final class MeshActivity extends Activity {
         if(clipboard!=null){
             ClipData clip=ClipData.newPlainText("Roots Mesh invitation",invitation);
             if(android.os.Build.VERSION.SDK_INT>=33){android.os.PersistableBundle extras=new android.os.PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(extras);}
-            clipboard.setPrimaryClip(clip);status.setText("Invitation copied. Share it only with your intended peer.");
+            clipboard.setPrimaryClip(clip);status.setText(getString(R.string.roots_ui_invitation_copied_share_it_only_with));
         }
     }
     private void share(){
-        String invitation=mesh.invitation();if(invitation.isEmpty()){status.setText("Start listening first.");return;}
+        String invitation=mesh.invitation();if(invitation.isEmpty()){status.setText(getString(R.string.roots_ui_start_listening_first));return;}
         startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,invitation),"Roots Mesh invitation"));
     }
     private MeshPeerAccess.Resolution selectedPeers(boolean saved){
@@ -447,18 +446,18 @@ public final class MeshActivity extends Activity {
         }
         catch(Exception e){axonStatus.setText(e.getMessage());return;}
         LinearLayout box=RootsUi.column(this);box.setPadding(dp(16),0,dp(16),0);box.setBackgroundColor(RootsUi.CARD);
-        box.addView(RootsUi.text(this,"Saved peer access survives listener restarts. Paste a new invitation only if the source address or access changes.",13,RootsUi.MUTED,false));
-        box.addView(RootsUi.text(this,"All knowledge is wanted by default. Optional topics and FFN groups prioritize its flow. Example: music | 7:12,8:2.",13,RootsUi.MUTED,false));
+        box.addView(RootsUi.text(this,getString(R.string.roots_ui_saved_peer_access_survives_listener_restarts),13,RootsUi.MUTED,false));
+        box.addView(RootsUi.text(this,getString(R.string.roots_ui_all_knowledge_is_wanted_by_default),13,RootsUi.MUTED,false));
         android.widget.Spinner model=new android.widget.Spinner(this);RootsUi.styleSpinner(this,model,IntelligenceModel.labels());
         model.setSelection((old==null?IntelligenceModel.selected(this):old.model).ordinal());box.addView(model);
         android.widget.Spinner op=new android.widget.Spinner(this);RootsUi.styleSpinner(this,op,ElementFlow.OPERATIONS);
         op.setSelection(old==null?0:java.util.Arrays.asList(ElementFlow.OPERATIONS).indexOf(old.operation));box.addView(op);
         EditText lines=new EditText(this);lines.setMinLines(4);lines.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         lines.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
-        lines.setHint("music\nscience | 7:12\n*");
+        lines.setHint(getString(R.string.roots_ui_music_science_7_12));
         lines.setText(old==null?interests.getText().toString().replace(',','\n'):old.lines());box.addView(lines);
         RootsUi.styleInputs(this,box);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(peers==null?"Edit saved .axon · "+old.pins.size()+" peer(s)":"Bind .axon to "+peers.size()+" invited peer(s)").setView(box)
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(peers==null ? getString(R.string.roots_ui_edit_saved_axon_1_s_peer, old.pins.size()) : getString(R.string.roots_ui_bind_axon_to_1_s_invited, peers.size())).setView(box)
             .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_save,null).create();
         dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
             try{
@@ -478,18 +477,18 @@ public final class MeshActivity extends Activity {
         try{
             MeshPeerAccess.Resolution access=selectedPeers(true);
             AxonSubscription policy=access.policy();List<MeshPeer.Invite> peers=access.peers();
-            new AlertDialog.Builder(this).setTitle("Allow runtime Axon access?")
-                .setMessage("Enable runtime knowledge requests for 30 minutes.")
-                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton("Arm",(d,w)->{AxonRuntime.arm(policy,peers);axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}).show();
+            new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_allow_runtime_axon_access))
+                .setMessage(getString(R.string.roots_ui_enable_runtime_knowledge_requests_for_30))
+                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_arm,(d,w)->{AxonRuntime.arm(policy,peers);axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}).show();
         }catch(Exception e){axonStatus.setText(e.getMessage());}
     }
     private void showAxon(){
         if(busy||!NativeTree.available())return;
         final AxonSubscription subscription;
-        try{subscription=AxonSubscription.load(this);if(subscription==null){axonStatus.setText(AxonRegistry.load(this).summary()+" · nearby Axons subscribe to all Root knowledge; private LAN allocation is separate.");return;}}
+        try{subscription=AxonSubscription.load(this);if(subscription==null){axonStatus.setText(getString(R.string.roots_ui_1_s_nearby_axons_subscribe_to, AxonRegistry.load(this).summary()));return;}}
         catch(Exception e){axonStatus.setText(e.getMessage());return;}
         final String lang=new OverlayPreferences(this).targetLanguage();
-        axonStatus.setText("Calculating local flow…");
+        axonStatus.setText(getString(R.string.roots_ui_calculating_local_flow));
         WORK.execute(()->{
             String message;
             try{
@@ -504,7 +503,7 @@ public final class MeshActivity extends Activity {
         final boolean noDraft=invitations.getText().toString().trim().isEmpty();
         final boolean lanSelected=useAxon.isChecked()&&new java.io.File(getNoBackupFilesDir(),"subscription.axon").isFile();
         final boolean nearby=EncounterReceivePolicy.nearby(noDraft,lanSelected,EncounterBindings.get(this).availableCount(),EncounterService.available(this)&&EncounterSettings.enabled(this));
-        if(!NativeTree.available()){status.setText("Native Tree unavailable for knowledge receive.");return;}
+        if(!NativeTree.available()){status.setText(getString(R.string.roots_ui_native_tree_unavailable_for_knowledge_receive));return;}
         List<MeshPeer.Invite> selected=java.util.Collections.emptyList();
         AxonSubscription policy=null;
         String selectionFailure="";
@@ -522,9 +521,9 @@ public final class MeshActivity extends Activity {
         final AxonSubscription subscription=policy;
         final String accessFailure=selectionFailure;
         final String wanted=interests.getText().toString(),lang=new OverlayPreferences(this).targetLanguage();
-        busy=true;refresh();status.setText("Reading Axon inventories…");
+        busy=true;refresh();status.setText(getString(R.string.roots_ui_reading_axon_inventories));
         final int revision=++diagnosticRevision;
-        reportStale=true;analysisOutput.setText("Receiving knowledge from selected Axons…");
+        reportStale=true;analysisOutput.setText(getString(R.string.roots_ui_receiving_knowledge_from_selected_axons));
         // Discovery/bulk synchronization starts from the UI, then completes
         // asynchronously on the service. Private LAN work can run concurrently.
         final AxonReceiveCoordinator.Job publicJob=nearby?AxonReceiveCoordinator.start(this,
@@ -535,7 +534,7 @@ public final class MeshActivity extends Activity {
             if(!peers.isEmpty()){
                 try{
                     MeshPeer.SyncResult result=mesh.sync(peers,wanted,lang,subscription,progress->runOnUiThread(()->{
-                        if(!isDestroyed()&&revision==diagnosticRevision)status.setText("Private LAN · "+progress);
+                        if(!isDestroyed()&&revision==diagnosticRevision)status.setText(getString(R.string.roots_ui_private_lan_1_s, progress));
                     }));
                     lanMessage="Private LAN: received "+result.received()+" of "+result.wanted()+" missing items · "+result.peers()+" peers · "+result.failed()+" failures.";
                 }catch(Exception|LinkageError e){lanMessage="Private LAN receive failed: "+e.getClass().getSimpleName()+" · "+e.getMessage();}
@@ -556,7 +555,7 @@ public final class MeshActivity extends Activity {
                     if(revision==diagnosticRevision&&report!=null){
                         if(subscription!=null)lastBoundHealth=updateBoundHealth(report);
                         showConnectionReport(report);
-                    }else if(revision==diagnosticRevision)analysisOutput.setText("Receive result shown below · public Axon progress is independent of private LAN diagnostics.");
+                    }else if(revision==diagnosticRevision)analysisOutput.setText(getString(R.string.roots_ui_receive_result_shown_below_public_axon));
                 });
             });
         });
@@ -566,17 +565,17 @@ public final class MeshActivity extends Activity {
         if(!NativeTree.available())return;
         TreeRuntime tree=TreeRuntime.get(activity);long epoch=tree.captureEpoch();
         LinearLayout box=RootsUi.column(activity);box.setPadding(RootsUi.dp(activity,16),0,RootsUi.dp(activity,16),0);
-        TextView warning=RootsUi.text(activity,"Write your own shareable knowledge or remembrance. Do not publish private messages, personal identifiers, or copied text without permission. Recipients may keep and reshare it.",13,RootsUi.MUTED,false);box.addView(warning);
-        EditText topic=new EditText(activity);topic.setHint("Topic / wanted label");topic.setSingleLine(true);topic.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});box.addView(topic);
-        EditText text=new EditText(activity);text.setHint("Shareable remembrance");text.setMinLines(4);text.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3000)});box.addView(text);
-        EditText link=new EditText(activity);link.setHint("Optional public X post URL");link.setSingleLine(true);
+        TextView warning=RootsUi.text(activity,activity.getString(R.string.roots_ui_write_your_own_shareable_knowledge_or),13,RootsUi.MUTED,false);box.addView(warning);
+        EditText topic=new EditText(activity);topic.setHint(activity.getString(R.string.roots_ui_topic_wanted_label));topic.setSingleLine(true);topic.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});box.addView(topic);
+        EditText text=new EditText(activity);text.setHint(activity.getString(R.string.roots_ui_shareable_remembrance));text.setMinLines(4);text.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3000)});box.addView(text);
+        EditText link=new EditText(activity);link.setHint(activity.getString(R.string.roots_ui_optional_public_x_post_url));link.setSingleLine(true);
         if(record!=null)link.setText(XPostLink.forRecord(record));
         box.addView(link);
-        EditText language=new EditText(activity);language.setHint("Language code");language.setSingleLine(true);language.setText(new OverlayPreferences(activity).targetLanguage());language.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});box.addView(language);
+        EditText language=new EditText(activity);language.setHint(activity.getString(R.string.roots_ui_language_code));language.setSingleLine(true);language.setText(new OverlayPreferences(activity).targetLanguage());language.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});box.addView(language);
         // Use explicit dark input colors even when invoked from the settings theme.
         box.setBackgroundColor(RootsUi.CARD);RootsUi.styleInputs(activity,box);
-        AlertDialog dialog=new AlertDialog.Builder(activity).setTitle("Publish to Roots Mesh").setView(box)
-            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton("Publish",null).create();
+        AlertDialog dialog=new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.roots_ui_publish_to_roots_mesh)).setView(box)
+            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_publish,null).create();
         dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
             final MeshItem item;
             try{item=MeshItem.create(language.getText().toString(),topic.getText().toString(),text.getText().toString(),link.getText().toString());}
@@ -586,7 +585,7 @@ public final class MeshActivity extends Activity {
                 String error=null;
                 try{item.store(tree,epoch);}catch(Exception|LinkageError e){error=e.getMessage();}
                 final String failure=error;
-                activity.runOnUiThread(()->{if(activity.isDestroyed())return;if(failure==null){dialog.dismiss();MeshPeer.get(activity).invalidateEncounterPublicationCount();EncounterService.refreshDiscovery();changed.run();android.widget.Toast.makeText(activity,"Published locally · eligible for nearby exchange",android.widget.Toast.LENGTH_LONG).show();}else{button.setEnabled(true);text.setError(failure);}});
+                activity.runOnUiThread(()->{if(activity.isDestroyed())return;if(failure==null){dialog.dismiss();MeshPeer.get(activity).invalidateEncounterPublicationCount();EncounterService.refreshDiscovery();changed.run();android.widget.Toast.makeText(activity,activity.getString(R.string.roots_ui_published_locally_eligible_for_nearby_exchange),android.widget.Toast.LENGTH_LONG).show();}else{button.setEnabled(true);text.setError(failure);}});
             });
         }));
         dialog.show();

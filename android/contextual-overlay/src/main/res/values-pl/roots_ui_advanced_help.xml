@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Inteligencja na komputerze korzysta z prywatnej sieci Internal Mesh, nie z publicznych Axonów. Poza domem uruchom launch-intelligence-remote.cmd lub dla LAN launch-intelligence.cmd; sparuj przez get-intelligence-key.cmd. Po włączeniu żądania ogólnej inteligencji, raporty diagnostyki Mesh i zatwierdzone notatki referencyjne Axon trafiają do sparowanego PC. Poetic Movement i profilowanie przepływu elementów pozostają na telefonie."</string>
+    <string name="roots_ui_flow_help">"Mierzy względną energię aktywacji grup 32-kanałowych FFN, wyjścia uwagi i resztowych podczas jednego wiersza prefill i do ośmiu wierszy decode. Wartości bazowe są prywatne dla dokładnego modelu i zadania. Pełna gęsta inferencja pozostaje. Profilowanie może spowolnić generowanie."</string>
+    <string name="roots_ui_mesh_receive_help">"Odbieranie synchronizuje zapisane Axony, w tym automatycznie związanych pobliskich partnerów. Wi-Fi jest preferowane dla dużych transferów; Bluetooth to opcja offline. Wprowadź zaproszenie tylko dla dodatkowego prywatnego partnera LAN."</string>
+</resources>

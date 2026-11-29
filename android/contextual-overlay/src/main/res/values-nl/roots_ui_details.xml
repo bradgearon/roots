@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Toestemming voor vastlegging en Android-service"</string>
+    <string name="roots_ui_diagnostics_detail">"Scan- en transportstatus"</string>
+    <string name="roots_ui_storage_detail">"Lokale waarnemingen, takken en vastlegging"</string>
+    <string name="roots_ui_models_detail">"Model op het apparaat, versnelling en tests"</string>
+    <string name="roots_ui_desktop_detail">"Koppel een desktop en onthoud vertrouwde netwerken"</string>
+    <string name="roots_ui_appearance_detail">"Stem af op je X-thema"</string>
+    <string name="roots_ui_intelligence_detail">"Algemeen redeneren · telefoon of gekoppelde desktop"</string>
+    <string name="roots_ui_flow_detail">"Waargenomen modelelementen · optionele profilering van dichte inferentie"</string>
+    <string name="roots_ui_function_detail">"Voorstellen voor gespecialiseerde bewerkingen"</string>
+    <string name="roots_ui_connection_detail">"Controleer dit apparaat en geselecteerde peers."</string>
+    <string name="roots_ui_tree_sub">"Lokale waarnemingen en takken"</string>
+    <string name="roots_ui_mesh_sub">"Deel kennis · ontvang van nabije peers"</string>
+    <string name="roots_ui_encounter_sub">"Automatische kennisuitwisseling via Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Extern Mesh · gedeeld brein"</string>
+    <string name="roots_ui_external_sub">"Gedeeld brein · openbare publicaties"</string>
+    <string name="roots_ui_poetic_sub">"Forge-lab · twee lokale inferentieverzoeken"</string>
+    <string name="roots_ui_history_sub">"Live · daadwerkelijke verzoeken van deze telefoon"</string>
+    <string name="roots_ui_desktop_key_help">"Voer get-key.cmd uit op de desktop om de sleutel en TLS-certificaatvingerafdruk samen te kopiëren. Plak ze hieronder één keer."</string>
+    <string name="roots_ui_desktop_test_help">"Test alleen de desktop met een vast voorbeeld. Valt nooit terug op de telefoon."</string>
+    <string name="roots_ui_mesh_listening_help">"Luisteren deelt je boom met verbonden peers."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth ontdekt en koppelt Axons. Ontvangen gebruikt automatisch de beste beschikbare verbinding."</string>
+    <string name="roots_ui_mesh_test_help">"Voer een test uit om analyse met het geselecteerde model in te schakelen."</string>
+</resources>

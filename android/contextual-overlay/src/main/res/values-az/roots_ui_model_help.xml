@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Standart ARM64 quruluşunda ARM üçün optimallaşdırılmış CPU nüvələri aktivdir. Hər ayar üçün eyni nümunəni iki və ya üç dəfə istifadə edin, modelin ilk yüklənməsini hesablamayın və nəticəni yoxlayın. Sürücü uyğunluğu və sürət dəyişdiyi üçün GPU könüllüdür."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M məhdud əməliyyat seçir və arqumentlər təklif edir. Alətləri işə salmır, ağacı dəyişmir və faktları müəyyən etmir. Burada daxil edilən mətn bu cihazda işlənir; CPU tərcümənin GPU ayarından asılı olmayaraq istifadə olunur."</string>
+    <string name="roots_ui_mesh_serve_help">"Arxa planda və yenidən başladıqdan sonra avtomatik xidmət üçün dinləməni bir dəfə başladın. Dinləməni dayandırmaq paylaşımı söndürür; saxlanmış dəvətlər etibarlı qalır."</string>
+</resources>

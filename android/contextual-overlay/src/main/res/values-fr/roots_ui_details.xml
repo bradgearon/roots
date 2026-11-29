@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Consentement à la collecte et service Android"</string>
+    <string name="roots_ui_diagnostics_detail">"État de l\'analyse et du transport"</string>
+    <string name="roots_ui_storage_detail">"Observations locales, branches et collecte"</string>
+    <string name="roots_ui_models_detail">"Modèle sur l\'appareil, accélération et tests"</string>
+    <string name="roots_ui_desktop_detail">"Associer un ordinateur et mémoriser les réseaux connus"</string>
+    <string name="roots_ui_appearance_detail">"S\'adapter à votre thème X"</string>
+    <string name="roots_ui_intelligence_detail">"Raisonnement général · téléphone ou ordinateur associé"</string>
+    <string name="roots_ui_flow_detail">"Éléments du modèle observés · profilage facultatif de l\'inférence dense"</string>
+    <string name="roots_ui_function_detail">"Propositions d\'opérations spécialisées"</string>
+    <string name="roots_ui_connection_detail">"Vérifiez cet appareil et les pairs sélectionnés."</string>
+    <string name="roots_ui_tree_sub">"Observations locales et branches"</string>
+    <string name="roots_ui_mesh_sub">"Partager des connaissances · en recevoir des pairs proches"</string>
+    <string name="roots_ui_encounter_sub">"Échange automatique de connaissances par Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh externe · cerveau partagé"</string>
+    <string name="roots_ui_external_sub">"Cerveau partagé · publications publiques"</string>
+    <string name="roots_ui_poetic_sub">"Laboratoire Forge · deux requêtes d\'inférence locales"</string>
+    <string name="roots_ui_history_sub">"En direct · requêtes réelles de ce téléphone"</string>
+    <string name="roots_ui_desktop_key_help">"Exécutez get-key.cmd sur l\'ordinateur pour copier la clé et l\'empreinte du certificat TLS ensemble. Collez-les une seule fois ci-dessous."</string>
+    <string name="roots_ui_desktop_test_help">"Teste uniquement l\'ordinateur avec un exemple fixe. Ne bascule jamais sur le téléphone."</string>
+    <string name="roots_ui_mesh_listening_help">"L\'écoute réseau partage votre arbre avec les pairs connectés."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth détecte et associe les Axon. La réception utilise automatiquement le meilleur transport disponible."</string>
+    <string name="roots_ui_mesh_test_help">"Lancez un test pour activer l\'analyse avec le modèle sélectionné."</string>
+</resources>

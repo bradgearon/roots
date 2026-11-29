@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Persetujuan pengumpulan dan layanan Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Status pemindaian dan transport"</string>
+    <string name="roots_ui_storage_detail">"Pengamatan lokal, cabang, dan pengumpulan"</string>
+    <string name="roots_ui_models_detail">"Model pada perangkat, akselerasi, dan pengujian"</string>
+    <string name="roots_ui_desktop_detail">"Pasangkan desktop dan ingat jaringan yang dikenal"</string>
+    <string name="roots_ui_appearance_detail">"Sesuaikan dengan tema X"</string>
+    <string name="roots_ui_intelligence_detail">"Penalaran umum · ponsel atau desktop yang dipasangkan"</string>
+    <string name="roots_ui_flow_detail">"Elemen model yang diamati · pemrofilan inferensi padat opsional"</string>
+    <string name="roots_ui_function_detail">"Usulan operasi khusus"</string>
+    <string name="roots_ui_connection_detail">"Periksa perangkat ini dan peer yang dipilih."</string>
+    <string name="roots_ui_tree_sub">"Pengamatan lokal dan cabang"</string>
+    <string name="roots_ui_mesh_sub">"Bagikan pengetahuan · terima dari peer terdekat"</string>
+    <string name="roots_ui_encounter_sub">"Pertukaran pengetahuan otomatis melalui Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh eksternal · otak bersama"</string>
+    <string name="roots_ui_external_sub">"Otak bersama · publikasi umum"</string>
+    <string name="roots_ui_poetic_sub">"Lab Forge · dua permintaan inferensi lokal"</string>
+    <string name="roots_ui_history_sub">"Langsung · permintaan sebenarnya dari ponsel ini"</string>
+    <string name="roots_ui_desktop_key_help">"Jalankan get-key.cmd di desktop untuk menyalin kunci dan sidik jari sertifikat TLS bersama-sama. Tempel sekali di bawah."</string>
+    <string name="roots_ui_desktop_test_help">"Hanya menguji desktop dengan sampel tetap. Tidak pernah beralih ke ponsel."</string>
+    <string name="roots_ui_mesh_listening_help">"Mendengarkan koneksi membagikan Pohon Anda kepada peer yang terhubung."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth menemukan dan mengikat Axon. Penerimaan otomatis memakai transport terbaik yang tersedia."</string>
+    <string name="roots_ui_mesh_test_help">"Jalankan pengujian untuk mengaktifkan analisis dengan model yang dipilih."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"A Roots a mért görgetési irány és a megtanult háttérrendszer-késleltetés alapján rangsorolja az olvasható bejegyzéseket. A nevek az alkalmas bejegyzésszövegek után következnek; nyugalomban a nemrég látott tartalom kisebb prioritást kap. Egyszerre egy szolgáltatói kérés van folyamatban, így a várakozó munka FIFO-felhalmozás helyett újrarangsorolható. A kézi kérések a következő szabad helyet kapják."</string>
+    <string name="roots_ui_overlay_help">"Az automatikus mód a lefordított szöveget az eredeti bejegyzésre helyezi, az érintéseket átengedi, alul nem ad hozzá kártyát. A kibontás megnyitja a csonkolt fordításokat. A kedvelések, médiatartalmak és bejegyzésműveletek elérhetők maradnak. A hosszabb fordításokat lerövidíti az eredeti szövegterülethez. A kézi mód megtartja a ⇄ vezérlőket."</string>
+    <string name="roots_ui_intelligence_help">"Az alapértelmezett modell a Qwen3.5 0.8B. A telefonmodell igény szerint töltődik be, 30 másodperc után felszabadítja a tétlen kontextust, két perc után pedig a súlyokat is. A fordítás független marad."</string>
+</resources>

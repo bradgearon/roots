@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Kecerdasan desktop menggunakan Internal Mesh privat, bukan Axon publik. Jalankan launch-intelligence-remote.cmd untuk penggunaan di luar rumah atau launch-intelligence.cmd untuk LAN; pasangkan lewat get-intelligence-key.cmd. Saat aktif, permintaan kecerdasan umum, laporan diagnosis Mesh, dan catatan referensi Axon yang disetujui dikirim ke PC yang dipasangkan. Poetic Movement dan pemrofilan aliran elemen tetap di ponsel."</string>
+    <string name="roots_ui_flow_help">"Mengukur energi aktivasi relatif dalam grup FFN, attention-output, dan residual 32 kanal selama satu baris prefill dan hingga delapan baris decode. Baseline bersifat privat, per model dan tugas yang tepat. Inferensi padat penuh dipertahankan. Pemrofilan dapat memperlambat generasi."</string>
+    <string name="roots_ui_mesh_receive_help">"Penerimaan menyinkronkan Axon tersimpan, termasuk peer terdekat yang terhubung otomatis. Wi-Fi diutamakan untuk transfer besar; Bluetooth adalah cadangan offline. Masukkan undangan hanya untuk peer LAN privat tambahan."</string>
+</resources>

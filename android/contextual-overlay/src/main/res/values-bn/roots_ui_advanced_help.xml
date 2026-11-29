@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ডেস্কটপ বুদ্ধিমত্তা প্রকাশ্য Axon নয়, ব্যক্তিগত Internal Mesh ব্যবহার করে। বাড়ির বাইরে launch-intelligence-remote.cmd অথবা LAN-এর জন্য launch-intelligence.cmd চালান; get-intelligence-key.cmd দিয়ে জুড়ুন। চালু থাকলে সাধারণ বুদ্ধিমত্তার অনুরোধ, Mesh নির্ণয় রিপোর্ট ও অনুমোদিত Axon রেফারেন্স নোট জোড়া PC-তে যায়। Poetic Movement ও এলিমেন্ট-ফ্লো প্রোফাইলিং ফোনেই থাকে।"</string>
+    <string name="roots_ui_flow_help">"একটি prefill সারি ও সর্বোচ্চ আটটি decode সারিতে ৩২-চ্যানেলের FFN, attention-output ও residual গ্রুপের আপেক্ষিক সক্রিয়করণ শক্তি মাপে। বেসলাইন ব্যক্তিগত এবং নির্দিষ্ট মডেল ও কাজভিত্তিক। পূর্ণ ঘন ইনফারেন্স বজায় থাকে। প্রোফাইলিং জেনারেশন ধীর করতে পারে।"</string>
+    <string name="roots_ui_mesh_receive_help">"গ্রহণ সংরক্ষিত Axon, স্বয়ংক্রিয়ভাবে জোড়া কাছের পিয়ারসহ, সিঙ্ক করে। বড় স্থানান্তরে Wi-Fi পছন্দ; Bluetooth অফলাইন বিকল্প। শুধু অতিরিক্ত ব্যক্তিগত LAN পিয়ারের জন্য আমন্ত্রণ দিন।"</string>
+</resources>

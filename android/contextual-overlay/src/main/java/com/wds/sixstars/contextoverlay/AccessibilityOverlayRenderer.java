@@ -142,7 +142,7 @@ public final class AccessibilityOverlayRenderer {
         Marker marker = markers.get(fingerprint);
         if (marker != null) {
             marker.view.setText("✓");
-            marker.view.setContentDescription("Translation prepared. Tap to view.");
+            marker.view.setContentDescription(context.getString(R.string.roots_ui_translation_prepared_tap_to_view));
         }
     }
 
@@ -203,7 +203,7 @@ public final class AccessibilityOverlayRenderer {
             text.setPadding(dp(12), dp(9), dp(12), dp(9));
             text.setMaxLines(12);
             text.setBackground(roundBackground(0xF0172F3B, dp(11), 0xFF00BFA5));
-            text.setContentDescription("Full translation. Tap to close.");
+            text.setContentDescription(context.getString(R.string.roots_ui_full_translation_tap_to_close));
             text.setOnClickListener(v -> hideDetail());
             detail = text;
             detailParams = params(panelWidth(), WindowManager.LayoutParams.WRAP_CONTENT);
@@ -221,7 +221,7 @@ public final class AccessibilityOverlayRenderer {
 
     private void positionDetail(TextCandidate c) {
         if (detail == null || detailParams == null) return;
-        ((TextView) detail).setText(detailText + "\nTap to dismiss");
+        ((TextView) detail).setText(context.getString(R.string.roots_ui_translation_dismiss, detailText));
         detailParams.x = clamp(c.postBounds.left + dp(6), dp(4),
                 Math.max(dp(4), screenWidth() - panelWidth() - dp(4)));
         int below = c.bounds.bottom + dp(5);
@@ -239,7 +239,7 @@ public final class AccessibilityOverlayRenderer {
         text.setTextColor(Color.WHITE);
         text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         text.setGravity(Gravity.CENTER);
-        text.setContentDescription("Translate this X post with PLaMo");
+        text.setContentDescription(context.getString(R.string.roots_ui_translate_this_x_post_with_plamo));
         text.setBackground(roundBackground(0xE0205361, dp(8), 0xFF75E6D5));
         return text;
     }
@@ -260,7 +260,7 @@ public final class AccessibilityOverlayRenderer {
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         value.gravity = Gravity.TOP | Gravity.LEFT;
-        value.setTitle("Roots local X translation");
+        value.setTitle(context.getString(R.string.roots_ui_roots_local_x_translation));
         return value;
     }
 

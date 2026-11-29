@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"එකතු කිරීමේ එකඟතාව සහ Android සේවාව"</string>
+    <string name="roots_ui_diagnostics_detail">"ස්කෑන් සහ සම්ප්‍රේෂණ තත්ත්වය"</string>
+    <string name="roots_ui_storage_detail">"දේශීය නිරීක්ෂණ, ශාඛා සහ එකතු කිරීම"</string>
+    <string name="roots_ui_models_detail">"උපාංගයේ ආකෘතිය, ත්වරණය සහ පරීක්ෂණ"</string>
+    <string name="roots_ui_desktop_detail">"පරිගණකය යුගල කර හුරුපුරුදු ජාල මතක තබාගන්න"</string>
+    <string name="roots_ui_appearance_detail">"ඔබේ X තේමාවට ගැළපෙන්න"</string>
+    <string name="roots_ui_intelligence_detail">"සාමාන්‍ය තර්කනය · දුරකථනය හෝ යුගල කළ පරිගණකය"</string>
+    <string name="roots_ui_flow_detail">"නිරීක්ෂිත ආකෘති අංග · විකල්ප ඝන අනුමාන පැතිකඩකරණය"</string>
+    <string name="roots_ui_function_detail">"විශේෂිත මෙහෙයුම් යෝජනා"</string>
+    <string name="roots_ui_connection_detail">"මෙම උපාංගය සහ තෝරාගත් සම උපාංග පරීක්ෂා කරන්න."</string>
+    <string name="roots_ui_tree_sub">"දේශීය නිරීක්ෂණ සහ ශාඛා"</string>
+    <string name="roots_ui_mesh_sub">"දැනුම බෙදාගන්න · ළඟ සිටින සම උපාංගවලින් ලබාගන්න"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth හරහා ස්වයංක්‍රීය දැනුම් හුවමාරුව"</string>
+    <string name="roots_ui_network_sub">"බාහිර Mesh · හවුල් මොළය"</string>
+    <string name="roots_ui_external_sub">"හවුල් මොළය · පොදු ප්‍රකාශන"</string>
+    <string name="roots_ui_poetic_sub">"Forge පරීක්ෂණාගාරය · දේශීය අනුමාන ඉල්ලීම් දෙකක්"</string>
+    <string name="roots_ui_history_sub">"සජීවී · මෙම දුරකථනයේ සැබෑ ඉල්ලීම්"</string>
+    <string name="roots_ui_desktop_key_help">"යතුර සහ TLS සහතිකයේ ඇඟිලි සලකුණ එකට පිටපත් කිරීමට පරිගණකයේ get-key.cmd ධාවනය කරන්න. පහළින් එක් වරක් අලවන්න."</string>
+    <string name="roots_ui_desktop_test_help">"ස්ථාවර සාම්පලයකින් පරිගණකය පමණක් පරීක්ෂා කරයි. කිසි විටෙක දුරකථනයට මාරු නොවේ."</string>
+    <string name="roots_ui_mesh_listening_help">"සම්බන්ධතා සඳහා සවන්දීම ඔබේ වෘක්ෂය සම්බන්ධිත සම උපාංග සමඟ බෙදා ගනී."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon සොයා සම්බන්ධ කරයි. ලබාගැනීම හොඳම පවතින සම්ප්‍රේෂණය ස්වයංක්‍රීයව භාවිතා කරයි."</string>
+    <string name="roots_ui_mesh_test_help">"තෝරාගත් ආකෘතියෙන් විශ්ලේෂණය සක්‍රිය කිරීමට පරීක්ෂණයක් ධාවනය කරන්න."</string>
+</resources>

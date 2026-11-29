@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Az asztali intelligencia a privát Internal Mesh hálózatot használja, nem a nyilvános Axonokat. Otthonon kívül futtassa a launch-intelligence-remote.cmd, LAN-hoz a launch-intelligence.cmd parancsot; párosítás a get-intelligence-key.cmd segítségével. Engedélyezve az általános intelligenciakérések, Mesh-diagnosztikai jelentések és jóváhagyott Axon-hivatkozási jegyzetek a párosított PC-re kerülnek. A Poetic Movement és az elemfolyam-profilozás a telefonon marad."</string>
+    <string name="roots_ui_flow_help">"Egy prefill sor és legfeljebb nyolc decode sor során méri a 32 csatornás FFN-, figyelemkimeneti és reziduális csoportok relatív aktivációs energiáját. Az alapértékek privátak, pontos modellenként és feladatonként. A teljes sűrű inferencia megmarad. A profilozás lassíthatja a generálást."</string>
+    <string name="roots_ui_mesh_receive_help">"A fogadás szinkronizálja a mentett Axonokat, beleértve az automatikusan kapcsolt közeli partnereket. Tömeges átvitelhez a Wi-Fi előnyben részesül; a Bluetooth offline tartalék. Meghívót csak további privát LAN-partnerhez adjon meg."</string>
+</resources>

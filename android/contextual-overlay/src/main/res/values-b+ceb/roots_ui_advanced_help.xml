@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Ang desktop intelligence naggamit sa pribadong Internal Mesh, dili publikong Axon. Padagana ang launch-intelligence-remote.cmd kon layo sa balay o launch-intelligence.cmd para sa LAN; ipares gamit ang get-intelligence-key.cmd. Kon naka-enable, ang general intelligence request, Mesh diagnosis report ug aprobahan nga Axon reference notes ipadala sa gipares nga PC. Ang Poetic Movement ug element-flow profiling magpabilin sa telepono."</string>
+    <string name="roots_ui_flow_help">"Gisukod ang relatibong activation energy sa 32-channel FFN, attention-output ug residual nga mga grupo sulod sa usa ka prefill row ug hangtod walo ka decode row. Pribado ang mga baseline alang sa eksaktong modelo ug buluhaton. Gipabilin ang tibuok dense inference. Ang profiling mahimong makapahinay sa generation."</string>
+    <string name="roots_ui_mesh_receive_help">"Ang pagdawat mosinkronisar sa gitipig nga Axon, lakip ang awtomatikong nabind nga duol nga mga peer. Gipalabi ang Wi-Fi para sa dagkong transfer; Bluetooth ang offline fallback. Isulod ang imbitasyon alang lamang sa dugang pribadong LAN peer."</string>
+</resources>
