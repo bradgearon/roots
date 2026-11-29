@@ -403,7 +403,11 @@ def process_pending(path, pending, workers):
     started = time.monotonic()
     try:
         while completed < len(pending):
-            row, error = done.get()
+            try:
+                # On Windows an indefinite Queue.get can suppress Ctrl+C.
+                row, error = done.get(timeout=0.25)
+            except queue.Empty:
+                continue
             if error is not None:
                 print(f"Local service request failed: {error}. Check PLaMo and rerun to resume.", file=sys.stderr)
                 return accepted, failed, 2

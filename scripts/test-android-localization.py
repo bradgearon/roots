@@ -96,21 +96,24 @@ class RoundTrip(unittest.TestCase):
 
     def test_parallel_completion_preserves_ids(self):
         import threading
+        self.fr.write_text("<resources/>", encoding="utf-8")
         catalog, resources = self.export()
         _, _, tasks, _ = batch.read_job(self.job)
         item = next(x for x in catalog["items"] if x["id"] == "roots_ui_message")
+        other = next(x for x in catalog["items"] if x["id"] == "roots_ui_other")
         task = tasks[(item["id"], "fr")]
-        second = dict(task, locale="de")
+        second = tasks[(other["id"], "fr")]
         barrier = threading.Barrier(2, timeout=2)
         def fake_translate(source, locale):
             barrier.wait()
-            return {"fr": "Bonjour %1$s", "de": "Hallo %1$s"}[locale]
+            return {"Hello %1$s": "Bonjour %1$s", "Other": "Autre"}[source]
         with patch.object(batch, "translate", fake_translate):
-            accepted, failed, code = batch.process_pending(self.job, [(item, task), (item, second)], 2)
+            accepted, failed, code = batch.process_pending(self.job, [(item, task), (other, second)], 2)
         self.assertEqual((accepted, failed, code), (2, 0, 0))
-        rows = [json.loads(line) for line in self.job.read_text(encoding="utf-8").splitlines()]
-        results = {r["locale"]: r["text"] for r in rows if r["type"] == "result"}
-        self.assertEqual(results, {"fr": "Bonjour %1$s", "de": "Hallo %1$s"})
+        _, _, _, results = batch.read_job(self.job)
+        self.assertEqual({k: r["text"] for k, r in results.items()},
+                         {("roots_ui_message", "fr"): "Bonjour %1$s",
+                          ("roots_ui_other", "fr"): "Autre"})
 
     def test_no_generation_limit(self):
         from unittest.mock import MagicMock
