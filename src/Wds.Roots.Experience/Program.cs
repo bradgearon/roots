@@ -167,7 +167,7 @@ try
                 var active=child!;
                 var commands=new SurfaceCommandWriter(active.StandardInput);
                 if(translating)presentation=new SurfaceTextClient(commands,targetLanguage!,
-                    Path.Combine(home,"Roots","translation-token.txt"),pass.Token,ocrProfile);
+                    Path.Combine(home,"Roots","translation-token.txt"),pass.Token);
                 active.ErrorDataReceived+=(_,e)=>{
                     if(e.Data is { } line&&line.StartsWith("Surface: ",StringComparison.Ordinal)){
                         var message=line.Length<=512?line:line[..512];

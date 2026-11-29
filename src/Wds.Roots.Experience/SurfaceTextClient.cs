@@ -12,7 +12,6 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly CancellationTokenSource stop;
     private readonly SurfaceCommandWriter native;
     private readonly string target;
-    private readonly string? ocrProfile;
     private readonly SurfaceTranslationSocket socket;
     private readonly Task classifier,delivery;
     private readonly Task[] workers;
@@ -31,10 +30,10 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly Dictionary<string,(byte Kind,string Text)> cache=new(StringComparer.Ordinal);
     private readonly Queue<string> cacheOrder=new();
 
-    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct,string? ocrProfile=null)
+    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct)
     {
         if(!SurfaceWire.LanguageValid(target))throw new ArgumentException("Invalid target language.");
-        this.native=native;this.target=target;this.ocrProfile=ocrProfile;
+        this.native=native;this.target=target;
         stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
         socket=new SurfaceTranslationSocket(tokenPath,stop.Token);
         classifier=Task.Run(ClassifyAsync);delivery=Task.Run(DeliveryAsync);
@@ -115,31 +114,25 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 if(request==null){await classifySignal.WaitAsync(ct);continue;}
                 var text=request.Text;
                 Classification classification;
-                bool kana=Kana(text),compact=SurfaceShortLabel.IsCompact(text);
-                string? hint=SurfaceShortLabel.SourceHint(text,ocrProfile,(request.Element&1UL)!=0);
+                bool kana=Kana(text);
                 try{
                     if(!text.Any(char.IsLetter))classification=new(true,null,2);
                     else{
-                        var detector=FastTextLanguageDetectionService.Shared;
-                        var detected=compact&&detector is FastTextLanguageDetectionService fastText
-                            ?await fastText.DetectSurfaceAsync(text,ct):await detector.DetectAsync(text,ct);
+                        var detected=await FastTextLanguageDetectionService.Shared.DetectAsync(text,ct);
                         bool reliable=detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language)&&
                             (detected.Reliable||(text.Count(char.IsLetter)>=3&&detected.Confidence>=.85));
-                        string? source=kana?"ja":hint??(reliable?detected.Language:null);
-                        if(source==target)
+                        if((kana&&target=="ja")||(!kana&&reliable&&detected.Language==target))
                             classification=new(true,null,2);
                         else{
-                            // Short CJK is a legitimate UI word even when
-                            // language confidence is intrinsically ambiguous.
-                            double priority=kana?1.0:compact ? .90:reliable?Math.Clamp(detected.Confidence,.7,1):Cjk(text) ? .65 : .2;
+                            string? source=kana?"ja":reliable?detected.Language:null;
+                            double priority=kana?1.0:reliable?Math.Clamp(detected.Confidence,.7,1):Cjk(text) ? .65 : .2;
                             classification=new(false,source,priority);
                         }
                     }
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                 catch(Exception){
                     if(!warned){warned=true;Console.Error.WriteLine("Surface: language scoring failed; using automatic source fallback");}
-                    string? source=kana?"ja":hint;
-                    classification=new(!text.Any(char.IsLetter)||source==target,source,kana?1:compact ? .90 : Cjk(text) ? .65 : .2);
+                    classification=new(!text.Any(char.IsLetter)||(kana&&target=="ja"),kana?"ja":null,kana?1:Cjk(text) ? .65 : .2);
                 }
                 lock(gate){
                     RememberLabel(text,classification);++classified;
