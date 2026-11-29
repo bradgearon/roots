@@ -20,7 +20,7 @@ public final class EncounterActivity extends Activity {
     private final Runnable refresh=new Runnable(){@Override public void run(){if(!visible)return;update();handler.postDelayed(this,2000);}};
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
-        LinearLayout shell=RootsUi.shell(this);shell.addView(RootsUi.header(this,"Roots Encounters","Automatic Bluetooth knowledge exchange"));
+        LinearLayout shell=RootsUi.shell(this);shell.addView(RootsUi.header(this,"Roots Encounters",getString(R.string.roots_ui_encounter_sub)));
         ScrollView scroll=new ScrollView(this);LinearLayout content=RootsUi.column(this);
         content.setPadding(RootsUi.dp(this,16),0,RootsUi.dp(this,16),0);scroll.addView(content);shell.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout controls=RootsUi.card(this,content);
@@ -29,25 +29,25 @@ public final class EncounterActivity extends Activity {
         status=RootsUi.text(this,"",14,RootsUi.ACCENT,true);controls.addView(status);
         summary=RootsUi.text(this,"",13,RootsUi.MUTED,false);controls.addView(summary);
         last=RootsUi.text(this,"",13,RootsUi.MUTED,false);controls.addView(last);
-        permission=RootsUi.action(this,"Allow nearby exchange",()->EncounterSettings.authorize(this));controls.addView(permission);
-        controls.addView(RootsUi.text(this,"Roots exchanges all eligible published topics automatically. Received records enter your main Tree as external references, without granting private membership.",13,RootsUi.MUTED,false));
-        automaticPublication=new Switch(this);automaticPublication.setText("Automatically publish linked original posts");automaticPublication.setTextColor(RootsUi.TEXT);controls.addView(automaticPublication);
-        controls.addView(RootsUi.text(this,"Restricted mode: linked originals only. Full Root mode below includes unlinked knowledge, all Tree observations and branches.",13,RootsUi.MUTED,false));
-        fullRootGraph=new Switch(this);fullRootGraph.setText("Share full Root graph");fullRootGraph.setTextColor(RootsUi.TEXT);controls.addView(fullRootGraph);
-        controls.addView(RootsUi.text(this,"No topic or source-link filter. Knowledge travels through the secure connection; only enable if all retained content may be publicly shared. This does not authorize private GPU access.",13,RootsUi.MUTED,false));
+        permission=RootsUi.action(this,getString(R.string.roots_ui_allow_nearby_exchange),()->EncounterSettings.authorize(this));controls.addView(permission);
+        controls.addView(RootsUi.text(this,getString(R.string.roots_ui_roots_exchanges_all_eligible_published_topics),13,RootsUi.MUTED,false));
+        automaticPublication=new Switch(this);automaticPublication.setText(getString(R.string.roots_ui_automatically_publish_linked_original_posts));automaticPublication.setTextColor(RootsUi.TEXT);controls.addView(automaticPublication);
+        controls.addView(RootsUi.text(this,getString(R.string.roots_ui_restricted_mode_linked_originals_only_full),13,RootsUi.MUTED,false));
+        fullRootGraph=new Switch(this);fullRootGraph.setText(getString(R.string.roots_ui_share_full_root_graph));fullRootGraph.setTextColor(RootsUi.TEXT);controls.addView(fullRootGraph);
+        controls.addView(RootsUi.text(this,getString(R.string.roots_ui_no_topic_or_source_link_filter),13,RootsUi.MUTED,false));
         controls.addView(RootsUi.action(this,getString(R.string.roots_ui_receive),()->startActivity(new android.content.Intent(this,MeshActivity.class))));
-        controls.addView(RootsUi.action(this,"Publish existing public Tree items",()->PublicTreePublishing.choose(this,this::update)));
+        controls.addView(RootsUi.action(this,getString(R.string.roots_ui_publish_existing_public_tree_items),()->PublicTreePublishing.choose(this,this::update)));
         controls.addView(RootsUi.action(this,getString(R.string.roots_ui_external),()->startActivity(new android.content.Intent(this,ExternalKnowledgeActivity.class))));
         controls.addView(RootsUi.action(this,getString(R.string.roots_ui_network),()->startActivity(new android.content.Intent(this,NetworkExplorerActivity.class))));
         LinearLayout peers=RootsUi.card(this,content);peers.addView(RootsUi.text(this,getString(R.string.roots_ui_axons),18,RootsUi.TEXT,true));
-        peers.addView(RootsUi.text(this,"Nearby subscriptions persist offline and appear on the Roots home screen. Block a peer to stop future exchange; previously transferred knowledge remains.",13,RootsUi.MUTED,false));
+        peers.addView(RootsUi.text(this,getString(R.string.roots_ui_nearby_subscriptions_persist_offline_and_appear),13,RootsUi.MUTED,false));
         peerList=RootsUi.column(this);peers.addView(peerList);
-        LinearLayout history=RootsUi.card(this,content);history.addView(RootsUi.text(this,"Recent interactions",18,RootsUi.TEXT,true));
-        history.addView(RootsUi.action(this,"Clear interaction history",()->new AlertDialog.Builder(this).setTitle("Clear interaction history?")
-            .setMessage("Saved bindings and transfer totals will remain.").setNegativeButton(R.string.roots_ui_cancel,null)
+        LinearLayout history=RootsUi.card(this,content);history.addView(RootsUi.text(this,getString(R.string.roots_ui_recent_interactions),18,RootsUi.TEXT,true));
+        history.addView(RootsUi.action(this,getString(R.string.roots_ui_clear_interaction_history),()->new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_clear_interaction_history_2))
+            .setMessage(getString(R.string.roots_ui_saved_bindings_and_transfer_totals_will)).setNegativeButton(R.string.roots_ui_cancel,null)
             .setPositiveButton(R.string.roots_ui_clear,(d,w)->mutate(()->EncounterBindings.get(this).clearHistory())).show()));
         eventList=RootsUi.column(this);history.addView(eventList);
-        shell.addView(RootsUi.action(this,"‹ Roots Mesh",this::finish));setContentView(shell);
+        shell.addView(RootsUi.action(this,getString(R.string.roots_ui_roots_mesh),this::finish));setContentView(shell);
         fullRootGraph.setOnCheckedChangeListener((button,on)->{
             if(updating)return;EncounterSettings.configureRootGraph(this,on,this::update);update();
         });
@@ -71,7 +71,7 @@ public final class EncounterActivity extends Activity {
         updating=true;toggle.setChecked(enabled);toggle.setEnabled(supported);
         automaticPublication.setChecked(EncounterSettings.automaticPublication(this));automaticPublication.setEnabled(supported&&!EncounterSettings.fullRootGraph(this));
         fullRootGraph.setChecked(EncounterSettings.fullRootGraph(this));fullRootGraph.setEnabled(supported);updating=false;
-        status.setText(!supported?"Requires Android 12+ and BLE":!enabled?"Off":!eligible?"On · awaiting one-time permission":EncounterService.status());
+        status.setText(!supported ? getString(R.string.roots_ui_requires_android_12_and_ble) : !enabled ? getString(R.string.roots_ui_off) : !eligible ? getString(R.string.roots_ui_on_awaiting_one_time_permission) : EncounterService.status());
         last.setText(EncounterService.lastResult());permission.setVisibility(supported&&enabled&&!eligible?android.view.View.VISIBLE:android.view.View.GONE);
         if(loading||work.isShutdown())return;loading=true;
         work.execute(()->{
@@ -102,41 +102,41 @@ public final class EncounterActivity extends Activity {
             sent+=peer.sent();received+=peer.received();if(!peer.blocked())allowed++;
             names.put(peer.binding().peer(),name(peer));
         }
-        summary.setText(allowed+" bound · "+(snapshot.peers().size()-allowed)+" blocked · "+sent+" sent · "+received+" received");
-        if(snapshot.peers().isEmpty())peerList.addView(RootsUi.text(this,"No encounters yet. Roots will bind automatically when a peer is nearby.",13,RootsUi.MUTED,false));
+        summary.setText(getString(R.string.roots_ui_1_s_bound_2_s_blocked, allowed, (snapshot.peers().size()-allowed), sent, received));
+        if(snapshot.peers().isEmpty())peerList.addView(RootsUi.text(this,getString(R.string.roots_ui_no_encounters_yet_roots_will_bind),13,RootsUi.MUTED,false));
         for(EncounterBindings.Peer peer:snapshot.peers()){
             String id=peer.binding().peer();
             LinearLayout item=RootsUi.card(this,peerList);
             item.addView(RootsUi.text(this,name(peer),16,RootsUi.TEXT,true));
-            item.addView(RootsUi.text(this,peer.blocked()?"Blocked":id.equals(active)?"Connected · exchanging":"Bound · offline",13,RootsUi.ACCENT,true));
-            item.addView(RootsUi.text(this,"Last seen "+date(peer.lastSeen())+" · "+peer.binding().encounters()+" encounters\n"+peer.sent()+" sent · "+peer.received()+" received · "+peer.result(),13,RootsUi.MUTED,false));
-            item.addView(RootsUi.action(this,"Manage connection",()->manage(peer)));
+            item.addView(RootsUi.text(this,peer.blocked() ? getString(R.string.roots_ui_blocked) : id.equals(active) ? getString(R.string.roots_ui_connected_exchanging) : getString(R.string.roots_ui_bound_offline),13,RootsUi.ACCENT,true));
+            item.addView(RootsUi.text(this,getString(R.string.roots_ui_last_seen_1_s_2_s, date(peer.lastSeen()), peer.binding().encounters(), peer.sent(), peer.received(), peer.result()),13,RootsUi.MUTED,false));
+            item.addView(RootsUi.action(this,getString(R.string.roots_ui_manage_connection),()->manage(peer)));
         }
-        if(snapshot.events().isEmpty())eventList.addView(RootsUi.text(this,"No recorded interactions.",13,RootsUi.MUTED,false));
+        if(snapshot.events().isEmpty())eventList.addView(RootsUi.text(this,getString(R.string.roots_ui_no_recorded_interactions),13,RootsUi.MUTED,false));
         for(EncounterBindings.Event event:snapshot.events()){
             String who=names.getOrDefault(event.peer(),event.peer().isEmpty()?"Nearby peer":"Axon "+event.peer().substring(0,12));
-            eventList.addView(RootsUi.text(this,who+" · "+event.result()+"\n"+date(event.at())+" · "+event.sent()+" sent · "+event.received()+" received",13,RootsUi.TEXT,false));
+            eventList.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_3_s, who, event.result(), date(event.at()), event.sent(), event.received()),13,RootsUi.TEXT,false));
         }
     }
     private void manage(EncounterBindings.Peer peer){
         String id=peer.binding().peer();
-        new AlertDialog.Builder(this).setTitle(name(peer)).setMessage("Identity: "+id+"\nFirst seen: "+date(peer.firstSeen())+"\nScope: all offered Root knowledge\nBlocking prevents automatic reconnection.")
+        new AlertDialog.Builder(this).setTitle(name(peer)).setMessage(getString(R.string.roots_ui_identity_1_s_first_seen_2, id, date(peer.firstSeen())))
             .setNegativeButton(R.string.roots_ui_close,null)
-            .setNeutralButton("Rename",(d,w)->rename(peer))
-            .setPositiveButton(peer.blocked()?"Unblock":"Block",(d,w)->mutate(()->{
+            .setNeutralButton(R.string.roots_ui_rename,(d,w)->rename(peer))
+            .setPositiveButton(peer.blocked() ? getString(R.string.roots_ui_unblock) : getString(R.string.roots_ui_block),(d,w)->mutate(()->{
                 try{EncounterBindings.get(this).setBlocked(id,!peer.blocked());}
                 finally{if(EncounterBindings.get(this).blocked(id))EncounterService.disconnectPeer(id);else EncounterService.refreshDiscovery();}
             })).show();
     }
     private void rename(EncounterBindings.Peer peer){
-        EditText input=new EditText(this);input.setSingleLine(true);input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(60)});input.setText(peer.label());input.setHint("Local label");
-        new AlertDialog.Builder(this).setTitle("Rename Axon").setView(input).setNegativeButton(R.string.roots_ui_cancel,null)
+        EditText input=new EditText(this);input.setSingleLine(true);input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(60)});input.setText(peer.label());input.setHint(getString(R.string.roots_ui_local_label));
+        new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_rename_axon)).setView(input).setNegativeButton(R.string.roots_ui_cancel,null)
             .setPositiveButton(R.string.roots_ui_save,(d,w)->{String label=input.getText().toString();mutate(()->EncounterBindings.get(this).rename(peer.binding().peer(),label));}).show();
     }
     private interface Mutation{void run()throws Exception;}
     private void mutate(Mutation mutation){
         if(work.isShutdown())return;
-        work.execute(()->{try{mutation.run();}catch(Exception failure){runOnUiThread(()->Toast.makeText(this,"Could not save connection change",Toast.LENGTH_LONG).show());}
+        work.execute(()->{try{mutation.run();}catch(Exception failure){runOnUiThread(()->Toast.makeText(this,getString(R.string.roots_ui_could_not_save_connection_change),Toast.LENGTH_LONG).show());}
             runOnUiThread(()->{if(visible)update();});});
     }
 }

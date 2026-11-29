@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots memprioritaskan postingan yang terbaca berdasarkan arah gulir terukur dan latensi backend yang dipelajari. Nama menyusul isi postingan yang layak; saat berhenti, konten yang baru dilihat diproses dengan prioritas lebih rendah. Hanya satu permintaan penyedia yang aktif agar pekerjaan tertunda dapat diprioritaskan ulang, bukan menumpuk dalam antrean FIFO. Permintaan manual memakai slot kosong berikutnya."</string>
+    <string name="roots_ui_overlay_help">"Mode otomatis menempatkan terjemahan di atas isi postingan asli dan meneruskan sentuhan, tanpa menambahkan kartu di bawahnya. Kontrol perluasan membuka terjemahan yang terpotong. Suka, media, dan tindakan postingan tetap dapat diakses. Terjemahan panjang dipersingkat agar muat di area teks asli. Mode manual mempertahankan kontrol ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B adalah default. Model ponsel dimuat saat diminta, melepas konteks menganggur setelah 30 detik dan menghapus bobot dari memori setelah dua menit. Terjemahan tetap independen."</string>
+</resources>

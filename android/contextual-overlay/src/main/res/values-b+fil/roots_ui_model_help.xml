@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Naka-enable sa standard ARM64 build ang mga CPU kernel na in-optimize para sa ARM. Gamitin ang parehong sample nang dalawa o tatlong beses bawat setting, huwag isama ang unang model load, at suriin ang output. Opsyonal ang GPU dahil nag-iiba ang compatibility ng driver at bilis."</string>
+    <string name="roots_ui_function_help">"Pumipili ang FunctionGemma 270M ng limitadong operasyon at nagmumungkahi ng mga argumento. Hindi ito nagpapatakbo ng tool, nagbabago ng Puno, o nagtatatag ng katotohanan. Pinoproseso ang tekstong inilagay dito sa device na ito; ginagamit ang CPU nang hiwalay sa GPU setting ng pagsasalin."</string>
+    <string name="roots_ui_mesh_serve_help">"Simulang makinig sa mga koneksiyon nang isang beses upang awtomatikong magserbisyo sa background at pagkatapos ng restart. Ang pagtigil sa pakikinig ay nagpapatigil sa pagbabahagi; balido pa rin ang mga naka-save na imbitasyon."</string>
+</resources>

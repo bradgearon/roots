@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"डेस्कटॉप बुद्धिमत्ता सार्वजनिक Axon नहीं, निजी Internal Mesh इस्तेमाल करती है। घर से बाहर launch-intelligence-remote.cmd या LAN के लिए launch-intelligence.cmd चलाएँ; get-intelligence-key.cmd से जोड़ें। चालू होने पर सामान्य बुद्धिमत्ता अनुरोध, Mesh निदान रिपोर्ट और स्वीकृत Axon संदर्भ नोट जोड़े गए PC को भेजे जाते हैं। Poetic Movement और एलिमेंट-फ़्लो प्रोफ़ाइलिंग फ़ोन पर रहती हैं।"</string>
+    <string name="roots_ui_flow_help">"एक prefill पंक्ति और अधिकतम आठ decode पंक्तियों में 32-चैनल FFN, attention-output और residual समूहों की सापेक्ष सक्रियण ऊर्जा मापता है। बेसलाइन निजी और सटीक मॉडल तथा कार्य के अनुसार होती हैं। पूर्ण डेंस इन्फ़रेंस बना रहता है। प्रोफ़ाइलिंग जनरेशन धीमा कर सकती है।"</string>
+    <string name="roots_ui_mesh_receive_help">"प्राप्ति सहेजे Axon को सिंक्रनाइज़ करती है, जिनमें अपने आप जुड़े पास के पीयर शामिल हैं। बड़े ट्रांसफ़र के लिए Wi-Fi पसंदीदा है; Bluetooth ऑफ़लाइन विकल्प है। केवल अतिरिक्त निजी LAN पीयर के लिए निमंत्रण दर्ज करें।"</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Im ARM64-Standardbuild sind ARM-optimierte CPU-Kernel aktiviert. Verwende pro Einstellung zwei- oder dreimal dasselbe Beispiel, lasse das erste Laden des Modells unberücksichtigt und prüfe die Ausgabe. Die GPU ist optional, weil Treiberkompatibilität und Geschwindigkeit variieren."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M wählt eine begrenzte Operation und schlägt Argumente vor. Es führt keine Werkzeuge aus, verändert den Baum nicht und stellt keine Fakten fest. Hier eingegebener Text wird auf diesem Gerät verarbeitet; die CPU wird unabhängig von der GPU-Einstellung der Übersetzung verwendet."</string>
+    <string name="roots_ui_mesh_serve_help">"Starte einmal den Empfang, um automatisch im Hintergrund und nach Neustarts einen Dienst bereitzustellen. Das Beenden des Empfangs deaktiviert die Freigabe; gespeicherte Einladungen bleiben gültig."</string>
+</resources>

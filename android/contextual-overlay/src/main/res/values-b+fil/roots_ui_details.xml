@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Pahintulot sa pagkuha at serbisyo ng Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Katayuan ng pag-scan at transport"</string>
+    <string name="roots_ui_storage_detail">"Mga lokal na obserbasyon, sanga at pagkuha"</string>
+    <string name="roots_ui_models_detail">"Modelo sa device, pagpapabilis at mga pagsubok"</string>
+    <string name="roots_ui_desktop_detail">"Ipares ang desktop at tandaan ang mga pamilyar na network"</string>
+    <string name="roots_ui_appearance_detail">"Itugma sa tema ng X"</string>
+    <string name="roots_ui_intelligence_detail">"Pangkalahatang pangangatwiran · telepono o nakapares na desktop"</string>
+    <string name="roots_ui_flow_detail">"Mga naobserbahang elemento ng modelo · opsyonal na profiling ng dense inference"</string>
+    <string name="roots_ui_function_detail">"Mga mungkahi sa espesyal na operasyon"</string>
+    <string name="roots_ui_connection_detail">"Suriin ang device na ito at mga napiling peer."</string>
+    <string name="roots_ui_tree_sub">"Mga lokal na obserbasyon at sanga"</string>
+    <string name="roots_ui_mesh_sub">"Magbahagi ng kaalaman · tumanggap mula sa kalapit na peer"</string>
+    <string name="roots_ui_encounter_sub">"Awtomatikong palitan ng kaalaman sa Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Panlabas na Mesh · pinagsasaluhang utak"</string>
+    <string name="roots_ui_external_sub">"Pinagsasaluhang utak · mga pampublikong publikasyon"</string>
+    <string name="roots_ui_poetic_sub">"Forge lab · dalawang lokal na inference request"</string>
+    <string name="roots_ui_history_sub">"Live · aktuwal na mga kahilingan mula sa teleponong ito"</string>
+    <string name="roots_ui_desktop_key_help">"Patakbuhin ang get-key.cmd sa desktop upang magkasamang kopyahin ang key at fingerprint ng TLS certificate. I-paste nang isang beses sa ibaba."</string>
+    <string name="roots_ui_desktop_test_help">"Desktop lang ang sinusubok gamit ang nakapirming sample. Hindi kailanman lilipat sa telepono."</string>
+    <string name="roots_ui_mesh_listening_help">"Ang pakikinig sa koneksiyon ay nagbabahagi ng iyong Puno sa mga konektadong peer."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Hinahanap at ikinakabit ng Bluetooth ang mga Axon. Awtomatikong ginagamit ng pagtanggap ang pinakamahusay na available na transport."</string>
+    <string name="roots_ui_mesh_test_help">"Magpatakbo ng pagsubok upang paganahin ang pagsusuri gamit ang napiling modelo."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"បញ្ញាលើកុំព្យូទ័រប្រើ Internal Mesh ឯកជន មិនមែន Axon សាធារណៈទេ។ ដំណើរការ launch-intelligence-remote.cmd ពេលនៅក្រៅផ្ទះ ឬ launch-intelligence.cmd សម្រាប់ LAN; ភ្ជាប់គូតាម get-intelligence-key.cmd។ ពេលបើក សំណើបញ្ញាទូទៅ របាយការណ៍វិនិច្ឆ័យ Mesh និងកំណត់ចំណាំយោង Axon ដែលបានអនុម័ត ត្រូវផ្ញើទៅ PC ដែលបានភ្ជាប់។ Poetic Movement និងការវាស់លំហូរធាតុបន្តនៅលើទូរស័ព្ទ។"</string>
+    <string name="roots_ui_flow_help">"វាស់ថាមពលសកម្មភាពដែលទាក់ទងគ្នាក្នុងក្រុម FFN, attention-output និង residual ចំនួន 32 ឆានែល ក្នុងជួរ prefill មួយ និងជួរ decode រហូតដល់ប្រាំបី។ មូលដ្ឋានវាស់វែងជាឯកជនតាមម៉ូដែល និងកិច្ចការជាក់លាក់។ រក្សាការសន្និដ្ឋានក្រាស់ពេញលេញ។ ការវាស់វែងអាចធ្វើឱ្យការបង្កើតយឺត។"</string>
+    <string name="roots_ui_mesh_receive_help">"ការទទួលធ្វើសមកាលកម្ម Axon ដែលបានរក្សាទុក រួមទាំងឧបករណ៍ក្បែរដែលភ្ជាប់ដោយស្វ័យប្រវត្តិ។ ចូលចិត្ត Wi-Fi សម្រាប់ការផ្ទេរច្រើន និង Bluetooth ជាជម្រើសក្រៅបណ្តាញ។ បញ្ចូលការអញ្ជើញសម្រាប់តែឧបករណ៍ LAN ឯកជនបន្ថែម។"</string>
+</resources>

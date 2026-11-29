@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"標準の ARM64 ビルドでは ARM に最適化された CPU カーネルが有効です。設定ごとに同じサンプルを2、3回実行し、最初のモデル読み込み時間を除外して出力を確認してください。ドライバーの互換性と速度は環境によって異なるため、GPU は任意で有効化します。"</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M は範囲を限定した操作を選択し、引数を提案します。ツールを実行したり、ツリーを変更したり、事実を確定したりはしません。ここで入力したテキストはこの端末で処理されます。翻訳の GPU 設定とは独立して CPU を使用します。"</string>
+    <string name="roots_ui_mesh_serve_help">"待ち受けを一度開始すると、バックグラウンドや再起動後も自動的にサービスを提供します。待ち受けを停止すると共有が無効になりますが、保存済みの招待は引き続き有効です。"</string>
+</resources>

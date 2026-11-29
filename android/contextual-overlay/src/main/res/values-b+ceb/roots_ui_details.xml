@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Pagtugot sa pagkuha ug serbisyo sa Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Kahimtang sa pag-scan ug pagbalhin"</string>
+    <string name="roots_ui_storage_detail">"Lokal nga mga obserbasyon, sanga ug pagkuha"</string>
+    <string name="roots_ui_models_detail">"Modelo sa device, pagpadali ug mga pagsulay"</string>
+    <string name="roots_ui_desktop_detail">"Ipares ang desktop ug hinumdomi ang nailhang mga network"</string>
+    <string name="roots_ui_appearance_detail">"Ipahaom sa tema sa X"</string>
+    <string name="roots_ui_intelligence_detail">"Kinatibuk-ang pangatarungan · telepono o gipares nga desktop"</string>
+    <string name="roots_ui_flow_detail">"Naobserbahang mga elemento sa modelo · opsyonal nga pag-profile sa dense inference"</string>
+    <string name="roots_ui_function_detail">"Mga sugyot sa espesyal nga operasyon"</string>
+    <string name="roots_ui_connection_detail">"Susiha kini nga device ug ang napiling mga peer."</string>
+    <string name="roots_ui_tree_sub">"Lokal nga mga obserbasyon ug sanga"</string>
+    <string name="roots_ui_mesh_sub">"Ipaambit ang kahibalo · dawata gikan sa duol nga mga peer"</string>
+    <string name="roots_ui_encounter_sub">"Awtomatikong pagbayloay sa kahibalo pinaagi sa Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Eksternal nga Mesh · gipaambit nga utok"</string>
+    <string name="roots_ui_external_sub">"Gipaambit nga utok · publikong mga publikasyon"</string>
+    <string name="roots_ui_poetic_sub">"Forge lab · duha ka lokal nga inference request"</string>
+    <string name="roots_ui_history_sub">"Live · aktuwal nga mga hangyo gikan niining telepono"</string>
+    <string name="roots_ui_desktop_key_help">"Padagana ang get-key.cmd sa desktop aron kopyahon ang yawe ug fingerprint sa TLS certificate. I-paste kini kausa sa ubos."</string>
+    <string name="roots_ui_desktop_test_help">"Desktop ra ang sulayan gamit ang usa ka pirming sample. Dili mobalhin sa telepono."</string>
+    <string name="roots_ui_mesh_listening_help">"Ang pagpaminaw nagpaambit sa imong Kahoy ngadto sa konektadong mga peer."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Ang Bluetooth mangita ug mobind sa mga Axon. Ang pagdawat awtomatikong mogamit sa labing maayong transport nga anaa."</string>
+    <string name="roots_ui_mesh_test_help">"Padagana ang pagsulay aron ma-enable ang pag-analisar gamit ang napiling modelo."</string>
+</resources>

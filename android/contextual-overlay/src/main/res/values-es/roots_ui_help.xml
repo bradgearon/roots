@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots prioriza las publicaciones legibles según la dirección de desplazamiento medida y la latencia aprendida del motor. Los nombres se procesan después de los textos viables; al detenerse, el contenido visto recientemente tiene menor prioridad. Solo hay una solicitud al proveedor en curso para poder reordenar el trabajo pendiente en vez de acumularlo en una cola FIFO. Las solicitudes manuales ocupan el siguiente puesto libre."</string>
+    <string name="roots_ui_overlay_help">"El modo automático superpone la traducción al texto original de la publicación y permite que los toques lo atraviesen, sin añadir una tarjeta debajo. Los controles de expansión abren las traducciones recortadas. Los Me gusta, los medios y las acciones siguen disponibles. Las traducciones largas se acortan para caber en el área de texto original. El modo manual conserva los controles ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B es el modelo predeterminado. Los modelos del teléfono se cargan a petición, liberan el contexto inactivo tras 30 segundos y descargan los pesos tras dos minutos. La traducción sigue siendo independiente."</string>
+</resources>

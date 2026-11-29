@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots prioritza les publicacions llegibles segons la direcció de desplaçament mesurada i la latència del motor apresa. Els noms van després dels textos viables; en repòs, el contingut vist recentment es processa amb menys prioritat. Només hi ha una petició activa al proveïdor per poder reordenar la feina pendent en lloc d\'acumular-la en una cua FIFO. Les peticions manuals ocupen el següent lloc lliure."</string>
+    <string name="roots_ui_overlay_help">"El mode automàtic posa la traducció damunt del text original i deixa passar els tocs, sense afegir-hi una targeta a sota. Els controls d\'ampliació obren les traduccions retallades. Els m\'agrada, els mitjans i les accions de publicació continuen accessibles. Les traduccions llargues s\'escurcen per cabre a l\'espai original. El mode manual conserva els controls ⇄."</string>
+    <string name="roots_ui_intelligence_help">"El model predeterminat és Qwen3.5 0.8B. Els models del telèfon es carreguen a petició, alliberen el context inactiu al cap de 30 segons i descarreguen els pesos al cap de dos minuts. La traducció continua sent independent."</string>
+</resources>

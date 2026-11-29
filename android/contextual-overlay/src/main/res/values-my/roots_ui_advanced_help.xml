@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ကွန်ပျူတာ ဉာဏ်ရည်သည် အများသုံး Axon မဟုတ်ဘဲ သီးသန့် Internal Mesh ကို သုံးသည်။ အိမ်ပြင်တွင် launch-intelligence-remote.cmd၊ LAN အတွက် launch-intelligence.cmd လည်ပတ်ပါ။ get-intelligence-key.cmd ဖြင့် တွဲချိတ်ပါ။ ဖွင့်ထားလျှင် အထွေထွေ ဉာဏ်ရည်တောင်းဆိုမှု၊ Mesh စစ်ဆေးမှုအစီရင်ခံစာနှင့် အတည်ပြု Axon ကိုးကားမှတ်စုများ တွဲထားသော PC သို့ ပို့သည်။ Poetic Movement နှင့် element-flow တိုင်းတာမှု ဖုန်းတွင် ဆက်လုပ်သည်။"</string>
+    <string name="roots_ui_flow_help">"prefill row တစ်ခုနှင့် decode row ရှစ်ခုအထိ 32-channel FFN၊ attention-output နှင့် residual အုပ်စုများ၏ နှိုင်းရ activation energy ကို တိုင်းသည်။ အခြေခံတိုင်းတာချက်များသည် သီးသန့်ဖြစ်၍ မော်ဒယ်နှင့် အလုပ်တစ်ခုစီအလိုက် ဖြစ်သည်။ အပြည့်အဝ dense inference ကို ထိန်းထားသည်။ တိုင်းတာမှုက ထုတ်လုပ်မှုကို နှေးစေနိုင်သည်။"</string>
+    <string name="roots_ui_mesh_receive_help">"လက်ခံမှုသည် အလိုအလျောက် ချိတ်ထားသော အနီးရှိ စက်များ အပါအဝင် သိမ်းထားသော Axon များကို တစ်ပြေးညီစေသည်။ အများအပြား ပို့ရန် Wi-Fi ဦးစားပေးပြီး အော့ဖ်လိုင်းတွင် Bluetooth သုံးသည်။ နောက်ထပ် သီးသန့် LAN စက်အတွက်သာ ဖိတ်ကြားချက် ထည့်ပါ။"</string>
+</resources>

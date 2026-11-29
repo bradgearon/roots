@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots 根據測得的捲動方向及學習到的後端延遲，優先處理可讀的貼文。名稱排在可處理的內文之後；靜止時，以較低優先順序處理最近看過的內容。僅保留一個進行中的提供者要求，以便重新安排等待的工作，而非積壓在 FIFO 佇列中。手動要求使用下一個空閒位置。"</string>
+    <string name="roots_ui_overlay_help">"自動模式將可穿透觸控操作的譯文覆蓋在貼文原文上，不在下方新增卡片。展開控制項可開啟截斷的譯文。按讚、媒體和貼文操作仍可使用。較長的譯文會縮短以符合原文字區域。手動模式保留現有的 ⇄ 控制項。"</string>
+    <string name="roots_ui_intelligence_help">"預設模型為 Qwen3.5 0.8B。手機端模型依需求載入，閒置 30 秒後釋放上下文，兩分鐘後卸載權重。翻譯維持獨立。"</string>
+</resources>

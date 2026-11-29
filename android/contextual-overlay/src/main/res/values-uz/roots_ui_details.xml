@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Yig‘ishga rozilik va Android xizmati"</string>
+    <string name="roots_ui_diagnostics_detail">"Skanerlash va uzatish holati"</string>
+    <string name="roots_ui_storage_detail">"Mahalliy kuzatuvlar, shoxlar va yig‘ish"</string>
+    <string name="roots_ui_models_detail">"Qurilmadagi model, tezlashtirish va sinovlar"</string>
+    <string name="roots_ui_desktop_detail">"Kompyuterni juftlang va tanish tarmoqlarni eslab qoling"</string>
+    <string name="roots_ui_appearance_detail">"X mavzuingizga moslang"</string>
+    <string name="roots_ui_intelligence_detail">"Umumiy mulohaza · telefon yoki juftlangan kompyuter"</string>
+    <string name="roots_ui_flow_detail">"Kuzatilgan model elementlari · ixtiyoriy zich inferensiya profillash"</string>
+    <string name="roots_ui_function_detail">"Maxsus amallar takliflari"</string>
+    <string name="roots_ui_connection_detail">"Ushbu qurilma va tanlangan tengdoshlarni tekshiring."</string>
+    <string name="roots_ui_tree_sub">"Mahalliy kuzatuvlar va shoxlar"</string>
+    <string name="roots_ui_mesh_sub">"Bilim ulashing · yaqin tengdoshlardan oling"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth orqali avtomatik bilim almashinuvi"</string>
+    <string name="roots_ui_network_sub">"Tashqi Mesh · umumiy miya"</string>
+    <string name="roots_ui_external_sub">"Umumiy miya · ochiq nashrlar"</string>
+    <string name="roots_ui_poetic_sub">"Forge laboratoriyasi · ikkita mahalliy inferensiya so‘rovi"</string>
+    <string name="roots_ui_history_sub">"Jonli · ushbu telefondagi haqiqiy so‘rovlar"</string>
+    <string name="roots_ui_desktop_key_help">"Kalit va TLS sertifikat barmoq izini birga nusxalash uchun kompyuterda get-key.cmd ni ishga tushiring. Quyiga bir marta joylang."</string>
+    <string name="roots_ui_desktop_test_help">"Faqat kompyuterni doimiy namuna bilan sinaydi. Hech qachon telefonga qaytmaydi."</string>
+    <string name="roots_ui_mesh_listening_help">"Ulanishlarni tinglash daraxtingizni ulangan tengdoshlar bilan ulashadi."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axonlarni topadi va bog‘laydi. Qabul avtomatik eng yaxshi mavjud transportdan foydalanadi."</string>
+    <string name="roots_ui_mesh_test_help">"Tanlangan model bilan tahlilni yoqish uchun sinovni ishga tushiring."</string>
+</resources>

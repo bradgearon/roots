@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Trí tuệ trên máy tính dùng Internal Mesh riêng tư, không dùng Axon công khai. Chạy launch-intelligence-remote.cmd khi xa nhà hoặc launch-intelligence.cmd cho LAN; ghép nối bằng get-intelligence-key.cmd. Khi bật, các yêu cầu trí tuệ tổng quát, báo cáo chẩn đoán Mesh và ghi chú tham chiếu Axon được duyệt sẽ gửi đến PC đã ghép nối. Poetic Movement và lập hồ sơ dòng phần tử tiếp tục trên điện thoại."</string>
+    <string name="roots_ui_flow_help">"Đo năng lượng kích hoạt tương đối trong các nhóm FFN, đầu ra chú ý và phần dư 32 kênh trong một hàng prefill và tối đa tám hàng decode. Đường cơ sở là riêng tư theo đúng mô hình và tác vụ. Suy luận dày đặc đầy đủ được giữ nguyên. Lập hồ sơ có thể làm chậm quá trình sinh."</string>
+    <string name="roots_ui_mesh_receive_help">"Nhận đồng bộ Axon đã lưu, gồm các nút gần được liên kết tự động. Ưu tiên Wi-Fi cho truyền tải lớn; Bluetooth là phương án ngoại tuyến. Chỉ nhập lời mời khi thêm một nút LAN riêng tư."</string>
+</resources>

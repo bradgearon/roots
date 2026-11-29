@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Съгласие за събиране и услуга на Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Състояние на сканирането и преноса"</string>
+    <string name="roots_ui_storage_detail">"Локални наблюдения, клони и събиране"</string>
+    <string name="roots_ui_models_detail">"Модел на устройството, ускорение и тестове"</string>
+    <string name="roots_ui_desktop_detail">"Сдвояване с компютър и запомняне на познати мрежи"</string>
+    <string name="roots_ui_appearance_detail">"Съобразяване с темата на X"</string>
+    <string name="roots_ui_intelligence_detail">"Общо разсъждение · телефон или сдвоен компютър"</string>
+    <string name="roots_ui_flow_detail">"Наблюдавани елементи на модела · незадължително профилиране на плътна инференция"</string>
+    <string name="roots_ui_function_detail">"Предложения за специализирани операции"</string>
+    <string name="roots_ui_connection_detail">"Проверете това устройство и избраните партньори."</string>
+    <string name="roots_ui_tree_sub">"Локални наблюдения и клони"</string>
+    <string name="roots_ui_mesh_sub">"Споделяйте знания · получавайте от близки партньори"</string>
+    <string name="roots_ui_encounter_sub">"Автоматичен обмен на знания чрез Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Външна Mesh мрежа · общ мозък"</string>
+    <string name="roots_ui_external_sub">"Общ мозък · публични публикации"</string>
+    <string name="roots_ui_poetic_sub">"Лаборатория Forge · две локални заявки за инференция"</string>
+    <string name="roots_ui_history_sub">"На живо · действителни заявки от този телефон"</string>
+    <string name="roots_ui_desktop_key_help">"Изпълнете get-key.cmd на компютъра, за да копирате ключа и отпечатъка на TLS сертификата заедно. Поставете ги веднъж по-долу."</string>
+    <string name="roots_ui_desktop_test_help">"Тества само компютъра с фиксиран пример. Никога не преминава към телефона."</string>
+    <string name="roots_ui_mesh_listening_help">"Слушането споделя дървото ви със свързаните партньори."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth открива и свързва Axon. Получаването автоматично използва най-добрия наличен транспорт."</string>
+    <string name="roots_ui_mesh_test_help">"Изпълнете тест, за да активирате анализа с избрания модел."</string>
+</resources>

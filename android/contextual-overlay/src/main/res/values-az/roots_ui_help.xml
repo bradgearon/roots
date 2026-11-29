@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots ölçülmüş sürüşdürmə istiqaməti və öyrənilmiş emal gecikməsi əsasında oxunaqlı paylaşımlara üstünlük verir. Adlar uyğun mətnlərdən sonra gəlir; dayananda son görülmüş məzmun daha aşağı prioritetlə işlənir. Yalnız bir provayder sorğusu açıq qalır ki, gözləyən işlər FIFO növbəsində yığılmadan yenidən sıralansın. Əl sorğuları ilk boş yeri alır."</string>
+    <string name="roots_ui_overlay_help">"Avtomatik rejim tərcüməni orijinal paylaşım mətninin üstünə toxunuşları ötürərək yerləşdirir, altda kart yaratmır. Genişləndirmə düymələri kəsilmiş tərcümələri açır. Bəyənmələr, media və paylaşım əməliyyatları əlçatan qalır. Uzun tərcümələr orijinal sahəyə sığmaq üçün qısaldılır. Əl rejimində ⇄ düymələri qalır."</string>
+    <string name="roots_ui_intelligence_help">"Standart model Qwen3.5 0.8B-dir. Telefon modelləri tələb olduqda yüklənir, boş konteksti 30 saniyədən sonra, çəkiləri isə iki dəqiqədən sonra yaddaşdan azad edir. Tərcümə müstəqildir."</string>
+</resources>

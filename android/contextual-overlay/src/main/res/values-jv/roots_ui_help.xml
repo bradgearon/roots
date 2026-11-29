@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots ngutamakake kiriman sing bisa diwaca adhedhasar arah gulir sing diukur lan latensi backend sing disinaoni. Jeneng diproses sawise isi kiriman sing cocog; nalika mandheg, isi sing lagi wae katon diproses kanthi prioritas luwih endhek. Mung siji panjaluk panyedhiya sing aktif supaya tugas sing ngenteni bisa diurutake maneh tinimbang numpuk ing FIFO. Panjaluk manual njupuk papan kosong sabanjure."</string>
+    <string name="roots_ui_overlay_help">"Mode otomatis masang teks terjemahan ing ndhuwur isi kiriman asli lan nerusake tutul, tanpa nambah kertu ing ngisore. Kontrol pambuka nuduhake terjemahan sing kepotong. Suka, media, lan tumindak kiriman tetep bisa diakses. Terjemahan dawa dicekak supaya pas karo area asli. Mode manual tetep nganggo kontrol ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Default yaiku Qwen3.5 0.8B. Model telpon dimuat yen dijaluk, ngeculake konteks nganggur sawise 30 detik lan mbusak bobot saka memori sawise rong menit. Terjemahan tetep mandiri."</string>
+</resources>

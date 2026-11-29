@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"La version ARM64 standard active des noyaux CPU optimisés pour ARM. Utilisez le même exemple deux ou trois fois par réglage, excluez le premier chargement du modèle et vérifiez le résultat. Le GPU est facultatif, car la compatibilité des pilotes et les performances varient."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M sélectionne une opération limitée et propose des arguments. Il n\'exécute aucun outil, ne modifie pas l\'arbre et n\'établit pas de faits. Le texte saisi ici est traité sur cet appareil ; le CPU est utilisé indépendamment du réglage GPU de traduction."</string>
+    <string name="roots_ui_mesh_serve_help">"Démarrez l\'écoute une fois pour fournir automatiquement le service en arrière-plan et après les redémarrages. L\'arrêt de l\'écoute désactive le partage ; les invitations enregistrées restent valides."</string>
+</resources>

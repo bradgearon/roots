@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Сагласност за прикупљање и Android услуга"</string>
+    <string name="roots_ui_diagnostics_detail">"Стање скенирања и преноса"</string>
+    <string name="roots_ui_storage_detail">"Локална запажања, гране и прикупљање"</string>
+    <string name="roots_ui_models_detail">"Модел на уређају, убрзање и тестови"</string>
+    <string name="roots_ui_desktop_detail">"Упари рачунар и запамти познате мреже"</string>
+    <string name="roots_ui_appearance_detail">"Усклади са темом X"</string>
+    <string name="roots_ui_intelligence_detail">"Опште закључивање · телефон или упарени рачунар"</string>
+    <string name="roots_ui_flow_detail">"Посматрани елементи модела · опционо профилисање густе инференције"</string>
+    <string name="roots_ui_function_detail">"Предлози специјализованих операција"</string>
+    <string name="roots_ui_connection_detail">"Провери овај уређај и изабране партнере."</string>
+    <string name="roots_ui_tree_sub">"Локална запажања и гране"</string>
+    <string name="roots_ui_mesh_sub">"Дели знање · прими од оближњих партнера"</string>
+    <string name="roots_ui_encounter_sub">"Аутоматска размена знања преко Bluetooth-а"</string>
+    <string name="roots_ui_network_sub">"Спољна Mesh мрежа · заједнички мозак"</string>
+    <string name="roots_ui_external_sub">"Заједнички мозак · јавне објаве"</string>
+    <string name="roots_ui_poetic_sub">"Forge лабораторија · два локална захтева за инференцију"</string>
+    <string name="roots_ui_history_sub">"Уживо · стварни захтеви са овог телефона"</string>
+    <string name="roots_ui_desktop_key_help">"Покрени get-key.cmd на рачунару да заједно копираш кључ и отисак TLS сертификата. Налепи једном испод."</string>
+    <string name="roots_ui_desktop_test_help">"Тестира само рачунар фиксним узорком. Никада не прелази на телефон."</string>
+    <string name="roots_ui_mesh_listening_help">"Ослушкивање веза дели твоје дрво са повезаним партнерима."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth открива и повезује Axon-е. Пријем аутоматски користи најбољи доступан пренос."</string>
+    <string name="roots_ui_mesh_test_help">"Покрени тест да омогућиш анализу изабраним моделом."</string>
+</resources>

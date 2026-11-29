@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Desktop-Intelligenz nutzt das private Internal Mesh, nicht öffentliche Axons. Starte außerhalb des Hauses launch-intelligence-remote.cmd oder für LAN launch-intelligence.cmd; kopple über get-intelligence-key.cmd. Bei Aktivierung werden allgemeine Intelligenzanfragen, Mesh-Diagnoseberichte und genehmigte Axon-Referenznotizen an den gekoppelten PC gesendet. Poetic Movement und die Profilierung des Elementflusses bleiben auf dem Telefon."</string>
+    <string name="roots_ui_flow_help">"Misst die relative Aktivierungsenergie in 32-Kanal-Gruppen für FFN, Attention-Ausgabe und Residuen während einer Prefill-Zeile und bis zu acht Decode-Zeilen. Baselines sind privat und gelten je genauem Modell und Aufgabe. Die vollständige dichte Inferenz bleibt erhalten. Profilierung kann die Generierung verlangsamen."</string>
+    <string name="roots_ui_mesh_receive_help">"Der Empfang synchronisiert gespeicherte Axons einschließlich automatisch gebundener naher Gegenstellen. Wi-Fi wird für Massentransfers bevorzugt; Bluetooth ist die Offline-Alternative. Gib nur für eine zusätzliche private LAN-Gegenstelle eine Einladung ein."</string>
+</resources>

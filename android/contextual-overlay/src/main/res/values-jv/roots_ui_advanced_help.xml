@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Intelijensi desktop nggunakake Internal Mesh pribadi, dudu Axon umum. Jalanake launch-intelligence-remote.cmd nalika ing njaba omah utawa launch-intelligence.cmd kanggo LAN; pasangake nganggo get-intelligence-key.cmd. Yen aktif, panjaluk intelijensi umum, laporan diagnosis Mesh lan cathetan referensi Axon sing disetujoni dikirim menyang PC sing dipasangake. Poetic Movement lan profiling aliran unsur tetep ing telpon."</string>
+    <string name="roots_ui_flow_help">"Ngukur energi aktivasi relatif ing klompok FFN, attention-output lan residual 32 kanal sajrone siji baris prefill lan nganti wolung baris decode. Baseline pribadi kanggo model lan tugas sing pas. Inferensi padhet lengkap tetep dijaga. Profiling bisa ngalonake generasi."</string>
+    <string name="roots_ui_mesh_receive_help">"Panampa nyinkronake Axon sing disimpen, kalebu peer cedhak sing kaiket otomatis. Wi-Fi diutamakake kanggo transfer gedhe; Bluetooth minangka cadangan offline. Lebokake undhangan mung kanggo peer LAN pribadi tambahan."</string>
+</resources>

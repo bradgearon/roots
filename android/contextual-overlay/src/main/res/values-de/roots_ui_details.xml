@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Einwilligung zur Erfassung und Android-Dienst"</string>
+    <string name="roots_ui_diagnostics_detail">"Scan- und Übertragungsstatus"</string>
+    <string name="roots_ui_storage_detail">"Lokale Beobachtungen, Zweige und Erfassung"</string>
+    <string name="roots_ui_models_detail">"Modell auf dem Gerät, Beschleunigung und Tests"</string>
+    <string name="roots_ui_desktop_detail">"Desktop koppeln und bekannte Netzwerke speichern"</string>
+    <string name="roots_ui_appearance_detail">"An das X-Design anpassen"</string>
+    <string name="roots_ui_intelligence_detail">"Allgemeines Schlussfolgern · Telefon oder gekoppelter Desktop"</string>
+    <string name="roots_ui_flow_detail">"Beobachtete Modellelemente · optionale Profilierung dichter Inferenz"</string>
+    <string name="roots_ui_function_detail">"Vorschläge für spezialisierte Operationen"</string>
+    <string name="roots_ui_connection_detail">"Dieses Gerät und ausgewählte Gegenstellen prüfen."</string>
+    <string name="roots_ui_tree_sub">"Lokale Beobachtungen und Zweige"</string>
+    <string name="roots_ui_mesh_sub">"Wissen teilen · von nahen Gegenstellen empfangen"</string>
+    <string name="roots_ui_encounter_sub">"Automatischer Wissensaustausch über Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Externes Mesh · gemeinsames Gehirn"</string>
+    <string name="roots_ui_external_sub">"Gemeinsames Gehirn · öffentliche Veröffentlichungen"</string>
+    <string name="roots_ui_poetic_sub">"Forge-Labor · zwei lokale Inferenzanfragen"</string>
+    <string name="roots_ui_history_sub">"Live · tatsächliche Anfragen dieses Telefons"</string>
+    <string name="roots_ui_desktop_key_help">"Führe get-key.cmd auf dem Desktop aus, um Schlüssel und TLS-Zertifikatfingerabdruck gemeinsam zu kopieren. Füge beides unten einmal ein."</string>
+    <string name="roots_ui_desktop_test_help">"Testet nur den Desktop mit einem festen Beispiel. Wechselt nie zum Telefon."</string>
+    <string name="roots_ui_mesh_listening_help">"Bei aktivem Empfang wird dein Baum mit verbundenen Gegenstellen geteilt."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth erkennt und bindet Axons. Der Empfang nutzt automatisch den besten verfügbaren Transport."</string>
+    <string name="roots_ui_mesh_test_help">"Führe einen Test aus, um die Analyse mit dem ausgewählten Modell zu aktivieren."</string>
+</resources>

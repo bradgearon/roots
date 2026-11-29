@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots hutanguliza machapisho yanayosomeka kulingana na mwelekeo uliopimwa wa kusogeza na ucheleweshaji uliojifunza wa mfumo wa nyuma. Majina hufuata maandishi yanayofaa; wakati wa mapumziko, maudhui yaliyotazamwa karibuni yana kipaumbele cha chini. Ombi moja tu la mtoa huduma huendelea ili kazi inayosubiri ipangiwe upya badala ya kurundikana katika foleni ya FIFO. Maombi ya mkono hupata nafasi inayofuata iliyo wazi."</string>
+    <string name="roots_ui_overlay_help">"Hali otomatiki huweka tafsiri juu ya maandishi asili ya chapisho huku ikiruhusu miguso kupita, bila kuongeza kadi chini. Vidhibiti vya kupanua hufungua tafsiri zilizokatwa. Kupenda, maudhui ya media na vitendo vya chapisho vinabaki kufikika. Tafsiri ndefu hufupishwa ili zitoshee eneo la maandishi asili. Hali ya mkono huhifadhi vidhibiti vya ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B ndiyo chaguo-msingi. Modeli za simu hupakiwa zinapoombwa, huachia muktadha usiotumika baada ya sekunde 30 na kuondoa uzani kwenye kumbukumbu baada ya dakika mbili. Tafsiri hubaki huru."</string>
+</resources>

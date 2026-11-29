@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Жинауға келісім және Android қызметі"</string>
+    <string name="roots_ui_diagnostics_detail">"Сканерлеу және тасымалдау күйі"</string>
+    <string name="roots_ui_storage_detail">"Жергілікті бақылаулар, бұтақтар және жинау"</string>
+    <string name="roots_ui_models_detail">"Құрылғыдағы модель, жеделдету және сынақтар"</string>
+    <string name="roots_ui_desktop_detail">"Компьютерді жұптастырып, таныс желілерді сақтау"</string>
+    <string name="roots_ui_appearance_detail">"X тақырыбына сәйкестендіру"</string>
+    <string name="roots_ui_intelligence_detail">"Жалпы пайымдау · телефон немесе жұптастырылған компьютер"</string>
+    <string name="roots_ui_flow_detail">"Бақыланған модель элементтері · тығыз инференцияны қосымша профильдеу"</string>
+    <string name="roots_ui_function_detail">"Мамандандырылған операция ұсыныстары"</string>
+    <string name="roots_ui_connection_detail">"Осы құрылғыны және таңдалған түйіндерді тексеріңіз."</string>
+    <string name="roots_ui_tree_sub">"Жергілікті бақылаулар мен бұтақтар"</string>
+    <string name="roots_ui_mesh_sub">"Білім бөлісу · жақын түйіндерден қабылдау"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth арқылы автоматты білім алмасу"</string>
+    <string name="roots_ui_network_sub">"Сыртқы Mesh · ортақ ми"</string>
+    <string name="roots_ui_external_sub">"Ортақ ми · ашық жарияланымдар"</string>
+    <string name="roots_ui_poetic_sub">"Forge зертханасы · екі жергілікті инференция сұрауы"</string>
+    <string name="roots_ui_history_sub">"Тікелей · осы телефонның нақты сұраулары"</string>
+    <string name="roots_ui_desktop_key_help">"Кілт пен TLS сертификатының ізтаңбасын бірге көшіру үшін компьютерде get-key.cmd іске қосыңыз. Төменге бір рет қойыңыз."</string>
+    <string name="roots_ui_desktop_test_help">"Тек компьютерді тұрақты үлгімен тексереді. Телефонға ешқашан ауыспайды."</string>
+    <string name="roots_ui_mesh_listening_help">"Тыңдау ағашыңызды қосылған түйіндермен бөліседі."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon-дарды тауып байланыстырады. Қабылдау ең жақсы қолжетімді тасымалдауды автоматты қолданады."</string>
+    <string name="roots_ui_mesh_test_help">"Таңдалған модельмен талдауды қосу үшін сынақ өткізіңіз."</string>
+</resources>

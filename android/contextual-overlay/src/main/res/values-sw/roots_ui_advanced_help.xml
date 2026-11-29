@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Akili ya kompyuta hutumia Internal Mesh ya faragha, si Axon za umma. Endesha launch-intelligence-remote.cmd ukiwa mbali na nyumbani au launch-intelligence.cmd kwa LAN; oanisha kwa get-intelligence-key.cmd. Ikiruhusiwa, maombi ya akili ya jumla, ripoti za uchunguzi wa Mesh na madokezo ya marejeleo ya Axon yaliyoidhinishwa hutumwa kwa PC iliyooanishwa. Poetic Movement na uchanganuzi wa mtiririko wa vipengele hubaki kwenye simu."</string>
+    <string name="roots_ui_flow_help">"Hupima nishati ya uanzishaji linganishi katika makundi ya chaneli 32 ya FFN, attention-output na residual wakati wa safu moja ya prefill na hadi safu nane za decode. Vipimo vya msingi ni vya faragha kwa modeli na kazi halisi. Ukokotoaji mnene kamili huhifadhiwa. Uchambuzi unaweza kupunguza kasi ya uzalishaji."</string>
+    <string name="roots_ui_mesh_receive_help">"Upokeaji husawazisha Axon zilizohifadhiwa, ikijumuisha washirika wa karibu waliounganishwa kiotomatiki. Wi-Fi hupendelewa kwa uhamishaji mkubwa; Bluetooth ni njia mbadala nje ya mtandao. Weka mwaliko kwa mshirika wa ziada wa LAN ya faragha pekee."</string>
+</resources>

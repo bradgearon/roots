@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots mengutamakan siaran yang boleh dibaca berdasarkan arah tatal yang diukur dan kependaman backend yang dipelajari. Nama diproses selepas isi siaran yang sesuai; apabila berhenti, kandungan yang baru dilihat diproses pada keutamaan rendah. Hanya satu permintaan penyedia aktif supaya kerja menunggu boleh diutamakan semula dan tidak bertimbun dalam FIFO. Permintaan manual mendapat slot kosong seterusnya."</string>
+    <string name="roots_ui_overlay_help">"Mod automatik meletakkan terjemahan di atas teks siaran asal dengan sentuhan terus menembusinya, tanpa menambah kad di bawah. Kawalan pengembangan membuka terjemahan terpotong. Suka, media dan tindakan siaran tetap boleh diakses. Terjemahan panjang dipendekkan supaya muat di ruang asal. Mod manual mengekalkan kawalan ⇄."</string>
+    <string name="roots_ui_intelligence_help">"Qwen3.5 0.8B ialah lalai. Model telefon dimuat atas permintaan, melepaskan konteks melahu selepas 30 saat dan menyahmuat pemberat selepas dua minit. Terjemahan kekal bebas."</string>
+</resources>

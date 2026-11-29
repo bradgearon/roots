@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"擷取同意與 Android 服務"</string>
+    <string name="roots_ui_diagnostics_detail">"掃描與傳輸狀態"</string>
+    <string name="roots_ui_storage_detail">"本機觀察、分支與擷取"</string>
+    <string name="roots_ui_models_detail">"裝置端模型、加速與測試"</string>
+    <string name="roots_ui_desktop_detail">"配對電腦並記住熟悉的網路"</string>
+    <string name="roots_ui_appearance_detail">"配合 X 的主題"</string>
+    <string name="roots_ui_intelligence_detail">"通用推理 · 手機或已配對的電腦"</string>
+    <string name="roots_ui_flow_detail">"觀測到的模型元素 · 選用的密集推論效能分析"</string>
+    <string name="roots_ui_function_detail">"專用操作提議"</string>
+    <string name="roots_ui_connection_detail">"檢查此裝置和選定的對等裝置。"</string>
+    <string name="roots_ui_tree_sub">"本機觀察與分支"</string>
+    <string name="roots_ui_mesh_sub">"分享知識 · 從附近的對等裝置接收知識"</string>
+    <string name="roots_ui_encounter_sub">"透過 Bluetooth 自動交換知識"</string>
+    <string name="roots_ui_network_sub">"外部 Mesh · 共享大腦"</string>
+    <string name="roots_ui_external_sub">"共享大腦 · 公開發布內容"</string>
+    <string name="roots_ui_poetic_sub">"Forge 實驗室 · 兩次本機推論要求"</string>
+    <string name="roots_ui_history_sub">"即時 · 來自此手機的實際要求"</string>
+    <string name="roots_ui_desktop_key_help">"在電腦上執行 get-key.cmd，一併複製金鑰與 TLS 憑證指紋。將它們在下方貼上一次。"</string>
+    <string name="roots_ui_desktop_test_help">"使用固定樣本僅測試電腦，絕不退回手機。"</string>
+    <string name="roots_ui_mesh_listening_help">"監聽時會向已連線的對等裝置分享您的樹。"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth 探索並繫結 Axon。接收時會自動使用最佳可用傳輸方式。"</string>
+    <string name="roots_ui_mesh_test_help">"執行測試以啟用所選模型的分析。"</string>
+</resources>

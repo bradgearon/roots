@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"La compilació ARM64 estàndard activa nuclis de CPU optimitzats per a ARM. Utilitza la mateixa mostra dues o tres vegades per configuració, exclou la primera càrrega del model i comprova la sortida. La GPU és opcional perquè la compatibilitat dels controladors i la velocitat varien."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M selecciona una operació limitada i proposa arguments. No executa eines, no modifica l\'arbre ni estableix fets. El text introduït aquí es processa en aquest dispositiu; s\'utilitza la CPU independentment de la configuració GPU de traducció."</string>
+    <string name="roots_ui_mesh_serve_help">"Inicia l\'escolta una vegada per oferir servei automàticament en segon pla i després de reiniciar. Aturar l\'escolta desactiva la compartició; les invitacions desades continuen sent vàlides."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_scheduling_help">"Roots o‘lchangan aylantirish yo‘nalishi va o‘rganilgan backend kechikishiga qarab o‘qiladigan postlarga ustuvorlik beradi. Nomlar mos post matnlaridan keyin keladi; to‘xtaganda yaqinda ko‘rilgan mazmun pastroq ustuvorlikda ishlanadi. Kutayotgan ish FIFO navbatida to‘planmasdan qayta tartiblanishi uchun birgina provayder so‘rovi faol bo‘ladi. Qo‘lda yuborilgan so‘rov keyingi bo‘sh joyni oladi."</string>
+    <string name="roots_ui_overlay_help">"Avtomatik rejim asl post matni ustiga teginishlar o‘tadigan tarjimani joylaydi, pastiga karta qo‘shmaydi. Kengaytirish tugmalari kesilgan tarjimalarni ochadi. Yoqtirish, media va post amallari mavjud qoladi. Uzun tarjimalar asl matn maydoniga sig‘ishi uchun qisqartiriladi. Qo‘lda rejim mavjud ⇄ boshqaruvlarini saqlaydi."</string>
+    <string name="roots_ui_intelligence_help">"Standart model Qwen3.5 0.8B. Telefon modellari so‘rovda yuklanadi, 30 soniyadan so‘ng faol bo‘lmagan kontekstni va ikki daqiqadan so‘ng og‘irliklarni xotiradan chiqaradi. Tarjima mustaqil qoladi."</string>
+</resources>

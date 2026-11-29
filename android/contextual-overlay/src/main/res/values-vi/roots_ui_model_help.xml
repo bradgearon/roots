@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"Bản dựng ARM64 tiêu chuẩn bật các kernel CPU tối ưu cho ARM. Dùng cùng một mẫu hai hoặc ba lần cho mỗi thiết lập, loại trừ lần tải mô hình đầu tiên và kiểm tra đầu ra. GPU là tùy chọn vì khả năng tương thích trình điều khiển và tốc độ khác nhau."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M chọn thao tác có giới hạn và đề xuất đối số. Nó không chạy công cụ, sửa Cây hay xác lập sự thật. Văn bản nhập ở đây được xử lý trên thiết bị này; CPU được dùng độc lập với thiết lập GPU dịch thuật."</string>
+    <string name="roots_ui_mesh_serve_help">"Bắt đầu lắng nghe một lần để tự động phục vụ trong nền và sau khi khởi động lại. Dừng lắng nghe sẽ tắt chia sẻ; lời mời đã lưu vẫn có hiệu lực."</string>
+</resources>

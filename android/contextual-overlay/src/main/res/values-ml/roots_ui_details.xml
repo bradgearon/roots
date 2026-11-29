@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"ശേഖരണത്തിനുള്ള സമ്മതവും Android സേവനവും"</string>
+    <string name="roots_ui_diagnostics_detail">"സ്കാൻ, കൈമാറ്റ നില"</string>
+    <string name="roots_ui_storage_detail">"പ്രാദേശിക നിരീക്ഷണങ്ങൾ, ശാഖകൾ, ശേഖരണം"</string>
+    <string name="roots_ui_models_detail">"ഉപകരണത്തിലെ മോഡൽ, ത്വരണം, പരിശോധനകൾ"</string>
+    <string name="roots_ui_desktop_detail">"ഡെസ്‌ക്‌ടോപ്പ് ജോടിയാക്കി പരിചിത നെറ്റ്‌വർക്കുകൾ ഓർക്കുക"</string>
+    <string name="roots_ui_appearance_detail">"നിങ്ങളുടെ X തീമിനനുസരിച്ച്"</string>
+    <string name="roots_ui_intelligence_detail">"പൊതു ന്യായവാദം · ഫോൺ അല്ലെങ്കിൽ ജോടിയാക്കിയ ഡെസ്‌ക്‌ടോപ്പ്"</string>
+    <string name="roots_ui_flow_detail">"നിരീക്ഷിച്ച മോഡൽ ഘടകങ്ങൾ · ഐച്ഛിക ഡെൻസ് ഇൻഫറൻസ് പ്രൊഫൈലിംഗ്"</string>
+    <string name="roots_ui_function_detail">"പ്രത്യേക പ്രവർത്തന നിർദ്ദേശങ്ങൾ"</string>
+    <string name="roots_ui_connection_detail">"ഈ ഉപകരണവും തിരഞ്ഞെടുത്ത പിയറുകളും പരിശോധിക്കുക."</string>
+    <string name="roots_ui_tree_sub">"പ്രാദേശിക നിരീക്ഷണങ്ങളും ശാഖകളും"</string>
+    <string name="roots_ui_mesh_sub">"അറിവ് പങ്കിടുക · സമീപ പിയറുകളിൽ നിന്ന് സ്വീകരിക്കുക"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth വഴി സ്വയമേവ അറിവ് കൈമാറ്റം"</string>
+    <string name="roots_ui_network_sub">"ബാഹ്യ Mesh · പങ്കിട്ട മസ്തിഷ്കം"</string>
+    <string name="roots_ui_external_sub">"പങ്കിട്ട മസ്തിഷ്കം · പൊതു പ്രസിദ്ധീകരണങ്ങൾ"</string>
+    <string name="roots_ui_poetic_sub">"Forge ലാബ് · രണ്ട് പ്രാദേശിക ഇൻഫറൻസ് അഭ്യർത്ഥനകൾ"</string>
+    <string name="roots_ui_history_sub">"തത്സമയം · ഈ ഫോണിലെ യഥാർത്ഥ അഭ്യർത്ഥനകൾ"</string>
+    <string name="roots_ui_desktop_key_help">"കീയും TLS സർട്ടിഫിക്കറ്റ് വിരലടയാളവും ഒരുമിച്ച് പകർത്താൻ ഡെസ്‌ക്‌ടോപ്പിൽ get-key.cmd പ്രവർത്തിപ്പിക്കുക. താഴെ ഒരിക്കൽ ഒട്ടിക്കുക."</string>
+    <string name="roots_ui_desktop_test_help">"സ്ഥിരമായ മാതൃക ഉപയോഗിച്ച് ഡെസ്‌ക്‌ടോപ്പ് മാത്രം പരിശോധിക്കുന്നു. ഫോണിലേക്ക് ഒരിക്കലും മാറില്ല."</string>
+    <string name="roots_ui_mesh_listening_help">"കണക്ഷനുകൾക്കായി കാത്തിരിക്കുമ്പോൾ നിങ്ങളുടെ വൃക്ഷം ബന്ധിപ്പിച്ച പിയറുകളുമായി പങ്കിടുന്നു."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon കണ്ടെത്തി ബന്ധിപ്പിക്കുന്നു. ലഭ്യമായ മികച്ച കൈമാറ്റ മാർഗം സ്വീകരണം സ്വയമേവ ഉപയോഗിക്കുന്നു."</string>
+    <string name="roots_ui_mesh_test_help">"തിരഞ്ഞെടുത്ത മോഡൽ ഉപയോഗിച്ച് വിശകലനം സജ്ജമാക്കാൻ പരിശോധന നടത്തുക."</string>
+</resources>

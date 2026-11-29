@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Đồng ý thu thập và dịch vụ Android"</string>
+    <string name="roots_ui_diagnostics_detail">"Trạng thái quét và truyền tải"</string>
+    <string name="roots_ui_storage_detail">"Quan sát cục bộ, nhánh và thu thập"</string>
+    <string name="roots_ui_models_detail">"Mô hình trên thiết bị, tăng tốc và kiểm tra"</string>
+    <string name="roots_ui_desktop_detail">"Ghép nối máy tính và ghi nhớ mạng quen thuộc"</string>
+    <string name="roots_ui_appearance_detail">"Phù hợp với giao diện X của bạn"</string>
+    <string name="roots_ui_intelligence_detail">"Suy luận tổng quát · điện thoại hoặc máy tính đã ghép nối"</string>
+    <string name="roots_ui_flow_detail">"Các phần tử mô hình được quan sát · lập hồ sơ suy luận dày đặc tùy chọn"</string>
+    <string name="roots_ui_function_detail">"Đề xuất thao tác chuyên biệt"</string>
+    <string name="roots_ui_connection_detail">"Kiểm tra thiết bị này và các nút ngang hàng đã chọn."</string>
+    <string name="roots_ui_tree_sub">"Quan sát cục bộ và nhánh"</string>
+    <string name="roots_ui_mesh_sub">"Chia sẻ tri thức · nhận từ các nút gần đây"</string>
+    <string name="roots_ui_encounter_sub">"Trao đổi tri thức tự động qua Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh bên ngoài · bộ não chung"</string>
+    <string name="roots_ui_external_sub">"Bộ não chung · các ấn phẩm công khai"</string>
+    <string name="roots_ui_poetic_sub">"Phòng thí nghiệm Forge · hai yêu cầu suy luận cục bộ"</string>
+    <string name="roots_ui_history_sub">"Trực tiếp · yêu cầu thực tế từ điện thoại này"</string>
+    <string name="roots_ui_desktop_key_help">"Chạy get-key.cmd trên máy tính để sao chép cùng lúc khóa và dấu vân tay chứng chỉ TLS. Dán một lần bên dưới."</string>
+    <string name="roots_ui_desktop_test_help">"Chỉ kiểm tra máy tính bằng mẫu cố định. Không bao giờ chuyển sang điện thoại."</string>
+    <string name="roots_ui_mesh_listening_help">"Lắng nghe kết nối sẽ chia sẻ Cây của bạn với các nút đã kết nối."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth phát hiện và liên kết Axon. Quá trình nhận tự động dùng phương thức truyền tốt nhất hiện có."</string>
+    <string name="roots_ui_mesh_test_help">"Chạy kiểm tra để bật phân tích bằng mô hình đã chọn."</string>
+</resources>

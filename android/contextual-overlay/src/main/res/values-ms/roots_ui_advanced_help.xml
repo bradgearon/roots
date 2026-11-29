@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"Kecerdasan desktop menggunakan Internal Mesh persendirian, bukan Axon awam. Jalankan launch-intelligence-remote.cmd di luar rumah atau launch-intelligence.cmd untuk LAN; gandingkan dengan get-intelligence-key.cmd. Apabila didayakan, permintaan kecerdasan umum, laporan diagnosis Mesh dan nota rujukan Axon yang diluluskan dihantar ke PC yang digandingkan. Poetic Movement dan pemprofilan aliran elemen kekal pada telefon."</string>
+    <string name="roots_ui_flow_help">"Mengukur tenaga pengaktifan relatif dalam kumpulan FFN, attention-output dan residual 32 saluran semasa satu baris prefill dan sehingga lapan baris decode. Garis dasar adalah persendirian mengikut model dan tugas tepat. Inferens padat penuh dikekalkan. Pemprofilan boleh memperlahankan penjanaan."</string>
+    <string name="roots_ui_mesh_receive_help">"Penerimaan menyegerakkan Axon tersimpan, termasuk rakan setara berdekatan yang diikat secara automatik. Wi-Fi diutamakan untuk pemindahan pukal; Bluetooth ialah pilihan luar talian. Masukkan jemputan hanya untuk rakan LAN persendirian tambahan."</string>
+</resources>

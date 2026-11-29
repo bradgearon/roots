@@ -36,7 +36,7 @@ public final class TreeActivity extends Activity {
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
         LinearLayout shell=RootsUi.shell(this);
-        shell.addView(RootsUi.header(this,getString(R.string.roots_ui_tree),"Local observations and branches"));
+        shell.addView(RootsUi.header(this,getString(R.string.roots_ui_tree),getString(R.string.roots_ui_tree_sub)));
         LinearLayout layout=RootsUi.column(this);
         int inset=RootsUi.dp(this,16);
         layout.setPadding(inset,0,inset,inset);
@@ -44,15 +44,15 @@ public final class TreeActivity extends Activity {
         shell.addView(RootsUi.action(this,getString(R.string.roots_ui_back),this::finish));
         if(!NativeTree.available()){
             LinearLayout card=RootsUi.card(this,layout);
-            card.addView(RootsUi.text(this,"Tree unavailable",19,RootsUi.TEXT,true));
+            card.addView(RootsUi.text(this,getString(R.string.roots_ui_tree_unavailable),19,RootsUi.TEXT,true));
             TextView missing=RootsUi.text(this,
-                NativeTree.unavailableReason()+"\n\nBuild Roots with the native Tree and a SQLite amalgamation containing sqlite3.c and sqlite3.h.",15,RootsUi.MUTED,false);
+                getString(R.string.roots_ui_1_s_build_roots_with_the, NativeTree.unavailableReason()),15,RootsUi.MUTED,false);
             missing.setPadding(0,inset,0,inset);card.addView(missing);
             TextView command=RootsUi.text(this,
-                "build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite",
+                getString(R.string.roots_ui_build_android_cmd_app_installdebug_prootsenabletree),
                 13,RootsUi.TEXT,false);
             command.setTextIsSelectable(true);card.addView(command);
-            card.addView(RootsUi.text(this,"Replace G:/sdk/sqlite with your actual SQLite source directory. Translation still works without Tree; local capture does not.",13,RootsUi.MUTED,false));
+            card.addView(RootsUi.text(this,getString(R.string.roots_ui_replace_g_sdk_sqlite_with_your),13,RootsUi.MUTED,false));
             android.widget.ScrollView scroll=new android.widget.ScrollView(this);
             shell.removeView(layout);scroll.addView(layout);
             shell.addView(scroll,1,new LinearLayout.LayoutParams(-1,0,1));
@@ -65,23 +65,23 @@ public final class TreeActivity extends Activity {
         LinearLayout tools=new LinearLayout(this);
         tools.addView(button(getString(R.string.roots_ui_diagnostics),()->{
             refreshStatus();
-            TextView details=RootsUi.text(this,runtime.status()+"\n\nAccessibility:\n"+OverlayDiagnostics.summary(this),13,RootsUi.TEXT,false);
+            TextView details=RootsUi.text(this,getString(R.string.roots_ui_1_s_accessibility_2_s, runtime.status(), OverlayDiagnostics.summary(this)),13,RootsUi.TEXT,false);
             int p=RootsUi.dp(this,16);details.setPadding(p,p,p,p);
             android.widget.ScrollView scroll=new android.widget.ScrollView(this);scroll.addView(details);
-            new AlertDialog.Builder(this).setTitle("Tree diagnostics").setView(scroll)
-                .setNeutralButton("Compile GGUF",(dialog,w)->{runtime.requestSnapshot();refreshStatus();})
+            new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_tree_diagnostics)).setView(scroll)
+                .setNeutralButton(R.string.roots_ui_compile_gguf,(dialog,w)->{runtime.requestSnapshot();refreshStatus();})
                 .setPositiveButton(R.string.roots_ui_close,null).show();
         }),new LinearLayout.LayoutParams(0,-2,1));
-        tools.addView(button("Capture",()->{
+        tools.addView(button(getString(R.string.roots_ui_capture),()->{
             if(runtime.enabled())runtime.setEnabled(false);else consent();
             refreshStatus();
         }),new LinearLayout.LayoutParams(0,-2,1));
         layout.addView(tools);
         search=new EditText(this);search.setSingleLine(true);search.setHint(getString(R.string.roots_ui_search));layout.addView(search);
-        layout.addView(button("Search / refresh feed",this::reset));
-        branchLabel=new TextView(this);branchLabel.setText("Branch: all records");layout.addView(branchLabel);
-        Button mode=button("View: grouped records",()->{rawMode=!rawMode;reset();});
-        mode.setOnClickListener(v->{rawMode=!rawMode;mode.setText(rawMode?"View: all raw fragments":"View: grouped records");reset();});
+        layout.addView(button(getString(R.string.roots_ui_search_refresh_feed),this::reset));
+        branchLabel=new TextView(this);branchLabel.setText(getString(R.string.roots_ui_branch_all_records));layout.addView(branchLabel);
+        Button mode=button(getString(R.string.roots_ui_view_grouped_records),()->{rawMode=!rawMode;reset();});
+        mode.setOnClickListener(v->{rawMode=!rawMode;mode.setText(rawMode ? getString(R.string.roots_ui_view_all_raw_fragments) : getString(R.string.roots_ui_view_grouped_records));reset();});
         layout.addView(mode);
         LinearLayout controls=new LinearLayout(this);
         controls.addView(button(getString(R.string.roots_ui_branches),this::chooseBranch),new LinearLayout.LayoutParams(0,-2,1));
@@ -105,25 +105,25 @@ public final class TreeActivity extends Activity {
                 if(total>0&&visible>0&&first+visible>=total-4)load();
             }
         });
-        layout.addView(button("Clear local Tree and snapshots",this::clear));
+        layout.addView(button(getString(R.string.roots_ui_clear_local_tree_and_snapshots),this::clear));
         setContentView(shell);refreshStatus();reset();
     }
     private Button button(String label,Runnable action){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextColor(RootsUi.TEXT);b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF164B50));b.setOnClickListener(v->action.run());return b;}
     private void refreshStatus(){
         if(runtime==null||closed)return;
         status.setText(runtime.status());
-        summary.setText("Capture "+(runtime.enabled()?"on":"off")+" · "+rows.size()+" items loaded");
+        summary.setText(getString(R.string.roots_ui_capture_1_s_2_s_items, (runtime.enabled()?"on":"off"), rows.size()));
         reader.execute(()->{
-            try{long n=runtime.count();runOnUiThread(()->{if(!closed){status.setText(runtime.status()+"\nTotal stored fragments: "+n);summary.setText(n+" stored fragments · capture "+(runtime.enabled()?"on":"off")+" · "+rows.size()+" loaded");}});}
-            catch(Exception e){runOnUiThread(()->{if(!closed)status.setText(runtime.status()+"\nTree unavailable: "+e.getMessage());});}
+            try{long n=runtime.count();runOnUiThread(()->{if(!closed){status.setText(getString(R.string.roots_ui_1_s_total_stored_fragments_2, runtime.status(), n));summary.setText(getString(R.string.roots_ui_1_s_stored_fragments_capture_2, n, (runtime.enabled()?"on":"off"), rows.size()));}});}
+            catch(Exception e){runOnUiThread(()->{if(!closed)status.setText(getString(R.string.roots_ui_1_s_tree_unavailable_2_s, runtime.status(), e.getMessage()));});}
         });
     }
     private void consent(){
         if(!new OverlayPreferences(this).enabled()){
-            new AlertDialog.Builder(this).setMessage("First enable the Roots X accessibility permission in translation settings. Tree storage is a separate opt-in.").setPositiveButton(android.R.string.ok,null).show();return;
+            new AlertDialog.Builder(this).setMessage(getString(R.string.roots_ui_first_enable_the_roots_x_accessibility)).setPositiveButton(android.R.string.ok,null).show();return;
         }
-        new AlertDialog.Builder(this).setTitle("Retain all visible X text locally?")
-            .setMessage("Roots will retain accessible text displayed in foreground X across Home, profiles, replies, search and other screens, including potentially private messages and sensitive content. Editable fields and passwords are excluded. Text is stored in a private local database and derived GGUF; capture does not upload it. No screenshots or other apps are captured. Pause stops new capture; an in-flight write may finish. Clear removes retained records and generated snapshots.")
+        new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_retain_all_visible_x_text_locally))
+            .setMessage(getString(R.string.roots_ui_roots_will_retain_accessible_text_displayed))
             .setNegativeButton(R.string.roots_ui_later,null).setPositiveButton(R.string.roots_ui_capture_on,(d,w)->{runtime.setEnabled(true);refreshStatus();}).show();
     }
     private void reset(){
@@ -147,10 +147,10 @@ public final class TreeActivity extends Activity {
                     rows.addAll(page);
                     if(!page.isEmpty())before=page.get(page.size()-1).sequence();
                     ended=page.size()<30;loading=false;adapter.notifyDataSetChanged();
-                    if(rows.isEmpty())summary.setText(raw?"No matching fragments.":"No grouped records yet. Browse X or switch to all raw fragments.");
-                    else summary.setText(rows.size()+(raw?" fragments":" records")+" loaded · capture "+(runtime.enabled()?"on":"off"));
+                    if(rows.isEmpty())summary.setText(raw ? getString(R.string.roots_ui_no_matching_fragments) : getString(R.string.roots_ui_no_grouped_records_yet_browse_x));
+                    else summary.setText(getString(R.string.roots_ui_1_s_loaded_capture_2_s, rows.size()+(raw?" fragments":" records"), (runtime.enabled()?"on":"off")));
                 });
-            }catch(Exception e){runOnUiThread(()->{if(!closed&&g==generation){loading=false;ended=true;status.setText("Query failed: "+e.getMessage());summary.setText("Query failed: "+e.getMessage());}});}
+            }catch(Exception e){runOnUiThread(()->{if(!closed&&g==generation){loading=false;ended=true;status.setText(getString(R.string.roots_ui_query_failed_1_s, e.getMessage()));summary.setText(getString(R.string.roots_ui_query_failed_1_s, e.getMessage()));}});}
         });
     }
     private void chooseBranch(){
@@ -159,30 +159,30 @@ public final class TreeActivity extends Activity {
                 if(closed)return;
                 String[] names=new String[list.size()+1];names[0]="All knowledge";
                 for(int i=0;i<list.size();i++)names[i+1]=list.get(i).name()+" ("+list.get(i).term()+")";
-                new AlertDialog.Builder(this).setTitle("Choose branch").setItems(names,(d,w)->{
-                    branch=w==0?0:list.get(w-1).id();branchLabel.setText("Branch: "+names[w]);reset();
+                new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_choose_branch)).setItems(names,(d,w)->{
+                    branch=w==0?0:list.get(w-1).id();branchLabel.setText(getString(R.string.roots_ui_branch_1_s, names[w]));reset();
                 }).show();
-            });}catch(Exception e){runOnUiThread(()->{if(!closed)status.setText("Branches unavailable: "+e.getMessage());});}
+            });}catch(Exception e){runOnUiThread(()->{if(!closed)status.setText(getString(R.string.roots_ui_branches_unavailable_1_s, e.getMessage()));});}
         });
     }
     private void createAgent(){
         LinearLayout form=new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);
-        EditText name=new EditText(this);name.setHint("Branch name");form.addView(name);
-        EditText match=new EditText(this);match.setHint("Literal interest phrase");form.addView(match);
-        new AlertDialog.Builder(this).setTitle("Create local branch agent").setView(form)
-            .setMessage("Initial agents backfill and collect matching local fragments. Lily semantic sensors and external research are later capabilities.")
-            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton("Create",(d,w)->runtime.createAgent(name.getText().toString().trim(),match.getText().toString().trim(),error->runOnUiThread(()->{if(!closed){if(error==null){refreshStatus();chooseBranch();}else status.setText(error);}}))).show();
+        EditText name=new EditText(this);name.setHint(getString(R.string.roots_ui_branch_name));form.addView(name);
+        EditText match=new EditText(this);match.setHint(getString(R.string.roots_ui_literal_interest_phrase));form.addView(match);
+        new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_create_local_branch_agent)).setView(form)
+            .setMessage(getString(R.string.roots_ui_initial_agents_backfill_and_collect_matching))
+            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_create,(d,w)->runtime.createAgent(name.getText().toString().trim(),match.getText().toString().trim(),error->runOnUiThread(()->{if(!closed){if(error==null){refreshStatus();chooseBranch();}else status.setText(error);}}))).show();
     }
     private void removeAgent(){
         if(branch==0)return;long id=branch;
-        new AlertDialog.Builder(this).setMessage("Remove this agent and its branch membership? Observations remain.")
-            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_remove,(d,w)->runtime.removeAgent(id,error->runOnUiThread(()->{if(!closed){if(error==null){branch=0;branchLabel.setText("Branch: all records");reset();refreshStatus();}else status.setText(error);}}))).show();
+        new AlertDialog.Builder(this).setMessage(getString(R.string.roots_ui_remove_this_agent_and_its_branch))
+            .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_remove,(d,w)->runtime.removeAgent(id,error->runOnUiThread(()->{if(!closed){if(error==null){branch=0;branchLabel.setText(getString(R.string.roots_ui_branch_all_records));reset();refreshStatus();}else status.setText(error);}}))).show();
     }
     private void clear(){
-        new AlertDialog.Builder(this).setTitle("Clear local Tree?").setMessage("Stops capture and logically deletes all observations, agents, and managed GGUF snapshots. This is not forensic erasure.")
+        new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_clear_local_tree)).setMessage(getString(R.string.roots_ui_stops_capture_and_logically_deletes_all))
             .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_clear,(d,w)->{
                 generation++;ended=true;loading=false;rows.clear();adapter.notifyDataSetChanged();
-                runtime.clear(error->runOnUiThread(()->{if(!closed){branch=0;branchLabel.setText("Branch: all records");reset();refreshStatus();if(error!=null)status.setText(error);}}));
+                runtime.clear(error->runOnUiThread(()->{if(!closed){branch=0;branchLabel.setText(getString(R.string.roots_ui_branch_all_records));reset();refreshStatus();if(error!=null)status.setText(error);}}));
             }).show();
     }
     @Override protected void onPause(){refreshOnResume=true;super.onPause();}

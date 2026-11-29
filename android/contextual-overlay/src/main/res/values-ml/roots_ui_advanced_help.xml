@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ഡെസ്‌ക്‌ടോപ്പ് ബുദ്ധിശക്തി പൊതു Axon-കൾക്കു പകരം സ്വകാര്യ Internal Mesh ഉപയോഗിക്കുന്നു. വീടിനു പുറത്ത് launch-intelligence-remote.cmd അല്ലെങ്കിൽ LAN-നായി launch-intelligence.cmd പ്രവർത്തിപ്പിക്കുക; get-intelligence-key.cmd വഴി ജോടിയാക്കുക. പ്രവർത്തനക്ഷമമാക്കിയാൽ പൊതു ബുദ്ധിശക്തി അഭ്യർത്ഥനകൾ, Mesh രോഗനിർണയ റിപ്പോർട്ടുകൾ, അംഗീകരിച്ച Axon റഫറൻസ് കുറിപ്പുകൾ ജോടിയാക്കിയ PC-യിലേക്ക് അയയ്ക്കുന്നു. Poetic Movement-ഉം ഘടകപ്രവാഹ പ്രൊഫൈലിംഗും ഫോണിൽ തുടരുന്നു."</string>
+    <string name="roots_ui_flow_help">"ഒരു prefill വരിയിലും എട്ട് decode വരികൾ വരെയും 32-ചാനൽ FFN, attention-output, residual ഗ്രൂപ്പുകളുടെ ആപേക്ഷിക സജീവീകരണ ഊർജ്ജം അളക്കുന്നു. അടിസ്ഥാനമൂല്യങ്ങൾ സ്വകാര്യമാണ്; കൃത്യമായ മോഡലും ജോലിയും അനുസരിച്ചാണ്. പൂർണ്ണ ഡെൻസ് ഇൻഫറൻസ് നിലനിർത്തുന്നു. പ്രൊഫൈലിംഗ് ജനറേഷൻ മന്ദഗതിയിലാക്കാം."</string>
+    <string name="roots_ui_mesh_receive_help">"സ്വീകരണം സൂക്ഷിച്ച Axon-കളെയും സ്വയമേവ ബന്ധിപ്പിച്ച സമീപ പിയറുകളെയും സമന്വയിപ്പിക്കുന്നു. വലിയ കൈമാറ്റത്തിന് Wi-Fi മുൻഗണന; Bluetooth ഓഫ്‌ലൈൻ ബദലാണ്. അധിക സ്വകാര്യ LAN പിയറിനായി മാത്രം ക്ഷണം നൽകുക."</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"デスクトップの知能機能は公開 Axon ではなく、プライベートな Internal Mesh を使用します。外出先から利用する場合は launch-intelligence-remote.cmd、LAN 内では launch-intelligence.cmd を実行し、get-intelligence-key.cmd でペアリングしてください。有効にすると、汎用知能リクエスト、Mesh 診断レポート、承認済み Axon 参照メモがペアリングした PC に送信されます。Poetic Movement と要素フローのプロファイリングは引き続きスマートフォンで実行されます。"</string>
+    <string name="roots_ui_flow_help">"1 行の prefill と最大 8 行の decode で、32 チャンネル単位の FFN、アテンション出力、残差グループの相対活性化エネルギーを測定します。基準値は非公開で、厳密にモデルとタスクごとに管理されます。完全な密な推論は維持されます。プロファイリングによって生成が遅くなる場合があります。"</string>
+    <string name="roots_ui_mesh_receive_help">"受信は、近くで自動的にバインドされたピアを含む保存済み Axon を同期します。一括転送では Wi-Fi を優先し、オフライン時は Bluetooth を使用します。追加のプライベート LAN ピアを登録する場合のみ招待情報を入力してください。"</string>
+</resources>

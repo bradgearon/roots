@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"சேகரிப்புக்கான ஒப்புதலும் Android சேவையும்"</string>
+    <string name="roots_ui_diagnostics_detail">"ஸ்கேன் மற்றும் பரிமாற்ற நிலை"</string>
+    <string name="roots_ui_storage_detail">"உள்ளூர் கவனிப்புகள், கிளைகள் மற்றும் சேகரிப்பு"</string>
+    <string name="roots_ui_models_detail">"சாதனத்திலுள்ள மாதிரி, முடுக்கம் மற்றும் சோதனைகள்"</string>
+    <string name="roots_ui_desktop_detail">"கணினியை இணைத்து பழக்கமான பிணையங்களை நினைவில் கொள்"</string>
+    <string name="roots_ui_appearance_detail">"உங்கள் X தீமுடன் பொருத்து"</string>
+    <string name="roots_ui_intelligence_detail">"பொது பகுத்தறிவு · தொலைபேசி அல்லது இணைத்த கணினி"</string>
+    <string name="roots_ui_flow_detail">"கவனிக்கப்பட்ட மாதிரிக் கூறுகள் · விருப்ப அடர்த்தியான அனுமான விவரக்குறிப்பு"</string>
+    <string name="roots_ui_function_detail">"சிறப்புச் செயல்பாட்டு முன்மொழிவுகள்"</string>
+    <string name="roots_ui_connection_detail">"இந்தச் சாதனத்தையும் தேர்ந்தெடுத்த இணைகளையும் சரிபார்க்கவும்."</string>
+    <string name="roots_ui_tree_sub">"உள்ளூர் கவனிப்புகள் மற்றும் கிளைகள்"</string>
+    <string name="roots_ui_mesh_sub">"அறிவைப் பகிர் · அருகிலுள்ள இணைகளிடமிருந்து பெறு"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth மூலம் தானியங்கி அறிவுப் பரிமாற்றம்"</string>
+    <string name="roots_ui_network_sub">"வெளிப்புற Mesh · பகிரப்பட்ட மூளை"</string>
+    <string name="roots_ui_external_sub">"பகிரப்பட்ட மூளை · பொதுப் வெளியீடுகள்"</string>
+    <string name="roots_ui_poetic_sub">"Forge ஆய்வகம் · இரண்டு உள்ளூர் அனுமானக் கோரிக்கைகள்"</string>
+    <string name="roots_ui_history_sub">"நேரலை · இத்தொலைபேசியின் உண்மையான கோரிக்கைகள்"</string>
+    <string name="roots_ui_desktop_key_help">"விசையையும் TLS சான்றிதழின் கைரேகையையும் ஒன்றாக நகலெடுக்க கணினியில் get-key.cmd ஐ இயக்கு. கீழே ஒருமுறை ஒட்டு."</string>
+    <string name="roots_ui_desktop_test_help">"நிலையான மாதிரியைக் கொண்டு கணினியை மட்டுமே சோதிக்கும். தொலைபேசிக்கு ஒருபோதும் மாறாது."</string>
+    <string name="roots_ui_mesh_listening_help">"இணைப்புக்காகக் காத்திருப்பது உங்கள் மரத்தை இணைந்த சாதனங்களுடன் பகிரும்."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon களைக் கண்டறிந்து இணைக்கிறது. பெறுதல் சிறந்த கிடைக்கும் பரிமாற்ற முறையைத் தானாகப் பயன்படுத்துகிறது."</string>
+    <string name="roots_ui_mesh_test_help">"தேர்ந்தெடுத்த மாதிரியுடன் பகுப்பாய்வை இயக்க சோதனை ஒன்றை நடத்து."</string>
+</resources>

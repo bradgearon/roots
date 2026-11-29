@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"Zgoda na zbieranie i usługa Androida"</string>
+    <string name="roots_ui_diagnostics_detail">"Stan skanowania i transportu"</string>
+    <string name="roots_ui_storage_detail">"Lokalne obserwacje, gałęzie i zbieranie"</string>
+    <string name="roots_ui_models_detail">"Model na urządzeniu, przyspieszenie i testy"</string>
+    <string name="roots_ui_desktop_detail">"Sparuj komputer i zapamiętaj znane sieci"</string>
+    <string name="roots_ui_appearance_detail">"Dopasuj do motywu X"</string>
+    <string name="roots_ui_intelligence_detail">"Ogólne rozumowanie · telefon lub sparowany komputer"</string>
+    <string name="roots_ui_flow_detail">"Obserwowane elementy modelu · opcjonalne profilowanie gęstej inferencji"</string>
+    <string name="roots_ui_function_detail">"Propozycje specjalistycznych operacji"</string>
+    <string name="roots_ui_connection_detail">"Sprawdź to urządzenie i wybranych partnerów."</string>
+    <string name="roots_ui_tree_sub">"Lokalne obserwacje i gałęzie"</string>
+    <string name="roots_ui_mesh_sub">"Udostępniaj wiedzę · odbieraj od pobliskich partnerów"</string>
+    <string name="roots_ui_encounter_sub">"Automatyczna wymiana wiedzy przez Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Zewnętrzny Mesh · wspólny mózg"</string>
+    <string name="roots_ui_external_sub">"Wspólny mózg · publikacje publiczne"</string>
+    <string name="roots_ui_poetic_sub">"Laboratorium Forge · dwa lokalne żądania inferencji"</string>
+    <string name="roots_ui_history_sub">"Na żywo · rzeczywiste żądania z tego telefonu"</string>
+    <string name="roots_ui_desktop_key_help">"Uruchom get-key.cmd na komputerze, aby skopiować klucz i odcisk palca certyfikatu TLS razem. Wklej je raz poniżej."</string>
+    <string name="roots_ui_desktop_test_help">"Testuje tylko komputer na stałej próbce. Nigdy nie przełącza się na telefon."</string>
+    <string name="roots_ui_mesh_listening_help">"Nasłuchiwanie udostępnia Twoje drzewo połączonym partnerom."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth wykrywa i wiąże Axony. Odbieranie automatycznie wybiera najlepszy dostępny transport."</string>
+    <string name="roots_ui_mesh_test_help">"Uruchom test, aby włączyć analizę wybranym modelem."</string>
+</resources>

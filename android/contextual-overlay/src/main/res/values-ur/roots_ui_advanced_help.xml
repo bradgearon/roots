@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"ڈیسک ٹاپ ذہانت عوامی Axon کی بجائے نجی Internal Mesh استعمال کرتی ہے۔ گھر سے باہر launch-intelligence-remote.cmd یا LAN کے لیے launch-intelligence.cmd چلائیں؛ get-intelligence-key.cmd سے جوڑیں۔ فعال ہونے پر عمومی ذہانت کی درخواستیں، Mesh تشخیصی رپورٹس اور منظور شدہ Axon حوالہ نوٹس جوڑے گئے PC کو بھیجے جاتے ہیں۔ Poetic Movement اور عنصر بہاؤ کی پروفائلنگ فون پر رہتی ہے۔"</string>
+    <string name="roots_ui_flow_help">"ایک prefill قطار اور آٹھ تک decode قطاروں کے دوران 32 چینل FFN، attention-output اور residual گروپس کی نسبتی فعالی توانائی ناپتا ہے۔ بنیادی پیمائشیں نجی اور عین ماڈل و کام کے لحاظ سے ہیں۔ مکمل گھنا استنباط برقرار رہتا ہے۔ پروفائلنگ پیداوار سست کر سکتی ہے۔"</string>
+    <string name="roots_ui_mesh_receive_help">"وصولی محفوظ Axon سمیت خودکار طور پر جڑے قریبی پیئرز کو ہم آہنگ کرتی ہے۔ بڑی منتقلی کے لیے Wi-Fi ترجیحی ہے؛ Bluetooth آف لائن متبادل ہے۔ صرف اضافی نجی LAN پیئر کے لیے دعوت درج کریں۔"</string>
+</resources>

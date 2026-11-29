@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"הסכמה לאיסוף ושירות Android"</string>
+    <string name="roots_ui_diagnostics_detail">"מצב סריקה ותעבורה"</string>
+    <string name="roots_ui_storage_detail">"תצפיות מקומיות, ענפים ואיסוף"</string>
+    <string name="roots_ui_models_detail">"מודל במכשיר, האצה ובדיקות"</string>
+    <string name="roots_ui_desktop_detail">"צימוד מחשב ושמירת רשתות מוכרות"</string>
+    <string name="roots_ui_appearance_detail">"התאמה לערכת הנושא של X"</string>
+    <string name="roots_ui_intelligence_detail">"הסקה כללית · טלפון או מחשב מצומד"</string>
+    <string name="roots_ui_flow_detail">"רכיבי מודל שנצפו · פרופיילינג אופציונלי של הסקה צפופה"</string>
+    <string name="roots_ui_function_detail">"הצעות לפעולות ייעודיות"</string>
+    <string name="roots_ui_connection_detail">"בדקו את המכשיר הזה ואת העמיתים שנבחרו."</string>
+    <string name="roots_ui_tree_sub">"תצפיות מקומיות וענפים"</string>
+    <string name="roots_ui_mesh_sub">"שיתוף ידע · קבלת ידע מעמיתים בקרבת מקום"</string>
+    <string name="roots_ui_encounter_sub">"חילופי ידע אוטומטיים באמצעות Bluetooth"</string>
+    <string name="roots_ui_network_sub">"Mesh חיצונית · מוח משותף"</string>
+    <string name="roots_ui_external_sub">"מוח משותף · פרסומים פומביים"</string>
+    <string name="roots_ui_poetic_sub">"מעבדת Forge · שתי בקשות הסקה מקומיות"</string>
+    <string name="roots_ui_history_sub">"בזמן אמת · בקשות בפועל מהטלפון הזה"</string>
+    <string name="roots_ui_desktop_key_help">"הפעילו get-key.cmd במחשב כדי להעתיק יחד את המפתח ואת טביעת האצבע של תעודת TLS. הדביקו פעם אחת למטה."</string>
+    <string name="roots_ui_desktop_test_help">"בודק רק את המחשב עם דוגמה קבועה. לעולם לא עובר לטלפון."</string>
+    <string name="roots_ui_mesh_listening_help">"האזנה לחיבורים משתפת את העץ שלכם עם עמיתים מחוברים."</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth מגלה ומקשר Axon. הקבלה משתמשת אוטומטית בתעבורה הזמינה הטובה ביותר."</string>
+    <string name="roots_ui_mesh_test_help">"הפעילו בדיקה כדי לאפשר ניתוח במודל שנבחר."</string>
+</resources>

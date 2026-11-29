@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"표준 ARM64 빌드에는 ARM 최적화 CPU 커널이 활성화되어 있습니다. 각 설정에서 동일한 샘플을 두세 번 실행하고, 첫 모델 로딩 시간은 제외한 뒤 출력을 확인하세요. 드라이버 호환성과 속도가 다르므로 GPU는 선택적으로 활성화합니다."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M은 범위가 제한된 작업을 선택하고 인수를 제안합니다. 도구를 실행하거나 트리를 변경하거나 사실을 확정하지 않습니다. 여기서 입력한 텍스트는 이 기기에서 처리되며, 번역의 GPU 설정과 독립적으로 CPU를 사용합니다."</string>
+    <string name="roots_ui_mesh_serve_help">"수신 대기를 한 번 시작하면 백그라운드와 재시작 이후에도 자동으로 서비스합니다. 수신 대기를 중지하면 공유가 꺼지지만 저장된 초대는 계속 유효합니다."</string>
+</resources>

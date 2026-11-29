@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_acceleration_help">"La build ARM64 standard abilita kernel CPU ottimizzati per ARM. Usa lo stesso campione due o tre volte per impostazione, escludi il primo caricamento del modello e controlla il risultato. La GPU è facoltativa perché compatibilità dei driver e velocità variano."</string>
+    <string name="roots_ui_function_help">"FunctionGemma 270M seleziona un\'operazione limitata e propone argomenti. Non esegue strumenti, non modifica l\'albero e non stabilisce fatti. Il testo inserito qui viene elaborato su questo dispositivo; la CPU viene usata indipendentemente dall\'impostazione GPU della traduzione."</string>
+    <string name="roots_ui_mesh_serve_help">"Avvia l\'ascolto una volta per fornire il servizio automaticamente in background e dopo i riavvii. Interrompere l\'ascolto disattiva la condivisione; gli inviti salvati restano validi."</string>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_permissions_detail">"ਸੰਗ੍ਰਹਿ ਦੀ ਸਹਿਮਤੀ ਅਤੇ Android ਸੇਵਾ"</string>
+    <string name="roots_ui_diagnostics_detail">"ਸਕੈਨ ਅਤੇ ਟ੍ਰਾਂਸਪੋਰਟ ਦੀ ਸਥਿਤੀ"</string>
+    <string name="roots_ui_storage_detail">"ਸਥਾਨਕ ਨਿਰੀਖਣ, ਸ਼ਾਖਾਵਾਂ ਅਤੇ ਸੰਗ੍ਰਹਿ"</string>
+    <string name="roots_ui_models_detail">"ਜੰਤਰ ਉੱਤੇ ਮਾਡਲ, ਤੇਜ਼ੀ ਅਤੇ ਜਾਂਚਾਂ"</string>
+    <string name="roots_ui_desktop_detail">"ਡੈਸਕਟਾਪ ਜੋੜੋ ਅਤੇ ਜਾਣੇ-ਪਛਾਣੇ ਨੈੱਟਵਰਕ ਯਾਦ ਰੱਖੋ"</string>
+    <string name="roots_ui_appearance_detail">"ਆਪਣੀ X ਥੀਮ ਨਾਲ ਮਿਲਾਓ"</string>
+    <string name="roots_ui_intelligence_detail">"ਆਮ ਤਰਕ · ਫੋਨ ਜਾਂ ਜੋੜਿਆ ਡੈਸਕਟਾਪ"</string>
+    <string name="roots_ui_flow_detail">"ਨਿਰੀਖੇ ਮਾਡਲ ਤੱਤ · ਵਿਕਲਪਿਕ ਡੈਂਸ ਇਨਫਰੈਂਸ ਪ੍ਰੋਫਾਈਲਿੰਗ"</string>
+    <string name="roots_ui_function_detail">"ਵਿਸ਼ੇਸ਼ ਕਾਰਵਾਈਆਂ ਦੇ ਪ੍ਰਸਤਾਵ"</string>
+    <string name="roots_ui_connection_detail">"ਇਸ ਜੰਤਰ ਅਤੇ ਚੁਣੇ ਪੀਅਰ ਦੀ ਜਾਂਚ ਕਰੋ।"</string>
+    <string name="roots_ui_tree_sub">"ਸਥਾਨਕ ਨਿਰੀਖਣ ਅਤੇ ਸ਼ਾਖਾਵਾਂ"</string>
+    <string name="roots_ui_mesh_sub">"ਗਿਆਨ ਸਾਂਝਾ ਕਰੋ · ਨੇੜਲੇ ਪੀਅਰ ਤੋਂ ਪ੍ਰਾਪਤ ਕਰੋ"</string>
+    <string name="roots_ui_encounter_sub">"Bluetooth ਰਾਹੀਂ ਆਟੋਮੈਟਿਕ ਗਿਆਨ ਅਦਲਾ-ਬਦਲੀ"</string>
+    <string name="roots_ui_network_sub">"ਬਾਹਰੀ Mesh · ਸਾਂਝਾ ਦਿਮਾਗ"</string>
+    <string name="roots_ui_external_sub">"ਸਾਂਝਾ ਦਿਮਾਗ · ਜਨਤਕ ਪ੍ਰਕਾਸ਼ਨ"</string>
+    <string name="roots_ui_poetic_sub">"Forge ਲੈਬ · ਦੋ ਸਥਾਨਕ ਇਨਫਰੈਂਸ ਬੇਨਤੀਆਂ"</string>
+    <string name="roots_ui_history_sub">"ਲਾਈਵ · ਇਸ ਫੋਨ ਦੀਆਂ ਅਸਲ ਬੇਨਤੀਆਂ"</string>
+    <string name="roots_ui_desktop_key_help">"ਕੁੰਜੀ ਅਤੇ TLS ਸਰਟੀਫਿਕੇਟ ਫਿੰਗਰਪ੍ਰਿੰਟ ਇਕੱਠੇ ਕਾਪੀ ਕਰਨ ਲਈ ਡੈਸਕਟਾਪ ਉੱਤੇ get-key.cmd ਚਲਾਓ। ਹੇਠਾਂ ਇੱਕ ਵਾਰ ਪੇਸਟ ਕਰੋ।"</string>
+    <string name="roots_ui_desktop_test_help">"ਨਿਸ਼ਚਿਤ ਨਮੂਨੇ ਨਾਲ ਸਿਰਫ਼ ਡੈਸਕਟਾਪ ਦੀ ਜਾਂਚ ਕਰਦਾ ਹੈ। ਕਦੇ ਫੋਨ ਉੱਤੇ ਵਾਪਸ ਨਹੀਂ ਜਾਂਦਾ।"</string>
+    <string name="roots_ui_mesh_listening_help">"ਕਨੈਕਸ਼ਨਾਂ ਦੀ ਉਡੀਕ ਤੁਹਾਡਾ ਰੁੱਖ ਜੁੜੇ ਪੀਅਰ ਨਾਲ ਸਾਂਝਾ ਕਰਦੀ ਹੈ।"</string>
+    <string name="roots_ui_mesh_bluetooth_help">"Bluetooth Axon ਲੱਭਦਾ ਅਤੇ ਜੋੜਦਾ ਹੈ। ਪ੍ਰਾਪਤੀ ਆਪਣੇ ਆਪ ਸਭ ਤੋਂ ਵਧੀਆ ਉਪਲਬਧ ਟ੍ਰਾਂਸਪੋਰਟ ਵਰਤਦੀ ਹੈ।"</string>
+    <string name="roots_ui_mesh_test_help">"ਚੁਣੇ ਮਾਡਲ ਨਾਲ ਵਿਸ਼ਲੇਸ਼ਣ ਚਾਲੂ ਕਰਨ ਲਈ ਜਾਂਚ ਚਲਾਓ।"</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_desktop_intelligence_help">"يستخدم ذكاء الحاسوب شبكة Internal Mesh الخاصة وليس Axon العامة. شغّل launch-intelligence-remote.cmd خارج المنزل أو launch-intelligence.cmd للشبكة المحلية، وأقرن الجهاز باستخدام get-intelligence-key.cmd. عند التمكين، تُرسل طلبات الذكاء العام وتقارير تشخيص Mesh وملاحظات Axon المرجعية المعتمدة إلى الحاسوب المقترن. يستمر Poetic Movement وتحليل تدفق العناصر على الهاتف."</string>
+    <string name="roots_ui_flow_help">"يقيس طاقة التنشيط النسبية في مجموعات FFN ومخرجات الانتباه والبواقي ذات 32 قناة خلال صف prefill واحد وحتى ثمانية صفوف decode. خطوط الأساس خاصة بكل نموذج ومهمة محددين. يبقى الاستدلال الكثيف الكامل. قد يبطئ التحليل التوليد."</string>
+    <string name="roots_ui_mesh_receive_help">"يزامن الاستقبال روابط Axon المحفوظة، بما فيها الأجهزة القريبة المقترنة تلقائيًا. تُفضّل Wi-Fi للنقل الكبير؛ Bluetooth بديل دون اتصال. أدخل دعوة فقط لجهاز نظير إضافي على الشبكة المحلية الخاصة."</string>
+</resources>
