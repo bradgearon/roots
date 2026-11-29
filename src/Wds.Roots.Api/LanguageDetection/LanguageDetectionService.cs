@@ -34,30 +34,20 @@ public sealed class FastTextLanguageDetectionService : ILanguageDetectionService
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     public Task<LanguageDetectionResult> DetectAsync(string text, CancellationToken cancellationToken = default)
-        => DetectAsync(text,false,cancellationToken);
-
-    // Surface may have complete meaningful labels consisting of only one
-    // or two CJK glyphs. Let FastText score them without changing the
-    // general API's reliability policy.
-    public Task<LanguageDetectionResult> DetectSurfaceAsync(string text,CancellationToken cancellationToken=default)
-        => DetectAsync(text,true,cancellationToken);
-
-    private Task<LanguageDetectionResult> DetectAsync(string text,bool scoreShortCjk,CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 12000)
             throw new ArgumentException("Text must contain 1 to 12000 characters.", nameof(text));
-        return Task.Run(() => Detect(text, scoreShortCjk, cancellationToken), cancellationToken);
+        return Task.Run(() => Detect(text, cancellationToken), cancellationToken);
     }
 
-    private LanguageDetectionResult Detect(string text,bool scoreShortCjk,CancellationToken token)
+    private LanguageDetectionResult Detect(string text, CancellationToken token)
     {
         var timer = Stopwatch.StartNew();
         token.ThrowIfCancellationRequested();
         string clean = Whitespace.Replace(Noise.Replace(text, " "), " ").Trim();
         int letters = clean.Count(char.IsLetter);
         LanguageDetectionResult Unknown() => new("und", 0, false, ModelName, timer.ElapsedMilliseconds);
-        bool cjk=clean.Any(c=>c is >= '\u3041' and <= '\u30ff' or >= '\u3400' and <= '\u9fff' or >= '\uac00' and <= '\ud7af');
-        if (letters < 3 && !(scoreShortCjk&&letters>0&&cjk)) return Unknown();
+        if (letters < 3) return Unknown();
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
