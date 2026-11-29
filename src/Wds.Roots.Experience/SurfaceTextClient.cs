@@ -21,7 +21,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly HashSet<string> activeTexts=new(StringComparer.Ordinal);
     private readonly Dictionary<string,Classification> labels=new(StringComparer.Ordinal);
     private readonly Queue<string> labelOrder=new();
-    private long lastReport,lastFailureReport,requests,translated,unchanged,retries,stale,classified;
+    private long lastReport,lastFailureReport,requests,translated,unchanged,retries,stale,classified,deliveryBatches,deliveredContent;
     private Dictionary<ulong,SurfaceTextPacket>? incoming;
     private string sceneSource="",incomingSource="";
     private Dictionary<ulong,SurfaceTextPacket> scene=new();
@@ -170,42 +170,49 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             return null;
         }
     }
-    private bool Live(SurfaceTextPacket request){
-        lock(gate)return scene.TryGetValue(request.Element,out var current)&&SameText(current,request)&&!completed.ContainsKey(request.Element);
-    }
-    private async Task<bool> DeliverAsync(SurfaceTextPacket request,(byte Kind,string Text) result,CancellationToken ct){
-        if(!Live(request))return false;
-        if(result.Kind is not (SurfaceWire.Translated or SurfaceWire.Original))return false;
-        // Send the result by content, not element ID. The renderer caches
-        // it even if this specific element disappears between here and stdin.
-        // All current/future matching elements bind locally to their own
-        // verified geometry and style.
-        string command="C\t"+Convert.ToHexString(Encoding.UTF8.GetBytes(request.Text))+"\t"+
-            (result.Kind==SurfaceWire.Translated?Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text)):"");
-        await native.SendAsync(command,ct);
-        lock(gate){
-            foreach(var current in scene.Values.Where(p=>SameText(p,request))){
-                completed[current.Element]=result.Kind;
-                retryAt.Remove(current.Element);
-            }
-        }
-        return true;
-    }
-    // Cached results fan out to all currently matching elements without
-    // consuming any of the four active network/inference workers.
+    // This lane handles every available cached result as a batch, without
+    // waiting to accumulate a batch or acquiring a model-worker slot.
     private async Task DeliveryAsync(){
+        const int batchLimit=262144;
         var ct=stop.Token;
         try{
             while(!ct.IsCancellationRequested){
-                SurfaceTextPacket? p;
-                (byte Kind,string Text) result=default;
+                var ready=new Dictionary<string,(byte Kind,string Text)>(StringComparer.Ordinal);
                 lock(gate){
-                    p=scene.Values.FirstOrDefault(x=>!completed.ContainsKey(x.Element)&&cache.ContainsKey(x.Text));
-                    if(p!=null)result=cache[p.Text];
+                    foreach(var p in scene.Values)
+                        if(!completed.ContainsKey(p.Element)&&cache.TryGetValue(p.Text,out var result))
+                            ready.TryAdd(p.Text,result);
                 }
-                if(p==null){await deliverySignal.WaitAsync(ct);continue;}
-                if(await DeliverAsync(p,result,ct))
-                    lock(gate){if(result.Kind==SurfaceWire.Translated)++translated;else ++unchanged;}
+                if(ready.Count==0){await deliverySignal.WaitAsync(ct);continue;}
+                var batch=new StringBuilder("B");
+                var sent=new Dictionary<string,byte>(StringComparer.Ordinal);
+                foreach(var (source,result) in ready){
+                    string original=Convert.ToHexString(Encoding.UTF8.GetBytes(source));
+                    string replacement=result.Kind==SurfaceWire.Translated?
+                        Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text)):"";
+                    if(batch.Length+original.Length+replacement.Length+2>batchLimit)break;
+                    batch.Append('\t').Append(original).Append('\t').Append(replacement);
+                    sent.Add(source,result.Kind);
+                }
+                // Single results fit the existing per-text wire bounds.
+                if(sent.Count==0)throw new InvalidDataException("Surface cache result too large.");
+                await native.SendAsync(batch.ToString(),ct);
+                lock(gate){
+                    // The native compositor attaches content only to its
+                    // current admitted geometry, not to an old element ID.
+                    foreach(var p in scene.Values)
+                        if(sent.TryGetValue(p.Text,out byte kind)){
+                            completed[p.Element]=kind;
+                            retryAt.Remove(p.Element);
+                        }
+                    foreach(var kind in sent.Values)
+                        if(kind==SurfaceWire.Translated)++translated;else ++unchanged;
+                    ++deliveryBatches;
+                    deliveredContent+=sent.Count;
+                }
+                Report();
+                // Drain any remaining ready items immediately. If no work
+                // exists, the next iteration blocks on the existing signal.
             }
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
         catch(IOException ex){Console.Error.WriteLine("Surface: delivery stopped: "+ex.GetType().Name);stop.Cancel();}
@@ -215,7 +222,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         lock(gate){
             if(now-lastReport<1000)return;lastReport=now;
             int ready=scene.Values.Count(p=>!completed.ContainsKey(p.Element)&&!active.ContainsKey(p.Element)&&labels.ContainsKey(p.Text));
-            Console.WriteLine($"Surface translation: {scene.Count} visible; {completed.Count} resolved; scored {classified}; ready {ready}; active {active.Count}; requests {requests}; translated {translated}; original {unchanged}; retries {retries}; stale {stale}.");
+            Console.WriteLine($"Surface translation: {scene.Count} visible; {completed.Count} resolved; scored {classified}; ready {ready}; active {active.Count}; requests {requests}; translated {translated}; original {unchanged}; retries {retries}; stale {stale}; delivery batches {deliveryBatches}; delivered content {deliveredContent}.");
         }
     }
     private async Task TranslateAsync(){

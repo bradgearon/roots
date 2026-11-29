@@ -29,6 +29,7 @@
 #include "../acquisition/ocr.h"
 #include "../acquisition/ocr_quality.h"
 #include "../compositor/retained_overlay.h"
+#include "../compositor/translation_content_batch.h"
 #include <sstream>
 #include <unordered_set>
 
@@ -472,6 +473,12 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
         if(line.starts_with("E\t")){
             auto value=line.substr(2);
             if(validEpoch(value)){experience->set(std::move(value));PostThreadMessageW(ownerThread,Tick,0,0);}
+            continue;
+        }
+        // A complete batch is decoded before it can touch the renderer.
+        if(overlay&&line.starts_with("B\t")){
+            if(auto results=roots::surface::decodeContentBatch(line,unhex))
+                overlay->rememberMany(std::move(*results));
             continue;
         }
         // Content result: original and translated UTF-8 hex. Empty second

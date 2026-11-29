@@ -569,4 +569,18 @@ void RetainedOverlay::remember(std::wstring source,std::wstring replacement){
     std::lock_guard lock(impl->mutex);
     impl->rememberLocked(source,replacement);
 }
+void RetainedOverlay::rememberMany(std::vector<std::pair<std::wstring,std::wstring>> results){
+    if(results.empty()||results.size()>256)return;
+    for(auto const& [source,replacement]:results)
+        if(source.empty()||source.size()>8192||replacement.size()>8192||
+           source.find(L'\0')!=std::wstring::npos||replacement.find(L'\0')!=std::wstring::npos)return;
+    std::lock_guard lock(impl->mutex);
+    for(auto& [source,replacement]:results)impl->content.put(source,std::move(replacement));
+    // One traversal, one retained-scene revision and one renderer wake for
+    // all newly ready content, rather than repainting every menu item.
+    bool changed=false;
+    for(auto const& e:impl->scene.elements)
+        if(auto value=impl->content.find(e.original))changed=impl->bindResult(e,*value)||changed;
+    if(changed){++impl->revision;if(impl->wake)SetEvent(impl->wake);}
+}
 void RetainedOverlay::clear(){publish({});}
