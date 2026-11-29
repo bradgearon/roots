@@ -53,6 +53,14 @@ inline TextEvidence textEvidence(std::wstring_view text){
     }
     return e;
 }
+// Compact CJK menu terms have useful meaning even at two characters.
+// Require independent neural text evidence; do not relax Latin icon filters.
+inline bool compactCjk(TextEvidence const& e){
+    return e.cjk>=2&&e.cjk<=3&&e.cjk==e.letters&&!e.digits&&!e.symbols&&!e.punctuation;
+}
+inline bool compactTextRegion(int w,int h,float score){
+    return h>=5&&h<=64&&score>=.45f&&w>=h*.75&&w<=h*3.5;
+}
 // Recognition confidence is evidence, not a language detector. Keep numbers
 // and legitimate one-character CJK labels in Experience. Never send numbers,
 // punctuation-only or likely decorative OCR fragments to translation.
@@ -63,7 +71,7 @@ inline bool plausibleOcr(std::wstring_view text,float confidence,int w,int h,flo
     if(confidence>=0){
         const float minimum=e.cjk?(e.letters==1?55.f:42.f):
             e.letters?(e.letters<=2?75.f:60.f):45.f;
-        if(confidence<(detectorScore>=.70f&&e.cjk>=2?std::max(28.f,minimum-12.f):minimum))return false;
+        if(confidence<(detectorScore>=.70f&&e.cjk>=2?std::max(28.f,minimum-12.f):detectorScore>=.60f&&compactCjk(e)?38.f:minimum))return false;
     }
     // Very long thin rules are often recognized as rows of letters.
     if(w>h*60&&e.letters+e.digits<5)return false;
@@ -73,7 +81,7 @@ inline bool translationCandidate(std::wstring_view text,float confidence,bool op
     auto e=textEvidence(text);
     if(!e.letters||e.symbols>e.letters||e.longestRepeat>=7)return false;
     if(!optical)return true;
-    if(e.cjk)return confidence<0||confidence>=(e.letters==1?65.f:e.cjk*2<e.letters?65.f:detectorScore>=.70f&&e.cjk>=2?38.f:52.f);
+    if(e.cjk)return confidence<0||confidence>=(e.letters==1?65.f:e.cjk*2<e.letters?65.f:((detectorScore>=.70f&&e.cjk>=2)||(detectorScore>=.60f&&compactCjk(e)))?38.f:52.f);
     if(e.letters<=1)return false; // isolated Latin glyph/button icon
     if(e.symbols+e.punctuation>e.letters&&e.letters<5)return false;
     return confidence<0||confidence>=(e.letters<=3?78.f:65.f);

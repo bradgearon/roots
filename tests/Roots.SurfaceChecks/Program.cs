@@ -44,6 +44,14 @@ Check(promises.Complete(same with{Element=18})&&!first.IsCompleted&&second.IsCom
 Check(promises.Complete(same)&&first.IsCompleted&&promises.Count==0,"Independent promise completion");
 var dropped=promises.Register(19);promises.Remove(19);
 Check(dropped.IsCanceled&&!promises.Complete(same with{Element=19}),"Late reply cannot resolve cancelled promise");
+Check(SurfaceShortLabel.IsCompact("魔石")&&SurfaceShortLabel.IsCompact("記憶")&&
+    SurfaceShortLabel.IsCompact("次"),"Compact CJK terms");
+Check(!SurfaceShortLabel.IsCompact("12")&&!SurfaceShortLabel.IsCompact("OK")&&
+    !SurfaceShortLabel.IsCompact("魔1"),"No numeric or Latin bypass");
+Check(SurfaceShortLabel.SourceHint("魔石","jpn+eng",true)=="ja"&&
+    SurfaceShortLabel.SourceHint("魔石","jpn+chi_sim",true)==null&&
+    SurfaceShortLabel.SourceHint("魔石","jpn+eng",false)==null&&
+    SurfaceShortLabel.SourceHint("魔石","eng",true)==null,"Short Han source hint is scoped to optical OCR profile");
 var silence=Audio(SurfaceWire.Silence,1,2,1,960);
 byte[] packet=SurfaceWire.EncodeAudio(silence);
 Check(packet.Length==36&&SurfaceWire.DecodeAudio(packet).Frames==960,"Silence must be compact");

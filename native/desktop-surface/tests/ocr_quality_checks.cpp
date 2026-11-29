@@ -22,6 +22,10 @@ int main(){
         translationCandidate(L"805 / 6414",99,true,.99f)||!plausibleOcr(L"千年物語",38,400,320,.85f))return 12;
     if(canonicalOcrText(L" 冒 険 家  エリオット ")!=L"冒険家エリオット"||
        canonicalOcrText(L" A  normal word ")!=L"A normal word")return 13;
+    if(!compactTextRegion(48,26,.75f)||compactTextRegion(500,20,.99f)||
+        !plausibleOcr(L"魔石",40,48,26,.65f)||!translationCandidate(L"魔石",40,true,.65f)||
+        translationCandidate(L"魔石",30,true,.65f)||translationCandidate(L"魔石",40,true,.50f)||
+        translationCandidate(L"12",99,true,.99f)||translationCandidate(L"X",99,true,.99f))return 14;
     constexpr int w=96,h=32;
     std::vector<uint8_t> pixels(w*h,32);
     for(int y=6;y<26;++y)for(int x=12;x<84;++x)
