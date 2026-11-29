@@ -513,7 +513,7 @@ struct OcrLane::Impl {
     std::vector<TrackedLine> tracked;
     unsigned carried=0;
 
-    explicit Impl(bool dynamic):live(dynamic) {
+    explicit Impl(bool dynamic,bool diagnostics):live(dynamic),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
         if(!live)recognizer=std::make_unique<RecognitionEngine>();
         try{
             if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
@@ -647,7 +647,7 @@ struct OcrLane::Impl {
     // invalidates outstanding work even when Windows reuses an HWND.
     struct Candidate {SurfaceText row;TrackingPattern pattern;};
     struct Job {
-        HWND source{};uint64_t epoch{},hash{};
+        HWND source{};uint64_t epoch{},hash{},serial{};
         std::shared_ptr<const Pixels> pixels;
         std::vector<RECT> masks;
         roots::surface::DetectorImage image;
@@ -667,6 +667,15 @@ struct OcrLane::Impl {
     bool stopping=false;
     std::thread worker;
     uint64_t captureEpoch=0,nextTrack=0;
+    std::shared_ptr<roots::surface::DebugFeed> debug;
+    using DebugPhase=roots::surface::DebugPhase;
+    using DebugSnapshot=roots::surface::DebugSnapshot;
+    static std::wstring reasonName(roots::surface::DiscoveryReason reason){
+        auto s=roots::surface::discoveryReason(reason);return std::wstring(s,s+std::strlen(s));
+    }
+    template<class F> void debugJob(Job const& job,F&& fn){
+        if(debug)debug->change(job.epoch,std::forward<F>(fn));
+    }
     std::shared_ptr<const Pixels> dynamicPixels;
     SoftwareBitmap dynamicColor{nullptr};
     RECT dynamicDesktop{};
@@ -687,6 +696,7 @@ struct OcrLane::Impl {
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
         dynamicHash=0;activity={};currentStructure={};gpuStructure=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.reset();
+        if(debug)debug->reset(captureEpoch);
     }
     void discoveryLoop(){
         const auto hr=RoInitialize(RO_INIT_MULTITHREADED);
@@ -740,8 +750,18 @@ struct OcrLane::Impl {
                     workerWake.wait(lock,[&]{return stopping||pending.has_value();});
                     if(stopping)break;
                     job=std::move(*pending);pending.reset();
+                    debugJob(job,[&](DebugSnapshot& d){d.active=job.serial;d.queued=0;d.phase=DebugPhase::idle;
+                        d.reason=reasonName(job.reason);d.crops=d.total=d.lines=0;});
                 }
                 if(lastEpoch!=job.epoch){recognition.lastDetail={};recognition.detailRegion=0;lastFullRecovery={};lastEpoch=job.epoch;}
+                // Every exit, including a stale job or failed backend,
+                // releases the actual active-job indicator.
+                struct Finish {
+                    Impl* self;Job const& job;bool failed=false;
+                    ~Finish(){self->debugJob(job,[&](DebugSnapshot& d){
+                        if(d.active==job.serial){d.active=0;d.phase=failed?DebugPhase::failed:DebugPhase::idle;}
+                    });}
+                } finish{this,job};
                 try{
                     std::vector<SurfaceText> rows;
                     auto publish=[&]{
@@ -754,13 +774,34 @@ struct OcrLane::Impl {
                             result.candidates.push_back({row,pattern});
                         }
                         std::lock_guard lock(workerGate);
-                        if(!stopping&&job.epoch==captureEpoch)completed=std::move(result);
+                        if(!stopping&&job.epoch==captureEpoch){completed=std::move(result);
+                            debugJob(job,[&](DebugSnapshot& d){d.lines=static_cast<unsigned>(rows.size());});}
                     };
                     auto started=TrackClock::now();
                     if(!isCurrent(job))continue;
                     std::vector<roots::surface::DetectedRegion> regions;
-                    bool detected=detector.available()&&detector.detect(job.image,regions);
+                    const bool available=detector.available();
+                    debugJob(job,[&](DebugSnapshot& d){
+                        d.phase=available?DebugPhase::detecting:DebugPhase::fullOcr;
+                        d.backend=available?L"PP-OCRv6 Medium":L"Full OCR fallback";
+                    });
+                    auto detectStarted=TrackClock::now();
+                    bool detected=available&&detector.detect(job.image,regions);
                     if(!isCurrent(job))continue;
+                    if(detected){
+                        // Replace all last-detected boxes together, including
+                        // an empty result. Retain them during the next run.
+                        debugJob(job,[&](DebugSnapshot& d){
+                            d.result=job.serial;d.resultTick=GetTickCount64();d.fallback=false;d.found.clear();
+                            d.detectorMs=static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(TrackClock::now()-detectStarted).count());
+                            for(auto const& candidate:regions){
+                                RECT r=winRect(candidate.bounds);
+                                if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))
+                                    d.found.push_back({r,static_cast<uint64_t>(d.found.size()+1)});
+                            }
+                            d.total=static_cast<unsigned>(d.found.size());d.phase=DebugPhase::recognizing;
+                        });
+                    }
                     unsigned attempted=0,skipped=0,failed=0;
                     auto lastPublish=started;
                     size_t published=0;
@@ -777,8 +818,9 @@ struct OcrLane::Impl {
                                    auto area=[](RECT const& q){return double(q.right-q.left)*(q.bottom-q.top);};
                                    double i=area(intersection);
                                    return i/(area(r)+area(old)-i)>=.55;
-                               })){++skipped;continue;}
+                               })){++skipped;debugJob(job,[&](DebugSnapshot& d){d.crops=attempted+skipped;});continue;}
                             ++attempted;
+                            debugJob(job,[&](DebugSnapshot& d){d.crops=attempted+skipped;});
                             if(!recognizeCrop(job,r,rows))++failed;
                             // Stream useful rows; later crops may still be running.
                             if(rows.size()>published&&TrackClock::now()-lastPublish>=std::chrono::milliseconds(80)){
@@ -797,9 +839,17 @@ struct OcrLane::Impl {
                     bool recovery=job.reason==roots::surface::DiscoveryReason::recovery&&
                         (lastFullRecovery==TrackClock::time_point{}||TrackClock::now()-lastFullRecovery>=std::chrono::seconds(12));
                     if(isCurrent(job)&&(!detected||regions.empty()||(attempted>0&&rows.empty()&&skipped==0)||recovery)){
+                        debugJob(job,[&](DebugSnapshot& d){d.phase=DebugPhase::fullOcr;});
                         std::vector<SurfaceText> extra;
                         if(recognition.scan(job.source,*job.pixels,extra,job.masks,false).any){
                             if(!isCurrent(job))continue;
+                            // Only replace the detector snapshot with OCR
+                            // geometry if neural detection itself was unavailable.
+                            if(!detected)debugJob(job,[&](DebugSnapshot& d){
+                                d.result=job.serial;d.resultTick=GetTickCount64();d.fallback=true;d.found.clear();d.detectorMs=0;
+                                for(auto const& row:extra)d.found.push_back({row.bounds,static_cast<uint64_t>(d.found.size()+1)});
+                                d.total=static_cast<unsigned>(d.found.size());
+                            });
                             for(auto& row:extra)recognition.mergeLine(rows,std::move(row),false,job.masks);
                             publish();lastFullRecovery=TrackClock::now();
                             if(TrackClock::now()-started<std::chrono::milliseconds(1800)){
@@ -807,9 +857,9 @@ struct OcrLane::Impl {
                                 recognition.recoverDetail(*job.pixels,rows,job.masks);
                                 if(rows.size()!=count&&isCurrent(job))publish();
                             }
-                        }
+                        }else if(!detected&&isCurrent(job))finish.failed=true;
                     }
-                }catch(...){std::cerr<<"Surface: discovery pass failed\n";}
+                }catch(...){finish.failed=true;std::cerr<<"Surface: discovery pass failed\n";}
             }
         }catch(...){std::cerr<<"Surface: discovery worker unavailable\n";}
         RoUninitialize();
@@ -818,16 +868,22 @@ struct OcrLane::Impl {
         if(!dynamicPixels||!worker.joinable()||!currentStructure.width)return;
         const auto tick=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
         const auto reason=activity.observe(currentStructure,tick,lost);
+        if(debug)debug->change(captureEpoch,[&](DebugSnapshot& d){
+            d.gpu=gpuStructure;d.settling=activity.isSettling();d.motion=activity.changedCells();d.stableMs=activity.settledFor(tick);
+        });
         if(reason==roots::surface::DiscoveryReason::none)return;
         // Read the already redacted capture texture only when a detection
         // pass is due. The recognition job holds a matching immutable gray frame.
-        Job job;job.source=hwnd;job.epoch=captureEpoch;job.hash=dynamicHash;
+        Job job;job.source=hwnd;job.epoch=captureEpoch;job.hash=dynamicHash;job.serial=discoveryQueued+1;
         job.pixels=dynamicPixels;job.masks=dynamicMasks;job.reason=reason;
         try{job.image=detectorImage(dynamicColor);}catch(...){}
         for(auto const& t:tracks)if(t.visible)job.known.push_back(t.row.bounds);
         {
             std::lock_guard lock(workerGate);
             if(stopping)return;
+            if(debug)debug->change(captureEpoch,[&](DebugSnapshot& d){
+                d.queued=job.serial;d.queuedReason=reasonName(reason);d.settling=false;
+            });
             pending=std::move(job);
         }
         activity.markSubmitted(currentStructure,tick,reason);
@@ -1187,10 +1243,12 @@ struct OcrLane::Impl {
         return true;
     }
 };
-OcrLane::OcrLane(bool dynamic):impl(std::make_unique<Impl>(dynamic)){}
+OcrLane::OcrLane(bool dynamic,bool debug):impl(std::make_unique<Impl>(dynamic,debug)){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}
+std::shared_ptr<roots::surface::DebugFeed> OcrLane::debugFeed()const noexcept{return impl->debug;}
+uint64_t OcrLane::debugEpoch()const noexcept{return impl->captureEpoch;}
 bool OcrLane::read(HWND window,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic){
     try{return impl->read(window,output,desktopBounds,masks,semantic);}
     catch(...){impl->reset();impl->state="capture-or-ocr-error";output.clear();desktopBounds={};return false;}

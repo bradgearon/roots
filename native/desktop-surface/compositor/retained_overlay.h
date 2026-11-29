@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "surface_debug.h"
 
 struct OverlayElement {
     uint64_t id{};
@@ -24,6 +25,12 @@ struct OverlayScene {
     DWORD pid{};
     RECT sourceBounds{};
     std::vector<OverlayElement> elements;
+    bool debug=false;
+    uint64_t debugEpoch{};
+    RECT captureBounds{};
+    std::shared_ptr<roots::surface::DebugFeed> feed;
+    std::vector<roots::surface::DebugBox> tracks; // desktop bounds; all visible recognized tracks
+    std::wstring captureStatus;
 };
 
 // A mailbox, not a queue of paint commands. Capture owns source identity;

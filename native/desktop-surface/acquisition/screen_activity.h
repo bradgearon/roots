@@ -58,14 +58,18 @@ class SceneActivity {
     ScreenStructure previous{},submitted{};
     uint64_t since{},stableSince{},lastSubmit{},lastRecovery{};
     bool initialized=false,waiting=false,submittedOnce=false;
+    unsigned motionCells{};
 public:
     static constexpr uint64_t settleMs=180,deadlineMs=900,recoveryMs=4000,minIntervalMs=300;
+    bool isSettling()const noexcept{return waiting;}
+    unsigned changedCells()const noexcept{return motionCells;}
+    unsigned settledFor(uint64_t now)const noexcept{return waiting?unsigned(std::min(settleMs,now-stableSince)):0;}
     DiscoveryReason observe(ScreenStructure const& s,uint64_t now,bool lost=false){
         if(!s.width)return DiscoveryReason::none;
         if(!initialized){
             initialized=true;waiting=true;since=stableSince=now;previous=s;return DiscoveryReason::none;
         }
-        auto motion=compareScreen(previous,s);previous=s;
+        auto motion=compareScreen(previous,s);previous=s;motionCells=motion.changed;
         auto change=compareScreen(submitted,s);
         bool moving=motion.changed>=4||motion.strong>=1||motion.structural>=2;
         bool significant=!submittedOnce||lost||change.changed>=4||change.strong>=1||change.structural>=2;

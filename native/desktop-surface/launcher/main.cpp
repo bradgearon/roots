@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cwctype>
 #include <cwchar>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -128,7 +129,7 @@ static bool ownDiagnosticText(const std::wstring& value){
     return s.starts_with(L"surface: overlay ")||s.starts_with(L"surface translation:")||
         s.starts_with(L"surface: process ")||s.starts_with(L"surface: tesseract ")||
         s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||s.starts_with(L"surface: tracking ")||s.starts_with(L"surface: discovery ")||s.starts_with(L"surface: detector ")||s.starts_with(L"surface: activity ")||
-        s.starts_with(L"roots overlay ok")||
+        s.starts_with(L"roots overlay ok")||s.starts_with(L"roots debug |")||
         s.find(L"activity intervals committed.")!=std::wstring::npos;
 }
 static std::wstring exactTextKey(const std::wstring& value){
@@ -486,7 +487,7 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
 }
 int wmain(int argc,wchar_t** argv) {
     std::set<std::wstring> excluded;
-    bool present=false,softwareOverlay=false,overlayProbe=false;
+    bool present=false,softwareOverlay=false,overlayProbe=false,overlayDebug=false;
     std::string initialExperience="-";
 #ifdef ROOTS_SURFACE_OCR
     bool useOcr=true;
@@ -502,6 +503,7 @@ int wmain(int argc,wchar_t** argv) {
         else if(a==L"--present")present=true;
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
         else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}
+        else if(a==L"--overlay-debug"||a==L"--debug"){present=true;overlayDebug=true;}
         else if(a==L"--ocr")useOcr=true;
         else if(a==L"--no-ocr")useOcr=false;
         else if(a==L"--exclude" && i+1<argc){
@@ -534,7 +536,7 @@ int wmain(int argc,wchar_t** argv) {
     if(SUCCEEDED(automation.As(&automation2))){automation2->put_ConnectionTimeout(1500);automation2->put_TransactionTimeout(1500);}
 #ifdef ROOTS_SURFACE_OCR
     std::unique_ptr<OcrLane> ocr;
-    if(useOcr){try{ocr=std::make_unique<OcrLane>(present);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
+    if(useOcr){try{ocr=std::make_unique<OcrLane>(present,overlayDebug);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
 #else
     if(useOcr)return 4;
 #endif
@@ -559,9 +561,19 @@ int wmain(int argc,wchar_t** argv) {
         overlay->clear();
         if(!lastElements.empty()){lastElements.clear();std::cout<<"@begin\t0\t0\t0\n@end\n"<<std::flush;}
     };
-    auto publishPresentation=[&](Target const& targetWindow,RECT windowBounds,std::vector<SurfaceText> const& rows){
+    auto publishPresentation=[&](Target const& targetWindow,RECT windowBounds,std::vector<SurfaceText> const& rows,
+            RECT captureBounds={},std::vector<SurfaceText> const* optical=nullptr,const char* captureStatus=""){
         if(!overlay)return;
         OverlayScene scene{targetWindow.hwnd,targetWindow.pid,windowBounds,{}};
+        if(overlayDebug){
+            scene.debug=true;scene.captureBounds=captureBounds;
+            scene.captureStatus=std::wstring(captureStatus,captureStatus+std::strlen(captureStatus));
+#ifdef ROOTS_SURFACE_OCR
+            if(ocr){scene.feed=ocr->debugFeed();scene.debugEpoch=ocr->debugEpoch();}
+#endif
+            if(optical)for(auto const& row:*optical)if(row.trackingId){RECT b=row.bounds;OffsetRect(&b,captureBounds.left,captureBounds.top);
+                scene.tracks.push_back({b,row.trackingId*2-1});}
+        }
         std::unordered_set<uint64_t> reused;
         for(auto const& row:rows){
             if(scene.elements.size()>=256||!row.style.valid||ownDiagnosticText(row.text)||
@@ -764,7 +776,12 @@ int wmain(int argc,wchar_t** argv) {
                         RECT overlap{};return IntersectRect(&overlap,&r.bounds,&row.bounds)!=FALSE;
                     }))renderRows.push_back(row);
                 }
-                publishPresentation(current,sourceBounds,renderRows);
+                publishPresentation(current,sourceBounds,renderRows,captureDesktop,&optical,opticalState);
+            }else if(overlayDebug&&scan.maskReady&&!scan.ownView&&target(excluded)==current&&
+                GetWindowRect(current.hwnd,&sourceBounds)&&EqualRect(&sourceBounds,&scan.inspectedBounds)){
+                // Display actual capture status while waiting for a readable
+                // frame. No stale detection coordinates are projected here.
+                publishPresentation(current,sourceBounds,{}, {},nullptr,opticalState);
             }else if(std::string(opticalState)!="waiting-for-fresh-frame"){
                 clearPresentation();
                 // Explicit probe needs no captured text. Keep it tied to the

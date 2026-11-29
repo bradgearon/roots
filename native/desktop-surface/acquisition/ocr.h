@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "surface_style.h"
+#include "../compositor/surface_debug.h"
 
 struct SurfaceText {
     std::wstring text;
@@ -20,7 +21,7 @@ struct SurfaceText {
 };
 class OcrLane {
 public:
-    explicit OcrLane(bool dynamic=false);
+    explicit OcrLane(bool dynamic=false,bool debug=false);
     ~OcrLane();
     OcrLane(const OcrLane&) = delete;
     OcrLane& operator=(const OcrLane&) = delete;
@@ -32,6 +33,8 @@ public:
               const std::vector<RECT>& masks, std::vector<SurfaceText>* semantic=nullptr);
     // Stable diagnostics; contains no captured pixels or text.
     const char* status() const noexcept;
+    std::shared_ptr<roots::surface::DebugFeed> debugFeed() const noexcept;
+    uint64_t debugEpoch() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

@@ -63,7 +63,7 @@ try
     }
     if (args[0] != "--capture" || Console.IsInputRedirected || Console.IsOutputRedirected) return Usage();
     var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    bool noOcr = false, diagnostics = false, softwareOverlay = false, overlayProbe = false;
+    bool noOcr = false, diagnostics = false, softwareOverlay = false, overlayProbe = false, overlayDebug = false;
     string? targetLanguage=null, ocrLanguage=null;
     for (int i = 1; i < args.Length; i++)
     {
@@ -72,6 +72,7 @@ try
         else if (args[i] == "--ocr-lang" && i+1<args.Length && args[i+1].ToLowerInvariant() is ("ja" or "en"))
             ocrLanguage=args[++i].ToLowerInvariant();
         else if (args[i] == "--overlay-probe") overlayProbe=true;
+        else if (args[i] is "--overlay-debug" or "--debug") {overlayDebug=true;diagnostics=true;}
         else if (args[i] == "--software-overlay") softwareOverlay=true;
         else if (args[i] == "--diagnostics") diagnostics = true;
         else if (args[i] == "--no-ocr") noOcr = true;
@@ -80,7 +81,7 @@ try
             excluded.Add(args[++i]);
         else return Usage();
     }
-    if (excluded.Count > 64 || (targetLanguage!=null&&noOcr) || ((softwareOverlay||overlayProbe)&&targetLanguage==null)) return Usage();
+    if (excluded.Count > 64 || (targetLanguage!=null&&noOcr) || ((softwareOverlay||overlayProbe||overlayDebug)&&targetLanguage==null)) return Usage();
     string? ocrProfile=ocrLanguage==null?Environment.GetEnvironmentVariable("ROOTS_OCR_LANG"):ocrLanguage=="ja"?"jpn+eng":"eng";
     if(string.IsNullOrWhiteSpace(ocrProfile)&&targetLanguage!=null)ocrProfile="jpn+eng";
     Console.WriteLine("Roots follows eligible foreground windows automatically. Experience recording is independent of live translation.");
@@ -108,6 +109,7 @@ try
     if(targetLanguage!=null)Console.WriteLine("Live visual replacement: "+targetLanguage+" (requires local Roots host on 8224).");
     if(!string.IsNullOrWhiteSpace(ocrProfile))Console.WriteLine("Roots OCR source profile: "+ocrProfile+" (not the translation target).");
     if(overlayProbe)Console.WriteLine("Roots overlay probe enabled: a small marker tests display independently of translation.");
+    if(overlayDebug)Console.WriteLine("Roots debug overlay: retained detector boxes, live elements and discovery status.");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
     var backupTask=Task.Run(()=>MaintainBackups(database,cancellation.Token));
@@ -143,6 +145,7 @@ try
             if(targetLanguage!=null)start.ArgumentList.Add(softwareOverlay?"--software-overlay":"--present");
             if(!string.IsNullOrWhiteSpace(ocrProfile))start.Environment["ROOTS_OCR_LANG"]=ocrProfile;
             if(overlayProbe)start.ArgumentList.Add("--overlay-probe");
+            if(overlayDebug)start.ArgumentList.Add("--overlay-debug");
             foreach(var name in excluded){start.ArgumentList.Add("--exclude");start.ArgumentList.Add(name);}
             Process? child=null;
             Task? monitor=null;
@@ -321,7 +324,7 @@ static async Task MaintainBackups(string database,CancellationToken ct)
 static string SafeConsole(string s) => string.Concat(s.Select(c => char.IsControl(c) ? ' ' : c));
 static int Usage()
 {
-    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe]] [--exclude app.exe]]");
+    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
     Console.WriteLine("launch-surface.cmd --status");
     Console.WriteLine("launch-surface.cmd --pause");
     Console.WriteLine("launch-surface.cmd --resume");
@@ -373,6 +376,11 @@ internal sealed record SurfaceObservation(string Kind, ulong Session, uint Pid, 
             text.StartsWith("Surface: Tesseract ",StringComparison.OrdinalIgnoreCase)||
             text.StartsWith("Surface: Windows OCR ",StringComparison.OrdinalIgnoreCase)||
             text.StartsWith("Surface: OCR backend ",StringComparison.OrdinalIgnoreCase)||
+            text.StartsWith("Surface: tracking ",StringComparison.OrdinalIgnoreCase)||
+            text.StartsWith("Surface: detector ",StringComparison.OrdinalIgnoreCase)||
+            text.StartsWith("Surface: activity ",StringComparison.OrdinalIgnoreCase)||
+            text.StartsWith("Surface: discovery ",StringComparison.OrdinalIgnoreCase)||
+            text.StartsWith("Roots debug |",StringComparison.OrdinalIgnoreCase)||
             text.StartsWith("Surface: no OCR engine",StringComparison.OrdinalIgnoreCase)||
             text.Contains("events accepted into private Tree",StringComparison.OrdinalIgnoreCase)||
             text.Contains("activity intervals committed.",StringComparison.OrdinalIgnoreCase)||

@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -42,7 +43,7 @@ bool sourceValid(OverlayScene const& s){
 }
 struct DrawReport {
     unsigned translated{},drawn{},layoutRejected{},geometryRejected{};
-    bool probe=false,alpha=false,presented=false;
+    bool probe=false,debug=false,alpha=false,presented=false;
     const char* failure="none";
     unsigned long error{};
 };
@@ -169,10 +170,102 @@ public:
             SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(fonts.GetAddressOf())));
     }
+    void debugDraw(OverlayScene const& scene,roots::surface::DebugSnapshot const& d,
+            std::unordered_map<uint64_t,std::wstring> const& translations,
+            std::unordered_set<uint64_t> const& painted,DrawReport& report){
+        const RECT r=scene.sourceBounds;const float w=float(r.right-r.left),h=float(r.bottom-r.top);
+        if(w<8||h<8)return;
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if(FAILED(canvas->CreateSolidColorBrush(D2D1::ColorF(0xffffff),&brush)))return;
+        ComPtr<IDWriteTextFormat> format;
+        if(FAILED(fonts->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,12.f,L"en-us",&format)))return;
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        auto color=[&](uint32_t argb){brush->SetColor(rgba(argb));};
+        auto label=[&](std::wstring const& text,float x,float y,float maxWidth,uint32_t argb){
+            if(maxWidth<=0||y>=h)return;
+            color(argb);
+            canvas->DrawText(text.c_str(),static_cast<UINT32>(text.size()),format.Get(),
+                D2D1::RectF(x,y,std::min(w,x+maxWidth),std::min(h,y+18.f)),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        };
+        auto outline=[&](RECT bounds,uint32_t argb,std::wstring const& text,bool detection){
+            RECT clip{};
+            if(!IntersectRect(&clip,&bounds,&r))return;
+            D2D1_RECT_F b=D2D1::RectF(float(clip.left-r.left),float(clip.top-r.top),float(clip.right-r.left),float(clip.bottom-r.top));
+            // Keep detector brackets slightly outside the live element
+            // outline so coincident geometry is still distinguishable.
+            if(detection){b.left=std::max(0.f,b.left-3);b.top=std::max(0.f,b.top-3);
+                b.right=std::min(w,b.right+3);b.bottom=std::min(h,b.bottom+3);}
+            // Thin outlines leave source pixels and replacement text readable.
+            color(0xe0182028);canvas->DrawRectangle(b,brush.Get(),3.f);
+            color(argb);
+            if(detection){
+                // Corner brackets for the retained detector snapshot. The
+                // continuous outline belongs to current tracked/rendered text.
+                float dx=std::min(9.f,(b.right-b.left)/2),dy=std::min(9.f,(b.bottom-b.top)/2);
+                for(float x:{b.left,b.right})for(float y:{b.top,b.bottom}){
+                    canvas->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x==b.left?x+dx:x-dx,y),brush.Get(),2.f);
+                    canvas->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x,y==b.top?y+dy:y-dy),brush.Get(),2.f);
+                }
+            }else canvas->DrawRectangle(b,brush.Get(),1.4f);
+            float y=b.top>=15?b.top-15:b.top;
+            float x=std::max(0.f,b.left);
+            float tw=std::min(w-x,std::max(28.f,float(text.size())*7.f+6.f));
+            color(0xe0182028);canvas->FillRectangle(D2D1::RectF(x,y,x+tw,std::min(h,y+15.f)),brush.Get());
+            label(text,x+2,y,tw-2,argb);
+        };
+        constexpr uint32_t cyan=0xff4ed9ff,amber=0xffffc65b,green=0xff66ee9c,violet=0xffcc9aff,gray=0xffa6b3c1;
+        if(d.epoch==scene.debugEpoch&&!IsRectEmpty(&scene.captureBounds)){
+            for(auto const& box:d.found){
+                RECT b=box.bounds;OffsetRect(&b,scene.captureBounds.left,scene.captureBounds.top);
+                outline(b,d.fallback?gray:cyan,(d.fallback?L"O":L"D")+std::to_wstring(box.id),true);
+            }
+        }
+        // Use the real render list, not a guess derived from the detector.
+        std::unordered_set<uint64_t> eligible;
+        for(auto const& e:scene.elements){
+            eligible.insert(e.id);
+            bool hasReply=translations.contains(e.id),didDraw=painted.contains(e.id);
+            outline(e.bounds,didDraw?green:hasReply?violet:amber,L"E"+std::to_wstring(e.id),false);
+        }
+        for(auto const& t:scene.tracks)if(!eligible.contains(t.id))
+            outline(t.bounds,violet,L"T"+std::to_wstring(t.id),false);
+        std::wstring phase;
+        using roots::surface::DebugPhase;
+        switch(d.phase){
+            case DebugPhase::detecting:phase=L"DETECTING";break;
+            case DebugPhase::recognizing:phase=L"RECOGNIZING "+std::to_wstring(d.crops)+L"/"+std::to_wstring(d.total);break;
+            case DebugPhase::fullOcr:phase=L"FULL OCR / RECOVERY";break;
+            case DebugPhase::failed:phase=L"DISCOVERY FAILED";break;
+            default:phase=d.queued?L"QUEUED":d.settling?L"SETTLING":d.result?L"TRACKING":L"WAITING FOR FRAME";break;
+        }
+        uint32_t status=d.phase==DebugPhase::failed?0xffff7777:d.phase==DebugPhase::detecting?cyan:
+            (d.active||d.queued||d.settling)?amber:green;
+        std::wstring first=L"Roots debug | "+phase;
+        if(d.active)first+=L" #"+std::to_wstring(d.active);
+        if(d.result&&GetTickCount64()-d.resultTick<600){first+=L" | BOXES UPDATED";if(d.phase!=DebugPhase::failed)status=cyan;}
+        if(d.queued)first+=L" | queued #"+std::to_wstring(d.queued);
+        std::wstring second=L"Last boxes #"+std::to_wstring(d.result)+L": "+std::to_wstring(d.found.size())+
+            (d.fallback?L" OCR":L" detector")+L" | "+std::to_wstring(d.detectorMs)+L" ms | live "+std::to_wstring(scene.elements.size())+
+            L" | drawn "+std::to_wstring(report.drawn);
+        std::wstring third=(d.gpu?L"GPU activity ":L"CPU activity ")+std::to_wstring(d.motion)+L"/576";
+        if(d.settling)third+=L" | stable "+std::to_wstring(d.stableMs)+L"/180 ms";
+        if(d.queued&&!d.queuedReason.empty())third+=L" | "+d.queuedReason;
+        else if(!d.reason.empty())third+=L" | "+d.reason;
+        if(!scene.captureStatus.empty())third+=L" | "+scene.captureStatus;
+        const float panel=std::min(640.f,w-4),ph=std::min(h-2,76.f);
+        color(0xe0182028);canvas->FillRectangle(D2D1::RectF(2,2,2+panel,2+ph),brush.Get());
+        color(status);canvas->FillRectangle(D2D1::RectF(2,2,5,2+ph),brush.Get());
+        label(first,9,4,panel-10,status);
+        label(second,9,21,panel-10,0xffeef5fa);
+        label(third,9,38,panel-10,gray);
+        label(L"D cyan: last detect   O gray: fallback   E amber: no reply   green: drawn   violet: not drawn",9,55,panel-10,0xffeef5fa);
+        report.debug=true;
+    }
     // Return false for a device/presentation failure, true for a successfully
     // committed transparent or populated frame.
     bool draw(HWND window,OverlayScene const& scene,std::unordered_map<uint64_t,std::wstring> const& translations,
-              bool probe,DrawReport& report){
+              bool probe,roots::surface::DebugSnapshot const& debug,DrawReport& report){
         report={};
         auto fail=[&](const char* stage,unsigned long error=0){
             report.failure=stage;report.error=error;return false;
@@ -184,6 +277,7 @@ public:
             if(std::none_of(scene.elements.begin(),scene.elements.end(),[&](auto const& e){return e.id==it->first;}))
                 it=layouts.erase(it);else ++it;
         }
+        std::unordered_set<uint64_t> painted;
         canvas->BeginDraw();canvas->Clear(D2D1::ColorF(0,0.f));
         for(auto const& e:scene.elements){
             auto found=translations.find(e.id);if(found==translations.end()||found->second.empty())continue;
@@ -202,8 +296,10 @@ public:
             canvas->DrawTextLayout(D2D1::Point2F(box.left+text->offsetX,box.top+text->offsetY),
                 text->layout.Get(),fg.Get(),D2D1_DRAW_TEXT_OPTIONS_NONE);
             canvas->PopAxisAlignedClip();++report.drawn;
+            if(scene.debug)painted.insert(e.id);
         }
-        if(probe&&w>=80&&h>=30){
+        if(scene.debug)debugDraw(scene,debug,translations,painted,report);
+        if(probe&&!scene.debug&&w>=80&&h>=30){
             ComPtr<ID2D1SolidColorBrush> brush;
             if(SUCCEEDED(canvas->CreateSolidColorBrush(D2D1::ColorF(0.05f,0.8f,0.35f,1.f),&brush))){
                 const auto rect=D2D1::RectF(8.f,8.f,std::min(170.f,float(w)-8.f),28.f);
@@ -221,7 +317,7 @@ public:
         }
         HRESULT ended=canvas->EndDraw();
         if(FAILED(ended))return fail("end-draw",static_cast<unsigned long>(ended));
-        if(!report.drawn&&!report.probe)return true;
+        if(!report.drawn&&!report.probe&&!report.debug)return true;
         immediate->CopyResource(staging.Get(),texture.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         HRESULT mappedResult=immediate->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped);
@@ -279,6 +375,9 @@ struct RetainedOverlay::Impl {
         }
         std::cerr<<"Surface: overlay renderer "<<(warp?"WARP software":"Direct2D hardware")<<"\n";
         uint64_t rendered=0,rejectedObservation=0,frames=0;
+        roots::surface::DebugSnapshot debug;
+        std::shared_ptr<roots::surface::DebugFeed> priorFeed;
+        uint64_t priorEpoch=0;
         bool visible=false;
         auto lastReport=Clock::time_point{},lastRaise=Clock::time_point{};
         DWORD reportedPid=0;
@@ -307,14 +406,25 @@ struct RetainedOverlay::Impl {
                 std::lock_guard lock(mutex);if(stopping)break;
                 version=revision;seen=observation;latest=refreshed;
                 next.source=scene.source;next.pid=scene.pid;next.sourceBounds=scene.sourceBounds;
-                if(version!=rendered){next.elements=scene.elements;text=translations;}
+                next.debug=scene.debug;next.feed=scene.feed;next.debugEpoch=scene.debugEpoch;
+                if(version!=rendered){next=scene;text=translations;}
             }
             bool valid=seen!=rejectedObservation&&sourceValid(next)&&Clock::now()-latest<std::chrono::seconds(8);
             if(!valid){
                 if(visible){ShowWindow(window,SW_HIDE);visible=false;report(next.pid,{},"hidden-source-invalid-or-expired");}
                 rejectedObservation=seen;rendered=0;continue;
             }
-            if(version==rendered){
+            bool debugChanged=false;
+            if(next.feed!=priorFeed||next.debugEpoch!=priorEpoch){debug={};priorFeed=next.feed;priorEpoch=next.debugEpoch;debugChanged=true;}
+            if(next.debug&&next.feed)debugChanged=next.feed->readIfChanged(next.debugEpoch,debug.revision,debug)||debugChanged;
+            if(debugChanged&&version==rendered){
+                std::lock_guard lock(mutex);
+                // The worker mailbox may advance even while the acquisition
+                // loop is blocked in UIA. Use the latest matching scene.
+                if(scene.source!=next.source||scene.debugEpoch!=next.debugEpoch||scene.feed!=next.feed)continue;
+                next=scene;text=translations;version=revision;
+            }
+            if(version==rendered&&!debugChanged){
                 if(visible&&Clock::now()-lastRaise>=std::chrono::milliseconds(250)){
                     lastRaise=Clock::now();
                     if((!IsWindowVisible(window)||!aboveSource(window,next.source))&&!showAbove(window,next.source)){
@@ -324,12 +434,12 @@ struct RetainedOverlay::Impl {
                 }
                 continue;
             }
-            if(text.empty()&&!probe){
+            if(text.empty()&&!probe&&!next.debug){
                 if(visible)ShowWindow(window,SW_HIDE);
                 visible=false;rendered=version;report(next.pid,{},"awaiting-translations");continue;
             }
             DrawReport d;
-            if(!graphics.draw(window,next,text,probe,d)){
+            if(!graphics.draw(window,next,text,probe,debug,d)){
                 ShowWindow(window,SW_HIDE);visible=false;rendered=0;
                 report(next.pid,d,d.failure);
                 if(!warp){warp=true;if(graphics.init(true))continue;}
@@ -344,7 +454,7 @@ struct RetainedOverlay::Impl {
                 if(visible){++frames;report(next.pid,d,"presented");}
             }else{
                 if(visible)ShowWindow(window,SW_HIDE);visible=false;
-                report(next.pid,d,d.drawn||d.probe?d.failure:"no-fitting-glyphs");
+                report(next.pid,d,d.drawn||d.probe||d.debug?d.failure:"no-fitting-glyphs");
             }
             rendered=version;
         }
@@ -356,7 +466,9 @@ RetainedOverlay::~RetainedOverlay()=default;
 void RetainedOverlay::publish(OverlayScene next){
     std::lock_guard lock(impl->mutex);
     bool same=next.source==impl->scene.source&&next.pid==impl->scene.pid&&
-        EqualRect(&next.sourceBounds,&impl->scene.sourceBounds)&&next.elements.size()==impl->scene.elements.size();
+        EqualRect(&next.sourceBounds,&impl->scene.sourceBounds)&&next.elements.size()==impl->scene.elements.size()&&
+        next.debug==impl->scene.debug&&next.feed==impl->scene.feed&&next.debugEpoch==impl->scene.debugEpoch&&
+        EqualRect(&next.captureBounds,&impl->scene.captureBounds)&&next.tracks==impl->scene.tracks&&next.captureStatus==impl->scene.captureStatus;
     if(same)for(size_t i=0;i<next.elements.size();++i)
         if(next.elements[i].id!=impl->scene.elements[i].id||!next.elements[i].same(impl->scene.elements[i])){same=false;break;}
     ++impl->observation;impl->refreshed=Clock::now();
