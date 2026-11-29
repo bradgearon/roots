@@ -1,6 +1,6 @@
 # Knowledge execution: Axon desires, engine leases and scientific workflows
 
-Status: design proposal for feature/knowledge-execution; no runtime changes in this commit.
+Status: design proposal for feature/knowledge-execution; no runtime changes. [Astro resource policy](astro-allocation.md) owns budgeting and willingness independently of Axon. See [adaptive context](knowledge-context.md).
 Repository: Roots (Wds.Roots.Host / native Tree Core).
 Consumers: local text, Axon subscriptions, Tendrils, Anaiero (optional client).
 
@@ -8,7 +8,7 @@ Consumers: local text, Axon subscriptions, Tendrils, Anaiero (optional client).
 
 Roots owns knowledge desire, selection, execution and provenance. Anaiero is a client, not a second scheduler. Add a desktop Knowledge Execution service, not another general-purpose agent framework. A request can originate from a manual text box, an explicitly authorized Axon desire, a Tendril, or a local Anaiero request. All converge on the same finite workflow runner, engine registry, model lease manager, work/promise projection and result contract.
 
-The existing Knowledge Wave ranks knowledge; it is not authorization to run inference. Existing Axon topic allocations are signals for scheduling, not executable instructions. No change to model weights or GGUF knowledge encoding is required.
+The existing Knowledge Wave ranks knowledge; it is not authorization to run inference. Astro resolves owner-local willingness, budgets, resource grants and environment observations; Axon expresses intent without a resource allowance. Existing Axon topic allocations are signals for scheduling, not executable instructions. No change to model weights or GGUF knowledge encoding is required.
 
 Reuse:
 - [Runtime Axon](runtime-axon.md), KnowledgeWave, AxonSubscription: topic allocation, local evidence and authorized published peer retrieval.
@@ -26,6 +26,8 @@ Manual text | Local Axon desire | Tendril | Anaiero client
                   KnowledgeRequestService
                               |
          authorized evidence + NeedPlan / Wave priority
+                              |
+          Astro policy / willingness / resource admission
                               |
          versioned WorkflowTemplate + finite stage graph
                               |
@@ -59,21 +61,20 @@ Add a versioned, local execution policy bound to an Axon subscription ID and lan
   "workflow": "science.research.v1",
   "trigger": {"kind":"manual"},
   "priority": 0.7,
-  "budget": {"maxStages":8,"maxRounds":1,"maxGeneratedTokens":16000,"maxWallSeconds":1800},
   "scope": {"localTree":true,"peerTopics":[],"publicLiterature":false,"repositoryRefs":[]},
   "output": {"retain":"review","publish":false,"modify":false}
 }
 ```
 
-Modes: collect (existing retrieval), research (evidence and hypothesis), design (architecture proposal), modify (authorized patch proposal; application is a separate capability). Trigger: manual first; on-committed-relevant-evidence and explicitly armed timed eligibility later. Do not create a job on every wave tick; coalesce by desire/version/evidence revision and debounce with a scheduled one-shot wakeup. Relevance, novelty, convergence, explicit priority, queue age, resource cost and deadlines determine rank. Explicit manual foreground requests outrank discretionary background work with aging for starvation prevention; do not demote or preempt leased stages. Wave snapshots remain revision-scoped; model-specific element mappings do not imply weight slicing or activation transfer.
+Budget, willingness and allocation are deliberately absent from the desire record. Resolve them via the local [Astro policy and Axon–Astro binding](astro-allocation.md); a strong desire remains unchanged when capacity is exhausted. Modes: collect (existing retrieval), research (evidence and hypothesis), design (architecture proposal), modify (authorized patch proposal; application is a separate capability), validate (assess an existing artifact). Trigger: manual first; on-committed-relevant-evidence and explicitly armed timed eligibility later. Do not create a job on every wave tick; coalesce by desire/version/evidence revision and debounce with a scheduled one-shot wakeup. Relevance, novelty, convergence, explicit priority, queue age, resource cost and deadlines determine rank. Explicit manual foreground requests outrank discretionary background work with aging for starvation prevention; do not demote or preempt leased stages. Wave snapshots remain revision-scoped; model-specific element mappings do not imply weight slicing or activation transfer.
 
-Request identity: requestId, ownerScope, origin, desireId/version, objectiveRef, authorized evidence revision, workflowId/version, resolved profile refs, budget, idempotency key, deadline, permissions snapshot. Revalidate live authority at each stage and result publication. Persist only what the owner approves; manual text defaults to private transient execution and can opt into private durable history. Durable requests require an authorized private Tree fragment (request anchor) or an explicitly reviewed separate request store; no implicit public remembrance or capture. Jobs refer to fragment IDs, never arbitrary remote resources. Retention and publication are distinct.
+Request identity: requestId, ownerScope, origin, desireId/version, objectiveRef, authorized evidence revision, workflowId/version, resolved profile refs, Astro policy/binding revision and grant refs, idempotency key, deadline, permissions snapshot. Revalidate live authority at each stage and result publication. Persist only what the owner approves; manual text defaults to private transient execution and can opt into private durable history. Durable requests require an authorized private Tree fragment (request anchor) or an explicitly reviewed separate request store; no implicit public remembrance or capture. Jobs refer to fragment IDs, never arbitrary remote resources. Retention and publication are distinct.
 
 ## 4. Work and promise composition
 
 Keep one bounded scheduling path for discretionary execution. Durable Work currently keys (fragment sequence, operation, profile), orders by priority/deadline/id, and supports fenced claims, renew, retry, completion, failure and cancellation. It does not yet have dependencies or inference integration. Do not build a second durable stage queue.
 
-V1: one parent Work per durable request, operation=knowledge-execution, profile includes immutable workflow/model/template configuration and request generation. Store a compact checkpoint under the owner with stage input/output refs and stage cursor. Require idempotent checkpoint commit and recovery (if checkpoint + Work completion cannot be atomic, reconcile via stable result IDs before terminal completion). One worker claims parent and advances it stage by stage with lease renewals; only owner time supplies lease timestamps. Release engine at each stage. At stage boundary, yield/requeue when necessary for foreground work; no dependent child claims in V1. On restart, resume at first uncommitted stage; model calls may repeat after a crash but committed artifacts must not. Do not hold a DB transaction across inference.
+V1: one parent Work per durable request, operation=knowledge-execution, profile includes immutable workflow/model/template configuration and request generation. Store a compact checkpoint under the owner with stage input/output refs and stage cursor. Require idempotent checkpoint commit and recovery (if checkpoint + Work completion cannot be atomic, reconcile via stable result IDs before terminal completion). One worker claims parent and advances it stage by stage with lease renewals; only owner time supplies lease timestamps. Acquire Astro resource reservation before engine lease, settle actual usage and release engine and reservation at each stage. At stage boundary, yield/requeue when necessary for foreground work; no dependent child claims in V1. On restart, resume at first uncommitted stage; model calls may repeat after a crash but committed artifacts must not. Do not hold a DB transaction across inference.
 
 State: accepted -> queued -> preparing -> running(stage) -> validating -> review/complete, with waiting-for-engine, waiting-for-evidence, cancelled, failed, expired, needs-review and partial outcomes explicitly represented. Work's existing terminal states remain authoritative; workflow progress/review is a separate projection. A parent terminal record links its result or failure. WorkPromises.Attach(id) semantics to be matched to the actual API; disposing a local waiter does not cancel work. Explicit cancellation/revocation invalidates stage/result authority and fences late completion. Transient requests share the same worker/engine queue and bounded cancellation but do not claim durable restart recovery. Clients subscribe to progress; no busy polling. Bounded retry only for transient infrastructure failures; do not retry model disagreement or fabricated evidence as if an infrastructure failure.
 
@@ -142,10 +143,10 @@ First test:
 | Phase | Implementation | Exit gate |
 | --- | --- | --- |
 | P0 | This design, fixture task and permission boundaries | review |
-| P1 | Desktop execution core, immutable profile/template records, adapter interface, in-memory bounded queue + promises, fixture CLI and unit tests | deterministic text and science run, cancellation, no changes to translation |
-| P2 | ManagedModelProcess-backed pool, loopback adapter, readiness, resource admission/idle eviction, explicit local manifests | cold/warm/switch/release test on existing stack; separately qualify each model |
+| P1 | Desktop execution core, Astro policy/allocator/ledger fixtures, immutable profile/template records, adapter interface, in-memory bounded queue + promises, fixture CLI and unit tests | deterministic text and science run, cancellation, no changes to translation |
+| P2 | ManagedModelProcess-backed pool, loopback adapter, readiness, Astro telemetry/reservations, resource admission/idle eviction, explicit local manifests | cold/warm/switch/release test on existing stack; separately qualify each model |
 | P3 | Scientific evidence adapter (fixture/local first), structured stage templates, Qwen/Quark chain, validator | comparative science run and inspectable provenance |
-| P4 | Durable Work integration and checkpoint/result recovery, event-driven Axon local execution policy | restart resumes without duplicate accepted results; coalesced desire; collect-only peers unchanged |
+| P4 | Durable Work integration and checkpoint/result recovery, event-driven Axon local execution policy and Astro binding/grant reconciliation | restart resumes without duplicate accepted results; coalesced desire; collect-only peers unchanged |
 | P5 | Local text UI, authenticated Anaiero client, review/retention in Tree | same request contract, no unapproved disclosure |
 | P6 | Repo context, architecture and modify proposals, isolated test executor | testable patch/diff and explicit authority; no automatic merge |
 | P7 | Bounded Whirlwind iteration and Honeycomb retention | reviewable evidence-linked new needs, budgets and no cycles |
