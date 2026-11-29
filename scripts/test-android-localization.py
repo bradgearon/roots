@@ -94,6 +94,39 @@ class RoundTrip(unittest.TestCase):
         catalog, _, _ = batch.load_current()
         self.assertEqual(next(x for x in catalog["items"] if x["id"] == "roots_ui_message")["stale_locales"], ["fr"])
 
+    def test_parallel_completion_preserves_ids(self):
+        import threading
+        self.fr.write_text("<resources/>", encoding="utf-8")
+        catalog, resources = self.export()
+        _, _, tasks, _ = batch.read_job(self.job)
+        item = next(x for x in catalog["items"] if x["id"] == "roots_ui_message")
+        other = next(x for x in catalog["items"] if x["id"] == "roots_ui_other")
+        task = tasks[(item["id"], "fr")]
+        second = tasks[(other["id"], "fr")]
+        barrier = threading.Barrier(2, timeout=2)
+        def fake_translate(source, locale):
+            barrier.wait()
+            return {"Hello %1$s": "Bonjour %1$s", "Other": "Autre"}[source]
+        with patch.object(batch, "translate", fake_translate):
+            accepted, failed, code = batch.process_pending(self.job, [(item, task), (other, second)], 2)
+        self.assertEqual((accepted, failed, code), (2, 0, 0))
+        _, _, _, results = batch.read_job(self.job)
+        self.assertEqual({k: r["text"] for k, r in results.items()},
+                         {("roots_ui_message", "fr"): "Bonjour %1$s",
+                          ("roots_ui_other", "fr"): "Autre"})
+
+    def test_no_generation_limit(self):
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = '{"content":"Bonjour %1$s","stop_type":"eos","truncated":false}'
+        with patch.object(batch.OPENER, "open", return_value=response) as request:
+            self.assertEqual(batch.translate("Hello %1$s", "fr"), "Bonjour %1$s")
+        payload = json.loads(request.call_args.args[0].data)
+        self.assertEqual(payload["n_predict"], -1)
+        self.assertNotIn("max_tokens", payload)
+        self.assertTrue(payload["cache_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,18 +10,25 @@ import hashlib
 import importlib.util
 import json
 import os
+import queue
+import threading
+import time
 from pathlib import Path
 import re
 import sys
 from urllib.request import Request, build_opener, ProxyHandler
+from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CATALOG = ROOT / "localization/android/catalog.json"
 DEFAULT_JOB = ROOT / "localization/android/translations.jsonl"
-ENDPOINT = "http://127.0.0.1:8081/v1/completions"
+SERVER = "http://127.0.0.1:8081"
+ENDPOINT = SERVER + "/completion"
 OPENER = build_opener(ProxyHandler({}))
+REQUEST_TIMEOUT = 900
+
 spec = importlib.util.spec_from_file_location("locale_audit", HERE / "check-android-locales.py")
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -265,6 +272,26 @@ def append_result(path, row):
         os.fsync(out.fileno())
 
 
+def server_capacity():
+    """Use llama-server's real slot count instead of oversubscribing the GPU."""
+    for endpoint in ("/props", "/slots"):
+        try:
+            with OPENER.open(SERVER + endpoint, timeout=5) as response:
+                data = json.load(response)
+            if endpoint == "/props":
+                slots = data.get("total_slots")
+                context = data.get("default_generation_settings", {}).get("n_ctx")
+            else:
+                slots = len(data) if isinstance(data, list) else None
+                contexts = [s.get("n_ctx") for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+                context = min((n for n in contexts if isinstance(n, int) and n > 0), default=None)
+            if isinstance(slots, int) and slots > 0:
+                return slots, context if isinstance(context, int) and context > 0 else None
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return None, None
+
+
 def translate(source, locale):
     target = MODEL_CODES.get(locale, locale)
     if "<|plamo:" in source:
@@ -272,15 +299,18 @@ def translate(source, locale):
     prompt = ("<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input"
               "<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>" + source +
               "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>" + target + "<|plamo:msg|>")
-    data = {"model": "plamo-3-translate", "prompt": prompt, "temperature": 0,
-            "max_tokens": 2048, "stream": False, "stop": ["<|plamo:tag|>", "<|plamo:bos|>"]}
+    # Native llama.cpp endpoint: -1 means generate until EOS/stop,
+    # not a hard-coded 2048-token OpenAI completion budget.
+    data = {"prompt": prompt, "n_predict": -1, "temperature": 0,
+            "cache_prompt": True, "stream": False,
+            "stop": ["<|plamo:tag|>", "<|plamo:bos|>"]}
     request = Request(ENDPOINT, data=json.dumps(data).encode("utf-8"),
                       headers={"Content-Type": "application/json"})
-    with OPENER.open(request, timeout=120) as response:
-        choice = json.load(response)["choices"][0]
-    if choice.get("finish_reason") == "length":
-        raise ValueError("Model output truncated")
-    return choice["text"].strip(" \t\r\n")
+    with OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
+        result = json.load(response)
+    if result.get("truncated") or result.get("stop_type") == "limit" or result.get("stopped_limit"):
+        raise ValueError("Model reached its context/generation boundary; use more context per slot")
+    return result["content"].strip(" \t\r\n")
 
 
 def masked_translate(item, locale):
@@ -303,6 +333,98 @@ def masked_translate(item, locale):
     return output
 
 
+def translate_cell(item, task):
+    ident, locale = task["id"], task["locale"]
+    source = item["english"]
+    row = {"type": "result", "id": ident, "locale": locale,
+           "source_sha256": task["source_sha256"], "status": "failed"}
+    if ident in FIXED_IDS:
+        row.update(status="fixed", text=source)
+        return row
+    try:
+        translated = translate(source, locale)
+        issue = validate(item, translated)
+        if issue:
+            try:
+                translated = masked_translate(item, locale)
+                issue = validate(item, translated)
+            except ValueError as error:
+                issue = str(error)
+        if issue == "line breaks changed":
+            translated = ("\n" if source.startswith("\n") else "") + translated.strip("\n") + ("\n" if source.endswith("\n") else "")
+            issue = validate(item, translated)
+        if issue:
+            row["error"] = issue
+        else:
+            review = task["sensitive"] or source.casefold().strip() == translated.casefold().strip()
+            row.update(status="review" if review else "draft", text=translated)
+    except HTTPError as error:
+        if error.code not in (400, 413, 422):
+            raise
+        # A particular request may not fit the context; continue other cells.
+        detail = error.read(2048).decode("utf-8", errors="replace")
+        row["error"] = f"HTTP {error.code}: {detail}"
+    except (ValueError, KeyError, IndexError, TypeError) as error:
+        row["error"] = str(error)
+    return row
+
+
+def process_pending(path, pending, workers):
+    """Bounded concurrent requests; a single writer preserves JSONL checkpoints.
+
+    Workers pull in catalog-row order. Once a slot finishes, immediately
+    enqueue the next cell, rather than waiting for the slowest language.
+    """
+    work = queue.Queue()
+    done = queue.Queue()
+    stop = threading.Event()
+    for item, task in pending:
+        work.put((item, task))
+
+    def worker():
+        while not stop.is_set():
+            try:
+                item, task = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                row = translate_cell(item, task)
+                done.put((row, None))
+            except Exception as error:
+                stop.set()
+                done.put((None, error))
+                return
+
+    # Daemon threads allow Ctrl+C to return promptly even if a long response
+    # is still running on the server. Only the main thread writes checkpoints.
+    for _ in range(workers):
+        threading.Thread(target=worker, daemon=True, name="RootsLocaleWorker").start()
+    accepted = failed = completed = 0
+    started = time.monotonic()
+    try:
+        while completed < len(pending):
+            try:
+                # On Windows an indefinite Queue.get can suppress Ctrl+C.
+                row, error = done.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if error is not None:
+                print(f"Local service request failed: {error}. Check PLaMo and rerun to resume.", file=sys.stderr)
+                return accepted, failed, 2
+            append_result(path, row)
+            completed += 1
+            if row["status"] == "failed":
+                failed += 1
+            else:
+                accepted += 1
+            rate = completed / max(time.monotonic() - started, .001)
+            print(f"[{completed}/{len(pending)}] {row['locale']} {row['id']}: {row['status']}"
+                  f" ({rate:.2f} cells/s)" + (f" — {row['error']}" if "error" in row else ""), flush=True)
+    finally:
+        stop.set()
+    return accepted, failed, 0
+
+
 def run_job(path, catalog, args):
     header, _, tasks, results = read_job(path, repair=True)
     current = {item["id"]: item for item in catalog["items"]}
@@ -310,12 +432,8 @@ def run_job(path, catalog, args):
     selected_locales = set(locales)
     if args.locale and not selected_locales.intersection(header["locales"]):
         raise ValueError("Selected locale is not in the existing job; export another job")
-    attempted, accepted, failed, stale = 0, 0, 0, 0
-    remaining = sum(1 for key, task in tasks.items()
-                    if key[1] in selected_locales and key[0] in current
-                    and (not sections or current[key[0]]["section"] in sections)
-                    and (key not in results or results[key].get("status") == "failed"))
-    print(f"{remaining:,} pending cells. Ctrl+C is safe; rerun the same command to resume.")
+    pending = []
+    stale = 0
     for key, task in tasks.items():
         ident, locale = key
         if locale not in selected_locales:
@@ -328,47 +446,29 @@ def run_job(path, catalog, args):
             continue
         if results.get(key, {}).get("status") in {"draft", "review", "fixed"}:
             continue
-        if args.limit and attempted >= args.limit:
-            break
-        attempted += 1
-        source = item["english"]
-        row = {"type": "result", "id": ident, "locale": locale,
-               "source_sha256": task["source_sha256"], "status": "failed"}
-        if ident in FIXED_IDS:
-            row.update(status="fixed", text=source)
-        else:
-            try:
-                translated = translate(source, locale)
-                issue = validate(item, translated)
-                if issue:
-                    try:
-                        translated = masked_translate(item, locale)
-                        issue = validate(item, translated)
-                    except ValueError as error:
-                        issue = str(error)
-                # A literal leading/trailing newline is part of the Android contract.
-                if issue == "line breaks changed":
-                    translated = ("\n" if source.startswith("\n") else "") + translated.strip("\n") + ("\n" if source.endswith("\n") else "")
-                    issue = validate(item, translated)
-                if issue:
-                    row["error"] = issue
-                else:
-                    review = task["sensitive"] or source.casefold().strip() == translated.casefold().strip()
-                    row.update(status="review" if review else "draft", text=translated)
-            except (OSError, TimeoutError) as error:
-                print(f"Local service unavailable: {error}. Check PLaMo on port 8081 and rerun.", file=sys.stderr)
-                return 2
-            except (ValueError, KeyError, IndexError, TypeError) as error:
-                row["error"] = str(error)
-        append_result(path, row)
-        if row["status"] == "failed":
-            failed += 1
-        else:
-            accepted += 1
-        print(f"[{attempted}/{remaining}] {locale} {ident}: {row['status']}" +
-              (f" ({row['error']})" if "error" in row else ""), flush=True)
+        pending.append((item, task))
+    remaining = len(pending)
+    if args.limit:
+        pending = pending[:args.limit]
+    if not pending:
+        print(f"No pending cells. Source changed: {stale:,}. Return {path}")
+        return 1 if stale else 0
+    slots, context = server_capacity()
+    requested = args.workers or slots or 1
+    workers = min(requested, slots or requested, len(pending))
+    print(f"{remaining:,} pending cells; {workers} concurrent requests "
+          f"(server slots: {slots if slots is not None else 'unknown'}; "
+          f"context per slot: {context if context is not None else 'unknown'}).")
+    if slots is not None and requested > slots:
+        print(f"Requested {requested} workers, but the running server only has {slots} slots.")
+    if workers == 1:
+        print("For faster batching, restart the host with ROOTS_PLAMO_PARALLEL=4 or 8.")
+    if context is not None and context < 4096:
+        print("Small per-slot context may truncate long translations. Increase ROOTS_PLAMO_CONTEXT_PER_SLOT when restarting the host.")
+    print("No output token cap. Ctrl+C is safe; rerun the same command to resume.", flush=True)
+    accepted, failed, error_code = process_pending(path, pending, workers)
     print(f"Accepted {accepted:,}; failed {failed:,}; source changed {stale:,}. Return {path}")
-    return 1 if failed or stale else 0
+    return error_code or (1 if failed or stale else 0)
 
 
 def android_text(value):
@@ -478,13 +578,17 @@ def main():
     parser.add_argument("--locale", action="append", help="Android locale, repeatable; default all 42 non-English variants")
     parser.add_argument("--section", action="append", help="Catalog section, repeatable")
     parser.add_argument("--limit", type=int, default=0, help="Stop after this many translation cells (0 = all)")
+    parser.add_argument("--workers", type=int, default=0, help="Concurrent language requests (0 = detect running server slots)")
+    parser.add_argument("--timeout", type=int, default=900, help="HTTP read timeout in seconds, not an output token limit")
     parser.add_argument("--replace-existing", action="store_true", help="Explicitly request replacement of selected existing translations")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing job during export")
     parser.add_argument("--apply", action="store_true", help="Write reviewed import to Android XML")
     parser.add_argument("--accept-review", action="store_true", help="Include reviewed sensitive/identical translations on import")
     args = parser.parse_args()
-    if args.limit < 0:
-        parser.error("--limit must be nonnegative")
+    if args.limit < 0 or args.workers < 0 or args.timeout <= 0:
+        parser.error("--limit and --workers must be nonnegative; --timeout must be positive")
+    global REQUEST_TIMEOUT
+    REQUEST_TIMEOUT = args.timeout
     catalog, resources, refs = load_current()
     sync(catalog)
     if args.action == "sync":
