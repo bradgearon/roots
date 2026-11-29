@@ -3,6 +3,12 @@
 #include "tesseract.h"
 #include "ocr_pixels.h"
 #include "ocr_quality.h"
+#include "element_tracking.h"
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <roapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dwmapi.h>
@@ -63,7 +69,8 @@ bool fullyOnMonitor(RECT r){
 }
 void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
         std::vector<SurfaceText>* semantic,RECT desktop,std::vector<RECT> const& masks) {
-    auto color=SoftwareBitmap::Convert(image,BitmapPixelFormat::Bgra8,BitmapAlphaMode::Ignore);
+    const bool converted=image.BitmapPixelFormat()!=BitmapPixelFormat::Bgra8;
+    auto color=converted?SoftwareBitmap::Convert(image,BitmapPixelFormat::Bgra8,BitmapAlphaMode::Ignore):image;
     {
         auto lock=color.LockBuffer(BitmapBufferAccessMode::Read);
         auto reference=lock.CreateReference();auto bytes=reference.as<MemoryBytes>();
@@ -152,7 +159,7 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
         for(auto& row:optical){row.style={};sample(row,false);}
         if(semantic)for(auto& row:*semantic){row.style={};sample(row,true);}
     }
-    color.Close();
+    if(converted)color.Close();
 }
 struct Pixels {
     int width{},height{};
@@ -216,33 +223,14 @@ bool duplicate(SurfaceText const& a,SurfaceText const& b){
 }
 }
 
-struct OcrLane::Impl {
-    IDirect3DDevice device{nullptr};
+
+namespace {
+struct RecognitionEngine {
     OcrEngine engine{nullptr};
     TesseractOcr portable;
-    GraphicsCaptureItem item{nullptr};
-    Direct3D11CaptureFramePool pool{nullptr};
-    GraphicsCaptureSession session{nullptr};
-    winrt::Windows::Graphics::SizeInt32 size{};
-    HWND window{};
-    const char* state="initializing";
-    bool haveFingerprint=false;
-    uint64_t lastFingerprint=0;
-    std::vector<SurfaceText> lastOptical,lastSemantic;
-    std::vector<RECT> lastMasks;
-    RECT lastDesktop{};
-    bool havePresentation=false;
-    unsigned staleFrames=0;
-    struct TrackedLine {
-        SurfaceText row;
-        roots::surface::RegionSignature pixels;
-        std::chrono::steady_clock::time_point recognized;
-    };
-    std::vector<TrackedLine> tracked;
     std::chrono::steady_clock::time_point lastDetail{};
-    unsigned detailRegion=0,filtered=0,carried=0,recovered=0;
-
-    Impl() {
+    unsigned detailRegion=0,filtered=0,recovered=0;
+    RecognitionEngine() {
         // Windows.Media.Ocr is best-effort for an unpackaged Win32 app.
         // Tesseract is a supported, resident, optional native fallback.
         const auto requested=roots::surface::ocrLanguages();
@@ -261,61 +249,12 @@ struct OcrLane::Impl {
             std::cerr<<"Surface: Windows OCR language "<<winrt::to_string(engine.RecognizerLanguage().LanguageTag())<<"\n";
         }
         if(!portable.available()&&!engine){
-            state="no-ocr-engine";
             std::cerr<<"Surface: no OCR engine available; install local Tesseract 5 or a supported Windows OCR language. UIA remains active.\n";
             return;
         }
         std::cerr<<"Surface: OCR backend "<<(portable.nativeAvailable()?"Tesseract 5 native":engine?"Windows OCR (matching language)":"Tesseract executable fallback")<<"\n";
-        try{
-            if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
-            com_ptr<ID3D11Device> d3d;
-            HRESULT hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,d3d.put(),nullptr,nullptr);
-            if(FAILED(hr)){d3d=nullptr;hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,d3d.put(),nullptr,nullptr);}
-            check_hresult(hr);
-            auto dxgi=d3d.as<IDXGIDevice>();
-            com_ptr<::IInspectable> inspectable;
-            check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),inspectable.put()));
-            device=inspectable.as<IDirect3DDevice>();
-            state="ready";
-        }catch(...){state="wgc-device-failed";}
     }
-    bool fits(winrt::Windows::Graphics::SizeInt32 s) const {
-        return s.Width>0&&s.Height>0&&s.Width<=7680&&s.Height<=4320&&
-            static_cast<uint64_t>(s.Width)*s.Height<=16777216;
-    }
-    void reset() noexcept {
-        try { if(session)session.Close(); }catch(...){}
-        try { if(pool)pool.Close(); }catch(...){}
-        session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
-        haveFingerprint=false;lastOptical.clear();lastSemantic.clear();lastMasks.clear();
-        lastDesktop={};havePresentation=false;staleFrames=0;
-        tracked.clear();lastDetail={};detailRegion=0;filtered=carried=recovered=0;
-    }
-    bool begin(HWND hwnd) {
-        reset();
-        if(!engine&&!portable.available()){state="no-ocr-engine";return false;}
-        if(!device){state="wgc-unavailable";return false;}
-        auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-        check_hresult(factory->CreateForWindow(hwnd,guid_of<IGraphicsCaptureItem>(),put_abi(item)));
-        size=item.Size();
-        if(!fits(size)){state="window-over-pixel-budget";reset();return false;}
-        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
-        session=pool.CreateCaptureSession(item);
-        // Keep the OS capture indicator and normal capture restrictions.
-        session.IsCursorCaptureEnabled(false);
-        session.StartCapture();window=hwnd;state="waiting-for-frame";
-        return true;
-    }
-    RECT screenBounds(HWND hwnd) const {
-        RECT rect{};
-        auto fitsFrame=[&](){return rect.right-rect.left==size.Width&&rect.bottom-rect.top==size.Height;};
-        if(SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&rect,sizeof(rect)))&&fitsFrame())return rect;
-        if(GetWindowRect(hwnd,&rect)&&fitsFrame())return rect;
-        return {};
-    }
+    bool available() const {return engine||portable.available();}
     bool windowsRecognize(const uint8_t* p,int width,int height,int stride,std::vector<SurfaceText>& out){
         if(!engine)return false;
         auto tile=SoftwareBitmap(BitmapPixelFormat::Gray8,width,height,BitmapAlphaMode::Ignore);
@@ -339,12 +278,6 @@ struct OcrLane::Impl {
             if(!text.empty()&&text.size()<=2000&&bounds.left>=0&&bounds.top>=0&&bounds.right<=width&&bounds.bottom<=height&&!IsRectEmpty(&bounds))
                 out.push_back({std::move(text),bounds});
         }
-        return true;
-    }
-    bool sameMasks(const std::vector<RECT>& masks)const {
-        if(masks.size()!=lastMasks.size())return false;
-        for(auto const& m:masks)
-            if(std::none_of(lastMasks.begin(),lastMasks.end(),[&](auto const& old){return EqualRect(&m,&old)!=FALSE;}))return false;
         return true;
     }
     static double overlapFraction(const RECT& a,const RECT& b){
@@ -423,6 +356,193 @@ struct OcrLane::Impl {
             mergeLine(output,std::move(row),true,masks);
         }
     }
+
+    struct Outcome {bool any=false,complete=false;const char* state="ocr-engine-failed";};
+    Outcome scan(HWND hwnd,const Pixels& pixels,std::vector<SurfaceText>& output,
+                 std::vector<RECT> const& frameMasks,bool detail){
+        filtered=recovered=0;
+        if(!available())return {false,false,"no-ocr-engine"};
+        int limit=2200;
+        if(engine){
+            const auto maximum=OcrEngine::MaxImageDimension();
+            if(maximum>0)limit=std::min(limit,static_cast<int>(maximum));
+        }
+        if(limit<256)return {false,false,"unsupported-ocr-dimension"};
+        const auto primaryStarted=std::chrono::steady_clock::now();
+        bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false,usedCli=false;
+        // Full-resolution overlapping tiles keep 4K/ultrawide windows
+        // readable instead of silently rejecting them at the OCR size limit.
+        for(int y:roots::surface::tileStarts(pixels.height,limit))for(int x:roots::surface::tileStarts(pixels.width,limit)){
+            if(GetForegroundWindow()!=hwnd){output.clear();return {false,false,"source-changed"};}
+            const int width=std::min(limit,pixels.width-x),height=std::min(limit,pixels.height-y);
+            std::vector<uint8_t> tilePixels(static_cast<size_t>(width)*height);
+            for(int row=0;row<height;++row)
+                std::memcpy(tilePixels.data()+static_cast<size_t>(row)*width,
+                    pixels.data.data()+static_cast<size_t>(y+row)*pixels.width+x,width);
+            const auto* src=tilePixels.data();
+            std::vector<SurfaceText> rows;
+            bool ok=portable.nativeAvailable()&&portable.recognize(src,width,height,width,rows);
+            if(ok)usedPortable=true;
+            if(!ok&&engine){
+                rows.clear();
+                try{ok=windowsRecognize(src,width,height,width,rows);if(ok)usedWindows=true;}
+                catch(...){engine=nullptr;rows.clear();}
+            }
+            if(!ok&&portable.cliAvailable()){
+                rows.clear();ok=portable.recognizeCli(src,width,height,width,rows);
+                if(ok)usedCli=true;
+            }
+            if(!ok){allTiles=false;continue;}
+            anyBackend=true;
+            for(auto& row:rows){
+                OffsetRect(&row.bounds,x,y);
+                mergeLine(output,std::move(row),false,frameMasks);
+                if(output.size()>=512)break;
+            }
+            if(output.size()>=512)break;
+        }
+        if(anyBackend&&detail&&std::chrono::steady_clock::now()-primaryStarted<std::chrono::milliseconds(1800))
+            recoverDetail(pixels,output,frameMasks);
+        return {anyBackend,allTiles,allTiles?(usedCli?"tesseract-cli":usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr"};
+    }
+};
+
+using TrackClock=std::chrono::steady_clock;
+using roots::surface::TrackingPattern;
+using roots::surface::PixelRect;
+PixelRect pixelRect(RECT r){return {int(r.left),int(r.top),int(r.right),int(r.bottom)};}
+RECT winRect(PixelRect r){return {r.left,r.top,r.right,r.bottom};}
+
+// The only color image retained between live capture ticks is redacted in
+// memory. The discovery worker receives only immutable, redacted luminance.
+SoftwareBitmap safeColor(SoftwareBitmap const& image,RECT desktop,std::vector<RECT> const& masks){
+    auto color=SoftwareBitmap::Convert(image,BitmapPixelFormat::Bgra8,BitmapAlphaMode::Ignore);
+    std::vector<RECT> monitors;RECT query=desktop;
+    if(!EnumDisplayMonitors(nullptr,&query,collectMonitor,reinterpret_cast<LPARAM>(&monitors))||monitors.empty())
+        throw std::runtime_error("No visible display for color capture");
+    for(auto& r:monitors)OffsetRect(&r,-desktop.left,-desktop.top);
+    {
+        auto lock=color.LockBuffer(BitmapBufferAccessMode::Write);
+        auto reference=lock.CreateReference();auto bytes=reference.as<MemoryBytes>();
+        uint8_t* data=nullptr;uint32_t capacity=0;check_hresult(bytes->GetBuffer(&data,&capacity));
+        const auto p=lock.GetPlaneDescription(0);const int w=color.PixelWidth(),h=color.PixelHeight();
+        if(!data||w<=0||h<=0||p.StartIndex<0||p.Stride<w*4||
+           uint64_t(p.StartIndex)+uint64_t(p.Stride)*(h-1)+uint64_t(w)*4>capacity)
+            throw std::runtime_error("Invalid retained color plane");
+        data+=p.StartIndex;
+        for(int y=0;y<h;++y){
+            std::vector<std::pair<int,int>> intervals;
+            for(auto const& r:monitors)if(y>=r.top&&y<r.bottom){
+                int l=std::clamp<int>(r.left,0,w),right=std::clamp<int>(r.right,0,w);
+                if(l<right)intervals.emplace_back(l,right);
+            }
+            std::sort(intervals.begin(),intervals.end());
+            auto* row=data+size_t(y)*p.Stride;int at=0;
+            for(auto const& [l,r]:intervals){if(l>at)std::memset(row+size_t(at)*4,255,size_t(l-at)*4);at=std::max(at,r);}
+            if(at<w)std::memset(row+size_t(at)*4,255,size_t(w-at)*4);
+        }
+        for(auto const& r:masks){
+            int l=std::clamp<int>(r.left,0,w),right=std::clamp<int>(r.right,0,w);
+            int t=std::clamp<int>(r.top,0,h),b=std::clamp<int>(r.bottom,0,h);
+            if(l>=right||t>=b)continue;
+            for(int y=t;y<b;++y)std::memset(data+size_t(y)*p.Stride+size_t(l)*4,255,size_t(right-l)*4);
+        }
+    }
+    return color;
+}
+}
+
+struct OcrLane::Impl {
+    IDirect3DDevice device{nullptr};
+    const bool live;
+    std::unique_ptr<RecognitionEngine> recognizer;
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    winrt::Windows::Graphics::SizeInt32 size{};
+    HWND window{};
+    const char* state="initializing";
+    bool haveFingerprint=false;
+    uint64_t lastFingerprint=0;
+    std::vector<SurfaceText> lastOptical,lastSemantic;
+    std::vector<RECT> lastMasks;
+    RECT lastDesktop{};
+    bool havePresentation=false;
+    unsigned staleFrames=0;
+    struct TrackedLine {
+        SurfaceText row;
+        roots::surface::RegionSignature pixels;
+        std::chrono::steady_clock::time_point recognized;
+    };
+    std::vector<TrackedLine> tracked;
+    unsigned carried=0;
+
+    explicit Impl(bool dynamic):live(dynamic) {
+        if(!live)recognizer=std::make_unique<RecognitionEngine>();
+        try{
+            if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
+            com_ptr<ID3D11Device> d3d;
+            HRESULT hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,d3d.put(),nullptr,nullptr);
+            if(FAILED(hr)){d3d=nullptr;hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,d3d.put(),nullptr,nullptr);}
+            check_hresult(hr);
+            auto dxgi=d3d.as<IDXGIDevice>();
+            com_ptr<::IInspectable> inspectable;
+            check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),inspectable.put()));
+            device=inspectable.as<IDirect3DDevice>();
+            state="ready";
+        }catch(...){state="wgc-device-failed";}
+        if(live&&device)worker=std::thread([this]{discoveryLoop();});
+    }
+    ~Impl(){
+        {std::lock_guard lock(workerGate);stopping=true;pending.reset();}
+        workerWake.notify_all();if(worker.joinable())worker.join();
+        reset();
+    }
+    bool fits(winrt::Windows::Graphics::SizeInt32 s) const {
+        return s.Width>0&&s.Height>0&&s.Width<=7680&&s.Height<=4320&&
+            static_cast<uint64_t>(s.Width)*s.Height<=16777216;
+    }
+    void reset() noexcept {
+        try { if(session)session.Close(); }catch(...){}
+        try { if(pool)pool.Close(); }catch(...){}
+        session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
+        haveFingerprint=false;lastOptical.clear();lastSemantic.clear();lastMasks.clear();
+        lastDesktop={};havePresentation=false;staleFrames=0;
+        tracked.clear();carried=0;
+        if(recognizer){recognizer->lastDetail={};recognizer->detailRegion=0;}
+        invalidateDynamic();
+    }
+    bool begin(HWND hwnd) {
+        reset();
+        if(!live&&(!recognizer||!recognizer->available())){state="no-ocr-engine";return false;}
+        if(!device){state="wgc-unavailable";return false;}
+        auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+        check_hresult(factory->CreateForWindow(hwnd,guid_of<IGraphicsCaptureItem>(),put_abi(item)));
+        size=item.Size();
+        if(!fits(size)){state="window-over-pixel-budget";reset();return false;}
+        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+        session=pool.CreateCaptureSession(item);
+        // Keep the OS capture indicator and normal capture restrictions.
+        session.IsCursorCaptureEnabled(false);
+        session.StartCapture();window=hwnd;state="waiting-for-frame";
+        return true;
+    }
+    RECT screenBounds(HWND hwnd) const {
+        RECT rect{};
+        auto fitsFrame=[&](){return rect.right-rect.left==size.Width&&rect.bottom-rect.top==size.Height;};
+        if(SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&rect,sizeof(rect)))&&fitsFrame())return rect;
+        if(GetWindowRect(hwnd,&rect)&&fitsFrame())return rect;
+        return {};
+    }
+    bool sameMasks(const std::vector<RECT>& masks)const {
+        if(masks.size()!=lastMasks.size())return false;
+        for(auto const& m:masks)
+            if(std::none_of(lastMasks.begin(),lastMasks.end(),[&](auto const& old){return EqualRect(&m,&old)!=FALSE;}))return false;
+        return true;
+    }
     void retainVerified(const Pixels& pixels,std::vector<SurfaceText>& output,
             std::vector<RECT> const& masks){
         using Clock=std::chrono::steady_clock;
@@ -451,7 +571,7 @@ struct OcrLane::Impl {
             if(output.size()>=512||next.size()>=512||now-old.recognized>std::chrono::seconds(10))continue;
             if(std::any_of(masks.begin(),masks.end(),[&](const RECT& m){return overlaps(m,old.row.bounds);}))continue;
             if(std::any_of(output.begin(),output.end(),[&](const SurfaceText& row){
-                return duplicate(row,old.row)||overlapFraction(row.bounds,old.row.bounds)>=0.75;
+                return duplicate(row,old.row)||RecognitionEngine::overlapFraction(row.bounds,old.row.bounds)>=0.75;
             }))continue;
             if(!roots::surface::sameSignature(old.pixels,sig(old.row.bounds)))continue;
             auto row=old.row;row.retained=true;
@@ -481,7 +601,273 @@ struct OcrLane::Impl {
         if(!semantic)return;
         lastOptical=output;lastSemantic=*semantic;lastMasks=masks;lastDesktop=bounds;havePresentation=true;
     }
+
+    // Acquisition/scene state belongs to the native owner thread. Only the
+    // latest discovery job/result cross the worker mailbox. A source epoch
+    // invalidates outstanding work even when Windows reuses an HWND.
+    struct Candidate {SurfaceText row;TrackingPattern pattern;};
+    struct Job {
+        HWND source{};uint64_t epoch{};
+        std::shared_ptr<const Pixels> pixels;
+        std::vector<RECT> masks;
+    };
+    struct Discovery {uint64_t epoch{};std::vector<Candidate> candidates;};
+    struct Track {
+        SurfaceText row;TrackingPattern pattern;
+        TrackClock::time_point lastVerified{};
+        bool visible=false;
+    };
+    std::mutex workerGate;
+    std::condition_variable workerWake;
+    std::optional<Job> pending;
+    std::optional<Discovery> completed;
+    bool stopping=false;
+    std::thread worker;
+    uint64_t captureEpoch=0,nextTrack=0;
+    std::shared_ptr<const Pixels> dynamicPixels;
+    SoftwareBitmap dynamicColor{nullptr};
+    RECT dynamicDesktop{};
+    std::vector<RECT> dynamicMasks;
+    std::vector<Track> tracks;
+    uint64_t dynamicHash=0,submittedHash=0;
+    TrackClock::time_point lastSubmit{},lastTrackingReport{};
+    uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
+
+    void invalidateDynamic() noexcept {
+        try{if(dynamicColor)dynamicColor.Close();}catch(...){}
+        dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
+        lastSubmit={};dynamicHash=submittedHash=0;
+        std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.reset();
+    }
+    void discoveryLoop(){
+        const auto hr=RoInitialize(RO_INIT_MULTITHREADED);
+        if(FAILED(hr)){std::cerr<<"Surface: discovery worker WinRT unavailable\n";return;}
+        try{
+            RecognitionEngine recognition;
+            uint64_t lastEpoch=0;
+            for(;;){
+                Job job;
+                {
+                    std::unique_lock lock(workerGate);
+                    workerWake.wait(lock,[&]{return stopping||pending.has_value();});
+                    if(stopping)break;
+                    job=std::move(*pending);pending.reset();
+                }
+                if(lastEpoch!=job.epoch){recognition.lastDetail={};recognition.detailRegion=0;lastEpoch=job.epoch;}
+                Discovery result;result.epoch=job.epoch;
+                try{
+                    std::vector<SurfaceText> rows;
+                    if(GetForegroundWindow()==job.source&&
+                       recognition.scan(job.source,*job.pixels,rows,job.masks,true).any){
+                        for(auto& row:rows){
+                            auto pattern=roots::surface::makePattern(job.pixels->data.data(),job.pixels->width,
+                                job.pixels->height,job.pixels->width,pixelRect(row.bounds));
+                            if(pattern.valid)result.candidates.push_back({std::move(row),pattern});
+                        }
+                    }
+                }catch(...){std::cerr<<"Surface: discovery pass failed\n";}
+                {
+                    std::lock_guard lock(workerGate);
+                    if(!stopping&&job.epoch==captureEpoch)completed=std::move(result);
+                }
+            }
+        }catch(...){std::cerr<<"Surface: discovery worker unavailable\n";}
+        RoUninitialize();
+    }
+    void scheduleDiscovery(HWND hwnd,TrackClock::time_point now){
+        if(!dynamicPixels||!worker.joinable())return;
+        if(now-lastSubmit<std::chrono::milliseconds(250))return;
+        if(dynamicHash==submittedHash&&lastSubmit!=TrackClock::time_point{}&&
+           now-lastSubmit<std::chrono::seconds(3))return;
+        {
+            std::lock_guard lock(workerGate);
+            if(stopping)return;
+            // Latest-only: a slow OCR pass cannot create an unbounded frame queue.
+            pending=Job{hwnd,captureEpoch,dynamicPixels,dynamicMasks};
+        }
+        lastSubmit=now;submittedHash=dynamicHash;++discoveryQueued;workerWake.notify_one();
+    }
+    bool eligible(PixelRect rect)const{
+        RECT r=winRect(rect);
+        if(std::any_of(dynamicMasks.begin(),dynamicMasks.end(),[&](auto const& m){return overlaps(m,r);}))return false;
+        OffsetRect(&r,dynamicDesktop.left,dynamicDesktop.top);return fullyOnMonitor(r);
+    }
+    std::optional<RECT> find(const TrackingPattern& pattern,RECT origin,
+            std::vector<RECT> const* claimed=nullptr)const{
+        auto const& p=*dynamicPixels;
+        auto hit=roots::surface::locate(pattern,p.data.data(),p.width,p.height,p.width,pixelRect(origin),
+            [&](PixelRect r){
+                if(!eligible(r))return false;
+                return !claimed||std::none_of(claimed->begin(),claimed->end(),[&](auto const& used){
+                    return RecognitionEngine::overlapFraction(used,winRect(r))>=0.75;
+                });
+            });
+        if(hit)return winRect(*hit);
+        return {};
+    }
+    bool advanceTracks(bool fresh,TrackClock::time_point now){
+        bool changed=false;
+        if(fresh){
+            ++framesTracked;
+            std::vector<RECT> claimed;
+            std::vector<bool> wasVisible;
+            auto const& p=*dynamicPixels;
+            auto assign=[&](Track& t,RECT bounds){
+                if(!EqualRect(&t.row.bounds,&bounds)){++moves;changed=true;}
+                t.visible=true;t.row.bounds=bounds;t.row.retained=true;t.lastVerified=now;
+                claimed.push_back(bounds);
+            };
+            // Stationary matches have priority. Two old identical labels must
+            // never both bind to one surviving region after a scroll/deletion.
+            for(auto& t:tracks){
+                wasVisible.push_back(t.visible);t.visible=false;
+                auto r=pixelRect(t.row.bounds);
+                if(eligible(r)&&roots::surface::matches(t.pattern,p.data.data(),p.width,p.height,p.width,r)&&
+                   std::none_of(claimed.begin(),claimed.end(),[&](auto const& used){
+                       return RecognitionEngine::overlapFraction(used,t.row.bounds)>=0.75;
+                   }))assign(t,t.row.bounds);
+            }
+            for(size_t i=0;i<tracks.size();++i){
+                auto& t=tracks[i];
+                if(!t.visible){if(auto match=find(t.pattern,t.row.bounds,&claimed))assign(t,*match);}
+                if(wasVisible[i]!=t.visible){changed=true;if(!t.visible)++misses;}
+            }
+        }else for(auto& t:tracks)if(t.visible)t.lastVerified=now;
+        tracks.erase(std::remove_if(tracks.begin(),tracks.end(),[&](auto const& t){
+            return !t.visible&&now-t.lastVerified>std::chrono::milliseconds(800);
+        }),tracks.end());
+        std::optional<Discovery> result;
+        {
+            std::lock_guard lock(workerGate);
+            if(completed){result=std::move(completed);completed.reset();}
+        }
+        if(!result||result->epoch!=captureEpoch)return changed;
+        ++discoveryReceived;
+        for(auto& item:result->candidates){
+            auto match=find(item.pattern,item.row.bounds);
+            if(!match)continue; // stale recognition may never paint unverified pixels
+            item.row.bounds=*match;
+            auto prior=std::find_if(tracks.begin(),tracks.end(),[&](auto const& t){
+                return t.visible&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=0.75;
+            });
+            if(prior!=tracks.end()){
+                if(prior->row.text==item.row.text){prior->row.retained=false;continue;}
+                // Keep already verified text unless the new OCR reading has
+                // materially stronger evidence. A changed reading gets a new ID.
+                if(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f)continue;
+                tracks.erase(prior);
+            }
+            if(tracks.size()>=512)continue;
+            item.row.trackingId=++nextTrack;item.row.retained=false;
+            tracks.push_back({std::move(item.row),item.pattern,now,true});changed=true;
+        }
+        return changed;
+    }
+    bool readDynamic(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,
+            const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic){
+        desktopBounds={};output.clear();
+        if(!semantic){state="dynamic-safety-query-unavailable";return false;}
+        DWORD affinity=0;
+        if(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE){reset();state="source-protected";return false;}
+        if(window!=hwnd&&!begin(hwnd))return false;
+        Direct3D11CaptureFrame frame{nullptr};
+        for(int i=0;i<2;++i){auto next=pool.TryGetNextFrame();if(!next)break;if(frame)frame.Close();frame=next;}
+        bool fresh=false,reprojected=false;
+        if(frame){
+            LARGE_INTEGER q{},frequency{};
+            bool timely=false;
+            if(QueryPerformanceCounter(&q)&&QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0){
+                const double age=double(q.QuadPart)/frequency.QuadPart-double(frame.SystemRelativeTime().count())/10000000.0;
+                timely=age>=-0.05&&age<=0.35;
+            }
+            if(!timely){frame.Close();invalidateDynamic();state="dynamic-stale-frame";return false;}
+            const auto actual=frame.ContentSize();
+            if(actual.Width!=size.Width||actual.Height!=size.Height){
+                frame.Close();invalidateDynamic();havePresentation=false;
+                if(!fits(actual)){reset();state="window-over-pixel-budget";return false;}
+                size=actual;pool.Recreate(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+                state="resized";return false;
+            }
+            const RECT before=screenBounds(hwnd);
+            if(IsRectEmpty(&before)||GetForegroundWindow()!=hwnd){frame.Close();invalidateDynamic();state="source-changed";return false;}
+            auto bitmap=SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();frame.Close();
+            auto gray=SoftwareBitmap::Convert(bitmap,BitmapPixelFormat::Gray8);
+            auto pixels=std::make_shared<Pixels>(gray);gray.Close();
+            const RECT after=screenBounds(hwnd);
+            if(!EqualRect(&before,&after)||pixels->width!=size.Width||pixels->height!=size.Height||
+               GetForegroundWindow()!=hwnd||!clipToDisplays(*pixels,before)){
+                bitmap.Close();invalidateDynamic();state="geometry-changed";return false;
+            }
+            std::vector<RECT> frameMasks;
+            for(RECT mask:masks){OffsetRect(&mask,-before.left,-before.top);InflateRect(&mask,8,8);frameMasks.push_back(mask);pixels->fill(mask);}
+            auto color=safeColor(bitmap,before,frameMasks);bitmap.Close();
+            const RECT verified=screenBounds(hwnd);
+            if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){color.Close();invalidateDynamic();state="geometry-changed";return false;}
+            // If a sensitive-control mask changed in source coordinates, the
+            // old recognition jobs/tracks cannot cross that safety boundary.
+            bool same=frameMasks.size()==dynamicMasks.size();
+            if(same)for(auto const& m:frameMasks)if(std::none_of(dynamicMasks.begin(),dynamicMasks.end(),
+                [&](auto const& old){return EqualRect(&m,&old)!=FALSE;})){same=false;break;}
+            if(dynamicPixels&&!same)invalidateDynamic();
+            if(dynamicColor)dynamicColor.Close();
+            dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
+            dynamicHash=fingerprint(*dynamicPixels);fresh=true;
+        }else{
+            const RECT nowBounds=screenBounds(hwnd);
+            if(!dynamicPixels){state="waiting-for-fresh-frame";return false;}
+            bool safe=GetForegroundWindow()==hwnd&&!IsRectEmpty(&nowBounds)&&
+                nowBounds.right-nowBounds.left==dynamicDesktop.right-dynamicDesktop.left&&
+                nowBounds.bottom-nowBounds.top==dynamicDesktop.bottom-dynamicDesktop.top&&
+                masks.size()==lastMasks.size()&&semantic->size()==lastSemantic.size();
+            const LONG dx=nowBounds.left-dynamicDesktop.left,dy=nowBounds.top-dynamicDesktop.top;
+            if(safe&&(dx||dy)){
+                // A quiet WGC window can move without publishing new pixels.
+                // Reproject only fully visible windows of the same size/DPI
+                // with the exact same relative safety and semantic geometry.
+                safe=fullyOnMonitor(dynamicDesktop)&&fullyOnMonitor(nowBounds)&&
+                    MonitorFromRect(&dynamicDesktop,MONITOR_DEFAULTTONULL)==MonitorFromRect(&nowBounds,MONITOR_DEFAULTTONULL);
+            }
+            if(safe)for(auto const& m:masks)if(std::none_of(lastMasks.begin(),lastMasks.end(),[&](RECT old){
+                OffsetRect(&old,dx,dy);return EqualRect(&old,&m)!=FALSE;
+            })){safe=false;break;}
+            if(safe)for(auto const& row:*semantic)if(std::none_of(lastSemantic.begin(),lastSemantic.end(),
+                [&](auto const& old){RECT r=old.bounds;OffsetRect(&r,dx,dy);
+                    return old.text==row.text&&EqualRect(&r,&row.bounds)!=FALSE;})){safe=false;break;}
+            if(!safe){reset();state="dynamic-safety-invalidated";return false;}
+            if(dx||dy){dynamicDesktop=nowBounds;reprojected=true;}
+        }
+        auto now=TrackClock::now();
+        scheduleDiscovery(hwnd,now);
+        const bool changed=advanceTracks(fresh,now);
+        if(fresh||changed||reprojected||!havePresentation){
+            for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
+            styles(dynamicColor,output,semantic,dynamicDesktop,dynamicMasks);
+        }else{
+            // No frame change: keep the existing styled scene rather than
+            // rebuild its glyph layouts or resample the color bitmap.
+            output=lastOptical;
+            for(auto& row:output)row.retained=true;
+            for(auto& row:*semantic){
+                auto prior=std::find_if(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return old==row;});
+                if(prior!=lastSemantic.end())row.style=prior->style;
+            }
+        }
+        const RECT verified=screenBounds(hwnd);
+        if(GetForegroundWindow()!=hwnd||!EqualRect(&verified,&dynamicDesktop)){
+            invalidateDynamic();output.clear();state="geometry-changed";return false;
+        }
+        rememberPresentation(output,dynamicDesktop,masks,semantic);desktopBounds=dynamicDesktop;
+        state=fresh?"dynamic-tracked":"quiet-retained";
+        if(now-lastTrackingReport>=std::chrono::seconds(5)){
+            lastTrackingReport=now;
+            std::cerr<<"Surface: tracking frames "<<framesTracked<<"; visible "<<output.size()
+                <<"; registry "<<tracks.size()<<"; moved "<<moves<<"; lost "<<misses
+                <<"; discovery queued "<<discoveryQueued<<"; completed "<<discoveryReceived<<"\n";
+        }
+        return true;
+    }
     bool read(HWND hwnd,std::vector<SurfaceText>& output,RECT& desktopBounds,const std::vector<RECT>& masks,std::vector<SurfaceText>* semantic) {
+        if(live)return readDynamic(hwnd,output,desktopBounds,masks,semantic);
         desktopBounds={};output.clear();
         if(window!=hwnd&&!begin(hwnd))return false;
         // Consume the newest available capture; drain both buffers and wait
@@ -523,7 +909,7 @@ struct OcrLane::Impl {
             frame.Close();
             if(!fits(actual)){state="window-over-pixel-budget";reset();return false;}
             size=actual;pool.Recreate(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
-            haveFingerprint=false;havePresentation=false;lastOptical.clear();lastSemantic.clear();tracked.clear();lastDetail={};detailRegion=0;state="resized";return false;
+            haveFingerprint=false;havePresentation=false;lastOptical.clear();lastSemantic.clear();tracked.clear();if(recognizer){recognizer->lastDetail={};recognizer->detailRegion=0;}state="resized";return false;
         }
         RECT before=screenBounds(hwnd);
         if(IsRectEmpty(&before)){frame.Close();state="unverified-window-geometry";return false;}
@@ -547,14 +933,14 @@ struct OcrLane::Impl {
         }
         const auto hash=fingerprint(pixels);
         const bool identical=haveFingerprint&&hash==lastFingerprint;
-        filtered=carried=recovered=0;
+        recognizer->filtered=recognizer->recovered=carried=0;
         if(identical){
             state="unchanged";
             if(!semantic){bitmap.Close();return false;}
             output=lastOptical;
             // Fresh pixels with an identical fingerprint permit one scheduled
             // detail crop without repeating the full-screen OCR pass.
-            recoverDetail(pixels,output,frameMasks);
+            recognizer->recoverDetail(pixels,output,frameMasks);
             styles(bitmap,output,semantic,before,frameMasks);
             bitmap.Close();
             const RECT verified=screenBounds(hwnd);
@@ -562,76 +948,34 @@ struct OcrLane::Impl {
             rememberPresentation(output,before,masks,semantic);
             desktopBounds=before;return true;
         }
-        int limit=2200;
-        if(engine){
-            const auto maximum=OcrEngine::MaxImageDimension();
-            if(maximum>0)limit=std::min(limit,static_cast<int>(maximum));
-        }
-        if(limit<256){state="unsupported-ocr-dimension";return false;}
-        const auto primaryStarted=std::chrono::steady_clock::now();
-        bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false,usedCli=false;
-        // Full-resolution overlapping tiles keep 4K/ultrawide windows
-        // readable instead of silently rejecting them at the OCR size limit.
-        for(int y:roots::surface::tileStarts(pixels.height,limit))for(int x:roots::surface::tileStarts(pixels.width,limit)){
-            if(GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
-            const int width=std::min(limit,pixels.width-x),height=std::min(limit,pixels.height-y);
-            std::vector<uint8_t> tilePixels(static_cast<size_t>(width)*height);
-            for(int row=0;row<height;++row)
-                std::memcpy(tilePixels.data()+static_cast<size_t>(row)*width,
-                    pixels.data.data()+static_cast<size_t>(y+row)*pixels.width+x,width);
-            const auto* src=tilePixels.data();
-            std::vector<SurfaceText> rows;
-            bool ok=portable.nativeAvailable()&&portable.recognize(src,width,height,width,rows);
-            if(ok)usedPortable=true;
-            if(!ok&&engine){
-                rows.clear();
-                try{ok=windowsRecognize(src,width,height,width,rows);if(ok)usedWindows=true;}
-                catch(...){engine=nullptr;rows.clear();}
-            }
-            if(!ok&&portable.cliAvailable()){
-                rows.clear();ok=portable.recognizeCli(src,width,height,width,rows);
-                if(ok)usedCli=true;
-            }
-            if(!ok){allTiles=false;continue;}
-            anyBackend=true;
-            for(auto& row:rows){
-                OffsetRect(&row.bounds,x,y);
-                mergeLine(output,std::move(row),false,frameMasks);
-                if(output.size()>=512)break;
-            }
-            if(output.size()>=512)break;
-        }
+        auto outcome=recognizer->scan(hwnd,pixels,output,frameMasks,semantic!=nullptr);
         const RECT after=screenBounds(hwnd);
         if(!EqualRect(&before,&after)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
-        if(!anyBackend){state="ocr-engine-failed";return false;}
+        if(!outcome.any){state=outcome.state;return false;}
         if(semantic){
-            // The supplementary crop is optional when the primary scan is
-            // already expensive. Keep the foreground/render loop responsive.
-            if(std::chrono::steady_clock::now()-primaryStarted<std::chrono::milliseconds(1800))
-                recoverDetail(pixels,output,frameMasks);
             retainVerified(pixels,output,frameMasks);
             styles(bitmap,output,semantic,before,frameMasks);
         }
         bitmap.Close();
         const RECT verified=screenBounds(hwnd);
         if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){output.clear();state="source-changed";return false;}
-        if(allTiles){haveFingerprint=true;lastFingerprint=hash;lastOptical=output;}
+        if(outcome.complete){haveFingerprint=true;lastFingerprint=hash;lastOptical=output;}
         else haveFingerprint=false;
         rememberPresentation(output,before,masks,semantic);
         desktopBounds=before;
-        if(semantic&&(filtered||carried||recovered)){
+        if(semantic&&(recognizer->filtered||carried||recognizer->recovered)){
             static auto reported=std::chrono::steady_clock::time_point{};
             const auto now=std::chrono::steady_clock::now();
             if(now-reported>=std::chrono::seconds(5)){
                 reported=now;
-                std::cerr<<"Surface: OCR quality filtered "<<filtered<<"; pixel-retained "<<carried<<"; detail-recovered "<<recovered<<"\n";
+                std::cerr<<"Surface: OCR quality filtered "<<recognizer->filtered<<"; pixel-retained "<<carried<<"; detail-recovered "<<recognizer->recovered<<"\n";
             }
         }
-        state=allTiles?(usedCli?"tesseract-cli":usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr";
+        state=outcome.state;
         return true;
     }
 };
-OcrLane::OcrLane():impl(std::make_unique<Impl>()){}
+OcrLane::OcrLane(bool dynamic):impl(std::make_unique<Impl>(dynamic)){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}

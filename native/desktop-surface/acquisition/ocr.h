@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <memory>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "surface_style.h"
@@ -12,13 +13,14 @@ struct SurfaceText {
     float confidence=-1.f; // unavailable for UIA/Windows OCR; Tesseract reports 0..100
     bool retained=false; // fresh pixels matched a previously recognized label
     bool optical=false; // distinguish OCR from trusted UI Automation labels
+    uint64_t trackingId{}; // process-unique optical identity; never persisted
     bool operator==(const SurfaceText& r) const {
         return text == r.text && EqualRect(&bounds, &r.bounds);
     }
 };
 class OcrLane {
 public:
-    OcrLane();
+    explicit OcrLane(bool dynamic=false);
     ~OcrLane();
     OcrLane(const OcrLane&) = delete;
     OcrLane& operator=(const OcrLane&) = delete;

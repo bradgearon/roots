@@ -127,7 +127,7 @@ static bool ownDiagnosticText(const std::wstring& value){
     auto s=textKey(value);
     return s.starts_with(L"surface: overlay ")||s.starts_with(L"surface translation:")||
         s.starts_with(L"surface: process ")||s.starts_with(L"surface: tesseract ")||
-        s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||
+        s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||s.starts_with(L"surface: tracking ")||s.starts_with(L"surface: discovery ")||
         s.starts_with(L"roots overlay ok")||
         s.find(L"activity intervals committed.")!=std::wstring::npos;
 }
@@ -141,6 +141,7 @@ static std::wstring exactTextKey(const std::wstring& value){
     return result;
 }
 static bool sameTextAt(const SurfaceText& a,const SurfaceText& b) {
+    if(a.trackingId&&b.trackingId&&a.trackingId==b.trackingId)return true;
     if(textKey(a.text)!=textKey(b.text))return false;
     RECT overlap{};
     if(!IntersectRect(&overlap,&a.bounds,&b.bounds))return false;
@@ -533,7 +534,7 @@ int wmain(int argc,wchar_t** argv) {
     if(SUCCEEDED(automation.As(&automation2))){automation2->put_ConnectionTimeout(1500);automation2->put_TransactionTimeout(1500);}
 #ifdef ROOTS_SURFACE_OCR
     std::unique_ptr<OcrLane> ocr;
-    if(useOcr){try{ocr=std::make_unique<OcrLane>();}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
+    if(useOcr){try{ocr=std::make_unique<OcrLane>(present);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
 #else
     if(useOcr)return 4;
 #endif
@@ -544,7 +545,7 @@ int wmain(int argc,wchar_t** argv) {
     signalWindow=CreateWindowExW(0,wc.lpszClassName,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);
     if(!signalWindow||!WTSRegisterSessionNotification(signalWindow,NOTIFY_FOR_THIS_SESSION))return 3;
     auto hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foreground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-    if(!hook||!SetTimer(signalWindow,1,1000,nullptr))return 3;
+    if(!hook||!SetTimer(signalWindow,1,present?50:1000,nullptr))return 3;
     // One pipe carries serialized storage-policy and translation-result
     // commands. EOF still stops the owned native process.
     std::shared_ptr<RetainedOverlay> overlay;
@@ -589,7 +590,7 @@ int wmain(int argc,wchar_t** argv) {
             auto area=[](RECT const& r){return double(r.right-r.left)*(r.bottom-r.top);};
             const auto h=e.bounds.bottom-e.bounds.top;
             for(auto const& prior:lastElements){
-                if(reused.contains(prior.id)||exactTextKey(prior.original)!=key)continue;
+                if(row.trackingId||prior.id%2||reused.contains(prior.id)||exactTextKey(prior.original)!=key)continue;
                 RECT overlap{};
                 const double smaller=std::min(area(prior.bounds),area(e.bounds));
                 double overlapRatio=0;
@@ -612,16 +613,20 @@ int wmain(int argc,wchar_t** argv) {
                    std::abs(best->bounds.right-e.bounds.right)<=2&&std::abs(best->bounds.bottom-e.bounds.bottom)<=2&&
                    std::abs(best->layoutRight-e.layoutRight)<=2)e=*best;
             }
-            if(!e.id)e.id=++nextElement;
+            // Optical tracking IDs are never recycled. Odd/even namespaces
+            // prevent collisions with semantic elements and delayed replies.
+            if(row.trackingId)e.id=row.trackingId*2-1;
+            else if(!e.id)e.id=++nextElement*2;
             reused.insert(e.id);scene.elements.push_back(std::move(e));
         }
         std::sort(scene.elements.begin(),scene.elements.end(),[](auto const& a,auto const& b){return a.id<b.id;});
         bool changed=scene.elements.size()!=lastElements.size();
         if(!changed)for(size_t i=0;i<lastElements.size();++i)
-            if(lastElements[i].id!=scene.elements[i].id||!lastElements[i].same(scene.elements[i])){changed=true;break;}
+            if(lastElements[i].id!=scene.elements[i].id||lastElements[i].original!=scene.elements[i].original){changed=true;break;}
+        // Geometry and style are native-only changes. Send the managed
+        // translation client a snapshot only when content membership changes.
+        // The compositor already coalesces revisions in a latest-only mailbox.
         if(changed){
-            // Full live membership snapshot only on a change; the WebSocket
-            // client sends new element requests, not the repeated snapshot.
             std::ostringstream wire;wire<<"@begin\t"<<targetWindow.pid<<'\t'<<targetWindow.created<<'\t'
                 <<reinterpret_cast<uintptr_t>(targetWindow.hwnd)<<'\n';
             for(auto const& e:scene.elements)wire<<"@item\t"<<e.id<<'\t'<<e.bounds.left<<'\t'<<e.bounds.top
@@ -631,7 +636,7 @@ int wmain(int argc,wchar_t** argv) {
             // Publish native membership before a very fast cached reply can arrive.
             lastElements=scene.elements;overlay->publish(std::move(scene));
             std::cout<<wire.str()<<std::flush;
-        }else overlay->publish(std::move(scene)); // freshness without repaint
+        }else {lastElements=scene.elements;overlay->publish(std::move(scene));} // native transforms only
     };
     Target current;unsigned long long session=0;
     auto previous=Clock::now(), spanStart=previous;long long startUtc=utc(),lastUtc=startUtc;
@@ -666,10 +671,14 @@ int wmain(int argc,wchar_t** argv) {
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-previous).count();
         const bool gap=elapsed>3000||wall<lastUtc||std::llabs((wall-lastUtc)-elapsed)>3000;
         if(!(next==current)||isIdle!=wasIdle) {
-            clearPresentation();close(previous,lastUtc);current=next;++session;spanStart=now;startUtc=wall;seenUia.clear();seenOcr.clear();wasIdle=isIdle;lastReport={};
+            const bool sourceChanged=!(next==current);
+            if(sourceChanged)clearPresentation();
+            close(previous,lastUtc);current=next;++session;spanStart=now;startUtc=wall;wasIdle=isIdle;lastReport={};
+            if(sourceChanged){seenUia.clear();seenOcr.clear();
 #ifdef ROOTS_SURFACE_OCR
-            if(ocr)ocr->reset();
+                if(ocr)ocr->reset();
 #endif
+            }
         }
         if(gap){close(previous,lastUtc);spanStart=now;startUtc=wall;}
         if(current.hwnd && now-spanStart>=std::chrono::seconds(5))close(now,wall);

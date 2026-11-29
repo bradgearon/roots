@@ -31,6 +31,7 @@ D2D1_COLOR_F rgba(uint32_t c){
 }
 bool sourceValid(OverlayScene const& s){
     if(!s.source||GetForegroundWindow()!=s.source||!IsWindowVisible(s.source)||IsIconic(s.source))return false;
+    DWORD affinity=0;if(GetWindowDisplayAffinity(s.source,&affinity)&&affinity!=WDA_NONE)return false;
     DWORD pid=0;GetWindowThreadProcessId(s.source,&pid);
     RECT r{};if(pid!=s.pid||!GetWindowRect(s.source,&r)||!EqualRect(&r,&s.sourceBounds))return false;
     HDESK desktop=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
