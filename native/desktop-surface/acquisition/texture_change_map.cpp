@@ -123,6 +123,22 @@ struct TextureChangeMap::Impl {
         valid=SUCCEEDED(device->GetDeviceRemovedReason());
         return valid;
     }
+    // Native dirty regions can omit frames when capture consumption falls
+    // behind. Keep the GPU reference identical to the retained CPU snapshot:
+    // never advance the entire reference after a partial metadata update.
+    bool commitPatches(ID3D11Texture2D* texture,std::vector<PixelRect> const& regions){
+        D3D11_TEXTURE2D_DESC d{};
+        if(!prepare(texture,d)||!valid||!reference||regions.empty()||regions.size()>12)return false;
+        for(auto const& r:regions)if(r.left<0||r.top<0||r.right<=r.left||r.bottom<=r.top||
+            r.right>int(width)||r.bottom>int(height))return false;
+        ContextLock guard(multithread.Get());
+        for(auto const& r:regions){
+            D3D11_BOX box{UINT(r.left),UINT(r.top),0,UINT(r.right),UINT(r.bottom),1};
+            context->CopySubresourceRegion(reference.Get(),0,box.left,box.top,0,texture,0,&box);
+        }
+        valid=SUCCEEDED(device->GetDeviceRemovedReason());
+        return valid;
+    }
     bool compare(ID3D11Texture2D* texture,FrameChangeMap& out){
         D3D11_TEXTURE2D_DESC d{};
         if(!prepare(texture,d)||!valid||!referenceView)return false;
@@ -191,6 +207,7 @@ TextureChangeMap::TextureChangeMap():impl(std::make_unique<Impl>()){}
 TextureChangeMap::~TextureChangeMap()=default;
 bool TextureChangeMap::compare(ID3D11Texture2D* t,FrameChangeMap& out){return impl->compare(t,out);}
 bool TextureChangeMap::commit(ID3D11Texture2D* t){return impl->commit(t);}
+bool TextureChangeMap::commitPatches(ID3D11Texture2D* t,std::vector<PixelRect> const& r){return impl->commitPatches(t,r);}
 bool TextureChangeMap::readPatches(ID3D11Texture2D* t,std::vector<PixelRect> const& r,std::vector<ColorPatch>& out){return impl->readPatches(t,r,out);}
 void TextureChangeMap::resetReference()noexcept{impl->resetReference();}
 }

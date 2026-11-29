@@ -11,6 +11,7 @@
     <Compile Include="../../src/Wds.Roots.Host/Runtime/ManagedModelProcess.cs" Link="Runtime/ManagedModelProcess.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/HostInstanceLease.cs" Link="Runtime/HostInstanceLease.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/ChildProcessJob.cs" Link="Runtime/ChildProcessJob.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Runtime/ConsoleShutdown.cs" Link="Runtime/ConsoleShutdown.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/RuntimePort.cs" Link="Runtime/RuntimePort.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/PLaMoReadiness.cs" Link="Runtime/PLaMoReadiness.cs" />
   </ItemGroup>

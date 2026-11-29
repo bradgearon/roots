@@ -35,6 +35,26 @@ if (args.Length > 0 && args[0].StartsWith("--fixture-", StringComparison.Ordinal
                 await Task.Delay(Timeout.InfiniteTimeSpan);
             }
             return 0;
+        case "--fixture-stalled-teardown":
+            using (HostInstanceLease.Acquire(args[1]))
+            using (var quit = new CancellationTokenSource())
+            using (var shutdown = new ConsoleShutdown(quit, "Tree teardown fixture", TimeSpan.FromMilliseconds(750)))
+            {
+                PublishMarker(args[2], "lease held");
+                Require(shutdown.BeginShutdown(), "First terminal teardown did not arm the watchdog.");
+                Require(!shutdown.BeginShutdown(), "Duplicate teardown rearmed the watchdog.");
+                // Stand-in for a native call or finalizer that never returns.
+                Thread.Sleep(Timeout.Infinite);
+            }
+            return 1;
+        case "--fixture-clean-teardown":
+            using (HostInstanceLease.Acquire(args[1]))
+            using (var quit = new CancellationTokenSource())
+            using (var shutdown = new ConsoleShutdown(quit, "Tree teardown fixture", TimeSpan.FromSeconds(5)))
+            {
+                shutdown.BeginShutdown();
+            }
+            return 0;
         case "--fixture-job-host":
             using (var job = ChildProcessJob.Create())
             using (var worker = Process.Start(Self("--fixture-sleep")) ?? throw new Exception("Could not start owned job fixture."))
@@ -325,6 +345,38 @@ try
             FailsSync(() => { using var second = HostInstanceLease.Acquire(path); });
         using var reopened = HostInstanceLease.Acquire(path);
         return Task.CompletedTask;
+    });
+
+    await Run("Normal terminal teardown arms a process-exit deadline and releases stuck handles", async () =>
+    {
+        string path=Path.Combine(scratch,"stalled-teardown.lock");
+        string ready=Path.Combine(scratch,"stalled-teardown-ready.txt");
+        using var child=Process.Start(Self("--fixture-stalled-teardown",path,ready))
+            ??throw new Exception("Could not start stalled teardown fixture.");
+        try
+        {
+            await Until(()=>File.Exists(ready)||child.HasExited,"Teardown fixture did not become ready.");
+            Require(File.Exists(ready),"Teardown fixture failed before taking the lease.");
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await child.WaitForExitAsync(deadline.Token);
+            Require(child.ExitCode!=0,"Stalled teardown unexpectedly returned normally.");
+            using var recovered=HostInstanceLease.Acquire(path);
+        }
+        finally{await Stop(child);}
+    });
+    await Run("Orderly terminal teardown exits without waiting for its watchdog", async () =>
+    {
+        string path=Path.Combine(scratch,"clean-teardown.lock");
+        using var child=Process.Start(Self("--fixture-clean-teardown",path))
+            ??throw new Exception("Could not start clean teardown fixture.");
+        try
+        {
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await child.WaitForExitAsync(deadline.Token);
+            Require(child.ExitCode==0,"Orderly teardown did not exit cleanly.");
+            using var recovered=HostInstanceLease.Acquire(path);
+        }
+        finally{await Stop(child);}
     });
 
     await Run("A hard-killed host releases its lease without deleting the file", async () =>

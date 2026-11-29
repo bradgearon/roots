@@ -14,6 +14,7 @@ public:
     ~TextureChangeMap();
     bool compare(ID3D11Texture2D* texture,FrameChangeMap& result);
     bool commit(ID3D11Texture2D* texture);
+    bool commitPatches(ID3D11Texture2D* texture,std::vector<PixelRect> const& regions);
     bool readPatches(ID3D11Texture2D* texture,std::vector<PixelRect> const& regions,
                      std::vector<ColorPatch>& patches);
     void resetReference()noexcept;

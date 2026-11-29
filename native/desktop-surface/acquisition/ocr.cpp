@@ -7,6 +7,8 @@
 #include "screen_activity.h"
 #include "texture_activity.h"
 #include "texture_change_map.h"
+#include "wgc_dirty_regions.h"
+#include <atomic>
 #include "text_detector.h"
 #include <condition_variable>
 #include <deque>
@@ -538,7 +540,11 @@ struct OcrLane::Impl {
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     winrt::event_token frameArrival{};
-    bool frameSubscribed=false;
+    bool frameSubscribed=false,nativeDirtySupported=false,nativeReferenceValid=false;
+    std::shared_ptr<std::atomic<uint64_t>> frameNotices;
+    uint64_t lastNativeNotice=0;
+    int64_t lastNativeTime=0;
+    std::chrono::steady_clock::time_point lastExactChangeCheck{};
     GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::SizeInt32 size{};
     HWND window{};
@@ -609,6 +615,7 @@ struct OcrLane::Impl {
         try { if(session)session.Close(); }catch(...){}
         try { if(pool)pool.Close(); }catch(...){}
         session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
+        frameNotices.reset();nativeDirtySupported=false;
         haveFingerprint=false;lastOptical.clear();lastSemantic.clear();lastMasks.clear();
         lastDesktop={};havePresentation=false;staleFrames=0;
         tracked.clear();carried=0;
@@ -629,13 +636,21 @@ struct OcrLane::Impl {
             try{
                 // Callback captures only the process-lifetime notifier.
                 // No capture resources, UIA, OCR or blocking work on WGC's thread.
-                frameArrival=pool.FrameArrived([notify=wakeOwner](auto const&,auto const&) noexcept {notify();});
+                // Keep a per-session counter separate from the owner's
+                // coalesced wakeups. Its lifetime survives late callbacks.
+                frameNotices=std::make_shared<std::atomic<uint64_t>>(0);
+                frameArrival=pool.FrameArrived([notify=wakeOwner,notices=frameNotices](auto const&,auto const&) noexcept {
+                    notices->fetch_add(1,std::memory_order_release);notify();
+                });
                 frameSubscribed=true;
             }catch(...){
                 std::cerr<<"Surface: WGC frame notification unavailable; using safety timer\n";
             }
         }
         session=pool.CreateCaptureSession(item);
+        nativeDirtySupported=live&&frameSubscribed&&
+            roots::surface::enableNativeDirtyRegions<GraphicsCaptureSession,Direct3D11CaptureFrame>(session);
+        if(live)std::cerr<<"Surface: native WGC dirty regions "<<(nativeDirtySupported?"ReportOnly available":"unavailable; using GPU comparison when supported")<<"\n";
         // Keep the OS capture indicator and normal capture restrictions.
         session.IsCursorCaptureEnabled(false);
         session.StartCapture();window=hwnd;state="waiting-for-frame";
@@ -764,6 +779,7 @@ struct OcrLane::Impl {
     uint64_t dynamicHash=0,dynamicFingerprint=0;
     bool dynamicFingerprintValid=false;
     roots::surface::TextureChangeMap frameChanges;
+    uint64_t nativeQuietFrames=0,nativePartialFrames=0,nativeFallbackFrames=0;
     uint64_t gpuQuietFrames=0,gpuPartialFrames=0,fullFrameReads=0,patchBytes=0;
     roots::surface::SceneActivity activity;
     roots::surface::ScreenStructure currentStructure{};
@@ -778,7 +794,8 @@ struct OcrLane::Impl {
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
-        dynamicHash=0;dynamicFingerprintValid=false;frameChanges.resetReference();activity={};currentStructure={};gpuStructure=false;
+        dynamicHash=0;dynamicFingerprintValid=false;frameChanges.resetReference();nativeReferenceValid=false;
+        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};currentStructure={};gpuStructure=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.clear();cropQueue.clear();
         if(debug)debug->reset(captureEpoch);
     }
@@ -1210,16 +1227,32 @@ struct OcrLane::Impl {
         if(window!=hwnd&&!begin(hwnd))return false;
         Direct3D11CaptureFrame frame{nullptr};
         bool sawStale=false;
+        roots::surface::FrameChangeMap nativeDirty;
+        unsigned dirtyCount=0,acquired=0;
+        bool nativeReportsValid=nativeDirtySupported;
+        bool drained=false;
+        int64_t latestFrameTime=lastNativeTime;
+        uint64_t noticeSnapshot=lastNativeNotice;
         // A free-threaded WGC pool can contain old buffered frames when UIA
         // takes longer than expected. Drain them and wait briefly for a
         // replacement, rather than invalidating discovery on every old frame.
         auto takeFresh=[&](int attempts){
             for(int attempt=0;attempt<attempts;++attempt){
                 if(GetForegroundWindow()!=hwnd)break;
+                drained=false;
                 for(int i=0;i<2;++i){
-                    auto next=pool.TryGetNextFrame();if(!next)break;
+                    auto next=pool.TryGetNextFrame();if(!next){drained=true;break;}
+                    ++acquired;
+                    if(nativeReportsValid){
+                        const int64_t stamp=next.SystemRelativeTime().count();
+                        if(stamp<=latestFrameTime||
+                           !roots::surface::accumulateNativeDirtyRegions(next,size.Width,size.Height,nativeDirty,dirtyCount))
+                            nativeReportsValid=false;
+                        latestFrameTime=stamp;
+                    }
                     if(frame)frame.Close();frame=next;
                 }
+                if(frameNotices)noticeSnapshot=frameNotices->load(std::memory_order_acquire);
                 if(frame){
                     LARGE_INTEGER q{},frequency{};bool timely=false;
                     if(QueryPerformanceCounter(&q)&&QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0){
@@ -1240,7 +1273,7 @@ struct OcrLane::Impl {
             // once and obtain a new frame under the current safety inspection.
             ++recaptures;
             if(!begin(hwnd))return false;
-            sawStale=false;takeFresh(12);
+            sawStale=false;nativeReportsValid=false;acquired=0;takeFresh(12);
             if(!frame){state="dynamic-recapture-pending";return false;}
         }
         bool fresh=false,reprojected=false,sameFrame=false;
@@ -1275,48 +1308,78 @@ struct OcrLane::Impl {
                     check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),native.put_void()));
                 }catch(...){native=nullptr;}
             }
-            if(!gpuEligible||!native)frameChanges.resetReference();
+            if(!gpuEligible||!native){frameChanges.resetReference();nativeReferenceValid=false;}
+            const auto comparisonTime=TrackClock::now();
+            // Native metadata is preferred only when its delivery history
+            // agrees with the admitted baseline. Coalesced/dropped or racing
+            // notifications, stale frames and periodic exact audits use the
+            // independent GPU reference comparison instead.
+            const bool nativeContinuity=nativeDirtySupported&&nativeReportsValid&&nativeReferenceValid&&
+                drained&&!sawStale&&acquired>0&&noticeSnapshot>=lastNativeNotice&&
+                noticeSnapshot-lastNativeNotice==acquired&&lastNativeTime>0&&latestFrameTime>lastNativeTime&&
+                lastExactChangeCheck!=TrackClock::time_point{}&&
+                comparisonTime-lastExactChangeCheck<std::chrono::seconds(1);
+            bool nativeUsed=false;
+            bool exactCompared=false;
             if(gpuEligible&&native&&dynamicPixels&&dynamicColor&&EqualRect(&before,&dynamicDesktop)){
-                roots::surface::FrameChangeMap delta;
-                bool compared=false;
-                try{compared=frameChanges.compare(native.get(),delta);}catch(...){frameChanges.resetReference();}
-                if(compared&&delta.empty()){
-                    // Exact RGB/alpha comparison, not an approximate hash.
-                    // No bitmap copy, grayscale conversion, fingerprint or
-                    // style pass is necessary for unchanged visual content.
+                auto reuseQuiet=[&]{
                     const bool semanticSame=semantic->size()==lastSemantic.size()&&
                         std::all_of(semantic->begin(),semantic->end(),[&](auto const& row){
                             return std::any_of(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return row==old;});
                         });
-                    fresh=!havePresentation||!semanticSame;sameFrame=true;
-                    handled=true;++gpuQuietFrames;
-                }else if(compared){
-                    auto regions=delta.partial(actual.Width,actual.Height);
-                    if(regions&&!regions->empty()){
+                    fresh=!havePresentation||!semanticSame;sameFrame=true;handled=true;
+                };
+                auto updateRegions=[&](std::vector<roots::surface::PixelRect> const& regions,bool metadata){
+                    std::vector<roots::surface::ColorPatch> patches;
+                    // This small structural summary is only needed for
+                    // changed frames, to retain the existing discovery gate.
+                    if(!onGpu)onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);
+                    if(!onGpu||!frameChanges.readPatches(native.get(),regions,patches))return false;
+                    if(metadata){
+                        // Native reports do not provide opacity information.
+                        // Preserve the existing grayscale conversion contract
+                        // by accepting only fully opaque changed patches.
+                        for(auto const& patch:patches)for(size_t i=3;i<patch.bgra.size();i+=4)
+                            if(patch.bgra[i]!=255)return false;
+                    }
+                    const RECT verified=screenBounds(hwnd);
+                    if(GetForegroundWindow()!=hwnd||!EqualRect(&verified,&before))return false;
+                    auto pixels=dynamicPixels.use_count()==1?std::const_pointer_cast<Pixels>(dynamicPixels):
+                        std::make_shared<Pixels>(*dynamicPixels);
+                    applyColorPatches(dynamicColor,*pixels,patches);
+                    // Partial metadata updates must not replace unreported
+                    // pixels in the GPU reference, or a later exact audit
+                    // could not detect missed changes.
+                    nativeReferenceValid=metadata?frameChanges.commitPatches(native.get(),regions):frameChanges.commit(native.get());
+                    if(!nativeReferenceValid)return false;
+                    dynamicPixels=std::move(pixels);++dynamicHash;dynamicFingerprintValid=false;
+                    currentStructure=structure;gpuStructure=true;fresh=true;sameFrame=false;
+                    handled=true;
+                    for(auto const& patch:patches)patchBytes+=patch.bgra.size();
+                    return true;
+                };
+                if(nativeContinuity){
+                    if(nativeDirty.empty()){
+                        reuseQuiet();nativeUsed=true;++nativeQuietFrames;
+                    }else if(auto regions=nativeDirty.partial(actual.Width,actual.Height,false);regions&&!regions->empty()){
                         try{
-                            std::vector<roots::surface::ColorPatch> patches;
-                            // Keep the existing structural activity summary
-                            // for deciding when detector discovery is due.
-                            onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);
-                            if(onGpu&&frameChanges.readPatches(native.get(),*regions,patches)){
-                                const RECT verified=screenBounds(hwnd);
-                                if(GetForegroundWindow()!=hwnd||!EqualRect(&verified,&before)){
-                                    frame.Close();invalidateDynamic();state="geometry-changed";return false;
-                                }
-                                // OCR jobs hold immutable snapshots. Copy on
-                                // write only when a worker still owns the old
-                                // gray plane; never mutate a queued job.
-                                auto pixels=dynamicPixels.use_count()==1?std::const_pointer_cast<Pixels>(dynamicPixels):
-                                    std::make_shared<Pixels>(*dynamicPixels);
-                                applyColorPatches(dynamicColor,*pixels,patches);
-                                if(frameChanges.commit(native.get())){
-                                    dynamicPixels=std::move(pixels);++dynamicHash;dynamicFingerprintValid=false;
-                                    currentStructure=structure;gpuStructure=true;fresh=true;sameFrame=false;
-                                    handled=true;++gpuPartialFrames;
-                                    for(auto const& patch:patches)patchBytes+=patch.bgra.size();
-                                }
-                            }
-                        }catch(...){frameChanges.resetReference();}
+                            if(updateRegions(*regions,true)){nativeUsed=true;++nativePartialFrames;}
+                        }catch(...){frameChanges.resetReference();nativeReferenceValid=false;}
+                    }
+                }
+                if(!handled){
+                    if(nativeDirtySupported)++nativeFallbackFrames;
+                    roots::surface::FrameChangeMap delta;
+                    bool compared=false;
+                    try{compared=frameChanges.compare(native.get(),delta);}catch(...){frameChanges.resetReference();nativeReferenceValid=false;}
+                    if(compared){
+                        exactCompared=true;
+                        if(delta.empty()){
+                            reuseQuiet();++gpuQuietFrames;
+                        }else if(auto regions=delta.partial(actual.Width,actual.Height);regions&&!regions->empty()){
+                            try{if(updateRegions(*regions,false))++gpuPartialFrames;}
+                            catch(...){frameChanges.resetReference();nativeReferenceValid=false;}
+                        }
                     }
                 }
             }
@@ -1345,6 +1408,8 @@ struct OcrLane::Impl {
                 if(gpuEligible&&native){
                     try{gpuReference=frameChanges.commit(native.get());}catch(...){frameChanges.resetReference();}
                 }
+                nativeReferenceValid=gpuReference;
+                exactCompared=true;
                 if(gpuReference){
                     // A GPU-confirmed changed frame gets a monotonically
                     // increasing revision, no CPU-wide FNV pass.
@@ -1360,6 +1425,11 @@ struct OcrLane::Impl {
                 dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
                 currentStructure=structure;gpuStructure=onGpu;fresh=true;++fullFrameReads;
             }
+            // Every admitted frame establishes the next notice/time
+            // boundary. A metadata failure is never treated as no change.
+            if(frameNotices)lastNativeNotice=noticeSnapshot;
+            lastNativeTime=frame.SystemRelativeTime().count();
+            if(exactCompared&&!nativeUsed)lastExactChangeCheck=comparisonTime;
             frame.Close();
         }else{
             const RECT nowBounds=screenBounds(hwnd);
@@ -1417,7 +1487,8 @@ struct OcrLane::Impl {
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
                 <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
                 <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks
-                <<"; GPU unchanged "<<gpuQuietFrames<<"; GPU partial "<<gpuPartialFrames
+                <<"; native unchanged "<<nativeQuietFrames<<"; native partial "<<nativePartialFrames
+                <<"; native fallback "<<nativeFallbackFrames<<"; GPU unchanged "<<gpuQuietFrames<<"; GPU partial "<<gpuPartialFrames
                 <<"; full frame reads "<<fullFrameReads<<"; patch bytes "<<patchBytes<<"\n";
             {std::lock_guard lock(workerGate);std::cerr<<"Surface: OCR crop outcomes "<<cropAttempts<<"; empty "<<cropEmpty<<"; weak "<<cropWeak<<"; credible "<<cropCredible<<"\n";}
         }

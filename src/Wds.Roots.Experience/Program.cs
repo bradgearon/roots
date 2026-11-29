@@ -97,9 +97,13 @@ try
     var devicePath = Path.Combine(directory, "device-id.txt");
     if (!File.Exists(devicePath)) File.WriteAllText(devicePath, Guid.NewGuid().ToString("N"), Encoding.ASCII);
     var device = Guid.Parse(File.ReadAllText(devicePath));
-    using var privateTree = new NativeTree(database);
     using var cancellation = new CancellationTokenSource();
     using var shutdown = new ConsoleShutdown(cancellation, "Roots Surface", TimeSpan.FromSeconds(5));
+    using var privateTree = new NativeTree(database);
+    // The enclosing finally arms the deadline before the using declarations
+    // dispose the database and lease, even if startup fails after Tree open.
+    try{
+    Console.WriteLine($"Roots Tree DLL owner: Surface receiver PID {Environment.ProcessId}.");
     var initial=control.Read();
     string watcherRun=Guid.NewGuid().ToString("N");
     control.PublishWorker(new(watcherRun,excluded.ToArray(),initial.Epoch==""?Guid.Empty.ToString("N"):initial.Epoch,false,
@@ -229,43 +233,56 @@ try
                     throw new InvalidOperationException("Surface agent exited: "+active.ExitCode);
                 }
             }catch(OperationCanceledException) when(pass.IsCancellationRequested){}
+             catch{shutdown.BeginShutdown();throw;}
             finally{
-                // Actual Surface shutdown only: Experience pause does not
-                // reach this path when live translation is enabled.
-                pass.Cancel();
+                // Stop accepting new work first. On Windows the non-inherited
+                // job handle owns this child and its descendants. Closing the
+                // pipe or awaiting a translation must not be a prerequisite
+                // for stopping a stuck native reader.
+                var cancelling=pass.CancelAsync();
                 try{
-                    if(presentation!=null)await presentation.DisposeAsync();
+                    try{
+                        if(child!=null&&!child.HasExited)
+                            child.Kill(entireProcessTree:true);
+                    }catch(InvalidOperationException) when(child?.HasExited==true){}
+                    finally{childJob.Dispose();}
+                    if(child!=null&&!child.WaitForExit(2000)){
+                        shutdown.BeginShutdown();
+                        throw new InvalidOperationException("Native Surface reader did not stop.");
+                    }
                 }finally{
-                try{
-                    if(child!=null){
-                        try{child.StandardInput.Close();}catch(IOException){}
-                        if(!child.HasExited){
-                            try{child.Kill(entireProcessTree:true);}
-                            catch(InvalidOperationException) when(child.HasExited){}
+                    try{
+                        await cancelling;
+                        if(presentation!=null)await presentation.DisposeAsync();
+                        if(monitor!=null)await monitor;
+                    }finally{
+                        if(child!=null){
+                            // The process has been asked to exit before its
+                            // streams are disposed; a pending pipe writer
+                            // cannot keep the native job alive.
+                            try{child.StandardInput.Dispose();}catch(IOException){}
+                            finally{child.Dispose();}
                         }
                     }
-                }finally{
-                    childJob.Dispose();
-                    if(child!=null){
-                        try{
-                            if(!child.WaitForExit(2000))
-                                throw new InvalidOperationException("Native Surface reader did not stop.");
-                        }finally{child.Dispose();}
-                    }
-                }
                 }
                 control.PublishWorker(descriptor with {Active=false,ExperienceReady=false,TranslationActive=false});
-                if(monitor!=null)await monitor;
             }
         }
     }catch(OperationCanceledException) when(cancellation.IsCancellationRequested){}
     finally{
-        cancellation.Cancel();
-        try{await backupTask.WaitAsync(TimeSpan.FromMilliseconds(500));}
-        catch(TimeoutException){}catch(OperationCanceledException){}
+        shutdown.BeginShutdown();
+        await cancellation.CancelAsync();
+        // Do not abandon a native SQLite backup on a thread-pool task.
+        // Let it release its own SafeHandle; the process watchdog bounds
+        // shutdown if native I/O does not finish.
+        try{await backupTask;}
+        catch(OperationCanceledException) when(cancellation.IsCancellationRequested){}
+        privateTree.Dispose();
         Console.WriteLine($"Capture stopped. {textEvents} text events, {activityEvents} activity intervals committed.");
+        Console.WriteLine($"Roots Surface Tree handles disposed; receiver exiting (PID {Environment.ProcessId}).");
     }
     return 0;
+    }finally{shutdown.BeginShutdown();}
 }
 catch (Exception e)
 {
