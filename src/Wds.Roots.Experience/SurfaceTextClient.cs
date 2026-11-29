@@ -21,7 +21,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly HashSet<string> activeTexts=new(StringComparer.Ordinal);
     private readonly Dictionary<string,Classification> labels=new(StringComparer.Ordinal);
     private readonly Queue<string> labelOrder=new();
-    private long lastReport,requests,translated,unchanged,retries,stale,classified;
+    private long lastReport,lastFailureReport,requests,translated,unchanged,retries,stale,classified;
     private Dictionary<ulong,SurfaceTextPacket>? incoming;
     private string sceneSource="",incomingSource="";
     private Dictionary<ulong,SurfaceTextPacket> scene=new();
@@ -232,12 +232,17 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                     }
                     WakeDelivery();
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
-                 catch(Exception){
+                 catch(Exception ex){
                     lock(gate){
                         var matching=scene.Values.Where(current=>SameText(current,p)&&!completed.ContainsKey(current.Element)).ToArray();
+                        long now=Environment.TickCount64;
+                        if(!work.Deadline.IsCancellationRequested&&matching.Length>0&&(lastFailureReport==0||now-lastFailureReport>=5000)){
+                            lastFailureReport=now;
+                            Console.Error.WriteLine("Surface: translation request failed: "+ex.GetType().Name);
+                        }
                         if(matching.Length>0){
                             ++retries;
-                            foreach(var item in matching)retryAt[item.Element]=Environment.TickCount64+1500;
+                            foreach(var item in matching)retryAt[item.Element]=Environment.TickCount64+3000;
                         }else ++stale;
                     }
                 }finally{

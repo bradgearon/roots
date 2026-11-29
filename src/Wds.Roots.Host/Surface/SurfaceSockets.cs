@@ -119,7 +119,10 @@ internal sealed class SurfaceSockets
                             ?p with{Kind=SurfaceWire.Original,Text=""}:p with{Kind=SurfaceWire.Translated,Text=value.Translation};
                         _=SurfaceWire.EncodeText(reply);
                     }catch(OperationCanceledException) when(request.IsCancellationRequested){return;}
-                    catch(Exception){reply=p with{Kind=SurfaceWire.Retry,Text=""};}
+                    catch(Exception ex){
+                        Console.Error.WriteLine("Surface: parallel translation request failed: "+ex.GetType().Name);
+                        reply=p with{Kind=SurfaceWire.Retry,Text=""};
+                    }
                     if(!request.IsCancellationRequested)await Reply(reply);
                 }catch(OperationCanceledException){}
                 catch(Exception ex){Console.Error.WriteLine("Surface parallel reply: "+ex.GetType().Name);stop.Cancel();ws.Abort();}
