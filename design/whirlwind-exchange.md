@@ -12,6 +12,10 @@ Winds may convey scoped records/deltas, Branches, RNA tiles, GGUF tensor project
 
 Follow [decentralized identity and channel promotion](decentralized-identity.md). Extend the compact distributed discovery index with minimal signed participant/device/controller references, not a global account directory. Verify device membership and resource control independently of transport identity; preserve legacy peer identifiers and saved Axons. A promoted participant can have preferred Axon exchange and Astro cooperation across authorized devices, with device overrides, explicit grants and revocation. Website/Google/self-hosted account association is optional, private and never a transfer or compute credential.
 
+## Knowledge discovery
+
+See [knowledge index and distributed search](knowledge-index.md) for incremental local Tree statistics, eligible public Branch summaries, secondary topic/language indexes and bounded query routing through the same mesh. Combine opportunistic peer discovery with signed catalog sequences and sparse chronological Merkle reconciliation. Search and presence remain distinct from authorization and transfer; never publish private statistics.
+
 ## Development plane
 
 A peer may subscribe to a Branch, receive pieces, investigate unresolved questions, propose new relations, train a local candidate, evaluate results and return scoped deltas. The receiving authority independently judges and grafts accepted contributions, retaining origin and conflicting evidence; repeated echoes are not independent confirmation. Honeycomb sustains authorized neighborhoods; only evaluated beneficial feedback qualifies as Honey. Whirlwind episode metrics remain separate from transfer bytes, replication and compute receipts.
