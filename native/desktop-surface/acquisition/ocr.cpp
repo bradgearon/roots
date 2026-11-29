@@ -735,7 +735,10 @@ struct OcrLane::Impl {
         if(std::any_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,region);}))return false;
         int w=region.right-region.left,h=region.bottom-region.top;
         if(w<3||h<5||uint64_t(w)*h>2097152)return false;
-        double factor=std::min(h<24?2.0:h>96?64.0/h:1.0,1600.0/w);
+        const bool compact=roots::surface::compactTextRegion(w,h,score);
+        // Small two-character menu labels need enough glyph pixels for
+        // recognition. Do not run sparse-page segmentation on a single word.
+        double factor=std::min(compact&&h<40?std::min(3.0,48.0/h):h<24?2.0:h>96?64.0/h:1.0,1600.0/w);
         constexpr int border=8;
         int cw=std::max(3,int(std::lround(w*factor))),ch=std::max(5,int(std::lround(h*factor)));
         int ww=cw+border*2,hh=ch+border*2;
@@ -780,7 +783,7 @@ struct OcrLane::Impl {
             return value;
         };
         const bool largeTitle=score>=.60f&&h>=64;
-        const int mode=w>=h*1.5?7:11;
+        const int mode=compact?8:w>=h*1.5?7:11;
         // A bright title on animated scenery often needs the opposite
         // polarity from the average border. Try isolated light ink first
         // on large detector boxes; never assume the border is uniform.
@@ -788,6 +791,11 @@ struct OcrLane::Impl {
         if(!largeTitle){
             ok=run(crop,mode,rows);
             if(std::any_of(rows.begin(),rows.end(),credible))return true;
+            if(compact&&currentJob(job)){
+                std::vector<SurfaceText> line;ok=run(crop,7,line)||ok;
+                if(merit(line)>merit(rows)||(rows.empty()&&!line.empty()))rows=std::move(line);
+                if(std::any_of(rows.begin(),rows.end(),credible))return true;
+            }
         }
         if(!currentJob(job))return ok;
         double total=0;for(int i=0;i<256;++i)total+=double(i)*histogram[i];
@@ -818,9 +826,12 @@ struct OcrLane::Impl {
                 if(merit(raw)>merit(rows)||(rows.empty()&&!raw.empty()))rows=std::move(raw);
             }
         }
+        // A highlighted menu label often consists of bright outlined ink
+        // surrounded by a colored gradient and an adjacent icon.
+        if(merit(rows)==0&&compact)thresholdPass(true,std::clamp(std::max(threshold+12,upper-12),120,248),8);
         if(merit(rows)==0)thresholdPass(invert,threshold,mode);
         if(merit(rows)==0)thresholdPass(!invert,threshold,mode);
-        if(merit(rows)==0&&largeTitle)thresholdPass(true,std::clamp(std::max(threshold+12,upper-12),120,248),13);
+        if(merit(rows)==0&&(largeTitle||compact))thresholdPass(true,std::clamp(std::max(threshold+12,upper-12),120,248),13);
         return ok;
     }
     void publishCrop(Job const& job,std::vector<SurfaceText> const& rows){
