@@ -17,6 +17,22 @@ struct FrameChangeMap {
         const int i=y*columns+x;
         return (bits[i/32]&(uint32_t(1)<<(i%32)))!=0;
     }
+    // Cover a native dirty rectangle with the same exact integer-partitioned
+    // tiles used by the shader. Reject malformed/out-of-extent reports;
+    // the caller can always compare complete textures instead.
+    bool includeRect(PixelRect r,int w,int h)noexcept{
+        if(w<columns||h<rows||r.left<0||r.top<0||r.right<=r.left||r.bottom<=r.top||
+           r.right>w||r.bottom>h)return false;
+        auto tile=[](int pixel,int extent,int count){
+            return int(((int64_t(pixel)+1)*count-1)/extent);
+        };
+        for(int y=tile(r.top,h,rows);y<=tile(r.bottom-1,h,rows);++y)
+            for(int x=tile(r.left,w,columns);x<=tile(r.right-1,w,columns);++x){
+                const int i=y*columns+x;
+                bits[i/32]|=uint32_t(1)<<(i%32);
+            }
+        return true;
+    }
     bool empty()const noexcept{
         for(auto word:bits)if(word)return false;
         return true;
@@ -24,8 +40,8 @@ struct FrameChangeMap {
     // Merge adjacent tiles into rectangular horizontal runs, extending a
     // previous run vertically when possible. Large/fragmented changes use
     // the original full-frame path instead of hundreds of tiny copies.
-    std::optional<std::vector<PixelRect>> partial(int w,int h)const{
-        if(w<columns||h<rows||!opaque)return {};
+    std::optional<std::vector<PixelRect>> partial(int w,int h,bool requireOpaque=true)const{
+        if(w<columns||h<rows||(requireOpaque&&!opaque))return {};
         std::vector<PixelRect> regions;
         uint64_t area=0;
         for(int y=0;y<rows;++y)for(int x=0;x<columns;){

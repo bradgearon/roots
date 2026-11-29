@@ -44,6 +44,18 @@ int main(){
     changeMap.opaque=true;changeMap.bits.fill(~uint32_t(0));check(!changeMap.partial(1920,1080));
     changeMap.bits.fill(0);for(int i=0;i<13;++i)set(i*2,0);
     check(!changeMap.partial(1920,1080));
+    // Native rectangles share the shader's odd-size tile partition.
+    FrameChangeMap dirty;
+    check(dirty.includeRect({10,10,11,11},321,181));
+    check(dirty.changed(1,1)&&!dirty.changed(0,0));
+    check(dirty.includeRect({320,180,321,181},321,181));
+    check(dirty.changed(31,17));
+    check(!dirty.includeRect({0,0,322,181},321,181));
+    check(!dirty.includeRect({0,0,0,1},321,181));
+    auto dirtyPatches=dirty.partial(321,181,false);
+    check(dirtyPatches&&dirtyPatches->size()==2);
+    check(!dirty.partial(321,181)); // native metadata does not establish opacity
+    check(dirty.includeRect({0,0,321,181},321,181)&&!dirty.partial(321,181,false));
     std::vector<uint8_t> image(64*64,20);
     auto flat=describeScreen(image.data(),64,64,64);check(flat.tiles[0].luminance==20&&flat.tiles[0].horizontal==0);
     std::vector<float> map(32*16,0.f);
