@@ -8,7 +8,16 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
 {
     private readonly SemaphoreSlim connectGate=new(1,1);
     private Connection? current;
-    private long nextId;
+    private long nextId,reconnectAfter;
+    private static string FailureKind(Exception ex)=>ex switch{
+        WebSocketException ws=>$"{ws.GetType().Name}/{ws.WebSocketErrorCode}",
+        _=>ex.GetType().Name
+    };
+    private async Task<string> ReadToken(CancellationToken ct){
+        string secret=(await File.ReadAllTextAsync(tokenPath,ct)).Trim();
+        if(secret.Length!=64||!secret.All(Uri.IsHexDigit))throw new InvalidDataException("Invalid local token.");
+        return secret;
+    }
     private sealed class Connection : IAsyncDisposable
     {
         private readonly ClientWebSocket socket;
@@ -40,7 +49,11 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
                     promises.Complete(p);
                 }
                 Fail(new IOException("Surface translation socket closed."));
-            }catch(Exception ex){Fail(ex);}
+            }catch(Exception ex){
+                if(!token.IsCancellationRequested)
+                    Console.Error.WriteLine("Surface: translation socket receive failed: "+FailureKind(ex));
+                Fail(ex);
+            }
         }
         private async Task SendAsync(byte[] bytes,CancellationToken ct)
         {
@@ -86,21 +99,48 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
         await connectGate.WaitAsync(ct);
         try{
             if(current?.Ready==true)return current;
-            if(current!=null){await current.DisposeAsync();current=null;}
+            if(current!=null){
+                await current.DisposeAsync();current=null;
+                reconnectAfter=Math.Max(reconnectAfter,Environment.TickCount64+1000);
+            }
+            // A reconnect is demand-driven and shared by all workers.
+            // Wait once for a known cooldown deadline; never probe in a loop.
+            long delay=reconnectAfter-Environment.TickCount64;
+            if(delay>0)await Task.Delay(TimeSpan.FromMilliseconds(delay),ct);
             var socket=new ClientWebSocket();
             try{
-                string secret=(await File.ReadAllTextAsync(tokenPath,ct)).Trim();
-                if(secret.Length!=64||!secret.All(Uri.IsHexDigit))throw new InvalidDataException("Invalid local token.");
+                using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromSeconds(3));
+                string secret=await ReadToken(limit.Token);
                 socket.Options.Proxy=null;socket.Options.SetRequestHeader("X-SixStars-Token",secret);
-                await socket.ConnectAsync(new Uri("ws://127.0.0.1:8224/api/surface/v2/text"),ct);
+                socket.Options.CollectHttpResponseDetails=true;
+                await socket.ConnectAsync(new Uri("ws://127.0.0.1:8224/api/surface/v2/text"),limit.Token);
+                reconnectAfter=0;
+                Console.Error.WriteLine("Surface: translation socket v2 connected; correlated parallel requests enabled.");
                 return current=new Connection(socket,stopping);
-            }catch{socket.Dispose();throw;}
+            }catch(Exception ex){
+                int status=(int)socket.HttpStatusCode;
+                socket.Dispose();
+                if(!ct.IsCancellationRequested){
+                    reconnectAfter=Environment.TickCount64+3000;
+                    string detail=status switch{
+                        404=>"v2 endpoint missing; stop the old host and rebuild/restart launch.cmd",
+                        401 or 403=>"local socket authorization rejected; verify the host and pairing token",
+                        503=>"host socket capacity unavailable",
+                        _=>FailureKind(ex)
+                    };
+                    Console.Error.WriteLine($"Surface: translation socket upgrade failed (HTTP {status}; {detail}). Socket-only; next attempt on pending demand.");
+                }
+                throw;
+            }
         }finally{connectGate.Release();}
     }
     public async Task<SurfaceTextPacket> RequestAsync(SurfaceTextPacket element,string? source,CancellationToken ct)
     {
         var connection=await ConnectAsync(ct);
         var request=element with{Element=checked((ulong)Interlocked.Increment(ref nextId))};
+        // The reader resolves the independent request promise. No HTTP
+        // compatibility transport, health polling, or repeated result reads.
         return await connection.RequestAsync(request,source,ct);
     }
     public async ValueTask DisposeAsync()
