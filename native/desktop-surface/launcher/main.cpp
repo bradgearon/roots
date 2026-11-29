@@ -474,6 +474,10 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
             if(validEpoch(value)){experience->set(std::move(value));PostThreadMessageW(ownerThread,Tick,0,0);}
             continue;
         }
+        if(overlay&&line.starts_with("O\t")&&line.size()<=24){
+            try{size_t used=0;auto id=std::stoull(line.substr(2),&used);if(id&&used==line.size()-2)overlay->original(id);}catch(...){}
+            continue;
+        }
         if(!overlay||line.size()>16500||!line.starts_with("T\t"))continue;
         const auto sep=line.find('\t',2);if(sep==std::string::npos||sep>24)continue;
         try{

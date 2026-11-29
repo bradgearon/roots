@@ -172,6 +172,7 @@ public:
     }
     void debugDraw(OverlayScene const& scene,roots::surface::DebugSnapshot const& d,
             std::unordered_map<uint64_t,std::wstring> const& translations,
+            std::unordered_set<uint64_t> const& originals,
             std::unordered_set<uint64_t> const& painted,DrawReport& report){
         const RECT r=scene.sourceBounds;const float w=float(r.right-r.left),h=float(r.bottom-r.top);
         if(w<8||h<8)return;
@@ -226,7 +227,7 @@ public:
         for(auto const& e:scene.elements){
             eligible.insert(e.id);
             bool hasReply=translations.contains(e.id),didDraw=painted.contains(e.id);
-            outline(e.bounds,didDraw?green:hasReply?violet:amber,L"E"+std::to_wstring(e.id),false);
+            outline(e.bounds,didDraw?green:hasReply?violet:originals.contains(e.id)?gray:amber,L"E"+std::to_wstring(e.id),false);
         }
         for(auto const& t:scene.tracks)if(!eligible.contains(t.id))
             outline(t.bounds,violet,L"T"+std::to_wstring(t.id),false);
@@ -260,13 +261,13 @@ public:
         label(first,9,4,panel-10,status);
         label(second,9,21,panel-10,0xffeef5fa);
         label(third,9,38,panel-10,gray);
-        label(L"D cyan: last detect   O gray: fallback   E amber: no reply   green: drawn   violet: not drawn",9,55,panel-10,0xffeef5fa);
+        label(L"D cyan: last detect   O gray: fallback   E amber: pending   green: drawn   gray: original   violet: not drawn",9,55,panel-10,0xffeef5fa);
         report.debug=true;
     }
     // Return false for a device/presentation failure, true for a successfully
     // committed transparent or populated frame.
     bool draw(HWND window,OverlayScene const& scene,std::unordered_map<uint64_t,std::wstring> const& translations,
-              bool probe,roots::surface::DebugSnapshot const& debug,DrawReport& report){
+              bool probe,roots::surface::DebugSnapshot const& debug,std::unordered_set<uint64_t> const& originals,DrawReport& report){
         report={};
         auto fail=[&](const char* stage,unsigned long error=0){
             report.failure=stage;report.error=error;return false;
@@ -299,7 +300,7 @@ public:
             canvas->PopAxisAlignedClip();++report.drawn;
             if(scene.debug)painted.insert(e.id);
         }
-        if(scene.debug)debugDraw(scene,debug,translations,painted,report);
+        if(scene.debug)debugDraw(scene,debug,translations,originals,painted,report);
         if(probe&&!scene.debug&&w>=80&&h>=30){
             ComPtr<ID2D1SolidColorBrush> brush;
             if(SUCCEEDED(canvas->CreateSolidColorBrush(D2D1::ColorF(0.05f,0.8f,0.35f,1.f),&brush))){
@@ -345,6 +346,7 @@ struct RetainedOverlay::Impl {
     std::mutex mutex;
     OverlayScene scene;
     std::unordered_map<uint64_t,std::wstring> translations;
+    std::unordered_set<uint64_t> originals;
     uint64_t revision=1, observation=0;
     Clock::time_point refreshed{};
     bool stopping=false,software=false,probe=false,recordable=false;
@@ -413,13 +415,14 @@ struct RetainedOverlay::Impl {
             MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
             OverlayScene next;
             std::unordered_map<uint64_t,std::wstring> text;
+            std::unordered_set<uint64_t> originalIds;
             uint64_t version=0,seen=0;Clock::time_point latest;
             {
                 std::lock_guard lock(mutex);if(stopping)break;
                 version=revision;seen=observation;latest=refreshed;
                 next.source=scene.source;next.pid=scene.pid;next.sourceBounds=scene.sourceBounds;
                 next.debug=scene.debug;next.feed=scene.feed;next.debugEpoch=scene.debugEpoch;
-                if(version!=rendered){next=scene;text=translations;}
+                if(version!=rendered){next=scene;text=translations;originalIds=originals;}
             }
             bool valid=seen!=rejectedObservation&&sourceValid(next)&&Clock::now()-latest<std::chrono::seconds(8);
             if(!valid){
@@ -434,7 +437,7 @@ struct RetainedOverlay::Impl {
                 // The worker mailbox may advance even while the acquisition
                 // loop is blocked in UIA. Use the latest matching scene.
                 if(scene.source!=next.source||scene.debugEpoch!=next.debugEpoch||scene.feed!=next.feed)continue;
-                next=scene;text=translations;version=revision;
+                next=scene;text=translations;originalIds=originals;version=revision;
             }
             if(version==rendered&&!debugChanged){
                 if(visible&&Clock::now()-lastRaise>=std::chrono::milliseconds(250)){
@@ -451,7 +454,7 @@ struct RetainedOverlay::Impl {
                 visible=false;rendered=version;report(next.pid,{},"awaiting-translations");continue;
             }
             DrawReport d;
-            if(!graphics.draw(window,next,text,probe,debug,d)){
+            if(!graphics.draw(window,next,text,probe,debug,originalIds,d)){
                 ShowWindow(window,SW_HIDE);visible=false;rendered=0;
                 report(next.pid,d,d.failure);
                 if(!warp){warp=true;if(graphics.init(true))continue;}
@@ -489,6 +492,7 @@ void RetainedOverlay::publish(OverlayScene next){
             if(std::none_of(next.elements.begin(),next.elements.end(),[&](auto const& e){return e.id==it->first;}))
                 it=impl->translations.erase(it);else ++it;
         }
+        std::erase_if(impl->originals,[&](uint64_t id){return std::none_of(next.elements.begin(),next.elements.end(),[&](auto const& e){return e.id==id;});});
         impl->scene=std::move(next);++impl->revision;
     }
     if(impl->wake)SetEvent(impl->wake);
@@ -499,7 +503,13 @@ void RetainedOverlay::translate(uint64_t id,std::wstring text){
     if(std::none_of(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;}))return;
     auto it=impl->translations.find(id);
     if(it!=impl->translations.end()&&it->second==text)return;
-    impl->translations[id]=std::move(text);++impl->revision;
+    impl->originals.erase(id);impl->translations[id]=std::move(text);++impl->revision;
     if(impl->wake)SetEvent(impl->wake);
+}
+void RetainedOverlay::original(uint64_t id){
+    std::lock_guard lock(impl->mutex);
+    if(std::none_of(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;}))return;
+    if(impl->translations.contains(id))return;
+    if(impl->originals.insert(id).second){++impl->revision;if(impl->wake)SetEvent(impl->wake);}
 }
 void RetainedOverlay::clear(){publish({});}

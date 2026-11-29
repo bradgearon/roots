@@ -44,6 +44,7 @@ public:
     RetainedOverlay& operator=(const RetainedOverlay&)=delete;
     void publish(OverlayScene scene);
     void translate(uint64_t id,std::wstring text);
+    void original(uint64_t id);
     void clear();
 private:
     struct Impl;
