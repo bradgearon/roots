@@ -47,20 +47,20 @@ inline ScreenDelta compareScreen(ScreenStructure const& a,ScreenStructure const&
     }
     return d;
 }
-enum class DiscoveryReason {none,initial,settled,deadline,recovery};
+enum class DiscoveryReason {none,initial,settled,deadline,recovery,trackLoss};
 inline const char* discoveryReason(DiscoveryReason r){
     switch(r){case DiscoveryReason::initial:return "initial";case DiscoveryReason::settled:return "settled";case DiscoveryReason::deadline:return "motion-deadline";
-        case DiscoveryReason::recovery:return "periodic-recovery";default:return "none";}
+        case DiscoveryReason::recovery:return "periodic-recovery";case DiscoveryReason::trackLoss:return "track-loss";default:return "none";}
 }
 // Debounced activity: compare against both the previous sample and the last
 // submitted scene. Start a pending change once, never reset its deadline.
 class SceneActivity {
     ScreenStructure previous{},submitted{};
     uint64_t since{},stableSince{},lastSubmit{},lastRecovery{};
-    bool initialized=false,waiting=false,submittedOnce=false;
+    bool initialized=false,waiting=false,submittedOnce=false,urgent=false;
     unsigned motionCells{};
 public:
-    static constexpr uint64_t settleMs=180,deadlineMs=900,recoveryMs=4000,minIntervalMs=300;
+    static constexpr uint64_t settleMs=80,deadlineMs=400,recoveryMs=4000,minIntervalMs=150;
     bool isSettling()const noexcept{return waiting;}
     unsigned changedCells()const noexcept{return motionCells;}
     unsigned settledFor(uint64_t now)const noexcept{return waiting?unsigned(std::min(settleMs,now-stableSince)):0;}
@@ -74,12 +74,14 @@ public:
         bool moving=motion.changed>=4||motion.strong>=1||motion.structural>=2;
         bool significant=!submittedOnce||lost||change.changed>=4||change.strong>=1||change.structural>=2;
         if(!waiting&&significant){waiting=true;since=stableSince=now;}
+        urgent|=lost; // retain the request if the minimum interval has not elapsed
         if(waiting&&moving)stableSince=now;
         const bool allowed=!submittedOnce||now-lastSubmit>=minIntervalMs;
         // Recovery has its own clock: continuous motion may keep submitting
         // deadline checks but must not starve re-reading existing regions.
         if(submittedOnce&&allowed&&now-lastRecovery>=recoveryMs)return DiscoveryReason::recovery;
         if(waiting&&allowed){
+            if(urgent)return DiscoveryReason::trackLoss;
             if(now-stableSince>=settleMs)return DiscoveryReason::settled;
             if(now-since>=deadlineMs)return DiscoveryReason::deadline;
         }
@@ -87,7 +89,7 @@ public:
     }
     void markSubmitted(ScreenStructure const& s,uint64_t now,DiscoveryReason reason){
         if(!submittedOnce||reason==DiscoveryReason::recovery)lastRecovery=now;
-        submitted=s;submittedOnce=true;waiting=false;lastSubmit=now;
+        submitted=s;submittedOnce=true;waiting=false;urgent=false;lastSubmit=now;
     }
 };
 }

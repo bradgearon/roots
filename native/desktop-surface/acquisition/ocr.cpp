@@ -496,9 +496,12 @@ SoftwareBitmap safeColor(SoftwareBitmap const& image,RECT desktop,std::vector<RE
 struct OcrLane::Impl {
     IDirect3DDevice device{nullptr};
     const bool live;
+    void(*const wakeOwner)();
     std::unique_ptr<RecognitionEngine> recognizer;
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
+    winrt::event_token frameArrival{};
+    bool frameSubscribed=false;
     GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::SizeInt32 size{};
     HWND window{};
@@ -518,7 +521,7 @@ struct OcrLane::Impl {
     std::vector<TrackedLine> tracked;
     unsigned carried=0;
 
-    explicit Impl(bool dynamic,bool diagnostics):live(dynamic),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
+    explicit Impl(bool dynamic,bool diagnostics,void(*wake)()):live(dynamic),wakeOwner(wake),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
         if(!live)recognizer=std::make_unique<RecognitionEngine>();
         try{
             if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
@@ -562,6 +565,10 @@ struct OcrLane::Impl {
             static_cast<uint64_t>(s.Width)*s.Height<=16777216;
     }
     void reset() noexcept {
+        if(frameSubscribed){
+            try{if(pool)pool.FrameArrived(frameArrival);}catch(...){}
+            frameSubscribed=false;
+        }
         try { if(session)session.Close(); }catch(...){}
         try { if(pool)pool.Close(); }catch(...){}
         session=nullptr;pool=nullptr;item=nullptr;window=nullptr;
@@ -581,6 +588,16 @@ struct OcrLane::Impl {
         if(!fits(size)){state="window-over-pixel-budget";reset();return false;}
         pool=Direct3D11CaptureFramePool::CreateFreeThreaded(device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+        if(live&&wakeOwner){
+            try{
+                // Callback captures only the process-lifetime notifier.
+                // No capture resources, UIA, OCR or blocking work on WGC's thread.
+                frameArrival=pool.FrameArrived([notify=wakeOwner](auto const&,auto const&) noexcept {notify();});
+                frameSubscribed=true;
+            }catch(...){
+                std::cerr<<"Surface: WGC frame notification unavailable; using safety timer\n";
+            }
+        }
         session=pool.CreateCaptureSession(item);
         // Keep the OS capture indicator and normal capture restrictions.
         session.IsCursorCaptureEnabled(false);
@@ -716,7 +733,7 @@ struct OcrLane::Impl {
     uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
     uint64_t recognizedRows=0,admittedRows=0,unmatchedRows=0,staleFrameCount=0,recaptures=0;
     uint64_t cropAttempts=0,cropEmpty=0,cropWeak=0,cropCredible=0;
-    uint64_t settledChecks=0,deadlineChecks=0,recoveryChecks=0;
+    uint64_t settledChecks=0,deadlineChecks=0,recoveryChecks=0,lossChecks=0;
 
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
@@ -831,11 +848,16 @@ struct OcrLane::Impl {
                 job.pixels->height,job.pixels->width,pixelRect(row.bounds));
             result.candidates.push_back({row,pattern});
         }
-        std::lock_guard lock(workerGate);
-        if(stopping||job.epoch!=captureEpoch)return;
-        if(completed.size()>=256)completed.pop_front();
-        completed.push_back(std::move(result)); // do not overwrite another worker's results
-        debugJob(job,[&](DebugSnapshot& d){if(d.result==job.serial)d.lines+=static_cast<unsigned>(rows.size());});
+        {
+            std::lock_guard lock(workerGate);
+            if(stopping||job.epoch!=captureEpoch)return;
+            if(completed.size()>=256)completed.pop_front();
+            completed.push_back(std::move(result)); // do not overwrite another worker's results
+            debugJob(job,[&](DebugSnapshot& d){if(d.result==job.serial)d.lines+=static_cast<unsigned>(rows.size());});
+        }
+        // A quiet source may not publish another frame after OCR finishes.
+        // Prompt the owner to admit completed results without waiting for a timer.
+        if(wakeOwner)wakeOwner();
     }
     void cropStatsLocked(uint64_t epoch){
         if(debug)debug->change(epoch,[&](DebugSnapshot& d){
@@ -1014,6 +1036,7 @@ struct OcrLane::Impl {
         switch(reason){
             case roots::surface::DiscoveryReason::initial:
             case roots::surface::DiscoveryReason::settled:++settledChecks;break;
+            case roots::surface::DiscoveryReason::trackLoss:++lossChecks;break;
             case roots::surface::DiscoveryReason::deadline:++deadlineChecks;break;
             case roots::surface::DiscoveryReason::recovery:++recoveryChecks;break;
             default:break;
@@ -1285,7 +1308,7 @@ struct OcrLane::Impl {
                 <<"; OCR rows "<<recognizedRows<<"; admitted "<<admittedRows<<"; shape unmatched "<<unmatchedRows
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
                 <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
-                <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"\n";
+                <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks<<"\n";
             {std::lock_guard lock(workerGate);std::cerr<<"Surface: OCR crop outcomes "<<cropAttempts<<"; empty "<<cropEmpty<<"; weak "<<cropWeak<<"; credible "<<cropCredible<<"\n";}
         }
         return true;
@@ -1399,7 +1422,7 @@ struct OcrLane::Impl {
         return true;
     }
 };
-OcrLane::OcrLane(bool dynamic,bool debug):impl(std::make_unique<Impl>(dynamic,debug)){}
+OcrLane::OcrLane(bool dynamic,bool debug,void(*wakeOwner)()):impl(std::make_unique<Impl>(dynamic,debug,wakeOwner)){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}

@@ -13,19 +13,23 @@ int main(){
     check(gate.observe(a,100)==DiscoveryReason::none);
     check(gate.observe(a,200)==DiscoveryReason::none);
     check(gate.observe(b,500)==DiscoveryReason::none);
-    check(gate.observe(c,600)==DiscoveryReason::none);
-    check(gate.observe(c,790)==DiscoveryReason::settled);gate.markSubmitted(c,790,DiscoveryReason::settled);
-    check(gate.observe(c,1000)==DiscoveryReason::none);
-    for(uint64_t ms=1100;ms<2000;ms+=100)check(gate.observe(ms%200?b:a,ms)==DiscoveryReason::none);
-    check(gate.observe(b,2000)==DiscoveryReason::deadline);gate.markSubmitted(b,2000,DiscoveryReason::deadline);
-    check(gate.observe(b,6000)==DiscoveryReason::recovery);gate.markSubmitted(b,6000,DiscoveryReason::recovery);
-    check(gate.observe(a,6300)==DiscoveryReason::none);
-    check(gate.observe(a,6500)==DiscoveryReason::settled);gate.markSubmitted(a,6500,DiscoveryReason::settled);
-    check(gate.observe(b,7000)==DiscoveryReason::none);
-    check(gate.observe(b,7200)==DiscoveryReason::settled);gate.markSubmitted(b,7200,DiscoveryReason::settled);
-    check(gate.observe(c,9600)==DiscoveryReason::none);
-    check(gate.observe(c,9800)==DiscoveryReason::settled);gate.markSubmitted(c,9800,DiscoveryReason::settled);
-    check(gate.observe(c,10100)==DiscoveryReason::recovery);
+    check(gate.observe(c,550)==DiscoveryReason::none);
+    check(gate.observe(c,629)==DiscoveryReason::none);
+    check(gate.observe(c,630)==DiscoveryReason::settled);gate.markSubmitted(c,630,DiscoveryReason::settled);
+    for(uint64_t ms=800;ms<1200;ms+=100)check(gate.observe(ms%200?a:b,ms)==DiscoveryReason::none);
+    check(gate.observe(b,1200)==DiscoveryReason::deadline);gate.markSubmitted(b,1200,DiscoveryReason::deadline);
+    check(gate.observe(b,4000)==DiscoveryReason::recovery);gate.markSubmitted(b,4000,DiscoveryReason::recovery);
+    check(gate.observe(a,4300)==DiscoveryReason::none);
+    check(gate.observe(a,4380)==DiscoveryReason::settled);gate.markSubmitted(a,4380,DiscoveryReason::settled);
+    // Loss is urgent but must respect the minimum interval, even when
+    // the tracker reports the actual loss on only one observation.
+    check(gate.observe(a,4390,true)==DiscoveryReason::none);
+    check(gate.observe(a,4529)==DiscoveryReason::none);
+    check(gate.observe(a,4530)==DiscoveryReason::trackLoss);gate.markSubmitted(a,4530,DiscoveryReason::trackLoss);
+    check(gate.observe(a,4540)==DiscoveryReason::none);
+    check(gate.observe(b,4700,true)==DiscoveryReason::trackLoss);gate.markSubmitted(b,4700,DiscoveryReason::trackLoss);
+    check(gate.observe(b,7900)==DiscoveryReason::none);
+    check(gate.observe(b,8000)==DiscoveryReason::recovery);
     std::vector<uint8_t> image(64*64,20);
     auto flat=describeScreen(image.data(),64,64,64);check(flat.tiles[0].luminance==20&&flat.tiles[0].horizontal==0);
     std::vector<float> map(32*16,0.f);
