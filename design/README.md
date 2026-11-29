@@ -14,6 +14,7 @@ Roots is both an intended open specification for portable, searchable, developab
 | [Tree of Life](tree-of-life.md) | ChristEye relationships, micro-cognition, deliberate writing and native web presence |
 | [Honeycomb and Whirlwind](honeycomb-whirlwind.md) | Mesh neighborhoods, reciprocal Winds, emergence, judgment, retention and reversible reweaving |
 | [Garden participation](garden.md) | Patrols, anonymous nearby presence, swipe discovery, foreign Forge characters and optional playful Serpent encounters and blind actor battles |
+| [Decentralized identity and channel promotion](decentralized-identity.md) | DIDs, user/device association, optional website or self-hosted account management, Axon/Astro promotion, recovery and implementation gates |
 | [Architecture and roadmap](architecture.md) | Forge operations, service boundaries, Tree of Life storage, background work and delivery phases |
 | [Desktop Surface and Experience](desktop-surface-experience.md) | Windows capture and adaptive translation, browser/audio adapters, memory-only checkpoints, local experience records, timesheets and implementation milestones |
 
@@ -21,6 +22,7 @@ Roots is both an intended open specification for portable, searchable, developab
 
 - Augment existing networks rather than require people to abandon them.
 - Preserve source identity, context, attribution, history and user agency.
+- Participant and device identities are decentralized by default; website accounts, Google sign-in and self-hosted user management are optional. Promotion and resource authorization remain distinct. See [decentralized identity](decentralized-identity.md).
 - Translation, content intelligence, analytics, agents, ratings and dating are independent modules.
 - Feature enablement, participation, availability and visibility are independent controls.
 - Distinguish measured activity, subjective ratings and micro-cognitive interpretations; retain evidence and uncertainty.
