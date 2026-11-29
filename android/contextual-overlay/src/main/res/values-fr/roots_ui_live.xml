@@ -26,12 +26,12 @@
     <string name="roots_ui_model_other_loaded">"Un autre modèle d’intelligence est chargé"</string>
     <string name="roots_ui_model_file_present">"Fichier du modèle présent ; SHA-256 vérifié à l’utilisation"</string>
     <string name="roots_ui_model_download_required">"Téléchargement requis"</string>
-    <string name="roots_ui_phone_intelligence_status">"Intelligence sur téléphone · %1$s\\n%2$s\\n%3$s"</string>
+    <string name="roots_ui_phone_intelligence_status">"Intelligence sur téléphone · %1$s\n%2$s\n%3$s"</string>
     <string name="roots_ui_desktop_intelligence_address_required">"Configurez l’adresse HTTPS du PC sur le port 8221."</string>
     <string name="roots_ui_desktop_intelligence_key_saved">"Clé d’intelligence enregistrée."</string>
     <string name="roots_ui_desktop_intelligence_key_missing">"Clé d’intelligence manquante ou illisible."</string>
     <string name="roots_ui_desktop_intelligence_no_model_result">"Aucun résultat de connexion pour le modèle sélectionné."</string>
-    <string name="roots_ui_desktop_intelligence_status">"Intelligence sur ordinateur · %1$s\\n%2$s\\n%3$s\\n%4$s"</string>
+    <string name="roots_ui_desktop_intelligence_status">"Intelligence sur ordinateur · %1$s\n%2$s\n%3$s\n%4$s"</string>
     <string name="roots_ui_runtime_off">"Accès à l’exécution désactivé"</string>
     <string name="roots_ui_runtime_expired">"Accès à l’exécution expiré · réactivez-le pour les requêtes"</string>
     <string name="roots_ui_runtime_armed">"Accès à l’exécution activé · %1$d min %2$d s restantes · %3$d pair(s)"</string>

@@ -553,12 +553,12 @@
     <string name="roots_ui_model_other_loaded">"Another intelligence tier loaded"</string>
     <string name="roots_ui_model_file_present">"Model file present; SHA-256 checked on use"</string>
     <string name="roots_ui_model_download_required">"Download required"</string>
-    <string name="roots_ui_phone_intelligence_status">"Phone intelligence · %1$s\\n%2$s\\n%3$s"</string>
+    <string name="roots_ui_phone_intelligence_status">"Phone intelligence · %1$s\n%2$s\n%3$s"</string>
     <string name="roots_ui_desktop_intelligence_address_required">"Set the PC\'s HTTPS address on port 8221."</string>
     <string name="roots_ui_desktop_intelligence_key_saved">"Intelligence key saved."</string>
     <string name="roots_ui_desktop_intelligence_key_missing">"Intelligence key missing or unreadable."</string>
     <string name="roots_ui_desktop_intelligence_no_model_result">"No desktop connection result for the selected model yet."</string>
-    <string name="roots_ui_desktop_intelligence_status">"Desktop intelligence · %1$s\\n%2$s\\n%3$s\\n%4$s"</string>
+    <string name="roots_ui_desktop_intelligence_status">"Desktop intelligence · %1$s\n%2$s\n%3$s\n%4$s"</string>
     <string name="roots_ui_runtime_off">"Runtime access off"</string>
     <string name="roots_ui_runtime_expired">"Runtime access expired · arm again for runtime requests"</string>
     <string name="roots_ui_runtime_armed">"Runtime access armed · %1$dm %2$ds remaining · %3$d peer(s)"</string>
