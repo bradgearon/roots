@@ -145,19 +145,22 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             }
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
     }
-    private Work? Reserve(out bool waiting){
+    private Work? Reserve(out long? retryDeadline){
         lock(gate){
             long now=Environment.TickCount64;
             var candidates=scene.Values.Where(p=>!completed.ContainsKey(p.Element)&&!cache.ContainsKey(p.Text)&&
                 !active.ContainsKey(p.Element)&&!activeTexts.Contains(p.Text)).ToArray();
-            waiting=candidates.Length>0;
+            retryDeadline=null;
             bool unscored=candidates.Any(p=>!labels.ContainsKey(p.Text));
             foreach(var p in candidates.Where(p=>labels.ContainsKey(p.Text))
                 .OrderByDescending(p=>labels[p.Text].Priority).ThenBy(p=>p.Y).ThenBy(p=>p.X).ThenBy(p=>p.Element)){
-                if(retryAt.TryGetValue(p.Element,out long until)&&until>now)continue;
                 var label=labels[p.Text];
                 if(label.Original){Remember(p.Text,(SurfaceWire.Original,""));WakeDelivery();continue;}
                 if(unscored&&label.Priority<.7)continue;
+                if(retryAt.TryGetValue(p.Element,out long until)&&until>now){
+                    retryDeadline=retryDeadline.HasValue?Math.Min(retryDeadline.Value,until):until;
+                    continue;
+                }
                 var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(45));
                 Work work=new(p,label,deadline);
@@ -215,10 +218,15 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         var ct=stop.Token;
         try{
             while(!ct.IsCancellationRequested){
-                var work=Reserve(out bool waiting);
+                var work=Reserve(out long? retryDeadline);
                 if(work==null){
-                    if(waiting)await translateSignal.WaitAsync(TimeSpan.FromMilliseconds(250),ct);
-                    else await translateSignal.WaitAsync(ct);
+                    // Scene changes, scoring, and model replies signal the
+                    // queue. A failed item has one explicit retry deadline.
+                    // Never rescan the queue on a fixed polling interval.
+                    if(retryDeadline is long due){
+                        long remaining=Math.Max(0,due-Environment.TickCount64);
+                        if(remaining>0)await translateSignal.WaitAsync(TimeSpan.FromMilliseconds(remaining),ct);
+                    }else await translateSignal.WaitAsync(ct);
                     continue;
                 }
                 var p=work.Request;
