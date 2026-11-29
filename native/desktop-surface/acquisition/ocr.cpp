@@ -6,6 +6,7 @@
 #include "element_tracking.h"
 #include "screen_activity.h"
 #include "texture_activity.h"
+#include "texture_change_map.h"
 #include "text_detector.h"
 #include <condition_variable>
 #include <deque>
@@ -246,6 +247,42 @@ bool clipToDisplays(Pixels& pixels,RECT const& desktop){
         if(at<pixels.width)std::fill(row+at,row+pixels.width,uint8_t{255});
     }
     return true;
+}
+// Partial GPU readback is enabled only for opaque, fully visible,
+// unmasked frames. Convert each changed crop through the existing WinRT
+// grayscale conversion so the OCR/tracker uses its original pixel format.
+template<class F> void withColorWrite(SoftwareBitmap const& image,F&& fn){
+    auto lock=image.LockBuffer(BitmapBufferAccessMode::Write);
+    auto reference=lock.CreateReference();auto bytes=reference.as<MemoryBytes>();
+    uint8_t* data=nullptr;uint32_t capacity=0;check_hresult(bytes->GetBuffer(&data,&capacity));
+    auto p=lock.GetPlaneDescription(0);const int w=image.PixelWidth(),h=image.PixelHeight();
+    if(!data||w<=0||h<=0||p.StartIndex<0||p.Stride<w*4||
+       uint64_t(p.StartIndex)+uint64_t(p.Stride)*(h-1)+uint64_t(w)*4>capacity)
+        throw std::runtime_error("Invalid partial color plane");
+    fn(data+p.StartIndex,w,h,p.Stride);
+}
+void applyColorPatches(SoftwareBitmap const& color,Pixels& pixels,
+                       std::vector<roots::surface::ColorPatch> const& patches){
+    for(auto const& patch:patches){
+        auto const& r=patch.bounds;const int w=r.right-r.left,h=r.bottom-r.top;
+        SoftwareBitmap crop(BitmapPixelFormat::Bgra8,w,h,BitmapAlphaMode::Ignore);
+        withColorWrite(crop,[&](uint8_t* data,int,int,int stride){
+            for(int y=0;y<h;++y)std::memcpy(data+size_t(y)*stride,patch.bgra.data()+size_t(y)*w*4,size_t(w)*4);
+        });
+        auto gray=SoftwareBitmap::Convert(crop,BitmapPixelFormat::Gray8);
+        withGray(gray,BitmapBufferAccessMode::Read,[&](uint8_t* data,int,int,int stride){
+            for(int y=0;y<h;++y)std::memcpy(pixels.data.data()+size_t(r.top+y)*pixels.width+r.left,
+                data+size_t(y)*stride,size_t(w));
+        });
+        gray.Close();crop.Close();
+    }
+    withColorWrite(color,[&](uint8_t* data,int,int,int stride){
+        for(auto const& patch:patches){
+            auto const& r=patch.bounds;const size_t row=size_t(r.right-r.left)*4;
+            for(int y=r.top;y<r.bottom;++y)std::memcpy(data+size_t(y)*stride+size_t(r.left)*4,
+                patch.bgra.data()+size_t(y-r.top)*row,row);
+        }
+    });
 }
 uint64_t fingerprint(Pixels const& image){
     uint64_t value=14695981039346656037ull;
@@ -724,7 +761,10 @@ struct OcrLane::Impl {
     RECT dynamicDesktop{};
     std::vector<RECT> dynamicMasks;
     std::vector<Track> tracks;
-    uint64_t dynamicHash=0;
+    uint64_t dynamicHash=0,dynamicFingerprint=0;
+    bool dynamicFingerprintValid=false;
+    roots::surface::TextureChangeMap frameChanges;
+    uint64_t gpuQuietFrames=0,gpuPartialFrames=0,fullFrameReads=0,patchBytes=0;
     roots::surface::SceneActivity activity;
     roots::surface::ScreenStructure currentStructure{};
     roots::surface::TextureActivity textureActivity;
@@ -738,7 +778,7 @@ struct OcrLane::Impl {
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
-        dynamicHash=0;activity={};currentStructure={};gpuStructure=false;
+        dynamicHash=0;dynamicFingerprintValid=false;frameChanges.resetReference();activity={};currentStructure={};gpuStructure=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.clear();cropQueue.clear();
         if(debug)debug->reset(captureEpoch);
     }
@@ -1218,41 +1258,109 @@ struct OcrLane::Impl {
             std::vector<RECT> frameMasks;
             for(RECT mask:masks){OffsetRect(&mask,-before.left,-before.top);InflateRect(&mask,8,8);frameMasks.push_back(mask);}
             roots::surface::ScreenStructure structure;
-            bool onGpu=false;
-            // Use the original WGC texture, not the translated overlay.
-            // Off-monitor windows fall back to the clipped/redacted CPU image.
-            if(fullyOnMonitor(before)){
+            bool onGpu=false,handled=false;
+            const bool fullMonitor=fullyOnMonitor(before);
+            // The GPU baseline contains raw source texture pixels, so use it
+            // only for completely visible frames with no sensitive masks.
+            // A changed mask invalidates the old snapshot and all OCR work.
+            bool masksSame=frameMasks.size()==dynamicMasks.size();
+            if(masksSame)for(auto const& m:frameMasks)if(std::none_of(dynamicMasks.begin(),dynamicMasks.end(),
+                [&](auto const& old){return EqualRect(&m,&old)!=FALSE;})){masksSame=false;break;}
+            if(dynamicPixels&&!masksSame)invalidateDynamic();
+            const bool gpuEligible=fullMonitor&&frameMasks.empty();
+            com_ptr<ID3D11Texture2D> native;
+            if(fullMonitor){
                 try{
                     auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                    com_ptr<ID3D11Texture2D> native;
                     check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),native.put_void()));
-                    onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);
-                }catch(...){}
+                }catch(...){native=nullptr;}
             }
-            auto bitmap=SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();frame.Close();
-            auto gray=SoftwareBitmap::Convert(bitmap,BitmapPixelFormat::Gray8);
-            auto pixels=std::make_shared<Pixels>(gray);gray.Close();
-            const RECT after=screenBounds(hwnd);
-            if(!EqualRect(&before,&after)||pixels->width!=size.Width||pixels->height!=size.Height||
-               GetForegroundWindow()!=hwnd||!clipToDisplays(*pixels,before)){
-                bitmap.Close();invalidateDynamic();state="geometry-changed";return false;
+            if(!gpuEligible||!native)frameChanges.resetReference();
+            if(gpuEligible&&native&&dynamicPixels&&dynamicColor&&EqualRect(&before,&dynamicDesktop)){
+                roots::surface::FrameChangeMap delta;
+                bool compared=false;
+                try{compared=frameChanges.compare(native.get(),delta);}catch(...){frameChanges.resetReference();}
+                if(compared&&delta.empty()){
+                    // Exact RGB/alpha comparison, not an approximate hash.
+                    // No bitmap copy, grayscale conversion, fingerprint or
+                    // style pass is necessary for unchanged visual content.
+                    const bool semanticSame=semantic->size()==lastSemantic.size()&&
+                        std::all_of(semantic->begin(),semantic->end(),[&](auto const& row){
+                            return std::any_of(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return row==old;});
+                        });
+                    fresh=!havePresentation||!semanticSame;sameFrame=true;
+                    handled=true;++gpuQuietFrames;
+                }else if(compared){
+                    auto regions=delta.partial(actual.Width,actual.Height);
+                    if(regions&&!regions->empty()){
+                        try{
+                            std::vector<roots::surface::ColorPatch> patches;
+                            // Keep the existing structural activity summary
+                            // for deciding when detector discovery is due.
+                            onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);
+                            if(onGpu&&frameChanges.readPatches(native.get(),*regions,patches)){
+                                const RECT verified=screenBounds(hwnd);
+                                if(GetForegroundWindow()!=hwnd||!EqualRect(&verified,&before)){
+                                    frame.Close();invalidateDynamic();state="geometry-changed";return false;
+                                }
+                                // OCR jobs hold immutable snapshots. Copy on
+                                // write only when a worker still owns the old
+                                // gray plane; never mutate a queued job.
+                                auto pixels=dynamicPixels.use_count()==1?std::const_pointer_cast<Pixels>(dynamicPixels):
+                                    std::make_shared<Pixels>(*dynamicPixels);
+                                applyColorPatches(dynamicColor,*pixels,patches);
+                                if(frameChanges.commit(native.get())){
+                                    dynamicPixels=std::move(pixels);++dynamicHash;dynamicFingerprintValid=false;
+                                    currentStructure=structure;gpuStructure=true;fresh=true;sameFrame=false;
+                                    handled=true;++gpuPartialFrames;
+                                    for(auto const& patch:patches)patchBytes+=patch.bgra.size();
+                                }
+                            }
+                        }catch(...){frameChanges.resetReference();}
+                    }
+                }
             }
-            for(auto const& mask:frameMasks)pixels->fill(mask);
-            if(!onGpu)structure=roots::surface::describeScreen(pixels->data.data(),pixels->width,pixels->height,pixels->width);
-            auto color=safeColor(bitmap,before,frameMasks);bitmap.Close();
-            const RECT verified=screenBounds(hwnd);
-            if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){color.Close();invalidateDynamic();state="geometry-changed";return false;}
-            // If a sensitive-control mask changed in source coordinates, the
-            // old recognition jobs/tracks cannot cross that safety boundary.
-            bool same=frameMasks.size()==dynamicMasks.size();
-            if(same)for(auto const& m:frameMasks)if(std::none_of(dynamicMasks.begin(),dynamicMasks.end(),
-                [&](auto const& old){return EqualRect(&m,&old)!=FALSE;})){same=false;break;}
-            if(dynamicPixels&&!same)invalidateDynamic();
-            const auto hash=fingerprint(*pixels);
-            sameFrame=dynamicPixels&&hash==dynamicHash;
-            if(dynamicColor)dynamicColor.Close();
-            dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
-            dynamicHash=hash;currentStructure=structure;gpuStructure=onGpu;fresh=true;
+            if(!handled){
+                // Unsupported adapter/format, protected masks, geometry
+                // change, large changes or any failure: original read path.
+                if(native&&!onGpu){
+                    try{onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);}catch(...){}
+                }
+                auto bitmap=SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();
+                auto gray=SoftwareBitmap::Convert(bitmap,BitmapPixelFormat::Gray8);
+                auto pixels=std::make_shared<Pixels>(gray);gray.Close();
+                const RECT after=screenBounds(hwnd);
+                if(!EqualRect(&before,&after)||pixels->width!=size.Width||pixels->height!=size.Height||
+                   GetForegroundWindow()!=hwnd||!clipToDisplays(*pixels,before)){
+                    bitmap.Close();frame.Close();invalidateDynamic();state="geometry-changed";return false;
+                }
+                for(auto const& mask:frameMasks)pixels->fill(mask);
+                if(!onGpu)structure=roots::surface::describeScreen(pixels->data.data(),pixels->width,pixels->height,pixels->width);
+                auto color=safeColor(bitmap,before,frameMasks);bitmap.Close();
+                const RECT verified=screenBounds(hwnd);
+                if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){
+                    color.Close();frame.Close();invalidateDynamic();state="geometry-changed";return false;
+                }
+                bool gpuReference=false;
+                if(gpuEligible&&native){
+                    try{gpuReference=frameChanges.commit(native.get());}catch(...){frameChanges.resetReference();}
+                }
+                if(gpuReference){
+                    // A GPU-confirmed changed frame gets a monotonically
+                    // increasing revision, no CPU-wide FNV pass.
+                    sameFrame=false;dynamicFingerprintValid=false;
+                }else{
+                    frameChanges.resetReference();
+                    const auto hash=fingerprint(*pixels);
+                    sameFrame=dynamicPixels&&dynamicFingerprintValid&&hash==dynamicFingerprint;
+                    dynamicFingerprint=hash;dynamicFingerprintValid=true;
+                }
+                if(!sameFrame)++dynamicHash;
+                if(dynamicColor)dynamicColor.Close();
+                dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
+                currentStructure=structure;gpuStructure=onGpu;fresh=true;++fullFrameReads;
+            }
+            frame.Close();
         }else{
             const RECT nowBounds=screenBounds(hwnd);
             if(!dynamicPixels){state="waiting-for-fresh-frame";return false;}
@@ -1308,7 +1416,9 @@ struct OcrLane::Impl {
                 <<"; OCR rows "<<recognizedRows<<"; admitted "<<admittedRows<<"; shape unmatched "<<unmatchedRows
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
                 <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
-                <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks<<"\n";
+                <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks
+                <<"; GPU unchanged "<<gpuQuietFrames<<"; GPU partial "<<gpuPartialFrames
+                <<"; full frame reads "<<fullFrameReads<<"; patch bytes "<<patchBytes<<"\n";
             {std::lock_guard lock(workerGate);std::cerr<<"Surface: OCR crop outcomes "<<cropAttempts<<"; empty "<<cropEmpty<<"; weak "<<cropWeak<<"; credible "<<cropCredible<<"\n";}
         }
         return true;

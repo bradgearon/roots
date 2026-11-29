@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 #include "screen_activity.h"
+#include "frame_change_map.h"
 #include "detector_postprocess.h"
 #include <cstdlib>
 #include <iostream>
@@ -30,6 +31,19 @@ int main(){
     check(gate.observe(b,4700,true)==DiscoveryReason::trackLoss);gate.markSubmitted(b,4700,DiscoveryReason::trackLoss);
     check(gate.observe(b,7900)==DiscoveryReason::none);
     check(gate.observe(b,8000)==DiscoveryReason::recovery);
+    FrameChangeMap map;map.opaque=true;
+    check(map.empty());
+    auto set=[&](int x,int y){int i=y*map.columns+x;map.bits[i/32]|=uint32_t(1)<<(i%32);};
+    set(4,3);set(5,3);set(4,4);set(5,4);
+    check(!map.empty()&&map.changed(5,4)&&!map.changed(6,4));
+    auto patches=map.partial(1921,1081);
+    check(patches&&patches->size()==1);
+    auto p=patches->front();
+    check(p.left==1921*4/32&&p.right==1921*6/32&&p.top==1081*3/18&&p.bottom==1081*5/18);
+    map.opaque=false;check(!map.partial(1921,1081));
+    map.opaque=true;map.bits.fill(~uint32_t(0));check(!map.partial(1920,1080));
+    map.bits.fill(0);for(int i=0;i<13;++i)set(i*2,0);
+    check(!map.partial(1920,1080));
     std::vector<uint8_t> image(64*64,20);
     auto flat=describeScreen(image.data(),64,64,64);check(flat.tiles[0].luminance==20&&flat.tiles[0].horizontal==0);
     std::vector<float> map(32*16,0.f);
