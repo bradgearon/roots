@@ -16,6 +16,10 @@ int main(){
     if(!translationCandidate(L"Continue",90,true)||!translationCandidate(L"OK",90,false))return 5;
     if(plausibleOcr(L"草木",20,60,20)||translationCandidate(L"草木",44,true))return 6;
 
+    // Strong neural region evidence helps low-confidence Japanese titles,
+    // but does not admit numeric-only or non-letter fragments.
+    if(!translationCandidate(L"冒険家",45,true,.85f)||translationCandidate(L"冒険家",45,true)||
+        translationCandidate(L"805 / 6414",99,true,.99f)||!plausibleOcr(L"千年物語",38,400,320,.85f))return 12;
     constexpr int w=96,h=32;
     std::vector<uint8_t> pixels(w*h,32);
     for(int y=6;y<26;++y)for(int x=12;x<84;++x)

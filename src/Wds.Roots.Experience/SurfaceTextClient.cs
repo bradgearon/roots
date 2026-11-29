@@ -128,14 +128,14 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                             classification=new(true,null,2);
                         else{
                             string? source=kana?"ja":reliable?detected.Language:null;
-                            double priority=kana?1.0:reliable?Math.Clamp(detected.Confidence,.7,1):Cjk(text)?.65:.2;
+                            double priority=kana?1.0:reliable?Math.Clamp(detected.Confidence,.7,1):Cjk(text) ? .65 : .2;
                             classification=new(false,source,priority);
                         }
                     }
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                 catch(Exception){
                     if(!warned){warned=true;Console.Error.WriteLine("Surface: language scoring failed; using automatic source fallback");}
-                    classification=new(!text.Any(char.IsLetter)||(kana&&target=="ja"),kana?"ja":null,kana?1:Cjk(text)?.65:.2);
+                    classification=new(!text.Any(char.IsLetter)||(kana&&target=="ja"),kana?"ja":null,kana?1:Cjk(text) ? .65 : .2);
                 }
                 lock(gate){
                     RememberLabel(text,classification);++classified;
@@ -161,6 +161,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 if(retryAt.TryGetValue(p.Element,out long until)&&until>now)continue;
                 bool cached=cache.TryGetValue(p.Text,out var result);
                 var label=labels.TryGetValue(p.Text,out var scored)?scored:new Classification(false,null,0);
+                if(!cached&&label.Original){result=(SurfaceWire.Original,"");cached=true;}
                 // Give the lightweight scoring lane time to identify better
                 // requests before dispatching uncertain ones.
                 if(!cached&&(activeTexts.Contains(p.Text)||(unscored&&label.Priority<.7)))continue;

@@ -106,7 +106,7 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
             if(!row.style.valid&&safeRing)
                 row.style=roots::surface::sampleStyle(data+p.StartIndex,w,h,p.Stride,
                     box.left,box.top,box.right,box.bottom,row.text);
-            if(!row.style.valid&&row.optical&&row.detectorScore>=.60f&&
+            if(!row.style.valid&&row.optical&&
                roots::surface::translationCandidate(row.text,row.confidence,true,row.detectorScore)&&
                box.left>=0&&box.top>=0&&box.right<=w&&box.bottom<=h)
                 row.style=roots::surface::detectedTextStyle(box.left,box.top,box.right,box.bottom,row.text);
@@ -914,8 +914,14 @@ struct OcrLane::Impl {
                                auto area=[](RECT a){return double(a.right-a.left)*(a.bottom-a.top);};
                                return area(hit)/(area(r)+area(old)-area(hit))>=.55;
                            })){++skipped;continue;}
-                        if(std::any_of(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);})||
-                           std::any_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return equivalent(t,task);})){++skipped;continue;}
+                        auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);});
+                        if(waiting!=cropQueue.end()){
+                            // Refresh the queued frame but preserve its FIFO
+                            // position. Do not retain a different full image
+                            // for each detection pass during animation.
+                            task.id=waiting->id;*waiting=std::move(task);continue;
+                        }
+                        if(std::any_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return equivalent(t,task);})){++skipped;continue;}
                         if(cropQueue.size()>=256)break;
                         task.id=++cropSerial;cropQueue.push_back(std::move(task));++queued;
                     }
@@ -947,7 +953,10 @@ struct OcrLane::Impl {
         Job job;job.source=hwnd;job.epoch=captureEpoch;job.hash=dynamicHash;job.serial=discoveryQueued+1;
         job.pixels=dynamicPixels;job.masks=dynamicMasks;job.reason=reason;
         try{job.image=detectorImage(dynamicColor);}catch(...){}
-        for(auto const& t:tracks)if(t.visible)job.known.push_back(t.row.bounds);
+        for(auto const& t:tracks)if(t.visible&&
+            (roots::surface::translationCandidate(t.row.text,t.row.confidence,true,t.row.detectorScore)||
+             (roots::surface::textEvidence(t.row.text).letters==0&&t.row.confidence>=80.f)))
+            job.known.push_back(t.row.bounds);
         {
             std::lock_guard lock(workerGate);
             if(stopping)return;

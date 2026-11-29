@@ -18,5 +18,7 @@ int main(){
     if(roots::surface::sampleStyle(frame.data(),w,h,w*4,-1,0,w,h).valid)return 2;
     for(int i=0;i<w*h;++i){frame[i*4]=32;frame[i*4+1]=48;frame[i*4+2]=64;}
     if(roots::surface::sampleStyle(frame.data(),w,h,w*4,0,0,w,h).valid)return 3;
+    auto fallback=roots::surface::detectedTextStyle(10,20,110,80,L"日本語");
+    if(!fallback.valid||fallback.inkLeft!=10||fallback.inkBottom!=80||fallback.background>>24!=0xe0)return 5;
     return 0;
 }
