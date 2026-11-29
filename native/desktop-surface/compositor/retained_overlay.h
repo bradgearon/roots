@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 #include "surface_debug.h"
 
 struct OverlayElement {
@@ -38,7 +39,7 @@ struct OverlayScene {
 // fill a still-live element ID; no incoming packet can move the element.
 class RetainedOverlay {
 public:
-    explicit RetainedOverlay(bool software,bool probe=false,bool recordable=false);
+    explicit RetainedOverlay(bool software,bool probe=false);
     ~RetainedOverlay();
     RetainedOverlay(const RetainedOverlay&)=delete;
     RetainedOverlay& operator=(const RetainedOverlay&)=delete;
@@ -47,6 +48,7 @@ public:
     void original(uint64_t id);
     // Content-addressed result: safe even when no element is currently visible.
     void remember(std::wstring source,std::wstring replacement);
+    void rememberMany(std::vector<std::pair<std::wstring,std::wstring>> results);
     void clear();
 private:
     struct Impl;

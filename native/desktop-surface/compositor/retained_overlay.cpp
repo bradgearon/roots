@@ -375,10 +375,10 @@ struct RetainedOverlay::Impl {
     uint64_t cacheRebinds=0;
     uint64_t revision=1, observation=0;
     Clock::time_point refreshed{};
-    bool stopping=false,software=false,probe=false,recordable=false;
+    bool stopping=false,software=false,probe=false;
     HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     std::thread render;
-    explicit Impl(bool sw,bool test,bool capture):software(sw),probe(test),recordable(capture){
+    explicit Impl(bool sw,bool test):software(sw),probe(test){
         if(wake)render=std::thread([this]{run();});
     }
     ~Impl(){
@@ -416,19 +416,11 @@ struct RetainedOverlay::Impl {
         HWND window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
             wc.lpszClassName,L"Roots visual translation",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
         if(!window){std::cerr<<"Surface: overlay window creation failed Win32="<<GetLastError()<<"\n";return;}
-        // Only our presentation HWND changes affinity. WGC still captures
-        // the original source HWND, not this separate top-level overlay.
-        // Debugging/recording explicitly permits monitor capture of the
-        // composite; normal translation remains excluded by default.
-        const DWORD affinity=recordable?WDA_NONE:WDA_EXCLUDEFROMCAPTURE;
-        if(!SetWindowDisplayAffinity(window,affinity)){
+        // Never hide Roots' own overlay from display capture. WGC still
+        // reads the separate original source HWND and respects its affinity.
+        if(!SetWindowDisplayAffinity(window,WDA_NONE))
             std::cerr<<"Surface: overlay capture affinity unavailable Win32="<<GetLastError()<<"\n";
-        }else{
-            DWORD actual=0;
-            if(GetWindowDisplayAffinity(window,&actual)&&actual==affinity)
-                std::cerr<<"Surface: overlay capture "<<(recordable?"enabled (recordable)":"excluded")<<"\n";
-            else std::cerr<<"Surface: overlay capture affinity could not be verified\n";
-        }
+        else std::cerr<<"Surface: overlay capture enabled (recordable)\n";
         Graphics graphics;
         bool warp=software;
         if(!graphics.init(warp)){
@@ -527,7 +519,7 @@ struct RetainedOverlay::Impl {
         ShowWindow(window,SW_HIDE);DestroyWindow(window);
     }
 };
-RetainedOverlay::RetainedOverlay(bool software,bool probe,bool recordable):impl(std::make_unique<Impl>(software,probe,recordable)){}
+RetainedOverlay::RetainedOverlay(bool software,bool probe):impl(std::make_unique<Impl>(software,probe)){}
 RetainedOverlay::~RetainedOverlay()=default;
 void RetainedOverlay::publish(OverlayScene next){
     std::lock_guard lock(impl->mutex);
@@ -576,5 +568,19 @@ void RetainedOverlay::remember(std::wstring source,std::wstring replacement){
        source.find(L'\0')!=std::wstring::npos||replacement.find(L'\0')!=std::wstring::npos)return;
     std::lock_guard lock(impl->mutex);
     impl->rememberLocked(source,replacement);
+}
+void RetainedOverlay::rememberMany(std::vector<std::pair<std::wstring,std::wstring>> results){
+    if(results.empty()||results.size()>256)return;
+    for(auto const& [source,replacement]:results)
+        if(source.empty()||source.size()>8192||replacement.size()>8192||
+           source.find(L'\0')!=std::wstring::npos||replacement.find(L'\0')!=std::wstring::npos)return;
+    std::lock_guard lock(impl->mutex);
+    for(auto& [source,replacement]:results)impl->content.put(source,std::move(replacement));
+    // One traversal, one retained-scene revision and one renderer wake for
+    // all newly ready content, rather than repainting every menu item.
+    bool changed=false;
+    for(auto const& e:impl->scene.elements)
+        if(auto value=impl->content.find(e.original))changed=impl->bindResult(e,*value)||changed;
+    if(changed){++impl->revision;if(impl->wake)SetEvent(impl->wake);}
 }
 void RetainedOverlay::clear(){publish({});}

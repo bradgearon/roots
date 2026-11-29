@@ -111,7 +111,7 @@ try
     if(!string.IsNullOrWhiteSpace(ocrProfile))Console.WriteLine("Roots OCR source profile: "+ocrProfile+" (not the translation target).");
     if(overlayProbe)Console.WriteLine("Roots overlay probe enabled: a small marker tests display independently of translation.");
     if(overlayDebug)Console.WriteLine("Roots debug overlay: retained detector boxes, live elements and discovery status.");
-    if(overlayDebug||recordOverlay)Console.WriteLine("Roots overlay is recordable: display screenshots and recordings may include translations and diagnostics.");
+    if(targetLanguage!=null)Console.WriteLine("Roots overlay is recordable: display screenshots and recordings may include translations.");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
     var backupTask=Task.Run(()=>MaintainBackups(database,cancellation.Token));
@@ -148,7 +148,7 @@ try
             if(!string.IsNullOrWhiteSpace(ocrProfile))start.Environment["ROOTS_OCR_LANG"]=ocrProfile;
             if(overlayProbe)start.ArgumentList.Add("--overlay-probe");
             if(overlayDebug)start.ArgumentList.Add("--overlay-debug");
-            if(recordOverlay)start.ArgumentList.Add("--record-overlay");
+            // All presentation windows are recordable; the old flag is accepted only for compatibility.
             foreach(var name in excluded){start.ArgumentList.Add("--exclude");start.ArgumentList.Add(name);}
             Process? child=null;
             Task? monitor=null;
@@ -327,7 +327,7 @@ static async Task MaintainBackups(string database,CancellationToken ct)
 static string SafeConsole(string s) => string.Concat(s.Select(c => char.IsControl(c) ? ' ' : c));
 static int Usage()
 {
-    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug] [--record-overlay]] [--exclude app.exe]]");
+    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
     Console.WriteLine("launch-surface.cmd --status");
     Console.WriteLine("launch-surface.cmd --pause");
     Console.WriteLine("launch-surface.cmd --resume");
