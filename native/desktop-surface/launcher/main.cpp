@@ -7,6 +7,7 @@
 #include <UIAutomation.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cwctype>
 #include <cwchar>
@@ -37,6 +38,24 @@ using Microsoft::WRL::ComPtr;
 using Clock=std::chrono::steady_clock;
 constexpr UINT Tick=WM_APP+1, Stop=WM_APP+2;
 static DWORD ownerThread;
+static std::atomic<bool> tickQueued{false};
+static std::atomic<ULONGLONG> lastFastWake{0};
+// At most one outstanding capture notification. Only the owner reads frames
+// or performs safety checks. The periodic timer remains a quiet-source and
+// final-frame watchdog, not the primary trigger for live changes.
+static void requestTick() noexcept {
+    if(!tickQueued.exchange(true,std::memory_order_acq_rel)){
+        if(!PostThreadMessageW(ownerThread,Tick,0,0))tickQueued.store(false,std::memory_order_release);
+    }
+}
+static void requestFastTick() noexcept {
+    const auto now=GetTickCount64();
+    auto prior=lastFastWake.load(std::memory_order_relaxed);
+    // Bound WGC + crop-completion wakeups to roughly 30 Hz; the owner can
+    // run slower if UIA or GPU readback is expensive. Never queue old frames.
+    if(now-prior>=33&&lastFastWake.compare_exchange_strong(prior,now,std::memory_order_relaxed))
+        requestTick();
+}
 static bool locked=false;
 static HWND signalWindow=nullptr;
 static std::wstring lower(std::wstring s) {
@@ -415,15 +434,15 @@ static UiaScan uia(IUIAutomation* automation,HWND hwnd) {
     return scan;
 }
 static void CALLBACK foreground(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD) {
-    PostThreadMessageW(ownerThread,Tick,0,0);
+    requestTick();
 }
 static LRESULT CALLBACK signalProc(HWND hwnd,UINT message,WPARAM w,LPARAM l) {
     if(message==WM_WTSSESSION_CHANGE) {
         if(w==WTS_SESSION_LOCK || w==WTS_CONSOLE_DISCONNECT || w==WTS_REMOTE_DISCONNECT) locked=true;
         if(w==WTS_SESSION_UNLOCK || w==WTS_CONSOLE_CONNECT || w==WTS_REMOTE_CONNECT) locked=false;
-        PostThreadMessageW(ownerThread,Tick,0,0);return 0;
+        requestTick();return 0;
     }
-    if(message==WM_TIMER){PostThreadMessageW(ownerThread,Tick,0,0);return 0;}
+    if(message==WM_TIMER){requestTick();return 0;}
     return DefWindowProcW(hwnd,message,w,l);
 }
 // Pipe schema: kind, session, pid, creation, hwnd, UTC start/end, monotonic us
@@ -472,7 +491,7 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
         if(!line.empty()&&line.back()=='\r')line.pop_back();
         if(line.starts_with("E\t")){
             auto value=line.substr(2);
-            if(validEpoch(value)){experience->set(std::move(value));PostThreadMessageW(ownerThread,Tick,0,0);}
+            if(validEpoch(value)){experience->set(std::move(value));requestTick();}
             continue;
         }
         // A complete batch is decoded before it can touch the renderer.
@@ -565,7 +584,7 @@ int wmain(int argc,wchar_t** argv) {
     if(SUCCEEDED(automation.As(&automation2))){automation2->put_ConnectionTimeout(1500);automation2->put_TransactionTimeout(1500);}
 #ifdef ROOTS_SURFACE_OCR
     std::unique_ptr<OcrLane> ocr;
-    if(useOcr){try{ocr=std::make_unique<OcrLane>(present,overlayDebug);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
+    if(useOcr){try{ocr=std::make_unique<OcrLane>(present,overlayDebug,present?requestFastTick:nullptr);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
 #else
     if(useOcr)return 4;
 #endif
@@ -691,12 +710,13 @@ int wmain(int argc,wchar_t** argv) {
             emit(wasIdle?"idle":"focused",session,current,startUtc,endUtc,spanStart,end,{},L"Foreground activity");
         spanStart=end;startUtc=endUtc;
     };
-    PostThreadMessageW(ownerThread,Tick,0,0);
+    requestTick();
     while(GetMessageW(&msg,nullptr,0,0)>0) {
         if(msg.message==Stop){clearPresentation();close(previous,lastUtc);break;}
         if(msg.message!=Tick){TranslateMessage(&msg);DispatchMessageW(&msg);continue;}
-        // Coalesce timer / foreground notifications; no background capture queue.
-        MSG redundant{};while(PeekMessageW(&redundant,nullptr,Tick,Tick,PM_REMOVE)){}
+        // Consume the coalesced notification. A frame arriving during this
+        // pass may request one more pass, never an unbounded queue.
+        tickQueued.store(false,std::memory_order_release);
         auto now=Clock::now();auto wall=utc();auto next=target(excluded);bool isIdle=idle();
         const auto requestedExperience=experience->read();
         if(requestedExperience!=appliedExperience){
