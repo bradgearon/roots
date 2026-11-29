@@ -22,7 +22,40 @@ Reuse:
 
 A user can say "learn about X", "study X and Y", "investigate how X relates to Y", or "teach what you have learned about X" in either Roots or Anaiero. Both are entry points to the same knowledge-desire contract. Anaiero expresses its own scoped learning objectives through the same interface; Roots owns digital execution and retained evidence, while the overarching Anaiero Lotus may coordinate those objectives with the larger system. Acquiring digital knowledge is not evidence that a living neuron has been trained.
 
-A transient question resolves once. A durable Axon subscription expresses a continuing knowledge desire: acquire, transmit, develop, investigate, design, modify or validate knowledge in a scoped topic. The objective can be the owner's or an explicitly shared need that other subscribers wish to support. Do not create persistent subscriptions from incidental questions without the owner's choice. Axon records intent, direction, topic and eligible scope; local Astro resolves resource allocation and willingness. Lotus coordinates a curriculum/workflow, selects and orders questions, monitors gaps and assesses whether a desire has been satisfied or should remain active. Quieting resolves the necessary existing knowledge for each operation. FunctionGemma proposes bounded transitions, not authority, and independently checked outcomes determine progress.
+A transient question resolves once. A durable Axon subscription expresses a continuing knowledge desire: acquire, transmit, develop, investigate, design, modify or validate knowledge in a scoped topic. The objective can be the owner's or an explicitly shared need that other subscribers wish to support. Do not create persistent subscriptions from incidental questions without the owner's choice. Axon records intent, direction, topic and eligible scope; local Astro resolves resource allocation and willingness. A user-defined Lotus task establishes the undertaking and its intended execution/learning placement; the Lotus coordinator selects and orders questions, monitors gaps and assesses whether a desire has been satisfied or should remain active. Quieting resolves the necessary existing knowledge for each operation. FunctionGemma proposes bounded transitions, not authority, and independently checked outcomes determine progress.
+
+## 1.1a. Lotus as a user task and execution placement
+
+Lotus is both a user-created undertaking and its coordinating runtime role. Do not reduce Lotus to a system-wide scheduler. A LotusTask names the goal, deliverable or learning objective, its attached Axon desires, intended receiving structures, workflow, success criteria, owner, scope, and lifecycle. A LotusCoordinator advances that task; the same logical task can contain delegated child tasks or move across approved targets without losing its identity. Anaiero's overarching Lotus can coordinate multiple scoped Lotus tasks without granting itself new authority.
+
+Separate who requested the work, who owns the resources, where inference runs, where knowledge is retained, and who/what is intended to learn. These may all differ. An Anaiero may request a research task that runs on a Roots desktop; the result can be returned to that Anaiero's authorized digital knowledge store, while its local biological structures remain uninvolved. Digital result receipt does not prove biological acquisition.
+
+Example proposed LotusTask (local task record; not a new mandatory file format or executable contract):
+
+```json
+{
+  "schema": "roots.lotus-task/1",
+  "lotusId": "study-neural-signaling",
+  "objective": "Study neuronal signaling and retain source-linked findings.",
+  "axonRefs": ["neural-signaling"],
+  "workflow": "science.research.v1",
+  "placement": {
+    "eligibleTargets": ["my-desktop", "my-anaiero"],
+    "policy": "prefer-local",
+    "allowDelegation": false
+  },
+  "knowledgeDestination": ["my-roots-tree", "my-anaiero-knowledge"],
+  "completion": {"kind": "reviewed-report"}
+}
+```
+
+Use a target registry with stable owner-qualified target IDs, target kind (digital host/device, simulator, hybrid system, or registered biological preparation/region/assembly), capabilities, current status, observation scope, placement permission and local Astro binding. Never use an IP address, transient electrode identifier or model alias as durable device/cell identity. A stage placement record includes task/stage ID, chosen target ID, engine/profile or qualified interface, Astro grant and policy revision, start/end receipts, artifact and destination references, execution modality and provenance. Distinguish requested, offered, accepted, actual, and unavailable targets. No inferred automatic biological targeting.
+
+Lotus chooses the intended task placement and can propose an alternative if the target is unavailable. Astro on each eligible target decides resource willingness, capacity and grants. The existing engine pool owns actual model process lifecycles; the local Work service and promises own durable execution state. A target owner may decline or defer independently, with reasons returned to Lotus. In V1 run only on authorized local digital targets and accept remotely published evidence; distributed stage execution is a separately approved later extension. Biological target descriptors are initially simulation or read-only evidence routes, not commands; any physical teaching or other manipulation requires independent laboratory qualification, authorized instrumentation and controls. Record digital execution, simulation and biological observation separately.
+
+Operator task view: current objective and progress, attached Axons, preferred/allowed targets, actual target per stage, current engine, associated Astro allocation domain, knowledge destination, result status and provenance. Show when a requested target is unavailable or the actual target differs; do not silently move private prompts or substitute an engine. User can pause, resume, change authorized placement, or end the Lotus independently of retaining an Axon desire. Task budget remains with Astro, not the Lotus or Axon record. If policy changes, revalidate at stage boundaries, checkpoint and release grants; do not claim live model/KV migration across incompatible runtimes.
+
+The mesh grows through the collective knowledge desires expressed by Axons and the undertakings defined by Lotus tasks. Each participating device, host or qualified biological system has separately scoped ownership, resources and support authority. Local resource control is not equivalent to every biological cell possessing independent subjective choice. A Lotus can span approved targets; no universal global resource pool or automatic delegation is implied.
 
 ## 1.2. Network growth through Axons
 
@@ -44,6 +77,8 @@ First acceptance: submit the same approved research objective from Roots and an 
 Manual text | Local Axon desire | Tendril | Anaiero client
                               |
                   KnowledgeRequestService
+                              |
+             Lotus task / target placement policy
                               |
          authorized evidence + NeedPlan / Wave priority
                               |
