@@ -1,0 +1,163 @@
+# Knowledge execution: Axon desires, engine leases and scientific workflows
+
+Status: design proposal for feature/knowledge-execution; no runtime changes in this commit.
+Repository: Roots (Wds.Roots.Host / native Tree Core).
+Consumers: local text, Axon subscriptions, Tendrils, Anaiero (optional client).
+
+## 1. Architectural decision
+
+Roots owns knowledge desire, selection, execution and provenance. Anaiero is a client, not a second scheduler. Add a desktop Knowledge Execution service, not another general-purpose agent framework. A request can originate from a manual text box, an explicitly authorized Axon desire, a Tendril, or a local Anaiero request. All converge on the same finite workflow runner, engine registry, model lease manager, work/promise projection and result contract.
+
+The existing Knowledge Wave ranks knowledge; it is not authorization to run inference. Existing Axon topic allocations are signals for scheduling, not executable instructions. No change to model weights or GGUF knowledge encoding is required.
+
+Reuse:
+- [Runtime Axon](runtime-axon.md), KnowledgeWave, AxonSubscription: topic allocation, local evidence and authorized published peer retrieval.
+- [Tree Work](../native/tree-core/WORK.md), src/Wds.Roots.Tree/WorkPromises.cs: durable jobs, priority, lease fencing, terminal state and reconnect projection.
+- src/Wds.Roots.Host/Runtime/ManagedModelProcess.cs, HostInstanceLease, RuntimePort, ServiceSupervisor: owned child lifecycle, manifest provisioning and readiness.
+- IntelligenceBackend: existing loopback chat completion pattern; its fixed model alias, immediate busy response and 75-second timeout remain unchanged for the old endpoint. Extract reusable adapter logic rather than broadening that contract.
+- [Tendrils](tendrils.md), [agents](agents.md), [Honeycomb/Whirlwind](honeycomb-whirlwind.md): existing intent, bounded growth, review and retention.
+- [Inference runtime](inference-runtime.md): model/backend qualification and hardware profiles.
+
+## 2. Execution path
+
+```text
+Manual text | Local Axon desire | Tendril | Anaiero client
+                              |
+                  KnowledgeRequestService
+                              |
+         authorized evidence + NeedPlan / Wave priority
+                              |
+         versioned WorkflowTemplate + finite stage graph
+                              |
+           durable Tree Work + WorkPromises (or transient)
+                              |
+                KnowledgeExecutionWorker
+                      |               |
+                EngineLeasePool   Evidence providers
+                      |               |
+              loopback inference   Roots / OpenScholar / repo
+                      +-------+-------+
+                              |
+              structured artifacts / review / result
+                              |
+        caller promise / proposed Tree Branch / optional new need
+```
+
+No inference from a bare incoming peer record. The owner must approve a local desire and its source, resource and output permissions. A peer subscription for exchange alone remains collect-only. Do not send the private objective, raw prompt, source text or inferred topic to peers by default. Use existing explicit topic grant and scoped published knowledge retrieval. Network inference is a later separately authorized capability.
+
+## 3. Axon desire / request contract
+
+Add a versioned, local execution policy bound to an Axon subscription ID and lane (sidecar initially; do not break the existing .axon wire format). Local manual requests use the same contract without an Axon. Example (proposed; not an executable current file):
+
+```json
+{
+  "schema": "roots.knowledge-desire/1",
+  "desireId": "membrane-model-review",
+  "origin": {"kind":"axon", "subscriptionId":"local-id", "lane":"neuroscience"},
+  "objective": "Explain the passive membrane RC model and compare predictions with a simulator.",
+  "mode": "research",
+  "workflow": "science.research.v1",
+  "trigger": {"kind":"manual"},
+  "priority": 0.7,
+  "budget": {"maxStages":8,"maxRounds":1,"maxGeneratedTokens":16000,"maxWallSeconds":1800},
+  "scope": {"localTree":true,"peerTopics":[],"publicLiterature":false,"repositoryRefs":[]},
+  "output": {"retain":"review","publish":false,"modify":false}
+}
+```
+
+Modes: collect (existing retrieval), research (evidence and hypothesis), design (architecture proposal), modify (authorized patch proposal; application is a separate capability). Trigger: manual first; on-committed-relevant-evidence and explicitly armed timed eligibility later. Do not create a job on every wave tick; coalesce by desire/version/evidence revision and debounce with a scheduled one-shot wakeup. Relevance, novelty, convergence, explicit priority, queue age, resource cost and deadlines determine rank. Explicit manual foreground requests outrank discretionary background work with aging for starvation prevention; do not demote or preempt leased stages. Wave snapshots remain revision-scoped; model-specific element mappings do not imply weight slicing or activation transfer.
+
+Request identity: requestId, ownerScope, origin, desireId/version, objectiveRef, authorized evidence revision, workflowId/version, resolved profile refs, budget, idempotency key, deadline, permissions snapshot. Revalidate live authority at each stage and result publication. Persist only what the owner approves; manual text defaults to private transient execution and can opt into private durable history. Durable requests require an authorized private Tree fragment (request anchor) or an explicitly reviewed separate request store; no implicit public remembrance or capture. Jobs refer to fragment IDs, never arbitrary remote resources. Retention and publication are distinct.
+
+## 4. Work and promise composition
+
+Keep one bounded scheduling path for discretionary execution. Durable Work currently keys (fragment sequence, operation, profile), orders by priority/deadline/id, and supports fenced claims, renew, retry, completion, failure and cancellation. It does not yet have dependencies or inference integration. Do not build a second durable stage queue.
+
+V1: one parent Work per durable request, operation=knowledge-execution, profile includes immutable workflow/model/template configuration and request generation. Store a compact checkpoint under the owner with stage input/output refs and stage cursor. Require idempotent checkpoint commit and recovery (if checkpoint + Work completion cannot be atomic, reconcile via stable result IDs before terminal completion). One worker claims parent and advances it stage by stage with lease renewals; only owner time supplies lease timestamps. Release engine at each stage. At stage boundary, yield/requeue when necessary for foreground work; no dependent child claims in V1. On restart, resume at first uncommitted stage; model calls may repeat after a crash but committed artifacts must not. Do not hold a DB transaction across inference.
+
+State: accepted -> queued -> preparing -> running(stage) -> validating -> review/complete, with waiting-for-engine, waiting-for-evidence, cancelled, failed, expired, needs-review and partial outcomes explicitly represented. Work's existing terminal states remain authoritative; workflow progress/review is a separate projection. A parent terminal record links its result or failure. WorkPromises.Attach(id) semantics to be matched to the actual API; disposing a local waiter does not cancel work. Explicit cancellation/revocation invalidates stage/result authority and fences late completion. Transient requests share the same worker/engine queue and bounded cancellation but do not claim durable restart recovery. Clients subscribe to progress; no busy polling. Bounded retry only for transient infrastructure failures; do not retry model disagreement or fabricated evidence as if an infrastructure failure.
+
+## 5. Engine registry and lease manager
+
+Prefer the existing host's C#/.NET async process/HTTP path. New separate config/knowledge-execution.runtime.json (design only), per-engine profile:
+- stable id, capabilities (plan, science-reason, code, synthesis, retrieval), provider kind (llama-server, OpenAI-compatible approved local service, retrieval adapter), exact model artifact/revision/SHA-256, license/terms approval, engine pack revision/hash and backend compatibility.
+- executable path under approved runtime root, fixed argument list (not prompt-generated), loopback address/unique port, expected alias, context size, GPU layers, threads, batch, memory/VRAM reservation, load/health/deadline limits, max concurrency, idle release time.
+- request settings: temperature, top_p/top_k where supported, maximum output, seed if supported, reasoning flag and provider-specific chat-template options. Keep profile defaults separate from template overrides; validate against profile capabilities and remaining budget. Never append arbitrary command-line switches from an Axon, model or peer.
+- provenance: weights, runtime, adapter version, template version, request/evidence digests, resolved parameters, timing, token counters, exit reason. Keep raw private prompt/results out of ordinary logs.
+
+Candidate assignments (not installed or qualified):
+| Profile | Role | Candidate |
+| --- | --- | --- |
+| coordinator | plan/synthesis/architecture | Qwen/Qwen3.8-27B, ggml-org/Qwen3.8-27B-GGUF |
+| science-reason | focused single-turn derivation and critique | FirstPrinciplesLabs/quark, validated Q8_0 GGUF first |
+| literature | retrieve, rerank, cite and optionally synthesize | OpenScholar adapter; pinned local corpus or approved endpoint |
+| code | implement or critique in authorized repo scope | poolside/Laguna-XS-2.1 (GGUF candidate), optional Qwen3-Coder-Next |
+| code-retrieval | structural/semantic source lookup | existing repo tools, Tree-sitter/clangd and optional Jina embeddings |
+| fixture | deterministic stage responses | local fake adapters for tests |
+
+Upstream references: https://huggingface.co/Qwen/Qwen3.8-27B ; https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF ; https://huggingface.co/FirstPrinciplesLabs/quark ; https://firstprinciples.com/models/ ; https://github.com/AkariAsai/OpenScholar ; https://huggingface.co/poolside/Laguna-XS-2.1 .
+OpenScholar is a retrieval-augmented system (retriever/reranker, index, generation), not simply a GGUF. Do not require downloading its full corpus to test the chain. Quark is intended for focused single-turn reasoning, not tool calls or orchestration. The model cards do not prove compatibility with Roots' current pinned llama.cpp b11960; qualify each new engine separately. Do not update existing PLaMo/Qwen weights, engine pins, launch commands, ports, CUDA packages or Android native libraries. If an additional build is necessary install side-by-side under a separate explicit pin after approval. No automatic model download, cloud fallback or paid request.
+
+EngineLeasePool: one async owner for load state per profile (Unloaded, Starting, Ready, Draining, Faulted); concurrent requests await same startup Task; acquire increments active lease count only after readiness verifies exact identity. Reuse resident weights/context allocation where safe; each request receives isolated context. Never unload a model with active generation; drain then release owned process. On cancellation, abort/observe backend completion or terminate owned process before reusing its reservation. A cancelled waiter does not kill a shared startup needed by other waiters. Startup failure faults all affected waiters and cools down; next explicitly eligible retry can restart. Do not kill processes not owned by the pool. Idle unload via one-shot timer, not permanent polling. Reuse warm model when fair; if memory cannot accommodate next stage, evict least recently used idle eligible engine, wait for actual resource release, then load. Start with one large model resident at a time and one generation at a time per engine; allow parallel retrieval and small CPU operations. Use measured memory, context/KV and safety headroom, not parameter count or MoE active parameter count alone. Reserve resources for current translation/intelligence hosts; if independent processes occupy required memory, wait or fail RESOURCE_UNAVAILABLE, never silently stop those hosts. Distinct service/port lease and loopback-only endpoints.
+
+## 6. Templates: small, typed, versioned
+
+Template catalog is data, not a new scripting runtime. Stage descriptors contain id, operation, input refs, profile/capability, prompt template ID/version, structured output schema, timeout, token budget, allowed tools/source scopes, dependencies and stop condition. Resolve and pin entire graph at admission; prompts cannot create arbitrary graph nodes or grant tools. Data references are untrusted content. Validate artifact schema, size, provenance and rights before handing to next stage. Allow bounded repair once for malformed JSON within budget; otherwise mark unresolved.
+
+Initial templates:
+- text.answer.v1: authorized context -> coordinator -> result.
+- science.research.v1: plan -> evidence retrieval -> focused scientific analysis -> independent critique / calculation check -> synthesis -> citation/claim validation -> review.
+- engineering.architecture.v1: inspect authorized repo -> dependency/constraint map -> coordinator design -> coding model critique -> validation/test plan -> review.
+- engineering.modify.v1: inspect authorized pinned revision -> design -> patch candidate in isolated branch/worktree -> approved sandbox build/test -> review diff. No push, merge, deployment, secrets access, or arbitrary shell/network action by a model; use explicit scoped permission and an execution adapter. Changes to repository require an owner-approved target/action; no side effects from retrieval-only subscription.
+
+Science prompt examples (versioned templates, not hidden instructions):
+- Planner: Given objective and scoped context, identify a finite question, subquestions, evidence requests, alternative explanations, and discriminating checks; produce typed plan, no invented evidence.
+- OpenScholar: Retrieve relevant passages with persistent identifiers, exact source/version, quotation or supported claim, location and uncertainty. Return unavailable/missing explicitly. A generated bibliography is not evidence until retrieval verifies it.
+- Quark: Answer one self-contained scientific question with supplied evidence, assumptions, equations, units, derivation/result and uncertainty. Return separate predictions and candidate tests; distinguish simulation from observation. No laboratory actuation, clinical instructions or autonomous biological intervention.
+- Critic: Challenge assumptions, causal leaps, unit consistency and source relevance using independent inputs. Agreement between models is not experimental validation.
+- Qwen synthesis: integrate verified evidence, analysis, contradictions and limitations into claims/hypotheses with traceable source IDs and next checks. Do not manufacture successful experiments, citations or permissions.
+
+Honeycomb = typed durable neighborhoods for question, evidence, models, critique, outcome and retained relationships (not every generated token). Whirlwind = bounded iteration when critique creates a real new question; at most one additional round by default, stop on no new evidence, duplicate goal, expiry, budget or user cancellation. Honey = evaluated beneficial feedback; negative or uncertain outcomes remain separate. Lily preserves prior validated relationships and provenance, Lotus coordinates progression. Write accepted knowledge as a proposed Tree change through existing review/writer path; no automatic publication or self-reinforcing priority from the model's own unvalidated output.
+
+## 7. Interfaces and first end-to-end science test
+
+Desktop first; no Android rebuild required for initial CLI. Proposed CLI (not implemented):
+```text
+roots-knowledge run --workflow science.research.v1 --text "Explain the passive membrane RC model and verify its predicted time constant against a digital simulation."
+roots-knowledge status <request-id>
+roots-knowledge cancel <request-id>
+roots-knowledge engines
+```
+Use actual Roots host executable/argument conventions when implementing. Local gateway later (reuse existing authenticated boundary rather than open a raw engine endpoint): submit request -> request ID, status -> typed progress, subscribe -> bounded event stream, cancel -> acknowledgement, result -> scoped artifacts. Anaiero adapter passes an explicit objective, caller/correlation ID, scope and response schema, consumes the result as external knowledge with origin/evidence, not a physical control signal. No port or protocol changes in P0.
+
+First test:
+1. Run deterministic fixture adapters, including a small static source bundle with explicit reference IDs; no network or large model downloads.
+2. Run Qwen alone for the same question (control), then Qwen -> local/approved literature retrieval -> Quark single-turn analysis -> Qwen synthesis. Use actual source checks and a deterministic analytic/simulated RC comparison, not wet-lab procedures.
+3. Use a held-out question set, compare source correctness, unit/derivation errors, uncertainty, novelty, latency, load/unload count, peak RAM/VRAM and output cost. No claim of better science from more model tokens alone.
+4. Run the same request through a manual input, a locally armed Axon desire and an Anaiero request fixture. Verify idempotency, consistent output contract and scope.
+5. Simulate unavailable specialist, invalid model ID/hash, malformed output, cancellation, permission revocation, low memory, restart, queue saturation and duplicate wave events. Report partial evidence and failure explicitly. Never silently substitute a different model; owner-configured fallback if enabled is named in provenance.
+
+## 8. Work packages (keep implementation small)
+
+| Phase | Implementation | Exit gate |
+| --- | --- | --- |
+| P0 | This design, fixture task and permission boundaries | review |
+| P1 | Desktop execution core, immutable profile/template records, adapter interface, in-memory bounded queue + promises, fixture CLI and unit tests | deterministic text and science run, cancellation, no changes to translation |
+| P2 | ManagedModelProcess-backed pool, loopback adapter, readiness, resource admission/idle eviction, explicit local manifests | cold/warm/switch/release test on existing stack; separately qualify each model |
+| P3 | Scientific evidence adapter (fixture/local first), structured stage templates, Qwen/Quark chain, validator | comparative science run and inspectable provenance |
+| P4 | Durable Work integration and checkpoint/result recovery, event-driven Axon local execution policy | restart resumes without duplicate accepted results; coalesced desire; collect-only peers unchanged |
+| P5 | Local text UI, authenticated Anaiero client, review/retention in Tree | same request contract, no unapproved disclosure |
+| P6 | Repo context, architecture and modify proposals, isolated test executor | testable patch/diff and explicit authority; no automatic merge |
+| P7 | Bounded Whirlwind iteration and Honeycomb retention | reviewable evidence-linked new needs, budgets and no cycles |
+
+Candidate layout (confirm project conventions in P1): src/Wds.Roots.Host/KnowledgeExecution/ with EngineRegistry, EngineLeasePool, adapters, WorkflowCatalog, WorkflowRunner, KnowledgeRequestService; shared contracts under the appropriate existing protocol project; config/knowledge-execution.runtime.json; versioned templates under config/knowledge-workflows/; tests/Roots.KnowledgeExecutionChecks; no binary or model weights in Git. Existing Work implementation remains native and transport-neutral. New engine processes are opt-in and only launch on a request. No changes to existing model pin or network share semantics. Build and run existing Host/Intelligence/Tree regression checks before merging any implementation.
+
+## 9. Open choices
+
+- Exact pinned GGUF artifacts, engine versions, verified hardware budget and per-model context ceilings: qualification required on the target desktop.
+- OpenScholar retrieval provider: fixture/local permitted subset first; optional full index or approved network endpoint after source rights/privacy/cost review.
+- Persistent request anchor/checkpoint/result schema: confirm atomic native Tree integration before claiming durable resume.
+- Axon local policy serialization and priority normalization: keep compatible with collect-only subscriptions; test against actual desktop/mobile routing.
+- Actual evaluation dataset and independent evidence checks: establish before claiming quality improvements.
+
+This is a software design, not an implemented scheduler or a scientific/laboratory protocol.
