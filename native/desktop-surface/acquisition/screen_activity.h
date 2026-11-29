@@ -47,9 +47,9 @@ inline ScreenDelta compareScreen(ScreenStructure const& a,ScreenStructure const&
     }
     return d;
 }
-enum class DiscoveryReason {none,settled,deadline,recovery};
+enum class DiscoveryReason {none,initial,settled,deadline,recovery};
 inline const char* discoveryReason(DiscoveryReason r){
-    switch(r){case DiscoveryReason::settled:return "settled";case DiscoveryReason::deadline:return "motion-deadline";
+    switch(r){case DiscoveryReason::initial:return "initial";case DiscoveryReason::settled:return "settled";case DiscoveryReason::deadline:return "motion-deadline";
         case DiscoveryReason::recovery:return "periodic-recovery";default:return "none";}
 }
 // Debounced activity: compare against both the previous sample and the last
@@ -67,7 +67,7 @@ public:
     DiscoveryReason observe(ScreenStructure const& s,uint64_t now,bool lost=false){
         if(!s.width)return DiscoveryReason::none;
         if(!initialized){
-            initialized=true;waiting=true;since=stableSince=now;previous=s;return DiscoveryReason::none;
+            initialized=true;waiting=true;since=stableSince=now;previous=s;return DiscoveryReason::initial;
         }
         auto motion=compareScreen(previous,s);previous=s;motionCells=motion.changed;
         auto change=compareScreen(submitted,s);

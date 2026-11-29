@@ -578,7 +578,7 @@ int wmain(int argc,wchar_t** argv) {
         std::unordered_set<uint64_t> reused;
         for(auto const& row:rows){
             if(scene.elements.size()>=256||!row.style.valid||ownDiagnosticText(row.text)||
-               !roots::surface::translationCandidate(row.text,row.confidence,row.optical))continue;
+               !roots::surface::translationCandidate(row.text,row.confidence,row.optical,row.detectorScore))continue;
             RECT ink{row.style.inkLeft,row.style.inkTop,row.style.inkRight,row.style.inkBottom};
             if(IsRectEmpty(&ink))continue;
             // Use the actual printed glyph area, not the enclosing button,

@@ -20,7 +20,7 @@ struct DebugSnapshot {
     DebugPhase phase=DebugPhase::idle;
     std::wstring reason,queuedReason,backend;
     bool settling=false,gpu=false,fallback=false;
-    unsigned motion{},stableMs{},crops{},total{},lines{},detectorMs{};
+    unsigned motion{},stableMs{},crops{},total{},lines{},detectorMs{},cropQueued{},cropActive{};
     std::vector<DebugBox> found; // last complete detector snapshot
 };
 class DebugFeed {

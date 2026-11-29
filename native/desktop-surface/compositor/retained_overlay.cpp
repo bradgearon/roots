@@ -237,7 +237,7 @@ public:
             case DebugPhase::recognizing:phase=L"RECOGNIZING "+std::to_wstring(d.crops)+L"/"+std::to_wstring(d.total);break;
             case DebugPhase::fullOcr:phase=L"FULL OCR / RECOVERY";break;
             case DebugPhase::failed:phase=L"DISCOVERY FAILED";break;
-            default:phase=d.queued?L"QUEUED":d.settling?L"SETTLING":d.result?L"TRACKING":L"WAITING FOR FRAME";break;
+            default:phase=d.cropActive||d.cropQueued?L"RECOGNIZING (PARALLEL)":d.queued?L"QUEUED":d.settling?L"SETTLING":d.result?L"TRACKING":L"WAITING FOR FRAME";break;
         }
         uint32_t status=d.phase==DebugPhase::failed?0xffff7777:d.phase==DebugPhase::detecting?cyan:
             (d.active||d.queued||d.settling)?amber:green;
@@ -245,6 +245,7 @@ public:
         if(d.active)first+=L" #"+std::to_wstring(d.active);
         if(d.result&&GetTickCount64()-d.resultTick<600){first+=L" | BOXES UPDATED";if(d.phase!=DebugPhase::failed)status=cyan;}
         if(d.queued)first+=L" | queued #"+std::to_wstring(d.queued);
+        first+=L" | OCR "+std::to_wstring(d.cropActive)+L" active / "+std::to_wstring(d.cropQueued)+L" queued";
         std::wstring second=L"Last boxes #"+std::to_wstring(d.result)+L": "+std::to_wstring(d.found.size())+
             (d.fallback?L" OCR":L" detector")+L" | "+std::to_wstring(d.detectorMs)+L" ms | live "+std::to_wstring(scene.elements.size())+
             L" | drawn "+std::to_wstring(report.drawn);

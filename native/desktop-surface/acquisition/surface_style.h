@@ -28,6 +28,12 @@ inline unsigned glyphEm16(int inkHeight,std::wstring_view text) {
     const unsigned coverage=cjk?88u:capital&&descender?88u:capital?73u:descender?71u:57u;
     return std::clamp<unsigned>((unsigned(inkHeight)*1600u+coverage/2)/coverage,64u,4096u);
 }
+// Use a readable translucent backing for a recognized neural text region
+// when scenery makes the normal solid-background sampling unreliable.
+inline TextStyle detectedTextStyle(int l,int t,int r,int b,std::wstring_view text){
+    if(l<0||t<0||r-l<3||b-t<5||b-t>512||text.empty())return {};
+    return {0xfff9f5e9u,0xe0202530u,static_cast<uint16_t>(glyphEm16(b-t,text)),true,l,t,r,b,r};
+}
 // Read bounded pixels within a verified visible, unmasked rectangle.
 // Foreground candidates use contrast and support; the perimeter color must
 // be coherent enough to safely replace the glyph region with a solid mask.

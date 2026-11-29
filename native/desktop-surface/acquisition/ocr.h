@@ -14,7 +14,8 @@ struct SurfaceText {
     float confidence=-1.f; // unavailable for UIA/Windows OCR; Tesseract reports 0..100
     bool retained=false; // fresh pixels matched a previously recognized label
     bool optical=false; // distinguish OCR from trusted UI Automation labels
-    uint64_t trackingId{}; // process-unique optical identity; never persisted
+    uint64_t trackingId{};
+    float detectorScore{}; // neural text-region evidence // process-unique optical identity; never persisted
     bool operator==(const SurfaceText& r) const {
         return text == r.text && EqualRect(&bounds, &r.bounds);
     }

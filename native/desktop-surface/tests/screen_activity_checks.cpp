@@ -9,9 +9,9 @@ int main(){
     ScreenStructure a,b,c;a.width=b.width=c.width=1920;a.height=b.height=c.height=1080;
     for(int i=0;i<12;++i){b.tiles[i].horizontal=80;c.tiles[i+20].horizontal=80;}
     SceneActivity gate;
-    check(gate.observe(a,0)==DiscoveryReason::none);
+    check(gate.observe(a,0)==DiscoveryReason::initial);gate.markSubmitted(a,0,DiscoveryReason::initial);
     check(gate.observe(a,100)==DiscoveryReason::none);
-    check(gate.observe(a,200)==DiscoveryReason::settled);gate.markSubmitted(a,200,DiscoveryReason::settled);
+    check(gate.observe(a,200)==DiscoveryReason::none);
     check(gate.observe(b,500)==DiscoveryReason::none);
     check(gate.observe(c,600)==DiscoveryReason::none);
     check(gate.observe(c,790)==DiscoveryReason::settled);gate.markSubmitted(c,790,DiscoveryReason::settled);
