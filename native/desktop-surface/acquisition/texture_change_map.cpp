@@ -16,7 +16,7 @@ RWStructuredBuffer<uint> result : register(u0);
 cbuffer Extent : register(b0) { uint width; uint height; uint2 spare; };
 groupshared uint flags;
 [numthreads(8,8,1)]
-void main(uint3 group:SV_GroupID,uint3 thread:SV_GroupThreadID,uint lane:SV_GroupIndex) {
+void main(uint3 group:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_GroupIndex) {
     if(lane==0)flags=0;
     GroupMemoryBarrierWithGroupSync();
     uint2 lo=uint2(width*group.x/32,height*group.y/18);
@@ -24,8 +24,8 @@ void main(uint3 group:SV_GroupID,uint3 thread:SV_GroupThreadID,uint lane:SV_Grou
     uint local=0;
     // Compare all pixels on the GPU, not just a sparse luminance sample.
     // This catches small glyph changes and equal-luminance color changes.
-    for(uint y=lo.y+thread.y;y<hi.y;y+=8) {
-        for(uint x=lo.x+thread.x;x<hi.x;x+=8) {
+    for(uint y=lo.y+tid.y;y<hi.y;y+=8) {
+        for(uint x=lo.x+tid.x;x<hi.x;x+=8) {
             float4 a=currentFrame.Load(int3(x,y,0));
             float4 b=referenceFrame.Load(int3(x,y,0));
             if(any(a!=b))local|=1;
@@ -70,7 +70,10 @@ struct TextureChangeMap::Impl {
         DXGI_ADAPTER_DESC1 info{};
         if(FAILED(d->QueryInterface(IID_PPV_ARGS(&dxgi)))||
            FAILED(dxgi->GetAdapter(&adapter))||FAILED(adapter.As(&adapter1))||
-           FAILED(adapter1->GetDesc1(&info))||(info.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))return false;
+           FAILED(adapter1->GetDesc1(&info)))return false;
+#ifndef ROOTS_TEST_GPU_CHANGE_MAP_WARP
+        if(info.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)return false;
+#endif
         device=d;device->GetImmediateContext(&context);
         if(!context||FAILED(context.As(&multithread)))return false;
         multithread->SetMultithreadProtected(TRUE);
