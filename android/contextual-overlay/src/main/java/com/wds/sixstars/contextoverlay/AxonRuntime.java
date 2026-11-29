@@ -37,6 +37,14 @@ final class AxonRuntime {
         session=new Session(policy,Collections.unmodifiableList(new ArrayList<>(peers)),SystemClock.elapsedRealtime()+30*60*1000L);
     }
     static synchronized void revoke(){session=null;}
+    static String status(android.content.Context c){
+        Session s=session;
+        if(s==null)return c.getString(R.string.roots_ui_runtime_off);
+        long remaining=s.expires()-SystemClock.elapsedRealtime();
+        if(remaining<=0)return c.getString(R.string.roots_ui_runtime_expired);
+        long seconds=(remaining+999)/1000;
+        return c.getString(R.string.roots_ui_runtime_armed, seconds/60, seconds%60, s.peers().size());
+    }
     static String status(){
         Session s=session;
         if(s==null)return "Runtime access off";

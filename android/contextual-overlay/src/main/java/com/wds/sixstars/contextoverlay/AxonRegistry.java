@@ -13,6 +13,10 @@ final class AxonRegistry {
         int nearbyCount(){int n=0;for(Entry entry:entries)if(!entry.blocked()&&entry.transport().equals("Bluetooth"))n++;return n;}
         int privateCount(){int n=0;for(Entry entry:entries)if(!entry.blocked()&&entry.transport().equals("Private LAN"))n++;return n;}
         String summary(){return count()+" Axon subscription"+(count()==1?"":"s")+" · "+nearbyCount()+" nearby · "+privateCount()+" private LAN"+(privateUnavailable?" · LAN policy unavailable":"");}
+        String summary(Context c){
+            return c.getString(R.string.roots_ui_axon_subscription_summary, count(), nearbyCount(), privateCount())
+                +(privateUnavailable?" · "+c.getString(R.string.roots_ui_lan_policy_unavailable):"");
+        }
     }
     static Snapshot load(Context context){
         List<Entry> entries=new ArrayList<>();
@@ -31,6 +35,14 @@ final class AxonRegistry {
             }
         }catch(Exception|LinkageError failure){unavailable=true;}
         return new Snapshot(Collections.unmodifiableList(entries),unavailable);
+    }
+    static String display(Context c,Entry entry){
+        boolean nearby=entry.transport().equals("Bluetooth");
+        String transport=nearby?c.getString(R.string.roots_ui_nearby_short):c.getString(R.string.roots_ui_private_lan);
+        String state=entry.blocked()?c.getString(R.string.roots_ui_state_blocked):entry.connected()?c.getString(R.string.roots_ui_state_connected):nearby?c.getString(R.string.roots_ui_state_bound):c.getString(R.string.roots_ui_state_saved);
+        String topics=entry.topics().equals("*")?c.getString(R.string.roots_ui_all_knowledge):entry.topics();
+        return c.getString(R.string.roots_ui_axon_row, entry.label(), transport, state, topics)
+            +(nearby?" · "+c.getString(R.string.roots_ui_received_count, entry.received()):"");
     }
     static String display(Entry entry){
         return entry.label()+" · "+(entry.transport().equals("Bluetooth")?"Nearby":entry.transport())+" · "+(entry.blocked()?"blocked":entry.connected()?"connected":entry.transport().equals("Bluetooth")?"bound":"saved")+

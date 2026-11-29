@@ -126,6 +126,20 @@ final class MeshPeer {
         return network+"\n"+(server==null?"Local listener: "+MeshServingService.status(app)+".":
             "Local listener: serving at "+server.address.getHostAddress()+":"+PORT+". Available in background.");
     }
+    /** Localized presentation only. The connection-state key and measured report remain stable. */
+    String connectionDisplaySummary(Context c){
+        String network;
+        try{
+            Check check=networkCheck();Network wifi=wifi();String addresses=localAddresses(wifi);
+            LinkProperties lp=wifi==null||cm==null?null:cm.getLinkProperties(wifi);
+            String iface=lp==null||lp.getInterfaceName()==null?"":lp.getInterfaceName().replaceAll("[^a-zA-Z0-9_.:-]","");
+            if(iface.length()>40)iface=iface.substring(0,40);
+            network=RootsStatusText.fixed(c,check.detail())+(iface.isEmpty()?"":" "+c.getString(R.string.roots_ui_network_interface, iface))+(addresses.isEmpty()?"":" "+c.getString(R.string.roots_ui_network_ipv4, addresses));
+        }catch(RuntimeException e){network=c.getString(R.string.roots_ui_network_info_unavailable);}
+        Server server=active;
+        return network+"\n"+(server==null?c.getString(R.string.roots_ui_local_listener_status, RootsStatusText.fixed(c,MeshServingService.status(c))):c.getString(R.string.roots_ui_local_listener_serving, server.address.getHostAddress(), PORT));
+    }
+    String tlsIdentityDisplay(Context c){return RootsStatusText.tls(c,tlsIdentityStatus);}
     String connectionStateKey(){
         long handle=0;try{Network n=cm==null?null:cm.getActiveNetwork();if(n!=null)handle=n.getNetworkHandle();}catch(RuntimeException ignored){}
         return handle+"|"+connectionSummary();

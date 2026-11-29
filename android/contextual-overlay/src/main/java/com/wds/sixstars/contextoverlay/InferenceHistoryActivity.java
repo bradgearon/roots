@@ -44,14 +44,14 @@ public final class InferenceHistoryActivity extends Activity {
                 LinearLayout card=RootsUi.card(InferenceHistoryActivity.this,wrap);
                 LinearLayout header=new LinearLayout(InferenceHistoryActivity.this);header.setGravity(Gravity.CENTER_VERTICAL);
                 int color=e.device().startsWith("Desktop")?0xFF8ACCF8:RootsUi.ACCENT;
-                TextView device=RootsUi.text(InferenceHistoryActivity.this,e.device(),15,color,true);
+                TextView device=RootsUi.text(InferenceHistoryActivity.this,RootsStatusText.fixed(InferenceHistoryActivity.this,e.device()),15,color,true);
                 header.addView(device,new LinearLayout.LayoutParams(0,-2,1));
                 int stateColor="Failed".equals(e.state())?0xFFFFB7A0:"Completed".equals(e.state())?RootsUi.TEXT:RootsUi.MUTED;
                 String elapsed=e.ms()<0?"":String.format(Locale.ROOT," · %.2f s",e.ms()/1000.0);
-                header.addView(RootsUi.text(InferenceHistoryActivity.this,e.state()+elapsed,13,stateColor,true));card.addView(header);
-                card.addView(RootsUi.text(InferenceHistoryActivity.this,e.model()+" · "+e.operation(),14,RootsUi.TEXT,false));
+                header.addView(RootsUi.text(InferenceHistoryActivity.this,RootsStatusText.fixed(InferenceHistoryActivity.this,e.state())+elapsed,13,stateColor,true));card.addView(header);
+                card.addView(RootsUi.text(InferenceHistoryActivity.this,e.model()+" · "+RootsStatusText.fixed(InferenceHistoryActivity.this,e.operation()),14,RootsUi.TEXT,false));
                 String date=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.MEDIUM).format(new Date(e.time()));
-                card.addView(RootsUi.text(InferenceHistoryActivity.this,date+" · "+e.detail(),12,RootsUi.MUTED,false));
+                card.addView(RootsUi.text(InferenceHistoryActivity.this,date+" · "+RootsStatusText.fixed(InferenceHistoryActivity.this,e.detail()),12,RootsUi.MUTED,false));
                 return wrap;
             }
         };
@@ -70,7 +70,7 @@ public final class InferenceHistoryActivity extends Activity {
             else if("Failed".equals(e.state()))failed++;
             else if(!"Interrupted".equals(e.state()))active++;
         }
-        summary.setText(snapshot.isEmpty() ? getString(R.string.roots_ui_no_recorded_requests_yet) : ("Desktop "+pc+"  ·  Phone "+phone+"  ·  Failed "+failed+"  ·  Active "+active));
+        summary.setText(snapshot.isEmpty() ? getString(R.string.roots_ui_no_recorded_requests_yet) : getString(R.string.roots_ui_inference_history_counts, pc, phone, failed, active));
         int first=list.getFirstVisiblePosition();String anchor=first>0&&first<rows.size()?rows.get(first).id():null;
         View child=list.getChildAt(0);int offset=child==null?0:child.getTop();
         rows.clear();rows.addAll(snapshot);adapter.notifyDataSetChanged();

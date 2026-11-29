@@ -131,7 +131,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                 TranslationRuntime.disconnect();
                 boolean ok=FastestComputeRouter.rememberCurrent(this);
                 refreshStatus();
-                status.setText(status.getText()+(ok?"\nCurrent network remembered.":"\nPair a desktop and connect to Wi-Fi first."));
+                status.setText(status.getText()+("\n"+(ok?getString(R.string.roots_ui_network_remembered):getString(R.string.roots_ui_pair_and_wifi_first))));
             }catch(IllegalArgumentException e){status.setText(e.getMessage());}
         });
         content.addView(remember);
@@ -336,15 +336,15 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             preview.setText(getString(R.string.roots_ui_translating_with_plamo));
             sample.setEnabled(false);
             long start=android.os.SystemClock.elapsedRealtime();
-            String acceleration=prefs.desktopTranslationEnabled()?"Automatic paired compute":
-                    (prefs.localVulkanEnabled()?"Vulkan requested":"CPU")+" / "+prefs.localThreads()+" threads";
+            String acceleration=prefs.desktopTranslationEnabled()?getString(R.string.roots_ui_automatic_paired_compute):
+                    getString(R.string.roots_ui_translation_threads,prefs.localVulkanEnabled()?getString(R.string.roots_ui_vulkan_requested):"CPU",prefs.localThreads());
             TranslationRuntime.provider(this).translate("Bonjour à tous!", "fr", prefs.targetLanguage(),
                 new TranslationProvider.Result(){
                 @Override public void partial(String text){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(preview,text);});}
                 @Override public void completed(String result,String error){runOnUiThread(() -> {
                     if(isDestroyed())return;
                     sample.setEnabled(true);
-                    preview.setText(getString(R.string.roots_ui_1_s_transport_2_s_3, (error == null ? "PLaMo: " + result : "Cannot translate: " + error), TranslationRuntime.transportStatus(), acceleration, (android.os.SystemClock.elapsedRealtime()-start)));
+                    preview.setText(getString(R.string.roots_ui_1_s_transport_2_s_3, (error == null ? getString(R.string.roots_ui_translation_result,result) : getString(R.string.roots_ui_translation_failed,error)), RootsStatusText.transport(OverlayTranslationSettingsActivity.this,TranslationRuntime.transportStatus()), acceleration, (android.os.SystemClock.elapsedRealtime()-start)));
                 });}
                 });
         });
@@ -362,7 +362,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         desktopIntelligence.setChecked(prefs.desktopIntelligenceEnabled());content.addView(desktopIntelligence);
         EditText intelligenceAddress=new EditText(this);intelligenceAddress.setSingleLine(true);
         intelligenceAddress.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
-        intelligenceAddress.setHint("roots+iroh://… or HTTPS on port 8221");intelligenceAddress.setText(prefs.desktopIntelligenceUrl());content.addView(intelligenceAddress);
+        intelligenceAddress.setHint(getString(R.string.roots_ui_intelligence_address_hint));intelligenceAddress.setText(prefs.desktopIntelligenceUrl());content.addView(intelligenceAddress);
         EditText intelligenceKey=new EditText(this);intelligenceKey.setSingleLine(true);intelligenceKey.setSaveEnabled(false);
         intelligenceKey.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         if(android.os.Build.VERSION.SDK_INT>=26)intelligenceKey.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -445,7 +445,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         EditText intelligenceInput=new EditText(this);
         intelligenceInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         intelligenceInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(3000)});
-        intelligenceInput.setText("Explain the relationship in this image: the root listens for rain before the sky speaks.");
+        intelligenceInput.setText(getString(R.string.roots_ui_intelligence_sample_prompt));
         content.addView(intelligenceInput);
         Button intelligenceTest=button(getString(R.string.roots_ui_test_general_intelligence));
         content.addView(intelligenceTest);
@@ -532,7 +532,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         functionInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         functionInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(FunctionGemmaProtocol.MAX_INPUT)});
         functionInput.setMinLines(2);
-        functionInput.setText("Examine the semantic displacement: your eyes disturb the sea when it feels too rough.");
+        functionInput.setText(getString(R.string.roots_ui_function_sample_prompt));
         content.addView(functionInput);
         Button functionSample=button(getString(R.string.roots_ui_test_functiongemma_operation_proposal));
         content.addView(functionSample);
@@ -581,7 +581,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             TranslationRuntime.startCompute(this);
             boolean remembered=FastestComputeRouter.rememberCurrent(this);
             refreshStatus();
-            status.setText(getString(R.string.roots_ui_1_s_translation_connection_saved_2, status.getText(), (remembered?" Current network remembered.":"")));
+            status.setText(getString(R.string.roots_ui_1_s_translation_connection_saved_2, status.getText(), (remembered?" "+getString(R.string.roots_ui_network_remembered):"")));
         } catch (Exception error) {
             status.setText(getString(R.string.roots_ui_could_not_save_translation_settings_1, error.getMessage()));
         }
@@ -615,19 +615,17 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         boolean granted = accessibilityEnabled();
         String guidance;
         if (granted && !on) {
-            guidance = "\nAccessibility is ON, but Roots consent is OFF. "
-                    + "Tap 'I consent' below to allow X text scanning.";
+            guidance = "\n"+getString(R.string.roots_ui_accessibility_consent_missing);
         } else if (on && !granted) {
-            guidance = "\nEnable the Roots X Translation Overlay service in Android Accessibility settings. "
-                    + "The floating accessibility shortcut alone is not the translation badge.";
+            guidance = "\n"+getString(R.string.roots_ui_accessibility_service_missing);
         } else if (on) {
-            guidance = "\nBoth permissions are enabled. Open X, then return here and refresh diagnostics.";
+            guidance = "\n"+getString(R.string.roots_ui_accessibility_both_enabled);
         } else {
-            guidance = "\nFirst grant consent here, then enable the service in Android settings.";
+            guidance = "\n"+getString(R.string.roots_ui_accessibility_grant_first);
         }
-        status.setText(getString(R.string.roots_ui_in_app_consent_1_s_android, (on ? "ON" : "OFF"), (granted ? "ON" : "OFF"), guidance, (prefs.desktopTranslationEnabled() ? "ON" : "OFF"), (OverlayTranslationKeyStore.isConfigured(this) ? "saved" : "missing"), (prefs.autoPreview()
-                        ? "Automatic — show translations while scrolling"
-                        : "Manual — tap ⇄ to translate"), prefs.bridgeUrl(), TranslationRuntime.transportStatus()));
+        status.setText(getString(R.string.roots_ui_in_app_consent_1_s_android, getString(on ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), getString(granted ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), guidance, getString(prefs.desktopTranslationEnabled() ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), getString(OverlayTranslationKeyStore.isConfigured(this) ? R.string.roots_ui_state_saved : R.string.roots_ui_state_missing), (prefs.autoPreview()
+                        ? getString(R.string.roots_ui_display_automatic_short)
+                        : getString(R.string.roots_ui_display_manual_short)), prefs.bridgeUrl(), RootsStatusText.transport(OverlayTranslationSettingsActivity.this,TranslationRuntime.transportStatus())));
         if (diagnostics != null) {
             diagnostics.setText(OverlayDiagnostics.summary(this));
         }
