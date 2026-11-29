@@ -35,7 +35,7 @@ Modes: natural, inspiration, fellowship, exploration, knowledge, nostalgia, peac
 
 ## Native web and Garden experience
 
-Roots converges with a native web presence: profiles, portfolios, publications, highlights, recognition, Gardens and scoped opportunities. The Android, browser and desktop experience remains useful independently. See [Garden participation](garden.md) for optional local anonymous presence, swipe discovery, patrols, Forge voices, delayed character callbacks and the Serpent. [Honeycomb and Whirlwind](honeycomb-whirlwind.md) organize sustainable patterns and detect emerging reciprocal activity rather than promote attention alone.
+Roots converges with a native web presence: profiles, portfolios, publications, highlights, recognition, Gardens and scoped opportunities. [Decentralized participant identity](decentralized-identity.md) works without registration; users may optionally link their DID to the Roots website account (Google, passkey or another configured provider) or their own user-management instance. Sign-in locates the existing DID and assists device enrollment, but cannot itself grant mesh authority. Provide an Identity & Relationships view for devices, recovery, account link/unlink, and separate Axon/Astro promotion controls. The Android, browser and desktop experience remains useful independently. See [Garden participation](garden.md) for optional local anonymous presence, swipe discovery, patrols, Forge voices, delayed character callbacks and the Serpent. [Honeycomb and Whirlwind](honeycomb-whirlwind.md) organize sustainable patterns and detect emerging reciprocal activity rather than promote attention alone.
 
 ## Experience
 
