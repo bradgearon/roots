@@ -14,6 +14,7 @@ on:
       - 'native/tree-core/**'
       - 'chrome-extension/roots-translate/**'
       - 'scripts/Build-DesktopSurface.ps1'
+      - 'scripts/Ensure-DesktopDetector.ps1'
       - 'build-surface.cmd'
       - 'launch-surface.cmd'
       - '.github/workflows/desktop-surface.yml'
@@ -37,9 +38,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
-      - name: Build native Surface including OCR
+      - name: Provision pinned text detector
         run: |
-          cmake -S native/desktop-surface -B build/desktop-surface -G "Visual Studio 17 2022" -A x64 -DROOTS_SURFACE_OCR=ON
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Ensure-DesktopDetector.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build native Surface including OCR and text detector
+        run: |
+          $detector=Join-Path $env:LOCALAPPDATA 'Roots\surface-detector\ort-1.22.0-dml-1.15.4'
+          cmake -S native/desktop-surface -B build/desktop-surface -G "Visual Studio 17 2022" -A x64 -DROOTS_SURFACE_OCR=ON "-DROOTS_SURFACE_DETECTOR_ROOT=$detector" -DROOTS_SURFACE_DETECTOR_SMOKE=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build/desktop-surface --config Release --parallel
       - name: Test OCR region masking and tile coverage

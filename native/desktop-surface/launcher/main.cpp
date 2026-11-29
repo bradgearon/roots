@@ -127,7 +127,7 @@ static bool ownDiagnosticText(const std::wstring& value){
     auto s=textKey(value);
     return s.starts_with(L"surface: overlay ")||s.starts_with(L"surface translation:")||
         s.starts_with(L"surface: process ")||s.starts_with(L"surface: tesseract ")||
-        s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||s.starts_with(L"surface: tracking ")||s.starts_with(L"surface: discovery ")||
+        s.starts_with(L"surface: windows ocr ")||s.starts_with(L"surface: ocr backend ")||s.starts_with(L"surface: tracking ")||s.starts_with(L"surface: discovery ")||s.starts_with(L"surface: detector ")||s.starts_with(L"surface: activity ")||
         s.starts_with(L"roots overlay ok")||
         s.find(L"activity intervals committed.")!=std::wstring::npos;
 }

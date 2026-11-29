@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$NoOcr)
+param([switch]$NoOcr,[switch]$NoDetector)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $cmake=(Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -14,7 +14,13 @@ if(-not $cmake -or -not (Test-Path $cmake)){throw 'Install Visual Studio C++ CMa
 $source=Join-Path $root 'native\desktop-surface'
 $build=Join-Path $root 'build\desktop-surface'
 $ocr=if($NoOcr){'OFF'}else{'ON'}
-& $cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DROOTS_SURFACE_OCR=$ocr"
+$detector=''
+if(-not $NoOcr -and -not $NoDetector){
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Ensure-DesktopDetector.ps1')
+    if($LASTEXITCODE -eq 0){$detector=Join-Path $env:LOCALAPPDATA 'Roots\surface-detector\ort-1.22.0-dml-1.15.4'}
+    else {Write-Warning 'Neural detection unavailable; building with the existing full OCR fallback.'}
+}
+& $cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DROOTS_SURFACE_OCR=$ocr" "-DROOTS_SURFACE_DETECTOR_ROOT=$detector"
 if($LASTEXITCODE -ne 0){throw 'Surface configure failed.'}
 & $cmake --build $build --config Release --parallel
 if($LASTEXITCODE -ne 0){throw 'Surface build failed.'}
