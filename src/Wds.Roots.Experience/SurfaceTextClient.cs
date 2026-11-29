@@ -151,12 +151,13 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             var candidates=scene.Values.Where(p=>!completed.ContainsKey(p.Element)&&!cache.ContainsKey(p.Text)&&
                 !active.ContainsKey(p.Element)&&!activeTexts.Contains(p.Text)).ToArray();
             retryDeadline=null;
-            bool unscored=candidates.Any(p=>!labels.ContainsKey(p.Text));
             foreach(var p in candidates.Where(p=>labels.ContainsKey(p.Text))
                 .OrderByDescending(p=>labels[p.Text].Priority).ThenBy(p=>p.Y).ThenBy(p=>p.X).ThenBy(p=>p.Element)){
                 var label=labels[p.Text];
                 if(label.Original){Remember(p.Text,(SurfaceWire.Original,""));WakeDelivery();continue;}
-                if(unscored&&label.Priority<.7)continue;
+                // Priority orders ready work; it is not an admission gate.
+                // Continuous new OCR observations must not starve an already
+                // scored short/uncertain label.
                 if(retryAt.TryGetValue(p.Element,out long until)&&until>now){
                     retryDeadline=retryDeadline.HasValue?Math.Min(retryDeadline.Value,until):until;
                     continue;

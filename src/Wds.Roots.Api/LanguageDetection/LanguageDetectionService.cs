@@ -47,7 +47,9 @@ public sealed class FastTextLanguageDetectionService : ILanguageDetectionService
         string clean = Whitespace.Replace(Noise.Replace(text, " "), " ").Trim();
         int letters = clean.Count(char.IsLetter);
         LanguageDetectionResult Unknown() => new("und", 0, false, ModelName, timer.ElapsedMilliseconds);
-        if (letters < 3) return Unknown();
+        // Even one or two characters can form a complete UI label. Score
+        // them normally; keep the separate reliability/margin policy below.
+        if (letters == 0) return Unknown();
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
