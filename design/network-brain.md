@@ -8,6 +8,8 @@ The Network Brain manages the network's accumulated understanding. It is distinc
 
 An eligible public post observed in the viewport is a candidate for content comprehension, not proof that the observer endorses it. Local comprehension may extract typed subjects, predicates, concepts, explicit claims, source identity/revision, language, creative lineage, uncertainty, candidate associations and embedding references. Separate common content understanding from personal relevance. Deduplicate by source revision, model/configuration and authorized sharing scope; cache where permitted. Contributions may be automatic only under a specific informed opt-in and source/extension policy permitting that use; otherwise keep local or use deliberate share actions. A shared representation remains subject to source rights and deletion even without raw text. Other participants can reuse approved cognition and independently propose corrections, not simply count echoes as corroboration.
 
+The [knowledge index and distributed search](knowledge-index.md) provides a future revision-aware local statistical projection and authorized network-level topic/language discovery. Searchable summaries locate relevant Branches, rather than asserting the expertise or beliefs of their controllers. Actual records and evidence remain authoritative.
+
 ## Existing implementation reference: Engram AI (not the biological Anaiero project)
 
 Primary reference: [bradgearon/engram-ai](https://github.com/bradgearon/engram-ai), WDS AI v0.9.1 README. The earlier Anaiero living-computer controller/optimizer is a separate precedent, not the evidence for this neural mesh. The following are software roles inspired by ChristEye, not verified biological equivalences.

@@ -70,3 +70,7 @@ Use `--include-sensitive` with the apply command only after reviewing those
 strings. Existing translated resources are never overwritten. The model is
 not needed for Android startup or normal UI usage. Full Android resource
 compilation, layout/RTL testing, and native-speaker review remain required.
+
+## Stable-ID batch workflow
+
+The maintained 43-locale round-trip workflow is documented in [localization/android/README.md](../localization/android/README.md). The master catalog now has 665 IDs. The eight expanded locales have 394 resource entries each; French has 665. Remaining cells can be drafted through the existing local PLaMo service with `translate-android-ui.cmd`. The default run does not apply translations. Return the single JSONL result for review.

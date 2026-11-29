@@ -1,0 +1,4706 @@
+{
+  "schema": 1,
+  "source_file": "android/contextual-overlay/src/main/res/values/roots_ui_catalog.xml",
+  "locale_folders": {
+    "ar": "android/contextual-overlay/src/main/res/values-ar",
+    "az": "android/contextual-overlay/src/main/res/values-az",
+    "bn": "android/contextual-overlay/src/main/res/values-bn",
+    "bg": "android/contextual-overlay/src/main/res/values-bg",
+    "my": "android/contextual-overlay/src/main/res/values-my",
+    "ca": "android/contextual-overlay/src/main/res/values-ca",
+    "ceb": "android/contextual-overlay/src/main/res/values-b+ceb",
+    "zh-Hans": "android/contextual-overlay/src/main/res/values-b+zh+Hans",
+    "zh-Hant": "android/contextual-overlay/src/main/res/values-b+zh+Hant",
+    "nl": "android/contextual-overlay/src/main/res/values-nl",
+    "en": "android/contextual-overlay/src/main/res/values",
+    "fr": "android/contextual-overlay/src/main/res/values-fr",
+    "de": "android/contextual-overlay/src/main/res/values-de",
+    "gu": "android/contextual-overlay/src/main/res/values-gu",
+    "he": "android/contextual-overlay/src/main/res/values-iw",
+    "hi": "android/contextual-overlay/src/main/res/values-hi",
+    "hu": "android/contextual-overlay/src/main/res/values-hu",
+    "id": "android/contextual-overlay/src/main/res/values-in",
+    "it": "android/contextual-overlay/src/main/res/values-it",
+    "ja": "android/contextual-overlay/src/main/res/values-ja",
+    "jv": "android/contextual-overlay/src/main/res/values-jv",
+    "kk": "android/contextual-overlay/src/main/res/values-kk",
+    "km": "android/contextual-overlay/src/main/res/values-km",
+    "ko": "android/contextual-overlay/src/main/res/values-ko",
+    "ms": "android/contextual-overlay/src/main/res/values-ms",
+    "ml": "android/contextual-overlay/src/main/res/values-ml",
+    "mr": "android/contextual-overlay/src/main/res/values-mr",
+    "ne": "android/contextual-overlay/src/main/res/values-ne",
+    "fa": "android/contextual-overlay/src/main/res/values-fa",
+    "pl": "android/contextual-overlay/src/main/res/values-pl",
+    "pa": "android/contextual-overlay/src/main/res/values-pa",
+    "ru": "android/contextual-overlay/src/main/res/values-ru",
+    "sr": "android/contextual-overlay/src/main/res/values-sr",
+    "si": "android/contextual-overlay/src/main/res/values-si",
+    "es": "android/contextual-overlay/src/main/res/values-es",
+    "sw": "android/contextual-overlay/src/main/res/values-sw",
+    "fil": "android/contextual-overlay/src/main/res/values-b+fil",
+    "ta": "android/contextual-overlay/src/main/res/values-ta",
+    "te": "android/contextual-overlay/src/main/res/values-te",
+    "th": "android/contextual-overlay/src/main/res/values-th",
+    "ur": "android/contextual-overlay/src/main/res/values-ur",
+    "uz": "android/contextual-overlay/src/main/res/values-uz",
+    "vi": "android/contextual-overlay/src/main/res/values-vi"
+  },
+  "items": [
+    {
+      "id": "roots_ui_settings",
+      "section": "common",
+      "english": "Settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_stream",
+      "section": "common",
+      "english": "Stream",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tree",
+      "section": "common",
+      "english": "Tree of Life",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_knowledge",
+      "section": "common",
+      "english": "Local knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_search",
+      "section": "common",
+      "english": "Search retained text",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_rank",
+      "section": "common",
+      "english": "Rank / refresh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inference",
+      "section": "common",
+      "english": "Inference",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_axons",
+      "section": "common",
+      "english": "Axon subscriptions",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture_on",
+      "section": "common",
+      "english": "Enable local capture",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture_pause",
+      "section": "common",
+      "english": "Pause local capture",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_more",
+      "section": "common",
+      "english": "Show more knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_empty",
+      "section": "common",
+      "english": "No observations yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation",
+      "section": "common",
+      "english": "Translation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_follow_system",
+      "section": "common",
+      "english": "Follow Android language",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translate_into",
+      "section": "common",
+      "english": "Translate into (43 languages)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_display_mode",
+      "section": "common",
+      "english": "Translation display mode",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_manual",
+      "section": "common",
+      "english": "Manual — one ⇄ button per post",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatic",
+      "section": "common",
+      "english": "Automatic (experimental) — replace post text as I scroll",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_appearance",
+      "section": "common",
+      "english": "Appearance",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility",
+      "section": "common",
+      "english": "Accessibility & permissions",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_diagnostics",
+      "section": "common",
+      "english": "Diagnostics",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_storage",
+      "section": "common",
+      "english": "Knowledge & storage",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_models",
+      "section": "common",
+      "english": "Models & inference",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop",
+      "section": "common",
+      "english": "Desktop bridge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence",
+      "section": "common",
+      "english": "Intelligence",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_open_accessibility",
+      "section": "common",
+      "english": "Open Accessibility settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_stop_processing",
+      "section": "common",
+      "english": "Stop X text processing",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_test_translation",
+      "section": "common",
+      "english": "Test PLaMo translation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_connection",
+      "section": "common",
+      "english": "Save translation connection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_key",
+      "section": "common",
+      "english": "Clear translation key",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_branches",
+      "section": "common",
+      "english": "Branches",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_agent",
+      "section": "common",
+      "english": "New agent",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_back",
+      "section": "common",
+      "english": "Back",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_refresh",
+      "section": "common",
+      "english": "Refresh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_cancel",
+      "section": "common",
+      "english": "Cancel",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_close",
+      "section": "common",
+      "english": "Close",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save",
+      "section": "common",
+      "english": "Save",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_remove",
+      "section": "common",
+      "english": "Remove",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear",
+      "section": "common",
+      "english": "Clear",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_receive",
+      "section": "common",
+      "english": "Receive knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby",
+      "section": "common",
+      "english": "Nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connection",
+      "section": "common",
+      "english": "Connection details",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listen_start",
+      "section": "common",
+      "english": "Start listening",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listen_stop",
+      "section": "common",
+      "english": "Stop listening",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network",
+      "section": "common",
+      "english": "Network Explorer",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external",
+      "section": "common",
+      "english": "External knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history",
+      "section": "common",
+      "english": "Inference history",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_poetic",
+      "section": "common",
+      "english": "Poetic Movement",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_later",
+      "section": "common",
+      "english": "Not now",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_home",
+      "section": "common",
+      "english": "Home",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_stream_sub",
+      "section": "common",
+      "english": "Tree of Life · knowledge stream",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_settings_sub",
+      "section": "common",
+      "english": "Roots · translation and knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scheduling",
+      "section": "common",
+      "english": "Language, mode and scheduling",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_consent_accessibility",
+      "section": "common",
+      "english": "I consent — open Accessibility settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_permissions_detail",
+      "section": "settings",
+      "english": "Capture consent and Android service",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_if_enabled_roots_can_read_text",
+      "section": "settings",
+      "english": "If enabled, Roots can read text and on-screen positions exposed by the X (Twitter) Android app while it is in the foreground. This may include sensitive text shown inside X, including private messages. Small translation badges are drawn over the X screen using an Android accessibility overlay. The feature does not take screenshots, press buttons in X, read other apps' text, or persist translation input. The optional Tree feature separately asks permission to retain local timeline fragments. With desktop translation enabled, the text you tap may be sent to your configured Roots desktop over the local network for PLaMo inference. If automatic translation is also enabled, eligible visible X text may be sent automatically. The X content could include private messages. Automatic routing uses a TLS WebSocket with the paired desktop certificate. An outdated desktop bridge is not used. By default translation runs on this device. Nothing is sent unless you separately enable desktop translation. You can stop processing below, and disable the service at any time in Android Accessibility settings.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_diagnostics_detail",
+      "section": "settings",
+      "english": "Scan and transport status",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_refresh_scan_diagnostics",
+      "section": "settings",
+      "english": "Refresh scan diagnostics",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_timeline_inspector",
+      "section": "settings",
+      "english": "X timeline inspector",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_storage_detail",
+      "section": "settings",
+      "english": "Local observations, branches and capture",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_models_detail",
+      "section": "settings",
+      "english": "On-device model, acceleration and tests",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_local_plamo_model_550_mb",
+      "section": "settings",
+      "english": "Download local PLaMo model (~550 MB)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_detail",
+      "section": "settings",
+      "english": "Pair a desktop and remember familiar networks",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_bridge_address_https_your_pc",
+      "section": "settings",
+      "english": "Desktop bridge address (https://YOUR-PC:8223)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_remember_current_network_for_desktop",
+      "section": "settings",
+      "english": "Remember current network for desktop",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_key_help",
+      "section": "settings",
+      "english": "Run get-key.cmd on the desktop to copy the key and TLS certificate fingerprint together. Paste once below.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_key_saved_securely_leave_blank_to",
+      "section": "settings",
+      "english": "Key saved securely — leave blank to keep",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_run_get_key_cmd_on_desktop",
+      "section": "settings",
+      "english": "Run get-key.cmd on desktop, paste key",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_test_help",
+      "section": "settings",
+      "english": "Tests only the desktop, with a fixed sample. Never falls back to phone.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_test_desktop_only",
+      "section": "settings",
+      "english": "Test desktop only",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_translation_connection_first_then_test",
+      "section": "settings",
+      "english": "Save translation connection first, then test %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_sending_sample_to_1_s",
+      "section": "settings",
+      "english": "Sending sample to %1$s…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatically_use_fastest_paired_compute_phone",
+      "section": "settings",
+      "english": "Automatically use fastest paired compute (phone or desktop)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_the_desktop_translation_key_first",
+      "section": "settings",
+      "english": "Save the desktop translation key first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_allow_sending_x_text_to_your",
+      "section": "settings",
+      "english": "Allow sending X text to your desktop?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_may_send_selected_visible_x",
+      "section": "settings",
+      "english": "Roots may send selected visible X text to your paired desktop when it is available and faster, including in automatic mode. Content may include sensitive posts or private messages. Requests are encrypted with the paired key. The phone remains available as a fallback. No location or Wi-Fi name is required. Continue?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_i_consent_to_desktop_translation",
+      "section": "settings",
+      "english": "I consent to desktop translation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_grant_x_text_processing_consent_before",
+      "section": "settings",
+      "english": "Grant X text processing consent before using Automatic mode.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_predictive_translation_scheduling",
+      "section": "settings",
+      "english": "Predictive translation scheduling",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_show_translation_activity_dot",
+      "section": "settings",
+      "english": "Show translation activity dot",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scheduling_help",
+      "section": "settings",
+      "english": "Roots prioritizes readable posts using measured scroll direction and learned backend latency. Names follow viable bodies; recently seen content is a lower-priority rollup at rest. One provider request is outstanding so waiting work can be reprioritized instead of piling up in a FIFO. Manual requests take the next available slot.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_appearance_detail",
+      "section": "settings",
+      "english": "Match your X theme",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inline_overlay_theme",
+      "section": "settings",
+      "english": "Inline overlay theme",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_overlay_help",
+      "section": "settings",
+      "english": "Automatic mode places touch-through translated text over the original post body, without adding a card below it. Expansion controls open clipped translations. Likes, media, and post actions remain accessible. Longer translations are shortened to fit the original text area. Manual mode keeps the existing ⇄ controls.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_inference_acceleration",
+      "section": "settings",
+      "english": "Local inference acceleration",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_vulkan_gpu_experimental_compare_latency_and",
+      "section": "settings",
+      "english": "Vulkan GPU (experimental; compare latency and output)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_vulkan_gpu_not_included_in_this",
+      "section": "settings",
+      "english": "Vulkan GPU (not included in this APK)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_cpu_thread_count_also_used_for",
+      "section": "settings",
+      "english": "CPU thread count (also used for GPU fallback operations)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_acceleration_help",
+      "section": "settings",
+      "english": "ARM-optimized CPU kernels are enabled in the standard ARM64 build. Use the same sample twice or three times per setting; exclude first model load, and check the output. GPU is opt-in because driver compatibility and speed vary.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_plamo_translation_connection_test",
+      "section": "settings",
+      "english": "PLaMo translation connection test",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_sample_bonjour_a_tous",
+      "section": "settings",
+      "english": "Sample: Bonjour à tous!",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translating_with_plamo",
+      "section": "settings",
+      "english": "Translating with PLaMo…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_transport_2_s_3",
+      "section": "settings",
+      "english": "%1$s\nTransport: %2$s\n%3$s\nElapsed: %4$s ms",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_detail",
+      "section": "settings",
+      "english": "General reasoning · phone or paired desktop",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_help",
+      "section": "settings",
+      "english": "Qwen3.5 0.8B is the default. Phone models load on request, release idle context after 30 seconds and unload weights after two minutes. Translation remains independent.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_help",
+      "section": "settings",
+      "english": "Desktop intelligence uses the private Internal Mesh, not public Axons. Run launch-intelligence-remote.cmd for away-from-home use or launch-intelligence.cmd for LAN; pair using get-intelligence-key.cmd. When enabled, your general intelligence requests, Mesh diagnosis reports and approved Axon reference notes are sent to that paired PC. Poetic Movement and element-flow profiling continue on the phone.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_use_desktop_intelligence",
+      "section": "settings",
+      "english": "Use desktop intelligence",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_key_saved_leave_blank_to",
+      "section": "settings",
+      "english": "Intelligence key saved — leave blank to keep",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_paste_key_from_get_intelligence_key",
+      "section": "settings",
+      "english": "Paste key from get-intelligence-key.cmd",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_the_pc_intelligence_address_and",
+      "section": "settings",
+      "english": "Save the PC intelligence address and its connection key first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_intelligence_connection",
+      "section": "settings",
+      "english": "Save intelligence connection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_connection_saved_test_it_then",
+      "section": "settings",
+      "english": "Intelligence connection saved. Test it, then enable Use desktop intelligence.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_my_internal_mesh_device_identity",
+      "section": "settings",
+      "english": "Copy my Internal Mesh device identity",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_internal_device_identity_copied_on_your",
+      "section": "settings",
+      "english": "Internal device identity copied. On your PC run allow-internal-device.cmd and paste these two lines. Only approved devices may connect.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_create_internal_mesh_identity",
+      "section": "settings",
+      "english": "Could not create Internal Mesh identity. Build the Whirlwind Android library first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_test_desktop_intelligence_connection",
+      "section": "settings",
+      "english": "Test desktop intelligence connection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_intelligence_connection_first_then_test",
+      "section": "settings",
+      "english": "Save intelligence connection first, then test the saved address.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_checking_the_intelligence_listener_on_port",
+      "section": "settings",
+      "english": "Checking the intelligence listener on port 8221…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_intelligence_connection_key",
+      "section": "settings",
+      "english": "Clear intelligence connection key",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_key_removed_intelligence_now",
+      "section": "settings",
+      "english": "Desktop intelligence key removed. Intelligence now runs on the phone.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_selected_intelligence_model",
+      "section": "settings",
+      "english": "Download selected intelligence model",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_verified_gguf_weights_for_on",
+      "section": "settings",
+      "english": "Download verified GGUF weights for on-device intelligence over unmetered network. Model terms: %1$s. The desktop uses its own model installation.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_review_terms",
+      "section": "settings",
+      "english": "Review terms",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_agree_and_download",
+      "section": "settings",
+      "english": "Agree and download",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_test_general_intelligence",
+      "section": "settings",
+      "english": "Test general intelligence",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_queued",
+      "section": "settings",
+      "english": "Queued…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_resolve_request_through_axon",
+      "section": "settings",
+      "english": "Resolve request through Axon",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enter_plain_text_up_to_1500",
+      "section": "settings",
+      "english": "Enter plain text (up to 1500 characters).",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_preparing_intelligence_and_axon_references",
+      "section": "settings",
+      "english": "Preparing intelligence and Axon references…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_release_intelligence_memory",
+      "section": "settings",
+      "english": "Release intelligence memory",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_gemma_flow_analyzer",
+      "section": "settings",
+      "english": "Gemma flow analyzer",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_flow_detail",
+      "section": "settings",
+      "english": "Observed model elements · optional dense inference profiling",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_flow_help",
+      "section": "settings",
+      "english": "Measures relative activation energy in 32-channel FFN, attention-output and residual groups during one prefill row and up to eight decode rows. Baselines are private, per exact model and task. Full dense inference is preserved. Profiling may slow generation.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_observe_intelligence_requests_and_advise_hot",
+      "section": "settings",
+      "english": "Observe intelligence requests and advise hot FFN pages",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_select_a_model_above_and_run",
+      "section": "settings",
+      "english": "Select a model above and run a general intelligence or Poetic Movement request.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_read_selected_model_flow",
+      "section": "settings",
+      "english": "Read selected model flow",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_flow_report_unavailable",
+      "section": "settings",
+      "english": "Flow report unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_selected_model_baseline",
+      "section": "settings",
+      "english": "Clear selected model baseline",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_measured_flow",
+      "section": "settings",
+      "english": "Clear measured flow?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clears_aggregate_observations_for_1_s",
+      "section": "settings",
+      "english": "Clears aggregate observations for %1$s. Model weights and Tree are unchanged.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_baseline_cleared",
+      "section": "settings",
+      "english": "Baseline cleared",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_clear_baseline",
+      "section": "settings",
+      "english": "Could not clear baseline",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_inference_queue_busy",
+      "section": "settings",
+      "english": "Local inference queue busy",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_function_detail",
+      "section": "settings",
+      "english": "Specialized operation proposals",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_function_help",
+      "section": "settings",
+      "english": "FunctionGemma 270M selects a bounded operation and proposes arguments. It does not execute tools, modify the Tree, or establish facts. Text entered here is processed on this device; CPU is used independently of the translation GPU setting.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_functiongemma_q8_292_mb",
+      "section": "settings",
+      "english": "Download FunctionGemma Q8 (~292 MB)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_the_model_then_test_a",
+      "section": "settings",
+      "english": "Download the model, then test a request.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_functiongemma_model_terms",
+      "section": "settings",
+      "english": "FunctionGemma model terms",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_google_gemma_terms_apply_review_https",
+      "section": "settings",
+      "english": "Google Gemma terms apply. Review https://ai.google.dev/gemma/terms before downloading. Model weights are downloaded from Hugging Face over Wi-Fi; your requests remain on-device.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_test_functiongemma_operation_proposal",
+      "section": "settings",
+      "english": "Test FunctionGemma operation proposal",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inspecting_the_request_locally",
+      "section": "settings",
+      "english": "Inspecting the request locally…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_release_functiongemma_memory",
+      "section": "settings",
+      "english": "Release FunctionGemma memory",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_in_manual_mode_tap_the_button",
+      "section": "settings",
+      "english": "In Manual mode, tap the ⇄ button positioned next to each post body. In Automatic mode, translated text appears directly over the original post text, with touches passed through to X. Only the small expansion controls intercept taps. Text disappears when the original post moves off-screen or you leave X.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_translation_connection_saved_2",
+      "section": "settings",
+      "english": "%1$s\nTranslation connection saved.%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_save_translation_settings_1",
+      "section": "settings",
+      "english": "Could not save translation settings: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_allow_x_screen_text_reading",
+      "section": "settings",
+      "english": "Allow X screen text reading?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_will_inspect_visible_x_text",
+      "section": "settings",
+      "english": "Roots will inspect visible X text and screen coordinates and show an overlay. X may expose private or sensitive text. Only accessible X text is read. No text is transmitted to the desktop until you also enable the separate desktop translation consent. Do you consent to reading visible X text for translation?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_i_consent",
+      "section": "settings",
+      "english": "I consent",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_in_app_consent_1_s_android",
+      "section": "settings",
+      "english": "In-app consent: %1$s | Android service: %2$s%3$s\nPaired compute permission: %4$s · key: %5$s\nDisplay mode: %6$s\nScheduling: predictive, one outstanding request\nBridge: %7$s\nTransport: %8$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatically_records_recent_snapshots_while_local",
+      "section": "settings",
+      "english": "Automatically records recent snapshots while local capture is on. Scroll X normally. Copy report shows post text first. Copy node attributes exports a recent snapshot, preferring settled post text and span payloads.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_report",
+      "section": "settings",
+      "english": "Copy report",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_node_attributes_json",
+      "section": "settings",
+      "english": "Copy node attributes (JSON)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_90_seconds",
+      "section": "settings",
+      "english": "Record 90 seconds",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enable_roots_x_accessibility_first",
+      "section": "settings",
+      "english": "Enable Roots X accessibility first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scroll_x_normally_then_return_to",
+      "section": "settings",
+      "english": "Scroll X normally, then return to the inspector.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_report_copied",
+      "section": "settings",
+      "english": "Report copied",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_copy_the_report",
+      "section": "settings",
+      "english": "Could not copy the report.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_follow_android_system",
+      "section": "settings",
+      "english": "Follow Android system",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_black",
+      "section": "settings",
+      "english": "X Black",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_dim",
+      "section": "settings",
+      "english": "X Dim",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_light",
+      "section": "settings",
+      "english": "X Light",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_auto_up_to_6",
+      "section": "settings",
+      "english": "Auto (up to 6)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_2_threads",
+      "section": "settings",
+      "english": "2 threads",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_4_threads",
+      "section": "settings",
+      "english": "4 threads",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_6_threads",
+      "section": "settings",
+      "english": "6 threads",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_8_threads",
+      "section": "settings",
+      "english": "8 threads",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_coordination_changed_tap_rank_refresh",
+      "section": "stream",
+      "english": "Coordination changed · tap Rank / refresh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_new_external_knowledge_retained_tap_rank",
+      "section": "stream",
+      "english": "New external knowledge retained · tap Rank / refresh when ready",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_native_tree_unavailable",
+      "section": "stream",
+      "english": "Native Tree unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_build_roots_with_tree",
+      "section": "stream",
+      "english": "%1$s\n\nBuild Roots with Tree support to retain and browse timeline text. Open Tree of Life for build instructions.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_consent_required",
+      "section": "stream",
+      "english": "Accessibility consent required",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_first_enable_x_text_processing_in",
+      "section": "stream",
+      "english": "First enable X text processing in Settings. Local knowledge retention is a separate choice.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_retain_all_visible_x_text_locally",
+      "section": "stream",
+      "english": "Retain all visible X text locally?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_will_retain_accessible_text_displayed",
+      "section": "stream",
+      "english": "Roots will retain accessible text displayed in foreground X across Home, profiles, replies, search and other screens, including potentially private messages and sensitive content. Editable fields and passwords are excluded. Text is stored in a private local database and derived GGUF; capture does not upload it. No screenshots or other apps are captured. Pause stops new capture; an in-flight write may finish. Clear removes retained records and generated snapshots.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_reading_local_knowledge",
+      "section": "stream",
+      "english": "Reading local knowledge…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_all_matching_knowledge_shown",
+      "section": "stream",
+      "english": "All matching knowledge shown",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_ranking",
+      "section": "stream",
+      "english": "Ranking…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_knowledge_records_2_s",
+      "section": "stream",
+      "english": "%1$s knowledge records · %2$s fragments · %3$s\n%4$s%5$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_your_tree_is_empty_receive_knowledge",
+      "section": "stream",
+      "english": "Your Tree is empty. Receive knowledge from Roots Mesh or enable local capture.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_grouped_records_match_search_another",
+      "section": "stream",
+      "english": "No grouped records match. Search another term or browse X.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_retry",
+      "section": "stream",
+      "english": "Retry",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_rank_the_local_tree",
+      "section": "stream",
+      "english": "Could not rank the local Tree",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_knowledge_unavailable_check_tree_of",
+      "section": "stream",
+      "english": "Local knowledge unavailable. Check Tree of Life and build configuration.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_sub",
+      "section": "mesh",
+      "english": "Share knowledge · receive from nearby peers",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_loading_subscriptions",
+      "section": "mesh",
+      "english": "Loading subscriptions…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_manage_axon_subscriptions",
+      "section": "mesh",
+      "english": "Manage Axon subscriptions",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tree_graph",
+      "section": "mesh",
+      "english": "Tree graph",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_listening_help",
+      "section": "mesh",
+      "english": "Listening shares your Tree with connected peers.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_write_a_remembrance",
+      "section": "mesh",
+      "english": "Write a remembrance",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_existing_public_tree_items",
+      "section": "mesh",
+      "english": "Publish existing public Tree items",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatic_publication_settings",
+      "section": "mesh",
+      "english": "Automatic publication settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_encounters",
+      "section": "mesh",
+      "english": "Nearby encounters",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_bluetooth_help",
+      "section": "mesh",
+      "english": "Bluetooth discovers and binds Axons. Receive uses the best available transport automatically.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_receipt_history",
+      "section": "mesh",
+      "english": "External receipt history",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_serve_on_this_wi_fi",
+      "section": "mesh",
+      "english": "Serve on this Wi-Fi",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_serve_help",
+      "section": "mesh",
+      "english": "Start listening once to serve automatically in the background and after restarts. Stop listening turns sharing off; saved invitations remain valid.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_sharing_off",
+      "section": "mesh",
+      "english": "Sharing off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_private_invitation",
+      "section": "mesh",
+      "english": "Copy private invitation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_share_invitation",
+      "section": "mesh",
+      "english": "Share invitation…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connection_detail",
+      "section": "mesh",
+      "english": "Check this device and any selected peers.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_checking_local_network",
+      "section": "mesh",
+      "english": "Checking local network…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_refresh_test_private_lan_connection",
+      "section": "mesh",
+      "english": "Refresh / test private LAN connection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_connection_test_yet",
+      "section": "mesh",
+      "english": "No connection test yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_connection_report",
+      "section": "mesh",
+      "english": "Copy connection report",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_analyze_connection_with_intelligence",
+      "section": "mesh",
+      "english": "Analyze connection with intelligence",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_model_settings",
+      "section": "mesh",
+      "english": "Intelligence model settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_test_help",
+      "section": "mesh",
+      "english": "Run a test to enable analysis with your selected model.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mesh_receive_help",
+      "section": "mesh",
+      "english": "Receive synchronizes saved Axons, including automatically bound nearby peers. Wi-Fi is preferred for bulk transfer; Bluetooth is the offline fallback. Enter an invitation only for an additional private LAN peer.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_optional_new_or_refreshed_peer_invitations",
+      "section": "mesh",
+      "english": "Optional: new or refreshed peer invitations",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_wanted_topics_separated_by_commas_optional",
+      "section": "mesh",
+      "english": "Wanted topics, separated by commas (optional)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_use_saved_private_lan_axon_subscription",
+      "section": "mesh",
+      "english": "Use saved private LAN .axon subscription",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_loading_saved_axon",
+      "section": "mesh",
+      "english": "Loading saved Axon…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_not_checked",
+      "section": "mesh",
+      "english": "Bound connection: not checked",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bind_edit_axon",
+      "section": "mesh",
+      "english": "Bind / edit .axon",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_view_current_flow_allocation",
+      "section": "mesh",
+      "english": "View current flow allocation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_arm_runtime_axon_30_minutes",
+      "section": "mesh",
+      "english": "Arm runtime Axon (30 minutes)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_revoke_runtime_access",
+      "section": "mesh",
+      "english": "Revoke runtime access",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_remove_axon_binding",
+      "section": "mesh",
+      "english": "Remove .axon binding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_remove_saved_axon",
+      "section": "mesh",
+      "english": "Remove saved Axon?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_removes_the_local_subscription_and_saved",
+      "section": "mesh",
+      "english": "Removes the local subscription and saved peer access. Retained knowledge stays here.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_saved_axon",
+      "section": "mesh",
+      "english": "No saved Axon",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_finish_removing_saved_peer",
+      "section": "mesh",
+      "english": "Could not finish removing saved peer access. Try Remove again.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_view_current_flow_allocation_to_inspect",
+      "section": "mesh",
+      "english": "View current flow allocation to inspect your subscribed topics.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_receive_missing_knowledge",
+      "section": "mesh",
+      "english": "Receive missing knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_awaiting_refresh",
+      "section": "mesh",
+      "english": "Bound connection: awaiting refresh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_invitation_draft_tap_refresh_test_connection",
+      "section": "mesh",
+      "english": "Invitation draft: tap Refresh / test connection to apply it.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_not_selected",
+      "section": "mesh",
+      "english": "Bound connection: not selected",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_invitation_ready_tap_test_connection_or",
+      "section": "mesh",
+      "english": "Invitation ready. Tap Test connection or Receive.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_invalid_roots_mesh_invitation",
+      "section": "mesh",
+      "english": "Invalid Roots Mesh invitation.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_refreshing",
+      "section": "mesh",
+      "english": "Bound connection: refreshing…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_refresh_failed_tap_refresh",
+      "section": "mesh",
+      "english": "Bound connection: refresh failed; tap Refresh / test connection.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_checked_2_s",
+      "section": "mesh",
+      "english": "%1$s\nChecked %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_connection_network_changed_awaiting_refresh",
+      "section": "mesh",
+      "english": "Bound connection: network changed; awaiting refresh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_2_s_analysis_model",
+      "section": "mesh",
+      "english": "%1$s\n%2$s\nAnalysis model: %3$s\nAnalysis runs on: %4$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_native_tree_unavailable_connection_testing_is",
+      "section": "mesh",
+      "english": "Native Tree unavailable. Connection testing is still available.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_nearby_axon_subscription_s",
+      "section": "mesh",
+      "english": "%1$s nearby Axon subscription(s) · %2$s\n%3$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_subscriptions_yet_nearby_peers_bind",
+      "section": "mesh",
+      "english": "No subscriptions yet. Nearby peers bind automatically.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_more_manage_subscriptions",
+      "section": "mesh",
+      "english": "+%1$s more · manage subscriptions",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_automatic_nearby_subscription_s",
+      "section": "mesh",
+      "english": "%1$s automatic nearby subscription(s) · all Root knowledge. Private LAN: not configured.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_axon_subscriptions_yet_nearby_axons",
+      "section": "mesh",
+      "english": "No Axon subscriptions yet. Nearby Axons bind automatically; private LAN uses invitations.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_axons_1_s",
+      "section": "mesh",
+      "english": "Nearby Axons: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_private_lan_no_saved_binding",
+      "section": "mesh",
+      "english": "Private LAN: no saved binding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_saved_access_could_not",
+      "section": "mesh",
+      "english": "%1$s\nSaved access could not be opened. Paste a current invitation and Test connection to replace it.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_saved_axon_could_not_be_loaded",
+      "section": "mesh",
+      "english": "Saved Axon could not be loaded. Use Bind / edit .axon with a current invitation to repair it.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_previous_results_are_shown",
+      "section": "mesh",
+      "english": "%1$s Previous results are shown below.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_run_a_fresh_connection_test_before",
+      "section": "mesh",
+      "english": "Run a fresh connection test before analyzing the changed setup.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connection_report_ready",
+      "section": "mesh",
+      "english": "Connection report ready.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_ready_to_analyze_with_1_s",
+      "section": "mesh",
+      "english": "Ready to analyze with %1$s on %2$s. The model receives connection checks; invitation credentials and graph content are excluded.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_render_the_connection_report",
+      "section": "mesh",
+      "english": "Could not render the connection report (%1$s).",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_checking_this_device",
+      "section": "mesh",
+      "english": "Checking this device…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_testing_the_selected_peer_connections",
+      "section": "mesh",
+      "english": "Testing the selected peer connections…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_waiting_for_connection_checks",
+      "section": "mesh",
+      "english": "Waiting for connection checks…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_prepare_the_diagnosis_request",
+      "section": "mesh",
+      "english": "Could not prepare the diagnosis request (%1$s).",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_queued_for_1_s",
+      "section": "mesh",
+      "english": "Queued for %1$s…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_setup_changed_during_analysis_run_a",
+      "section": "mesh",
+      "english": "Setup changed during analysis. Run a fresh connection test.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_interpretation_1_s",
+      "section": "mesh",
+      "english": "Intelligence interpretation\n%1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_unavailable_1_s_the_measured",
+      "section": "mesh",
+      "english": "Intelligence unavailable: %1$s\nThe measured connection report remains above. Check the selected model and connection in Intelligence model settings.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clipboard_unavailable",
+      "section": "mesh",
+      "english": "Clipboard unavailable.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connection_report_copied_invitation_credentials_are",
+      "section": "mesh",
+      "english": "Connection report copied. Invitation credentials are excluded.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_enable_sharing_1_s",
+      "section": "mesh",
+      "english": "Could not enable sharing: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_invitation_copied_share_it_only_with",
+      "section": "mesh",
+      "english": "Invitation copied. Share it only with your intended peer.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_start_listening_first",
+      "section": "mesh",
+      "english": "Start listening first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_saved_peer_access_survives_listener_restarts",
+      "section": "mesh",
+      "english": "Saved peer access survives listener restarts. Paste a new invitation only if the source address or access changes.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_all_knowledge_is_wanted_by_default",
+      "section": "mesh",
+      "english": "All knowledge is wanted by default. Optional topics and FFN groups prioritize its flow. Example: music | 7:12,8:2.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_music_science_7_12",
+      "section": "mesh",
+      "english": "music\nscience | 7:12\n*",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_edit_saved_axon_1_s_peer",
+      "section": "mesh",
+      "english": "Edit saved .axon · %1$s peer(s)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bind_axon_to_1_s_invited",
+      "section": "mesh",
+      "english": "Bind .axon to %1$s invited peer(s)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_allow_runtime_axon_access",
+      "section": "mesh",
+      "english": "Allow runtime Axon access?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enable_runtime_knowledge_requests_for_30",
+      "section": "mesh",
+      "english": "Enable runtime knowledge requests for 30 minutes.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_arm",
+      "section": "mesh",
+      "english": "Arm",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_nearby_axons_subscribe_to",
+      "section": "mesh",
+      "english": "%1$s · nearby Axons subscribe to all Root knowledge; private LAN allocation is separate.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_calculating_local_flow",
+      "section": "mesh",
+      "english": "Calculating local flow…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_native_tree_unavailable_for_knowledge_receive",
+      "section": "mesh",
+      "english": "Native Tree unavailable for knowledge receive.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_reading_axon_inventories",
+      "section": "mesh",
+      "english": "Reading Axon inventories…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_receiving_knowledge_from_selected_axons",
+      "section": "mesh",
+      "english": "Receiving knowledge from selected Axons…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_private_lan_1_s",
+      "section": "mesh",
+      "english": "Private LAN · %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_receive_result_shown_below_public_axon",
+      "section": "mesh",
+      "english": "Receive result shown below · public Axon progress is independent of private LAN diagnostics.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_write_your_own_shareable_knowledge_or",
+      "section": "mesh",
+      "english": "Write your own shareable knowledge or remembrance. Do not publish private messages, personal identifiers, or copied text without permission. Recipients may keep and reshare it.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_topic_wanted_label",
+      "section": "mesh",
+      "english": "Topic / wanted label",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_shareable_remembrance",
+      "section": "mesh",
+      "english": "Shareable remembrance",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_optional_public_x_post_url",
+      "section": "mesh",
+      "english": "Optional public X post URL",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_language_code",
+      "section": "mesh",
+      "english": "Language code",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_to_roots_mesh",
+      "section": "mesh",
+      "english": "Publish to Roots Mesh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish",
+      "section": "mesh",
+      "english": "Publish",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_published_locally_eligible_for_nearby_exchange",
+      "section": "mesh",
+      "english": "Published locally · eligible for nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_encounter_sub",
+      "section": "encounters",
+      "english": "Automatic Bluetooth knowledge exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_allow_nearby_exchange",
+      "section": "encounters",
+      "english": "Allow nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_exchanges_all_eligible_published_topics",
+      "section": "encounters",
+      "english": "Roots exchanges all eligible published topics automatically. Received records enter your main Tree as external references, without granting private membership.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatically_publish_linked_original_posts",
+      "section": "encounters",
+      "english": "Automatically publish linked original posts",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_restricted_mode_linked_originals_only_full",
+      "section": "encounters",
+      "english": "Restricted mode: linked originals only. Full Root mode below includes unlinked knowledge, all Tree observations and branches.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_share_full_root_graph",
+      "section": "encounters",
+      "english": "Share full Root graph",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_topic_or_source_link_filter",
+      "section": "encounters",
+      "english": "No topic or source-link filter. Knowledge travels through the secure connection; only enable if all retained content may be publicly shared. This does not authorize private GPU access.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_subscriptions_persist_offline_and_appear",
+      "section": "encounters",
+      "english": "Nearby subscriptions persist offline and appear on the Roots home screen. Block a peer to stop future exchange; previously transferred knowledge remains.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_recent_interactions",
+      "section": "encounters",
+      "english": "Recent interactions",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_interaction_history",
+      "section": "encounters",
+      "english": "Clear interaction history",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_interaction_history_2",
+      "section": "encounters",
+      "english": "Clear interaction history?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_saved_bindings_and_transfer_totals_will",
+      "section": "encounters",
+      "english": "Saved bindings and transfer totals will remain.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_mesh",
+      "section": "encounters",
+      "english": "‹ Roots Mesh",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_requires_android_12_and_ble",
+      "section": "encounters",
+      "english": "Requires Android 12+ and BLE",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_off",
+      "section": "encounters",
+      "english": "Off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_on_awaiting_one_time_permission",
+      "section": "encounters",
+      "english": "On · awaiting one-time permission",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_bound_2_s_blocked",
+      "section": "encounters",
+      "english": "%1$s bound · %2$s blocked · %3$s sent · %4$s received",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_encounters_yet_roots_will_bind",
+      "section": "encounters",
+      "english": "No encounters yet. Roots will bind automatically when a peer is nearby.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_blocked",
+      "section": "encounters",
+      "english": "Blocked",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connected_exchanging",
+      "section": "encounters",
+      "english": "Connected · exchanging",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bound_offline",
+      "section": "encounters",
+      "english": "Bound · offline",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_last_seen_1_s_2_s",
+      "section": "encounters",
+      "english": "Last seen %1$s · %2$s encounters\n%3$s sent · %4$s received · %5$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_manage_connection",
+      "section": "encounters",
+      "english": "Manage connection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_recorded_interactions",
+      "section": "encounters",
+      "english": "No recorded interactions.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_2_s_3_s",
+      "section": "encounters",
+      "english": "%1$s · %2$s\n%3$s · %4$s sent · %5$s received",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_identity_1_s_first_seen_2",
+      "section": "encounters",
+      "english": "Identity: %1$s\nFirst seen: %2$s\nScope: all offered Root knowledge\nBlocking prevents automatic reconnection.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_rename",
+      "section": "encounters",
+      "english": "Rename",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_unblock",
+      "section": "encounters",
+      "english": "Unblock",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_block",
+      "section": "encounters",
+      "english": "Block",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_label",
+      "section": "encounters",
+      "english": "Local label",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_rename_axon",
+      "section": "encounters",
+      "english": "Rename Axon",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_save_connection_change",
+      "section": "encounters",
+      "english": "Could not save connection change",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tree_sub",
+      "section": "tree",
+      "english": "Local observations and branches",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tree_unavailable",
+      "section": "tree",
+      "english": "Tree unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_build_roots_with_the",
+      "section": "tree",
+      "english": "%1$s\n\nBuild Roots with the native Tree and a SQLite amalgamation containing sqlite3.c and sqlite3.h.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_build_android_cmd_app_installdebug_prootsenabletree",
+      "section": "tree",
+      "english": "build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_replace_g_sdk_sqlite_with_your",
+      "section": "tree",
+      "english": "Replace G:/sdk/sqlite with your actual SQLite source directory. Translation still works without Tree; local capture does not.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_accessibility_2_s",
+      "section": "tree",
+      "english": "%1$s\n\nAccessibility:\n%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tree_diagnostics",
+      "section": "tree",
+      "english": "Tree diagnostics",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_compile_gguf",
+      "section": "tree",
+      "english": "Compile GGUF",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture",
+      "section": "tree",
+      "english": "Capture",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_search_refresh_feed",
+      "section": "tree",
+      "english": "Search / refresh feed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_branch_all_records",
+      "section": "tree",
+      "english": "Branch: all records",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_view_grouped_records",
+      "section": "tree",
+      "english": "View: grouped records",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_view_all_raw_fragments",
+      "section": "tree",
+      "english": "View: all raw fragments",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_local_tree_and_snapshots",
+      "section": "tree",
+      "english": "Clear local Tree and snapshots",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture_1_s_2_s_items",
+      "section": "tree",
+      "english": "Capture %1$s · %2$s items loaded",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_total_stored_fragments_2",
+      "section": "tree",
+      "english": "%1$s\nTotal stored fragments: %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_stored_fragments_capture_2",
+      "section": "tree",
+      "english": "%1$s stored fragments · capture %2$s · %3$s loaded",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_tree_unavailable_2_s",
+      "section": "tree",
+      "english": "%1$s\nTree unavailable: %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_first_enable_the_roots_x_accessibility",
+      "section": "tree",
+      "english": "First enable the Roots X accessibility permission in translation settings. Tree storage is a separate opt-in.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_matching_fragments",
+      "section": "tree",
+      "english": "No matching fragments.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_grouped_records_yet_browse_x",
+      "section": "tree",
+      "english": "No grouped records yet. Browse X or switch to all raw fragments.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_loaded_capture_2_s",
+      "section": "tree",
+      "english": "%1$s loaded · capture %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_query_failed_1_s",
+      "section": "tree",
+      "english": "Query failed: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_choose_branch",
+      "section": "tree",
+      "english": "Choose branch",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_branch_1_s",
+      "section": "tree",
+      "english": "Branch: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_branches_unavailable_1_s",
+      "section": "tree",
+      "english": "Branches unavailable: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_branch_name",
+      "section": "tree",
+      "english": "Branch name",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_literal_interest_phrase",
+      "section": "tree",
+      "english": "Literal interest phrase",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_create_local_branch_agent",
+      "section": "tree",
+      "english": "Create local branch agent",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_initial_agents_backfill_and_collect_matching",
+      "section": "tree",
+      "english": "Initial agents backfill and collect matching local fragments. Lily semantic sensors and external research are later capabilities.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_create",
+      "section": "tree",
+      "english": "Create",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_remove_this_agent_and_its_branch",
+      "section": "tree",
+      "english": "Remove this agent and its branch membership? Observations remain.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_local_tree",
+      "section": "tree",
+      "english": "Clear local Tree?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_stops_capture_and_logically_deletes_all",
+      "section": "tree",
+      "english": "Stops capture and logically deletes all observations, agents, and managed GGUF snapshots. This is not forensic erasure.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_sub",
+      "section": "network",
+      "english": "External Mesh · shared brain",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_browse_signed_public_node_cards_or",
+      "section": "network",
+      "english": "Browse signed public node cards or search an exact public topic tag. This query is sent to the External Mesh; do not enter private prompts or personal information.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_music_neuroscience_engineering",
+      "section": "network",
+      "english": "music, neuroscience, engineering…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_search_browse_network",
+      "section": "network",
+      "english": "Search / browse network",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_bootstrap_settings",
+      "section": "network",
+      "english": "External bootstrap settings",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_manage_nearby_connections",
+      "section": "network",
+      "english": "Manage nearby connections",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_search_yet",
+      "section": "network",
+      "english": "No search yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_bound_axons",
+      "section": "network",
+      "english": "Nearby bound Axons",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_internet_directory",
+      "section": "network",
+      "english": "Internet directory",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_a_valid_signature_proves_a_card",
+      "section": "network",
+      "english": "A valid signature proves a card's owner, not the truth of its claims. Directory-only nodes do not yet offer Internet Axon exchange.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_configure_an_external_bootstrap_node_to",
+      "section": "network",
+      "english": "Configure an external bootstrap node to browse the Internet directory. Nearby bindings work without Internet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_automatic_binding_enabled",
+      "section": "network",
+      "english": "Nearby automatic binding · enabled",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_automatic_binding_off",
+      "section": "network",
+      "english": "Nearby automatic binding · off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_bootstrap_nodes",
+      "section": "network",
+      "english": "External bootstrap nodes",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enter_one_public_external_mesh_multiaddress",
+      "section": "network",
+      "english": "Enter one public External Mesh multiaddress per line (up to eight). Never paste an Internal Mesh address or key.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_bootstrap_settings_saved",
+      "section": "network",
+      "english": "External bootstrap settings saved.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_saved_nearby_bindings_yet",
+      "section": "network",
+      "english": "No saved nearby bindings yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_axon_1_s",
+      "section": "network",
+      "english": "Axon %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_2_s_received",
+      "section": "network",
+      "english": "%1$s · %2$s received",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_searching_external_routing_nodes",
+      "section": "network",
+      "english": "Searching external routing nodes…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_directory_unavailable",
+      "section": "network",
+      "english": "External directory unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_verified_directory_cards_2",
+      "section": "network",
+      "english": "%1$s verified directory cards%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_matching_verified_cards_returned_this",
+      "section": "network",
+      "english": "No matching verified cards returned. This does not mean the network has no such nodes.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_topics_1_s",
+      "section": "network",
+      "english": "Topics: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_signature_verified_discovered_directory_only",
+      "section": "network",
+      "english": "Signature verified · discovered (directory only)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_external_sub",
+      "section": "external",
+      "english": "Shared brain · public publications",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_loading_public_knowledge",
+      "section": "external",
+      "english": "Loading public knowledge…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_encounters",
+      "section": "external",
+      "english": "‹ Encounters",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_read_external_publications",
+      "section": "external",
+      "english": "Could not read external publications",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_recent_receipts_automatically_retained",
+      "section": "external",
+      "english": "%1$s recent receipts · automatically retained as external references",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_source_peer_1_s_2_s",
+      "section": "external",
+      "english": "Source peer %1$s · %2$s · %3$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_retained_in_main_tree",
+      "section": "external",
+      "english": "Retained in main Tree",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_pending_tree_retention",
+      "section": "external",
+      "english": "Pending Tree retention",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_retry_tree_retention",
+      "section": "external",
+      "english": "Retry Tree retention",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bring_public_knowledge_into_your_tree",
+      "section": "external",
+      "english": "Bring public knowledge into your Tree?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copies_the_selected_publication_with_its",
+      "section": "external",
+      "english": "Copies the selected publication with its original content hash and source link. It does not grant the publisher private access or authorize computation. Treat it as untrusted reference material.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_bring_inside",
+      "section": "external",
+      "english": "Bring inside",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_imported_into_your_tree",
+      "section": "external",
+      "english": "Imported into your Tree",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_import_failed_no_private_access_granted",
+      "section": "external",
+      "english": "Import failed · no private access granted",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_poetic_sub",
+      "section": "poetic",
+      "english": "Forge lab · two local inference requests",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_preparation",
+      "section": "poetic",
+      "english": "Preparation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_cryptographically_random_nouns_and_verbs_the",
+      "section": "poetic",
+      "english": "Cryptographically random nouns and verbs. The selected general intelligence model chooses five pairs and resolves them locally in two requests. Nothing is saved or shared.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_selected_model",
+      "section": "poetic",
+      "english": "Download selected model",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_generate_new_nouns_and_verbs",
+      "section": "poetic",
+      "english": "Generate new nouns and verbs",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_profile",
+      "section": "poetic",
+      "english": "Profile",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_rate_each_resolution_in_request_2",
+      "section": "poetic",
+      "english": "Rate each resolution in request 2",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_run_two_requests",
+      "section": "poetic",
+      "english": "Run two requests",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_ready",
+      "section": "poetic",
+      "english": "Ready",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_selection_and_ordinary_action",
+      "section": "poetic",
+      "english": "1 · Selection and ordinary action",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_run",
+      "section": "poetic",
+      "english": "Not run",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_2_displacement_and_resolution",
+      "section": "poetic",
+      "english": "2 · Displacement and resolution",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_independent_request_2_input",
+      "section": "poetic",
+      "english": "Independent request 2 input",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_prepared",
+      "section": "poetic",
+      "english": "Not prepared",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_download_verified_model_weights_over_unmetered",
+      "section": "poetic",
+      "english": "Download verified model weights over unmetered network. Model terms: %1$s. Inference remains on-device.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nouns_1_s_verbs_2_s",
+      "section": "poetic",
+      "english": "Nouns: %1$s\n\nVerbs: %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_waiting",
+      "section": "poetic",
+      "english": "Waiting…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_awaiting_valid_selection",
+      "section": "poetic",
+      "english": "Awaiting valid selection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_started",
+      "section": "poetic",
+      "english": "Not started",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_queued_on_local_inference_engine",
+      "section": "poetic",
+      "english": "Queued on local inference engine…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_generating",
+      "section": "poetic",
+      "english": "Generating…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_invalid_model_output_1_s",
+      "section": "poetic",
+      "english": "Invalid model output:\n%1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_started_request_1_invalid",
+      "section": "poetic",
+      "english": "Not started — request 1 invalid",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_prepared_request_1_did_not",
+      "section": "poetic",
+      "english": "Not prepared — request 1 did not complete",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_started_request_1_did_not",
+      "section": "poetic",
+      "english": "Not started — request 1 did not complete",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_request_2_failed",
+      "section": "poetic",
+      "english": "Request 2 failed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_1_s_2_requests_2_s",
+      "section": "poetic",
+      "english": "%1$s\n2 requests · %2$s ms total\nSelection: %3$s tokens · resolution: %4$s tokens",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_sub",
+      "section": "history",
+      "english": "Live · actual requests from this phone",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_last_100_attempts_desktop_completion_means",
+      "section": "history",
+      "english": "Last 100 attempts · desktop completion means an authenticated response. No source text is saved here.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_history",
+      "section": "history",
+      "english": "Clear history",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_clear_the_saved_inference_history",
+      "section": "history",
+      "english": "Clear the saved inference history?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_recorded_requests_yet",
+      "section": "history",
+      "english": "No recorded requests yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_original_post_link_unavailable",
+      "section": "records",
+      "english": "Original post link unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_has_not_exposed_an_unambiguous",
+      "section": "records",
+      "english": "X has not exposed an unambiguous source URL for this record. Copy the exact post link in X to attach it, or view the retained knowledge.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_raw_observation",
+      "section": "records",
+      "english": "Raw observation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_knowledge",
+      "section": "records",
+      "english": "Knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirm_language",
+      "section": "records",
+      "english": "Confirm language",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_what_do_you_understand_about_this",
+      "section": "records",
+      "english": "What do you understand about this knowledge?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_private_understanding",
+      "section": "records",
+      "english": "Private understanding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_a_local_language_interpretation_or_relationship",
+      "section": "records",
+      "english": "A local-language interpretation or relationship. This remains private and contributes to the home ranking.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_attach_the_original_post_link",
+      "section": "records",
+      "english": "Attach the original post link",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_copy_the_link_from_that_exact",
+      "section": "records",
+      "english": "Copy the link from that exact post in X. Roots cannot invent a missing post identifier.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enter_an_exact_https_x_status",
+      "section": "records",
+      "english": "Enter an exact HTTPS X status URL.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_attach_link",
+      "section": "records",
+      "english": "Attach link",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_options",
+      "section": "records",
+      "english": "Record options",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirm",
+      "section": "records",
+      "english": "Confirm",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_app_can_open_the_source",
+      "section": "records",
+      "english": "No app can open the source link.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_enable_local_translation_consent_in_settings",
+      "section": "records",
+      "english": "Enable local translation consent in Settings first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_this_record_is_too_long_for",
+      "section": "records",
+      "english": "This record is too long for the current translation limit.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translating_locally",
+      "section": "records",
+      "english": "Translating locally…",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_knowledge_updated",
+      "section": "records",
+      "english": "Knowledge updated.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_knowledge_record",
+      "section": "records",
+      "english": "Knowledge record",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_view_original_and_localized_text",
+      "section": "records",
+      "english": "View original and localized text",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_attach_exact_x_post_link",
+      "section": "records",
+      "english": "Attach exact X post link",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translate_into_language",
+      "section": "records",
+      "english": "Translate into %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirm_original_language",
+      "section": "records",
+      "english": "Confirm original is already %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_add_private_understanding",
+      "section": "records",
+      "english": "Add private understanding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_mark_wanted",
+      "section": "records",
+      "english": "Mark wanted",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_a_shareable_remembrance",
+      "section": "records",
+      "english": "Publish a shareable remembrance",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_original_public_post",
+      "section": "records",
+      "english": "Publish original public post",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_localized_and_original",
+      "section": "records",
+      "english": "Local language:\n%1$s\n\nOriginal:\n%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirm_language_instruction",
+      "section": "records",
+      "english": "Use the original as %1$s knowledge? Only confirm if it is already in that language. This does not generate a translation.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_translation_returned",
+      "section": "records",
+      "english": "No translation returned.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_save_record_failed",
+      "section": "records",
+      "english": "Could not save record: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_mesh_external_reference",
+      "section": "records",
+      "english": "ROOTS MESH · EXTERNAL REFERENCE",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_mesh_remembrance",
+      "section": "records",
+      "english": "ROOTS MESH · REMEMBRANCE",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_x_knowledge",
+      "section": "records",
+      "english": "X · KNOWLEDGE",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_raw_observation_2",
+      "section": "records",
+      "english": "RAW OBSERVATION",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_language_unknown",
+      "section": "records",
+      "english": "Language unknown",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translated",
+      "section": "records",
+      "english": "translated",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_language",
+      "section": "records",
+      "english": "local language",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_original_not_localized",
+      "section": "records",
+      "english": "original, not localized",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_wanted",
+      "section": "records",
+      "english": "Wanted",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_open_original_on_x_hold_for",
+      "section": "records",
+      "english": "Open original on X  ↗  ·  hold for options",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_source_link_not_captured_tap_to",
+      "section": "records",
+      "english": "Source link not captured · tap to attach",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tap_for_details_hold_for_options",
+      "section": "records",
+      "english": "Tap for details · hold for options",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_received_via_axon",
+      "section": "records",
+      "english": "Received via Axon %1$s · claims unverified",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_original",
+      "section": "records",
+      "english": "Original · %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_branches",
+      "section": "records",
+      "english": "Branches · %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_relation_types",
+      "section": "records",
+      "english": "%1$s relation types",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_observed_peers",
+      "section": "records",
+      "english": "%1$s observed peers",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_observed_wants",
+      "section": "records",
+      "english": "%1$s observed wants",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_wave",
+      "section": "records",
+      "english": "Wave %1$.0f%% · convergence %2$.0f%% · novelty %3$.0f%% · %4$d links",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_understanding",
+      "section": "records",
+      "english": "Understanding · %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_fragment",
+      "section": "records",
+      "english": "%1$s · fragment #%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_fragments",
+      "section": "records",
+      "english": "\n%1$s associated fragments · local record #%2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_body",
+      "section": "records",
+      "english": "Body",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_author",
+      "section": "records",
+      "english": "Author",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_handle",
+      "section": "records",
+      "english": "Handle",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_link",
+      "section": "records",
+      "english": "Link",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_time",
+      "section": "records",
+      "english": "Time",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_replies",
+      "section": "records",
+      "english": "Replies",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_reposts",
+      "section": "records",
+      "english": "Reposts",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_likes",
+      "section": "records",
+      "english": "Likes",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_views",
+      "section": "records",
+      "english": "Views",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_media_description",
+      "section": "records",
+      "english": "Media description",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_context",
+      "section": "records",
+      "english": "Context",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_poll_option",
+      "section": "records",
+      "english": "Poll option",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_localized",
+      "section": "records",
+      "english": "Localized",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_understanding",
+      "section": "records",
+      "english": "Understanding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_topic",
+      "section": "records",
+      "english": "Topic",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_source_peer",
+      "section": "records",
+      "english": "Source peer",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirmed_link",
+      "section": "records",
+      "english": "Confirmed link",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_original_public_post_2",
+      "section": "records",
+      "english": "Publish original public post?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_select_public_records_to_publish",
+      "section": "records",
+      "english": "Select public records to publish",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_confirm_all_selected_original_posts_are",
+      "section": "records",
+      "english": "Confirm all selected original posts are public and you have permission to redistribute them. Only original text and exact source links will be shared; private notes and raw captures remain private. Recipients may retain and forward copies.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_review_selection",
+      "section": "records",
+      "english": "Review selection",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_only_an_original_x_post_with",
+      "section": "records",
+      "english": "Only an original X post with an exact source link can use this shortcut. Write a shareable remembrance for other items.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_record_is_not_eligible_for_public",
+      "section": "records",
+      "english": "Record is not eligible for public projection.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_native_tree_unavailable_2",
+      "section": "records",
+      "english": "Native Tree unavailable.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_recent_original_posts_with_exact",
+      "section": "records",
+      "english": "No recent original posts with exact links. Attach a source link or write a shareable remembrance.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_records_selected",
+      "section": "records",
+      "english": "No records selected.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_could_not_load_recent_tree_records",
+      "section": "records",
+      "english": "Could not load recent Tree records.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_original_confirmation",
+      "section": "records",
+      "english": "%1$s\n\n%2$s\n\nConfirm this is public and you have permission to redistribute it. It may be copied permanently. No private understanding or other observations will be included.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_records_title",
+      "section": "records",
+      "english": "Publish %1$s public records?",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publish_records_result",
+      "section": "records",
+      "english": "%1$s of %2$s records published for automatic exchange.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation_prepared_tap_to_view",
+      "section": "accessibility",
+      "english": "Translation prepared. Tap to view.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_full_translation_tap_to_close",
+      "section": "accessibility",
+      "english": "Full translation. Tap to close.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translate_this_x_post_with_plamo",
+      "section": "accessibility",
+      "english": "Translate this X post with PLaMo",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_local_x_translation",
+      "section": "accessibility",
+      "english": "Roots local X translation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation_dismiss",
+      "section": "accessibility",
+      "english": "%1$s\nTap to dismiss",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_nearby_exchange",
+      "section": "accessibility",
+      "english": "Roots · nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatically_discovering_and_exchanging_published_know",
+      "section": "accessibility",
+      "english": "Automatically discovering and exchanging published knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_nearby_exchange_2",
+      "section": "accessibility",
+      "english": "Roots nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_roots_mesh_sharing",
+      "section": "accessibility",
+      "english": "Roots Mesh sharing",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "context_overlay_title",
+      "section": "accessibility",
+      "english": "X translation overlay",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "context_overlay_service_label",
+      "section": "accessibility",
+      "english": "Roots X Translation Overlay",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "context_overlay_service_description",
+      "section": "accessibility",
+      "english": "Optional translation badges over text in the X app. Only the visible X window is read after you consent; other applications are not scanned.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture_active",
+      "section": "live",
+      "english": "capture on",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_capture_inactive",
+      "section": "live",
+      "english": "capture off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_on",
+      "section": "live",
+      "english": "ON",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_off",
+      "section": "live",
+      "english": "OFF",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_saved",
+      "section": "live",
+      "english": "saved",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_missing",
+      "section": "live",
+      "english": "missing",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_bound",
+      "section": "live",
+      "english": "bound",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_connected",
+      "section": "live",
+      "english": "connected",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_state_blocked",
+      "section": "live",
+      "english": "blocked",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_axon_subscription_summary",
+      "section": "live",
+      "english": "%1$d Axon subscription(s) · %2$d nearby · %3$d private LAN",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_lan_policy_unavailable",
+      "section": "live",
+      "english": "LAN policy unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_short",
+      "section": "live",
+      "english": "Nearby",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_private_lan",
+      "section": "live",
+      "english": "Private LAN",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_all_knowledge",
+      "section": "live",
+      "english": "all knowledge",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_axon_row",
+      "section": "live",
+      "english": "%1$s · %2$s · %3$s · %4$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_received_count",
+      "section": "live",
+      "english": "%1$d received",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_more_count",
+      "section": "live",
+      "english": "+%1$d more",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_coordination_waiting",
+      "section": "live",
+      "english": "Coordination awaiting localized GGUF",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_wave_summary",
+      "section": "live",
+      "english": "Wave · %1$d records · %2$d links · rev %3$d",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_wave_refresh",
+      "section": "live",
+      "english": "refresh for new wave",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_warm",
+      "section": "live",
+      "english": "Warm · model and context loaded",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_weights_loaded",
+      "section": "live",
+      "english": "Weights loaded · context released",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_unloaded",
+      "section": "live",
+      "english": "Unloaded",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_other_loaded",
+      "section": "live",
+      "english": "Another intelligence tier loaded",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_file_present",
+      "section": "live",
+      "english": "Model file present; SHA-256 checked on use",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_model_download_required",
+      "section": "live",
+      "english": "Download required",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_phone_intelligence_status",
+      "section": "live",
+      "english": "Phone intelligence · %1$s\n%2$s\n%3$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_address_required",
+      "section": "live",
+      "english": "Set the PC's HTTPS address on port 8221.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_key_saved",
+      "section": "live",
+      "english": "Intelligence key saved.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_key_missing",
+      "section": "live",
+      "english": "Intelligence key missing or unreadable.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_no_model_result",
+      "section": "live",
+      "english": "No desktop connection result for the selected model yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_intelligence_status",
+      "section": "live",
+      "english": "Desktop intelligence · %1$s\n%2$s\n%3$s\n%4$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_runtime_off",
+      "section": "live",
+      "english": "Runtime access off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_runtime_expired",
+      "section": "live",
+      "english": "Runtime access expired · arm again for runtime requests",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_runtime_armed",
+      "section": "live",
+      "english": "Runtime access armed · %1$dm %2$ds remaining · %3$d peer(s)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_paired_desktop_location",
+      "section": "live",
+      "english": "paired desktop · %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_this_device",
+      "section": "live",
+      "english": "this device",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_lan_binding_summary",
+      "section": "live",
+      "english": "Private LAN: %1$d bound peer(s), %2$d topic(s).",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_old_binding_help",
+      "section": "live",
+      "english": "This older binding has no saved connection details. Paste a current invitation once and tap Test connection to save access.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_encrypted_connections_saved",
+      "section": "live",
+      "english": "%1$d encrypted peer connection(s) saved.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_leave_invitation_empty",
+      "section": "live",
+      "english": "Leave the invitation box empty to use them.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_select_saved_axon_help",
+      "section": "live",
+      "english": "Select Use saved .axon subscription to use them.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_interface",
+      "section": "live",
+      "english": "Interface %1$s.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_ipv4",
+      "section": "live",
+      "english": "IPv4 %1$s.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_info_unavailable",
+      "section": "live",
+      "english": "Current network information unavailable.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_listener_status",
+      "section": "live",
+      "english": "Local listener: %1$s.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_local_listener_serving",
+      "section": "live",
+      "english": "Local listener: serving at %1$s:%2$d. Available in background.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_sample_prompt",
+      "section": "live",
+      "english": "Explain the relationship in this image: the root listens for rain before the sky speaks.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_function_sample_prompt",
+      "section": "live",
+      "english": "Examine the semantic displacement: your eyes disturb the sea when it feels too rough.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_address_hint",
+      "section": "live",
+      "english": "roots+iroh://… or HTTPS on port 8221",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_consent_missing",
+      "section": "live",
+      "english": "Accessibility is ON, but Roots consent is OFF. Tap 'I consent' below to allow X text scanning.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_service_missing",
+      "section": "live",
+      "english": "Enable the Roots X Translation Overlay service in Android Accessibility settings. The floating accessibility shortcut alone is not the translation badge.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_both_enabled",
+      "section": "live",
+      "english": "Both permissions are enabled. Open X, then return here and refresh diagnostics.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_grant_first",
+      "section": "live",
+      "english": "First grant consent here, then enable the service in Android settings.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_display_automatic_short",
+      "section": "live",
+      "english": "Automatic — show translations while scrolling",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_display_manual_short",
+      "section": "live",
+      "english": "Manual — tap ⇄ to translate",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_remembered",
+      "section": "live",
+      "english": "Current network remembered.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_pair_and_wifi_first",
+      "section": "live",
+      "english": "Pair a desktop and connect to Wi-Fi first.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inference_history_counts",
+      "section": "live",
+      "english": "Desktop %1$d · Phone %2$d · Failed %3$d · Active %4$d",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_connected_label",
+      "section": "live",
+      "english": "Connected",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_directory_partial",
+      "section": "live",
+      "english": "partial search (bounded or timed out)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_directory_complete",
+      "section": "live",
+      "english": "bounded search complete",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_waiting_to_start",
+      "section": "live",
+      "english": "Waiting to start",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_encounter_yet",
+      "section": "live",
+      "english": "No encounter yet",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_wifi_axon_exchange",
+      "section": "live",
+      "english": "Wi-Fi Axon exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_discovering_axons",
+      "section": "live",
+      "english": "On · discovering Axons",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_android_deferred_start",
+      "section": "live",
+      "english": "Start deferred by Android · resumes when Roots opens",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_start_failed",
+      "section": "live",
+      "english": "Could not start nearby exchange",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_waiting_bluetooth",
+      "section": "live",
+      "english": "On · waiting for Bluetooth",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_starting_discovery",
+      "section": "live",
+      "english": "Starting nearby discovery",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_discovering_publishing",
+      "section": "live",
+      "english": "On · discovering and publishing",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_discovering_no_publisher",
+      "section": "live",
+      "english": "On · discovering (publisher unavailable)",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_publishing_on",
+      "section": "live",
+      "english": "On · publishing",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_nearby_retry",
+      "section": "live",
+      "english": "Nearby attempt interrupted · retrying automatically",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_authenticating_axon",
+      "section": "live",
+      "english": "Authenticating nearby Axon",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_exchanging_axons",
+      "section": "live",
+      "english": "Exchanging published Axons",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_waiting_android_service",
+      "section": "live",
+      "english": "On · waiting for Android to resume service",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listener_waiting_restore",
+      "section": "live",
+      "english": "Waiting to restore listener",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listener_starting",
+      "section": "live",
+      "english": "Starting listener",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listener_restoring",
+      "section": "live",
+      "english": "Restoring listener",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listener_waiting_wifi",
+      "section": "live",
+      "english": "Waiting for direct Wi-Fi",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_listener_listening_wifi",
+      "section": "live",
+      "english": "Listening on Wi-Fi",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_sharing_tree_wifi",
+      "section": "live",
+      "english": "Sharing Tree graph on Wi-Fi",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_not_serving",
+      "section": "live",
+      "english": "Not serving",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_wifi_active",
+      "section": "live",
+      "english": "Direct Wi-Fi is the active network.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_android_unavailable",
+      "section": "live",
+      "english": "Android network information is unavailable.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_none",
+      "section": "live",
+      "english": "There is no active network.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_vpn",
+      "section": "live",
+      "english": "The active network is a VPN; Mesh requires a direct Wi-Fi route.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_wifi_inactive",
+      "section": "live",
+      "english": "Wi-Fi is not the active network used by Roots Mesh.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_no_test",
+      "section": "live",
+      "english": "No desktop intelligence connection test yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_intelligence_connection_changed",
+      "section": "live",
+      "english": "Connection settings changed; test the saved desktop connection.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_plamo_on_device",
+      "section": "live",
+      "english": "On-device PLaMo",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_plamo_paired_desktop",
+      "section": "live",
+      "english": "Paired desktop PLaMo",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_route_unavailable",
+      "section": "live",
+      "english": "Desktop route unavailable",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_fallback_phone",
+      "section": "live",
+      "english": "falling back to phone",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_permission_off",
+      "section": "live",
+      "english": "Desktop permission off",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_wifi",
+      "section": "live",
+      "english": "No active Wi-Fi",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_tls_key_required",
+      "section": "live",
+      "english": "Desktop TLS connection key required",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_network_not_remembered",
+      "section": "live",
+      "english": "Network not remembered",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_preferred",
+      "section": "live",
+      "english": "Paired desktop preferred",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_device",
+      "section": "live",
+      "english": "Desktop",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_phone_device",
+      "section": "live",
+      "english": "Phone",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_desktop_llm",
+      "section": "live",
+      "english": "Desktop · LLM",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_phone_cpu",
+      "section": "live",
+      "english": "Phone · CPU",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_phone_vulkan",
+      "section": "live",
+      "english": "Phone · Vulkan",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_completed",
+      "section": "live",
+      "english": "Completed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_failed",
+      "section": "live",
+      "english": "Failed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_interrupted",
+      "section": "live",
+      "english": "Interrupted",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_running",
+      "section": "live",
+      "english": "Running",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_queued",
+      "section": "live",
+      "english": "Queued",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_translation",
+      "section": "live",
+      "english": "Translation",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_intelligence_sample",
+      "section": "live",
+      "english": "Intelligence sample",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_paired_intelligence",
+      "section": "live",
+      "english": "General intelligence · paired desktop",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_waiting_desktop",
+      "section": "live",
+      "english": "Waiting for desktop",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_desktop_completed",
+      "section": "live",
+      "english": "Desktop intelligence completed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_desktop_failed",
+      "section": "live",
+      "english": "Desktop intelligence failed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_generation_completed",
+      "section": "live",
+      "english": "Local generation completed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_history_generation_failed",
+      "section": "live",
+      "english": "Local generation failed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inventory_current_summary",
+      "section": "live",
+      "english": "Inventory current · %1$d unchanged partitions skipped · peer offers %2$d · local offers %3$d · %4$d received · %5$d sent",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_inventory_current_summary_reverse",
+      "section": "live",
+      "english": "Inventory current · %1$d unchanged partitions skipped · peer offers %2$d · local offers %3$d · %4$d sent · %5$d received",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tls_identity_verified",
+      "section": "live",
+      "english": "Pinned TLS loopback handshake passed: %1$s. Persistent identity %2$s….",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tls_identity_upgraded",
+      "section": "live",
+      "english": "TLS identity upgraded. Share the new invitation and update the receiver's Axon binding once.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation_result",
+      "section": "live",
+      "english": "PLaMo: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation_failed",
+      "section": "live",
+      "english": "Cannot translate: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_automatic_paired_compute",
+      "section": "live",
+      "english": "Automatic paired compute",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_translation_threads",
+      "section": "live",
+      "english": "%1$s / %2$d threads",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_vulkan_requested",
+      "section": "live",
+      "english": "Vulkan requested",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_accessibility_scans",
+      "section": "live",
+      "english": "No accessibility scans recorded yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_last_event",
+      "section": "live",
+      "english": "Last service event %1$s: %2$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_no_x_scan",
+      "section": "live",
+      "english": "No X scan recorded yet.",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_scan_counts",
+      "section": "live",
+      "english": "Last X scan %1$s: nodes %2$d · text %3$d · candidates %4$d · badges %5$d",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_auto_counts",
+      "section": "live",
+      "english": "Auto inline: eligible %1$d · placeable %2$d · shown %3$d",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_name_counts",
+      "section": "live",
+      "english": "Names: avatars %1$d · possible names %2$d · matched %3$d · clipped %4$d",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_manual_scan",
+      "section": "live",
+      "english": "Display mode at last X scan: Manual",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_accessibility_overlay_error",
+      "section": "live",
+      "english": "Overlay error: %1$s",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_outside_x",
+      "section": "live",
+      "english": "Outside X; overlays hidden",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_consent_off",
+      "section": "live",
+      "english": "In-app consent OFF",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_heading_only",
+      "section": "live",
+      "english": "X active; post detail heading found, no body text",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_no_text",
+      "section": "live",
+      "english": "X active; no eligible visible text found",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_post_detail",
+      "section": "live",
+      "english": "X active; post detail text found",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_candidate",
+      "section": "live",
+      "english": "X active; candidate text found",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_scan_service_stopped",
+      "section": "live",
+      "english": "Accessibility service stopped",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_unknown_status",
+      "section": "live",
+      "english": "unknown",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_tls_label",
+      "section": "live",
+      "english": "TLS",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_new_binding",
+      "section": "live",
+      "english": "New binding",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_binding_refreshed",
+      "section": "live",
+      "english": "Binding refreshed",
+      "formatted": true,
+      "stale_locales": []
+    },
+    {
+      "id": "roots_ui_turn_off",
+      "section": "live",
+      "english": "Turn off",
+      "formatted": true,
+      "stale_locales": []
+    }
+  ]
+}

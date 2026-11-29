@@ -12,6 +12,10 @@ Roots is a local-first translation and social integration platform. The reposito
 
 The Tree of Life is the developmental architecture, not the storage graph. Roots converges with a native web presence; see [Tree of Life](tree-of-life.md). Specialized micro-cognitive operations, including a deliberate writing process, are architectural units rather than a generative model. The general reasoning and embedding providers proposed here are distinct from the translation provider; do not assume the translation model can reliably classify or reason about social content. No silent cloud fallback.
 
+## Decentralized identity foundation
+
+Implement [decentralized identity and channel promotion](decentralized-identity.md) on the existing device signing/mesh identity foundation. Separate participant DIDs, device membership, resource controllers, optional account associations and scoped capability grants. Identity creation, proof, discovery and device linking work without the website; optional Roots website or self-hosted OIDC account management is a convenience layer. Promote users, devices or Axons with independently configurable Axon and Astro policies; the resource owner authorizes each privileged operation. Qualify a mutable DID method before promising participant key rotation/recovery. Preserve existing TLS, saved Axons, keys and pinned runtime versions.
+
 ## Logical service boundaries
 
 | Service | Responsibility |
@@ -40,7 +44,11 @@ The Tree of Life is the developmental architecture, not the storage graph. Roots
 | WritingProcessService | Intention, knowledge, understanding, composition, judgment, revision and expression |
 | Garden presence / patrol services | Scoped exploration, optional coarse local discovery and independent availability |
 | Forge actor connection / expression routing | Foreign actor identity, attributable voice, permissions and presentation |
-| Native web service | Profiles, public/scoped publications and social operations under shared policy |
+| Identity / DID resolver and device binding | Local resolution, proof of possession, signed membership, authority updates, recovery and migration |
+| Relationship / capability services | Directional Axon/Astro promotion, scoped grants, owner-side enforcement, revocation and budgets |
+| Identity mesh index | Bounded signed discovery records and authorized relationship resolution |
+| Optional account provider | Website or self-hosted account linking, OIDC and enrollment assistance; not a mesh authority |
+| Native web service | Optional profiles, public/scoped publications and social operations under shared policy |
 
 Keep models/data records simple; place decisions in testable service implementations. UI should call operations rather than own business logic.
 
@@ -95,7 +103,7 @@ Phases are flexible; implement availability policy foundations before any cross-
 
 ## Integrated delivery constraints
 
-Implement the Tree of Life and writing contracts before shipping system-authored reports; preserve the existing translation flow. Add deterministic synthetic Wind and Comb Cell fixtures before implementing the Whirlwind detector or structural reweaving. Introduce native web identity and policy enforcement before cross-user interactions. Deploy optional presence, patrols, foreign voices and the Serpent independently, after scoped consent and abuse controls. Require explicit human authorization for interpersonal changes and separate independent judgment from discovery. See [Honeycomb and Whirlwind](honeycomb-whirlwind.md) and [Garden participation](garden.md).
+Implement the Tree of Life and writing contracts before shipping system-authored reports; preserve the existing translation flow. Add deterministic synthetic Wind and Comb Cell fixtures before implementing the Whirlwind detector or structural reweaving. Introduce decentralized participant/device identity and policy enforcement before privileged cross-user interactions; native web account linkage is optional and must never be a prerequisite. Follow the staged identity plan and acceptance gates. Deploy optional presence, patrols, foreign voices and the Serpent independently, after scoped consent and abuse controls. Require explicit human authorization for interpersonal changes and separate independent judgment from discovery. See [Honeycomb and Whirlwind](honeycomb-whirlwind.md) and [Garden participation](garden.md).
 
 ## Verification and open decisions
 
