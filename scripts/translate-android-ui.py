@@ -222,7 +222,8 @@ def read_job(path, repair=False):
                     print("Removed interrupted final checkpoint.")
                     break
                 raise ValueError(f"Invalid JSONL at byte {start}")
-            if not raw.endswith(b"\n"):
+            last_record = not raw.endswith(b"\n")
+            if last_record:
                 if repair:
                     with path.open("ab") as out:
                         out.write(b"\n")
@@ -247,6 +248,8 @@ def read_job(path, repair=False):
                 results[key] = row
             else:
                 raise ValueError(f"Unknown or duplicate job record: {kind}")
+            if last_record:
+                break
     if not header or header.get("schema") != SCHEMA or header.get("tasks") != len(tasks):
         raise ValueError("Invalid job header or task count")
     for (key, locale), task in tasks.items():
@@ -423,7 +426,7 @@ def import_job(path, catalog, resources, args):
         if row.get("source_sha256") != source_hash(item) or validate(item, row.get("text")):
             counts["invalid"] += 1
             continue
-        if row["status"] == "review" and not args.accept_review:
+        if (row["status"] == "review" or task["sensitive"] or (item["id"] not in FIXED_IDS and item["english"].casefold().strip() == row["text"].casefold().strip())) and not args.accept_review:
             counts["review_required"] += 1
             continue
         prior = resources[locale].get(ident)
@@ -438,7 +441,7 @@ def import_job(path, catalog, resources, args):
         if expected != task["android_file"] or (prior["text"] if prior else None) != task["previous"]:
             counts["destination_changed"] += 1
             continue
-        if prior and locale not in item["stale_locales"] and not args.replace_existing:
+        if prior and locale not in item["stale_locales"] and not args.replace_existing and not validate(item, prior["text"]):
             counts["replacement_requires_flag"] += 1
             continue
         # Destination is derived from the current trusted resource tree,
