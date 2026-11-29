@@ -26,7 +26,7 @@ A transient question resolves once. A durable Axon subscription expresses a cont
 
 ## 1.1a. Lotus as a user task and execution placement
 
-Lotus is both a user-created undertaking and its coordinating runtime role. Do not reduce Lotus to a system-wide scheduler. A LotusTask names the goal, deliverable or learning objective, its attached Axon desires, intended receiving structures, workflow, success criteria, owner, scope, and lifecycle. A LotusCoordinator advances that task; the same logical task can contain delegated child tasks or move across approved targets without losing its identity. Anaiero's overarching Lotus can coordinate multiple scoped Lotus tasks without granting itself new authority.
+Lotus is both a user-created undertaking and its coordinating runtime role. Do not reduce Lotus to a system-wide scheduler. A LotusTask names the goal, deliverable or learning objective, its attached Axon desires, intended receiving structures, work subject, workflow, success criteria, owner, scope, and lifecycle. A LotusCoordinator advances that task; the same logical task can contain delegated child tasks or move across approved targets without losing its identity. Anaiero's overarching Lotus can coordinate multiple scoped Lotus tasks without granting itself new authority.
 
 Separate who requested the work, who owns the resources, where inference runs, where knowledge is retained, and who/what is intended to learn. These may all differ. An Anaiero may request a research task that runs on a Roots desktop; the result can be returned to that Anaiero's authorized digital knowledge store, while its local biological structures remain uninvolved. Digital result receipt does not prove biological acquisition.
 
@@ -56,6 +56,48 @@ Lotus chooses the intended task placement and can propose an alternative if the 
 Operator task view: current objective and progress, attached Axons, preferred/allowed targets, actual target per stage, current engine, associated Astro allocation domain, knowledge destination, result status and provenance. Show when a requested target is unavailable or the actual target differs; do not silently move private prompts or substitute an engine. User can pause, resume, change authorized placement, or end the Lotus independently of retaining an Axon desire. Task budget remains with Astro, not the Lotus or Axon record. If policy changes, revalidate at stage boundaries, checkpoint and release grants; do not claim live model/KV migration across incompatible runtimes.
 
 The mesh grows through the collective knowledge desires expressed by Axons and the undertakings defined by Lotus tasks. Each participating device, host or qualified biological system has separately scoped ownership, resources and support authority. Local resource control is not equivalent to every biological cell possessing independent subjective choice. A Lotus can span approved targets; no universal global resource pool or automatic delegation is implied.
+
+## 1.1b. Lotus as an executable undertaking: engineering and applied work
+
+A Lotus is a general user-launched undertaking, not merely a study or research session. A user may launch a Lotus to alter a software engineering project, develop a new capability, build an artifact, investigate a defect, validate a design, or study a subject. The task can change an authorized target and produce a concrete deliverable; knowledge acquisition is a supporting process and useful byproduct, not a substitute for completing the task.
+
+Keep three independent references: execution target (where the worker runs), work subject (what it reads or alters), and knowledge destination (where observations/findings are retained). A repository is a work subject, not an inference device. Example: a Lotus launched from Roots or Anaiero requests a change to the Roots host, runs on an authorized desktop with the local Astro policy, uses attached C++/.NET/architecture Axons for source and knowledge retrieval, and produces a tested patch in an isolated worktree. The parent Lotus can delegate bounded child undertakings such as inspect, design, implement, test, and review. The same queue, promises, ContextCompiler, Quieting and specialist engine pool serve each undertaking.
+
+Proposed engineering task record (illustrative, not an executable existing API):
+```json
+{
+  "schema": "roots.lotus-task/1",
+  "lotusId": "roots-engine-queue-change",
+  "objective": "Add an on-demand inference engine queue.",
+  "kind": "engineering.modify",
+  "workflow": "engineering.modify.v1",
+  "axonRefs": ["dotnet", "inference-architecture", "resource-allocation"],
+  "placement": {
+    "eligibleTargets": ["my-desktop"],
+    "policy": "prefer-local",
+    "allowDelegation": false
+  },
+  "workSubject": {
+    "kind": "git-repository",
+    "repository": "bradgearon/roots",
+    "baseRef": "main",
+    "expectedRevision": "resolve-and-pin-at-admission",
+    "outputBranch": "feature/lotus-engine-queue"
+  },
+  "completion": {
+    "kind": "tested-patch",
+    "requiredChecks": ["build", "targeted-tests", "diff-review"]
+  },
+  "knowledgeDestination": ["my-roots-tree"],
+  "requestedActions": ["read-source", "write-isolated-worktree", "run-approved-tests"]
+}
+```
+
+Requested actions are not grants. Resolve owner-authorized capabilities, target revision, workspace and allowed paths at admission and revalidate before side effects. A Lotus launched to modify a project should actually edit the authorized isolated workspace when its grants allow, rather than only offer architecture prose. Distinguish read, local write, approved build/test, commit, push/PR, merge and deployment. The user may authorize a bounded set at launch; no new permission is inferred from an Axon, retrieved file, template, model output, or remote peer. Publish branches/PRs only under appropriate granted actions; no implicit merge, deployment, secret disclosure or modification of unrelated repositories. Avoid destructive commands and arbitrary shell execution; approved test runner and sandbox own process/network/filesystem limits. If upstream changed, preserve the diff and require compatible rebase/review; never force overwrite. No models or runtime pins change unless explicitly in scope.
+
+Lifecycle: launch task -> resolve actual repository and base revision -> acquire relevant knowledge via attached Axons and scoped source index -> create a versioned plan -> isolate workspace -> implement incrementally -> compile/test -> inspect diff against acceptance criteria -> bounded repair if warranted -> deliver approved artifact or publish within grants -> record outcome, source revision and validated reusable engineering knowledge. FunctionGemma proposes small next operations (retrieve symbol, request specialist, run allowed check, repair, finish or abstain); deterministic runner enforces permissions, budget and validation. Qwen plans/reviews, coding specialist implements where qualified, compiler/test tools independently evaluate. An untested patch or failed test is a partial/failed outcome, not a completed implementation. Preserve evidence receipts and failed approaches; do not publish proprietary code, private logs or unrelated source data as new mesh knowledge. Only eligible general findings or explicitly authorized artifacts may propagate to subscribers.
+
+A Lotus is satisfied by the requested deliverable or observable outcome, not by exhausting its token budget. It may end while the attached Axon desires remain active; a new Lotus can reuse the acquired knowledge without redoing earlier investigations. Astro continues to own all resource budgets and grants. Extend the operator view to show project/subject, task placement, branch, stage, proposed/actual changes, test status and deliverable. First implementation remains local digital execution; later voluntary remote work requires separately scoped grants and actual ownership/placement receipts.
 
 ## 1.2. Network growth through Axons
 
@@ -203,7 +245,7 @@ First test:
 | P3 | Scientific evidence adapter (fixture/local first), structured stage templates, Qwen/Quark chain, validator | comparative science run and inspectable provenance |
 | P4 | Durable Work integration and checkpoint/result recovery, event-driven Axon local execution policy and Astro binding/grant reconciliation | restart resumes without duplicate accepted results; coalesced desire; collect-only peers unchanged |
 | P5 | Local text UI, authenticated Anaiero client, review/retention in Tree | same request contract, no unapproved disclosure |
-| P6 | Repo context, architecture and modify proposals, isolated test executor | testable patch/diff and explicit authority; no automatic merge |
+| P6 | Launch engineering Lotus, scoped repo context, architecture, actual isolated workspace modifications and approved test executor | tested patch/diff, artifact delivery and explicit action authority; no implicit merge |
 | P7 | Bounded Whirlwind iteration and Honeycomb retention | reviewable evidence-linked new needs, budgets and no cycles |
 
 Candidate layout (confirm project conventions in P1): src/Wds.Roots.Host/KnowledgeExecution/ with EngineRegistry, EngineLeasePool, adapters, WorkflowCatalog, WorkflowRunner, KnowledgeRequestService; shared contracts under the appropriate existing protocol project; config/knowledge-execution.runtime.json; versioned templates under config/knowledge-workflows/; tests/Roots.KnowledgeExecutionChecks; no binary or model weights in Git. Existing Work implementation remains native and transport-neutral. New engine processes are opt-in and only launch on a request. No changes to existing model pin or network share semantics. Build and run existing Host/Intelligence/Tree regression checks before merging any implementation.
