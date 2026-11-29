@@ -607,11 +607,11 @@ struct OcrLane::Impl {
     // invalidates outstanding work even when Windows reuses an HWND.
     struct Candidate {SurfaceText row;TrackingPattern pattern;};
     struct Job {
-        HWND source{};uint64_t epoch{};
+        HWND source{};uint64_t epoch{},hash{};
         std::shared_ptr<const Pixels> pixels;
         std::vector<RECT> masks;
     };
-    struct Discovery {uint64_t epoch{};std::vector<Candidate> candidates;};
+    struct Discovery {uint64_t epoch{},hash{};std::vector<Candidate> candidates;};
     struct Track {
         SurfaceText row;TrackingPattern pattern;
         TrackClock::time_point lastVerified{};
@@ -632,6 +632,7 @@ struct OcrLane::Impl {
     uint64_t dynamicHash=0,submittedHash=0;
     TrackClock::time_point lastSubmit{},lastTrackingReport{};
     uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
+    uint64_t recognizedRows=0,admittedRows=0,unmatchedRows=0,staleFrameCount=0,recaptures=0;
 
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
@@ -654,22 +655,31 @@ struct OcrLane::Impl {
                     job=std::move(*pending);pending.reset();
                 }
                 if(lastEpoch!=job.epoch){recognition.lastDetail={};recognition.detailRegion=0;lastEpoch=job.epoch;}
-                Discovery result;result.epoch=job.epoch;
                 try{
                     std::vector<SurfaceText> rows;
-                    if(GetForegroundWindow()==job.source&&
-                       recognition.scan(job.source,*job.pixels,rows,job.masks,true).any){
-                        for(auto& row:rows){
+                    auto publish=[&]{
+                        Discovery result;result.epoch=job.epoch;result.hash=job.hash;
+                        for(auto const& row:rows){
                             auto pattern=roots::surface::makePattern(job.pixels->data.data(),job.pixels->width,
                                 job.pixels->height,job.pixels->width,pixelRect(row.bounds));
-                            if(pattern.valid)result.candidates.push_back({std::move(row),pattern});
+                            // OCR establishes the original element. A weak
+                            // motion descriptor must not suppress discovery.
+                            result.candidates.push_back({row,pattern});
+                        }
+                        std::lock_guard lock(workerGate);
+                        if(!stopping&&job.epoch==captureEpoch)completed=std::move(result);
+                    };
+                    auto started=TrackClock::now();
+                    if(GetForegroundWindow()==job.source&&
+                       recognition.scan(job.source,*job.pixels,rows,job.masks,false).any){
+                        publish(); // primary text is available before optional detail OCR
+                        if(TrackClock::now()-started<std::chrono::milliseconds(1800)){
+                            const auto count=rows.size();
+                            recognition.recoverDetail(*job.pixels,rows,job.masks);
+                            if(rows.size()!=count)publish();
                         }
                     }
                 }catch(...){std::cerr<<"Surface: discovery pass failed\n";}
-                {
-                    std::lock_guard lock(workerGate);
-                    if(!stopping&&job.epoch==captureEpoch)completed=std::move(result);
-                }
             }
         }catch(...){std::cerr<<"Surface: discovery worker unavailable\n";}
         RoUninitialize();
@@ -683,7 +693,7 @@ struct OcrLane::Impl {
             std::lock_guard lock(workerGate);
             if(stopping)return;
             // Latest-only: a slow OCR pass cannot create an unbounded frame queue.
-            pending=Job{hwnd,captureEpoch,dynamicPixels,dynamicMasks};
+            pending=Job{hwnd,captureEpoch,dynamicHash,dynamicPixels,dynamicMasks};
         }
         lastSubmit=now;submittedHash=dynamicHash;++discoveryQueued;workerWake.notify_one();
     }
@@ -705,7 +715,7 @@ struct OcrLane::Impl {
         if(hit)return winRect(*hit);
         return {};
     }
-    bool advanceTracks(bool fresh,TrackClock::time_point now){
+    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now){
         bool changed=false;
         if(fresh){
             ++framesTracked;
@@ -722,7 +732,8 @@ struct OcrLane::Impl {
             for(auto& t:tracks){
                 wasVisible.push_back(t.visible);t.visible=false;
                 auto r=pixelRect(t.row.bounds);
-                if(eligible(r)&&roots::surface::matches(t.pattern,p.data.data(),p.width,p.height,p.width,r)&&
+                if(eligible(r)&&(sameFrame&&wasVisible.back()||
+                   roots::surface::shapeScore(t.pattern,p.data.data(),p.width,p.height,p.width,r)>=0.90)&&
                    std::none_of(claimed.begin(),claimed.end(),[&](auto const& used){
                        return RecognitionEngine::overlapFraction(used,t.row.bounds)>=0.75;
                    }))assign(t,t.row.bounds);
@@ -742,16 +753,27 @@ struct OcrLane::Impl {
             if(completed){result=std::move(completed);completed.reset();}
         }
         if(!result||result->epoch!=captureEpoch)return changed;
-        ++discoveryReceived;
+        ++discoveryReceived;recognizedRows+=result->candidates.size();
         for(auto& item:result->candidates){
-            auto match=find(item.pattern,item.row.bounds);
-            if(!match)continue; // stale recognition may never paint unverified pixels
+            // If the source has not changed since OCR, its own bounds are
+            // authoritative. For delayed discovery use approximate shape motion.
+            std::optional<RECT> match;
+            if(result->hash==dynamicHash&&eligible(pixelRect(item.row.bounds)))match=item.row.bounds;
+            else match=find(item.pattern,item.row.bounds);
+            if(!match){++unmatchedRows;continue;}
             item.row.bounds=*match;
             auto prior=std::find_if(tracks.begin(),tracks.end(),[&](auto const& t){
                 return t.visible&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=0.75;
             });
             if(prior!=tracks.end()){
-                if(prior->row.text==item.row.text){prior->row.retained=false;continue;}
+                if(prior->row.text==item.row.text){
+                    prior->row.retained=false;prior->row.confidence=std::max(prior->row.confidence,item.row.confidence);
+                    // Re-anchor to the actual current frame, not the worker's
+                    // earlier appearance. This accommodates gradual restyling.
+                    auto const& p=*dynamicPixels;
+                    prior->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(prior->row.bounds));
+                    continue;
+                }
                 // Keep already verified text unless the new OCR reading has
                 // materially stronger evidence. A changed reading gets a new ID.
                 if(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f)continue;
@@ -759,7 +781,7 @@ struct OcrLane::Impl {
             }
             if(tracks.size()>=512)continue;
             item.row.trackingId=++nextTrack;item.row.retained=false;
-            tracks.push_back({std::move(item.row),item.pattern,now,true});changed=true;
+            tracks.push_back({std::move(item.row),item.pattern,now,true});++admittedRows;changed=true;
         }
         return changed;
     }
@@ -771,16 +793,43 @@ struct OcrLane::Impl {
         if(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE){reset();state="source-protected";return false;}
         if(window!=hwnd&&!begin(hwnd))return false;
         Direct3D11CaptureFrame frame{nullptr};
-        for(int i=0;i<2;++i){auto next=pool.TryGetNextFrame();if(!next)break;if(frame)frame.Close();frame=next;}
-        bool fresh=false,reprojected=false;
-        if(frame){
-            LARGE_INTEGER q{},frequency{};
-            bool timely=false;
-            if(QueryPerformanceCounter(&q)&&QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0){
-                const double age=double(q.QuadPart)/frequency.QuadPart-double(frame.SystemRelativeTime().count())/10000000.0;
-                timely=age>=-0.05&&age<=0.35;
+        bool sawStale=false;
+        // A free-threaded WGC pool can contain old buffered frames when UIA
+        // takes longer than expected. Drain them and wait briefly for a
+        // replacement, rather than invalidating discovery on every old frame.
+        auto takeFresh=[&](int attempts){
+            for(int attempt=0;attempt<attempts;++attempt){
+                if(GetForegroundWindow()!=hwnd)break;
+                for(int i=0;i<2;++i){
+                    auto next=pool.TryGetNextFrame();if(!next)break;
+                    if(frame)frame.Close();frame=next;
+                }
+                if(frame){
+                    LARGE_INTEGER q{},frequency{};bool timely=false;
+                    if(QueryPerformanceCounter(&q)&&QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0){
+                        const double age=double(q.QuadPart)/frequency.QuadPart-double(frame.SystemRelativeTime().count())/10000000.0;
+                        timely=age>=-0.05&&age<=0.35;
+                    }
+                    if(timely)return;
+                    ++staleFrameCount;sawStale=true;frame.Close();frame=nullptr;
+                }
+                // Quiet, already verified sources need no polling wait.
+                if(!sawStale&&dynamicPixels)break;
+                if(attempt+1<attempts)Sleep(15);
             }
-            if(!timely){frame.Close();invalidateDynamic();state="dynamic-stale-frame";return false;}
+        };
+        takeFresh(dynamicPixels?5:12);
+        if(!frame&&(sawStale||(!dynamicPixels&&++staleFrames>=3))){
+            // A stale or starved pool can stay quiet indefinitely. Reattach
+            // once and obtain a new frame under the current safety inspection.
+            ++recaptures;
+            if(!begin(hwnd))return false;
+            sawStale=false;takeFresh(12);
+            if(!frame){state="dynamic-recapture-pending";return false;}
+        }
+        bool fresh=false,reprojected=false,sameFrame=false;
+        if(frame){
+            staleFrames=0;
             const auto actual=frame.ContentSize();
             if(actual.Width!=size.Width||actual.Height!=size.Height){
                 frame.Close();invalidateDynamic();havePresentation=false;
@@ -809,9 +858,11 @@ struct OcrLane::Impl {
             if(same)for(auto const& m:frameMasks)if(std::none_of(dynamicMasks.begin(),dynamicMasks.end(),
                 [&](auto const& old){return EqualRect(&m,&old)!=FALSE;})){same=false;break;}
             if(dynamicPixels&&!same)invalidateDynamic();
+            const auto hash=fingerprint(*pixels);
+            sameFrame=dynamicPixels&&hash==dynamicHash;
             if(dynamicColor)dynamicColor.Close();
             dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
-            dynamicHash=fingerprint(*dynamicPixels);fresh=true;
+            dynamicHash=hash;fresh=true;
         }else{
             const RECT nowBounds=screenBounds(hwnd);
             if(!dynamicPixels){state="waiting-for-fresh-frame";return false;}
@@ -838,7 +889,7 @@ struct OcrLane::Impl {
         }
         auto now=TrackClock::now();
         scheduleDiscovery(hwnd,now);
-        const bool changed=advanceTracks(fresh,now);
+        const bool changed=advanceTracks(fresh,sameFrame,now);
         if(fresh||changed||reprojected||!havePresentation){
             for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
             styles(dynamicColor,output,semantic,dynamicDesktop,dynamicMasks);
@@ -862,7 +913,9 @@ struct OcrLane::Impl {
             lastTrackingReport=now;
             std::cerr<<"Surface: tracking frames "<<framesTracked<<"; visible "<<output.size()
                 <<"; registry "<<tracks.size()<<"; moved "<<moves<<"; lost "<<misses
-                <<"; discovery queued "<<discoveryQueued<<"; completed "<<discoveryReceived<<"\n";
+                <<"; discovery queued "<<discoveryQueued<<"; completed "<<discoveryReceived
+                <<"; OCR rows "<<recognizedRows<<"; admitted "<<admittedRows<<"; shape unmatched "<<unmatchedRows
+                <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures<<"\n";
         }
         return true;
     }

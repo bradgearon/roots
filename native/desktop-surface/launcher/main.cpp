@@ -545,7 +545,7 @@ int wmain(int argc,wchar_t** argv) {
     signalWindow=CreateWindowExW(0,wc.lpszClassName,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);
     if(!signalWindow||!WTSRegisterSessionNotification(signalWindow,NOTIFY_FOR_THIS_SESSION))return 3;
     auto hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foreground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-    if(!hook||!SetTimer(signalWindow,1,present?50:1000,nullptr))return 3;
+    if(!hook||!SetTimer(signalWindow,1,present?100:1000,nullptr))return 3;
     // One pipe carries serialized storage-policy and translation-result
     // commands. EOF still stops the owned native process.
     std::shared_ptr<RetainedOverlay> overlay;
