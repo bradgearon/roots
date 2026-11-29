@@ -15,10 +15,17 @@ public sealed class NativeTree : IDisposable
 {
     private const string Lib = "roots_tree";
     private readonly TreeHandle _handle;
+    // One native module per managed process, not one loader reference per
+    // imported symbol. P/Invoke entry points and concurrent SafeHandles may
+    // still refer to this module after an individual Tree is disposed.
+    // Let the OS unload it at process exit; never FreeLibrary under live calls.
+    private static readonly Lazy<IntPtr> Module = new(LoadModule);
     static NativeTree() => NativeLibrary.SetDllImportResolver(typeof(NativeTree).Assembly, Resolve);
     private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? search)
+        => name == Lib ? Module.Value : IntPtr.Zero;
+
+    private static IntPtr LoadModule()
     {
-        if (name != Lib) return IntPtr.Zero;
         var explicitPath = Environment.GetEnvironmentVariable("ROOTS_TREE_LIBRARY");
         if (!string.IsNullOrEmpty(explicitPath))
         {
@@ -39,6 +46,8 @@ public sealed class NativeTree : IDisposable
         if (h == IntPtr.Zero) throw new InvalidOperationException("Tree open returned no handle.");
         _handle = new TreeHandle(h);
     }
+    // SafeHandle releases the native SQLite Tree once, and fences new
+    // P/Invokes. In-flight P/Invokes retain a reference until they return.
     public void Dispose() => _handle.Dispose();
     private static void Validate(string s)
     {
