@@ -139,7 +139,7 @@ public final class MeshActivity extends Activity {
         inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_bind_edit_axon),this::editAxon));
         inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_view_current_flow_allocation),this::showAxon));
         inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_arm_runtime_axon_30_minutes),this::armRuntime));
-        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_revoke_runtime_access),()->{if(busy)return;AxonRuntime.revoke();axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}));
+        inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_revoke_runtime_access),()->{if(busy)return;AxonRuntime.revoke();axonStatus.setText(AxonRuntime.status(this));invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}));
         inbound.addView(RootsUi.action(this,getString(R.string.roots_ui_remove_axon_binding),()->{
             if(busy)return;
             new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_remove_saved_axon))
@@ -261,31 +261,31 @@ public final class MeshActivity extends Activity {
         if(isDestroyed()||mesh==null)return;
         boolean listening=!mesh.invitation().isEmpty();
         boolean serving=MeshServingService.enabled(this);
-        servingStatus.setText(MeshServingService.status(this)+(listening?" · "+mesh.tlsIdentityStatus():""));
+        servingStatus.setText(RootsStatusText.fixed(this,MeshServingService.status(this))+(listening?" · "+mesh.tlsIdentityDisplay(this):""));
         enable(serve,!serving&&!busy);enable(copy,serving&&listening);enable(stop,serving);
         receive.setEnabled(!busy&&(NativeTree.available()||EncounterService.available(this)));
         refreshNearbyStatus();
         invitations.setEnabled(!busy);interests.setEnabled(!busy);useAxon.setEnabled(!busy);
-        String summary=mesh.connectionSummary();
+        String summary=mesh.connectionDisplaySummary(this);
         String state=mesh.connectionStateKey();
         if(!lastConnectionState.isEmpty()&&!lastConnectionState.equals(state)){
             lastBoundHealth="";boundConnectionStatus.setText(getString(R.string.roots_ui_bound_connection_network_changed_awaiting_refresh));
             invalidateDiagnostics("Local connection state changed. Test again for current details.");
         }
         lastConnectionState=state;
-        connectionSummary.setText(getString(R.string.roots_ui_1_s_2_s_analysis_model, summary, AxonRuntime.status(), IntelligenceModel.selected(this).label, intelligenceLocation()));
+        connectionSummary.setText(getString(R.string.roots_ui_1_s_2_s_analysis_model, summary, AxonRuntime.status(this), IntelligenceModel.selected(this).label, intelligenceLocation()));
         refreshSavedAxon();
         updateDiagnosticActions();
         // Keep completed receive/start errors visible when returning to this screen.
-        if(!busy&&status.getText().length()==0)status.setText(NativeTree.available() ? mesh.status() : getString(R.string.roots_ui_native_tree_unavailable_connection_testing_is));
+        if(!busy&&status.getText().length()==0)status.setText(NativeTree.available() ? RootsStatusText.fixed(this,mesh.status()) : getString(R.string.roots_ui_native_tree_unavailable_connection_testing_is));
     }
     private void refreshNearbyStatus(){
         if(nearbyStatus==null)return;
         AxonRegistry.Snapshot registry=AxonRegistry.load(this);
-        nearbyStatus.setText(getString(R.string.roots_ui_1_s_nearby_axon_subscription_s, registry.nearbyCount(), EncounterService.status(), EncounterService.lastResult()));
-        subscriptionStatus.setText(registry.summary());
+        nearbyStatus.setText(getString(R.string.roots_ui_1_s_nearby_axon_subscription_s, registry.nearbyCount(), RootsStatusText.fixed(this,EncounterService.status()), RootsStatusText.encounterResult(this,EncounterService.lastResult())));
+        subscriptionStatus.setText(registry.summary(this));
         List<String> labels=new ArrayList<>();
-        for(var entry:registry.entries())labels.add(AxonRegistry.display(entry));
+        for(var entry:registry.entries())labels.add(AxonRegistry.display(this,entry));
         String fingerprint=String.join("\n",labels);
         if(!fingerprint.equals(shownSubscriptions)||subscriptionRows.getChildCount()==0){
             shownSubscriptions=fingerprint;subscriptionRows.removeAllViews();
@@ -300,19 +300,19 @@ public final class MeshActivity extends Activity {
             if(policy==null){
                 int nearby=EncounterBindings.get(this).availableCount();
                 savedAxonStatus.setText(nearby>0 ? getString(R.string.roots_ui_1_s_automatic_nearby_subscription_s, nearby) : getString(R.string.roots_ui_no_axon_subscriptions_yet_nearby_axons));
-                boundConnectionStatus.setText(nearby>0 ? getString(R.string.roots_ui_nearby_axons_1_s, EncounterService.status()) : getString(R.string.roots_ui_private_lan_no_saved_binding));return;
+                boundConnectionStatus.setText(nearby>0 ? getString(R.string.roots_ui_nearby_axons_1_s, RootsStatusText.fixed(this,EncounterService.status())) : getString(R.string.roots_ui_private_lan_no_saved_binding));return;
             }
-            String binding=AxonRegistry.load(this).summary()+"\nPrivate LAN: "+policy.pins.size()+" bound peer(s), "+policy.lanes.size()+" topic(s).";
+            String binding=AxonRegistry.load(this).summary(this)+"\n"+getString(R.string.roots_ui_lan_binding_summary, policy.pins.size(), policy.lanes.size());
             try{
                 int count=AxonPeerStore.load(this,policy).size();
-                savedAxonStatus.setText(binding+"\n"+(count==0?"This older binding has no saved connection details. Paste a current invitation once and tap Test connection to save access.":
-                    count+" encrypted peer connection(s) saved. "+(useAxon.isChecked()?"Leave the invitation box empty to use them.":"Select Use saved .axon subscription to use them.")));
+                savedAxonStatus.setText(binding+"\n"+(count==0?getString(R.string.roots_ui_old_binding_help):
+                    getString(R.string.roots_ui_encrypted_connections_saved, count)+" "+(useAxon.isChecked()?getString(R.string.roots_ui_leave_invitation_empty):getString(R.string.roots_ui_select_saved_axon_help))));
             }catch(Exception e){savedAxonStatus.setText(getString(R.string.roots_ui_1_s_saved_access_could_not, binding));}
         }catch(Exception e){savedAxonStatus.setText(getString(R.string.roots_ui_saved_axon_could_not_be_loaded));}
     }
     private String intelligenceLocation(){
         OverlayPreferences preferences=new OverlayPreferences(this);
-        return preferences.desktopIntelligenceEnabled()?"paired desktop · "+preferences.desktopIntelligenceUrl():"this device";
+        return preferences.desktopIntelligenceEnabled()?getString(R.string.roots_ui_paired_desktop_location, preferences.desktopIntelligenceUrl()):getString(R.string.roots_ui_this_device);
     }
     private void updateDiagnosticActions(){
         if(testConnection==null)return;
@@ -479,13 +479,13 @@ public final class MeshActivity extends Activity {
             AxonSubscription policy=access.policy();List<MeshPeer.Invite> peers=access.peers();
             new AlertDialog.Builder(this).setTitle(getString(R.string.roots_ui_allow_runtime_axon_access))
                 .setMessage(getString(R.string.roots_ui_enable_runtime_knowledge_requests_for_30))
-                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_arm,(d,w)->{AxonRuntime.arm(policy,peers);axonStatus.setText(AxonRuntime.status());invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}).show();
+                .setNegativeButton(R.string.roots_ui_cancel,null).setPositiveButton(R.string.roots_ui_arm,(d,w)->{AxonRuntime.arm(policy,peers);axonStatus.setText(AxonRuntime.status(this));invalidateDiagnostics("Runtime access changed. Test again for current details.");refresh();}).show();
         }catch(Exception e){axonStatus.setText(e.getMessage());}
     }
     private void showAxon(){
         if(busy||!NativeTree.available())return;
         final AxonSubscription subscription;
-        try{subscription=AxonSubscription.load(this);if(subscription==null){axonStatus.setText(getString(R.string.roots_ui_1_s_nearby_axons_subscribe_to, AxonRegistry.load(this).summary()));return;}}
+        try{subscription=AxonSubscription.load(this);if(subscription==null){axonStatus.setText(getString(R.string.roots_ui_1_s_nearby_axons_subscribe_to, AxonRegistry.load(this).summary(this)));return;}}
         catch(Exception e){axonStatus.setText(e.getMessage());return;}
         final String lang=new OverlayPreferences(this).targetLanguage();
         axonStatus.setText(getString(R.string.roots_ui_calculating_local_flow));

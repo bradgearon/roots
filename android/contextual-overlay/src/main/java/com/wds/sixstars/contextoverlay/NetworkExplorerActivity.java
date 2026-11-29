@@ -66,7 +66,7 @@ public final class NetworkExplorerActivity extends Activity {
             String id=peer.binding().peer();
             LinearLayout row=RootsUi.card(this,nearby);
             row.addView(RootsUi.text(this,peer.label().isEmpty() ? getString(R.string.roots_ui_axon_1_s, id.substring(0,12)) : peer.label(),15,RootsUi.TEXT,true));
-            row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, (peer.blocked()?"Blocked":id.equals(EncounterService.activePeer())?"Connected":"Bound · offline"), peer.received()),13,RootsUi.MUTED,false));
+            row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, (peer.blocked()?getString(R.string.roots_ui_blocked):id.equals(EncounterService.activePeer())?getString(R.string.roots_ui_connected_label):getString(R.string.roots_ui_bound_offline)), peer.received()),13,RootsUi.MUTED,false));
         }
     }
     private void search(){
@@ -84,7 +84,7 @@ public final class NetworkExplorerActivity extends Activity {
     private void finishSearch(){busy=false;searchButton.setEnabled(true);}
     private void render(ExternalDirectory.Result result){
         remote.removeAllViews();
-        status.setText(getString(R.string.roots_ui_1_s_verified_directory_cards_2, result.cards().size(), (result.partial()?" · partial search (bounded or timed out)":" · bounded search complete")));
+        status.setText(getString(R.string.roots_ui_1_s_verified_directory_cards_2, result.cards().size(), (" · "+(result.partial()?getString(R.string.roots_ui_directory_partial):getString(R.string.roots_ui_directory_complete)))));
         if(result.cards().isEmpty())remote.addView(RootsUi.text(this,getString(R.string.roots_ui_no_matching_verified_cards_returned_this),13,RootsUi.MUTED,false));
         for(var card:result.cards()){
             LinearLayout row=RootsUi.card(this,remote);

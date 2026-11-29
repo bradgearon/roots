@@ -38,9 +38,7 @@ final class DesktopIntelligenceProvider {
 
     static String status(Context context,IntelligenceModel model){
         OverlayPreferences prefs=new OverlayPreferences(context);
-        return "Desktop intelligence · "+model.label+"\n"+(prefs.desktopIntelligenceUrl().isEmpty()?"Set the PC's HTTPS address on port 8221.":prefs.desktopIntelligenceUrl())+
-            "\n"+(DesktopIntelligenceKeyStore.configured(context)?"Intelligence key saved.":"Intelligence key missing or unreadable.")+"\n"+
-            (lastStatusModel==null||lastStatusModel==model?lastStatus:"No desktop connection result for the selected model yet.");
+        return context.getString(R.string.roots_ui_desktop_intelligence_status, model.label, (prefs.desktopIntelligenceUrl().isEmpty()?context.getString(R.string.roots_ui_desktop_intelligence_address_required):prefs.desktopIntelligenceUrl()), (DesktopIntelligenceKeyStore.configured(context)?context.getString(R.string.roots_ui_desktop_intelligence_key_saved):context.getString(R.string.roots_ui_desktop_intelligence_key_missing)), (lastStatusModel==null||lastStatusModel==model?RootsStatusText.fixed(context,lastStatus):context.getString(R.string.roots_ui_desktop_intelligence_no_model_result)));
     }
     static void disconnect(){REVISION.incrementAndGet();DesktopWhirlwind.cancel();for(Call call:CALLS)call.cancel();lastStatusModel=null;lastStatus="Connection settings changed; test the saved desktop connection.";}
     static void submit(Runnable task,LocalIntelligenceProvider.Result result){

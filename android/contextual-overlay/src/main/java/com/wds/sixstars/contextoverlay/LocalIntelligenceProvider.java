@@ -47,10 +47,10 @@ final class LocalIntelligenceProvider {
         return localStatus(c,model);
     }
     static String localStatus(Context c,IntelligenceModel model){
-        String state=resident==model?(contextWarm?"Warm · model and context loaded":"Weights loaded · context released"):
-            resident==null?"Unloaded":"Another intelligence tier loaded";
+        String state=resident==model?(contextWarm?c.getString(R.string.roots_ui_model_warm):c.getString(R.string.roots_ui_model_weights_loaded)):
+            resident==null?c.getString(R.string.roots_ui_model_unloaded):c.getString(R.string.roots_ui_model_other_loaded);
         File f=file(c,model);
-        return "Phone intelligence · "+model.label+"\n"+(f.isFile()?"Model file present; SHA-256 checked on use":"Download required")+"\n"+state;
+        return c.getString(R.string.roots_ui_phone_intelligence_status, model.label, (f.isFile()?c.getString(R.string.roots_ui_model_file_present):c.getString(R.string.roots_ui_model_download_required)), state);
     }
     private static File file(Context c,IntelligenceModel model){
         File dir=c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);

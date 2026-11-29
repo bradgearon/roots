@@ -71,8 +71,8 @@ public final class EncounterActivity extends Activity {
         updating=true;toggle.setChecked(enabled);toggle.setEnabled(supported);
         automaticPublication.setChecked(EncounterSettings.automaticPublication(this));automaticPublication.setEnabled(supported&&!EncounterSettings.fullRootGraph(this));
         fullRootGraph.setChecked(EncounterSettings.fullRootGraph(this));fullRootGraph.setEnabled(supported);updating=false;
-        status.setText(!supported ? getString(R.string.roots_ui_requires_android_12_and_ble) : !enabled ? getString(R.string.roots_ui_off) : !eligible ? getString(R.string.roots_ui_on_awaiting_one_time_permission) : EncounterService.status());
-        last.setText(EncounterService.lastResult());permission.setVisibility(supported&&enabled&&!eligible?android.view.View.VISIBLE:android.view.View.GONE);
+        status.setText(!supported ? getString(R.string.roots_ui_requires_android_12_and_ble) : !enabled ? getString(R.string.roots_ui_off) : !eligible ? getString(R.string.roots_ui_on_awaiting_one_time_permission) : RootsStatusText.fixed(this,EncounterService.status()));
+        last.setText(RootsStatusText.encounterResult(this,EncounterService.lastResult()));permission.setVisibility(supported&&enabled&&!eligible?android.view.View.VISIBLE:android.view.View.GONE);
         if(loading||work.isShutdown())return;loading=true;
         work.execute(()->{
             EncounterBindings.Snapshot next=EncounterBindings.get(this).snapshot();

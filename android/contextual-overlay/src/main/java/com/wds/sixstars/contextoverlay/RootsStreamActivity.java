@@ -65,10 +65,10 @@ public final class RootsStreamActivity extends Activity {
     private void refreshSubscriptions(){
         if(axonSubscriptions==null)return;
         AxonRegistry.Snapshot registry=AxonRegistry.load(this);
-        axonSubscriptions.setText(registry.summary()+"  ›");
+        axonSubscriptions.setText(registry.summary(this)+"  ›");
         List<String> labels=new ArrayList<>();
-        for(var entry:registry.entries())if(!entry.blocked()&&labels.size()<3)labels.add(AxonRegistry.display(entry));
-        if(registry.count()>labels.size())labels.add("+"+(registry.count()-labels.size())+" more");
+        for(var entry:registry.entries())if(!entry.blocked()&&labels.size()<3)labels.add(AxonRegistry.display(this,entry));
+        if(registry.count()>labels.size())labels.add(getString(R.string.roots_ui_more_count, registry.count()-labels.size()));
         axonPreview.setText(String.join("\n",labels));
         axonPreview.setVisibility(labels.isEmpty()?View.GONE:View.VISIBLE);
     }
@@ -193,7 +193,7 @@ public final class RootsStreamActivity extends Activity {
                     for(KnowledgeRank.Ranked rank:result)rankByKey.put(rank.record().key(),rank);
                     loading=false;showNext();
                     shownWave=field.revision();
-                    status.setText(getString(R.string.roots_ui_1_s_knowledge_records_2_s, result.size(), count, (runtime.enabled()?"capture on":"capture off"), (field.revision()<0?"Coordination awaiting localized GGUF":"Wave · "+field.weights().size()+" records · "+field.edges()+" links · rev "+field.revision()), (runtime.coordination().revision()!=shownWave?" · refresh for new wave":"")));
+                    status.setText(getString(R.string.roots_ui_1_s_knowledge_records_2_s, result.size(), count, getString(runtime.enabled()?R.string.roots_ui_capture_active:R.string.roots_ui_capture_inactive), (field.revision()<0?getString(R.string.roots_ui_coordination_waiting):getString(R.string.roots_ui_wave_summary, field.weights().size(), field.edges(), field.revision())), (runtime.coordination().revision()!=shownWave?" · "+getString(R.string.roots_ui_wave_refresh):"")));
                     empty.setText(count==0 ? getString(R.string.roots_ui_your_tree_is_empty_receive_knowledge) : getString(R.string.roots_ui_no_grouped_records_match_search_another));
                 });
             }catch(Exception|LinkageError error){runOnUiThread(()->{
