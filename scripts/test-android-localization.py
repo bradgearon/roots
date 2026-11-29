@@ -127,6 +127,43 @@ class RoundTrip(unittest.TestCase):
         self.assertNotIn("max_tokens", payload)
         self.assertTrue(payload["cache_prompt"])
 
+    def test_context_exhaustion_retries_complete_sentences(self):
+        source = "First sentence. Second sentence."
+        item = {"id": "roots_ui_long", "english": source, "formatted": True}
+        task = {"id": item["id"], "locale": "fr", "source_sha256": batch.source_hash(item), "sensitive": False}
+        def fake_translate(text, locale):
+            if text == source:
+                raise batch.ContextExhausted("Context size has been exceeded.")
+            return {"First sentence.": "Première phrase.", "Second sentence.": "Deuxième phrase."}[text]
+        with patch.object(batch, "translate", fake_translate):
+            result = batch.translate_cell(item, task)
+        self.assertEqual(result["status"], "review")
+        self.assertTrue(result["segmented"])
+        self.assertEqual(result["text"], "Première phrase. Deuxième phrase.")
+        self.assertEqual(result["source_sha256"], task["source_sha256"])
+
+    def test_http_500_context_error_is_recoverable(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        error = HTTPError(batch.ENDPOINT, 500, "Internal Server Error", {},
+                          BytesIO(b'{"error":{"message":"Context size has been exceeded."}}'))
+        with patch.object(batch.OPENER, "open", side_effect=error):
+            with self.assertRaises(batch.ContextExhausted):
+                batch.translate("Hello", "fr")
+
+    def test_sentence_split_preserves_newline_and_format(self):
+        source = "First %1$s.\nSecond %2$s."
+        self.assertEqual(batch.split_at_sentence(source), ("First %1$s.", "\n", "Second %2$s."))
+        self.assertIsNone(batch.split_at_sentence("A single sentence without a safe split"))
+
+    def test_context_exhaustion_without_split_fails_only_cell(self):
+        item = {"id": "roots_ui_short", "english": "Hello", "formatted": True}
+        task = {"id": item["id"], "locale": "fr", "source_sha256": batch.source_hash(item), "sensitive": False}
+        with patch.object(batch, "translate", side_effect=batch.ContextExhausted("Context size has been exceeded.")):
+            result = batch.translate_cell(item, task)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("no safe sentence split", result["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

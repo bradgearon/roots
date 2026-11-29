@@ -33,26 +33,37 @@ The native /completion endpoint uses n_predict=-1 (EOS or stop delimiters,
 no fixed output cap) and prompt caching. Context remains finite.
 The result is one portable file. Ctrl+C and rerun to resume.
 
-### Faster batch server (optional)
+### Faster batch server (recommended)
 
-The runner detects slots through /props or /slots. It never restarts or
-upgrades your server. To increase actual GPU parallelism, stop your existing
-Roots host normally, then in its launch terminal:
+Stop the existing Roots host normally and use:
+
+```cmd
+launch-translation-batch.cmd
+```
+
+The launcher uses the same pinned model and four isolated inference slots,
+each with 8192 context tokens (32768 total). The normal launch keeps its
+existing settings. Auto-slot mode may otherwise share an 8192-token KV
+pool across four slots. Batch mode explicitly disables unified KV storage
+and context shifting. Override the defaults in the launch terminal if your
+GPU has enough memory:
 
 ```cmd
 set ROOTS_PLAMO_PARALLEL=8
 set ROOTS_PLAMO_CONTEXT_PER_SLOT=8192
-launch.cmd
+launch-translation-batch.cmd
 ```
 
-Run `translate-android-ui.cmd` in another terminal. This starts the same
-pinned model with 8 continuous-batching slots and 65,536 total context tokens,
-targeting 8,192 per slot. KV-cache memory grows with context and slots.
-If VRAM is tight, start with 4 slots. No environment variables are required
-for ordinary launch. Externally managed servers must be configured separately.
-Use `--workers 4` to reserve some slots for other users, or `--timeout 1800`
-for slow responses. The old JSONL file is compatible and is not regenerated;
-already accepted cells are skipped and failed cells are retried.
+Run `translate-android-ui.cmd` in another terminal. The runner detects slots
+through /props or /slots and keeps one language request per slot. Output is
+not capped (n_predict=-1), but context is finite. A genuine context overflow,
+including HTTP 500, triggers a retry at a complete-sentence or line boundary.
+All fragments must pass validation, and the combined result is marked for
+review. A string without a safe split is recorded as failed, not truncated.
+The next run can retry failures; unrelated errors still stop the batch.
+KV-cache memory increases with slot count and context. Use `--workers 2`
+to reserve slots for other users, or `--timeout 1800` for slow responses.
+The JSONL checkpoint is unchanged.
 
 For a quick trial or replacement of only one section:
 
