@@ -54,7 +54,7 @@ try
         // the model port during provisioning. Check again before spawning.
         RuntimePort.EnsureAvailable(8081);
         var start = new ProcessStartInfo(exe) { WorkingDirectory = dir };
-        foreach (var arg in new[] { "-m", model, "--host", "127.0.0.1", "--port", "8081", "--parallel", "4", "--cont-batching", "--jinja", "--no-prefill-assistant", "--alias", PLaMoReadiness.ModelAlias, "-ngl", supervisor.SelectedBackend == "cpu" ? "0" : "99" })
+        foreach (var arg in new[] { "-m", model, "--host", "127.0.0.1", "--port", "8081", "--ctx-size", "8192", "--parallel", "4", "--cont-batching", "--jinja", "--no-prefill-assistant", "--alias", PLaMoReadiness.ModelAlias, "-ngl", supervisor.SelectedBackend == "cpu" ? "0" : "99" })
             start.ArgumentList.Add(arg);
         start.Environment[AiRuntimeRoot.EnvironmentVariable] = aiRoot;
         Console.WriteLine($"Starting PLaMo: {exe}");
