@@ -63,8 +63,30 @@ try
         // the model port during provisioning. Check again before spawning.
         RuntimePort.EnsureAvailable(8081);
         var start = new ProcessStartInfo(exe) { WorkingDirectory = dir };
-        foreach (var arg in new[] { "-m", model, "--host", "127.0.0.1", "--port", "8081", "--ctx-size", "8192", "--jinja", "--no-prefill-assistant", "--alias", PLaMoReadiness.ModelAlias, "-ngl", supervisor.SelectedBackend == "cpu" ? "0" : "99" })
+        // Batch localization can opt into additional slots without changing
+        // the ordinary pinned translation launch or sharing context too thinly.
+        string? parallelSetting = Environment.GetEnvironmentVariable("ROOTS_PLAMO_PARALLEL");
+        int parallel = 0;
+        int contextPerSlot = 8192;
+        string? contextSetting = Environment.GetEnvironmentVariable("ROOTS_PLAMO_CONTEXT_PER_SLOT");
+        if (!string.IsNullOrWhiteSpace(parallelSetting) &&
+            (!int.TryParse(parallelSetting, out parallel) || parallel < 1 || parallel > 64))
+            throw new ArgumentException("ROOTS_PLAMO_PARALLEL must be between 1 and 64.");
+        if (!string.IsNullOrWhiteSpace(contextSetting) &&
+            (!int.TryParse(contextSetting, out contextPerSlot) || contextPerSlot < 1024 || contextPerSlot > 131072))
+            throw new ArgumentException("ROOTS_PLAMO_CONTEXT_PER_SLOT must be between 1024 and 131072.");
+        if (parallel == 0 && !string.IsNullOrWhiteSpace(contextSetting))
+            throw new ArgumentException("Set ROOTS_PLAMO_PARALLEL when specifying per-slot context.");
+        int totalContext = parallel == 0 ? 8192 : checked(parallel * contextPerSlot);
+        foreach (var arg in new[] { "-m", model, "--host", "127.0.0.1", "--port", "8081", "--ctx-size", totalContext.ToString(System.Globalization.CultureInfo.InvariantCulture), "--jinja", "--no-prefill-assistant", "--alias", PLaMoReadiness.ModelAlias, "-ngl", supervisor.SelectedBackend == "cpu" ? "0" : "99" })
             start.ArgumentList.Add(arg);
+        if (parallel > 0)
+        {
+            start.ArgumentList.Add("--parallel");
+            start.ArgumentList.Add(parallel.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add("--cont-batching");
+            Console.WriteLine($"PLaMo batch mode: {parallel} slots, {contextPerSlot} context per slot ({totalContext} total).");
+        }
         start.Environment[AiRuntimeRoot.EnvironmentVariable] = aiRoot;
         Console.WriteLine($"Starting PLaMo: {exe}");
         Console.WriteLine($"PLaMo model: {model}");

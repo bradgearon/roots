@@ -94,6 +94,36 @@ class RoundTrip(unittest.TestCase):
         catalog, _, _ = batch.load_current()
         self.assertEqual(next(x for x in catalog["items"] if x["id"] == "roots_ui_message")["stale_locales"], ["fr"])
 
+    def test_parallel_completion_preserves_ids(self):
+        import threading
+        catalog, resources = self.export()
+        _, _, tasks, _ = batch.read_job(self.job)
+        item = next(x for x in catalog["items"] if x["id"] == "roots_ui_message")
+        task = tasks[(item["id"], "fr")]
+        second = dict(task, locale="de")
+        barrier = threading.Barrier(2, timeout=2)
+        def fake_translate(source, locale):
+            barrier.wait()
+            return {"fr": "Bonjour %1$s", "de": "Hallo %1$s"}[locale]
+        with patch.object(batch, "translate", fake_translate):
+            accepted, failed, code = batch.process_pending(self.job, [(item, task), (item, second)], 2)
+        self.assertEqual((accepted, failed, code), (2, 0, 0))
+        rows = [json.loads(line) for line in self.job.read_text(encoding="utf-8").splitlines()]
+        results = {r["locale"]: r["text"] for r in rows if r["type"] == "result"}
+        self.assertEqual(results, {"fr": "Bonjour %1$s", "de": "Hallo %1$s"})
+
+    def test_no_generation_limit(self):
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = '{"content":"Bonjour %1$s","stop_type":"eos","truncated":false}'
+        with patch.object(batch.OPENER, "open", return_value=response) as request:
+            self.assertEqual(batch.translate("Hello %1$s", "fr"), "Bonjour %1$s")
+        payload = json.loads(request.call_args.args[0].data)
+        self.assertEqual(payload["n_predict"], -1)
+        self.assertNotIn("max_tokens", payload)
+        self.assertTrue(payload["cache_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,10 +25,34 @@ translate-android-ui.cmd
 
 This creates and incrementally fills
 `localization/android/translations.jsonl`. All 42 non-English locales are
-considered, one key at a time, skipping existing structurally valid current
+considered in catalog-row order, skipping existing structurally valid current
 translations. English is the source. Each cell is a separate PLaMo target
-request: the translation model is not prompted to invent a 43-language JSON
-response. The result is one portable file. Ctrl+C and rerun to resume.
+request, submitted concurrently up to the running llama-server's slot count.
+Slots are continuously refilled; one slow language does not block other slots.
+The native /completion endpoint uses n_predict=-1 (EOS or stop delimiters,
+no fixed output cap) and prompt caching. Context remains finite.
+The result is one portable file. Ctrl+C and rerun to resume.
+
+### Faster batch server (optional)
+
+The runner detects slots through /props or /slots. It never restarts or
+upgrades your server. To increase actual GPU parallelism, stop your existing
+Roots host normally, then in its launch terminal:
+
+```cmd
+set ROOTS_PLAMO_PARALLEL=8
+set ROOTS_PLAMO_CONTEXT_PER_SLOT=8192
+launch.cmd
+```
+
+Run `translate-android-ui.cmd` in another terminal. This starts the same
+pinned model with 8 continuous-batching slots and 65,536 total context tokens,
+targeting 8,192 per slot. KV-cache memory grows with context and slots.
+If VRAM is tight, start with 4 slots. No environment variables are required
+for ordinary launch. Externally managed servers must be configured separately.
+Use `--workers 4` to reserve some slots for other users, or `--timeout 1800`
+for slow responses. The old JSONL file is compatible and is not regenerated;
+already accepted cells are skipped and failed cells are retried.
 
 For a quick trial or replacement of only one section:
 
