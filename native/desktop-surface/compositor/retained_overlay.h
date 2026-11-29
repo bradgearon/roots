@@ -45,6 +45,8 @@ public:
     void publish(OverlayScene scene);
     void translate(uint64_t id,std::wstring text);
     void original(uint64_t id);
+    // Content-addressed result: safe even when no element is currently visible.
+    void remember(std::wstring source,std::wstring replacement);
     void clear();
 private:
     struct Impl;

@@ -174,16 +174,19 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     }
     private async Task<bool> DeliverAsync(SurfaceTextPacket request,(byte Kind,string Text) result,CancellationToken ct){
         if(!Live(request))return false;
-        if(result.Kind==SurfaceWire.Translated){
-            string text="T\t"+request.Element.ToString(CultureInfo.InvariantCulture)+"\t"+
-                Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text));
-            await native.SendAsync(text,ct);
-        }else if(result.Kind==SurfaceWire.Original){
-            await native.SendAsync("O\t"+request.Element.ToString(CultureInfo.InvariantCulture),ct);
-        }
+        if(result.Kind is not (SurfaceWire.Translated or SurfaceWire.Original))return false;
+        // Send the result by content, not element ID. The renderer caches
+        // it even if this specific element disappears between here and stdin.
+        // All current/future matching elements bind locally to their own
+        // verified geometry and style.
+        string command="C\t"+Convert.ToHexString(Encoding.UTF8.GetBytes(request.Text))+"\t"+
+            (result.Kind==SurfaceWire.Translated?Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text)):"");
+        await native.SendAsync(command,ct);
         lock(gate){
-            if(scene.TryGetValue(request.Element,out var current)&&SameText(current,request))completed[request.Element]=result.Kind;
-            retryAt.Remove(request.Element);
+            foreach(var current in scene.Values.Where(p=>SameText(p,request))){
+                completed[current.Element]=result.Kind;
+                retryAt.Remove(current.Element);
+            }
         }
         return true;
     }

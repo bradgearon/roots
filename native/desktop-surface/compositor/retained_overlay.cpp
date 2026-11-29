@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 #include "retained_overlay.h"
+#include "translation_content_cache.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d2d1_1.h>
@@ -347,6 +348,8 @@ struct RetainedOverlay::Impl {
     OverlayScene scene;
     std::unordered_map<uint64_t,std::wstring> translations;
     std::unordered_set<uint64_t> originals;
+    roots::surface::TranslationContentCache content;
+    uint64_t cacheRebinds=0;
     uint64_t revision=1, observation=0;
     Clock::time_point refreshed{};
     bool stopping=false,software=false,probe=false,recordable=false;
@@ -360,6 +363,27 @@ struct RetainedOverlay::Impl {
         if(wake)SetEvent(wake);
         if(render.joinable())render.join();
         if(wake)CloseHandle(wake);
+    }
+    // Caller holds mutex. Only bind content to presently admitted elements.
+    // A cache entry cannot create geometry, revive an invalid track, or paint
+    // over unrelated text. A new element gets its current style and bounds.
+    bool bindResult(OverlayElement const& e,std::wstring const& value){
+        if(value.empty()){
+            bool changed=translations.erase(e.id)!=0;
+            return originals.insert(e.id).second||changed;
+        }
+        auto it=translations.find(e.id);
+        bool changed=it==translations.end()||it->second!=value;
+        originals.erase(e.id);
+        if(changed)translations[e.id]=value;
+        return changed;
+    }
+    void rememberLocked(std::wstring const& source,std::wstring const& replacement){
+        content.put(source,replacement);
+        bool changed=false;
+        for(auto const& e:scene.elements)if(e.original==source)
+            changed=bindResult(e,replacement)||changed;
+        if(changed){++revision;if(wake)SetEvent(wake);}
     }
     void run(){
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -406,6 +430,10 @@ struct RetainedOverlay::Impl {
                 <<"; probe "<<(d.probe?1:0)<<"; alpha "<<(d.alpha?1:0)<<"; committed "<<frames
                 <<"; visible "<<(IsWindowVisible(window)?1:0);
             if(d.error)line<<"; error "<<d.error;
+            {
+                std::lock_guard lock(mutex);
+                line<<"; text cache "<<content.size()<<"; cache rebinds "<<cacheRebinds;
+            }
             std::cerr<<line.str()<<'\n';
         };
         while(true){
@@ -488,11 +516,23 @@ void RetainedOverlay::publish(OverlayScene next){
         if(next.elements[i].id!=impl->scene.elements[i].id||!next.elements[i].same(impl->scene.elements[i])){same=false;break;}
     ++impl->observation;impl->refreshed=Clock::now();
     if(!same){
-        for(auto it=impl->translations.begin();it!=impl->translations.end();){
-            if(std::none_of(next.elements.begin(),next.elements.end(),[&](auto const& e){return e.id==it->first;}))
-                it=impl->translations.erase(it);else ++it;
+        // Keep an ID binding only when its exact source text still agrees.
+        // Content remains cached even when the corresponding ID disappears.
+        std::unordered_map<uint64_t,std::wstring const*> oldSources,newSources;
+        for(auto const& e:impl->scene.elements)oldSources.emplace(e.id,&e.original);
+        for(auto const& e:next.elements)newSources.emplace(e.id,&e.original);
+        auto sameBinding=[&](uint64_t id){
+            auto old=oldSources.find(id),now=newSources.find(id);
+            return old!=oldSources.end()&&now!=newSources.end()&&*old->second==*now->second;
+        };
+        std::erase_if(impl->translations,[&](auto const& item){return !sameBinding(item.first);});
+        std::erase_if(impl->originals,[&](uint64_t id){return !sameBinding(id);});
+        for(auto const& e:next.elements){
+            // Hash lookup is independent of ID, appearance and position.
+            if(auto value=impl->content.find(e.original)){
+                if(impl->bindResult(e,*value))++impl->cacheRebinds;
+            }
         }
-        std::erase_if(impl->originals,[&](uint64_t id){return std::none_of(next.elements.begin(),next.elements.end(),[&](auto const& e){return e.id==id;});});
         impl->scene=std::move(next);++impl->revision;
     }
     if(impl->wake)SetEvent(impl->wake);
@@ -500,16 +540,18 @@ void RetainedOverlay::publish(OverlayScene next){
 void RetainedOverlay::translate(uint64_t id,std::wstring text){
     if(text.empty()||text.size()>8192||text.find(L'\0')!=std::wstring::npos)return;
     std::lock_guard lock(impl->mutex);
-    if(std::none_of(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;}))return;
-    auto it=impl->translations.find(id);
-    if(it!=impl->translations.end()&&it->second==text)return;
-    impl->originals.erase(id);impl->translations[id]=std::move(text);++impl->revision;
-    if(impl->wake)SetEvent(impl->wake);
+    auto e=std::find_if(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;});
+    if(e!=impl->scene.elements.end())impl->rememberLocked(e->original,text);
 }
 void RetainedOverlay::original(uint64_t id){
     std::lock_guard lock(impl->mutex);
-    if(std::none_of(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;}))return;
-    if(impl->translations.contains(id))return;
-    if(impl->originals.insert(id).second){++impl->revision;if(impl->wake)SetEvent(impl->wake);}
+    auto e=std::find_if(impl->scene.elements.begin(),impl->scene.elements.end(),[&](auto const& e){return e.id==id;});
+    if(e!=impl->scene.elements.end()&&!impl->translations.contains(id))impl->rememberLocked(e->original,L"");
+}
+void RetainedOverlay::remember(std::wstring source,std::wstring replacement){
+    if(source.empty()||source.size()>8192||replacement.size()>8192||
+       source.find(L'\0')!=std::wstring::npos||replacement.find(L'\0')!=std::wstring::npos)return;
+    std::lock_guard lock(impl->mutex);
+    impl->rememberLocked(source,replacement);
 }
 void RetainedOverlay::clear(){publish({});}

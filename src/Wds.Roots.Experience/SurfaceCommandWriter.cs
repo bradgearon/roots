@@ -7,7 +7,8 @@ internal sealed class SurfaceCommandWriter(StreamWriter writer)
 
     public async Task SendAsync(string line,CancellationToken ct)
     {
-        if(line.Contains('\r')||line.Contains('\n')||line.Length>16500)
+        int limit=line.StartsWith("C\t",StringComparison.Ordinal)?32771:16500;
+        if(line.Contains('\r')||line.Contains('\n')||line.Length>limit)
             throw new ArgumentException("Invalid Surface command.");
         await gate.WaitAsync(ct);
         try{
