@@ -474,6 +474,23 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
             if(validEpoch(value)){experience->set(std::move(value));PostThreadMessageW(ownerThread,Tick,0,0);}
             continue;
         }
+        // Content result: original and translated UTF-8 hex. Empty second
+        // field means keep the original. Both fields are independently bounded.
+        // Never attach a delayed reply to a different text just because an ID
+        // was reused while the request was running.
+        if(overlay&&line.starts_with("C\t")){
+            if(line.size()<=32771){
+                auto sep=line.find('\t',2);
+                if(sep!=std::string::npos&&sep<=16386){
+                    auto source=unhex(line.substr(2,sep-2));
+                    auto encoded=line.substr(sep+1);
+                    auto replacement=unhex(encoded);
+                    if(!source.empty()&&(encoded.empty()||!replacement.empty()))
+                        overlay->remember(std::move(source),std::move(replacement));
+                }
+            }
+            continue;
+        }
         if(overlay&&line.starts_with("O\t")&&line.size()<=24){
             try{size_t used=0;auto id=std::stoull(line.substr(2),&used);if(id&&used==line.size()-2)overlay->original(id);}catch(...){}
             continue;
