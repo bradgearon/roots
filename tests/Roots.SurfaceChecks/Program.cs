@@ -1,6 +1,11 @@
 using System.Buffers.Binary;
 using Wds.Roots.Api.Surface;
 
+if(args is ["--socket-probe"]){
+    Environment.ExitCode=await SurfaceSocketProbe.RunAsync();
+    return;
+}
+
 static void Check(bool ok,string message){if(!ok)throw new Exception(message);}
 static byte[] Stereo(int frames,short left,short right){
     byte[] b=new byte[frames*4];
