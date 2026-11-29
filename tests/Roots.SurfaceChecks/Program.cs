@@ -30,6 +30,15 @@ Reject(()=>SurfaceWire.EncodeText(small with{Width=0}));
 var same=small with{Kind=SurfaceWire.Original,Text=""};
 Check(SurfaceWire.DecodeText(SurfaceWire.EncodeText(same))==same,"Original/no paint reply failed");
 
+var scored=SurfaceScoredWire.Decode(SurfaceScoredWire.Encode(small,"ja"));
+Check(scored.Packet==small&&scored.Source=="ja","Scored binary request");
+Check(SurfaceScoredWire.TryCancel(SurfaceScoredWire.Cancel(17),out var cancelled)&&cancelled==17,"Cancel correlation");
+var promises=new SurfaceReplyPromises();
+var first=promises.Register(17);var second=promises.Register(18);
+Check(promises.Complete(same with{Element=18})&&!first.IsCompleted&&second.IsCompleted,"Out of order completion");
+Check(promises.Complete(same)&&first.IsCompleted&&promises.Count==0,"Independent promise completion");
+var dropped=promises.Register(19);promises.Remove(19);
+Check(dropped.IsCanceled&&!promises.Complete(same with{Element=19}),"Late reply cannot resolve cancelled promise");
 var silence=Audio(SurfaceWire.Silence,1,2,1,960);
 byte[] packet=SurfaceWire.EncodeAudio(silence);
 Check(packet.Length==36&&SurfaceWire.DecodeAudio(packet).Frames==960,"Silence must be compact");

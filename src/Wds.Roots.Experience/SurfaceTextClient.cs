@@ -1,27 +1,22 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 using System.Globalization;
-using System.Net.Http.Json;
 using System.Text;
 using Wds.Roots.Api.LanguageDetection;
 using Wds.Roots.Api.Surface;
-using Wds.Roots.Api.Translation;
 
 internal sealed class SurfaceTextClient : IAsyncDisposable
 {
     private const int ParallelTranslations=4;
     private readonly object gate=new();
-    private readonly SemaphoreSlim classifySignal=new(0,1),translateSignal=new(0,ParallelTranslations);
+    private readonly SemaphoreSlim classifySignal=new(0,1),translateSignal=new(0,ParallelTranslations),deliverySignal=new(0,1);
     private readonly CancellationTokenSource stop;
     private readonly SurfaceCommandWriter native;
-    private readonly string target,tokenPath;
-    private readonly HttpClient http=new(new SocketsHttpHandler{
-        UseProxy=false,AllowAutoRedirect=false,MaxConnectionsPerServer=ParallelTranslations
-    }){BaseAddress=new Uri("http://127.0.0.1:8224/"),Timeout=Timeout.InfiniteTimeSpan};
-    private readonly Task classifier;
+    private readonly string target;
+    private readonly SurfaceTranslationSocket socket;
+    private readonly Task classifier,delivery;
     private readonly Task[] workers;
     private record Classification(bool Original,string? Source,double Priority);
-    private record Work(SurfaceTextPacket Request,Classification Language,CancellationTokenSource Deadline,
-                        (byte Kind,string Text)? Cached);
+    private record Work(SurfaceTextPacket Request,Classification Language,CancellationTokenSource Deadline);
     private readonly Dictionary<ulong,Work> active=new();
     private readonly HashSet<string> activeTexts=new(StringComparer.Ordinal);
     private readonly Dictionary<string,Classification> labels=new(StringComparer.Ordinal);
@@ -38,9 +33,10 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct)
     {
         if(!SurfaceWire.LanguageValid(target))throw new ArgumentException("Invalid target language.");
-        this.native=native;this.target=target;this.tokenPath=tokenPath;
+        this.native=native;this.target=target;
         stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        classifier=Task.Run(ClassifyAsync);
+        socket=new SurfaceTranslationSocket(tokenPath,stop.Token);
+        classifier=Task.Run(ClassifyAsync);delivery=Task.Run(DeliveryAsync);
         workers=Enumerable.Range(0,ParallelTranslations).Select(_=>Task.Run(TranslateAsync)).ToArray();
     }
     public bool Consume(string line)
@@ -73,7 +69,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                     completed.Remove(id);
                 foreach(var id in retryAt.Keys.Where(id=>!scene.ContainsKey(id)).ToArray())retryAt.Remove(id);
             }
-            WakeClassification();WakeTranslations();return true;
+            WakeClassification();WakeTranslations();WakeDelivery();return true;
         }
         if(incoming==null||line.Length>18000||incoming.Count>=256)throw new InvalidDataException("Invalid scene item.");
         var p=line.Split('\t');
@@ -93,6 +89,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private static bool Cjk(string s)=>s.Any(c=>c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
     private void WakeClassification(){try{classifySignal.Release();}catch(SemaphoreFullException){}}
     private void WakeTranslations(){for(int i=0;i<ParallelTranslations;++i)try{translateSignal.Release();}catch(SemaphoreFullException){break;}}
+    private void WakeDelivery(){try{deliverySignal.Release();}catch(SemaphoreFullException){}}
     private void Remember(string text,(byte Kind,string Text) result){
         if(cache.TryAdd(text,result))cacheOrder.Enqueue(text);else cache[text]=result;
         while(cache.Count>2048&&cacheOrder.Count>0)cache.Remove(cacheOrder.Dequeue());
@@ -143,33 +140,28 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 }
                 // A high-score result is immediately visible to every
                 // translation worker; scoring the rest never waits on PLaMo.
-                WakeTranslations();
+                WakeTranslations();WakeDelivery();
                 Report();
             }
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
     }
     private Work? Reserve(out bool waiting){
         lock(gate){
-            waiting=false;long now=Environment.TickCount64;
-            var candidates=scene.Values.Where(p=>!completed.ContainsKey(p.Element)&&!active.ContainsKey(p.Element)).ToArray();
+            long now=Environment.TickCount64;
+            var candidates=scene.Values.Where(p=>!completed.ContainsKey(p.Element)&&!cache.ContainsKey(p.Text)&&
+                !active.ContainsKey(p.Element)&&!activeTexts.Contains(p.Text)).ToArray();
             waiting=candidates.Length>0;
-            bool unscored=candidates.Any(p=>!cache.ContainsKey(p.Text)&&!labels.ContainsKey(p.Text));
-            foreach(var p in candidates
-                .Where(p=>cache.ContainsKey(p.Text)||labels.ContainsKey(p.Text))
-                .OrderByDescending(p=>cache.ContainsKey(p.Text)?3:labels[p.Text].Priority)
-                .ThenBy(p=>p.Y).ThenBy(p=>p.X).ThenBy(p=>p.Element)){
+            bool unscored=candidates.Any(p=>!labels.ContainsKey(p.Text));
+            foreach(var p in candidates.Where(p=>labels.ContainsKey(p.Text))
+                .OrderByDescending(p=>labels[p.Text].Priority).ThenBy(p=>p.Y).ThenBy(p=>p.X).ThenBy(p=>p.Element)){
                 if(retryAt.TryGetValue(p.Element,out long until)&&until>now)continue;
-                bool cached=cache.TryGetValue(p.Text,out var result);
-                var label=labels.TryGetValue(p.Text,out var scored)?scored:new Classification(false,null,0);
-                if(!cached&&label.Original){result=(SurfaceWire.Original,"");cached=true;}
-                // Give the lightweight scoring lane time to identify better
-                // requests before dispatching uncertain ones.
-                if(!cached&&(activeTexts.Contains(p.Text)||(unscored&&label.Priority<.7)))continue;
+                var label=labels[p.Text];
+                if(label.Original){Remember(p.Text,(SurfaceWire.Original,""));WakeDelivery();continue;}
+                if(unscored&&label.Priority<.7)continue;
                 var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(45));
-                Work work=new(p,label,deadline,cached?result:null);
-                active[p.Element]=work;if(!cached)activeTexts.Add(p.Text);
-                return work;
+                Work work=new(p,label,deadline);
+                active[p.Element]=work;activeTexts.Add(p.Text);return work;
             }
             return null;
         }
@@ -177,8 +169,8 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private bool Live(SurfaceTextPacket request){
         lock(gate)return scene.TryGetValue(request.Element,out var current)&&SameText(current,request)&&!completed.ContainsKey(request.Element);
     }
-    private async Task DeliverAsync(SurfaceTextPacket request,(byte Kind,string Text) result,CancellationToken ct){
-        if(!Live(request))return;
+    private async Task<bool> DeliverAsync(SurfaceTextPacket request,(byte Kind,string Text) result,CancellationToken ct){
+        if(!Live(request))return false;
         if(result.Kind==SurfaceWire.Translated){
             string text="T\t"+request.Element.ToString(CultureInfo.InvariantCulture)+"\t"+
                 Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text));
@@ -190,6 +182,26 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             if(scene.TryGetValue(request.Element,out var current)&&SameText(current,request))completed[request.Element]=result.Kind;
             retryAt.Remove(request.Element);
         }
+        return true;
+    }
+    // Cached results fan out to all currently matching elements without
+    // consuming any of the four active network/inference workers.
+    private async Task DeliveryAsync(){
+        var ct=stop.Token;
+        try{
+            while(!ct.IsCancellationRequested){
+                SurfaceTextPacket? p;
+                (byte Kind,string Text) result=default;
+                lock(gate){
+                    p=scene.Values.FirstOrDefault(x=>!completed.ContainsKey(x.Element)&&cache.ContainsKey(x.Text));
+                    if(p!=null)result=cache[p.Text];
+                }
+                if(p==null){await deliverySignal.WaitAsync(ct);continue;}
+                if(await DeliverAsync(p,result,ct))
+                    lock(gate){if(result.Kind==SurfaceWire.Translated)++translated;else ++unchanged;}
+            }
+        }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
+        catch(IOException ex){Console.Error.WriteLine("Surface: delivery stopped: "+ex.GetType().Name);stop.Cancel();}
     }
     private void Report(){
         long now=Environment.TickCount64;
@@ -211,54 +223,33 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 }
                 var p=work.Request;
                 try{
-                    if(!Live(p))continue;
-                    var local=work.Deadline.Token;
-                    var result=work.Cached;
-                    if(result==null){
-                        // Reuse the existing authenticated loopback HTTP
-                        // endpoint with the locally scored source language.
-                        // The host no longer has to score each item serially.
-                        string secret=(await File.ReadAllTextAsync(tokenPath,local)).Trim();
-                        if(secret.Length!=64||!secret.All(Uri.IsHexDigit))throw new InvalidDataException("Invalid local token.");
-                        using var message=new HttpRequestMessage(HttpMethod.Post,"api/translation/v1/translate"){
-                            Content=JsonContent.Create(new TranslationRequest{
-                                Text=p.Text,SourceLang=work.Language.Source,TargetLang=target,MaxTokens=512
-                            })
-                        };
-                        message.Headers.Add("X-SixStars-Token",secret);
-                        lock(gate)++requests;
-                        using var response=await http.SendAsync(message,HttpCompletionOption.ResponseHeadersRead,local);
-                        response.EnsureSuccessStatusCode();
-                        var value=await response.Content.ReadFromJsonAsync<TranslationResponse>(cancellationToken:local);
-                        if(value==null||string.IsNullOrWhiteSpace(value.Translation))throw new InvalidDataException("Empty translation.");
-                        string translatedText=value.Translation.Trim();
-                        result=string.Equals(translatedText,p.Text,StringComparison.Ordinal)?(SurfaceWire.Original,""):(SurfaceWire.Translated,translatedText);
-                        _=SurfaceWire.EncodeText(p with {Kind=result.Value.Kind,Text=result.Value.Text});
-                        lock(gate)Remember(p.Text,result.Value);
+                    lock(gate)++requests;
+                    var response=await socket.RequestAsync(p,work.Language.Source,work.Deadline.Token);
+                    if(response.Kind==SurfaceWire.Retry)throw new IOException("Translation retry requested.");
+                    lock(gate){
+                        Remember(p.Text,(response.Kind,response.Text));
+                        if(!scene.Values.Any(current=>SameText(current,p)))++stale;
                     }
-                    if(Live(p)){
-                        await DeliverAsync(p,result.Value,local);
-                        lock(gate){if(result.Value.Kind==SurfaceWire.Translated)++translated;else ++unchanged;}
-                    }else lock(gate)++stale;
+                    WakeDelivery();
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                  catch(Exception){
                     lock(gate){
-                        if(scene.TryGetValue(p.Element,out var current)&&SameText(current,p)&&!completed.ContainsKey(p.Element)){
-                            ++retries;retryAt[p.Element]=Environment.TickCount64+1500;
+                        var matching=scene.Values.Where(current=>SameText(current,p)&&!completed.ContainsKey(current.Element)).ToArray();
+                        if(matching.Length>0){
+                            ++retries;
+                            foreach(var item in matching)retryAt[item.Element]=Environment.TickCount64+1500;
                         }else ++stale;
                     }
                 }finally{
-                    lock(gate){
-                        active.Remove(p.Element);if(work.Cached==null)activeTexts.Remove(p.Text);
-                    }
+                    lock(gate){active.Remove(p.Element);activeTexts.Remove(p.Text);}
                     work.Deadline.Dispose();WakeTranslations();Report();
                 }
             }
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
     }
     public async ValueTask DisposeAsync(){
-        stop.Cancel();WakeClassification();WakeTranslations();
-        try{await Task.WhenAll(workers.Append(classifier));}catch(OperationCanceledException){}
-        http.Dispose();classifySignal.Dispose();translateSignal.Dispose();stop.Dispose();
+        stop.Cancel();WakeClassification();WakeTranslations();WakeDelivery();
+        try{await Task.WhenAll(workers.Append(classifier).Append(delivery));}catch(OperationCanceledException){}
+        finally{await socket.DisposeAsync();classifySignal.Dispose();translateSignal.Dispose();deliverySignal.Dispose();stop.Dispose();}
     }
 }
