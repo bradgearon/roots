@@ -368,13 +368,12 @@ The optional green ROOTS OVERLAY OK marker is independent of translation and
 tests the actual click-through surface. Remove `--overlay-probe` for normal
 use. If needed, repeat with `--software-overlay` to compare WARP.
 
-For recordable detector boxes and the live status panel, use
-`launch-surface.cmd --capture --translate en --debug`. For translations
-without debug boxes, use `--record-overlay`. These explicit modes allow
-full-display screenshots and recording of Roots' separate overlay window;
-normal translation remains capture-excluded. Keep the source application
-foreground and use display capture instead of window-only capture. Roots
-still creates no media files and honors all source-window protection checks.
+Normal live translations and debug overlays are always recordable in
+full-display capture. No additional option is required. Keep the source
+application foreground and use display capture rather than game-only
+swap-chain capture, which may omit a separate overlay window. Roots still
+creates no media files and honors all source-window protection checks.
+The old `--record-overlay` flag is accepted for launch compatibility only.
 The overlay restores topmost position without activating itself, uses an
 8-second maximum scene freshness lease, and still hides promptly on foreground
 or geometry invalidation. Stable translated elements survive minor position,

@@ -508,7 +508,7 @@ static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr
 }
 int wmain(int argc,wchar_t** argv) {
     std::set<std::wstring> excluded;
-    bool present=false,softwareOverlay=false,overlayProbe=false,overlayDebug=false,recordOverlay=false;
+    bool present=false,softwareOverlay=false,overlayProbe=false,overlayDebug=false;
     std::string initialExperience="-";
 #ifdef ROOTS_SURFACE_OCR
     bool useOcr=true;
@@ -525,7 +525,7 @@ int wmain(int argc,wchar_t** argv) {
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
         else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}
         else if(a==L"--overlay-debug"||a==L"--debug"){present=true;overlayDebug=true;}
-        else if(a==L"--record-overlay"){present=true;recordOverlay=true;}
+        else if(a==L"--record-overlay")present=true; // legacy flag; overlay is always recordable
         else if(a==L"--ocr")useOcr=true;
         else if(a==L"--no-ocr")useOcr=false;
         else if(a==L"--exclude" && i+1<argc){
@@ -573,7 +573,7 @@ int wmain(int argc,wchar_t** argv) {
     // One pipe carries serialized storage-policy and translation-result
     // commands. EOF still stops the owned native process.
     std::shared_ptr<RetainedOverlay> overlay;
-    if(present)overlay=std::make_shared<RetainedOverlay>(softwareOverlay,overlayProbe,overlayDebug||recordOverlay);
+    if(present)overlay=std::make_shared<RetainedOverlay>(softwareOverlay,overlayProbe);
     auto experience=std::make_shared<ExperienceEpoch>(initialExperience);
     std::thread([overlay,experience]{readControl(overlay,experience);}).detach();
     std::vector<OverlayElement> lastElements;
