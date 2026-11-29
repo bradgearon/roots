@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <cstddef>
@@ -16,6 +17,18 @@ inline bool cjkLetter(wchar_t c){
     return (c>=0x3041&&c<=0x3096)||(c>=0x30a1&&c<=0x30fa)||
         (c>=0x3400&&c<=0x9fff)||(c>=0xac00&&c<=0xd7af)||
         (c>=0xff66&&c<=0xff9d)||c==0x3005||c==0x3006;
+}
+// Tesseract may insert spaces between adjacent CJK glyphs on one pass
+// and omit them on the next. Keep an identical content key for that text;
+// preserve word separators in Latin and other alphabetic text.
+inline std::wstring canonicalOcrText(std::wstring_view text){
+    std::wstring out;bool space=false;
+    for(wchar_t c:text){
+        if(c==L' '||c==L'\t'||c==L'\r'||c==L'\n'||c==0x3000){space=!out.empty();continue;}
+        if(space&&!(cjkLetter(out.back())&&cjkLetter(c)))out+=L' ';
+        space=false;out+=c;
+    }
+    return out;
 }
 inline bool otherLetter(wchar_t c){
     return (c>=L'A'&&c<=L'Z')||(c>=L'a'&&c<=L'z')||
@@ -45,7 +58,7 @@ inline TextEvidence textEvidence(std::wstring_view text){
 // punctuation-only or likely decorative OCR fragments to translation.
 inline bool plausibleOcr(std::wstring_view text,float confidence,int w,int h,float detectorScore=0.f){
     auto e=textEvidence(text);
-    if(w<3||h<5||w>8192||h>(detectorScore>=.65f?512:256)||e.letters+e.digits==0)return false;
+    if(w<3||h<5||w>8192||h>(detectorScore>=.65f?1024:256)||e.letters+e.digits==0)return false;
     if(e.symbols>e.letters+e.digits||e.longestRepeat>=7)return false;
     if(confidence>=0){
         const float minimum=e.cjk?(e.letters==1?55.f:42.f):

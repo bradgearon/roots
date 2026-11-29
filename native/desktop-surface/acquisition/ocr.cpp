@@ -334,7 +334,7 @@ struct RecognitionEngine {
     }
     void mergeLine(std::vector<SurfaceText>& output,SurfaceText row,bool detail,
                    std::vector<RECT> const& masks){
-        row.optical=true;
+        row.optical=true;row.text=roots::surface::canonicalOcrText(row.text);
         if(!accept(row)){++filtered;return;}
         if(std::any_of(masks.begin(),masks.end(),[&](const RECT& m){return overlaps(m,row.bounds);}))return;
         for(auto& prior:output){
@@ -715,6 +715,7 @@ struct OcrLane::Impl {
     TrackClock::time_point lastTrackingReport{};
     uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
     uint64_t recognizedRows=0,admittedRows=0,unmatchedRows=0,staleFrameCount=0,recaptures=0;
+    uint64_t cropAttempts=0,cropEmpty=0,cropWeak=0,cropCredible=0;
     uint64_t settledChecks=0,deadlineChecks=0,recoveryChecks=0;
 
     void invalidateDynamic() noexcept {
@@ -767,23 +768,60 @@ struct OcrLane::Impl {
             }
             return ok;
         };
-        bool ok=run(crop,w>=h*1.5?7:11,rows);
         auto credible=[](auto const& row){return roots::surface::translationCandidate(row.text,row.confidence,true,row.detectorScore);};
-        if(std::any_of(rows.begin(),rows.end(),credible))return true;
-        // Retry weak title/logo crops with adaptive global thresholding.
+        auto merit=[&](std::vector<SurfaceText> const& result){
+            double value=0;
+            for(auto const& row:result){
+                if(!credible(row))continue;
+                auto e=roots::surface::textEvidence(row.text);
+                value+=std::min<unsigned>(e.letters,24)*(1.+std::max(0.f,row.confidence)/100.)
+                    +std::min<unsigned>(e.cjk,24)*.5;
+            }
+            return value;
+        };
+        const bool largeTitle=score>=.60f&&h>=64;
+        const int mode=w>=h*1.5?7:11;
+        // A bright title on animated scenery often needs the opposite
+        // polarity from the average border. Try isolated light ink first
+        // on large detector boxes; never assume the border is uniform.
+        bool ok=false;
+        if(!largeTitle){
+            ok=run(crop,mode,rows);
+            if(std::any_of(rows.begin(),rows.end(),credible))return true;
+        }
         if(!currentJob(job))return ok;
         double total=0;for(int i=0;i<256;++i)total+=double(i)*histogram[i];
         unsigned n=unsigned(cw*ch),lo=0;double sum=0,best=-1;int threshold=128;
         for(int i=0;i<255;++i){lo+=histogram[i];sum+=double(i)*histogram[i];if(!lo||lo==n)continue;
             double d=sum/lo-(total-sum)/(n-lo),variance=double(lo)*(n-lo)*d*d;
             if(variance>best){best=variance;threshold=i;}}
-        std::vector<uint8_t> binary(size_t(ww)*hh,255);
-        for(int y=0;y<ch;++y)for(int x=0;x<cw;++x){auto at=size_t(y+border)*ww+x+border;
-            binary[at]=crop[at]<=(invert?255-threshold:threshold)?0:255;}
-        std::vector<SurfaceText> second;
-        bool secondOk=run(binary,w>=h*1.5?7:11,second);
-        if(std::any_of(second.begin(),second.end(),credible)||rows.empty())rows=std::move(second);
-        return ok||secondOk;
+        auto thresholdPass=[&](bool light,int cut,int segmentation){
+            if(!currentJob(job))return;
+            std::vector<uint8_t> binary(size_t(ww)*hh,255);
+            for(int y=0;y<ch;++y)for(int x=0;x<cw;++x){
+                auto at=size_t(y+border)*ww+x+border;
+                int original=invert?255-crop[at]:crop[at];
+                binary[at]=(light?original>=cut:original<=cut)?0:255;
+            }
+            std::vector<SurfaceText> found;
+            ok=run(binary,segmentation,found)||ok;
+            if(merit(found)>merit(rows)||(rows.empty()&&!found.empty()))rows=std::move(found);
+        };
+        // Isolate the cream/white strokes of title logos against scenery.
+        // Use both polarities for weak crops, not just the border's polarity.
+        unsigned p=0;int upper=255;
+        for(int i=255;i>=0;--i){p+=histogram[i];if(p>=n/4){upper=i;break;}}
+        if(largeTitle){
+            thresholdPass(true,std::clamp(std::max(threshold+12,upper-12),120,248),mode);
+            if(currentJob(job)){
+                std::vector<SurfaceText> raw;ok=run(crop,mode,raw)||ok;
+                if(merit(raw)>merit(rows)||(rows.empty()&&!raw.empty()))rows=std::move(raw);
+            }
+        }
+        if(merit(rows)==0)thresholdPass(invert,threshold,mode);
+        if(merit(rows)==0)thresholdPass(!invert,threshold,mode);
+        if(merit(rows)==0&&largeTitle)thresholdPass(true,std::clamp(std::max(threshold+12,upper-12),120,248),13);
+        return ok;
     }
     void publishCrop(Job const& job,std::vector<SurfaceText> const& rows){
         if(rows.empty()||GetForegroundWindow()!=job.source)return;
@@ -839,6 +877,13 @@ struct OcrLane::Impl {
                     std::lock_guard lock(workerGate);
                     activeCrops.erase(std::remove_if(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return t.id==task.id;}),activeCrops.end());
                     if(job.epoch==captureEpoch){
+                        if(!task.full){
+                            ++cropAttempts;
+                            const bool usable=std::any_of(rows.begin(),rows.end(),[](auto const& row){
+                                return roots::surface::translationCandidate(row.text,row.confidence,true,row.detectorScore);
+                            });
+                            if(rows.empty())++cropEmpty;else if(!usable)++cropWeak;else ++cropCredible;
+                        }
                         cropStatsLocked(job.epoch);
                         debugJob(job,[&](DebugSnapshot& d){if(d.result==job.serial&&!task.full)++d.crops;});
                     }
@@ -1023,7 +1068,7 @@ struct OcrLane::Impl {
             }
         }else for(auto& t:tracks)if(t.visible)t.lastVerified=now;
         tracks.erase(std::remove_if(tracks.begin(),tracks.end(),[&](auto const& t){
-            return !t.visible&&now-t.lastVerified>std::chrono::milliseconds(800);
+            return !t.visible&&now-t.lastVerified>std::chrono::seconds(5);
         }),tracks.end());
         std::deque<Discovery> results;
         {std::lock_guard lock(workerGate);results.swap(completed);}
@@ -1045,22 +1090,45 @@ struct OcrLane::Impl {
             }
             if(!match){++unmatchedRows;continue;}
             item.row.bounds=*match;
+            // Revive an existing identity after a momentary shape miss,
+            // but only when new OCR has independently confirmed its content
+            // and current geometry. Hidden tracks never paint stale pixels.
+            auto same=std::find_if(tracks.begin(),tracks.end(),[&](auto const& t){
+                return t.row.text==item.row.text&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=.65;
+            });
             auto prior=std::find_if(tracks.begin(),tracks.end(),[&](auto const& t){
                 return t.visible&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=0.75;
             });
+            if(same!=tracks.end()&&(prior==tracks.end()||prior==same)){
+                auto id=same->row.trackingId;
+                bool moved=!EqualRect(&same->row.bounds,&*match);
+                if(moved)++moves;
+                changed|=moved||!same->visible;
+                item.row.confidence=std::max(same->row.confidence,item.row.confidence);
+                item.row.detectorScore=std::max(same->row.detectorScore,item.row.detectorScore);
+                same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
+                same->visible=true;same->lastVerified=now;
+                auto const& p=*dynamicPixels;
+                same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
+                continue;
+            }
             if(prior!=tracks.end()){
-                if(prior->row.text==item.row.text){
-                    prior->row.retained=false;prior->row.confidence=std::max(prior->row.confidence,item.row.confidence);
-                    prior->row.detectorScore=std::max(prior->row.detectorScore,item.row.detectorScore);
-                    // Re-anchor to the actual current frame, not the worker's
-                    // earlier appearance. This accommodates gradual restyling.
-                    auto const& p=*dynamicPixels;
-                    prior->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(prior->row.bounds));
-                    continue;
-                }
                 // Keep already verified text unless the new OCR reading has
                 // materially stronger evidence. A changed reading gets a new ID.
+                // Don't replace a usable Japanese line with an icon,
+                // numeric counter or a weaker contradictory OCR reading.
+                if(roots::surface::translationCandidate(prior->row.text,prior->row.confidence,true,prior->row.detectorScore)&&
+                   !roots::surface::translationCandidate(item.row.text,item.row.confidence,true,item.row.detectorScore))continue;
                 if(result->hash!=dynamicHash&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
+                if(same!=tracks.end()){
+                    auto id=same->row.trackingId;
+                    if(prior!=same)prior->visible=false;
+                    same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
+                    same->visible=true;same->lastVerified=now;
+                    auto const& p=*dynamicPixels;
+                    same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
+                    changed=true;continue;
+                }
                 tracks.erase(prior);
             }
             if(tracks.size()>=512)continue;
@@ -1218,6 +1286,7 @@ struct OcrLane::Impl {
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
                 <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
                 <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"\n";
+            {std::lock_guard lock(workerGate);std::cerr<<"Surface: OCR crop outcomes "<<cropAttempts<<"; empty "<<cropEmpty<<"; weak "<<cropWeak<<"; credible "<<cropCredible<<"\n";}
         }
         return true;
     }

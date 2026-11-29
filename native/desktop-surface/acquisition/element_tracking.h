@@ -37,14 +37,16 @@ inline int shapeSample(const uint8_t* data,int stride,PixelRect r,int x,int y){
 inline TrackingPattern makePattern(const uint8_t* data,int w,int h,int stride,PixelRect r){
     TrackingPattern p;
     if(!data||stride<w||!inside(r,w,h)||r.right-r.left<3||r.bottom-r.top<5||
-        uint64_t(r.right-r.left)*(r.bottom-r.top)>262144)return p;
+        uint64_t(r.right-r.left)*(r.bottom-r.top)>2097152)return p;
     p.width=r.right-r.left;p.height=r.bottom-r.top;
     // Contrast pairs are a cheap prefilter for moving candidates, not exact
     // pixel checks. Uniform background and foreground brightness shifts pass.
     for(int iy=0;iy<3;++iy)for(int ix=0;ix<4;++ix){
         int l=p.width*ix/4,t=p.height*iy/3,rr=p.width*(ix+1)/4,b=p.height*(iy+1)/3;
         int lo=255,hi=0;TrackingPattern::Anchor a{};
-        for(int y=t;y<b;++y)for(int x=l;x<rr;++x){
+        // Bound anchor extraction even for very large title lettering.
+        int sx=std::max(1,(rr-l)/64),sy=std::max(1,(b-t)/64);
+        for(int y=t;y<b;y+=sy)for(int x=l;x<rr;x+=sx){
             int v=data[size_t(r.top+y)*stride+r.left+x];
             if(v<=lo){lo=v;a.lx=x;a.ly=y;}
             if(v>=hi){hi=v;a.hx=x;a.hy=y;}
