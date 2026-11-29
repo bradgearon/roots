@@ -16,6 +16,12 @@ struct TrackingPattern {
     std::array<Anchor,12> anchors{};
     unsigned anchorCount{};
     std::array<uint8_t,columns*rows> cells{};
+    // Complementary glyph-ink descriptors, relative to the local
+    // background, for the dark-to-light selection transition only.
+    struct Ink {
+        std::array<uint8_t,columns*rows> dark{},light{};
+        bool valid=false;
+    } ink;
     double sum{},variance{};
     bool valid=false;
 };
@@ -23,7 +29,7 @@ inline bool inside(PixelRect r,int w,int h){
     return r.left>=0&&r.top>=0&&r.right<=w&&r.bottom<=h&&r.right>r.left&&r.bottom>r.top;
 }
 inline PixelRect shift(PixelRect r,int x,int y){return {r.left+x,r.top+y,r.right+x,r.bottom+y};}
-inline int shapeSample(const uint8_t* data,int stride,PixelRect r,int x,int y){
+inline int shapeSample(const uint8_t* data,int stride,PixelRect r,int x,int y,uint8_t* samples=nullptr){
     const int l=r.left+(r.right-r.left)*x/TrackingPattern::columns;
     const int t=r.top+(r.bottom-r.top)*y/TrackingPattern::rows;
     const int rr=std::max(l+1,r.left+(r.right-r.left)*(x+1)/TrackingPattern::columns);
@@ -31,8 +37,45 @@ inline int shapeSample(const uint8_t* data,int stride,PixelRect r,int x,int y){
     // Four corner/inner samples approximate a small cell without walking a full patch.
     const int x0=l+(rr-l-1)/4,x1=rr-1-(rr-l-1)/4;
     const int y0=t+(b-t-1)/4,y1=b-1-(b-t-1)/4;
-    return (int(data[size_t(y0)*stride+x0])+data[size_t(y0)*stride+x1]+
-        data[size_t(y1)*stride+x0]+data[size_t(y1)*stride+x1]+2)/4;
+    const uint8_t a=data[size_t(y0)*stride+x0],b0=data[size_t(y0)*stride+x1],
+        c=data[size_t(y1)*stride+x0],d=data[size_t(y1)*stride+x1];
+    if(samples){samples[0]=a;samples[1]=b0;samples[2]=c;samples[3]=d;}
+    return (int(a)+b0+c+d+2)/4;
+}
+using GlyphSamples=std::array<uint8_t,TrackingPattern::columns*TrackingPattern::rows*4>;
+inline TrackingPattern::Ink describeInk(GlyphSamples const& raw){
+    // Estimate a coherent local background from perimeter samples. This
+    // distinguishes white glyph interiors from their darker outline on a
+    // cyan selection bar. No full-resolution pixel scan is needed.
+    std::array<unsigned,32> count{},sum{};
+    unsigned edge=0;
+    for(int y=0;y<TrackingPattern::rows;++y)for(int x=0;x<TrackingPattern::columns;++x){
+        if(y!=0&&y!=TrackingPattern::rows-1&&x!=0&&x!=TrackingPattern::columns-1)continue;
+        size_t at=size_t(y*TrackingPattern::columns+x)*4;
+        for(unsigned i=0;i<4;++i){unsigned v=raw[at+i];++count[v/8];sum[v/8]+=v;++edge;}
+    }
+    auto bin=std::max_element(count.begin(),count.end())-count.begin();
+    TrackingPattern::Ink ink;
+    if(!edge||count[bin]*5<edge)return ink; // require a coherent background
+    const int background=int(sum[bin]/count[bin]);
+    for(size_t i=0;i<ink.dark.size();++i){
+        int dark=0,light=0;
+        for(unsigned j=0;j<4;++j){
+            int delta=int(raw[i*4+j])-background;
+            dark+=std::max(0,-delta-8);light+=std::max(0,delta-8);
+        }
+        ink.dark[i]=uint8_t((dark+2)/4);ink.light[i]=uint8_t((light+2)/4);
+    }
+    ink.valid=true;return ink;
+}
+template<size_t N>
+inline double inkCorrelation(std::array<uint8_t,N> const& a,std::array<uint8_t,N> const& b){
+    double sa=0,sb=0,aa=0,bb=0,ab=0;
+    for(size_t i=0;i<N;++i){double x=a[i],y=b[i];sa+=x;sb+=y;aa+=x*x;bb+=y*y;ab+=x*y;}
+    const double va=aa-sa*sa/N,vb=bb-sb*sb/N;
+    // Do not match blank or nearly uniform polarity masks.
+    if(va<N*16.0||vb<N*16.0)return -1;
+    return std::clamp((ab-sa*sb/N)/std::sqrt(va*vb),-1.,1.);
 }
 inline TrackingPattern makePattern(const uint8_t* data,int w,int h,int stride,PixelRect r){
     TrackingPattern p;
@@ -53,11 +96,13 @@ inline TrackingPattern makePattern(const uint8_t* data,int w,int h,int stride,Pi
         }
         if(hi-lo>=22){a.contrast=hi-lo;p.anchors[p.anchorCount++]=a;}
     }
-    double square=0;
+    double square=0;GlyphSamples samples{};
     for(int y=0;y<TrackingPattern::rows;++y)for(int x=0;x<TrackingPattern::columns;++x){
-        int v=shapeSample(data,stride,r,x,y);
-        p.cells[size_t(y)*TrackingPattern::columns+x]=uint8_t(v);p.sum+=v;square+=v*v;
+        const size_t at=size_t(y)*TrackingPattern::columns+x;
+        int v=shapeSample(data,stride,r,x,y,samples.data()+at*4);
+        p.cells[at]=uint8_t(v);p.sum+=v;square+=v*v;
     }
+    p.ink=describeInk(samples);
     p.variance=square-p.sum*p.sum/p.cells.size();
     p.valid=p.anchorCount>=1&&p.variance>=p.cells.size()*25.0;
     return p;
@@ -65,14 +110,16 @@ inline TrackingPattern makePattern(const uint8_t* data,int w,int h,int stride,Pi
 inline double shapeScore(const TrackingPattern& p,const uint8_t* data,int w,int h,int stride,PixelRect r,
                          bool search=false){
     if(!p.valid||!data||stride<w||!inside(r,w,h)||r.right-r.left!=p.width||r.bottom-r.top!=p.height)return -1;
-    if(search&&p.anchorCount>=4){
-        unsigned good=0;
+    unsigned same=0,inverted=0;
+    const bool useAnchors=search&&p.anchorCount>=4;
+    if(useAnchors){
         for(unsigned i=0;i<p.anchorCount;++i){
             auto const& a=p.anchors[i];
             int d=int(data[size_t(r.top+a.hy)*stride+r.left+a.hx])-data[size_t(r.top+a.ly)*stride+r.left+a.lx];
-            if(d>=std::max(7,a.contrast/6))++good;
+            const int threshold=std::max(7,a.contrast/6);
+            if(d>=threshold)++same;else if(d<=-threshold)++inverted;
         }
-        if(good*2<p.anchorCount)return -1;
+        if(same*2<p.anchorCount&&inverted*2<p.anchorCount)return -1;
     }
     double sum=0,square=0,cross=0;
     for(int y=0;y<TrackingPattern::rows;++y)for(int x=0;x<TrackingPattern::columns;++x){
@@ -81,7 +128,23 @@ inline double shapeScore(const TrackingPattern& p,const uint8_t* data,int w,int 
     }
     const double n=double(p.cells.size()),variance=square-sum*sum/n;
     if(variance<n*16.0)return -1;
-    return (cross-p.sum*sum/n)/std::sqrt(p.variance*variance);
+    const double signedScore=std::clamp((cross-p.sum*sum/n)/std::sqrt(p.variance*variance),-1.,1.);
+    if(signedScore>=0)return !useAnchors||same*2>=p.anchorCount?signedScore:-1;
+    // Existing positive matching and all caller thresholds remain unchanged.
+    // Only a strongly inverted pattern can enter the opposite-ink comparison.
+    if(signedScore>-.60||(useAnchors&&inverted*2<p.anchorCount))return -1;
+    double score=-signedScore;
+    if(score<.95&&p.ink.valid){
+        GlyphSamples samples{};
+        for(int y=0;y<TrackingPattern::rows;++y)for(int x=0;x<TrackingPattern::columns;++x)
+            shapeSample(data,stride,r,x,y,samples.data()+size_t(y*TrackingPattern::columns+x)*4);
+        const auto ink=describeInk(samples);
+        if(ink.valid){
+            score=std::max(score,inkCorrelation(p.ink.dark,ink.light));
+            score=std::max(score,inkCorrelation(p.ink.light,ink.dark));
+        }
+    }
+    return score;
 }
 inline bool matches(const TrackingPattern& p,const uint8_t* data,int w,int h,int stride,PixelRect r){
     return shapeScore(p,data,w,h,stride,r)>=0.84;

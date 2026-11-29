@@ -66,7 +66,7 @@ struct Layout {
     uint16_t font16{};
     LONG width{},height{};
     ComPtr<IDWriteTextLayout> layout;
-    float offsetX{},offsetY{};
+    float offsetX{},offsetY{},inkWidth{},inkHeight{};
 };
 class Graphics {
     ComPtr<ID3D11Device> device;
@@ -146,6 +146,7 @@ class Graphics {
             if(inkW<=w+0.5f&&inkH<=h+0.5f){
                 entry.offsetX=over.left+std::min(1.f,std::max(0.f,(w-inkW)/2.f));
                 entry.offsetY=over.top+std::max(0.f,(h-inkH)/2.f);
+                entry.inkWidth=inkW;entry.inkHeight=inkH;
                 entry.layout=result;return &entry;
             }
             const float ratio=std::min(float(w)/inkW,float(h)/inkH);
@@ -285,18 +286,40 @@ public:
         for(auto const& e:scene.elements){
             auto found=translations.find(e.id);if(found==translations.end()||found->second.empty())continue;
             ++report.translated;
-            auto* text=layout(e,found->second);if(!text){++report.layoutRejected;continue;}
             RECT clip{};if(!IntersectRect(&clip,&e.bounds,&r)||!EqualRect(&clip,&e.bounds)){++report.geometryRejected;continue;}
-            D2D1_RECT_F box=D2D1::RectF(float(e.bounds.left-r.left),float(e.bounds.top-r.top),
-                float(e.bounds.right-r.left),float(e.bounds.bottom-r.top));
+            // The translucent backing denotes a failed uniform-background
+            // sample. For a large logo/title, preserve the original artwork:
+            // fit a small readable caption inside the verified region instead
+            // of obscuring the entire region with a colored rectangle.
+            const bool titleCaption=(e.background>>24)!=255&&e.bounds.bottom-e.bounds.top>=64;
+            OverlayElement presentation=e;
+            if(titleCaption){
+                const LONG height=std::clamp<LONG>((e.bounds.bottom-e.bounds.top)/4,22,48);
+                presentation.bounds.top=e.bounds.bottom-height;
+                presentation.layoutRight=e.bounds.right;
+                presentation.font16=std::min<uint16_t>(e.font16,static_cast<uint16_t>(32*16));
+                presentation.foreground=0xfff9f5e9u;
+                presentation.background=0xb0182028u;
+            }
+            auto* text=layout(presentation,found->second);if(!text){++report.layoutRejected;continue;}
+            D2D1_RECT_F box=D2D1::RectF(float(presentation.bounds.left-r.left),float(presentation.bounds.top-r.top),
+                float(presentation.bounds.right-r.left),float(presentation.bounds.bottom-r.top));
             ComPtr<ID2D1SolidColorBrush> fg,bg;
-            if(FAILED(canvas->CreateSolidColorBrush(rgba(e.foreground),&fg))||
-                FAILED(canvas->CreateSolidColorBrush(rgba(e.background),&bg)))continue;
+            if(FAILED(canvas->CreateSolidColorBrush(rgba(presentation.foreground),&fg))||
+                FAILED(canvas->CreateSolidColorBrush(rgba(presentation.background),&bg)))continue;
             D2D1_RECT_F layoutBox=box;
-            layoutBox.right=float(std::min(r.right,std::max(e.bounds.right,e.layoutRight))-r.left);
+            layoutBox.right=float(std::min(r.right,std::max(presentation.bounds.right,presentation.layoutRight))-r.left);
             canvas->PushAxisAlignedClip(layoutBox,D2D1_ANTIALIAS_MODE_ALIASED);
-            canvas->FillRectangle(box,bg.Get());
-            canvas->DrawTextLayout(D2D1::Point2F(box.left+text->offsetX,box.top+text->offsetY),
+            float shift=0;
+            if(titleCaption){
+                const float center=std::max(0.f,(box.right-box.left-text->inkWidth)/2.f);
+                shift=center-std::min(1.f,center);
+                const float pad=4.f;
+                const auto back=D2D1::RectF(std::max(box.left,box.left+center-pad),box.top,
+                    std::min(box.right,box.left+center+text->inkWidth+pad),box.bottom);
+                canvas->FillRoundedRectangle(D2D1::RoundedRect(back,3.f,3.f),bg.Get());
+            }else canvas->FillRectangle(box,bg.Get());
+            canvas->DrawTextLayout(D2D1::Point2F(box.left+text->offsetX+shift,box.top+text->offsetY),
                 text->layout.Get(),fg.Get(),D2D1_DRAW_TEXT_OPTIONS_NONE);
             canvas->PopAxisAlignedClip();++report.drawn;
             if(scene.debug)painted.insert(e.id);
