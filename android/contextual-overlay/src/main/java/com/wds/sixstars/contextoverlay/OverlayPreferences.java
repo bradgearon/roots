@@ -114,10 +114,22 @@ public final class OverlayPreferences {
     public void setShowTranslationActivity(boolean value) { prefs.edit().putBoolean("show_translation_activity",value).apply(); }
     public boolean autoPreview() { return prefs.getBoolean(AUTO_PREVIEW, false); }
     public void setAutoPreview(boolean value) { prefs.edit().putBoolean(AUTO_PREVIEW, value).apply(); }
-    public String targetLanguage() { return prefs.getString(TARGET, "en"); }
+    public String targetLanguageSetting() {
+        String saved = prefs.getString(TARGET, TranslationLanguages.FOLLOW_SYSTEM);
+        return TranslationLanguages.isTargetSetting(saved) ? saved : TranslationLanguages.FOLLOW_SYSTEM;
+    }
+    public String systemTargetLanguage() {
+        android.os.LocaleList locales = prefsContext.getResources().getConfiguration().getLocales();
+        String[] tags = new String[locales.size()];
+        for (int i = 0; i < tags.length; i++) tags[i] = locales.get(i).toLanguageTag();
+        return TranslationLanguages.systemTarget(tags);
+    }
+    public String targetLanguage() {
+        String setting = targetLanguageSetting();
+        return TranslationLanguages.FOLLOW_SYSTEM.equals(setting) ? systemTargetLanguage() : setting;
+    }
     public void setTargetLanguage(String language) {
-        if (!"en".equals(language) && !"es".equals(language) && !"fr".equals(language)
-                && !"de".equals(language) && !"ja".equals(language)) {
+        if (!TranslationLanguages.isTargetSetting(language)) {
             throw new IllegalArgumentException("Unsupported target language");
         }
         prefs.edit().putString(TARGET, language).apply();
