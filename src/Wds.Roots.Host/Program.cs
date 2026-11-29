@@ -76,7 +76,12 @@ try
             start.ArgumentList.Add("--parallel");
             start.ArgumentList.Add(parallel.ToString(System.Globalization.CultureInfo.InvariantCulture));
             start.ArgumentList.Add("--cont-batching");
-            Console.WriteLine($"PLaMo batch mode: {parallel} slots, {contextPerSlot} context per slot ({totalContext} total).");
+            // b11960 auto-slot mode uses a shared KV pool. In batch mode give
+            // each slot a separate reservation so one long request cannot
+            // consume the context needed by other translations.
+            start.ArgumentList.Add("--no-kv-unified");
+            start.ArgumentList.Add("--no-context-shift");
+            Console.WriteLine($"PLaMo batch mode: {parallel} isolated slots, {contextPerSlot} context per slot ({totalContext} total).");
         }
         start.Environment[AiRuntimeRoot.EnvironmentVariable] = aiRoot;
         Console.WriteLine($"Starting PLaMo: {exe}");

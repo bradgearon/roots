@@ -292,6 +292,21 @@ def server_capacity():
     return None, None
 
 
+class ContextExhausted(ValueError):
+    """The server could not fit this prompt and its complete translation."""
+
+
+def is_context_error(message):
+    return bool(re.search(r"context size (?:has been |was )?exceeded|"
+                          r"exceed(?:s|ed)? (?:the )?(?:maximum )?context|"
+                          r"context (?:length|window) (?:exceeded|too small)|"
+                          r"prompt (?:is )?too (?:large|long).*context|"
+                          r"not enough (?:space|room).*context|"
+                          r"failed to find free space in the KV cache|"
+                          r"failed to find a memory slot|"
+                          r"context/generation boundary", message, re.I))
+
+
 def translate(source, locale):
     target = MODEL_CODES.get(locale, locale)
     if "<|plamo:" in source:
@@ -302,14 +317,29 @@ def translate(source, locale):
     # Native llama.cpp endpoint: -1 means generate until EOS/stop,
     # not a hard-coded 2048-token OpenAI completion budget.
     data = {"prompt": prompt, "n_predict": -1, "temperature": 0,
-            "cache_prompt": True, "stream": False,
+            "cache_prompt": True, "stream": False, "ignore_eos": False,
             "stop": ["<|plamo:tag|>", "<|plamo:bos|>"]}
     request = Request(ENDPOINT, data=json.dumps(data).encode("utf-8"),
                       headers={"Content-Type": "application/json"})
-    with OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
-        result = json.load(response)
+    try:
+        with OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        # A shared KV-cache overflow can be HTTP 500, not just HTTP 400.
+        # Do not treat unrelated server failures as translation failures.
+        detail = error.read(8192).decode("utf-8", errors="replace")
+        if is_context_error(detail):
+            raise ContextExhausted(detail) from error
+        if error.code in (400, 413, 422):
+            raise ValueError(f"HTTP {error.code}: {detail}") from error
+        raise
+    if "error" in result:
+        detail = str(result["error"])
+        if is_context_error(detail):
+            raise ContextExhausted(detail)
+        raise ValueError(detail)
     if result.get("truncated") or result.get("stop_type") == "limit" or result.get("stopped_limit"):
-        raise ValueError("Model reached its context/generation boundary; use more context per slot")
+        raise ContextExhausted("Model reached its context/generation boundary")
     return result["content"].strip(" \t\r\n")
 
 
@@ -333,6 +363,71 @@ def masked_translate(item, locale):
     return output
 
 
+def split_at_sentence(source):
+    """Find the nearest complete-sentence or line boundary to the midpoint.
+
+    Never cut arbitrary characters, an Android format argument, URL, or
+    command. Return the original separator so multiline contracts survive.
+    """
+    spans = [m.span() for m in PROTECTED.finditer(source)]
+    spans.extend(m.span() for m in audit.TOKEN.finditer(source))
+    boundaries = []
+    for match in re.finditer(r"[ \t]*\r?\n[ \t\r\n]*|(?<=[.!?])[ \t]+", source):
+        left = source[:match.start()]
+        right = source[match.end():]
+        if not left.strip() or not right.strip():
+            continue
+        if any(a < match.start() < b or a < match.end() < b for a, b in spans):
+            continue
+        if "\n" not in match.group() and re.search(r"\b(?:e\.g\.|i\.e\.|Mr\.|Mrs\.|Dr\.|vs\.|rev\.|etc\.)$", left, re.I):
+            continue
+        boundaries.append(match)
+    if not boundaries:
+        return None
+    match = min(boundaries, key=lambda m: abs((m.start() + m.end()) / 2 - len(source) / 2))
+    return source[:match.start()], match.group(), source[match.end():]
+
+
+def complete_translation(item, locale, depth=0):
+    """First try the complete string; only split on real context exhaustion.
+
+    Keep n_predict=-1 on every request. A split is a draft translation of
+    every source sentence, not a truncation or summary. Mark it for review.
+    """
+    source = item["english"]
+    try:
+        translated = translate(source, locale)
+        issue = validate(item, translated)
+        if issue:
+            try:
+                translated = masked_translate(item, locale)
+                issue = validate(item, translated)
+            except ContextExhausted:
+                raise
+            except ValueError as error:
+                issue = str(error)
+        if issue == "line breaks changed":
+            translated = ("\n" if source.startswith("\n") else "") + translated.strip("\n") + ("\n" if source.endswith("\n") else "")
+            issue = validate(item, translated)
+        if issue:
+            raise ValueError(issue)
+        return translated, False
+    except ContextExhausted:
+        parts = split_at_sentence(source) if depth < 4 else None
+        if not parts:
+            raise ContextExhausted("Context exhausted and no safe sentence split remains; increase per-slot context")
+        left, separator, right = parts
+        # Each fragment has its own complete prompt and unlimited output.
+        # Validate each before assembling the original stable-ID result.
+        a, _ = complete_translation(dict(item, english=left), locale, depth + 1)
+        b, _ = complete_translation(dict(item, english=right), locale, depth + 1)
+        translated = a + separator + b
+        issue = validate(item, translated)
+        if issue:
+            raise ValueError("Segmented translation: " + issue)
+        return translated, True
+
+
 def translate_cell(item, task):
     ident, locale = task["id"], task["locale"]
     source = item["english"]
@@ -342,28 +437,11 @@ def translate_cell(item, task):
         row.update(status="fixed", text=source)
         return row
     try:
-        translated = translate(source, locale)
-        issue = validate(item, translated)
-        if issue:
-            try:
-                translated = masked_translate(item, locale)
-                issue = validate(item, translated)
-            except ValueError as error:
-                issue = str(error)
-        if issue == "line breaks changed":
-            translated = ("\n" if source.startswith("\n") else "") + translated.strip("\n") + ("\n" if source.endswith("\n") else "")
-            issue = validate(item, translated)
-        if issue:
-            row["error"] = issue
-        else:
-            review = task["sensitive"] or source.casefold().strip() == translated.casefold().strip()
-            row.update(status="review" if review else "draft", text=translated)
-    except HTTPError as error:
-        if error.code not in (400, 413, 422):
-            raise
-        # A particular request may not fit the context; continue other cells.
-        detail = error.read(2048).decode("utf-8", errors="replace")
-        row["error"] = f"HTTP {error.code}: {detail}"
+        translated, segmented = complete_translation(item, locale)
+        review = segmented or task["sensitive"] or source.casefold().strip() == translated.casefold().strip()
+        row.update(status="review" if review else "draft", text=translated)
+        if segmented:
+            row["segmented"] = True
     except (ValueError, KeyError, IndexError, TypeError) as error:
         row["error"] = str(error)
     return row
@@ -462,9 +540,12 @@ def run_job(path, catalog, args):
     if slots is not None and requested > slots:
         print(f"Requested {requested} workers, but the running server only has {slots} slots.")
     if workers == 1:
-        print("For faster batching, restart the host with ROOTS_PLAMO_PARALLEL=4 or 8.")
+        print("For faster batching, restart the host with launch-translation-batch.cmd.")
     if context is not None and context < 4096:
-        print("Small per-slot context may truncate long translations. Increase ROOTS_PLAMO_CONTEXT_PER_SLOT when restarting the host.")
+        print("Small slot context: use launch-translation-batch.cmd for independent 8192-token slots.")
+    elif slots is not None and slots > 1:
+        print("Use launch-translation-batch.cmd for a reserved context per slot; ordinary auto-slot launches may share the KV cache.")
+    print("Context overflow retries use complete sentences; successful split results are flagged for review.")
     print("No output token cap. Ctrl+C is safe; rerun the same command to resume.", flush=True)
     accepted, failed, error_code = process_pending(path, pending, workers)
     print(f"Accepted {accepted:,}; failed {failed:,}; source changed {stale:,}. Return {path}")
