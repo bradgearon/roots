@@ -336,15 +336,15 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             preview.setText(getString(R.string.roots_ui_translating_with_plamo));
             sample.setEnabled(false);
             long start=android.os.SystemClock.elapsedRealtime();
-            String acceleration=prefs.desktopTranslationEnabled()?"Automatic paired compute":
-                    (prefs.localVulkanEnabled()?"Vulkan requested":"CPU")+" / "+prefs.localThreads()+" threads";
+            String acceleration=prefs.desktopTranslationEnabled()?getString(R.string.roots_ui_automatic_paired_compute):
+                    getString(R.string.roots_ui_translation_threads,prefs.localVulkanEnabled()?getString(R.string.roots_ui_vulkan_requested):"CPU",prefs.localThreads());
             TranslationRuntime.provider(this).translate("Bonjour à tous!", "fr", prefs.targetLanguage(),
                 new TranslationProvider.Result(){
                 @Override public void partial(String text){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(preview,text);});}
                 @Override public void completed(String result,String error){runOnUiThread(() -> {
                     if(isDestroyed())return;
                     sample.setEnabled(true);
-                    preview.setText(getString(R.string.roots_ui_1_s_transport_2_s_3, (error == null ? "PLaMo: " + result : "Cannot translate: " + error), RootsStatusText.transport(this,TranslationRuntime.transportStatus()), acceleration, (android.os.SystemClock.elapsedRealtime()-start)));
+                    preview.setText(getString(R.string.roots_ui_1_s_transport_2_s_3, (error == null ? getString(R.string.roots_ui_translation_result,result) : getString(R.string.roots_ui_translation_failed,error)), RootsStatusText.transport(OverlayTranslationSettingsActivity.this,TranslationRuntime.transportStatus()), acceleration, (android.os.SystemClock.elapsedRealtime()-start)));
                 });}
                 });
         });
@@ -625,7 +625,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         }
         status.setText(getString(R.string.roots_ui_in_app_consent_1_s_android, getString(on ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), getString(granted ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), guidance, getString(prefs.desktopTranslationEnabled() ? R.string.roots_ui_state_on : R.string.roots_ui_state_off), getString(OverlayTranslationKeyStore.isConfigured(this) ? R.string.roots_ui_state_saved : R.string.roots_ui_state_missing), (prefs.autoPreview()
                         ? getString(R.string.roots_ui_display_automatic_short)
-                        : getString(R.string.roots_ui_display_manual_short)), prefs.bridgeUrl(), RootsStatusText.transport(this,TranslationRuntime.transportStatus())));
+                        : getString(R.string.roots_ui_display_manual_short)), prefs.bridgeUrl(), RootsStatusText.transport(OverlayTranslationSettingsActivity.this,TranslationRuntime.transportStatus())));
         if (diagnostics != null) {
             diagnostics.setText(OverlayDiagnostics.summary(this));
         }

@@ -85,28 +85,19 @@ public final class OverlayDiagnostics {
         SharedPreferences p = context.getApplicationContext()
                 .getSharedPreferences(FILE, Context.MODE_PRIVATE);
         long time = p.getLong(KEY_TIME, 0L);
-        if (time == 0L) return "No accessibility scans recorded yet.";
+        if (time == 0L) return context.getString(R.string.roots_ui_no_accessibility_scans);
         String when = DateFormat.format("HH:mm:ss", new Date(time)).toString();
-        String message = "Last service event " + when + ": " + p.getString(KEY_PHASE, "unknown");
+        String message = context.getString(R.string.roots_ui_accessibility_last_event, when, RootsStatusText.fixed(context,p.getString(KEY_PHASE, "unknown")));
         long xTime = p.getLong(KEY_X_TIME, 0L);
-        if (xTime == 0L) return message + "\nNo X scan recorded yet.";
-        message += "\nLast X scan " + DateFormat.format("HH:mm:ss", new Date(xTime))
-                + ": nodes " + p.getInt(KEY_NODES, 0)
-                + " · text " + p.getInt(KEY_TEXT, 0)
-                + " · candidates " + p.getInt(KEY_MATCHES, 0)
-                + " · badges " + p.getInt(KEY_BADGES, 0);
+        if (xTime == 0L) return message + "\n"+context.getString(R.string.roots_ui_no_x_scan);
+        message += "\n"+context.getString(R.string.roots_ui_accessibility_scan_counts, DateFormat.format("HH:mm:ss", new Date(xTime)).toString(), p.getInt(KEY_NODES,0), p.getInt(KEY_TEXT,0), p.getInt(KEY_MATCHES,0), p.getInt(KEY_BADGES,0));
         if (p.getBoolean(KEY_AUTO_MODE, false)) {
-            message += "\nAuto inline: eligible " + p.getInt(KEY_AUTO_ELIGIBLE, 0)
-                    + " · placeable " + p.getInt(KEY_AUTO_PLACEABLE, 0)
-                    + " · shown " + p.getInt(KEY_AUTO_RENDERED, 0);
-            message += "\nNames: avatars " + p.getInt(KEY_AVATAR_NODES, 0)
-                    + " · possible names " + p.getInt(KEY_AUTHOR_SAMPLES, 0)
-                    + " · matched " + p.getInt(KEY_AUTHOR_MATCHES, 0)
-                    + " · clipped " + p.getInt(KEY_CLIPPED_NAMES, 0);
+            message += "\n"+context.getString(R.string.roots_ui_accessibility_auto_counts, p.getInt(KEY_AUTO_ELIGIBLE,0), p.getInt(KEY_AUTO_PLACEABLE,0), p.getInt(KEY_AUTO_RENDERED,0));
+            message += "\n"+context.getString(R.string.roots_ui_accessibility_name_counts, p.getInt(KEY_AVATAR_NODES,0), p.getInt(KEY_AUTHOR_SAMPLES,0), p.getInt(KEY_AUTHOR_MATCHES,0), p.getInt(KEY_CLIPPED_NAMES,0));
         } else {
-            message += "\nDisplay mode at last X scan: Manual";
+            message += "\n"+context.getString(R.string.roots_ui_accessibility_manual_scan);
         }
         String error = p.getString(KEY_ERROR, "");
-        return error == null || error.isEmpty() ? message : message + "\nOverlay error: " + error;
+        return error == null || error.isEmpty() ? message : message + "\n"+context.getString(R.string.roots_ui_accessibility_overlay_error, error);
     }
 }

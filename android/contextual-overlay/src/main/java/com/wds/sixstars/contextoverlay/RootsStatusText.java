@@ -70,6 +70,17 @@ final class RootsStatusText {
             case "Local generation failed" -> c.getString(R.string.roots_ui_history_generation_failed);
             case "Off" -> c.getString(R.string.roots_ui_off);
             case "Sharing off" -> c.getString(R.string.roots_ui_sharing_off);
+            case "Outside X; overlays hidden" -> c.getString(R.string.roots_ui_scan_outside_x);
+            case "In-app consent OFF" -> c.getString(R.string.roots_ui_scan_consent_off);
+            case "X active; post detail heading found, no body text" -> c.getString(R.string.roots_ui_scan_heading_only);
+            case "X active; no eligible visible text found" -> c.getString(R.string.roots_ui_scan_no_text);
+            case "X active; post detail text found" -> c.getString(R.string.roots_ui_scan_post_detail);
+            case "X active; candidate text found" -> c.getString(R.string.roots_ui_scan_candidate);
+            case "Accessibility service stopped" -> c.getString(R.string.roots_ui_scan_service_stopped);
+            case "unknown" -> c.getString(R.string.roots_ui_unknown_status);
+            case "TLS" -> c.getString(R.string.roots_ui_tls_label);
+            case "New binding" -> c.getString(R.string.roots_ui_new_binding);
+            case "Binding refreshed" -> c.getString(R.string.roots_ui_binding_refreshed);
             default -> value;
         };
     }
@@ -86,7 +97,7 @@ final class RootsStatusText {
         Matcher m=INVENTORY.matcher(value);
         if(m.matches()&&!m.group(6).equals(m.group(8))){
             try{
-                return m.group(1)+" · "+c.getString(m.group(6).equals("received")?R.string.roots_ui_inventory_current_summary:R.string.roots_ui_inventory_current_summary_reverse,
+                return transport(c,m.group(1))+" · "+c.getString(m.group(6).equals("received")?R.string.roots_ui_inventory_current_summary:R.string.roots_ui_inventory_current_summary_reverse,
                     Long.parseLong(m.group(2)),Long.parseLong(m.group(3)),Long.parseLong(m.group(4)),Long.parseLong(m.group(5)),Long.parseLong(m.group(7)));
             }catch(NumberFormatException ignored){}
         }

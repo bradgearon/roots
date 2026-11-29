@@ -105,8 +105,8 @@ public final class MeshServingService extends Service {
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,MeshServingService.class).setAction(STOP),
             PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-            .setContentTitle("Roots Mesh").setContentText(message).setContentIntent(open)
-            .addAction(new Notification.Action.Builder(null,"Stop listening",stop).build())
+            .setContentTitle("Roots Mesh").setContentText(RootsStatusText.fixed(this,message)).setContentIntent(open)
+            .addAction(new Notification.Action.Builder(null,getString(R.string.roots_ui_listen_stop),stop).build())
             .setOngoing(true).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PRIVATE).build();
     }
     private void state(String next){
