@@ -43,7 +43,6 @@ internal static class LocalTranslationSocket
         }
 
         using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync(new WebSocketAcceptContext { KeepAliveInterval = mobile ? TimeSpan.Zero : TimeSpan.FromSeconds(20) });
-        if (mobile) Trace("mobile TLS socket authenticated");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
         // A persistent client must not hold the host open during shutdown.
         using var abortOnStop = stopping.Register(() => { try { socket.Abort(); } catch (ObjectDisposedException) { } });
@@ -170,9 +169,8 @@ internal static class LocalTranslationSocket
         ConcurrentDictionary<string, CancellationTokenSource> active,
         CancellationTokenSource requestCancellation, CancellationToken lifetime)
     {
-        var timer = System.Diagnostics.Stopwatch.StartNew();
-        // IDs are supplied by clients; never log arbitrary client-controlled strings.
-        Trace("request started operation=" + (detectOnly ? "detect" : "translate") + " chars=" + request.Text.Length);
+        // Preserve per-response elapsedMs for clients, but do not log each
+        // request's size or duration in the host console/daily log.
         try
         {
             if (detectOnly)
@@ -190,7 +188,6 @@ internal static class LocalTranslationSocket
             // The model remains loaded in the independent llama.cpp process.
             TranslationResponse answer = await translator.TranslateAsync(
                 request, requestCancellation.Token);
-            Trace("translation completed elapsed_ms=" + timer.ElapsedMilliseconds);
             if (!requestCancellation.IsCancellationRequested)
             {
                 await TrySendAsync(socket, sendGate, new

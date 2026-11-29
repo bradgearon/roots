@@ -92,6 +92,10 @@ try
             start.ArgumentList.Add("--no-context-shift");
             Console.WriteLine($"PLaMo batch mode: {parallel} isolated slots, {contextPerSlot} context per slot ({totalContext} total).");
         }
+        // Keep llama.cpp errors and warnings, but never emit routine slot
+        // timings, token-rate statistics or successful request logs.
+        start.ArgumentList.Add("--log-verbosity");
+        start.ArgumentList.Add("2");
         start.Environment[AiRuntimeRoot.EnvironmentVariable] = aiRoot;
         Console.WriteLine($"Starting PLaMo: {exe}");
         Console.WriteLine($"PLaMo model: {model}");
