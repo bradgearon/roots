@@ -88,6 +88,69 @@ internal sealed class SurfaceSockets
         finally{textSlots.Release();}
     }
 
+    // The v2 receive loop never waits for inference. Each model task
+    // replies independently, and a request ID can be cancelled separately.
+    public async Task TextParallelAsync(HttpContext context,string secret,ITranslationService translator)
+    {
+        if(!Authorize(context,secret))return;
+        if(!textSlots.Wait(0)){context.Response.StatusCode=503;return;}
+        try{
+            using var ws=await context.WebSockets.AcceptWebSocketAsync();
+            using var stop=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+            using var sendGate=new SemaphoreSlim(1,1);
+            var active=new Dictionary<ulong,CancellationTokenSource>();
+            object sync=new();
+            var jobs=new List<Task>();
+            async Task Reply(SurfaceTextPacket p){
+                await sendGate.WaitAsync(stop.Token);
+                try{await SurfaceWire.SendAsync(ws,SurfaceWire.EncodeText(p),stop.Token);}
+                finally{sendGate.Release();}
+            }
+            async Task Run(SurfaceTextPacket p,string? source,CancellationTokenSource request){
+                try{
+                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(request.Token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(40));
+                    SurfaceTextPacket reply;
+                    try{
+                        var value=await translator.TranslateAsync(new TranslationRequest {
+                            Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
+                        },deadline.Token);
+                        reply=string.Equals(value.Translation,p.Text,StringComparison.Ordinal)
+                            ?p with{Kind=SurfaceWire.Original,Text=""}:p with{Kind=SurfaceWire.Translated,Text=value.Translation};
+                        _=SurfaceWire.EncodeText(reply);
+                    }catch(OperationCanceledException) when(request.IsCancellationRequested){return;}
+                    catch(Exception){reply=p with{Kind=SurfaceWire.Retry,Text=""};}
+                    if(!request.IsCancellationRequested)await Reply(reply);
+                }catch(OperationCanceledException){}
+                catch(Exception ex){Console.Error.WriteLine("Surface parallel reply: "+ex.GetType().Name);stop.Cancel();ws.Abort();}
+                finally{lock(sync){active.Remove(p.Element);request.Dispose();}}
+            }
+            try{
+                while(!stop.IsCancellationRequested){
+                    var bytes=await SurfaceWire.ReceiveAsync(ws,stop.Token);
+                    if(bytes==null)break;
+                    if(SurfaceScoredWire.TryCancel(bytes,out ulong cancel)){
+                        lock(sync)if(active.TryGetValue(cancel,out var request))request.Cancel();
+                        continue;
+                    }
+                    var (p,source)=SurfaceScoredWire.Decode(bytes);
+                    CancellationTokenSource? next=null;
+                    lock(sync){
+                        if(active.ContainsKey(p.Element))throw new InvalidDataException("Duplicate active request ID.");
+                        if(active.Count<8){next=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);active.Add(p.Element,next);}
+                    }
+                    if(next==null){await Reply(p with{Kind=SurfaceWire.Retry,Text=""});continue;}
+                    jobs.RemoveAll(t=>t.IsCompleted);
+                    jobs.Add(Run(p,source,next));
+                }
+            }finally{
+                stop.Cancel();await Task.WhenAll(jobs);
+            }
+        }catch(OperationCanceledException){}
+        catch(Exception ex){Console.Error.WriteLine("Surface parallel lane closed: "+ex.GetType().Name);}
+        finally{textSlots.Release();}
+    }
+
     // One explicit, authenticated local provider/renderer pair. This is a
     // bounded relay, not an invented Six Stars service or a virtual sound card.
     // No audio storage, broadcasting, or waiting for a slow peer indefinitely.

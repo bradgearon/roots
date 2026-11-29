@@ -75,6 +75,8 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         var surfaceSockets=new SurfaceSockets();
         app.MapGet("/api/surface/v1/text", (HttpContext context) =>
             surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
+        app.MapGet("/api/surface/v2/text", (HttpContext context) =>
+            surfaceSockets.TextParallelAsync(context,secret,_translator));
         app.MapGet("/api/surface/v1/audio", (HttpContext context) =>
             surfaceSockets.AudioAsync(context,secret));
 

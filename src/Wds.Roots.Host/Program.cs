@@ -87,6 +87,19 @@ try
     }
 
     Console.WriteLine(external ? "PLaMo ready; model alias verified." : "PLaMo ready.");
+    // Ask the actual model server, rather than assuming client workers
+    // correspond to model slots. Older builds may omit this property.
+    try{
+        using var props=await readiness.GetAsync(PLaMoReadiness.BaseUrl+"/props",quit.Token);
+        if(props.IsSuccessStatusCode){
+            using var json=JsonDocument.Parse(await props.Content.ReadAsStringAsync(quit.Token));
+            if(json.RootElement.TryGetProperty("total_slots",out var slots))
+                Console.WriteLine("PLaMo inference slots: "+slots.GetRawText());
+            else Console.WriteLine("PLaMo inference slot count not reported by server.");
+        }
+    }catch(Exception ex) when(!quit.IsCancellationRequested){
+        Console.WriteLine("PLaMo inference slot diagnostics unavailable: "+ex.GetType().Name);
+    }
     roots = DesktopRootsHost.TryOpen(root,lan);
     gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots);
     await gateway.StartAsync(quit.Token);
