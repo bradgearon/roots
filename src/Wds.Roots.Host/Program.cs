@@ -7,16 +7,7 @@ if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args
 
 var root = Directory.GetCurrentDirectory();
 using var quit = new CancellationTokenSource();
-ConsoleCancelEventHandler cancel = (_, e) =>
-{
-    e.Cancel = true;
-    if (!quit.IsCancellationRequested)
-    {
-        Console.WriteLine("Stopping Roots…");
-        _ = quit.CancelAsync();
-    }
-};
-Console.CancelKeyPress += cancel;
+using var shutdownControl = new ConsoleShutdown(quit, "Roots host", TimeSpan.FromSeconds(22));
 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
 {
@@ -127,7 +118,21 @@ try
     }
 
     Console.WriteLine(external ? "PLaMo ready; model alias verified." : "PLaMo ready.");
+    // Ask the actual model server, rather than assuming client workers
+    // correspond to model slots. Older builds may omit this property.
+    try{
+        using var props=await readiness.GetAsync(PLaMoReadiness.BaseUrl+"/props",quit.Token);
+        if(props.IsSuccessStatusCode){
+            using var json=JsonDocument.Parse(await props.Content.ReadAsStringAsync(quit.Token));
+            if(json.RootElement.TryGetProperty("total_slots",out var slots))
+                Console.WriteLine("PLaMo inference slots: "+slots.GetRawText());
+            else Console.WriteLine("PLaMo inference slot count not reported by server.");
+        }
+    }catch(Exception ex) when(!quit.IsCancellationRequested){
+        Console.WriteLine("PLaMo inference slot diagnostics unavailable: "+ex.GetType().Name);
+    }
     roots = DesktopRootsHost.TryOpen(root,lan);
+    if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
     gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots);
     await gateway.StartAsync(quit.Token);
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
@@ -143,6 +148,7 @@ try
 catch (OperationCanceledException) when (quit.IsCancellationRequested) { }
 catch (Exception error)
 {
+    shutdownControl.BeginShutdown();
     exitCode = 1;
     Console.Error.WriteLine("Roots startup/runtime failed: " + error.Message);
     RootsDailyLog.Write("Host", "Startup/runtime failed", error);
@@ -150,6 +156,7 @@ catch (Exception error)
 }
 finally
 {
+    shutdownControl.BeginShutdown();
     try
     {
         // Close the owned model immediately, not AFTER a persistent client or
@@ -158,20 +165,31 @@ finally
         var modelStop = engine == null ? Task.CompletedTask : engine.DisposeAsync().AsTask();
         var gatewayStop = gateway == null ? Task.CompletedTask : Task.Run(async () => await gateway.DisposeAsync());
         try { await Task.WhenAll(stopping, modelStop, gatewayStop).WaitAsync(TimeSpan.FromSeconds(12)); }
-        catch (Exception e) { Console.Error.WriteLine("Roots compute shutdown: " + e.GetType().Name); }
+        catch (Exception e)
+        {
+            exitCode = 1;
+            Console.Error.WriteLine("Roots compute shutdown: " + e.GetType().Name);
+        }
         // The gateway must stop accepting Tree operations before releasing
         // the database. A host-owned receive has its own cancellation token.
         if (roots != null)
         {
-            try { await Task.Run(async () => await roots.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(8)); }
-            catch (Exception e) { Console.Error.WriteLine("Roots Tree shutdown: " + e.GetType().Name); }
+            try
+            {
+                await Task.Run(async () => await roots.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(8));
+                Console.WriteLine($"Roots host Tree handles disposed (PID {Environment.ProcessId}).");
+            }
+            catch (Exception e)
+            {
+                exitCode = 1;
+                Console.Error.WriteLine("Roots Tree shutdown: " + e.GetType().Name);
+            }
         }
     }
     finally
     {
-        Console.CancelKeyPress -= cancel;
         lease?.Dispose();
     }
-    Console.WriteLine("Roots stopped.");
+    Console.WriteLine($"Roots host exiting (PID {Environment.ProcessId}; exit code {exitCode}).");
 }
 return exitCode;

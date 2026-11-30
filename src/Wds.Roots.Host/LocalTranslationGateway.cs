@@ -78,6 +78,14 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(20)
         });
 
+        var surfaceSockets=new SurfaceSockets();
+        app.MapGet("/api/surface/v1/text", (HttpContext context) =>
+            surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
+        app.MapGet("/api/surface/v2/text", (HttpContext context) =>
+            surfaceSockets.TextParallelAsync(context,secret,_translator));
+        app.MapGet("/api/surface/v1/audio", (HttpContext context) =>
+            surfaceSockets.AudioAsync(context,secret));
+
         app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
             LocalTranslationSocket.RunAsync(context, _translator, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
 
@@ -159,6 +167,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         DesktopRootsHost.Map(app, secret, _port + 1, _roots);
         await app.StartAsync(cancellationToken);
         Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
+        Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
         Console.WriteLine("LOCAL TRANSLATION HTTP fallback http://127.0.0.1:" + (_port + 1) + "/api/translation/v1/translate");
         Console.WriteLine("LOCAL TRANSLATION token file: " + TokenPath());
         if (_lan)
