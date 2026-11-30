@@ -53,9 +53,23 @@ of clean audio, on sustained texture change (with a fresh sample budget),
 or a periodic eight-second refresh. An acoustic change alone never
 enrolls a speaker or assigns a different synthetic voice. The confirmed
 channel-to-track index stays cached between turns; a confirmed return
-can move the same track to a recycled channel. The matching thresholds
-(0.72 match, 0.45 novel, 0.08 margin) and texture threshold are initial
-tuning values, not measured accuracy guarantees.
+can move the same track to a recycled channel. The playback policy is
+greedy about existing knowledge: a weak embedding refresh keeps the
+current track, a clearly stronger competing profile changes it, and a
+repeated novel result can enroll a new track. Returning unbound channels
+are matched by best cosine similarity across the original anchor and up
+to three confirmed examples. A weaker playback assumption does not
+update the profile or collect uncertain enrollment audio. All thresholds
+are initial tuning values, not measured accuracy guarantees.
+
+The stable identifier is an anonymous GUID, not a hash of a changing
+embedding. The local Forge binding is a keyed hash of the application
+namespace and track ID, independent of sample changes or dates. The
+profile records first/last observation UTC dates and bounded examples.
+Only authorized fictional-character catalogs retain these acoustic
+profiles across launches. System-mix discovery keeps the profile index
+in memory for the current session. A generated voice-only Star has its
+own durable registry identifier; no global voiceprint lookup is added.
 
 Use existing, explicitly pinned x64 builds of the NeMo-Speech.cpp ASR SDK
 and sherpa-onnx C API SDK, with the actual model files and SHA-256 digests.
