@@ -4,26 +4,19 @@
 using namespace roots::surface;
 
 int main(){
-    // Preserve actual Japanese menu labels, including short single-glyph
-    // controls; leave numeric HUD counters available for Experience only.
-    if(!plausibleOcr(L"南の洞窟へ向かう",91,180,22)||
-       !translationCandidate(L"南の洞窟へ向かう",91,true))return 1;
-    if(!translationCandidate(L"次",92,true)||translationCandidate(L"次",48,true))return 2;
-    if(!plausibleOcr(L"2026/11/28 00:43",93,220,18)||
-       translationCandidate(L"2026/11/28 00:43",93,true))return 3;
-    if(translationCandidate(L"X",98,true)||translationCandidate(L"□□◇",98,true)||
-       plausibleOcr(L"llllllllllll",90,120,12)||translationCandidate(L"Ab",49,true))return 4;
-    if(!translationCandidate(L"Continue",90,true)||!translationCandidate(L"OK",90,false))return 5;
-    if(plausibleOcr(L"草木",20,60,20)||translationCandidate(L"草木",44,true))return 6;
-
-    // Strong neural region evidence helps low-confidence Japanese titles,
-    // but does not admit numeric-only or non-letter fragments.
-    if(!translationCandidate(L"冒険家",45,true,.85f)||translationCandidate(L"冒険家",45,true)||
-        translationCandidate(L"805 / 6414",99,true,.99f)||!plausibleOcr(L"千年物語",38,400,320,.85f))return 12;
-    // Weak detector regions must not paint OCR guesses from scenery.
-    if(translationCandidate(L"草木",60,true,.50f)||translationCandidate(L"草木",49,true,.90f)||
-       translationCandidate(L"Abcd",-1,true,.50f)||!translationCandidate(L"草木",89,true,.50f)||
-       !translationCandidate(L"エリオット",90,true,.75f)||!translationCandidate(L"次",90,true,.52f))return 14;
+    // Every nonblank reading reaches FastText; no script, letter-count,
+    // repetition, punctuation ratio or language-specific confidence gate.
+    for(auto text:{L"次",L"草木",L"千年物語",L"装備変更",L"Abcd",L"OK",L"X",
+                   L"□□◇",L"llllllllllll",L"805 / 6414",L"…？！"}){
+        if(!translationCandidate(text,25,true,.50f)||
+           !plausibleOcr(text,25,180,22,.50f))return 1;
+    }
+    if(!translationCandidate(L"冒険家",0,true,.85f)||
+       !translationCandidate(L"千年物語",-1,true,.50f))return 2;
+    if(translationCandidate(L"  \t\u3000",95,true)||
+       plausibleOcr(L" ",95,180,22)||plausibleOcr(L"草木",19,60,20)||
+       plausibleOcr(L"草木",95,2,20)||plausibleOcr(L"草木",95,60,4))return 3;
+    if(!plausibleOcr(L"千年物語",38,400,320,.50f))return 4;
     if(canonicalOcrText(L" 冒 険 家  エリオット ")!=L"冒険家エリオット"||
        canonicalOcrText(L" A  normal word ")!=L"A normal word")return 13;
     constexpr int w=96,h=32;
