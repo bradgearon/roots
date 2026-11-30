@@ -18,6 +18,15 @@ if(-not $line){throw 'Run build-surface.cmd first.'}
 $cmake=$line.Substring('CMAKE_COMMAND:INTERNAL='.Length)
 & $cmake --build $build --config Release --target roots-surface-audio --parallel
 if($LASTEXITCODE -ne 0){throw 'Speech native build failed.'}
+if($env:ROOTS_INWORLD_SKIP_BUILD -ne '1'){
+    . (Join-Path $PSScriptRoot 'Ensure-NativeInworld.ps1')
+    Initialize-RootsNativeInworld
+    & $cmake -S (Join-Path $root 'native\desktop-surface') -B $build "-DROOTS_INWORLD_SDK_ROOT=$env:ROOTS_INWORLD_SDK_ROOT"
+    if($LASTEXITCODE -ne 0){throw 'Native Inworld configuration failed.'}
+    & $cmake --build $build --config Release --target roots-inworld-worker --parallel
+    if($LASTEXITCODE -ne 0){throw 'Native Inworld build failed.'}
+    Set-Content -LiteralPath (Join-Path $build 'inworld\Release\backend.txt') -Value $env:ROOTS_INWORLD_DEVICE -Encoding Ascii
+}
 if($env:ROOTS_SPEAKER_BUILD -eq '1'){
     $sdkNames=@('ROOTS_NEMO_CMAKE_DIR','ROOTS_SHERPA_INCLUDE','ROOTS_SHERPA_LIBRARY')
     $custom=@($sdkNames | Where-Object {[Environment]::GetEnvironmentVariable($_)})
