@@ -25,6 +25,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private CancellationTokenRegistration _stopRegistration;
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
+    private SurfaceVoiceForge? _voiceForge;
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
     public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
@@ -78,7 +79,47 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(20)
         });
 
+        _voiceForge = SurfaceVoiceForge.TryCreate(secret);
         var surfaceSockets=new SurfaceSockets();
+        // Opt-in provider lane. Browser pages and LAN peers cannot observe voices.
+        bool AuthorizeVoice(HttpContext ctx) =>
+            ctx.Connection.LocalPort == _port + 1 &&
+            System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) &&
+            !ctx.Request.Headers.ContainsKey("Origin") &&
+            IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(), secret);
+
+        app.MapPost("/api/surface/v1/voice/observe", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            // Only this explicitly authorized route allows a bounded PCM sample.
+            var size = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (size == null || size.IsReadOnly) return Results.StatusCode(503);
+            size.MaxRequestBodySize = 700_000;
+            try
+            {
+                var request = await ctx.Request.ReadFromJsonAsync<SurfaceVoiceForge.Observation>(
+                    cancellationToken: ctx.RequestAborted);
+                if (request == null) return Results.BadRequest();
+                var status = _voiceForge.Submit(request);
+                return status == null ? Results.StatusCode(429) : Results.Json(status, statusCode: 202);
+            }
+            catch (JsonException) { return Results.BadRequest(); }
+            catch (ArgumentException) { return Results.BadRequest(); }
+            catch (BadHttpRequestException e) { return Results.StatusCode(e.StatusCode); }
+        });
+
+        app.MapGet("/api/surface/v1/voice/{key}", (HttpContext ctx, string key) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            try
+            {
+                var status = _voiceForge.Get(key);
+                return status == null ? Results.NotFound() : Results.Json(status);
+            }
+            catch (ArgumentException) { return Results.BadRequest(); }
+        });
         app.MapGet("/api/surface/v1/text", (HttpContext context) =>
             surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
         app.MapGet("/api/surface/v2/text", (HttpContext context) =>
@@ -236,6 +277,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         }
         finally
         {
+            if (_voiceForge != null) await _voiceForge.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();
             _stopping.Dispose();
