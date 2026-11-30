@@ -45,6 +45,8 @@ internal static class SpeechChecks
             "Do not start an idle or underfilled device");
         Check(SpeechSetup.ShouldStartPlayback(24000,24000,false)&&SpeechSetup.ShouldStartPlayback(4800,24000,true),
             "Start on adaptive lead or a short complete phrase");
+        Check(SpeechSetup.SpeechMaxSegmentMs==12000&&SpeechSetup.SpeechSilenceEndMs==800&&SpeechSetup.SpeechProviderStallMs==30000,
+            "Longer natural speech boundaries and independent provider inactivity limit");
         Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering, output startup and local service boundary checks passed.");
     }
 }
