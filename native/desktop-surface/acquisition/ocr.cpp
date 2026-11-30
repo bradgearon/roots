@@ -542,6 +542,7 @@ struct OcrLane::Impl {
     IDirect3DDevice device{nullptr};
     const bool live;
     void(*const wakeOwner)();
+    void(*const wakeResults)();
     std::unique_ptr<RecognitionEngine> recognizer;
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -570,7 +571,7 @@ struct OcrLane::Impl {
     std::vector<TrackedLine> tracked;
     unsigned carried=0;
 
-    explicit Impl(bool dynamic,bool diagnostics,void(*wake)()):live(dynamic),wakeOwner(wake),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
+    explicit Impl(bool dynamic,bool diagnostics,void(*wake)(),void(*results)()):live(dynamic),wakeOwner(wake),wakeResults(results),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
         if(!live)recognizer=std::make_unique<RecognitionEngine>();
         try{
             if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
@@ -923,7 +924,7 @@ struct OcrLane::Impl {
         }
         // A quiet source may not publish another frame after OCR finishes.
         // Prompt the owner to admit completed results without waiting for a timer.
-        if(wakeOwner)wakeOwner();
+        if(wakeResults)wakeResults();else if(wakeOwner)wakeOwner();
     }
     void cropStatsLocked(uint64_t epoch){
         if(debug)debug->change(epoch,[&](DebugSnapshot& d){
@@ -1713,7 +1714,7 @@ struct OcrLane::Impl {
         return true;
     }
 };
-OcrLane::OcrLane(bool dynamic,bool debug,void(*wakeOwner)()):impl(std::make_unique<Impl>(dynamic,debug,wakeOwner)){}
+OcrLane::OcrLane(bool dynamic,bool debug,void(*wakeOwner)(),void(*wakeResults)()):impl(std::make_unique<Impl>(dynamic,debug,wakeOwner,wakeResults)){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}
