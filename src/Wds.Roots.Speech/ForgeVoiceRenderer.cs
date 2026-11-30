@@ -128,12 +128,13 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     private void OnStopped(object? sender,StoppedEventArgs e){
         if(!stop.IsCancellationRequested)stop.Cancel();
     }
-    public int Read(byte[] buffer,int offset,int count){
-        int aligned=count-count%4;
-        reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer.AsSpan(offset,aligned)));
-        buffer.AsSpan(offset+aligned,count-aligned).Clear();
+    public int Read(byte[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
+    public int Read(Span<byte> buffer){
+        int aligned=buffer.Length-buffer.Length%4;
+        reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer[..aligned]));
+        buffer[aligned..].Clear();
         consumed.Set();
-        return count;
+        return buffer.Length;
     }
     public void Submit(SurfaceAudioPacket p,CancellationToken ct){
         if(p.Epoch!=epoch||Volatile.Read(ref disabled)!=0)throw new InvalidDataException("Wrong output epoch or output disabled.");
