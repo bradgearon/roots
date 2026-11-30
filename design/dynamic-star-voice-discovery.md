@@ -61,11 +61,34 @@ actual file hashes. The native worker verifies the expected output geometry
 and refuses incompatible models. Its separate output directory isolates its
 DLLs from existing Surface runtimes.
 
-Configure these variables before build-speech.cmd (after build-surface.cmd):
+### Automatic Windows provisioning
+
+With Visual Studio/MSVC, the existing Roots surface build, and SIX_STARS_ROOT
+pointing to the Six Stars checkout, run:
+
+    build-speech.cmd --speaker
+
+This installs only the new speaker-lane dependencies in versioned directories
+under %LOCALAPPDATA%\Roots. No global PATH changes, upgrades, or replacement
+of existing models. The script downloads the NeMo-Speech.cpp 0.3.0 x64 CPU SDK
+and sherpa-onnx 2.0.3 x64 MD Release no-TTS library SDK, the official pinned
+Nemotron-3-Diarization Q8_0 GGUF, and the bilingual CAM++ ONNX model. All four
+downloads have fixed SHA-256 checksums. Cached files with a mismatched hash
+are rejected instead of overwritten. The speaker worker resolves these model
+paths and hashes automatically at launch. The build does not provision the
+separate Timbre-Whisper and VoiceDesign Forge dependencies.
+
+The default build is CPU-only for the new diarizer and CAM++ lane. To use an
+existing alternative native SDK, configure all three SDK path variables below.
+Explicit model overrides require both the model path and its SHA-256 hash.
+
+### Manual overrides
+
+These variables are optional when using the automatic setup:
 
 | Variable | Value |
 | --- | --- |
-| ROOTS_SPEAKER_BUILD | 1 |
+| ROOTS_SPEAKER_BUILD | 1 (equivalent to passing --speaker) |
 | ROOTS_NEMO_CMAKE_DIR | Existing NeMoSpeech package configuration directory |
 | ROOTS_SHERPA_INCLUDE | Existing SDK include root containing sherpa-onnx/c-api/c-api.h |
 | ROOTS_SHERPA_LIBRARY | Existing x64 sherpa-onnx C API import library |

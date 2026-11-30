@@ -1,0 +1,79 @@
+# Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+# Dot-source from the speech build only. No PATH edits, global installs or model upgrades.
+function Initialize-RootsSpeakerDependencies {
+    $ErrorActionPreference='Stop'
+    $ProgressPreference='SilentlyContinue'
+    $base=Join-Path $env:LOCALAPPDATA 'Roots\speaker-runtime'
+    $models=Join-Path $env:LOCALAPPDATA 'Roots\models\speaker-v1'
+    [void](New-Item -ItemType Directory -Force -Path $base,$models)
+    function Get-VerifiedFile([string]$uri,[string]$sha,[string]$destination){
+        if(Test-Path -LiteralPath $destination -PathType Leaf){
+            if((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash -ne $sha){throw "Pinned dependency differs: $destination. Not replacing it."}
+            return
+        }
+        $temp="$destination.$([Guid]::NewGuid().ToString('N')).tmp"
+        try{
+            Write-Host "Roots speaker: downloading $(Split-Path -Leaf $destination)"
+            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $temp -TimeoutSec 600
+            if((Get-FileHash -Algorithm SHA256 -LiteralPath $temp).Hash -ne $sha){throw "SHA256 mismatch for $uri"}
+            Move-Item -LiteralPath $temp -Destination $destination
+        }finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force}}
+    }
+    function Get-Sdk([string]$name,[string]$uri,[string]$sha,[string]$extension){
+        $dest=Join-Path $base $name
+        $marker=Join-Path $dest '.roots-archive-sha256'
+        if(Test-Path -LiteralPath $dest){
+            if(-not(Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne $sha){
+                throw "Unverified or incomplete SDK at $dest; not overwriting it."
+            }
+            return $dest
+        }
+        $archive=Join-Path $base ($name+$extension)
+        Get-VerifiedFile $uri $sha $archive
+        $stage=Join-Path $base ([Guid]::NewGuid().ToString('N'))
+        try{
+            [void](New-Item -ItemType Directory -Path $stage)
+            if($extension -eq '.zip'){Expand-Archive -LiteralPath $archive -DestinationPath $stage}
+            else{
+                & tar.exe -xjf $archive -C $stage
+                if($LASTEXITCODE -ne 0){throw "SDK extraction failed: $archive"}
+            }
+            Set-Content -LiteralPath (Join-Path $stage '.roots-archive-sha256') -Value $sha -Encoding Ascii
+            Move-Item -LiteralPath $stage -Destination $dest
+        }finally{if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath $stage -Recurse -Force}}
+        return $dest
+    }
+    function Find-One([string]$root,[string]$name){
+        $matches=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter $name)
+        if($matches.Count -ne 1){throw "Expected exactly one $name in $root; found $($matches.Count)."}
+        return $matches[0]
+    }
+    # CPU defaults keep this separate from the user's pinned CUDA and llama runtimes.
+    $nemo=Get-Sdk 'nemo-speech-0.3.0-win-x64-cpu' 'https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/nemo-speech-0.3.0-windows-x86_64-cpu.zip' '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05' '.zip'
+    $sherpa=Get-Sdk 'sherpa-onnx-2.0.3-win-x64-md-release-no-tts' 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts-lib.tar.bz2' 'ebf6e870716c0a733b73048acff8efdd7d45febad8c7f06723e028194f09f045' '.tar.bz2'
+    $nemoConfig=Find-One $nemo 'NeMoSpeechConfig.cmake'
+    $header=Find-One $sherpa 'c-api.h'
+    if($header.Directory.Name -ne 'c-api' -or $header.Directory.Parent.Name -ne 'sherpa-onnx'){
+        throw 'Unexpected sherpa SDK include layout.'
+    }
+    $import=Find-One $sherpa 'sherpa-onnx-c-api.lib'
+    $null=Find-One $nemo 'nemo_speech_asr_c.dll'
+    $null=Find-One $sherpa 'sherpa-onnx-c-api.dll'
+    $null=Find-One $sherpa 'onnxruntime.dll'
+    $dlls=@(Get-ChildItem -LiteralPath $nemo,$sherpa -Recurse -File -Filter '*.dll')
+    foreach($group in ($dlls | Group-Object Name)){
+        if($group.Count -gt 1 -and @($group.Group | Get-FileHash -Algorithm SHA256 | Select-Object -ExpandProperty Hash -Unique).Count -gt 1){
+            throw "Conflicting SDK DLL: $($group.Name)."
+        }
+    }
+    $env:ROOTS_NEMO_CMAKE_DIR=$nemoConfig.Directory.FullName
+    $env:ROOTS_SHERPA_INCLUDE=$header.Directory.Parent.Parent.FullName
+    $env:ROOTS_SHERPA_LIBRARY=$import.FullName
+    $env:ROOTS_SPEAKER_DLL_DIRS=(@($dlls | ForEach-Object {$_.Directory.FullName} | Sort-Object -Unique) -join ';')
+    # Official NeMo v0.3.0 model index: pinned Hugging Face revision and digest.
+    $diar=Join-Path $models 'Nemotron-3-Diarization.q8_0.gguf'
+    $cam=Join-Path $models '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'
+    Get-VerifiedFile 'https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf' '08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1' $diar
+    Get-VerifiedFile 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx' '53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b' $cam
+    Write-Host "Roots speaker: pinned CPU SDKs and models ready."
+}

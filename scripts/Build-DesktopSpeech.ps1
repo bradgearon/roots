@@ -8,7 +8,15 @@ $cmake=$line.Substring('CMAKE_COMMAND:INTERNAL='.Length)
 & $cmake --build $build --config Release --target roots-surface-audio --parallel
 if($LASTEXITCODE -ne 0){throw 'Speech native build failed.'}
 if($env:ROOTS_SPEAKER_BUILD -eq '1'){
-    foreach($name in @('ROOTS_NEMO_CMAKE_DIR','ROOTS_SHERPA_INCLUDE','ROOTS_SHERPA_LIBRARY')){
+    $sdkNames=@('ROOTS_NEMO_CMAKE_DIR','ROOTS_SHERPA_INCLUDE','ROOTS_SHERPA_LIBRARY')
+    $custom=@($sdkNames | Where-Object {[Environment]::GetEnvironmentVariable($_)})
+    if($custom.Count -eq 0){
+        . (Join-Path $PSScriptRoot 'Ensure-SpeakerDependencies.ps1')
+        Initialize-RootsSpeakerDependencies
+    }elseif($custom.Count -ne $sdkNames.Count){
+        throw 'Set all three custom speaker SDK paths or none for automatic pinned provisioning.'
+    }
+    foreach($name in $sdkNames){
         $value=[Environment]::GetEnvironmentVariable($name)
         if(-not $value -or -not (Test-Path $value)){throw "Configure explicit existing SDK path: $name"}
     }
