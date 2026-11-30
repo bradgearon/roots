@@ -4,6 +4,7 @@ using Wds.Roots.Host;
 using Wds.Roots.Host.Runtime;
 
 if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args);
+if (args.Contains("--voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED", "1");
 
 var root = Directory.GetCurrentDirectory();
 using var quit = new CancellationTokenSource();
