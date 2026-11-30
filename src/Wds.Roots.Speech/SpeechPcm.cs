@@ -15,13 +15,14 @@ internal static class SpeechPcm
         }
         return mono;
     }
-    public static (uint Frames,ulong Qpc) Header(ReadOnlySpan<byte> h){
+    public static (uint Frames,ulong Qpc,uint Flags) Header(ReadOnlySpan<byte> h){
         if(h.Length!=16)throw new InvalidDataException("Incomplete capture header.");
         uint count=BinaryPrimitives.ReadUInt32LittleEndian(h);
         ulong qpc=BinaryPrimitives.ReadUInt64LittleEndian(h[8..]);
-        if(count is 0 or >SurfaceWire.MaxAudioFrames||BinaryPrimitives.ReadUInt32LittleEndian(h[4..])!=0||qpc==0)
+        uint flags=BinaryPrimitives.ReadUInt32LittleEndian(h[4..]);
+        if(count is 0 or >SurfaceWire.MaxAudioFrames||flags>1||qpc==0)
             throw new InvalidDataException("Invalid capture frame.");
-        return(count,qpc);
+        return(count,qpc,flags);
     }
 }
 
