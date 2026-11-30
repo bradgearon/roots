@@ -7,6 +7,8 @@ namespace Wds.Roots.Api.Surface;
 // Adapter for native/desktop-surface/audio/inworld_worker.py. This is an
 // explicitly started local worker, never an automatic download or new model
 // engine. One streaming session per routed capture epoch.
+public sealed record SurfaceSeparatedPacket(SurfaceAudioPacket Background, byte[] VoiceMonoPcm);
+
 public sealed class InworldStereoSeparator : IAsyncDisposable
 {
     private const int MaxPending=SurfaceWire.AudioRate*2;
@@ -28,7 +30,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
         try{while(await error.ReadLineAsync()!=null){}}catch(IOException){}catch(ObjectDisposedException){}
     }
     public static async Task<InworldStereoSeparator> OpenAsync(string python,string worker,
-        string checkpoint,string device,ulong epoch,CancellationToken ct)
+        string checkpoint,string device,ulong epoch,CancellationToken ct,Action<Process>? ownChild=null)
     {
         if(epoch==0||device is not ("cpu" or "cuda")||
            new[]{python,worker,checkpoint}.Any(p=>!Path.IsPathFullyQualified(p)||!File.Exists(p))||
@@ -42,6 +44,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             start.ArgumentList.Add(a);
         start.Environment["HF_HUB_OFFLINE"]="1";
         var child=Process.Start(start)??throw new InvalidOperationException("Inworld worker did not start.");
+        try{ownChild?.Invoke(child);}catch{try{child.Kill(entireProcessTree:true);}catch{}child.Dispose();throw;}
         var adapter=new InworldStereoSeparator(child,epoch);
         try{
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -64,6 +67,11 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
     // both original channels, preserving the original stereo side channel.
     // Off-center/overlapping speech and separation leakage still need evaluation.
     public async Task<IReadOnlyList<SurfaceAudioPacket>> PushAsync(SurfaceAudioPacket original,CancellationToken ct)
+        => (await PushSeparatedAsync(original,ct)).Select(p=>p.Background).ToArray();
+
+    // The exact same separator supplies both the estimated dialogue and residual.
+    // No independent ASR separation model or additional model invocation.
+    public async Task<IReadOnlyList<SurfaceSeparatedPacket>> PushSeparatedAsync(SurfaceAudioPacket original,CancellationToken ct)
     {
         if(failed||original.Kind!=SurfaceWire.OriginalPcm||original.Epoch!=epoch||
            original.Element!=0||original.Ordinal!=written||original.Frames is 0 or >SurfaceWire.MaxAudioFrames||
@@ -91,11 +99,12 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             if(first!=read||count>written-read||count>MaxPending)
                 throw new InvalidDataException("Inworld emitted unaligned PCM.");
             var pairs=new byte[(int)count*8];await output.ReadExactlyAsync(pairs,token);
-            var result=new List<SurfaceAudioPacket>();
+            var result=new List<SurfaceSeparatedPacket>();
             uint consumed=0;
             while(consumed<count){
                 uint frames=Math.Min((uint)SurfaceWire.MaxAudioFrames,count-consumed);
                 byte[] stereo=new byte[(int)frames*4];
+                byte[] mono=new byte[(int)frames*2];
                 for(uint i=0;i<frames;i++){
                     int offset=(int)(consumed+i)*8;
                     float voice=BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(pairs.AsSpan(offset)));
@@ -105,10 +114,11 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
                        Math.Abs(voice+residual-(pending[pos]+pending[pos+1])/65536f)>0.001f)
                         throw new InvalidDataException("Invalid separator estimate.");
                     float estimate=voice*32768f;
+                    BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan((int)i*2),Saturate(estimate));
                     BinaryPrimitives.WriteInt16LittleEndian(stereo.AsSpan((int)i*4),Saturate(pending[pos]-estimate));
                     BinaryPrimitives.WriteInt16LittleEndian(stereo.AsSpan((int)i*4+2),Saturate(pending[pos+1]-estimate));
                 }
-                result.Add(new(SurfaceWire.BackgroundPcm,epoch,0,read+consumed,frames,0,0,stereo));
+                result.Add(new(new(SurfaceWire.BackgroundPcm,epoch,0,read+consumed,frames,0,0,stereo),mono));
                 consumed+=frames;
             }
             read+=count;return result;
