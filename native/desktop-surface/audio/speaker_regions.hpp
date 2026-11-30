@@ -114,7 +114,15 @@ public:
         bool dirty=acoustic.changed(pcm);
         if(!has){active.label=label;has=true;}
         if(label==active.label){
-            if(!pending.pcm.empty()){flushPending(emit);has=true;active.label=label;}
+            if(!pending.pcm.empty()){
+                if(pending.label==0&&active.label>0){
+                    // Brief silence within the same voice is not another speaker.
+                    if(active.pcm.empty())active.first=pending.first;
+                    active.dirty+=pending.dirty;
+                    active.pcm.insert(active.pcm.end(),pending.pcm.begin(),pending.pcm.end());
+                    pending=Region{};
+                }else{flushPending(emit);has=true;active.label=label;}
+            }
             add(active,first,label,pcm,dirty);
         }else{
             if(!pending.pcm.empty()&&pending.label!=label){
