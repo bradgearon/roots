@@ -454,9 +454,15 @@ namespace Wds.Roots.Speech
         private async Task DiscoverAsync(SpeakerWorker worker,SpeakerTracks tracks){
             const int batchFrames=SurfaceWire.AudioRate/4;
             var batch=new byte[(batchFrames+SurfaceWire.MaxAudioFrames)*2];
-            int used=0;
-            uint expected=0,first=0,baseOffset=0;
+            int used=0,quietFrames=0;
+            uint expected=0,first=0,baseOffset=0,preRollFirst=0;
             long lastReport=0;
+            bool active=false,needsReset=false;
+            byte[]? preRoll=null;
+            void ClearPreRoll(){
+                if(preRoll!=null)Array.Clear(preRoll);
+                preRoll=null;
+            }
             void Observe(IReadOnlyList<SpeakerRegion> results){
                 foreach(var region in results){
                     try{
@@ -466,29 +472,61 @@ namespace Wds.Roots.Speech
                     }finally{Array.Clear(region.Pcm);Array.Clear(region.Embedding);}
                 }
             }
+            async Task PushAsync(byte[] pcm,uint offset){
+                var clock=Stopwatch.StartNew();
+                var regions=await worker.PushAsync(pcm,offset-baseOffset,Token);
+                Interlocked.Add(ref speakerInferenceMs,clock.ElapsedMilliseconds);
+                Interlocked.Add(ref speakerFrames,pcm.Length/2);
+                Observe(regions);
+                if(options.TraceSpeech&&speakerFrames-lastReport>=5L*SurfaceWire.AudioRate){
+                    lastReport=speakerFrames;
+                    Console.WriteLine($"Speaker discovery: analyzed {speakerFrames/(double)SurfaceWire.AudioRate:0.00}s; pending {speakerAudio.BufferedFrames/(double)SurfaceWire.AudioRate:0.00}s; inference {speakerInferenceMs} ms; regions {speakerRegions}.");
+                }
+            }
             async Task SendAsync(){
                 if(used==0)return;
                 var pcm=batch.AsSpan(0,used).ToArray();
                 int frames=used/2;
-                var clock=Stopwatch.StartNew();
-                try{
-                    var regions=await worker.PushAsync(pcm,first-baseOffset,Token);
-                    Interlocked.Add(ref speakerInferenceMs,clock.ElapsedMilliseconds);
-                    Interlocked.Add(ref speakerFrames,frames);
-                    Observe(regions);
-                    if(options.TraceSpeech&&speakerFrames-lastReport>=5L*SurfaceWire.AudioRate){
-                        lastReport=speakerFrames;
-                        Console.WriteLine($"Speaker discovery: analyzed {speakerFrames/(double)SurfaceWire.AudioRate:0.00}s; pending {speakerAudio.BufferedFrames/(double)SurfaceWire.AudioRate:0.00}s; inference {speakerInferenceMs} ms; regions {speakerRegions}.");
-                    }
-                }finally{Array.Clear(pcm);}
                 used=0;
+                try{
+                    bool signal=SpeakerActivity.HasSignal(pcm);
+                    if(!active&&!signal){
+                        // Keep only the most recent quiet batch, not a growing
+                        // history. No neural calls while the source is idle.
+                        ClearPreRoll();preRoll=pcm;preRollFirst=first;
+                        return;
+                    }
+                    if(!active){
+                        if(needsReset){await worker.ResetAsync(Token);tracks.ResetStream(discardSamples:false);}
+                        baseOffset=preRoll!=null?preRollFirst:first;
+                        // The initial stream is also reset when starting at a
+                        // nonzero source offset; native sample zero is relative.
+                        active=true;needsReset=false;quietFrames=0;
+                        if(preRoll!=null){
+                            await PushAsync(preRoll,preRollFirst);
+                            ClearPreRoll();
+                        }
+                        if(options.TraceSpeech)Console.WriteLine("Speaker discovery: audio activity resumed.");
+                    }
+                    await PushAsync(pcm,first);
+                    quietFrames=signal?0:quietFrames+frames;
+                    if(quietFrames>=SpeakerActivity.QuietHoldFrames){
+                        var clock=Stopwatch.StartNew();
+                        Observe(await worker.ParkAsync(Token));
+                        Interlocked.Add(ref speakerInferenceMs,clock.ElapsedMilliseconds);
+                        active=false;needsReset=true;quietFrames=0;
+                        ClearPreRoll();
+                        if(options.TraceSpeech)Console.WriteLine("Speaker discovery: idle; neural inference parked until audio activity.");
+                    }
+                }finally{
+                    if(!ReferenceEquals(preRoll,pcm))Array.Clear(pcm);
+                }
             }
             try{
                 await foreach(var frame in speakerAudio.ReadAllAsync(Token)){
                     if(frame.Offset!=expected){
-                        used=0;tracks.ResetStream();
-                        await worker.ResetAsync(Token);
-                        baseOffset=frame.Offset;
+                        used=0;ClearPreRoll();tracks.ResetStream();
+                        active=false;needsReset=true;quietFrames=0;
                         Console.WriteLine("Speaker discovery resumed at the next retained audio interval.");
                     }
                     expected=checked(frame.Offset+frame.Frames);
@@ -499,13 +537,16 @@ namespace Wds.Roots.Speech
                     used+=frame.Pcm.Length;
                     if(used>=batchFrames*2)await SendAsync();
                 }
-                if(!Token.IsCancellationRequested){await SendAsync();Observe(await worker.FinishAsync(Token));}
+                if(!Token.IsCancellationRequested){
+                    await SendAsync();
+                    if(active)Observe(await worker.FinishAsync(Token));
+                }
             }catch(OperationCanceledException) when(Token.IsCancellationRequested){}
-            catch(Exception ex){
+            catch(Exception ex) when(!Token.IsCancellationRequested){
                 Interlocked.Exchange(ref speakerDisabled,1);
                 Console.Error.WriteLine("Voice discovery unavailable for this session ("+ex.GetType().Name+"); ordinary translation continues with the configured voice.");
             }finally{
-                Array.Clear(batch);
+                ClearPreRoll();Array.Clear(batch);
                 speakerAudio.Complete();speakerAudio.DiscardPending();
                 await worker.DisposeAsync();
             }
