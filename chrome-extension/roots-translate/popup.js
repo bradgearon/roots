@@ -7,19 +7,20 @@ async function refreshConnection(force=false){
   try{
     const answer=await chrome.runtime.sendMessage({type:"sixStarsHealth",force});
     if(answer?.ok){
-      status(answer.transport==="lan-websocket"
+      status(answer.transport==="lan-webtransport"
         ? "Bound to "+answer.host+" · secure LAN"+(answer.treeAvailable?"":" · translation only")
         : "Connected to Roots on this PC.");
     }else{
       const errors={
         configure_token:"Enter your Roots key.",
-        browser_bridge_not_installed:"On this PC, run install-browser-bridge.cmd once, then reload the extension.",
+        browser_transport_unavailable:"This browser does not support the secure LAN transport. Update Chrome or Edge.",
+        invalid_host_identity:"The discovered desktop does not match your saved key or identity.",
         roots_host_not_found:"No matching Roots desktop found. Start Roots and check both PCs are on the same private network.",
         multiple_matching_hosts:"Several hosts use this key. Paste the combined key from get-key.cmd to select the desktop.",
         roots_discovery_timeout:"Discovery timed out. Check the desktop and Private-network firewall.",
         roots_auth_rejected:"The discovered desktop rejected this key."
       };
-      status(errors[answer?.error]||"Roots unavailable. Check the desktop and browser bridge.");
+      status(errors[answer?.error]||"Roots unavailable. Check the desktop, local-network permission and Private-network firewall.");
     }
   }catch{status("Roots connection unavailable.");}
   finally{el("ping").disabled=false;}
@@ -58,7 +59,7 @@ async function refreshTree(){
   el("treeStatus").textContent=answer?.ok
     ? answer.count+" fragments · "+(answer.mesh?.listening?"Mesh listening":"Mesh off")
     : answer?.error==="tree_lan_disabled"
-      ? "Remote Tree is off. Launch desktop Roots with --browser-lan to enable it."
+      ? "The desktop Tree is unavailable. Check that Roots started normally."
       : "Tree unavailable. Check the Roots connection.";
 }
 el("capture").addEventListener("change",async()=>{

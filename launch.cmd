@@ -8,6 +8,12 @@ if defined ROOTS_LAN (
     if errorlevel 1 echo Roots LAN firewall setup was not completed. Continuing launch.
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8233
     if errorlevel 1 echo Roots Mesh firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8225
+    if errorlevel 1 echo Roots browser discovery firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8226 -Protocol UDP
+    if errorlevel 1 echo Roots browser TLS firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 5353 -Protocol UDP
+    if errorlevel 1 echo Roots mDNS firewall setup was not completed. Continuing launch.
 )
 rem Optional Windows WinRT BLE route reader. Local IP discovery works without it.
 if defined ROOTS_LAN (

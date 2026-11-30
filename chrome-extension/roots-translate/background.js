@@ -41,73 +41,169 @@ async function bindingFor(key) {
     ? hostBinding : null;
 }
 
-// Browser workers cannot perform UDP/mDNS or pin a self-signed LAN cert.
-// Native messaging carries the same socket frames to the Windows helper;
-// only that helper opens the authenticated, pinned TLS connection.
-class NativeRootsSocket {
+// Only the Chrome extension worker owns the key. A deterministic local
+// name removes the need to enumerate the Surface's IP addresses. The HTTP
+// bootstrap is untrusted: verify both HMAC and the persistent identity's
+// signature before using a short-lived TLS certificate pin in WebTransport.
+const bytesHex=bytes=>Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
+const fromHex=hex=>Uint8Array.from(hex.match(/../g),h=>parseInt(h,16));
+const fromBase64=value=>Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+const isHex=value=>typeof value==="string"&&/^[a-f0-9]{64}$/.test(value);
+const utf8=value=>new TextEncoder().encode(value);
+async function mac(key,value){
+  const hmac=await crypto.subtle.importKey("raw",fromHex(key),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  return bytesHex(await crypto.subtle.sign("HMAC",hmac,utf8(value)));
+}
+function privateIPv4(value){
+  if(typeof value!=="string"||!/^\d{1,3}(\.\d{1,3}){3}$/.test(value))return false;
+  const a=value.split(".").map(Number);
+  return a.every(v=>v>=0&&v<=255)&&(a[0]===10||a[0]===172&&a[1]>=16&&a[1]<=31||a[0]===192&&a[1]===168);
+}
+function derPart(bytes,start){
+  if(start+2>bytes.length)throw new Error("invalid_host_certificate");
+  const tag=bytes[start],first=bytes[start+1];let p=start+2,length=first;
+  if(first&128){
+    const count=first&127;if(!count||count>4||p+count>bytes.length)throw new Error("invalid_host_certificate");
+    length=0;for(let n=0;n<count;n++)length=length*256+bytes[p++];
+  }
+  if(length>bytes.length-p)throw new Error("invalid_host_certificate");
+  return {tag,start,body:p,end:p+length};
+}
+function certificateSpki(bytes){
+  const cert=derPart(bytes,0),tbs=derPart(bytes,cert.body);
+  if(cert.tag!==48||cert.end!==bytes.length||tbs.tag!==48)throw new Error("invalid_host_certificate");
+  let p=tbs.body;
+  if(derPart(bytes,p).tag===160)p=derPart(bytes,p).end; // optional version
+  for(let i=0;i<5;i++)p=derPart(bytes,p).end; // serial, algorithm, issuer, validity, subject
+  const spki=derPart(bytes,p);
+  if(spki.tag!==48||spki.end>tbs.end)throw new Error("invalid_host_certificate");
+  return bytes.slice(spki.start,spki.end);
+}
+async function discoverHost(key,requiredPin,previousAddress,signal){
+  const hostname="roots-"+(await mac(key,"roots.browser.name.v2")).slice(0,32)+".local";
+  const nonce=bytesHex(crypto.getRandomValues(new Uint8Array(32)));
+  const proof=await mac(key,"roots.browser.query.v2\n"+nonce);
+  // Use the key-derived .local name, not guessed addresses or an external
+  // registry. Chrome/OS resolves the desktop's mDNS advertisement.
+  const url="http://"+hostname+":8225/roots/browser/v2/discover?nonce="+nonce+"&proof="+proof;
+  let reply;
+  try{
+    const response=await fetch(url,{cache:"no-store",credentials:"omit",redirect:"error",signal,
+      targetAddressSpace:"local"});
+    if(response.status===401)throw new Error("roots_auth_rejected");
+    if(!response.ok)throw new Error("roots_host_not_found");
+    reply=await response.json();
+  }catch(e){throw new Error(e.message==="roots_auth_rejected"?e.message:"roots_host_not_found");}
+  if(!isHex(reply.pin)||!isHex(reply.tls)||!isHex(reply.proof)||
+    (requiredPin&&requiredPin!==reply.pin)||typeof reply.name!=="string"||
+    !reply.name||reply.name.length>253||/[\r\n]/.test(reply.name)||
+    typeof reply.treeAvailable!=="boolean"||!privateIPv4(reply.address)||
+    typeof reply.certificate!=="string"||reply.certificate.length>8192||
+    typeof reply.signature!=="string"||reply.signature.length>1024)
+    throw new Error("invalid_host_identity");
+  const transcript="roots.browser.host.v2\n"+nonce+"\n"+reply.pin+"\n"+reply.tls+"\n"+
+    reply.name+"\n"+(reply.treeAvailable?"1":"0")+"\n"+reply.address;
+  if(await mac(key,transcript)!==reply.proof)throw new Error("invalid_host_identity");
+  const certificate=fromBase64(reply.certificate);
+  if(bytesHex(await crypto.subtle.digest("SHA-256",certificate))!==reply.pin)
+    throw new Error("invalid_host_identity");
+  const publicKey=await crypto.subtle.importKey("spki",certificateSpki(certificate),
+    {name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
+  if(!await crypto.subtle.verify("RSASSA-PKCS1-v1_5",publicKey,fromBase64(reply.signature),utf8(transcript)))
+    throw new Error("invalid_host_identity");
+  return {...reply,hostname};
+}
+class BrowserRootsSocket {
   constructor(config) {
-    this.nativeBridge=true;
+    this.browserLan=true;
     this.readyState=WebSocket.CONNECTING;
     this.config=config;
-    this.treeCalls=new Map();
-    this.sequence=0;
-    this.port=chrome.runtime.connectNative("io.roots.browser_bridge");
-    this.port.onMessage.addListener(message=>{
-      if(message?.type==="treeResult") {
-        const pending=this.treeCalls.get(message.id);
-        if(pending) {
-          this.treeCalls.delete(message.id);
-          clearTimeout(pending.timer);
-          const result=message.result||{};
-          pending.resolve({...result,ok:message.httpOk!==false&&result.ok!==false,
-            error:result.error||(message.httpOk===false?"tree_request_failed":undefined)});
+    this.treeCalls=new Map();this.sequence=0;
+    this.abort=new AbortController();
+    queueMicrotask(()=>void this.connect());
+  }
+  async connect(){
+    try{
+      if(typeof WebTransport==="undefined")throw new Error("browser_transport_unavailable");
+      const host=await discoverHost(this.config.token,this.config.pin,this.config.address,
+        AbortSignal.any([this.abort.signal,AbortSignal.timeout(6000)]));
+      if(this.readyState===WebSocket.CLOSED)return;
+      this.host=host;
+      this.transport=new WebTransport("https://"+host.hostname+":8226/roots/browser/v2/socket",{
+        allowPooling:false,serverCertificateHashes:[{algorithm:"sha-256",value:fromHex(host.tls)}]});
+      this.transport.closed.then(()=>this.closed(),()=>this.closed());
+      await this.transport.ready;
+      if(this.readyState===WebSocket.CLOSED)return;
+      const stream=await this.transport.createBidirectionalStream();
+      if(this.readyState===WebSocket.CLOSED)return;
+      this.writer=stream.writable.getWriter();this.reader=stream.readable.getReader();
+      this.readyState=WebSocket.OPEN;this.onopen?.();
+      await this.read();
+    }catch(e){this.error=e?.message||"roots_browser_connection_failed";this.close();}
+  }
+  async read(){
+    let buffered=new Uint8Array(0);
+    while(this.readyState===WebSocket.OPEN){
+      const {value,done}=await this.reader.read();if(done)break;
+      const joined=new Uint8Array(buffered.length+value.length);
+      joined.set(buffered);joined.set(value,buffered.length);buffered=joined;
+      let pos=0;
+      while(buffered.length-pos>=4){
+        const n=new DataView(buffered.buffer,buffered.byteOffset+pos,4).getUint32(0,true);
+        if(n===0||n>900*1024)throw new Error("invalid_browser_frame");
+        if(buffered.length-pos<4+n)break;
+        const message=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(buffered.subarray(pos+4,pos+4+n)));
+        pos+=4+n;
+        if(message?.type==="treeResult"){
+          const pending=this.treeCalls.get(message.id);
+          if(pending){
+            this.treeCalls.delete(message.id);clearTimeout(pending.timer);
+            const result=message.result||{};
+            pending.resolve({...result,ok:message.httpOk!==false&&result.ok!==false,
+              error:result.error||(message.httpOk===false?"tree_request_failed":undefined)});
+          }
+        }else{
+          if(message?.type==="auth"&&message.ok===true){
+            if(message.pin!==this.host.pin)throw new Error("invalid_host_identity");
+            message.address=this.host.address;
+          }
+          this.onmessage?.({data:JSON.stringify(message)});
         }
-        return;
       }
-      this.onmessage?.({data:JSON.stringify(message)});
-    });
-    this.port.onDisconnect.addListener(()=>{
-      const detail=chrome.runtime.lastError?.message||"";
-      this.error=/not found|not registered|access.*forbidden/i.test(detail)
-        ?"browser_bridge_not_installed":"roots_bridge_disconnected";
-      this.closed();
-    });
-    queueMicrotask(()=>{
-      if(this.readyState!==WebSocket.CONNECTING)return;
-      this.readyState=WebSocket.OPEN;
-      this.onopen?.();
-    });
-  }
-  send(data) {
-    if(this.readyState!==WebSocket.OPEN)throw new Error("roots_bridge_disconnected");
-    const message=JSON.parse(data);
-    this.port.postMessage(message.type==="auth"
-      ? {...message,...this.config}:message);
-  }
-  closed() {
-    if(this.readyState===WebSocket.CLOSED)return;
-    this.readyState=WebSocket.CLOSED;
-    for(const pending of this.treeCalls.values()) {
-      clearTimeout(pending.timer);
-      pending.resolve({ok:false,error:"tree_service_unavailable"});
+      buffered=buffered.slice(pos);
+      if(buffered.length>900*1024+4)throw new Error("invalid_browser_frame");
     }
-    this.treeCalls.clear();
-    this.onclose?.();
+    this.close();
   }
-  close() {
-    try{this.port.disconnect();}catch{}
+  send(data){
+    if(this.readyState!==WebSocket.OPEN)throw new Error("roots_browser_disconnected");
+    const body=utf8(data);if(body.length>256*1024)throw new Error("browser_frame_too_large");
+    const frame=new Uint8Array(body.length+4);
+    new DataView(frame.buffer).setUint32(0,body.length,true);frame.set(body,4);
+    this.writer.write(frame).catch(()=>this.close());
+  }
+  closed(){
+    if(this.readyState===WebSocket.CLOSED)return;
+    this.readyState=WebSocket.CLOSED;this.abort.abort();
+    for(const pending of this.treeCalls.values()){
+      clearTimeout(pending.timer);pending.resolve({ok:false,error:"tree_service_unavailable"});
+    }
+    this.treeCalls.clear();this.onclose?.();
+  }
+  close(){
     this.closed();
+    try{this.transport?.close();}catch{}
+    this.reader?.cancel().catch(()=>{});
+    this.writer?.abort().catch(()=>{});
   }
-  callTree(path,method,body,timeout) {
+  callTree(path,method,body,timeout){
     if(this.readyState!==WebSocket.OPEN)return Promise.resolve({ok:false,error:"tree_service_unavailable"});
     return new Promise(resolve=>{
-      const id="tree-"+(++this.sequence);
-      const timer=setTimeout(()=>{
-        this.treeCalls.delete(id);
-        resolve({ok:false,error:"tree_query_timeout"});
+      const id="tree-"+(++this.sequence),timer=setTimeout(()=>{
+        this.treeCalls.delete(id);resolve({ok:false,error:"tree_query_timeout"});
       },timeout+500);
       this.treeCalls.set(id,{resolve,timer});
-      try{this.port.postMessage({type:"tree",id,path,method,body,timeout});}
+      try{this.send(JSON.stringify({type:"tree",id,path,method,body,timeout}));}
       catch{clearTimeout(timer);this.treeCalls.delete(id);resolve({ok:false,error:"tree_service_unavailable"});}
     });
   }
@@ -137,7 +233,7 @@ async function getSocket(key,force=false) {
       try {const ws=await openSocket(parts.token);current();return ws;}
       catch {current();}
     }
-    const ws=await openSocket(parts.token,{pin:parts.pin||bound?.pin||null,address:bound?.address||null});
+    const ws=await openSocket(parts.token,{token:parts.token,pin:parts.pin||bound?.pin||null,address:bound?.address||null});
     current();
     const info=ws.hostInfo;
     if(!info?.pin||!/^[0-9a-f]{64}$/.test(info.pin)) {closeSocket();throw new Error("invalid_host_identity");}
@@ -192,10 +288,10 @@ function startHeartbeat(ws) {
 // Only the authenticated background worker owns this connection.
 // Chrome may suspend/restart the worker; reconnect automatically on the next
 // translation, or use the existing HTTP endpoint if no socket is available.
-async function openSocket(token,nativeConfig=null) {
+async function openSocket(token,lanConfig=null) {
   if (typeof WebSocket === "undefined") throw new Error("websocket_unavailable");
   closeSocket();
-  const ws = nativeConfig ? new NativeRootsSocket(nativeConfig) : new WebSocket(SOCKET_URL);
+  const ws = lanConfig ? new BrowserRootsSocket(lanConfig) : new WebSocket(SOCKET_URL);
   socket = ws;
   socketToken = token;
   socketAuthenticated = false;
@@ -204,7 +300,7 @@ async function openSocket(token,nativeConfig=null) {
     let settled = false;
     const timer = setTimeout(() => {
       fail(new Error("websocket_handshake_timeout"));
-    }, nativeConfig ? 38000 : HANDSHAKE_TIMEOUT_MS);
+    }, lanConfig ? 16000 : HANDSHAKE_TIMEOUT_MS);
 
     function fail(error) {
       if (settled) return;
@@ -325,7 +421,7 @@ async function translate(body, token, signal, operation = "translate") {
   }
   const result = await translateOverSocket(ws, body, signal, operation);
   return result.ok === true
-    ? {ok:true, ...result, transport:ws.nativeBridge?"lan-websocket":"websocket"}
+    ? {ok:true, ...result, transport:ws.browserLan?"lan-webtransport":"websocket"}
     : {ok:false,error:result.error || "translation_unavailable"};
 }
 
@@ -345,7 +441,7 @@ async function treeCall(path, method="GET", body, timeout=10000) {
     let ws;
     try{ws=await getSocket(settings.token);}
     catch(e){if(await bindingFor(settings.token))return {ok:false,error:e.message};}
-    if(ws?.nativeBridge)return ws.callTree(path,method,body,timeout);
+    if(ws?.browserLan)return ws.callTree(path,method,body,timeout);
     const signal=AbortSignal.timeout(timeout);
     const response=await fetch(TREE_BASE+path,{
       method,headers:{"Content-Type":"application/json","X-SixStars-Token":keyParts(settings.token).token},
@@ -637,8 +733,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const settings=await chrome.storage.local.get(["token"]);
         if(!validToken(settings.token)){sendResponse({ok:false,error:"configure_token"});return;}
         const ws=await getSocket(settings.token,request.force===true);
-        sendResponse(ws.nativeBridge
-          ? {ok:true,transport:"lan-websocket",host:ws.hostInfo.host,address:ws.hostInfo.address,treeAvailable:ws.hostInfo.treeAvailable}
+        sendResponse(ws.browserLan
+          ? {ok:true,transport:"lan-webtransport",host:ws.hostInfo.host,address:ws.hostInfo.address,treeAvailable:ws.hostInfo.treeAvailable}
           : {ok:true,transport:"websocket"});
       }catch(error){sendResponse({ok:false,error:error.message});}
     })();

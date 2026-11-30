@@ -15,7 +15,7 @@ using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect =
     Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 64 * 1024
 };
 bool external = args.Contains("--external-model");
-bool lan = args.Contains("--lan") && !args.Contains("--local-only");
+bool lan = !args.Contains("--local-only");
 string aiRoot = AiRuntimeRoot.Resolve();
 using var supervisor = new ServiceSupervisor(root, aiRoot, http);
 ManagedModelProcess? engine = null;
@@ -134,7 +134,7 @@ try
     }
     roots = DesktopRootsHost.TryOpen(root,lan);
     if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
-    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots, args.Contains("--browser-lan"));
+    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots);
     await gateway.StartAsync(quit.Token);
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
     if (engine != null)

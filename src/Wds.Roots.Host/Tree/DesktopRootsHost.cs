@@ -56,17 +56,17 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     record BranchRequest(string Name,string Term);
     record CompileRequest(string Language);
 
-    public static void Map(WebApplication app,string token,int port,DesktopRootsHost? host, int? browserLanPort = null)
+    public static void Map(WebApplication app,string token,int port,DesktopRootsHost? host)
     {
-        // Tree administration is loopback-only unless the operator explicitly
-        // enables the TLS browser LAN capability. No CORS or web origins.
+        // All local Tree/peer administration requires the existing extension
+        // token and a true loopback connection. No LAN admin endpoints or CORS.
         var group=app.MapGroup("/api/tree/v1");
         group.AddEndpointFilter(async (invocation,next)=>{
             var ctx=invocation.HttpContext;
             ctx.Response.Headers.CacheControl="no-store";
-            bool local=ctx.Connection.LocalPort==port&&IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress??IPAddress.None);
-            bool peer=browserLanPort.HasValue&&ctx.Connection.LocalPort==browserLanPort.Value&&BrowserLanAccess.IsPeer(ctx);
-            if((!local&&!peer)||!LocalTranslationGateway.IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(),token))
+            if(ctx.Connection.LocalPort!=port||ctx.Connection.RemoteIpAddress==null||
+                !IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress)||
+                !LocalTranslationGateway.IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(),token))
                 return Results.Unauthorized();
             if(host==null)return Results.Json(new {ok=false,error="tree_unavailable"},statusCode:503);
             try{return await next(invocation);}
