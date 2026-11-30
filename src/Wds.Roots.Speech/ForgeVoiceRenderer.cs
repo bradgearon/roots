@@ -43,6 +43,8 @@ internal sealed record VoicePreset(string Actor,string VoiceId,string Reference,
 // actual local IStreamingVoiceGenerator. No character state/review mutation.
 internal sealed class ForgeVoiceRenderer(IStreamingVoiceGenerator generator,VoicePreset preset)
 {
+    // Share the existing generator and its in-memory registered voice cache.
+    public ForgeVoiceRenderer WithPreset(VoicePreset selected)=>selected==preset?this:new(generator,selected);
     public async Task RenderAsync(ForgeServiceRequest request,ulong epoch,ulong element,
         Action<SurfaceAudioPacket> emit,CancellationToken ct)
     {

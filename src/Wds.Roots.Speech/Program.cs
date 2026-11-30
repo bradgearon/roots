@@ -17,7 +17,7 @@ using Wds.SixStars.Api.Voice;
 
 if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
-    Console.WriteLine("launch-speech.cmd --pid PID --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--no-record] [--raw]");
+    Console.WriteLine("launch-speech.cmd --pid PID --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
     Console.WriteLine("Explicit process-tree capture only. Focus the chosen application within 15 seconds. Ctrl+C or focus loss stops capture.");
     return 0;
 }
@@ -36,14 +36,14 @@ catch(Exception ex){
 namespace Wds.Roots.Speech
 {
     internal sealed record SpeechOptions(int Pid,string Target,bool Interpret,bool Record,bool Raw,
-        string Root,string SixStarsRoot,string Asr,string Tts,VoicePreset? Voice)
+        string Root,string SixStarsRoot,string Asr,string Tts,VoicePreset? Voice,bool Discover,bool RememberFictional)
     {
         public static SpeechOptions Parse(string[] args){
             var flags=new HashSet<string>(StringComparer.Ordinal);
             var values=new Dictionary<string,string>(StringComparer.Ordinal);
             for(int i=0;i<args.Length;i++){
                 string key=args[i];
-                if(key is "--interpret" or "--no-record" or "--raw"){
+                if(key is "--interpret" or "--no-record" or "--raw" or "--discover-voices" or "--remember-fictional-voices"){
                     if(!flags.Add(key))throw new ArgumentException("Duplicate switch.");
                 }else if(key is "--pid" or "--target" or "--voice" or "--voice-id" or "--voice-reference" or "--reference-text" or "--asr" or "--tts"){
                     if(++i>=args.Length||args[i].StartsWith("--")||!values.TryAdd(key,args[i]))throw new ArgumentException("Missing or duplicate value.");
@@ -63,13 +63,17 @@ namespace Wds.Roots.Speech
             string asr=SpeechEndpoint.Loopback(Get("--asr")??"http://127.0.0.1:8000/inference");
             string tts=SpeechEndpoint.Loopback(Get("--tts")??"http://127.0.0.1:8101");
             var preset=interpret?VoicePreset.Load(six,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
-            return new(pid,target,interpret,record,flags.Contains("--raw"),root,six,asr,tts,preset);
+            bool remember=flags.Contains("--remember-fictional-voices");
+            bool discover=flags.Contains("--discover-voices")||remember;
+            if(discover&&(!interpret||flags.Contains("--raw")))
+                throw new ArgumentException("Voice discovery requires interpretation and isolated speech.");
+            return new(pid,target,interpret,record,flags.Contains("--raw"),root,six,asr,tts,preset,discover,remember);
         }
 
     }
 
     internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
-    internal sealed record TranscriptJob(ulong Number,DateTimeOffset Start,DateTimeOffset End,string Text);
+    internal sealed record TranscriptJob(ulong Number,DateTimeOffset Start,DateTimeOffset End,string Text,string? TrackId=null);
     internal sealed record VoiceJob(TranscriptJob Source,string Text);
 
     internal sealed class SpeechRun : IDisposable
@@ -135,6 +139,11 @@ namespace Wds.Roots.Speech
                 RequiredPath("ROOTS_INWORLD_PYTHON"),Path.Combine(options.Root,"native","desktop-surface","audio","inworld_worker.py"),
                 RequiredPath("ROOTS_INWORLD_CHECKPOINT"),Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??"cuda",
                 epoch,Token,children.Attach);
+            await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
+            await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
+                options.RememberFictional?(target.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
+                speakerWorker.ModelFingerprint,options.RememberFictional,local,
+                File.ReadAllText(Path.Combine(local,"translation-token.txt")).Trim(),Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
             var renderer=generator==null?null:new ForgeVoiceRenderer(generator,options.Voice!);
@@ -152,11 +161,12 @@ namespace Wds.Roots.Speech
             if(options.Raw)Console.WriteLine("Raw diagnostic mode: Inworld separation disabled explicitly.");
             var tasks=new List<Task>{
                 CaptureAsync(native.StandardOutput.BaseStream),
-                RecognizeAsync(asr,separator),
+                speakerWorker==null?RecognizeAsync(asr,separator):
+                    RecognizeDiarizedAsync(asr,separator!,speakerWorker,speakerTracks!),
                 TranslateAsync(detector,translation),
                 WatchAsync()
             };
-            if(renderer!=null&&output!=null)tasks.Add(SpeakAsync(renderer,output,speechStop.Token));
+            if(renderer!=null&&output!=null)tasks.Add(SpeakAsync(renderer,output,speakerTracks,speechStop.Token));
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
@@ -277,6 +287,78 @@ namespace Wds.Roots.Speech
             }finally{await pipeline.CancelListeningAsync(CancellationToken.None);}
         }
 
+
+        // NeMo owns the speaker-change timeline; ASR receives completed,
+        // bounded regions in order. No source audio is written to disk.
+        // A separate bounded ASR worker lets diarization keep advancing
+        // while the previous utterance is being transcribed.
+        private async Task RecognizeDiarizedAsync(IWhisperSpeechStreamer asr,InworldStereoSeparator separator,
+            SpeakerWorker worker,SpeakerTracks tracks){
+            using var linked=CancellationTokenSource.CreateLinkedTokenSource(Token);
+            var ct=linked.Token;
+            var regions=Channel.CreateBounded<(SpeakerRegion Audio,string? Track)>(new BoundedChannelOptions(12){
+                SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
+            async Task Produce(){
+                void Queue(IReadOnlyList<SpeakerRegion> batch){
+                    foreach(var r in batch){
+                        string? track=tracks.Observe(r);
+                        // Keep even short/ambiguous speech for ASR; only a
+                        // confidently matched exclusive channel gets a Star.
+                        if(!regions.Writer.TryWrite((r,track)))
+                            throw new IOException("Speech region queue exhausted.");
+                    }
+                }
+                try{
+                    await foreach(var f in capture.Reader.ReadAllAsync(ct)){
+                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
+                        foreach(var separated in await separator.PushSeparatedAsync(input,ct))
+                            Queue(await worker.PushAsync(separated.VoiceMonoPcm,separated.Background.Ordinal,ct));
+                    }
+                    if(!ct.IsCancellationRequested)Queue(await worker.FinishAsync(ct));
+                }finally{regions.Writer.TryComplete();}
+            }
+            async Task Consume(){
+                ulong next=0;
+                var format=PcmAudioFormat.Mono16Khz();
+                await foreach(var item in regions.Reader.ReadAllAsync(ct)){
+                    var r=item.Audio;
+                    string id=Guid.NewGuid().ToString("N");
+                    try{
+                        await asr.BeginSegmentAsync(id,format,new WhisperTranscriptionOptions{
+                            Language="auto",Prompt="",TranslateToEnglish=false
+                        },ct);
+                        await asr.PushAudioAsync(id,r.Pcm,0,r.Pcm.Length,ct);
+                        var result=await asr.EndSegmentAsync(id,ct);
+                        ct.ThrowIfCancellationRequested();
+                        if(result.SegmentId!=id)throw new InvalidDataException("ASR region correlation.");
+                        string text=result.Text.Trim();
+                        if(text.Length==0)continue;
+                        if(text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>SurfaceWire.MaxText)
+                            throw new InvalidDataException("Invalid transcript length.");
+                        var job=new TranscriptJob(++next,sourceStart.AddSeconds(r.First/(double)SpeakerRegion.Rate),
+                            sourceStart.AddSeconds(r.End/(double)SpeakerRegion.Rate),text,item.Track);
+                        // No voice embeddings or source voice associations
+                        // enter Experience until the explicit later feature.
+                        CommitOriginal(job,"und");Interlocked.Increment(ref completed);
+                        if(!transcripts.Writer.TryWrite(job))Interlocked.Increment(ref translationDropped);
+                    }catch{
+                        try{await asr.CancelSegmentAsync(id,CancellationToken.None);}catch{}
+                        throw;
+                    }finally{Array.Clear(r.Pcm);}
+                }
+            }
+            Task producer=Produce(),consumer=Consume();
+            try{
+                Task first=await Task.WhenAny(producer,consumer);await first;
+                if(first==producer)await consumer;
+                else await producer;
+            }finally{
+                linked.Cancel();
+                try{await Task.WhenAll(producer,consumer);}catch{}
+                while(regions.Reader.TryRead(out var item))Array.Clear(item.Audio.Pcm);
+            }
+        }
+
         private string Id(TranscriptJob j)=>$"local:experience:speech:{run}:segment:{j.Number}";
         private void Commit(TranscriptJob j,string role,string text,string lang){
             if(tree==null)return;
@@ -318,25 +400,26 @@ namespace Wds.Roots.Speech
                 if(options.Interpret&&(Volatile.Read(ref speechDisabled)!=0||!voices.Writer.TryWrite(new(j,translated))))Interlocked.Increment(ref dropped);
             }
         }
-        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output,CancellationToken voiceToken){
-            var predictor=new SpeechLeadPredictor();
+        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output,SpeakerTracks? tracks,CancellationToken voiceToken){
             try{
                 await foreach(var job in voices.Reader.ReadAllAsync(voiceToken)){
-                    // A prediction uses measured generation speed, first PCM
-                    // latency and actual queued audio. Never infer past deadline
-                    // merely because a buffer could eventually hold the phrase.
+                    // The smart PCM reader alone adapts startup/refill to real
+                    // production timing. No per-utterance completion predictor.
                     TimeSpan remaining=job.Source.End.AddSeconds(12)-DateTimeOffset.UtcNow;
-                    if(remaining.TotalMilliseconds<=predictor.EstimateStartMs(job.Text.Length,output.QueuedFrames,output.StartupFrames)){
+                    if(remaining<=TimeSpan.Zero){
                         Interlocked.Increment(ref dropped);continue;
                     }
                     using var deadline=CancellationTokenSource.CreateLinkedTokenSource(voiceToken);
                     deadline.CancelAfter(remaining);
+                    // Snapshot the selection once at the phrase boundary.
+                    // A pending Forge never delays already translated text.
+                    VoicePreset preset=tracks?.GetReady(job.Source.TrackId)??options.Voice!;
                     var req=new ForgeServiceRequest{
-                        Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(options.Voice!.Actor),
+                        Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(preset.Actor),
                         Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
                     };
                     var timer=Stopwatch.StartNew();long frames=0,first=-1,deviceWaitMs=0;
-                    await renderer.RenderAsync(req,epoch,job.Source.Number,p=>{
+                    await renderer.WithPreset(preset).RenderAsync(req,epoch,job.Source.Number,p=>{
                         if(p.Kind==SurfaceWire.Pcm){if(first<0)first=timer.ElapsedMilliseconds;frames+=p.Frames;}
                         long before=timer.ElapsedMilliseconds;
                         output.Submit(p,deadline.Token);
@@ -344,7 +427,6 @@ namespace Wds.Roots.Speech
                     },deadline.Token);
                     Interlocked.Increment(ref spoken);
                     double durationMs=frames*1000.0/SurfaceWire.AudioRate;
-                    predictor.Observe(job.Text.Length,first,durationMs,Math.Max(1,timer.ElapsedMilliseconds-deviceWaitMs));
                     // Aggregate performance only, not captured text or audio.
                     Console.WriteLine($"Speech render: first PCM {first} ms; output {durationMs:0} ms; generation {timer.ElapsedMilliseconds} ms; device backpressure {deviceWaitMs} ms.");
                 }
