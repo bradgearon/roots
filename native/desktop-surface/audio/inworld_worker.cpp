@@ -129,6 +129,10 @@ public:
         return out;
     }
     std::vector<float> flush(){std::vector<float> out;finish(out);return out;}
+    void reset(){
+        check(audiocpp_stream_reset(session_.get()));
+        active_=false;segmentIn_=segmentOut_=quiet_=0;
+    }
 };
 void serve(Isolator& model){
     const char magic[4]={'R','V','I','1'};
@@ -139,6 +143,13 @@ void serve(Isolator& model){
         uint32_t n=0;
         const size_t got=fread(&n,1,sizeof(n),stdin);
         if(got==0&&feof(stdin))return; // cancel without synthesizing a tail
+        if(got==sizeof(n)&&n==UINT32_MAX){
+            // A discontinuity deliberately drops only the uncommitted tail.
+            // Keep the model warm; never splice two unrelated capture intervals.
+            model.reset();pending.clear();first=0;
+            const char ack[4]={'R','V','R','1'};writeExact(ack,4);fflush(stdout);
+            continue;
+        }
         if(got!=sizeof(n)||n>maxBlock||pending.size()+n>maxPending)
             throw std::runtime_error("invalid PCM block");
         std::vector<float> pcm(n);
