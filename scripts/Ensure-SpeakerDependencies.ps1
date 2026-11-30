@@ -1,6 +1,17 @@
 # Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 # Shared by the explicit speaker build and on-demand voice discovery setup.
 # No PATH edits, global installs or model upgrades.
+function Get-RootsSpeakerBackend {
+    $backend=$env:ROOTS_SPEAKER_BACKEND
+    if(-not $backend){$backend=if($env:ROOTS_DIAR_GPU -eq '-1'){'cpu'}else{'cuda'}}
+    $backend=$backend.Trim().ToLowerInvariant()
+    if($backend -notin @('cpu','cuda')){throw 'ROOTS_SPEAKER_BACKEND must be cuda or cpu.'}
+    if(($backend -eq 'cuda' -and $env:ROOTS_DIAR_GPU -eq '-1') -or
+       ($backend -eq 'cpu' -and $env:ROOTS_DIAR_GPU -and $env:ROOTS_DIAR_GPU -ne '-1')){
+        throw 'ROOTS_DIAR_GPU conflicts with ROOTS_SPEAKER_BACKEND.'
+    }
+    return $backend
+}
 function Initialize-RootsSpeakerDependencies([switch]$ModelsOnly,[switch]$SdkOnly) {
     $ErrorActionPreference='Stop'
     $ProgressPreference='SilentlyContinue'
@@ -15,7 +26,7 @@ function Initialize-RootsSpeakerDependencies([switch]$ModelsOnly,[switch]$SdkOnl
         $temp="$destination.$([Guid]::NewGuid().ToString('N')).tmp"
         try{
             Write-Host "Roots speaker: downloading $(Split-Path -Leaf $destination)"
-            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $temp -TimeoutSec 600
+            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $temp -TimeoutSec 1800
             if((Get-FileHash -Algorithm SHA256 -LiteralPath $temp).Hash -ne $sha){throw "SHA256 mismatch for $uri"}
             Move-Item -LiteralPath $temp -Destination $destination
         }finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force}}
@@ -50,8 +61,32 @@ function Initialize-RootsSpeakerDependencies([switch]$ModelsOnly,[switch]$SdkOnl
         return $files[0]
     }
     if(-not $ModelsOnly){
-        # CPU defaults keep this separate from the user's pinned CUDA and llama runtimes.
-        $nemo=Get-Sdk 'nemo-speech-0.3.0-win-x64-cpu' 'https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/nemo-speech-0.3.0-windows-x86_64-cpu.zip' '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05' '.zip'
+        # Same exact NeMo version, CUDA backend by default. The official
+        # v0.3.0 Windows x64 CUDA package uses CUDA 13.0. Keep its DLLs
+        # isolated from Inworld and all other engines.
+        $backend=Get-RootsSpeakerBackend
+        if($backend -eq 'cuda'){
+            $assetName='nemo-speech-0.3.0-windows-x86_64-cuda.zip'
+            $pin=Join-Path $base 'nemo-speech-0.3.0-win-x64-cuda.sha256'
+            if(Test-Path -LiteralPath $pin -PathType Leaf){
+                $digest=(Get-Content -LiteralPath $pin -Raw).Trim()
+            }else{
+                # Resolve the publisher's digest for the exact release once,
+                # never select latest or overwrite an existing pinned digest.
+                $release=Invoke-RestMethod -Uri 'https://api.github.com/repos/NVIDIA/NeMo-Speech.cpp/releases/tags/v0.3.0' -Headers @{'User-Agent'='Roots-native-speaker'}
+                if($release.tag_name -ne 'v0.3.0'){throw 'Unexpected NeMo release.'}
+                $assets=@($release.assets | Where-Object {$_.name -eq $assetName})
+                if($assets.Count -ne 1){throw "Missing exact NeMo CUDA package: $assetName"}
+                $publisherDigest=[string]$assets[0].digest
+                if($publisherDigest -notmatch '^sha256:[a-fA-F0-9]{64}$'){throw 'Missing publisher SHA256 for pinned NeMo CUDA package.'}
+                $digest=$publisherDigest.Substring(7)
+                Set-Content -LiteralPath $pin -Value $digest -Encoding Ascii
+            }
+            if($digest -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid cached NeMo CUDA package digest.'}
+            $nemo=Get-Sdk 'nemo-speech-0.3.0-win-x64-cuda' "https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/$assetName" $digest '.zip'
+        }else{
+            $nemo=Get-Sdk 'nemo-speech-0.3.0-win-x64-cpu' 'https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/nemo-speech-0.3.0-windows-x86_64-cpu.zip' '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05' '.zip'
+        }
         $sherpa=Get-Sdk 'sherpa-onnx-2.0.3-win-x64-md-release-no-tts' 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts-lib.tar.bz2' 'ebf6e870716c0a733b73048acff8efdd7d45febad8c7f06723e028194f09f045' '.tar.bz2'
         $nemoConfig=Find-One $nemo 'NeMoSpeechConfig.cmake'
         # The Windows no-TTS library package is a binary distribution.

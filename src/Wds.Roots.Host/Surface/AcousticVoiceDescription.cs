@@ -9,7 +9,7 @@ internal static class AcousticVoiceDescription
 {
     internal const int Rate = 16000;
     // Version identifier for the deterministic algorithm (not a model checkpoint).
-    internal const string Revision = "b04dcb615e9e73e71c451f192d031dd28cbf5c9ce";
+    internal const string Revision = "eb2c928e948a14c1bba35c87b7e7e580171bdcf4";
     internal static string Describe(ReadOnlySpan<byte> pcm, CancellationToken ct)
     {
         if (pcm.Length is < 160000 or > 480000 || (pcm.Length & 1) != 0)

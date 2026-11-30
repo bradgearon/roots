@@ -83,8 +83,11 @@ internal sealed class SpeakerTracks : IAsyncDisposable
     // After a gap, channel assignments and partially accumulated
     // samples are no longer trustworthy. Keep established embeddings
     // and ready synthetic voices, but re-evaluate the anonymous channels.
-    public void ResetStream(){
+    public void ResetStream(bool discardSamples=true){
         slots.Clear();
+        // A normal quiet boundary preserves samples for a subsequently
+        // re-matched track; an overload gap discards partial enrollment.
+        if(!discardSamples)return;
         foreach(var track in tracks.Values){
             for(int i=0;i<track.Sample.Count;i++)track.Sample[i]=0;
             track.Sample.Clear();track.ReportedSeconds=-1;
