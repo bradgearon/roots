@@ -23,7 +23,7 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
         }
         int gpu=int.Parse(Environment.GetEnvironmentVariable("ROOTS_VOICE_READING_GPU")??"0");
         if(gpu<0)throw new ArgumentException("Voice reading requires a CUDA device index.");
-        using var options=SessionOptions.MakeSessionOptionWithCudaProvider(gpu);
+        using var options=Microsoft.ML.OnnxRuntime.SessionOptions.MakeSessionOptionWithCudaProvider(gpu);
         options.GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_ALL;
         options.IntraOpNumThreads=1;options.InterOpNumThreads=1;
         var session=new InferenceSession(ModelPath,options);
