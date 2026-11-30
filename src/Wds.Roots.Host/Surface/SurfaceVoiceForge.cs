@@ -1,5 +1,4 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
-using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,21 +24,16 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly HttpClient http;
     private readonly Task runner;
-    private readonly string python, worker, modelDir, revision, device, localSecret;
-    private Process? child;
-    private Task? stderrDrain;
+    private readonly string tokenPath, localSecret;
 
-    private SurfaceVoiceForge(string python, string worker, string modelDir, string revision,
-        string device, string localSecret, string forgeToken, int port)
+    private SurfaceVoiceForge(string tokenPath, string localSecret, int port)
     {
-        this.python = python; this.worker = worker; this.modelDir = modelDir;
-        this.revision = revision; this.device = device; this.localSecret = localSecret;
+        this.tokenPath = tokenPath; this.localSecret = localSecret;
         http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port}/api/forge/v1/stars/voice/"),
             Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = 32 * 1024
         };
-        http.DefaultRequestHeaders.Add("X-Forge-Token", forgeToken);
         runner = Task.Run(RunAsync);
     }
 
@@ -48,32 +42,41 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
 
     public static SurfaceVoiceForge? TryCreate(string localSecret)
     {
-        if (Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED") != "1") return null;
+        if (Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED") != "1")
+        {
+            Console.WriteLine("Surface voice Forge disabled; start Roots with --voice-forge to enable native voice creation.");
+            return null;
+        }
         try
         {
-            string Required(string name) => Environment.GetEnvironmentVariable(name)
-                ?? throw new InvalidOperationException("Missing voice Forge configuration.");
-            string python = Required("ROOTS_TIMBRE_PYTHON");
-            string worker = Required("ROOTS_TIMBRE_WORKER");
-            string model = Required("ROOTS_TIMBRE_MODEL_DIR");
-            string revision = Required("ROOTS_TIMBRE_REVISION");
-            string tokenPath = Required("ROOTS_VOICE_FORGE_TOKEN_FILE");
-            string device = Environment.GetEnvironmentVariable("ROOTS_TIMBRE_DEVICE") ?? "cpu";
+            string tokenPath = Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_TOKEN_FILE") ??
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SixStars","forge-token.txt");
             int port = int.Parse(Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_PORT") ?? "8102");
-            if (new[] { python, worker, tokenPath }.Any(p => !Path.IsPathFullyQualified(p) || !File.Exists(p)) ||
-                !Path.IsPathFullyQualified(model) || !File.Exists(Path.Combine(model, "config.json")) ||
-                !Hex(revision, 40) || Path.GetFileName(Path.TrimEndingDirectorySeparator(model)) != revision ||
-                device is not ("cpu" or "cuda:0") || port is < 1024 or > 65535)
+            if (!Path.IsPathFullyQualified(tokenPath) || port is < 1024 or > 65535)
                 throw new ArgumentException("Invalid voice Forge configuration.");
-            string forgeToken = File.ReadAllText(tokenPath).Trim();
-            if (!Hex(forgeToken, 64)) throw new ArgumentException("Invalid Forge token.");
-            return new(python, worker, model, revision, device, localSecret, forgeToken, port);
+            Console.WriteLine($"Surface voice Forge: native .NET acoustic descriptors, Six Stars loopback port {port}.");
+            if (!File.Exists(tokenPath))
+                Console.WriteLine("Surface voice Forge: waiting for Six Stars --voice-forge to create the shared token.");
+            return new(tokenPath, localSecret, port);
         }
         catch (Exception)
         {
             Console.Error.WriteLine("Surface voice Forge disabled: invalid local configuration.");
-            return null; // Never make translation startup depend on the optional service.
+            return null;
         }
+    }
+
+    // Read the per-user token at request time so either launcher may start
+    // first. Do not store the token in logs, request URLs, or source control.
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, Uri uri, HttpContent? content, CancellationToken ct)
+    {
+        if (!File.Exists(tokenPath))
+            throw new InvalidOperationException("Six Stars Forge token is unavailable; start Six Stars with --voice-forge.");
+        string token = (await File.ReadAllTextAsync(tokenPath, ct)).Trim();
+        if (!Hex(token,64)) throw new InvalidDataException("Invalid Forge token.");
+        using var request = new HttpRequestMessage(method, uri) { Content = content };
+        request.Headers.Add("X-Forge-Token", token);
+        return await http.SendAsync(request, ct);
     }
 
     private static bool ValidLabel(string? value) => !string.IsNullOrWhiteSpace(value) &&
@@ -129,21 +132,25 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
                     var prior = await LookupAsync(job.Key, ct);
                     if (prior.HasValue) { Set(new(job.Key, "ready", prior)); continue; }
                     if (job.Pcm == null) { Set(new(job.Key, "unbound")); continue; }
-                    string prompt = await AnalyzeAsync(job.Pcm, ct);
+                    string prompt = AcousticVoiceDescription.Describe(job.Pcm, ct);
+                    Console.WriteLine("Surface voice Forge: acoustic description ready; requesting native synthetic preview.");
                     // The loopback Forge accepts a bounded, Content-Length request.
                     using var body = new StringContent(JsonSerializer.Serialize(
-                        new { bindingKey = job.Key, designPrompt = prompt, timbreRevision = revision }),
+                        new { bindingKey = job.Key, designPrompt = prompt, timbreRevision = AcousticVoiceDescription.Revision }),
                         Encoding.UTF8, "application/json");
-                    using var response = await http.PostAsync(
+                    using var response = await SendAsync(HttpMethod.Post,
                         new Uri(http.BaseAddress!.AbsoluteUri.TrimEnd('/')), body, ct);
                     response.EnsureSuccessStatusCode();
                     Set(new(job.Key, "ready", await ReadVoiceAsync(response, job.Key, ct)));
+                    Console.WriteLine("Surface voice Forge: synthetic voice-only Star ready.");
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    // A later observation can retry. Never emit source audio or model output in diagnostics.
-                    StopWorker();
+                    // Log only a safe error category/status, never the prompt or PCM.
+                    string status = ex is HttpRequestException h && h.StatusCode is { } code
+                        ? $"HTTP {(int)code}" : ex.GetType().Name;
+                    Console.Error.WriteLine("Surface voice Forge: request failed ("+status+"); check the Six Stars Forge launcher.");
                     Set(new(job.Key, "failed", Error: "voice_forge_unavailable"));
                 }
                 finally { if (job.Pcm != null) Array.Clear(job.Pcm); }
@@ -152,7 +159,6 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
         catch (OperationCanceledException) { }
         finally
         {
-            StopWorker();
             while (jobs.Reader.TryRead(out var pending))
                 if (pending.Pcm != null) Array.Clear(pending.Pcm);
         }
@@ -160,7 +166,7 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
 
     private async Task<JsonElement?> LookupAsync(string key, CancellationToken ct)
     {
-        using var response = await http.GetAsync(key, ct);
+        using var response = await SendAsync(HttpMethod.Get, new Uri(http.BaseAddress!, key), null, ct);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
         response.EnsureSuccessStatusCode();
         return await ReadVoiceAsync(response, key, ct);
@@ -179,54 +185,6 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
             string.IsNullOrWhiteSpace(root.GetProperty("voiceCloneRefText").GetString()))
             throw new InvalidDataException("Invalid Forge result.");
         return root.Clone();
-    }
-
-    private async Task<string> AnalyzeAsync(byte[] pcm, CancellationToken ct)
-    {
-        if (child == null || child.HasExited)
-        {
-            StopWorker();
-            var start = new ProcessStartInfo(python)
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
-            };
-            foreach (string arg in new[] { "-u", worker, "--model-dir", modelDir, "--revision", revision, "--device", device })
-                start.ArgumentList.Add(arg);
-            start.Environment["HF_HUB_OFFLINE"] = "1";
-            start.Environment["TRANSFORMERS_OFFLINE"] = "1";
-            child = Process.Start(start) ?? throw new InvalidOperationException("Timbre worker unavailable.");
-            stderrDrain = DrainAsync(child.StandardError);
-        }
-        // Persistent worker loads once, lazily; request-level deadlines cannot
-        // block renderer callbacks, and a failed process is never reused.
-        string payload = JsonSerializer.Serialize(new { pcm });
-        await child.StandardInput.WriteLineAsync(payload.AsMemory(), ct);
-        await child.StandardInput.FlushAsync(ct);
-        string? line = await child.StandardOutput.ReadLineAsync(ct);
-        if (line == null || line.Length > 8192) throw new InvalidDataException("Timbre response.");
-        using var doc = JsonDocument.Parse(line);
-        if (!doc.RootElement.GetProperty("ok").GetBoolean()) throw new InvalidDataException("Timbre unavailable.");
-        string prompt = doc.RootElement.GetProperty("designPrompt").GetString() ?? "";
-        if (prompt.Length is < 1 or > 512 || !prompt.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or ',' or '.' or '-'))
-            throw new InvalidDataException("Timbre acoustic description.");
-        return prompt;
-    }
-
-    private static async Task DrainAsync(StreamReader stream)
-    {
-        try { while (await stream.ReadLineAsync() != null) { } }
-        catch (IOException) { } catch (ObjectDisposedException) { }
-    }
-
-    private void StopWorker()
-    {
-        if (child == null) return;
-        try { if (!child.HasExited) { child.Kill(entireProcessTree: true); child.WaitForExit(2000); } }
-        catch (Exception) { }
-        child.Dispose();
-        child = null;
-        stderrDrain = null;
     }
 
     public async ValueTask DisposeAsync()
