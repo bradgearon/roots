@@ -107,6 +107,28 @@ internal sealed class SpeakerTimeline
     }
 }
 
+// Cheap short-window activity check on the already isolated dialogue stem.
+// This is a silence gate, not a speaker classifier. Keep quiet tails and
+// a pre-roll around wakeup; do not run a neural model on indefinite silence.
+internal static class SpeakerActivity
+{
+    internal const int QuietHoldFrames=SurfaceWire.AudioRate;
+    internal static bool HasSignal(ReadOnlySpan<byte> pcm){
+        const int block=SurfaceWire.AudioRate/50; // 20 ms
+        if(pcm.Length%2!=0)throw new InvalidDataException("Incomplete mono PCM.");
+        for(int at=0;at<pcm.Length/2;at+=block){
+            int n=Math.Min(block,pcm.Length/2-at);
+            double energy=0;
+            for(int j=0;j<n;j++){
+                double x=BinaryPrimitives.ReadInt16LittleEndian(pcm.Slice((at+j)*2,2))/32768.0;
+                energy+=x*x;
+            }
+            if(energy>=n*.003*.003)return true;
+        }
+        return false;
+    }
+}
+
 internal static class SpeechPcm
 {
     public static byte[] Mono(byte[] stereo){
