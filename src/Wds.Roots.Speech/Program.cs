@@ -17,8 +17,8 @@ using Wds.SixStars.Api.Voice;
 
 if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
-    Console.WriteLine("launch-speech.cmd --pid PID --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
-    Console.WriteLine("Explicit process-tree capture only. Focus the chosen application within 15 seconds. Ctrl+C or focus loss stops capture.");
+    Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
+    Console.WriteLine("Default: system playback mix, excluding this Roots process tree. No focus requirement; no microphone. Mix recording requires --record. Ctrl+C or desktop lock stops capture. --pid opts into the legacy foreground-only mode.");
     return 0;
 }
 try{
@@ -35,26 +35,34 @@ catch(Exception ex){
 
 namespace Wds.Roots.Speech
 {
-    internal sealed record SpeechOptions(int Pid,string Target,bool Interpret,bool Record,bool Raw,
+    internal sealed record SpeechOptions(int? Pid,string Target,bool Interpret,bool Record,bool Raw,
         string Root,string SixStarsRoot,string Asr,string Tts,VoicePreset? Voice,bool Discover,bool RememberFictional)
     {
+        internal static (int? Pid,bool Record) CaptureScope(string? requestedPid,bool all,bool record,bool noRecord){
+            if(record&&noRecord)throw new ArgumentException("Conflicting recording switches.");
+            if(requestedPid==null)return (null,record);
+            if(all||!int.TryParse(requestedPid,out int pid)||pid<=0||pid==Environment.ProcessId)
+                throw new ArgumentException("Invalid or conflicting source scope.");
+            return (pid,!noRecord); // preserve legacy opt-in process recording behavior
+        }
         public static SpeechOptions Parse(string[] args){
             var flags=new HashSet<string>(StringComparer.Ordinal);
             var values=new Dictionary<string,string>(StringComparer.Ordinal);
             for(int i=0;i<args.Length;i++){
                 string key=args[i];
-                if(key is "--interpret" or "--no-record" or "--raw" or "--discover-voices" or "--remember-fictional-voices"){
+                if(key is "--interpret" or "--all-audio" or "--record" or "--no-record" or "--raw" or "--discover-voices" or "--remember-fictional-voices"){
                     if(!flags.Add(key))throw new ArgumentException("Duplicate switch.");
                 }else if(key is "--pid" or "--target" or "--voice" or "--voice-id" or "--voice-reference" or "--reference-text" or "--asr" or "--tts"){
                     if(++i>=args.Length||args[i].StartsWith("--")||!values.TryAdd(key,args[i]))throw new ArgumentException("Missing or duplicate value.");
                 }else throw new ArgumentException("Unsupported option (replacement is not enabled).");
             }
             string? Get(string k)=>values.GetValueOrDefault(k);
-            if(!int.TryParse(Get("--pid"),out int pid)||pid<=0||pid==Environment.ProcessId)
-                throw new ArgumentException("Explicit target PID required.");
+            var (pid,record)=CaptureScope(Get("--pid"),flags.Contains("--all-audio"),flags.Contains("--record"),flags.Contains("--no-record"));
+            if(pid==null&&flags.Contains("--remember-fictional-voices"))
+                throw new ArgumentException("Durable fictional voice enrollment requires an explicitly selected application.");
             string target=Get("--target")??"en";
             if(!SurfaceWire.LanguageValid(target)||target=="und")throw new ArgumentException("Use a supported two/three-letter target.");
-            bool interpret=flags.Contains("--interpret"),record=!flags.Contains("--no-record");
+            bool interpret=flags.Contains("--interpret");
             if(!interpret&&!record)throw new ArgumentException("Enable recording or interpretation.");
             if(interpret&&!VoiceLanguageNormalizer.IsSupported(target))throw new ArgumentException("Target is unsupported by the existing Qwen voice service.");
             string root=Path.GetFullPath(Environment.CurrentDirectory);
@@ -114,9 +122,11 @@ namespace Wds.Roots.Speech
             return path;
         }
         public async Task RunAsync(){
-            using var target=Process.GetProcessById(options.Pid);
-            processName=target.ProcessName;
-            string processCreation=target.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(CultureInfo.InvariantCulture);
+            using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
+            using var self=Process.GetCurrentProcess();
+            var anchor=target??self; // exclude the actual DirectSound renderer and its children
+            processName=target?.ProcessName??"system-playback";
+            string processCreation=anchor.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(CultureInfo.InvariantCulture);
             if(options.Record){
                 var setting=control.Read();
                 if(!setting.Enabled)throw new InvalidOperationException("Experience recording is paused.");
@@ -141,7 +151,7 @@ namespace Wds.Roots.Speech
                 epoch,Token,children.Attach);
             await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
-                options.RememberFictional?(target.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
+                options.RememberFictional?(target?.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
                 speakerWorker.ModelFingerprint,options.RememberFictional,local,
                 File.ReadAllText(Path.Combine(local,"translation-token.txt")).Trim(),Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
@@ -152,12 +162,16 @@ namespace Wds.Roots.Speech
             string helper=Path.Combine(options.Root,"build","desktop-surface","Release","roots-surface-audio.exe");
             if(!File.Exists(helper))throw new FileNotFoundException("Build speech first.");
             var start=new ProcessStartInfo(helper){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
-            start.ArgumentList.Add(options.Pid.ToString(CultureInfo.InvariantCulture));start.ArgumentList.Add(processCreation);
+            start.ArgumentList.Add(anchor.Id.ToString(CultureInfo.InvariantCulture));start.ArgumentList.Add(processCreation);
+            if(target==null)start.ArgumentList.Add("--exclude-tree");
             native=Process.Start(start)??throw new IOException("Audio helper failed to start.");
             try{children.Attach(native);}catch{try{native.Kill(entireProcessTree:true);}catch{}throw;}
             // stderr has only bounded numeric diagnostic codes; never forward content.
             var drain=native.StandardError.ReadToEndAsync(Token);
-            Console.WriteLine("Roots speech: focus the explicitly chosen application within 15 seconds. Capture stops when focus is lost. Original audio is unchanged.");
+            Console.WriteLine(target==null?
+                "Roots speech: system playback mix, excluding Roots output. Switch applications freely. Original audio is unchanged.":
+                "Roots speech: focus the explicitly chosen application within 15 seconds. Capture stops when focus is lost. Original audio is unchanged.");
+            if(target==null&&options.Record)Console.WriteLine("System playback transcript recording enabled explicitly; no original PCM is stored.");
             if(options.Raw)Console.WriteLine("Raw diagnostic mode: Inworld separation disabled explicitly.");
             var tasks=new List<Task>{
                 CaptureAsync(native.StandardOutput.BaseStream),
@@ -374,7 +388,7 @@ namespace Wds.Roots.Speech
             var rows=new[]{Row("body",j.Text,language),Row("kind","speech.segment"),Row("process",processName),
                 Row("parent",$"local:experience:speech:{run}"),Row("origin","windows.wasapi.six-stars-whisper"),
                 Row("interval",JsonSerializer.Serialize(new{version=1,startUtcMs=j.Start.ToUnixTimeMilliseconds(),endUtcMs=end,state="observed"})),
-                Row("evidence",JsonSerializer.Serialize(new{version=1,processId=options.Pid,method=options.Raw?"raw-process-mix":"inworld-estimated-dialogue",timing="capture-sample-interval",confidence=(double?)null}))};
+                Row("evidence",JsonSerializer.Serialize(new{version=1,processId=options.Pid,sourceScope=options.Pid==null?"system-playback":"process-tree",method=options.Raw?"raw-playback-mix":"inworld-estimated-dialogue",timing="capture-sample-interval",confidence=(double?)null}))};
             if(!control.TryCommit(policyEpoch,()=>tree.Observe(rows)))throw new OperationCanceledException("Experience policy changed.",Token);
         }
         private async Task TranslateAsync(ILanguageDetectionService detector,SurfaceTranslationSocket translation){
