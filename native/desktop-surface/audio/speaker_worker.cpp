@@ -18,10 +18,11 @@ namespace {
 constexpr uint32_t maxInput=48000; // up to one second of 48k mono input
 constexpr size_t pendingLimit=12*rate;
 constexpr size_t embedSamples=2*rate;
+FILE* wire=stdout;
 void require(bool ok,const char* error){if(!ok)throw std::runtime_error(error);}
 template<class T> bool read(T* value,size_t n=1){return std::fread(value,sizeof(T),n,stdin)==n;}
 template<class T> void write(const T* value,size_t n=1){
-    require(std::fwrite(value,sizeof(T),n,stdout)==n,"write failed");
+    require(std::fwrite(value,sizeof(T),n,wire)==n,"write failed");
 }
 void check(nemo_speech_asr_status status){require(static_cast<int>(status)==0,"NeMo diarization failure");}
 
@@ -35,6 +36,7 @@ class Worker {
     const SherpaOnnxSpeakerEmbeddingExtractor* extractor=nullptr;
     std::array<std::vector<int16_t>,slots> clean;
     std::array<unsigned,slots> cadence{};
+    std::array<bool,slots> embedded{};
     std::vector<int16_t> pending;
     std::vector<float> probs;
     uint64_t base=0,nextFrame=0;
@@ -77,8 +79,10 @@ class Worker {
             cadence[index]+=unsigned(r.pcm.size());
             size_t n=std::min(embedSamples-buffer.size(),r.pcm.size());
             buffer.insert(buffer.end(),r.pcm.end()-n,r.pcm.end());
-            if(buffer.size()>=embedSamples&&(cadence[index]>=4*rate||cadence[index]==embedSamples||r.pcm.size()>=embedSamples)){
+            if(buffer.size()>=embedSamples&&(!embedded[index]||
+                (cadence[index]>=4*rate&&(r.dirty>0||cadence[index]>=8*rate)))){
                 out.embedding=embedding(buffer);
+                embedded[index]=!out.embedding.empty();
                 buffer.clear();cadence[index]=0;
             }
         }
@@ -155,19 +159,23 @@ void send(const std::vector<Result>& results){
         write(&first);write(&n);write(&slot);write(&d);write(&dirty);
         write(r.region.pcm.data(),n);if(d)write(r.embedding.data(),d);
     }
-    require(std::fflush(stdout)==0,"flush failed");
+    require(std::fflush(wire)==0,"flush failed");
 }
 }
 int main(int argc,char** argv){
 #ifdef _WIN32
     _setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);
+    // Keep the binary protocol separate even if an upstream library prints to stdout.
+    int fd=_dup(_fileno(stdout));if(fd<0)return 2;
+    wire=_fdopen(fd,"wb");if(!wire)return 2;
+    if(_dup2(_fileno(stderr),_fileno(stdout))!=0)return 2;
 #endif
     try{
         require(argc==4,"usage: roots-speaker-worker DIAR.gguf CAM.onnx GPU(-1=CPU)");
         int gpu=std::stoi(argv[3]);require(gpu>=-1,"gpu index");
         // Libraries must keep stdout clean; diagnostics belong on stderr.
         Worker worker(argv[1],argv[2],gpu);
-        const char magic[]={'R','S','V','1'};write(magic,4);std::fflush(stdout);
+        const char magic[]={'R','S','V','1'};write(magic,4);std::fflush(wire);
         uint32_t n=0;
         while(read(&n)){
             require(n<=maxInput,"invalid input count");
