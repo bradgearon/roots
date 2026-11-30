@@ -1,10 +1,10 @@
 # Dynamic Star voice discovery
 
-Status: initial voice-only implementation. This does not yet perform diarization,
-identify people, or automatically subscribe to the application's audio capture.
-The trusted speech provider must submit a clean sample for an already resolved
-application/character/track key. Keep the existing voice fallback until a
-forged voice is ready; never wait for a Forge result on the audio callback.
+Status: integrated experimental live speech implementation. The desktop speech
+sidecar detects anonymous speaker regions, matches them locally, and submits
+new voice observations to the existing Forge client. It keeps the existing
+fallback voice until a synthetic Star is ready and never awaits Forge on the
+capture or playback callback. Real model/device qualification remains open.
 
 ## Configure (opt-in, same Windows machine)
 
@@ -32,6 +32,86 @@ registry directory and pinned VoiceDesign snapshot. The existing Roots
 translation token authenticates the trusted local observation client; it is
 separate from the Forge token. Keep both files private and stable. Rotating the
 Roots translation secret changes the binding namespace in this first version.
+
+## Native audio activity and speaker tracking
+
+The live speech branch is included in this feature branch. The speech worker
+now has an optional native 48 kHz PCM16 → anti-aliased 16 kHz lane, continuous
+10 ms NeMo speaker probabilities, acoustic energy and eight-band Goertzel
+spectral-flux hints, 100 ms speaker-transition hysteresis, overlap/uncertainty
+handling, bounded speech regions and CAM++ matching. The DSP runs on CPU
+without a shader dispatch or GPU readback. NeMo retains streaming context;
+the change detector does not gate arbitrary audio or guess speaker identity.
+The CAM++ model is used on clean exclusive regions, initially after two
+seconds of accumulated speech and on subsequent acoustic-change/refresh
+events. The matching thresholds (0.72 match, 0.45 novel, 0.08 margin) are
+initial tuning values, not measured accuracy guarantees.
+
+Use existing, explicitly pinned x64 builds of the NeMo-Speech.cpp ASR SDK
+and sherpa-onnx C API SDK, with the actual model files and SHA-256 digests.
+API reference revisions inspected when authoring this integration:
+- NeMo-Speech.cpp e790e463b2913cff9f989a3df224c587f14b4c5c
+- sherpa-onnx f5c335b4f9e6ea8a2271e593b02e715d32a02244
+
+These revisions are source/API references, not claims of successfully built
+or bundled binaries. Do not silently upgrade any existing runtime. Provision
+Nemotron-3-Diarization converted to GGUF (eight channels, 10 ms native
+output) and CAM++ ONNX from their authorized upstream artifacts. Record the
+actual file hashes. The native worker verifies the expected output geometry
+and refuses incompatible models. Its separate output directory isolates its
+DLLs from existing Surface runtimes.
+
+Configure these variables before build-speech.cmd (after build-surface.cmd):
+
+| Variable | Value |
+| --- | --- |
+| ROOTS_SPEAKER_BUILD | 1 |
+| ROOTS_NEMO_CMAKE_DIR | Existing NeMoSpeech package configuration directory |
+| ROOTS_SHERPA_INCLUDE | Existing SDK include root containing sherpa-onnx/c-api/c-api.h |
+| ROOTS_SHERPA_LIBRARY | Existing x64 sherpa-onnx C API import library |
+| ROOTS_SPEAKER_DLL_DIRS | Semicolon-separated existing native runtime DLL directories, if needed |
+| ROOTS_DIAR_MODEL | Absolute local Nemotron-3-Diarization GGUF path |
+| ROOTS_DIAR_MODEL_SHA256 | Actual 64-hex digest of that GGUF |
+| ROOTS_CAM_MODEL | Absolute local CAM++ ONNX path |
+| ROOTS_CAM_MODEL_SHA256 | Actual 64-hex digest of that ONNX file |
+| ROOTS_DIAR_GPU | -1 (CPU, default), or explicit GPU index |
+| ROOTS_SPEAKER_WORKER | Optional absolute path overriding the built worker |
+
+Use the usual speech launch options, after starting Roots and Six Stars
+(including the voice Forge server):
+
+    launch-speech.cmd --pid 12345 --target en --interpret --discover-voices
+
+For a user-authorized fictional-character application where the user wishes
+to reuse voices across launches, explicitly use:
+
+    launch-speech.cmd --pid 12345 --target en --interpret --remember-fictional-voices
+
+The latter keeps bounded normalized speaker embeddings and anonymous track
+IDs in an application- and model-scoped private local catalog. Do not enable
+this for real-person identification. The ordinary discovery flag uses a
+fresh session namespace; it does not persist source speaker embeddings.
+Neither mode persists original recordings or publishes embeddings to the
+network. The synthetic Star remains in the Six Stars registry, independent
+of the local speaker catalog. Changing model hash isolates the matching
+space; deleting the local catalog or changing the Roots token breaks reuse.
+Only user-authorized application speech should enter the pipeline.
+
+Diarization and ASR run in separate bounded stages. Each exclusive known
+speaker's region carries its track ID through transcription and translation.
+Ambiguous speech uses the configured preset rather than an invented identity.
+Forge requests are asynchronous; at synthesis start a ready Star replaces the
+preset, without altering an in-flight phrase. The existing Qwen C++ generator
+registers the synthetic reference WAV through its existing voice registration
+API and caches the registration. Its PCM chunks enter the existing adaptive
+continuous output; no separate utterance-completion prediction is used.
+The source application's audio is not suppressed by this interpretation path.
+
+Native model-free region checks can be built with the existing Surface CMake
+tree and run using CTest. Verify the full Windows build and actual model
+inference, cross-language recognition, speaker thresholds, GPU contention,
+audio routing, first PCM, and sustained playback before treating the feature
+as production-ready.
 
 ## Provider contract
 
@@ -76,8 +156,7 @@ voice discovery alone.
 
 ## Later work
 
-Connect the provider's speaker-resolved speech event to this client;
-select the resulting synthetic voice at an utterance boundary; track source
+Track source
 character associations in the private Experience Tree; add optional review,
 rename, preview, activation, and explicit creation of interactive characters.
 A voice-only registration does not infer personality, backstory, or identity.
