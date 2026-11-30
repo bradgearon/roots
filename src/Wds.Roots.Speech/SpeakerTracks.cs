@@ -107,7 +107,11 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         }
         if(id==null)return null;
         if(!tracks.TryGetValue(id,out var track))tracks.Add(id,track=new Track());
-        if(ready.ContainsKey(id))return id;
+        if(ready.ContainsKey(id)){
+            for(int i=0;i<track.Sample.Count;i++)track.Sample[i]=0;
+            track.Sample.Clear();
+            return id;
+        }
         int remaining=SampleBytes-track.Sample.Count;
         if(remaining>0)track.Sample.AddRange(region.Pcm.AsSpan(0,Math.Min(remaining,region.Pcm.Length)).ToArray());
         // Durable bindings may already exist; resolve them without a new
