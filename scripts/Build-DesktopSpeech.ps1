@@ -54,7 +54,9 @@ if(Test-Path -LiteralPath $profile -PathType Leaf){
         }else{Write-Warning "Elusiaa reference is missing: $source. Use a registered voice ID or configure the local WAV."}
     }
 }else{Write-Warning "Elusiaa profile not found: $profile. Select a registered voice explicitly."}
-$speaker=Join-Path $build 'speaker\Release\roots-speaker-worker.exe'
+$speakerBackend=$env:ROOTS_SPEAKER_BACKEND
+if(-not $speakerBackend){$speakerBackend=if($env:ROOTS_DIAR_GPU -eq '-1'){'cpu'}else{'cuda'}}
+$speaker=Join-Path $build "speaker-$speakerBackend\Release\roots-speaker-worker.exe"
 if(-not (Test-Path -LiteralPath $speaker -PathType Leaf) -and (-not $env:ROOTS_SPEAKER_WORKER -or -not (Test-Path -LiteralPath $env:ROOTS_SPEAKER_WORKER -PathType Leaf))){
     Write-Host 'Optional speaker worker not built. First --discover-voices launch provisions the pinned native worker automatically; build-speech.cmd --speaker prepares it in advance.'
 }
