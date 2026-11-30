@@ -17,6 +17,7 @@ internal sealed class SpeakerTracks : IAsyncDisposable
     {
         public readonly List<byte> Sample=new(160000);
         public long LastAttempt;
+        public int ReportedSeconds=-1;
     }
     private readonly List<Entry> entries=[];
     private readonly Dictionary<int,string> slots=[];
@@ -101,6 +102,7 @@ internal sealed class SpeakerTracks : IAsyncDisposable
                 else if(novel&&entries.Count<MaxEntries){
                     id=Guid.NewGuid().ToString("N");
                     entries.Add(new(id,(float[])region.Embedding.Clone()));Save();
+                    Console.WriteLine($"Voice discovery: new anonymous track {Short(id)}; collecting a clean voice sample.");
                 }
                 if(id!=null)slots[region.Slot]=id;
             }
@@ -114,12 +116,17 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         }
         int remaining=SampleBytes-track.Sample.Count;
         if(remaining>0)track.Sample.AddRange(region.Pcm.AsSpan(0,Math.Min(remaining,region.Pcm.Length)).ToArray());
+        int seconds=track.Sample.Count/(SpeakerRegion.Rate*2);
+        if(seconds!=track.ReportedSeconds){
+            track.ReportedSeconds=seconds;
+            Console.WriteLine($"Voice discovery {Short(id)}: collected {track.Sample.Count/(SpeakerRegion.Rate*2.0):0.00}/5.00s clean speech.");
+        }
         // Durable bindings may already exist; resolve them without a new
         // preview. For a newly enrolled track wait for a usable source sample.
         bool enough=track.Sample.Count>=SampleBytes;
         bool lookup=catalog!=null&&track.LastAttempt==0;
         long now=Environment.TickCount64;
-        if(!pending.ContainsKey(id)&&(enough||lookup)&&(track.LastAttempt==0||now-track.LastAttempt>=2000)){
+        if(!pending.ContainsKey(id)&&(enough||lookup)&&(track.LastAttempt==0||now-track.LastAttempt>=15000)){
             byte[]? pcm=enough?track.Sample.ToArray():null;
             track.LastAttempt=now;
             var work=ResolveAsync(id,pcm,stop.Token);
@@ -130,12 +137,19 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         }
         return id;
     }
+    private static string Short(string id)=>id[..Math.Min(id.Length,8)];
     private async Task ResolveAsync(string id,byte[]? pcm,CancellationToken ct){
         try{
             using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromMinutes(11));var token=limit.Token;
+            Console.WriteLine($"Voice Forge {Short(id)}: sending {(pcm==null?"binding lookup":$"new voice observation ({pcm.Length/(SpeakerRegion.Rate*2.0):0.00}s PCM)")}.");
             var status=await client.ObserveAsync(application,id,pcm,token);
+            string? reported=null;
             while(status?.State is "queued" or "working"){
+                if(reported!=status.State){
+                    reported=status.State;
+                    Console.WriteLine($"Voice Forge {Short(id)}: {reported}.");
+                }
                 await Task.Delay(1000,token);
                 status=await client.GetAsync(status.BindingKey,token);
             }
@@ -143,9 +157,21 @@ internal sealed class SpeakerTracks : IAsyncDisposable
                 v.StarId.StartsWith("forged-",StringComparison.Ordinal)&&v.VoiceId==v.StarId&&
                 Path.IsPathFullyQualified(v.VoiceCloneAudioFile)&&File.Exists(v.VoiceCloneAudioFile)&&
                 !string.IsNullOrWhiteSpace(v.VoiceCloneRefText))
+            {
                 ready[id]=new(v.StarId,v.VoiceId,v.VoiceCloneAudioFile,v.VoiceCloneRefText);
-        }catch(OperationCanceledException){}
-        catch(Exception){/* fallback preset stays available; retry on a later clean region */}
+                Console.WriteLine($"Voice Forge {Short(id)}: synthetic Star ready; eligible for future phrases.");
+            }else{
+                string state=status?.State switch{
+                    "failed"=>"generation failed","unbound"=>"no existing binding","ready"=>"invalid or missing reference audio",
+                    "busy"=>"queue busy","unavailable"=>"service unavailable (check Roots host Forge configuration)",
+                    _=>"no usable result"
+                };
+                Console.Error.WriteLine($"Voice Forge {Short(id)}: {state}; retaining fallback preset.");
+            }
+        }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
+        catch(Exception ex){
+            Console.Error.WriteLine($"Voice Forge {Short(id)}: {ex.GetType().Name}; retaining fallback preset.");
+        }
         finally{if(pcm!=null)Array.Clear(pcm);}
     }
     public VoicePreset? GetReady(string? id)=>id!=null&&ready.TryGetValue(id,out var v)?v:null;
