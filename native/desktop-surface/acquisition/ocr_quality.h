@@ -73,10 +73,22 @@ inline bool translationCandidate(std::wstring_view text,float confidence,bool op
     auto e=textEvidence(text);
     if(!e.letters||e.symbols>e.letters||e.longestRepeat>=7)return false;
     if(!optical)return true;
-    if(e.cjk)return confidence<0||confidence>=(e.letters==1?65.f:e.cjk*2<e.letters?65.f:detectorScore>=.70f&&e.cjk>=2?38.f:52.f);
+    // Environmental texture can produce short, plausible-looking CJK strings.
+    // Require corroborating recognition when neural region evidence is weak;
+    // keep high-confidence short nameplates and strong longer title regions.
+    const bool weakRegion=detectorScore>0.f&&detectorScore<.65f;
+    if(confidence<0&&weakRegion)return false;
+    if(e.cjk){
+        if(confidence<0)return true;
+        if(e.letters==1)return confidence>=(weakRegion?85.f:65.f);
+        if(e.cjk*2<e.letters)return confidence>=65.f;
+        if(weakRegion)return confidence>=(e.letters<=3?78.f:65.f);
+        if(detectorScore>0.f&&e.letters==2)return confidence>=(detectorScore>=.80f?55.f:65.f);
+        return confidence>=(detectorScore>=.80f?45.f:52.f);
+    }
     if(e.letters<=1)return false; // isolated Latin glyph/button icon
     if(e.symbols+e.punctuation>e.letters&&e.letters<5)return false;
-    return confidence<0||confidence>=(e.letters<=3?78.f:65.f);
+    return confidence<0||confidence>=(weakRegion?80.f:e.letters<=3?78.f:65.f);
 }
 // Small, transient, contrast-normalized region signature. Not a screenshot;
 // no bytes from the frame are persisted or sent over the network. Use both
