@@ -14,6 +14,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly string target;
     private readonly SurfaceTranslationSocket socket;
     private readonly Task classifier,delivery;
+    private readonly FastTextLanguageDetectionService languageDetector=new();
     private readonly Task[] workers;
     private record Classification(bool Original,string? Source,double Priority);
     private record Work(SurfaceTextPacket Request,Classification Language,CancellationTokenSource Deadline);
@@ -85,8 +86,6 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         return true;
     }
     private static bool SameText(SurfaceTextPacket a,SurfaceTextPacket b)=>a.Text==b.Text&&a.Language==b.Language;
-    private static bool Kana(string s)=>s.Any(c=>c is >= '\u3041' and <= '\u3096' or >= '\u30a1' and <= '\u30fa');
-    private static bool Cjk(string s)=>s.Any(c=>c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
     private void WakeClassification(){try{classifySignal.Release();}catch(SemaphoreFullException){}}
     private void WakeTranslations(){for(int i=0;i<ParallelTranslations;++i)try{translateSignal.Release();}catch(SemaphoreFullException){break;}}
     private void WakeDelivery(){try{deliverySignal.Release();}catch(SemaphoreFullException){}}
@@ -104,35 +103,34 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         bool warned=false;
         try{
             // Load the existing pinned model without waiting for a game crop.
-            try{await FastTextLanguageDetectionService.Shared.DetectAsync("Language detector initialization.",ct);}
+            try{languageDetector.DetectSurface("Language detector initialization.",ct);}
             catch(OperationCanceledException) when(ct.IsCancellationRequested){return;}
-            catch(Exception){warned=true;Console.Error.WriteLine("Surface: language detector unavailable; using script and automatic source fallback");}
+            catch(Exception){warned=true;Console.Error.WriteLine("Surface: language detector unavailable; using automatic source fallback");}
             while(!ct.IsCancellationRequested){
                 SurfaceTextPacket? request;
                 lock(gate)request=scene.Values.Where(p=>!labels.ContainsKey(p.Text)&&!cache.ContainsKey(p.Text))
-                    .OrderByDescending(p=>target!="ja"&&Cjk(p.Text)).ThenBy(p=>p.Y).ThenBy(p=>p.X).ThenBy(p=>p.Element).FirstOrDefault();
+                    .OrderByDescending(p=>p.Element).FirstOrDefault();
                 if(request==null){await classifySignal.WaitAsync(ct);continue;}
                 var text=request.Text;
                 Classification classification;
-                bool kana=Kana(text);
                 try{
-                    if(!text.Any(char.IsLetter))classification=new(true,null,2);
+                    // FastText is the only language decision for text. No
+                    // extra script/length heuristics; uncertain labels still
+                    // reach PLaMo with automatic source language selection.
+                    if(!text.EnumerateRunes().Any(Rune.IsLetter))classification=new(true,null,2);
                     else{
-                        var detected=await FastTextLanguageDetectionService.Shared.DetectAsync(text,ct);
-                        bool reliable=detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language)&&
-                            (detected.Reliable||(text.Count(char.IsLetter)>=3&&detected.Confidence>=.85));
-                        if((kana&&target=="ja")||(!kana&&reliable&&detected.Language==target))
+                        var detected=languageDetector.DetectSurface(text,ct);
+                        bool reliable=detected.Reliable&&detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language);
+                        if(reliable&&detected.Language==target)
                             classification=new(true,null,2);
-                        else{
-                            string? source=kana?"ja":reliable?detected.Language:null;
-                            double priority=kana?1.0:reliable?Math.Clamp(detected.Confidence,.7,1):Cjk(text) ? .65 : .2;
-                            classification=new(false,source,priority);
-                        }
+                        else
+                            classification=new(false,reliable?detected.Language:null,
+                                double.IsFinite(detected.Confidence)?Math.Clamp(detected.Confidence,0,1):0);
                     }
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                 catch(Exception){
                     if(!warned){warned=true;Console.Error.WriteLine("Surface: language scoring failed; using automatic source fallback");}
-                    classification=new(!text.Any(char.IsLetter)||(kana&&target=="ja"),kana?"ja":null,kana?1:Cjk(text) ? .65 : .2);
+                    classification=new(!text.EnumerateRunes().Any(Rune.IsLetter),null,0);
                 }
                 lock(gate){
                     RememberLabel(text,classification);++classified;
@@ -274,6 +272,6 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     public async ValueTask DisposeAsync(){
         stop.Cancel();WakeClassification();WakeTranslations();WakeDelivery();
         try{await Task.WhenAll(workers.Append(classifier).Append(delivery));}catch(OperationCanceledException){}
-        finally{await socket.DisposeAsync();classifySignal.Dispose();translateSignal.Dispose();deliverySignal.Dispose();stop.Dispose();}
+        finally{languageDetector.Dispose();await socket.DisposeAsync();classifySignal.Dispose();translateSignal.Dispose();deliverySignal.Dispose();stop.Dispose();}
     }
 }
