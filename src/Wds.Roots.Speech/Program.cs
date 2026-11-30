@@ -212,7 +212,7 @@ namespace Wds.Roots.Speech
                 try{await drain.WaitAsync(TimeSpan.FromSeconds(1));}catch{}
                 if(native.HasExited&&native.ExitCode is >=2 and <=11)
                     Console.Error.WriteLine("Native capture exit code: "+native.ExitCode+" ("+CaptureExitReason(native.ExitCode)+").");
-                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output refills {output?.Underflows??0}.");
+                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output callback active {output?.CallbackActive??false}; output refills {output?.Underflows??0}.");
             }
         }
 
