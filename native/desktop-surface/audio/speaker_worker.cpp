@@ -184,7 +184,7 @@ int main(int argc,char** argv){
         int gpu=std::stoi(argv[3]);require(gpu>=-1,"gpu index");
         // Libraries must keep stdout clean; diagnostics belong on stderr.
         Worker worker(argv[1],argv[2],gpu);
-        const char magic[]={'R','S','V','1'};write(magic,4);std::fflush(wire);
+        const char magic[]={'R','S','V','2'};write(magic,4);std::fflush(wire);
         uint32_t n=0;
         while(read(&n)){
             if(n==UINT32_MAX){
@@ -192,6 +192,8 @@ int main(int argc,char** argv){
                 const char ack[4]={'R','S','R','1'};write(ack,4);std::fflush(wire);
                 continue;
             }
+            // Finish the active speech interval and park without unloading models.
+            if(n==UINT32_MAX-1u){send(worker.finish());continue;}
             require(n<=maxInput,"invalid input count");
             if(n==0){send(worker.finish());return 0;}
             std::vector<int16_t> in(n);require(read(in.data(),n),"truncated PCM");
