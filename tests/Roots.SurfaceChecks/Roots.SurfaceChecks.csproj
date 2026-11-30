@@ -8,5 +8,6 @@
     <Compile Include="../../src/Wds.Roots.Api/Surface/InworldStereoSeparator.cs" Link="InworldStereoSeparator.cs" />
     <Compile Include="../../src/Wds.Roots.Speech/SpeechPcm.cs" Link="SpeechPcm.cs" />
     <Compile Include="../../src/Wds.Roots.Speech/SpeechChecks.cs" Link="SpeechChecks.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Surface/AcousticVoiceDescription.cs" Link="AcousticVoiceDescription.cs" />
   </ItemGroup>
 </Project>
