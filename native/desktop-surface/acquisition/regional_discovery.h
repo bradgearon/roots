@@ -26,6 +26,11 @@ inline bool containsRegion(PixelRect outer,PixelRect inner){
 inline bool intersectsRegion(PixelRect a,PixelRect b){
     return a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;
 }
+// Detector coordinates are local to the cropped input, never desktop units.
+inline std::optional<PixelRect> mapDetectionToSource(PixelRect scope,PixelRect local){
+    if(!containsRegion({0,0,scope.right-scope.left,scope.bottom-scope.top},local))return {};
+    return PixelRect{scope.left+local.left,scope.top+local.top,scope.left+local.right,scope.top+local.bottom};
+}
 inline PixelRect uniteRegion(PixelRect a,PixelRect b){
     return {std::min(a.left,b.left),std::min(a.top,b.top),std::max(a.right,b.right),std::max(a.bottom,b.bottom)};
 }
