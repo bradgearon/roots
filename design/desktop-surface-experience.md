@@ -244,6 +244,8 @@ UI: tray and extension Tree page expose one visible master capture switch, pause
 
 ## 10. Implementation milestones and acceptance gates
 
+**Current delivery priority (2026-11-29):** Follow the [network and live speech sequence](architecture.md#immediate-implementation-sequence--network-and-live-speech-2026-11-29). Continue S5/S6 live speech in parallel with network identity, discovery and knowledge exchange. Retain the merged S3 visual translation foundation; defer remaining visual refinement and S4 multi-frame scene understanding except for critical regressions, security, privacy and lifecycle fixes. Preserve independent capture/audio controls and the existing S5/S6 acceptance gates. S7 speech routing work may progress only after live audio capability and restoration gates pass. The milestones below remain the long-term contract, not a mandatory delivery order.
+
 Each milestone is a separately testable PR, not a parallel rewrite. Do not advance to broad capture before local-only persistence and pause/stop controls pass. Default launch and existing translation remain working even when optional Surface components are absent.
 
 | Milestone | Scope and first deliverables | Acceptance gate |
