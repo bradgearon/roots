@@ -100,6 +100,11 @@ public:
         audiocpp_backend_config bc{backend.c_str(),device,threads};
         audiocpp_session* s=nullptr;check(audiocpp_session_create(m,"s2s","streaming",&bc,opts.get(),&s));session_.reset(s);
         start();
+        // Exercise lazy graph setup before RVI1 starts the capture owner.
+        // No user audio is involved; discard all synthetic warmup PCM.
+        const std::vector<float> silence(1920,0.f);
+        for(int i=0;i<6;++i)(void)push(silence);
+        (void)flush();start();
     }
     void start(){
         check(audiocpp_stream_start(session_.get(),nullptr));active_=true;
