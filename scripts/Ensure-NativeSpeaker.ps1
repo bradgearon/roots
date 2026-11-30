@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $build=Join-Path $root 'build\desktop-surface'
 . (Join-Path $PSScriptRoot 'Ensure-SpeakerDependencies.ps1')
-$mutex=New-Object System.Threading.Mutex($false,'Local\Roots.NativeSpeaker.Setup.v1')
+$mutex=[System.Threading.Mutex]::new($false,'Local\Roots.NativeSpeaker.Setup.v1')
 $held=$false
 try{
     try{$held=$mutex.WaitOne([TimeSpan]::FromMinutes(20))}
