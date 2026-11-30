@@ -135,7 +135,7 @@ namespace Wds.Roots.Speech
                 separatorBackend=Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??
                     (File.Exists(backendFile)?File.ReadAllText(backendFile).Trim():"cuda");
             }
-            if(options.Discover)SpeakerWorker.CheckConfiguration(options.Root);
+            if(options.Discover)await SpeakerWorker.EnsureConfigurationAsync(options.Root,children,Token);
             using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
             using var self=Process.GetCurrentProcess();
             var anchor=target??self; // exclude Roots playback and its children, regardless of output backend
