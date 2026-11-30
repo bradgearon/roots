@@ -135,12 +135,17 @@ namespace Wds.Roots.Speech
                 "Native WASAPI helper","Run build-speech.cmd.");
             string tokenPath=SpeechSetup.RequireFile(Path.Combine(local,"translation-token.txt"),"Roots translation token",
                 "Start the existing Roots host with launch.cmd.");
-            string? python=null,checkpoint=null,separatorScript=null;
+            string? separatorWorker=null,checkpoint=null,separatorBackend=null;
             if(!options.Raw){
-                python=SpeechSetup.EnvironmentFile("ROOTS_INWORLD_PYTHON");
-                checkpoint=SpeechSetup.EnvironmentFile("ROOTS_INWORLD_CHECKPOINT");
-                separatorScript=SpeechSetup.RequireFile(Path.Combine(options.Root,"native","desktop-surface","audio","inworld_worker.py"),
-                    "Inworld worker script","Restore the existing Roots checkout.");
+                separatorWorker=SpeechSetup.RequireFile(Environment.GetEnvironmentVariable("ROOTS_INWORLD_WORKER")??
+                    Path.Combine(options.Root,"build","desktop-surface","inworld","Release","roots-inworld-worker.exe"),
+                    "Native Inworld worker","Run build-speech.cmd.");
+                checkpoint=SpeechSetup.RequireFile(Environment.GetEnvironmentVariable("ROOTS_INWORLD_CHECKPOINT")??
+                    Path.Combine(local,"models","inworld-realtime-v1","voice-isolator-realtime-f32.gguf"),
+                    "Inworld realtime GGUF","Run build-speech.cmd, or set ROOTS_INWORLD_CHECKPOINT to a compatible local GGUF.");
+                string backendFile=Path.Combine(Path.GetDirectoryName(separatorWorker)!,"backend.txt");
+                separatorBackend=Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??
+                    (File.Exists(backendFile)?File.ReadAllText(backendFile).Trim():"cuda");
             }
             if(options.Discover)SpeakerWorker.CheckConfiguration(options.Root);
             using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
@@ -165,12 +170,10 @@ namespace Wds.Roots.Speech
             if(generator!=null){Console.WriteLine("Roots speech: connecting to local Six Stars Qwen TTS.");
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));await generator.ConnectAsync(deadline.Token);}
-            // The separator is explicitly configured and uses the pre-existing pinned
-            // worker. There is no silent raw/hosted fallback or model provisioning.
-            if(!options.Raw)Console.WriteLine("Roots speech: opening Inworld separator.");
+            // Native worker owns one warm model; no Python or silent raw fallback.
+            if(!options.Raw)Console.WriteLine("Roots speech: opening native Inworld separator ("+separatorBackend+").");
             await using var separator=options.Raw?null:await InworldStereoSeparator.OpenAsync(
-                python!,separatorScript!,checkpoint!,Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??"cuda",
-                epoch,Token,children.Attach);
+                separatorWorker!,checkpoint!,separatorBackend!,epoch,Token,children.Attach);
             if(options.Discover)Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
             await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
