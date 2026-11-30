@@ -219,3 +219,54 @@ Track source
 character associations in the private Experience Tree; add optional review,
 rename, preview, activation, and explicit creation of interactive characters.
 A voice-only registration does not infer personality, backstory, or identity.
+
+
+## Fast neural voice-presentation reading (provisional dubbing)
+
+Submit an exclusive 0.75–1 second 16 kHz PCM16 window on the native
+speaker lane as soon as possible, even before CAM++ confirms a track.
+This is a separate neural operation, not gender identity recognition,
+not a voiceprint, and not a requirement for transcription. An anonymous
+turn is keyed by generation/channel and source sample interval; only a
+reading made entirely from confirmed-track evidence may populate the
+in-memory track cache. Overlap, different tracks, gaps and new generations
+cannot inherit the previous turn's provisional reading. An uncertain
+reading can be retried on fresh speech. Initial 0.55 softmax threshold is a
+greedy heuristic, not calibrated confidence.
+
+The authenticated local binary WebSocket at
+ws://127.0.0.1:8224/api/surface/v1/neural accepts bounded RNV1 request frames
+with independent uint64 IDs. A single reader completes asynchronous client
+promises. Host admission is four active/queued requests with one GPU
+inference at a time. No HTTP polling, no PCM persistence or network
+publication, and no blocking capture, ASR, PLaMo or Forge. Class results
+are ephemeral; stale results can update only their original retained turn.
+The first request uses the already warming resident session. Failed readings
+keep the configured preset, with bounded demand-driven retries. A failed
+model initialization needs a host restart after the runtime/model is fixed.
+
+Pinned checkpoint:
+prithivMLmods/Common-Voice-Gender-Detection-ONNX at
+d26451e1fdf1759ac7d2566d4b25304e72b5614a, onnx/model_fp16.onnx,
+Apache-2.0, SHA-256
+f619ba9f6f4007b9e0c36a8872a443bcfc8169bd54b1c3bfe1e71deff9880b57.
+The optional script Ensure-VoiceReadingModel.ps1 caches and verifies it;
+build-speech.cmd --speaker and discovery launches provision it automatically.
+The Roots .NET host pins Microsoft.ML.OnnxRuntime.Gpu 1.27.0 (CUDA 13.0,
+cuDNN 9; compatible installed NVIDIA runtime DLLs required). Device 0 is
+the default, ROOTS_VOICE_READING_GPU selects another CUDA device. Existing
+NeMo, Inworld, CAM++, Qwen and PLaMo versions are unchanged. GPU session
+creation failure does not select a CPU model or block normal translation.
+
+At each phrase boundary, a loaded/generated synthetic voice always wins.
+Otherwise use a completed neural reading for the actual interval or the
+confirmed track; male-class maps to Astral Stream and female-class maps to
+Elusiaa. Astral Stream follows the actual Six Stars desktop implementation:
+its default teacher borrows the Benaveil profile/reference, using the
+astral-stream actor identity; ROOTS_ASTRAL_VOICE_ID may name a registered
+override. Both reference profiles are staged by Build-DesktopSpeech.
+If either preset or a reading is unavailable use the configured fallback.
+Never change a phrase already being synthesized. The class does not alter
+the speaker identity, embeddings, synthetic Forge registration or durable
+speaker catalogs. Live model graph compatibility, short-window multilingual
+quality, GPU occupancy and first-phrase latency require Windows/CUDA tests.

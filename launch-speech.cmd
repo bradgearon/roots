@@ -9,6 +9,13 @@ if not exist "%SPEECH%" (
   popd
   exit /b 1
 )
+set "ROOTS_NEURAL_DISCOVERY="
+for %%A in (%*) do if /i "%%~A"=="--discover-voices" set "ROOTS_NEURAL_DISCOVERY=1"
+for %%A in (%*) do if /i "%%~A"=="--remember-fictional-voices" set "ROOTS_NEURAL_DISCOVERY=1"
+if defined ROOTS_NEURAL_DISCOVERY (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Ensure-VoiceReadingModel.ps1"
+  if errorlevel 1 echo Optional voice neural reading model unavailable. Continuing speech normally.
+)
 dotnet "%SPEECH%" %*
 set "RC=%ERRORLEVEL%"
 popd
