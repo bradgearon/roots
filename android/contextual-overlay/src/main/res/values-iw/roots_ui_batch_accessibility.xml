@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"התרגום מוכן. לחיצו כדי לצפות."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"תרגום מלא. לחיצו כדי לסגור."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"תרגם את פוסט X הזה באמצעות PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"תרגום X מקומי של Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nהקשו להסיר"</string>
+    <string name="roots_ui_roots_nearby_exchange">"שורשים · חילופי קרבה"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"חילופי שורשים בסביבה"</string>
+    <string name="context_overlay_title">"שכבת תרגום X"</string>
+</resources>

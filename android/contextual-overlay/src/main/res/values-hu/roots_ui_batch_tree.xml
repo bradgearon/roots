@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Fát nem lehet lekérni"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nÉpítsük fel a gyökereket a natív Tree-vel és egy SQLite-alapú kombinációval, amely tartalmazza az sqlite3.c és az sqlite3.h fájlokat."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Cseréld le a G:/sdk/sqlite elnevezést a tényleges SQLite forráskönyvtáradra. A fordítás Tree nélkül is működik; a helyi képzés viszont nem."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nHozzáférhetőség:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Fák diagnosztikája"</string>
+    <string name="roots_ui_compile_gguf">"GGUF összeállítása"</string>
+    <string name="roots_ui_capture">"Elfogás"</string>
+    <string name="roots_ui_search_refresh_feed">"Hírfolyam keresése / frissítése"</string>
+    <string name="roots_ui_branch_all_records">"Ág: összes rekord"</string>
+    <string name="roots_ui_view_grouped_records">"Nézet: csoportosított rekordok"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Nézet: összes nyers töredék"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Tiszta helyi fák és pillanatképek"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s betöltött tételek rögzítése"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nÖsszes tárolt töredék: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s tárolt töredékek · %2$s rögzítés · %3$s betöltés"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nFájl nem érhető el: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Nincs egyező töredék."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Még nincsenek csoportosított rekordok. Böngésszen X-en, vagy váltson az összes nyers töredékre."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s betöltve · %2$s rögzítése"</string>
+    <string name="roots_ui_query_failed_1_s">"Érdeklődés sikertelen: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Ág választása"</string>
+    <string name="roots_ui_branch_1_s">"Ág: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Elérhetetlen ágak: %1$s"</string>
+    <string name="roots_ui_branch_name">"Ág neve"</string>
+    <string name="roots_ui_literal_interest_phrase">"Szó szerinti érdeklődési kifejezés"</string>
+    <string name="roots_ui_create_local_branch_agent">"Helyi branch agent létrehozása"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Az elsődleges ügynökök kitöltik a hiányokat és gyűjtik össze a megfelelő helyi töredékeket. A Lily szemantikai érzékelői és a külső kutatások később lesznek elérhető funkciók."</string>
+    <string name="roots_ui_create">"Létrehozás"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Távolítsuk el ezt az ügynököt és annak ágtagságát? A megfigyelések változatlanok."</string>
+    <string name="roots_ui_clear_local_tree">"Tiszta helyi fa?"</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"કોઓર્ડિનેશન બદલાયું · Rank પર ટેપ કરો / રિફ્રેશ કરો"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"નવું બાહ્ય જ્ઞાન સંગ્રહિત કર્યું · તૈયાર થયા પછી Rank ટેપ કરો / રિફ્રેશ કરો"</string>
+    <string name="roots_ui_native_tree_unavailable">"નેટિવ ટ્રી ઉપલબ્ધ નથી"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nટાઇમલાઇન ટેક્સ્ટને સાચવવા અને બ્રાઉઝ કરવા માટે ટ્રી સપોર્ટ સાથે રૂટ્સ બનાવો. બિલ્ડ સૂચનાઓ માટે ટ્રી ઓફ લાઇફ ખોલો."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"સૌ પ્રથમ Settings માં X ટેક્સ્ટ પ્રોસેસિંગ સક્ષમ કરો. લોકલ નોલેજ રિટેન્શન એ અલગ પસંદગી છે."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"તમામ દેખાતા X ટેક્સ્ટને લોકલી રાખવા?"</string>
+    <string name="roots_ui_reading_local_knowledge">"સ્થાનિક જાણકારી વાંચવી…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"તમામ સુસંગત જ્ઞાન દર્શાવેલ છે"</string>
+    <string name="roots_ui_ranking">"રેન્કિંગ…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s જ્ઞાનના રેકોર્ડ્સ · %2$s ટુકડાઓ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"તમારું ટ્રી ખાલી છે. Roots Mesh પાસેથી જ્ઞાન મેળવો અથવા લોકલ કેપ્ચર સક્રિય કરો."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"કોઈ ગ્રુપ કરેલા રેકોર્ડ્સ મેચ નથી થયા. બીજો શબ્દ શોધો અથવા X બ્રાઉઝ કરો."</string>
+    <string name="roots_ui_retry">"ફરીથી પ્રયાસ કરો"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"સ્થાનિક ટ્રીને રેન્ક કરી શકાયું નહીં"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"સ્થાનિક જાણકારી ઉપલબ્ધ નથી. Tree of Life તપાસો અને કન્ફિગ્યુરેશન બનાવો."</string>
+</resources>

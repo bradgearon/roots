@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"தயாரிப்பு"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"குரிப்டோகிராஃபிக்கலாக சீரற்ற பெயர்ச்சொற்கள் மற்றும் குருலங்கள். தேர்ந்தெடுக்கப்பட்ட பொதுவான நுண்ணறிவு மாதிரி ஐந்து ஜோடிகளைத் தேர்ந்தெடுத்து, இரண்டு கோரிக்கைகளில் உள்ளூர் முறையில் அவற்றைத் தீர்க்கிறது. எதுவும் சேமிக்கப்படுவதில்லை அல்லது பகிரப்படுவதில்லை."</string>
+    <string name="roots_ui_download_selected_model">"தேர்ந்தெடுக்கப்பட்ட மாதிரியைப் பதிவிறக்கவும்"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"புதிய பெயர்ச்சொற்கள் மற்றும் வினைச்சொற்களை உருவாக்கவும்"</string>
+    <string name="roots_ui_profile">"சுயவிவரம்"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"கோரிக்கை 2-இல் உள்ள ஒவ்வொரு தீர்வையும் மதிப்பிடுக"</string>
+    <string name="roots_ui_run_two_requests">"இரண்டு கோரிக்கைகளை இயக்கவும்"</string>
+    <string name="roots_ui_ready">"தயாராக"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · தேர்வு மற்றும் சாதாரண செயல்பாடு"</string>
+    <string name="roots_ui_not_run">"இயக்கப்படவில்லை"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · இடமாற்றம் மற்றும் தெளிவுத்திறன்"</string>
+    <string name="roots_ui_independent_request_2_input">"சுதந்திர கோரிக்கை 2 உள்ளீடு"</string>
+    <string name="roots_ui_not_prepared">"தயாராக இல்லை"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"பெயர்ச்சொற்கள்: %1$s\n\nக்கொள்கள்: %2$s"</string>
+    <string name="roots_ui_waiting">"காத்திருக்கிறேன்…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"செல்லுபடியாகும் தேர்வுக்காகக் காத்திருக்கிறது"</string>
+    <string name="roots_ui_not_started">"தொடங்கவில்லை"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"உள்ளூர் இன்ஃபெரன்ஸ் என்ஜினில் வரிசையில் உள்ளது…"</string>
+    <string name="roots_ui_generating">"உருவாக்கி வருகிறது…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"செல்லாத மாதிரி வெளியீடு:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"தொடங்கவில்லை — கோரிக்கை 1 செல்லாதது"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"தயார் செய்யப்படவில்லை — கோரிக்கை 1 நிறைவடையவில்லை"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"தொடங்கப்படவில்லை — கோரிக்கை 1 நிறைவடையவில்லை"</string>
+    <string name="roots_ui_request_2_failed">"கோரிக்கை 2 தோல்வியடைந்தது"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 கோரிக்கைகள் · மொத்தம் %2$s ms\nதேர்வு: %3$s டோக்கன்கள் · தெளிவுத்திறன்: %4$s டோக்கன்கள்"</string>
+</resources>

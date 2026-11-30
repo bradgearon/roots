@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"బహిరంగ జ్ఞానాన్ని లోడ్ చేస్తున్నారు…"</string>
+    <string name="roots_ui_encounters">"‹ సమావేశాలు"</string>
+    <string name="roots_ui_could_not_read_external_publications">"బాహ్య ప్రచురణలను చదవలేకపోయాను"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s ఇటీవలి రసీదులు · బాహ్య రిఫరెన్స్‌లుగా స్వయంచాలకంగా నిల్వ చేయబడ్డాయి"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"సోర్స్ పియర్ %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"ప్రధాన ట్రీలో నిలుపుకోబడింది"</string>
+    <string name="roots_ui_pending_tree_retention">"పెండింగ్ ట్రీ రిటెన్షన్"</string>
+    <string name="roots_ui_retry_tree_retention">"రీట్రై ట్రీ రిటెన్షన్"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"మీ ట్రీలోకి ప్రజా జ్ఞానాన్ని తీసుకురావాలా?"</string>
+    <string name="roots_ui_bring_inside">"లోపలికి తీసుకురావండి"</string>
+    <string name="roots_ui_imported_into_your_tree">"మీ చెట్టులోకి దిగుమతి చేయబడింది"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"ఇంపోర్ట్ విఫలమైంది · ప్రైవేట్ యాక్సెస్ మంజూరు కాలేదు"</string>
+</resources>

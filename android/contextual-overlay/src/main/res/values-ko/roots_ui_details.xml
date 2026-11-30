@@ -17,7 +17,7 @@
     <string name="roots_ui_external_sub">"공유 두뇌 · 공개 게시물"</string>
     <string name="roots_ui_poetic_sub">"Forge 실험실 · 두 번의 로컬 추론 요청"</string>
     <string name="roots_ui_history_sub">"실시간 · 이 휴대전화의 실제 요청"</string>
-    <string name="roots_ui_desktop_key_help">"데스크톱에서 get-key.cmd를 실행해 키와 TLS 인증서 지문을 함께 복사하세요. 아래에 한 번 붙여넣으세요."</string>
+    <string name="roots_ui_desktop_key_help">"데스크톱에서 get-key.cmd 명령을 실행해 키와 TLS 인증서 지문을 함께 복사하세요. 아래에 한 번 붙여넣으세요."</string>
     <string name="roots_ui_desktop_test_help">"고정된 샘플로 데스크톱만 테스트합니다. 휴대전화로 대체 실행하지 않습니다."</string>
     <string name="roots_ui_mesh_listening_help">"수신 대기를 시작하면 연결된 피어와 트리를 공유합니다."</string>
     <string name="roots_ui_mesh_bluetooth_help">"Bluetooth가 Axon을 발견하고 연결합니다. 수신 시 사용 가능한 최적의 전송 방식을 자동으로 사용합니다."</string>

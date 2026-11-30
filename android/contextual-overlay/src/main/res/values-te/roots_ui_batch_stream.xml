@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"కోఆర్డినేషన్ మారింది · Rank ను ట్యాప్ చేయండి / రిఫ్రెష్ చేయండి"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"కొత్త బాహ్య జ్ఞానం నిల్వ చేయబడింది · సిద్ధమైనప్పుడు Rank ను ట్యాప్ చేయండి / రిఫ్రెష్ చేయండి"</string>
+    <string name="roots_ui_native_tree_unavailable">"నేటివ్ ట్రీ అందుబాటులో లేదు"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nటైమ్‌లైన్ టెక్స్ట్‌ను నిలుపుకోవడానికి మరియు బ్రౌజ్ చేయడానికి ట్రీ సపోర్ట్‌తో కూడిన బిల్డ్ రూట్స్‌ను రూపొందించండి. బిల్డ్ సూచనల కోసం ట్రీ ఆఫ్ లైఫ్‌ను తెరవండి."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"మొదట సెట్టింగ్స్‌లో X టెక్స్ట్ ప్రాసెసింగ్‌ను ఎనేబుల్ చేయండి. లోకల్ నాలెడ్జ్ రిటెన్షన్ అనేది విడిగా ఎంచుకోవాల్సిన అంశం."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"కనిపించే అన్ని X టెక్స్ట్‌లను లోకల్‌గా ఉంచాలా?"</string>
+    <string name="roots_ui_reading_local_knowledge">"స్థానిక సమాచారాన్ని చదవడం…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"సరిపోయే మొత్తం జ్ఞానం ప్రదర్శించబడింది"</string>
+    <string name="roots_ui_ranking">"ర్యాంకింగ్…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s జ్ఞాన రికార్డులు · %2$s ముక్కలు · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"మీ చెట్టు ఖాళీగా ఉంది. Roots Mesh నుండి జ్ఞానాన్ని పొందండి లేదా లోకల్ క్యాప్చర్‌ను ఎనేబుల్ చేయండి."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"గ్రూప్ చేయబడిన రికార్డులలో ఏవీ కలిసిపోలేదు. మరొక పదాన్ని వెతకండి లేదా Xని బ్రౌజ్ చేయండి."</string>
+    <string name="roots_ui_retry">"తిరిగి ప్రయత్నించండి"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"లోకల్ ట్రీని ర్యాంక్ చేయలేకపోయింది"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"స్థానిక సమాచారం అందుబాటులో లేదు. ట్రీ ఆఫ్ లైఫ్‌ను తనిఖీ చేసి, కాన్ఫిగరేషన్‌ను రూపొందించండి."</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Nagbago ang koordinasyon · i-tap ang Rank / refresh"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Bagong external knowledge na na-retain · i-tap ang Rank / refresh kapag handa na"</string>
+    <string name="roots_ui_native_tree_unavailable">"Hindi available ang Native Tree"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nBumuo ng mga Root na may suporta ng Tree upang mapanatili at ma-browse ang teksto ng timeline. Buksan ang Tree of Life para sa mga instruksyon sa pagbuo."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Una, i-enable ang X text processing sa Settings. Ang local knowledge retention ay isang hiwalay na opsyon."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"I-retain ba ang lahat ng nakikita na X text nang lokal?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Binabasa ang lokal na kaalaman…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Lahat ng tumutugmang kalaman na ipinakita"</string>
+    <string name="roots_ui_ranking">"Pag-rank…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s mga rekord ng kaalaman · %2$s mga fragment · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Wala ang laman ng iyong puno. Humigit ng kaalaman mula sa Roots Mesh o i-enable ang local capture."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Walang tumutugmang mga grouped record. Maghanap ng ibang termino o i-browse ang X."</string>
+    <string name="roots_ui_retry">"Subukan muli"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Hindi na-rank ang lokal na Tree"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Walang available na lokal na kaalaman. Tingnan ang Tree of Life at bumuo ng configuration."</string>
+</resources>

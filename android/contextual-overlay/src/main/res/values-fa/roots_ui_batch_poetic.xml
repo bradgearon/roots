@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"آماده‌سازی"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"اسم‌ها و فعل‌های تصادفی رمزنگاری. مدل هوش عمومی منتخب، پنج جفت را انتخاب کرده و آن‌ها را به‌صورت محلی در دو درخواست حل می‌کند. هیچ‌چیز ذخیره یا به اشتراک گذاشته نمی‌شود."</string>
+    <string name="roots_ui_download_selected_model">"دانلود مدل انتخاب‌شده"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"تولید اسم‌ها و فعل‌های جدید"</string>
+    <string name="roots_ui_profile">"پروفایل"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"هر یک از رزولوشن‌ها را در درخواست ۲ رتبه‌بندی کنید"</string>
+    <string name="roots_ui_run_two_requests">"دو درخواست اجرا کنید"</string>
+    <string name="roots_ui_ready">"آماده"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"۱ · انتخاب و اقدام معمولی"</string>
+    <string name="roots_ui_not_run">"اجرا نشده"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"۲ · جابه‌جایی و رزولوشن"</string>
+    <string name="roots_ui_independent_request_2_input">"درخواست مستقل ۲ ورودی"</string>
+    <string name="roots_ui_not_prepared">"آماده نشده"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"اسم‌ها: %1$s\n\nفعل‌ها: %2$s"</string>
+    <string name="roots_ui_waiting">"منتظرم…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"منتظر انتخاب معتبر"</string>
+    <string name="roots_ui_not_started">"شروع نشده"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"در صف موتور استنتاج محلی…"</string>
+    <string name="roots_ui_generating">"در حال تولید…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"خروجی مدل نامعتبر:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"شروع نشده — درخواست ۱ نامعتبر"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"آماده نشده — درخواست ۱ تکمیل نشد"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"شروع نشد — درخواست ۱ تکمیل نشد"</string>
+    <string name="roots_ui_request_2_failed">"درخواست ۲ شکست خورد"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n۲ درخواست · مجموع %2$s میلی‌ثانیه\nانتخاب: %3$s توکن · رزولوشن: %4$s توکن"</string>
+</resources>

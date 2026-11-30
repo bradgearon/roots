@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"అనువాదం సిద్ధంగా ఉంది. చూడటానికి ట్యాప్ చేయండి."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"పూర్తి అనువాదం. మూసివేయడానికి ట్యాప్ చేయండి."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"ఈ X పోస్ట్‌ను PLaMoతో అనువదించండి"</string>
+    <string name="roots_ui_roots_local_x_translation">"రూట్స్ లోకల్ X ట్రాన్స్‌లేషన్"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nక్లిక్ చేయండి తొలగించడానికి"</string>
+    <string name="roots_ui_roots_nearby_exchange">"రూట్స్ · సమీపంలోని ఎక్స్ఛేంజ్"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"సమీపంలోని మూలాల మార్పిడి"</string>
+    <string name="context_overlay_title">"X ట్రాన్స్‌లేషన్ ఓవర్‌లే"</string>
+    <string name="context_overlay_service_label">"రూట్స్ X ట్రాన్స్‌లేషన్ ఓవర్‌లే"</string>
+</resources>

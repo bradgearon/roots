@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"번역 완료. 탭하여 확인하세요."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"전체 번역. 탭하여 닫기."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"이 X 게시물을 PLaMo로 번역해 줘"</string>
+    <string name="roots_ui_roots_local_x_translation">"Roots 로컬 X 변환"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\n탭하여 닫기"</string>
+    <string name="roots_ui_roots_nearby_exchange">"루츠 · 인근 거래소"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"인근 뿌리 교환"</string>
+    <string name="context_overlay_title">"X 번역 오버레이"</string>
+</resources>

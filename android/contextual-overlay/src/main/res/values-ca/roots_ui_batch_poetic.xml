@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Preparació"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Nouns i verbs criptogràficament aleatoris. El model d\'intel·ligència general seleccionat tria cinc parelles i les resol localment en dues sol·licituds. No es guarda ni es comparteix res."</string>
+    <string name="roots_ui_download_selected_model">"Descarregar el model seleccionat"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Genera nous noms i verbs"</string>
+    <string name="roots_ui_profile">"Perfil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Valora cada resolució de la sol·licitud 2"</string>
+    <string name="roots_ui_run_two_requests">"Executar dues sol·licituds"</string>
+    <string name="roots_ui_ready">"Preparat"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Selecció i acció ordinària"</string>
+    <string name="roots_ui_not_run">"No s\'ha executat"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Desplaçament i resolució"</string>
+    <string name="roots_ui_independent_request_2_input">"Sol·licitud independent 2 entrada"</string>
+    <string name="roots_ui_not_prepared">"No preparat"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Sòls: %1$s\n\nVerbs: %2$s"</string>
+    <string name="roots_ui_waiting">"Esperant…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Esperant una selecció vàlida"</string>
+    <string name="roots_ui_not_started">"No ha començat"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Esperança al motor d\'inferència local…"</string>
+    <string name="roots_ui_generating">"Generant…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Sortida del model no vàlida:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"No s\'ha iniciat — sol·licitud 1 no vàlida"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"No preparat — la sol·licitud 1 no s\'ha completat"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"No s\'ha iniciat — la sol·licitud 1 no s\'ha completat"</string>
+    <string name="roots_ui_request_2_failed">"La sol·licitud 2 ha fallat"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 sol·licituds · %2$s ms total\nSelecció: %3$s tokens · resolució: %4$s tokens"</string>
+</resources>

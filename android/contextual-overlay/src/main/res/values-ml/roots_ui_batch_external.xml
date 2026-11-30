@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"പൊതുവിജ്ഞാനം ലോഡ് ചെയ്യുന്നു…"</string>
+    <string name="roots_ui_encounters">"‹ കൂടിക്കാഴ്ചകൾ"</string>
+    <string name="roots_ui_could_not_read_external_publications">"ബാഹ്യ പ്രസിദ്ധീകരണങ്ങൾ വായിക്കാൻ കഴിഞ്ഞില്ല"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s സമീപകാല പ്രതികൂലങ്ങൾ · ബാഹ്യ റഫറൻസുകളായി സ്വയമേവ സൂക്ഷിക്കപ്പെടുന്നു"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"സോഴ്സ് പിയർ %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"പ്രധാന വൃക്ഷത്തിൽ നിലനിർത്തി"</string>
+    <string name="roots_ui_pending_tree_retention">"പെൻഡിംഗ് ട്രീ റിറ്റെൻഷൻ"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree റിറ്റെൻഷൻ"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"നിങ്ങളുടെ ട്രീയിലേക്ക് പൊതുജനങ്ങളുടെ അറിവ് കൊണ്ടുവരുമോ?"</string>
+    <string name="roots_ui_bring_inside">"അകത്തേക്ക് കൊണ്ടുവരുക"</string>
+    <string name="roots_ui_imported_into_your_tree">"നിങ്ങളുടെ മരത്തിലേക്ക് ഇറക്കുമതി ചെയ്തത്"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"ഇംപോർട്ട് പരാജയപ്പെട്ടു · പ്രൈവറ്റ് ആക്സസ് നൽകിയില്ല"</string>
+</resources>

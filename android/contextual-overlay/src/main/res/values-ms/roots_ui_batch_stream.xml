@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Penyelarasan telah berubah · ketik Rank / segarkan"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Pengetahuan luaran baharu telah disimpan · tekan Rank / segarkan apabila sudah sedia"</string>
+    <string name="roots_ui_native_tree_unavailable">"Pokok Asli tidak tersedia"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nBina Akar dengan sokongan Pokok untuk menyimpan dan melayari teks garis masa. Buka Tree of Life untuk arahan pembinaan."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Pertama, sahkan pemprosesan teks X dalam Tetapan. Pengurangan pengetahuan tempatan adalah pilihan berasingan."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Kekalkan semua teks X yang kelihatan secara tempatan?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Membaca pengetahuan tempatan…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Semua pengetahuan yang sepadan dipaparkan"</string>
+    <string name="roots_ui_ranking">"Penarafan…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s rekod pengetahuan · %2$s fragmen · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Pokok anda kosong. Terima pengetahuan daripada Roots Mesh atau aktifkan tangkapan tempatan."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Tiada rekod berkumpulan yang sepadan. Cari istilah lain atau layari X."</string>
+    <string name="roots_ui_retry">"Cuba semula"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Tidak dapat mengurutkan Pokok tempatan"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Pengetahuan tempatan tidak tersedia. Semak Tree of Life dan bina konfigurasi."</string>
+</resources>

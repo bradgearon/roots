@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"변경된 설정을 분석하기 전에 새로운 연결 테스트를 수행하세요."</string>
+    <string name="roots_ui_connection_report_ready">"연결 보고서 준비 완료."</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"%2$s에서 %1$s으로 분석할 준비가 되었습니다. 모델은 연결 확인을 수신하며, 초청 자격 증명과 그래프 콘텐츠는 제외됩니다."</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"연결 보고서를 렌더링할 수 없습니다 (%1$s)."</string>
+    <string name="roots_ui_checking_this_device">"이 기기를 확인 중…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"선택한 피어 연결을 테스트 중…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"연결 확인 중…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"진단 요청을 준비할 수 없습니다 (%1$s)."</string>
+    <string name="roots_ui_queued_for_1_s">"%1$s 대기 중…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"분석 중 설정이 변경되었습니다. 새로 연결 테스트를 실행해 주세요."</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"지능 해석\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"지능 기능을 사용할 수 없습니다: %1$s\n측정된 연결 보고서는 위에 계속 표시됩니다. 지능 모델 설정에서 선택한 모델과 연결을 확인하십시오."</string>
+    <string name="roots_ui_clipboard_unavailable">"클립보드를 사용할 수 없습니다."</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"연결 보고서가 복사되었습니다. 초대 자격 증명은 제외되었습니다."</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"초대장이 복사되었습니다. 의도한 상대방에게만 공유해 주세요."</string>
+    <string name="roots_ui_start_listening_first">"먼저 들어보세요."</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"저장된 피어 액세스는 리스너 재시작 후에도 유지됩니다. 소스 주소나 액세스 정보가 변경된 경우에만 새로운 초대장을 붙여넣으세요."</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"모든 지식은 기본적으로 필수 항목입니다. 선택 주제 및 FFN 그룹은 해당 지식의 흐름을 우선시합니다. 예: music | 7:12,8:2."</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"편집 완료 .axon · %1$s 피어(들)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">"초대된 피어 %1$s명에 .axon 연결"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"런타임 Axon 액세스 허용하기?"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"30분 동안 런타임 지식 요청을 활성화합니다."</string>
+    <string name="roots_ui_arm">"팔"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · 인근 액손은 모든 Root 지식을 구독하며, 프라이빗 LAN 할당은 별도입니다."</string>
+    <string name="roots_ui_calculating_local_flow">"로컬 플로우 계산 중…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"네이티브 트리를 지식으로 받을 수 없습니다."</string>
+    <string name="roots_ui_reading_axon_inventories">"Axon 인벤토리 읽기…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"선택된 액손으로부터 지식을 수신 중…"</string>
+    <string name="roots_ui_private_lan_1_s">"사설 LAN · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"아래에 표시된 결과를 확인하십시오 · 공개 Axon 진행 상태는 사설 LAN 진단 결과와 무관합니다."</string>
+    <string name="roots_ui_topic_wanted_label">"주제 / 원하는 레이블"</string>
+    <string name="roots_ui_shareable_remembrance">"공유 가능한 기억"</string>
+    <string name="roots_ui_optional_public_x_post_url">"선택 사항인 공개 X 게시물 URL"</string>
+    <string name="roots_ui_language_code">"언어 코드"</string>
+</resources>

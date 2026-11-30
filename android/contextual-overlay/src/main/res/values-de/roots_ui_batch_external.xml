@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Öffentliches Wissen wird geladen…"</string>
+    <string name="roots_ui_encounters">"‹ Begegnungen"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Externe Publikationen konnten nicht gelesen werden"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s jüngste Einnahmen · automatisch als externe Referenzen gespeichert"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"Quelle-Peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"Im Hauptbaum beibehalten"</string>
+    <string name="roots_ui_pending_tree_retention">"Behaltung von Pending-Bäumen"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree-Beibehaltung"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Bringen Sie öffentliche Informationen in Ihren Baum ein?"</string>
+    <string name="roots_ui_bring_inside">"Einbringen"</string>
+    <string name="roots_ui_imported_into_your_tree">"In Ihren Baum importiert"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Import fehlgeschlagen · kein privater Zugriff gewährt"</string>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"កំពុងផ្ទុកចំណេះដឹងសាធារណៈ…"</string>
+    <string name="roots_ui_encounters">"‹ ការជួបគ្នា"</string>
+    <string name="roots_ui_could_not_read_external_publications">"មិនអាចអានឯកសារបោះពុម្ពខាងក្រៅបានទេ"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s វិក្កយបត្រថ្មីៗ · ត្រូវបានរក្សាទុកដោយស្វ័យប្រវត្តិជាឯកសារយោងខាងក្រៅ"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"ប្រភព peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"រក្សាទុកក្នុងមែកចម្បង"</string>
+    <string name="roots_ui_pending_tree_retention">"ការរក្សាទុកដើមឈើដែលកំពុងរង់ចាំ"</string>
+    <string name="roots_ui_retry_tree_retention">"ការរក្សាទុក Tree ឡើងវិញ"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"តើអ្នកចង់នាំយកចំណេះដឹងសាធារណៈមកប្រើប្រាស់ក្នុងដើមឈើរបស់អ្នកដែរឬទេ?"</string>
+    <string name="roots_ui_bring_inside">"នាំចូលមកខាងក្នុង"</string>
+    <string name="roots_ui_imported_into_your_tree">"នាំចូលទៅក្នុងដើមឈើរបស់អ្នក"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"ការនាំចូលបានបរាជ័យ · មិនទទួលបានសិទ្ធិចូលប្រើប្រាស់ឯកជននោះទេ"</string>
+</resources>

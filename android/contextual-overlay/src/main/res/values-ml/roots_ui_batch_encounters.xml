@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"സമീപത്തെ എക്സ്ചേഞ്ച് അനുവദിക്കുക"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"പരിമിത മോഡ്: ലിങ്ക് ചെയ്ത ഒറിജിനലുകൾ മാത്രം. താഴെ നൽകിയിരിക്കുന്ന ഫുൾ റൂട്ട് മോഡിൽ ലിങ്ക് ചെയ്യാത്ത അറിവുകളും, എല്ലാ ട്രീ നിരീക്ഷണങ്ങളും ബ്രാഞ്ചുകളും ഉൾപ്പെടുന്നു."</string>
+    <string name="roots_ui_share_full_root_graph">"പൂർണ്ണമായ റൂട്ട് ഗ്രാഫ് പങ്കിടുക"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"സമീപത്തെ സബ്‌സ്‌ക്രിപ്‌ഷനുകൾ ഓഫ്‌ലൈനിലും നിലനിൽക്കുകയും Roots ഹോം സ്‌ക്രീനിൽ കാണപ്പെടുകയും ചെയ്യുന്നു. ഭാവിയിലെ വിനിമയം തടയാൻ ഒരു പിയറിനെ ബ്ലോക്ക് ചെയ്യുക; മുൻപ് കൈമാറിയ അറിവ് നിലനിൽക്കും."</string>
+    <string name="roots_ui_recent_interactions">"സമീപകാല ഇടപെടലുകൾ"</string>
+    <string name="roots_ui_clear_interaction_history">"ഇടപാടുകളുടെ ചരിത്രം വ്യക്തമായി കാണാം"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ഇന്ററാക്ഷൻ ഹിസ്റ്ററി ക്ലിയർ ആണോ?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"സേവ്വഡ് ചെയ്ത ബൈൻഡിംഗുകളും ട്രാൻസ്ഫർ ടോട്ടലുകളും നിലനിൽക്കും."</string>
+    <string name="roots_ui_roots_mesh">"‹ റൂട്ട്‌സ് മെഷ്"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ ഉം BLE-ഉം ആവശ്യമാണ്"</string>
+    <string name="roots_ui_off">"ഓഫ്"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s ബൗണ്ട് · %2$s ബ്ലോക്ക് ചെയ്തു · %3$s അയച്ചു · %4$s സ്വീകരിച്ചു"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"ഇതുവരെ കൂടിക്കാഴ്ചകളൊന്നും ഉണ്ടായിട്ടില്ല. ഒരു പിയർ അടുത്തായി ഉണ്ടെങ്കിൽ റൂട്ട്‌സ് സ്വയമേവ ബൈൻഡ് ആകും."</string>
+    <string name="roots_ui_blocked">"തടയപ്പെട്ടു"</string>
+    <string name="roots_ui_connected_exchanging">"ബന്ധപ്പെട്ടത് · കൈമാറുന്നത്"</string>
+    <string name="roots_ui_bound_offline">"ബൗണ്ട് · ഓഫ്‌ലൈൻ"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"അവസാനമായി കണ്ട %1$s · %2$s കൂടിക്കാഴ്ചകൾ\n%3$s അയച്ചു · %4$s സ്വീകരിച്ചു · %5$s"</string>
+    <string name="roots_ui_manage_connection">"കണക്ഷൻ കൈകാര്യം ചെയ്യുക"</string>
+    <string name="roots_ui_no_recorded_interactions">"രേഖപ്പെടുത്തിയ ഇടപെടലുകളൊന്നുമില്ല."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s അയച്ചു · %5$s ലഭിച്ചു"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"തിരിച്ചറിയൽ: %1$s\nആദ്യമായി കണ്ടത്: %2$s\nപരിധി: നൽകിയിട്ടുള്ള എല്ലാ Root അറിവുകളും\nബ്ലോക്കിംഗ് ഓട്ടോമാറ്റിക് റീകണക്ഷൻ തടയുന്നു."</string>
+    <string name="roots_ui_rename">"പേര് മാറ്റുക"</string>
+    <string name="roots_ui_unblock">"ബ്ലോക്ക് നീക്കം ചെയ്യുക"</string>
+    <string name="roots_ui_block">"ബ്ലോക്ക്"</string>
+    <string name="roots_ui_local_label">"ലോക്കൽ ലേബൽ"</string>
+    <string name="roots_ui_rename_axon">"ആക്സോണിന്റെ പേര് മാറ്റുക"</string>
+    <string name="roots_ui_could_not_save_connection_change">"കണക്ഷൻ മാറ്റം സേവ് ചെയ്യാൻ കഴിഞ്ഞില്ല"</string>
+</resources>

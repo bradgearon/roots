@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Tayyorlash"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kriptografik jihatdan tasodifiy otlar va fe\'llar. Tanlangan umumiy intellekt modeli beshta juftlikni tanlaydi va ularni ikki ta so\'rov orqali lokal tarzda yechib beradi. Hech narsa saqlanmaydi yoki baham ko\'rilmaydi."</string>
+    <string name="roots_ui_download_selected_model">"Tanlangan modelni yuklab olish"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Yangi otlar va fe\'llar yarating"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"2-soriqdagi har bir aniqlashni baholang"</string>
+    <string name="roots_ui_run_two_requests">"Ikki ta so‘rovni ishga tushiring"</string>
+    <string name="roots_ui_ready">"Tayyor"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Tanlov va oddiy harakat"</string>
+    <string name="roots_ui_not_run">"Ishga tushirilmagan"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Silish va aniqlash"</string>
+    <string name="roots_ui_independent_request_2_input">"Mustaqil so‘rov 2 ta kirish"</string>
+    <string name="roots_ui_not_prepared">"Tayyorlanmagan"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Ismlar: %1$s\n\nFe\'llar: %2$s"</string>
+    <string name="roots_ui_waiting">"Kutish…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Muvaffaqiyatli tanlovni kutyapmiz"</string>
+    <string name="roots_ui_not_started">"Boshlanmagan"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Mahalliy inference dvigatelida navbatda…"</string>
+    <string name="roots_ui_generating">"Yaratilmoqda…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Model natijasi noto‘g‘ri:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Boshlanmadi — 1 ta so‘rov nohaq"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Tayyorlanmagan — 1-soriq to‘liq bajarilmadi"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Boshlanmadi — 1-soriq yakunlanmadi"</string>
+    <string name="roots_ui_request_2_failed">"2-soriq muvaffaqiyatsiz tugadi"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 ta soʻrov · jami %2$s ms\nTanlov: %3$s token · aniqlash: %4$s token"</string>
+</resources>

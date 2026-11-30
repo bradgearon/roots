@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"กำลังโหลดความรู้สาธารณะ…"</string>
+    <string name="roots_ui_encounters">"‹ การพบกัน"</string>
+    <string name="roots_ui_could_not_read_external_publications">"ไม่สามารถอ่านสิ่งพิมพ์ภายนอกได้"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s ใบเสร็จรับเงินล่าสุด · จัดเก็บไว้โดยอัตโนมัติเป็นเอกสารอ้างอิงภายนอก"</string>
+    <string name="roots_ui_retained_in_main_tree">"คงไว้ในโครงสร้างหลัก"</string>
+    <string name="roots_ui_pending_tree_retention">"การเก็บรักษา Tree ที่ค้างอยู่"</string>
+    <string name="roots_ui_retry_tree_retention">"การเก็บรักษาข้อมูลใน Retry Tree"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"นำความรู้สาธารณะเข้ามาสู่ Tree ของคุณหรือเปล่า?"</string>
+    <string name="roots_ui_bring_inside">"นำเข้ามาข้างใน"</string>
+    <string name="roots_ui_imported_into_your_tree">"นำเข้าสู่ต้นไม้ของคุณ"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"นำเข้าไม่สำเร็จ · ไม่ได้รับสิทธิ์เข้าถึงส่วนตัว"</string>
+</resources>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"変更された設定を分析する前に、改めて接続テストを行ってください。"</string>
+    <string name="roots_ui_connection_report_ready">"接続レポートの準備完了。"</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"%2$s に対する %1$s の解析準備完了。モデルは接続チェックを受け取り、招待資格情報とグラフ内容は除外されます。"</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"接続レポートをレンダリングできませんでした (%1$s)。"</string>
+    <string name="roots_ui_checking_this_device">"このデバイスを確認中…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"選択したピア接続をテスト中…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"接続確認中…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"診断リクエストを準備できませんでした (%1$s)。"</string>
+    <string name="roots_ui_queued_for_1_s">"%1$s待ち…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"解析中に設定が変更されました。改めて接続テストを実行してください。"</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"インテリジェンス解釈\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"インテリジェンス利用不可: %1$s\n計測された接続レポートは上記のままです。インテリジェンスモデルの設定で、選択されたモデルと接続を確認してください。"</string>
+    <string name="roots_ui_clipboard_unavailable">"クリップボードが利用できません。"</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"接続レポートをコピーしました。招待用認証情報は除外されています。"</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"招待状をコピーしました。宛先の方にのみ共有してください。"</string>
+    <string name="roots_ui_start_listening_first">"まずは聴き始めてください。"</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"保存済みのピアアクセスはリスナーの再起動後も保持されます。送信元アドレスまたはアクセス権が変更された場合にのみ、新しい招待を貼り付けてください。"</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"デフォルトではすべてのナレッジが対象となります。オプションのトピックやFFNグループは、そのフローが優先されます。例：music | 7:12,8:2。"</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"編集保存 .axon · %1$s ピア(s)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">".axon を %1$s の招待済みピアにバインドする"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"実行時のAxonアクセスを許可しますか？"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"30分間、実行時のナレッジリクエストを有効にする。"</string>
+    <string name="roots_ui_arm">"腕"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · 周辺のAxonはすべてのRootナレッジを購読します。プライベートLANの割り当ては別途行われます。"</string>
+    <string name="roots_ui_calculating_local_flow">"局所流を計算中…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"ネイティブツリーはナレッジの受け取りに利用できません。"</string>
+    <string name="roots_ui_reading_axon_inventories">"Axonのインベントリを読み込み中…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"選択されたアクソンから知識を受信中…"</string>
+    <string name="roots_ui_private_lan_1_s">"プライベートLAN · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"以下に示す結果を受け取ってください · パブリックAxonの進捗は、プライベートLANの診断結果とは独立しています。"</string>
+    <string name="roots_ui_topic_wanted_label">"トピック / ラベル希望"</string>
+    <string name="roots_ui_shareable_remembrance">"共有可能な記憶"</string>
+    <string name="roots_ui_optional_public_x_post_url">"任意の公開X投稿URL"</string>
+    <string name="roots_ui_language_code">"言語コード"</string>
+</resources>

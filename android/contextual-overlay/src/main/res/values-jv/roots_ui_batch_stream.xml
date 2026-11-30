@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Koordinasi owah · tap Rank / refresh"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Kawruh eksternal anyar wis disimpen · tap Rank / refresh yen wis siyap"</string>
+    <string name="roots_ui_native_tree_unavailable">"Witang asli ora kasedhiya"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nGawe Roots kanthi dhukungan Tree kanggo nyimpen lan ndeleng teks timeline. Buka Tree of Life kanggo instruksi pambangunan."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Sepisanan aktifake pemrosesan teks X ing Pengaturan. Pelestarian kawruh lokal iku pilihan sing pisah."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Njaga kabeh teks X sing katon ing lokal?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Maca kawruh lokal…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Kabeh kawruh sing cocog dituduhake"</string>
+    <string name="roots_ui_ranking">"Peringkat…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s cathetan kawruh · %2$s fragmen · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Pohon panjenengan kothong. Entuk kawruh saka Roots Mesh utawa aktifake penangkapan lokal."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Ora ana rekaman grup sing cocog. Goleki istilah liyane utawa telusuri X."</string>
+    <string name="roots_ui_retry">"Coba maneh"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Ora bisa ngurutake Tree lokal"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Kawruh lokal ora kasedhiya. Priksa Tree of Life lan gawe konfigurasi."</string>
+</resources>

@@ -3,7 +3,7 @@
     <string name="roots_ui_refresh_scan_diagnostics">"刷新扫描诊断"</string>
     <string name="roots_ui_x_timeline_inspector">"X 时间线检查器"</string>
     <string name="roots_ui_download_local_plamo_model_550_mb">"下载本地 PLaMo 模型（约550 MB）"</string>
-    <string name="roots_ui_desktop_bridge_address_https_your_pc">"桌面桥接地址（https://YOUR-PC:8223）"</string>
+    <string name="roots_ui_desktop_bridge_address_https_your_pc">"桌面桥接地址 (https://YOUR-PC:8223)"</string>
     <string name="roots_ui_remember_current_network_for_desktop">"记住当前桌面网络"</string>
     <string name="roots_ui_key_saved_securely_leave_blank_to">"密钥已安全保存；留空以保留"</string>
     <string name="roots_ui_run_get_key_cmd_on_desktop">"在电脑运行 get-key.cmd 并粘贴密钥"</string>

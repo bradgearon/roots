@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"समन्वय परिवर्तन भयो · Rank ट्याप गर्नुहोस् / रिफ्रेस गर्नुहोस्"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"नयाँ बाह्य ज्ञान संग्रहित गरिएको · तयार भएपछि Rank थिच्नुहोस् / रिफ्रेश गर्नुहोस्"</string>
+    <string name="roots_ui_native_tree_unavailable">"स्थानीय रूख उपलब्ध छैन"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nटाइमलाइन टेक्स्टलाई सुरक्षित राख्न र ब्राउज गर्न ट्री सपोर्ट सहितका बिल्ड रूटहरू बनाउनुहोस्। बिल्ड निर्देशनहरूका लागि ट्री अफ लाइफ खोल्नुहोस्।"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"सेटिङ्समा पहिले X टेक्स्ट प्रोसेसिङ सक्षम गर्नुहोस्। स्थानीय ज्ञान संरक्षण एक छुट्टै विकल्प हो।"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"सबै देखिने X टेक्स्टहरू स्थानीय रूपमा राख्ने?"</string>
+    <string name="roots_ui_reading_local_knowledge">"स्थानीय ज्ञान पढ्दै…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"सबै मेल खाने ज्ञानहरू देखाइएका छन्"</string>
+    <string name="roots_ui_ranking">"रैंकिंग…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s ज्ञान रेकर्डहरू · %2$s टुक्राहरू · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"तपाईंको रूख खाली छ। Roots Mesh बाट ज्ञान प्राप्त गर्नुहोस् वा स्थानीय क्याप्चर सक्षम गर्नुहोस्।"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"कुनै पनि समूहबद्ध रेकर्डहरू मेल खाएनन्। अर्को शब्द खोज्नुहोस् वा X ब्राउज गर्नुहोस्।"</string>
+    <string name="roots_ui_retry">"पुनः प्रयास गर्नुहोस्"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"स्थानीय ट्रीलाई रैंक गर्न सकिएन"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"स्थानीय जानकारी उपलब्ध छैन। Tree of Life जाँच गरी कन्फिगरेशन बनाउनुहोस्।"</string>
+</resources>

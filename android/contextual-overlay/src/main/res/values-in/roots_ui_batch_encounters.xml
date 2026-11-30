@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Izinkan pertukaran di sekitar"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Mode terbatas: hanya sumber asli yang tertaut. Mode Root penuh di bawah ini mencakup pengetahuan yang tidak tertaut, semua observasi Pohon, dan cabang."</string>
+    <string name="roots_ui_share_full_root_graph">"Bagikan graf Root lengkap"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Langganan di sekitar tetap bertahan secara luring dan muncul di layar beranda Roots. Blokir peer untuk menghentikan pertukaran di masa mendatang; pengetahuan yang telah ditransfer sebelumnya tetap ada."</string>
+    <string name="roots_ui_recent_interactions">"Interaksi terbaru"</string>
+    <string name="roots_ui_clear_interaction_history">"Riwayat interaksi yang jelas"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Riwayat interaksi sudah bersih?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Binding dan total transfer yang telah disimpan akan tetap ada."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Memerlukan Android 12+ dan BLE"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s batas · %2$s terblokir · %3$s dikirim · %4$s diterima"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Belum ada pertemuan. Akar akan terhubung secara otomatis saat ada rekan di dekatnya."</string>
+    <string name="roots_ui_blocked">"Terblokir"</string>
+    <string name="roots_ui_connected_exchanging">"Terhubung · bertukar"</string>
+    <string name="roots_ui_bound_offline">"Terikat · luring"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Terakhir dilihat %1$s · %2$s pertemuan\n%3$s dikirim · %4$s diterima · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Kelola koneksi"</string>
+    <string name="roots_ui_no_recorded_interactions">"Tidak ada interaksi yang tercatat."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s dikirim · %5$s diterima"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identitas: %1$s\nPertama kali terlihat: %2$s\nRuang lingkup: semua pengetahuan Root yang ditawarkan\nPemblokiran mencegah penyambungan ulang otomatis."</string>
+    <string name="roots_ui_rename">"Ubah nama"</string>
+    <string name="roots_ui_unblock">"Buka blokir"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Label lokal"</string>
+    <string name="roots_ui_rename_axon">"Ubah Nama Akson"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Tidak dapat menyimpan perubahan koneksi"</string>
+</resources>

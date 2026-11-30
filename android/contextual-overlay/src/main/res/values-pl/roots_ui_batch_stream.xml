@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Zmiana koordynacji · dotknij Rangi / odśwież"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Nowa zewnętrzna wiedza zapamiętana · dotknij Rank / odśwież, gdy będzie gotowe"</string>
+    <string name="roots_ui_native_tree_unavailable">"Drzewo rodzime niedostępne"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nZbuduj korzenie z wsparciem drzewa, aby zachować i przeglądać tekst w osi czasu. Otwórz Tree of Life, aby zapoznać się z instrukcjami budowy."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Najpierw włącz przetwarzanie tekstu X w Ustawieniach. Zachowanie lokalnej wiedzy to odrębna opcja."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Zachować wszystkie widoczne teksty X lokalnie?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Czytanie lokalnej wiedzy…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Wyświetlono wszystkie pasujące wiadomości"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s zapisów wiedzy · %2$s fragmentów · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Twój drzewo jest puste. Otrzymaj wiedzę z Roots Mesh lub włącz lokalne przechwytywanie."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Nie znaleziono żadnych wpisów w grupie. Wyszukaj inny termin lub przeglądaj X."</string>
+    <string name="roots_ui_retry">"Ponowna próba"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Nie udało się sklasyfikować lokalnego drzewa"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Wiedza lokalna niedostępna. Sprawdź Tree of Life i zbuduj konfigurację."</string>
+</resources>

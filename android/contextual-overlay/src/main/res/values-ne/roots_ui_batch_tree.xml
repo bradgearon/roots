@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"रूख उपलब्ध छैन"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nनेटिभ Tree र sqlite3.c तथा sqlite3.h समावेश भएको SQLite amalgamation प्रयोग गरी Roots निर्माण गर्नुहोस्।"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite लाई तपाईंको वास्तविक SQLite सोर्स डाइरेक्टरीले प्रतिस्थापन गर्नुहोस्। Tree बिना पनि ट्रान्सलेसनले चल्छ; लोकल क्याप्चरले चल्दैन।"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nपहुँचयोग्यता:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"रूखहरूको निदान"</string>
+    <string name="roots_ui_compile_gguf">"GGUF संकलन गर्नुहोस्"</string>
+    <string name="roots_ui_capture">"क्याप्चर"</string>
+    <string name="roots_ui_search_refresh_feed">"फिड खोज्नुहोस् / रिफ्रेश गर्नुहोस्"</string>
+    <string name="roots_ui_branch_all_records">"शाखा: सबै रेकर्डहरू"</string>
+    <string name="roots_ui_view_grouped_records">"दृश्य: समूहबद्ध रेकर्डहरू"</string>
+    <string name="roots_ui_view_all_raw_fragments">"दृश्य: सबै कच्चा टुक्राहरू"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"स्थानीय रूख र स्न्यापशटहरू हटाउनुहोस्"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s आइटमहरू लोड भएका छन्"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nकुल भण्डारण गरिएका टुक्राहरू: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s भण्डारण गरिएका टुक्राहरू · क्याप्चर %2$s · %3$s लोड गरिएका"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nट्री उपलब्ध छैन: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"कुनै मेल खाने टुक्राहरू भेटिएनन्।"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"अझै कुनै समूहबद्ध रेकर्डहरू छैनन्। X ब्राउज गर्नुहोस् वा सबै कच्चा फ्र्यागमेन्टहरूमा स्विच गर्नुहोस्।"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s लोड भयो · %2$s क्याप्चर गर्नुहोस्"</string>
+    <string name="roots_ui_query_failed_1_s">"क्वेरी असफल भयो: %1$s"</string>
+    <string name="roots_ui_choose_branch">"शाखा छान्नुहोस्"</string>
+    <string name="roots_ui_branch_1_s">"शाखा: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"शाखाहरू उपलब्ध छैनन्: %1$s"</string>
+    <string name="roots_ui_branch_name">"शाखाको नाम"</string>
+    <string name="roots_ui_literal_interest_phrase">"शाब्दिक रुचि वाक्यांश"</string>
+    <string name="roots_ui_create_local_branch_agent">"स्थानीय ब्रान्च एजेन्ट बनाउनुहोस्"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"प्रारम्भिक एजेन्टहरूले ब्याकफिल गर्छन् र मेल खाने स्थानीय फ्र्यागमेन्टहरू संकलन गर्छन्। लिलीका अर्थगत सेन्सरहरू र बाह्य अनुसन्धानहरू पछिल्ला क्षमताहरू हुन्।"</string>
+    <string name="roots_ui_create">"बनाउनुहोस्"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"यो एजेन्ट र यसको ब्रान्च सदस्यता हटाउनुहोस्? अवलोकनहरू यथावत रहनेछन्।"</string>
+    <string name="roots_ui_clear_local_tree">"स्थानीय रूख हटाउनुहोस्?"</string>
+</resources>

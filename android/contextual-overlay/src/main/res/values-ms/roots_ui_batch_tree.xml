@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Pokok tidak tersedia"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nBina Root menggunakan Tree natif dan gabungan SQLite yang mengandungi sqlite3.c dan sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Gantikan G:/sdk/sqlite dengan direktori sumber SQLite sebenar anda. Terjemahan masih berfungsi tanpa Tree; tangkapan tempatan tidak berfungsi."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nKesederhanaan:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnosis pokok"</string>
+    <string name="roots_ui_compile_gguf">"Kompilasi GGUF"</string>
+    <string name="roots_ui_capture">"Tangkap"</string>
+    <string name="roots_ui_search_refresh_feed">"Cari / segarkan suapan"</string>
+    <string name="roots_ui_branch_all_records">"Cabang: semua rekod"</string>
+    <string name="roots_ui_view_grouped_records">"Paparan: rekod berkumpulan"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Paparan: semua fragmen mentah"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Pokok tempatan dan tangkapan skrin yang jelas"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Tangkap %1$s · %2$s item yang dimuatkan"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nJumlah fragmen tersimpan: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s fragmen tersimpan · tangkap %2$s · %3$s dimuatkan"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nPokok tidak tersedia: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Tiada fragmen yang sepadan."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Belum ada rekod berkumpulan. Layari X atau tukar ke semua fragmen mentah."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s dimuatkan · tangkap %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Kueri gagal: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Pilih cawangan"</string>
+    <string name="roots_ui_branch_1_s">"Cabang: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Cabang tidak tersedia: %1$s"</string>
+    <string name="roots_ui_branch_name">"Nama cawangan"</string>
+    <string name="roots_ui_literal_interest_phrase">"Frasa minat literal"</string>
+    <string name="roots_ui_create_local_branch_agent">"Cipta ejen cawangan tempatan"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Ejen awal mengisi semula dan mengumpul fragmen tempatan yang sepadan. Sensor semantik Lily dan penyelidikan luaran merupakan keupayaan kemudian hari."</string>
+    <string name="roots_ui_create">"Cipta"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Padam ejen ini dan keahlian cawangannya? Pemerhatian masih berterusan."</string>
+    <string name="roots_ui_clear_local_tree">"Pokok tempatan yang bersih?"</string>
+</resources>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Engedélyezze a közeli cserét"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Korlátozott mód: csak összekapcsolt eredetiek. Az alábbi teljes Root mód tartalmazza a nem összekapcsolt tudást, valamint minden Tree megfigyelést és ágat."</string>
+    <string name="roots_ui_share_full_root_graph">"Teljes gyökérgraf megosztása"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"A közeli előfizetések offline állapotban is megmaradnak, és a Roots kezdőképernyőjén jelennek meg. Blokkoljon egy peert a jövőbeni adatcsere megakadályozása érdekében; a korábban átadott tudás megmarad."</string>
+    <string name="roots_ui_recent_interactions">"Legutóbbi interakciók"</string>
+    <string name="roots_ui_clear_interaction_history">"Áttekinthető interakciós előzmények"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Tiszta interakciós előzmények?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"A mentett kötések és átvitelösszegek megmaradnak."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ és BLE szükséges"</string>
+    <string name="roots_ui_off">"Kikapcsolva"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s kötött · %2$s blokkolt · %3$s küldött · %4$s fogadott"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Még nincsenek találkozások. A gyökerek automatikusan összekapcsolódnak, ha egy társ a közelben van."</string>
+    <string name="roots_ui_blocked">"Letiltva"</string>
+    <string name="roots_ui_connected_exchanging">"Kapcsolatban · cserélgetés"</string>
+    <string name="roots_ui_bound_offline">"Kötött · offline"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Utoljára látott %1$s · %2$s találkozás\n%3$s küldve · %4$s kapott · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Kapcsolat kezelése"</string>
+    <string name="roots_ui_no_recorded_interactions">"Nincsenek rögzített interakciók."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s küldve · %5$s fogadva"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identitás: %1$s\nElső megjelenés: %2$s\nHatókör: minden kínált Root-tudás\nA blokkolás megakadályozza az automatikus újracsatlakozást."</string>
+    <string name="roots_ui_rename">"Átnevezés"</string>
+    <string name="roots_ui_unblock">"Blokkold fel"</string>
+    <string name="roots_ui_block">"Blokk"</string>
+    <string name="roots_ui_local_label">"Helyi kiadó"</string>
+    <string name="roots_ui_rename_axon">"Axon átnevezése"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Nem sikerült menteni a kapcsolatváltozást"</string>
+</resources>

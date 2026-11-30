@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Hindi available ang tree"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nBumuo ng mga Root gamit ang native Tree at isang SQLite amalgamation na naglalaman ng sqlite3.c at sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Palitan ang G:/sdk/sqlite ng iyong aktwal na SQLite source directory. Gumagana pa rin ang translation kahit walang Tree; hindi naman ang local capture."</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnostika ng puno"</string>
+    <string name="roots_ui_compile_gguf">"I-compile ang GGUF"</string>
+    <string name="roots_ui_capture">"Kunin"</string>
+    <string name="roots_ui_search_refresh_feed">"Maghanap / i-refresh ang feed"</string>
+    <string name="roots_ui_branch_all_records">"Branch: lahat ng record"</string>
+    <string name="roots_ui_view_grouped_records">"Tingnan: mga nakagrupuhang record"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Tingnan: lahat ng raw fragment"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Clear local Tree at snapshots"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Capture %1$s · %2$s na mga item na na-load"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nKabuuang naimbak na mga fragment: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s na nakaimbak na mga fragment · capture %2$s · %3$s na na-load"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nHindi available ang tree: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Walang tumutugmang mga fragment."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Wala pang mga nakagrupo na record. Mag-browse ng X o lumipat sa lahat ng raw fragment."</string>
+    <string name="roots_ui_query_failed_1_s">"Nagkamali ang query: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Pumili ng sangay"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Mga sangay na hindi magagamit: %1$s"</string>
+    <string name="roots_ui_branch_name">"Pangalan ng sangay"</string>
+    <string name="roots_ui_create_local_branch_agent">"Gumawa ng local branch agent"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Ang mga panimulang agent ay nag-backfill at nangongolekta ng mga magkatugmang lokal na fragment. Ang mga Lily semantic sensor at panlabas na pananaliksik ay mga kakayahan sa mga susunod na yugto."</string>
+    <string name="roots_ui_create">"Gumawa"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Alisin ang agent na ito at ang branch membership nito? Nanatili ang mga obserbasyon."</string>
+    <string name="roots_ui_clear_local_tree">"Malinis na puno sa lugar?"</string>
+</resources>

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"ගස ලබාගත නොහැක"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nනේටිව් Tree සහ sqlite3.c සහ sqlite3.h අඩංගු SQLite amalgamation එකක් භාවිතයෙන් Roots ගොඩනඟන්න."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite වෙනුවට ඔබේ සැබෑ SQLite මූලාශ්‍ර ඩිරෙක්ටරිය භාවිතා කරන්න. Tree නොමැතිව පරිවර්තනය තවමත් ක්‍රියා කරන නමුත්, දේශීය කැප්චර් ක්‍රියා නොකරයි."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nප්‍රවේශවීයතාවය:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"ගස් රෝග විනිශ්චය"</string>
+    <string name="roots_ui_compile_gguf">"GGUF සංග්‍රහ කරන්න"</string>
+    <string name="roots_ui_capture">"අත්පත් කර ගැනීම"</string>
+    <string name="roots_ui_search_refresh_feed">"ෆීඩ් එක සෙවීම / අලුත් කිරීම"</string>
+    <string name="roots_ui_branch_all_records">"ශාඛාව: සියලුම වාර්තා"</string>
+    <string name="roots_ui_view_grouped_records">"දර්ශනය: සමූහගත කරන ලද වාර්තා"</string>
+    <string name="roots_ui_view_all_raw_fragments">"දර්ශනය: සියලුම අමු කොටස්"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"දේශීය ගස් සහ ස්නැප්ෂ් පැහැදිලි කිරීම"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s අයිතම ලෝඩ් කර ඇති බව පෙන්වන්න"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nමුළු ගබඩා කරන ලද කොටස්: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s ගබඩා කරන ලද කොටස් · අල්ලා ගන්නා %2$s · %3$s පූරණය වූ"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nගස ලබාගත නොහැක: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"ගැලපෙන කොටස් නොමැත."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"තවමත් සමූහගත කරන ලද වාර්තා නොමැත. X පරීක්ෂා කරන්න හෝ සියලුම අමු කොටස් වෙත මාරු වන්න."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s පූරණය විය · %2$s ග්‍රහණය කරගන්න"</string>
+    <string name="roots_ui_query_failed_1_s">"විමසීම අසාර්ථක විය: %1$s"</string>
+    <string name="roots_ui_choose_branch">"ශාඛාව තෝරන්න"</string>
+    <string name="roots_ui_branch_1_s">"ශාඛාව: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"ශාඛා ලබාගත නොහැක: %1$s"</string>
+    <string name="roots_ui_branch_name">"ශාඛාවේ නම"</string>
+    <string name="roots_ui_literal_interest_phrase">"සෘජු උනන්දුව ප්‍රකාශනය"</string>
+    <string name="roots_ui_create_local_branch_agent">"දේශීය ශාඛා ඒජන්තවරයා නිර්මාණය කරන්න"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ආරම්භක ඒජන්තවරුන් අනුරූප දේශීය කොටස් පිරවීම සහ රැස් කිරීම සිදු කරයි. ලිලී අර්ථ දැනුම් සංවේදක සහ බාහිර පර්යේෂණ පසුව ලබාගත හැකි හැකියාවන් වේ."</string>
+    <string name="roots_ui_create">"නිර්මාණය කරන්න"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"මෙම ඒජන්තවරයා සහ ඔහුගේ ශාඛා සාමාජිකත්වය ඉවත් කරන්නේද? නිරීක්ෂණ තවදුරටත් පවතී."</string>
+    <string name="roots_ui_clear_local_tree">"ප්‍රදේශයේ ගස ඉවත් කරන්න?"</string>
+</resources>

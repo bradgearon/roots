@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"প্রস্তুতি"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"ক্রিপ্টোগ্রাফিক্যালি র‍্যান্ডম বিশেষ্য এবং ক্রিয়া। নির্বাচিত সাধারণ বুদ্ধিমত্তা মডেলটি পাঁচটি জোড়া নির্বাচন করে এবং দুটি রিকোয়েস্টে স্থানীয়ভাবে সেগুলো সমাধান করে। কিছুই সংরক্ষণ বা শেয়ার করা হয় না।"</string>
+    <string name="roots_ui_download_selected_model">"নির্বাচিত মডেলটি ডাউনলোড করুন"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"নতুন বিশেষ্য এবং ক্রিয়া তৈরি করুন"</string>
+    <string name="roots_ui_profile">"প্রোফাইল"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"রিকোয়েস্ট ২-এর প্রতিটি রেজোলিউশন রেট করুন"</string>
+    <string name="roots_ui_run_two_requests">"দুটি রিকোয়েস্ট চালান"</string>
+    <string name="roots_ui_ready">"প্রস্তুত"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"১ · নির্বাচন এবং সাধারণ পদক্ষেপ"</string>
+    <string name="roots_ui_not_run">"চালানো হয়নি"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"২ · স্থানচ্যুতি এবং রেজোলিউশন"</string>
+    <string name="roots_ui_independent_request_2_input">"স্বতন্ত্র অনুরোধ ২ ইনপুট"</string>
+    <string name="roots_ui_not_prepared">"প্রস্তুত নয়"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"বিশেষ্য: %1$s\n\nক্রিয়া: %2$s"</string>
+    <string name="roots_ui_waiting">"অপেক্ষা করছি…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"বৈধ নির্বাচনের অপেক্ষায়"</string>
+    <string name="roots_ui_not_started">"শুরু করা হয়নি"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"লোকাল ইনফারেন্স ইঞ্জিনে কিউতে আছে…"</string>
+    <string name="roots_ui_generating">"জেনারেট করা হচ্ছে…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"অকার্যকর মডেল আউটপুট:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"শুরু করা হয়নি — রিকোয়েস্ট ১ অবৈধ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"প্রস্তুত নয় — অনুরোধ ১ সম্পন্ন হয়নি"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"শুরু করা হয়নি — রিকোয়েস্ট ১ সম্পন্ন হয়নি"</string>
+    <string name="roots_ui_request_2_failed">"রিকোয়েস্ট ২ ব্যর্থ হয়েছে"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 রিকোয়েস্ট · মোট %2$s ms\nনির্বাচন: %3$s টোকেন · রেজোলিউশন: %4$s টোকেন"</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Persiapan"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Tembung lan tembung kriya sing acak kanthi kriptografi. Model kecerdasan umum sing dipilih milih lima pasangan lan ngrampungake kanthi lokal ing rong panyuwunan. Ora ana sing disimpen utawa dibagekake."</string>
+    <string name="roots_ui_download_selected_model">"Undhuh model sing dipilih"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Gawe tembung aran lan tembung kriya anyar"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Tukurake saben resolusi ing panyuwunan 2"</string>
+    <string name="roots_ui_run_two_requests">"Lakoni rong permintaan"</string>
+    <string name="roots_ui_ready">"Siap"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Pamilihan lan tumindak biasa"</string>
+    <string name="roots_ui_not_run">"Ora dijalankake"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Pergeseran lan resolusi"</string>
+    <string name="roots_ui_independent_request_2_input">"Panyuwunan independen 2 input"</string>
+    <string name="roots_ui_not_prepared">"Durung siyap"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Ejak: %1$s\n\nKata kerja: %2$s"</string>
+    <string name="roots_ui_waiting">"Ngenteni…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Ngenteni pilihan sing valid"</string>
+    <string name="roots_ui_not_started">"Durung diwiwiti"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Antrean ing mesin inferensi lokal…"</string>
+    <string name="roots_ui_generating">"Ngasilake…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Output model ora valid:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Durung diwiwiti — panyuwunan 1 ora valid"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Durung disiapake — panyuwunan 1 ora rampung"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Durung diwiwiti — panyuwunan 1 ora rampung"</string>
+    <string name="roots_ui_request_2_failed">"Panyuwunan 2 gagal"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 panyuwunan · %2$s ms total\nPilihan: %3$s token · resolusi: %4$s token"</string>
+</resources>

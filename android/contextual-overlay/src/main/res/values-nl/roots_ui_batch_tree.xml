@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Boom niet beschikbaar"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nBouw roots met de native Tree en een SQLite-amalgamation die sqlite3.c en sqlite3.h bevat."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Vervang G:/sdk/sqlite door je werkelijke SQLite-bronmap. De vertaling werkt nog steeds zonder Tree; lokale capture werkt niet."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nToegankelijkheid:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Boomdiagnostiek"</string>
+    <string name="roots_ui_compile_gguf">"GGUF compileren"</string>
+    <string name="roots_ui_capture">"Vangen"</string>
+    <string name="roots_ui_search_refresh_feed">"Feed doorzoeken / verversen"</string>
+    <string name="roots_ui_branch_all_records">"Tak: alle records"</string>
+    <string name="roots_ui_view_grouped_records">"Weergave: gegroepeerde records"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Weergave: alle ruwe fragmenten"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Lokale bomen en snapshots wissen"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s items geladen vastleggen"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nTotaal aantal opgeslagen fragmenten: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s opgeslagen fragmenten · %2$s vastgelegd · %3$s geladen"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nBoom niet beschikbaar: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Geen overeenkomstige fragmenten."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Nog geen gegroepeerde records. Blader door X of schakel over naar alle ruwe fragmenten."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s geladen · %2$s vastleggen"</string>
+    <string name="roots_ui_query_failed_1_s">"Query mislukt: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Tak kiezen"</string>
+    <string name="roots_ui_branch_1_s">"Tak: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Takken niet beschikbaar: %1$s"</string>
+    <string name="roots_ui_branch_name">"Taknaam"</string>
+    <string name="roots_ui_literal_interest_phrase">"Letterlijke interessefrase"</string>
+    <string name="roots_ui_create_local_branch_agent">"Lokale branch-agent aanmaken"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Initiële agenten vullen achterliggende ruimtes op en verzamelen overeenkomstige lokale fragmenten. Lily-semantic sensoren en extern onderzoek zijn latere mogelijkheden."</string>
+    <string name="roots_ui_create">"Aanmaken"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Verwijder deze agent en zijn branch-lidmaatschap? De observaties blijven bestaan."</string>
+    <string name="roots_ui_clear_local_tree">"Lokale boom weg?"</string>
+</resources>

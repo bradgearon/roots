@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"အနီးနားရှိ လဲလှယ်မှုကို ခွင့်ပြုပါ"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"ကန့်သတ်ထားသော မုဒ်- ချိတ်ဆက်ထားသော မူရင်းများသာ။ အောက်ပါ Full Root မုဒ်တွင် ချိတ်ဆက်မထားသော အသိပညာများ၊ Tree လေ့လာတွေ့ရှိချက်အားလုံးနှင့် အကိုင်းအခက်များ ပါဝင်ပါသည်။"</string>
+    <string name="roots_ui_share_full_root_graph">"Root graph တစ်ခုလုံးကို မျှဝေပါ"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"အနီးနားရှိ စာရင်းသွင်းမှုများသည် အော့ဖ်လိုင်းတွင်လည်း ဆက်လက်ရှိနေပြီး Roots ၏ ပင်မမျက်နှာပြင်တွင် ပေါ်လာပါသည်။ နောင်တွင် အချက်အလက်ဖလှယ်မှုများ မရှိစေရန် တစ်ဖက်လူကို ပိတ်ပင်နိုင်ပြီး၊ ယခင်က လွှဲပြောင်းပေးပို့ထားသော အသိပညာများမှာမူ ဆက်လက်ရှိနေပါသည်။"</string>
+    <string name="roots_ui_recent_interactions">"မကြာသေးမီက အပြန်အလှန်ဆက်သွယ်မှုများ"</string>
+    <string name="roots_ui_clear_interaction_history">"အပြန်အလှန်ဆက်သွယ်မှု မှတ်တမ်းများကို ရှင်းလင်းစွာ ကြည့်ရှုနိုင်ခြင်း"</string>
+    <string name="roots_ui_clear_interaction_history_2">"အပြန်အလှန်ဆက်သွယ်မှု မှတ်တမ်းများ ရှင်းလင်းပါသလား။"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"သိမ်းဆည်းထားသော binding များနှင့် transfer စုစုပေါင်းများသည် ဆက်လက်ရှိနေမည်ဖြစ်သည်။"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 နှင့် BLE လိုအပ်သည်"</string>
+    <string name="roots_ui_off">"ပိတ်ထားသည်"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s ကန့်သတ်ချက် · %2$s ပိတ်ထားသည် · %3$s ပေးပို့ခဲ့သည် · %4$s လက်ခံရရှိသည်"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"တွေ့ဆုံမှုများ မရှိသေးပါ။ အဆင့်တူတစ်ခုခု အနီးအနားတွင်ရှိပါက Roots များသည် အလိုအလျောက် ချိတ်ဆက်သွားမည်ဖြစ်သည်။"</string>
+    <string name="roots_ui_blocked">"ပိတ်ထားသည်"</string>
+    <string name="roots_ui_connected_exchanging">"ချိတ်ဆက်ထားသည် · ဖလှယ်နေသည်"</string>
+    <string name="roots_ui_bound_offline">"ပိတ်ထားသည် · အော့ဖ်လိုင်းမှားသည်"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"နောက်ဆုံးတွေ့ဆုံမှု %1$s · %2$s တွေ့ဆုံမှုများ\n%3$s ပေးပို့ခဲ့သည် · %4$s လက်ခံရရှိသည် · %5$s"</string>
+    <string name="roots_ui_manage_connection">"ချိတ်ဆက်မှုကို စီမံခန့်ခွဲပါ"</string>
+    <string name="roots_ui_no_recorded_interactions">"မှတ်တမ်းတင်ထားသော အပြန်အလှန်ဆက်သွယ်မှုများ မရှိပါ။"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s ပေးပို့ခဲ့သည် · %5$s လက်ခံရရှိသည်"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"မည်သူမည်ဝါဖြစ်ကြောင်း- %1$s\nပထမဆုံးတွေ့ရှိသည့်အချိန်- %2$s\nအတိုင်းအတာ- ပံ့ပိုးပေးထားသော Root အသိပညာအားလုံး\nBlocking ပြုလုပ်ခြင်းသည် အလိုအလျောက် ပြန်လည်ချိတ်ဆက်ခြင်းကို တားဆီးပါသည်။"</string>
+    <string name="roots_ui_rename">"အမည်ပြောင်းလဲခြင်း"</string>
+    <string name="roots_ui_unblock">"ပိတ်ဆို့မှုများကို ဖယ်ရှားပါ"</string>
+    <string name="roots_ui_block">"ဘလော့ခ်"</string>
+    <string name="roots_ui_local_label">"ဒေသဆိုင်ရာ တေးသံသွင်းကုမ္ပဏီ"</string>
+    <string name="roots_ui_rename_axon">"Axon အမည်ပြောင်းလဲခြင်း"</string>
+    <string name="roots_ui_could_not_save_connection_change">"ချိတ်ဆက်မှုပြောင်းလဲခြင်းကို သိမ်းဆည်း၍မရပါ"</string>
+</resources>

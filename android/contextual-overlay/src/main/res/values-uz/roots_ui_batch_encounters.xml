@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Yaqin atrofdagi almashinuvga ruxsat bering"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Cheklangan rejim: faqat bog‘langan asllar. Quyidagi to‘liq Root rejimi bog‘lanmagan bilimlar, barcha Tree kuzatuvlari va shoxlarni o‘z ichiga oladi."</string>
+    <string name="roots_ui_share_full_root_graph">"To‘liq Root grafini ulashish"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Yaqin atrofdagi obunalar oflayn rejimda saqlanadi va Roots bosh sahifasida ko‘rinadi. Kelgusi aloqalarni to‘xtatish uchun peerni bloklang; avval o‘tkazilgan bilimlar saqlanib qoladi."</string>
+    <string name="roots_ui_recent_interactions">"So‘nggi muloqotlar"</string>
+    <string name="roots_ui_clear_interaction_history">"Interaktsiya tarixi ochiq"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Interaktsiya tarixi ochiqmi?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Saqlangan bog‘lanishlar va o‘tkazma jamilari saqlanib qoladi."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 va undan yuqori versiyasi hamda BLE talab qilinadi"</string>
+    <string name="roots_ui_off">"O‘chirilgan"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s cheklangan · %2$s bloklangan · %3$s yuborilgan · %4$s qabul qilingan"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Hali hech qanday uchrashuvlar bo‘lmadi. Tegishli shaxs yaqin atrofda bo‘lganda, ildizlar avtomatik ravishda bog‘lanadi."</string>
+    <string name="roots_ui_blocked">"To‘silgan"</string>
+    <string name="roots_ui_connected_exchanging">"Bog‘langan · almashib turib"</string>
+    <string name="roots_ui_bound_offline">"Bog‘langan · oflayn"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Oxirgi marta ko‘rilgan %1$s · %2$s uchrashuvlar\n%3$s yuborilgan · %4$s qabul qilingan · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Bog‘lanishni boshqarish"</string>
+    <string name="roots_ui_no_recorded_interactions">"Yozilgan muloqotlar yo‘q."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s yuborildi · %5$s qabul qilindi"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Shaxsiyat: %1$s\nIlk ko‘rilgan vaqti: %2$s\nAtrof: taklif etilgan barcha Root bilimlari\nBloklash avtomatik qayta ulanishning oldini oladi."</string>
+    <string name="roots_ui_rename">"Ismni o‘zgartirish"</string>
+    <string name="roots_ui_unblock">"Blokni o‘chirish"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Mahalliy leybl"</string>
+    <string name="roots_ui_rename_axon">"Aksonni qayta nomlash"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Ulashuvni o‘zgartirishni saqlab bo‘lmadi"</string>
+</resources>

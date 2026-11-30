@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Ngidini pertukaran ing sakiwa tengene"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Mode winates: mung asli sing gegandhengan. Mode Root lengkap ing ngisor iki kalebu kawruh sing ora gegandhengan, kabeh observasi Tree lan cabang."</string>
+    <string name="roots_ui_share_full_root_graph">"Bagi graf Root lengkap"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Langganan ing sakiwa tengene tetep ana ing kahanan offline lan muncul ing layar utama Roots. Blokir peer kanggo nyegah pertukaran ing tembe mburi; kawruh sing wis dipindhah sadurunge tetep ana."</string>
+    <string name="roots_ui_recent_interactions">"Interaksi anyar-anyar iki"</string>
+    <string name="roots_ui_clear_interaction_history">"Riwayat interaksi sing cetha"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Riwayat interaksi wis cetha?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Binding sing wis disimpen lan total transfer bakal tetep ana."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Mbutuhake Android 12+ lan BLE"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Durung ana pertemuan. Roots bakal nyambung kanthi otomatis nalika ana peer ing cedhake."</string>
+    <string name="roots_ui_blocked">"Diblokir"</string>
+    <string name="roots_ui_connected_exchanging">"Terhubung · ijol-ijolan"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Kaping pungkasan katon %1$s · %2$s pertemuan\n%3$s dikirim · %4$s ditampa · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Ngatur sambungan"</string>
+    <string name="roots_ui_no_recorded_interactions">"Ora ana interaksi sing dicathet."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s dikirim · %5$s ditampa"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identitas: %1$s\nKapisan katon: %2$s\nCakupan: kabeh kawruh Root sing ditawakake\nBlokir nyegah penyambungan ulang otomatis."</string>
+    <string name="roots_ui_rename">"Ganti jeneng"</string>
+    <string name="roots_ui_unblock">"Bukak blokir"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Label lokal"</string>
+    <string name="roots_ui_rename_axon">"Ganti jeneng akson"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Ora bisa nyimpen owah-owahan koneksi"</string>
+</resources>

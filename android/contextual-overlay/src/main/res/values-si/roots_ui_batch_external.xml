@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"පොදු දැනුම පූරණය කරමින්…"</string>
+    <string name="roots_ui_encounters">"‹ හමුවීම්"</string>
+    <string name="roots_ui_could_not_read_external_publications">"බාහිර ප්‍රකාශන කියවීමට නොහැකි විය"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s මෑතකාලීන රිසීප්ස් · බාහිර සමුද්දේශ ලෙස ස්වයංක්‍රීයව රඳවා ගනු ලැබේ"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"මූලාශ්‍ර පියවරුන් %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"ප්‍රධාන වෘක්ෂයේ රඳවා ගත්"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree රඳවා ගැනීම"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree රඳවා ගැනීම"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"ඔබේ ගසට පොදු දැනුම ගෙන එන්නේද?"</string>
+    <string name="roots_ui_bring_inside">"ඇතුළට ගෙන එන්න"</string>
+    <string name="roots_ui_imported_into_your_tree">"ඔබේ ගසට ආනයනය කරන ලද"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"ආනයනය අසාර්ථක විය · පෞද්ගලික ප්‍රවේශය ලබා දී නැත"</string>
+</resources>

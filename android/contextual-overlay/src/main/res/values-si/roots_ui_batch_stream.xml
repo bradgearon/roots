@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"සම්බන්ධීකරණය වෙනස් විය · Rank ටැප් කරන්න / අලුත් කරන්න"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"නව බාහිර දැනුම රඳවා ගත්තා · සූදානම් වූ විට Rank එක ටැප් කරන්න / අලුත් කරන්න"</string>
+    <string name="roots_ui_native_tree_unavailable">"දේශීය ගස ලබාගත නොහැක"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nකාලරාමුවේ පෙළ රඳවා ගැනීමට සහ පරිශීලනය කිරීමට Tree සහාය සහිතව Roots ගොඩනඟන්න. ගොඩනැගීමේ උපදෙස් සඳහා Tree of Life විවෘත කරන්න."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"පළමුව Settings හි X පෙළ සැකසුම් සක්‍රිය කරන්න. දේශීය දැනුම රඳවා ගැනීම වෙනම තේරීමකි."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"පෙනෙන සියලුම X පෙළ දේශීයව පවත්වා ගන්නේද?"</string>
+    <string name="roots_ui_reading_local_knowledge">"දේශීය දැනුම කියවීම…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"ගැලපෙන සියලුම දැනුම පෙන්වනු ලැබේ"</string>
+    <string name="roots_ui_ranking">"ශ්‍රේණිගත කිරීම…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s දැනුම් වාර්තා · %2$s කොටස් · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"ඔබේ ගස හිස්ව ඇත. Roots Mesh වෙතින් දැනුම ලබා ගන්න හෝ දේශීය ග්‍රහණය සක්‍රිය කරන්න."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"සමූහගත කරන ලද වාර්තා කිසිවක් ගැලපෙන්නේ නැත. වෙනත් පදයක් සොයන්න හෝ X පරිශීලනය කරන්න."</string>
+    <string name="roots_ui_retry">"නැවත උත්සාහ කරන්න"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"දේශීය ගස ශ්‍රේණිගත කිරීමට නොහැකි විය"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"දේශීය දැනුම ලබාගත නොහැක. Tree of Life පරීක්ෂා කර වින්‍යාසය ගොඩනඟන්න."</string>
+</resources>

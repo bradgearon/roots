@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"允許附近交換"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"限制模式：僅限連結原始資料。下方的完整根模式則包含未連結的知識、所有樹狀觀測與分支。"</string>
+    <string name="roots_ui_share_full_root_graph">"分享完整根圖"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"附近的訂閱將在離線狀態下保留，並顯示在 Roots 首頁上。封鎖對象即可停止未來的交換；先前傳輸的知識將予以保留。"</string>
+    <string name="roots_ui_recent_interactions">"近期互動"</string>
+    <string name="roots_ui_clear_interaction_history">"清晰的互動紀錄"</string>
+    <string name="roots_ui_clear_interaction_history_2">"互動紀錄已清除？"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"已儲存的綁定與轉移總額將予以保留。"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"需要 Android 12 或更高版本及 BLE"</string>
+    <string name="roots_ui_off">"關閉"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s 已限時 · %2$s 已封鎖 · %3$s 已發送 · %4$s 已接收"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"尚未有任何相遇。當附近有同儕時，根將自動綁定。"</string>
+    <string name="roots_ui_blocked">"封鎖"</string>
+    <string name="roots_ui_connected_exchanging">"連線 · 交換"</string>
+    <string name="roots_ui_bound_offline">"綁定 · 離線"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"最後見面 %1$s · %2$s 次遇面\n%3$s 次發送 · %4$s 次接收 · %5$s"</string>
+    <string name="roots_ui_manage_connection">"管理連線"</string>
+    <string name="roots_ui_no_recorded_interactions">"無記錄的互動。"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s 發送 · %5$s 接收"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"身分：%1$s\n首次出現：%2$s\n範圍：所有提供的 Root 知識\n封鎖將防止自動重新連線。"</string>
+    <string name="roots_ui_rename">"重新命名"</string>
+    <string name="roots_ui_unblock">"解除封鎖"</string>
+    <string name="roots_ui_block">"區塊"</string>
+    <string name="roots_ui_local_label">"當地廠牌"</string>
+    <string name="roots_ui_rename_axon">"重新命名軸"</string>
+    <string name="roots_ui_could_not_save_connection_change">"無法儲存連線變更"</string>
+</resources>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"قم بإجراء اختبار اتصال جديد قبل تحليل الإعدادات المتغيرة."</string>
+    <string name="roots_ui_connection_report_ready">"تقرير الاتصال جاهز."</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"جاهز للتحليل باستخدام %1$s على %2$s. يتلقى النموذج فحوصات الاتصال؛ وتُستثنى بيانات اعتمادات الدعوة ومحتوى الرسم البياني."</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"تعذر عرض تقرير الاتصال (%1$s)."</string>
+    <string name="roots_ui_checking_this_device">"جاري فحص هذا الجهاز…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"اختبار اتصالات النظير المختارة…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"جاري انتظار فحوصات الاتصال…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"تعذر إعداد طلب التشخيص (%1$s)."</string>
+    <string name="roots_ui_queued_for_1_s">"في قائمة انتظار لمدة %1$s…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"تغير الإعدادات أثناء التحليل. قم بتشغيل اختبار اتصال جديد."</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"تفسير الاستخبارات\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"المعلومات غير متاحة: %1$s\nلا يزال تقرير الاتصال المقاس عالياً. تحقق من النموذج والاتصال المحددين في إعدادات نموذج المعلومات."</string>
+    <string name="roots_ui_clipboard_unavailable">"لوحة الحوافظ غير متاحة."</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"تم نسخ تقرير الاتصال. تم استبعاد بيانات اعتمادات الدعوة."</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"تم نسخ الدعوة. شاركها فقط مع الشريك المنشود."</string>
+    <string name="roots_ui_start_listening_first">"ابدأ بالاستماع أولاً."</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"يظل وصول الزملاء المحفوظ قائماً حتى بعد إعادة تشغيل المستمع. انسخ دعوة جديدة فقط في حال تغير عنوان المصدر أو وصوله."</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"تُطلب جميع المعارف افتراضياً. وتُعطى الأولوية لتدفقها في المواضيع الاختيارية ومجموعات FFN. مثال: music | 7:12,8:2."</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"تم حفظ التعديل .axon · %1$s peer(s)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">"اربط .axon بـ %1$s من الزملاء المدعوين"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"هل يُسمح بالوصول إلى Axon أثناء التشغيل؟"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"تفعيل طلبات المعرفة أثناء وقت التشغيل لمدة 30 دقيقة."</string>
+    <string name="roots_ui_arm">"ذراع"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · الأكسونات المجاورة تشترك في كافة معارف الجذر؛ وتكون تخصيصات الشبكة المحلية الخاصة منفصلة."</string>
+    <string name="roots_ui_calculating_local_flow">"حساب التدفق المحلي…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"الشجرة الأصلية غير متاحة لاستقبال المعرفة."</string>
+    <string name="roots_ui_reading_axon_inventories">"قراءة جرد الأكسونات…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"استقبال المعرفة من المستكينات المختارة…"</string>
+    <string name="roots_ui_private_lan_1_s">"شبكة LAN الخاصة · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"استقبل النتيجة الموضحة أدناه · يعتمد تقدم Axon العام بشكل مستقل عن تشخيصات الشبكة المحلية الخاصة."</string>
+    <string name="roots_ui_topic_wanted_label">"الموضوع / التسمية المطلوبة"</string>
+    <string name="roots_ui_shareable_remembrance">"ذكرى قابلة للمشاركة"</string>
+    <string name="roots_ui_optional_public_x_post_url">"رابط منشور اختياري على منصة X العامة"</string>
+    <string name="roots_ui_language_code">"رمز اللغة"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Ostatnie 100 prób · ukończenie na komputerze oznacza odpowiedź po zalogowaniu. Tekst źródłowy nie jest tutaj zapisywany."</string>
+    <string name="roots_ui_clear_history">"Przejrzysta historia"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Czy chcesz usunąć zapisaną historię wnioskowania?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Nie ma jeszcze zapisanych żądań."</string>
+</resources>

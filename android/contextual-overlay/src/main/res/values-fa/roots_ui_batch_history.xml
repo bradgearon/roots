@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"۱۰۰ تلاش اخیر · تکمیل در دسکتاپ به معنای پاسخی احراز هویت‌شده است. هیچ متن منبعی در اینجا ذخیره نمی‌شود."</string>
+    <string name="roots_ui_clear_history">"تاریخچه شفاف"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"تاریخچه استنتاج‌های ذخیره‌شده را پاک کنید؟"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"هنوز هیچ درخواستی ثبت نشده است."</string>
+</resources>

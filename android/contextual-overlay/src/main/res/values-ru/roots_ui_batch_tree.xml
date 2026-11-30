@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Дерево недоступно"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nСоберите корни с помощью нативного Tree и SQLite-амальгации, содержащей sqlite3.c и sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Замените G:/sdk/sqlite на ваш фактический каталог с источником SQLite. Перевод всё равно работает без Tree; при локальном капчировании — нет."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nДоступность:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Диагностика деревьев"</string>
+    <string name="roots_ui_compile_gguf">"Собери GGUF"</string>
+    <string name="roots_ui_capture">"Захват"</string>
+    <string name="roots_ui_search_refresh_feed">"Поиск / обновление ленты"</string>
+    <string name="roots_ui_branch_all_records">"Ветка: все записи"</string>
+    <string name="roots_ui_view_grouped_records">"Просмотр: группированные записи"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Просмотр: все необработанные фрагменты"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Очистка местных деревьев и снимков"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Захват %1$s · %2$s загруженных элементов"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nОбщее количество сохраненных фрагментов: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s сохраненных фрагментов · захват %2$s · %3$s загружено"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nДерево недоступно: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Соответствующих фрагментов не найдено."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Группированных записей пока нет. Просмотрите X или переключитесь на все необработанные фрагменты."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s загружено · захват %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Запрос не удался: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Выберите ветку"</string>
+    <string name="roots_ui_branch_1_s">"Ветка: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Ветки недоступны: %1$s"</string>
+    <string name="roots_ui_branch_name">"Название ветви"</string>
+    <string name="roots_ui_literal_interest_phrase">"Буквальная фраза интереса"</string>
+    <string name="roots_ui_create_local_branch_agent">"Создать локального агента ветви"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Первоначальные агенты заполняют пробелы и собирают соответствующие локальные фрагменты. Семантические датчики Lily и внешние исследования — это последующие возможности."</string>
+    <string name="roots_ui_create">"Создать"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Удалить этот агент и его членство в ветви? Наблюдения остаются."</string>
+    <string name="roots_ui_clear_local_tree">"Очистить местное дерево?"</string>
+</resources>

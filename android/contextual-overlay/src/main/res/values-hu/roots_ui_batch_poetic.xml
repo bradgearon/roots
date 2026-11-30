@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Előkészítés"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kriptográfiailag véletlenszerű főnevek és igék. A kiválasztott általános intelligenciamodell öt párt választ ki, és ezeket két kérésben, helyileg oldja meg. Semmi nem kerül mentésre vagy megosztásra."</string>
+    <string name="roots_ui_download_selected_model">"Kiválasztott modell letöltése"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Generáljon új főneveket és igéket"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Értékelje az egyes feladatokat a 2. kérésben"</string>
+    <string name="roots_ui_run_two_requests">"Két kérés futtatása"</string>
+    <string name="roots_ui_ready">"Kész"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Kiválasztás és szokásos eljárás"</string>
+    <string name="roots_ui_not_run">"Nem futott"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Eltolódás és felbontás"</string>
+    <string name="roots_ui_independent_request_2_input">"Független kérés 2 bemenet"</string>
+    <string name="roots_ui_not_prepared">"Nem készült"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Főnevek: %1$s\n\nIgék: %2$s"</string>
+    <string name="roots_ui_waiting">"Várok…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Érvényes kiválasztásra vár"</string>
+    <string name="roots_ui_not_started">"Nem indult el"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Sorba állt a helyi inferenciamotorban…"</string>
+    <string name="roots_ui_generating">"Generálás…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Érvénytelen modellkimenet:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Nem indult el — 1 érvénytelen kérés"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Nem készült elő — az 1-es kérés nem teljesült"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Nem indult el — az 1. kérés nem fejeződött be"</string>
+    <string name="roots_ui_request_2_failed">"A 2. kérés sikertelen volt"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 kérés · %2$s ms összesen\nKiválasztás: %3$s token · felbontás: %4$s token"</string>
+</resources>

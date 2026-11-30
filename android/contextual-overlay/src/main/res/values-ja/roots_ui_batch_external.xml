@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"公開ナレッジを読み込み中…"</string>
+    <string name="roots_ui_encounters">"‹ 出会い"</string>
+    <string name="roots_ui_could_not_read_external_publications">"外部出版物を読み込めませんでした"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s 直近の領収書 · 外部参照として自動的に保持"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"ソースピア %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"主系統に保持"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Treeの保持"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Treeの保持"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"ツリーに公開情報を取り入れますか？"</string>
+    <string name="roots_ui_bring_inside">"中に持ち込む"</string>
+    <string name="roots_ui_imported_into_your_tree">"あなたのツリーにインポート"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"インポート失敗 · プライベートアクセスが許可されていません"</string>
+</resources>

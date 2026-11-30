@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Koordinatsiya o‘zgardi · Rankni bosing / yangilang"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Yangi tashqi bilimlar saqlandi · tayyor bo‘lgach, Rankni bosing / yangilang"</string>
+    <string name="roots_ui_native_tree_unavailable">"Mahalliy daraxt mavjud emas"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nXronologik matnni saqlash va ko‘zdan kechirish uchun daraxt yordamida ildizlarni quring. Qurilish ko‘rsatmalari uchun Tree of Life sahifasini oching."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Avvalo, Sozlamalarda X matnni qayta ishlash funksiyasini yoqing. Mahalliy bilimlarni saqlash alohida tanlovdir."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Barcha ko‘rinadigan X matnini mahalliy ravishda saqlashmi?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Mahalliy ma\'lumotlarni o‘qish…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Barcha mos keladigan bilimlar ko‘rsatildi"</string>
+    <string name="roots_ui_ranking">"Reyting…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s bilim yozuvlari · %2$s fragmentlari · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Daraxtingiz bo‘sh. Roots Mesh’dan bilim oling yoki mahalliy tutib olishni yoqing."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Guruhlangan yozuvlar orasida mos keladiganlar topilmadi. Boshqa so‘zni qidiring yoki X-ni ko‘zdan kechiring."</string>
+    <string name="roots_ui_retry">"Qayta urinish"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Mahalliy daraxtni reytinglash imkoni bo‘lmadi"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Mahalliy ma\'lumotlar mavjud emas. Tree of Life-ni tekshiring va konfiguratsiyani yarating."</string>
+</resources>

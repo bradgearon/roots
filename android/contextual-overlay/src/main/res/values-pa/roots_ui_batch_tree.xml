@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"ਟ੍ਰੀ ਉਪਲਬਧ ਨਹੀਂ ਹੈ"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nਨੇਟਿਵ Tree ਅਤੇ sqlite3.c ਅਤੇ sqlite3.h ਵਾਲੇ SQLite ਐਮਲਗੇਸ਼ਨ ਦੀ ਵਰਤੋਂ ਕਰਕੇ Roots ਬਣਾਓ।"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite ਨੂੰ ਆਪਣੀ ਅਸਲ SQLite ਸੋਰਸ ਡਾਇਰੈਕਟਰੀ ਨਾਲ ਬਦਲੋ। ਟ੍ਰਾਂਸਲੇਸ਼ਨ Tree ਤੋਂ ਬਿਨਾਂ ਵੀ ਕੰਮ ਕਰਦੀ ਹੈ; ਲੋਕਲ ਕੈਪਚਰ ਕੰਮ ਨਹੀਂ ਕਰਦਾ।"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nਪਹੁੰਚਯੋਗਤਾ:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"ਰੁੱਖਾਂ ਦੀ ਨਿਦਾਨ ਪ੍ਰਕਿਰਿਆ"</string>
+    <string name="roots_ui_compile_gguf">"GGUF ਕੰਪਾਈਲ ਕਰੋ"</string>
+    <string name="roots_ui_capture">"ਕੈਪਚਰ"</string>
+    <string name="roots_ui_search_refresh_feed">"ਫੀਡ ਖੋਜੋ / ਰਿਫ੍ਰੈਸ਼ ਕਰੋ"</string>
+    <string name="roots_ui_branch_all_records">"ਸ਼ਾਖਾ: ਸਾਰੇ ਰਿਕਾਰਡ"</string>
+    <string name="roots_ui_view_grouped_records">"ਦ੍ਰਿਸ਼: ਸਮੂਹਿਤ ਰਿਕਾਰਡ"</string>
+    <string name="roots_ui_view_all_raw_fragments">"ਦ੍ਰਿਸ਼: ਸਾਰੇ ਕੱਚੇ ਟੁਕੜੇ"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"ਸਪਸ਼ਟ ਸਥਾਨਕ ਟ੍ਰੀ ਅਤੇ ਸਨੈਪਸ਼ਾਟਸ"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s ਆਈਟਮਾਂ ਲੋਡ ਕੀਤੀਆਂ ਗਈਆਂ ਹਨ"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nਕੁੱਲ ਸਟੋਰ ਕੀਤੇ ਹੋਏ ਟੁਕੜੇ: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s ਸਟੋਰ ਕੀਤੇ ਹੋਏ ਫਰੈਗਮੈਂਟਸ · ਕੈਪਚਰ %2$s · %3$s ਲੋਡ ਕੀਤੇ ਗਏ"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nਟ੍ਰੀ ਉਪਲਬਧ ਨਹੀਂ ਹੈ: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"ਕੋਈ ਮੇਲ ਖਾਣ ਵਾਲੇ ਟੁਕੜੇ ਨਹੀਂ ਮਿਲੇ।"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"ਅਜੇ ਤੱਕ ਕੋਈ ਸਮੂਹਿਤ ਰਿਕਾਰਡ ਨਹੀਂ ਹਨ। X ਦੇਖੋ ਜਾਂ ਸਾਰੇ ਕੱਚੇ ਟੁਕੜਿਆਂ \'ਤੇ ਜਾਓ।"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s ਲੋਡ ਹੋਏ · ਕੈਪਚਰ %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"ਕੁਏਰੀ ਅਸਫਲ ਹੋ ਗਈ: %1$s"</string>
+    <string name="roots_ui_choose_branch">"ਸ਼ਾਖਾ ਚੁਣੋ"</string>
+    <string name="roots_ui_branch_1_s">"ਸ਼ਾਖਾ: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"ਸ਼ਾਖਾਵਾਂ ਉਪਲਬਧ ਨਹੀਂ ਹਨ: %1$s"</string>
+    <string name="roots_ui_branch_name">"ਸ਼ਾਖਾ ਦਾ ਨਾਮ"</string>
+    <string name="roots_ui_literal_interest_phrase">"ਸ਼ਬਦਿਕ ਦਿਲਚਸਪੀ ਵਾਕੰਸ਼"</string>
+    <string name="roots_ui_create_local_branch_agent">"ਲੋਕਲ ਬ੍ਰਾਂਚ ਏਜੰਟ ਬਣਾਓ"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ਸ਼ੁਰੂਆਤੀ ਏਜੰਟ ਬੈਕਫਿਲ ਕਰਦੇ ਹਨ ਅਤੇ ਮੇਲ ਖਾਣ ਵਾਲੇ ਸਥਾਨਕ ਫਰੈਗਮੈਂਟਸ ਇਕੱਠੇ ਕਰਦੇ ਹਨ। ਲਿਲੀ ਸੈਮੈਂਟਿਕ ਸੈਂਸਰ ਅਤੇ ਬਾਹਰੀ ਖੋਜ ਬਾਅਦ ਵਿੱਚ ਉਪਲਬਧ ਕਰਵਾਈਆਂ ਜਾਣਗੀਆਂ।"</string>
+    <string name="roots_ui_create">"ਬਣਾਓ"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"ਇਸ ਏਜੰਟ ਅਤੇ ਇਸ ਦੀ ਬ੍ਰਾਂਚ ਮੈਂਬਰਸ਼ਿਪ ਨੂੰ ਹਟਾਓ? ਨਿਰੀਖਣ ਬਰਕਰਾਰ ਹਨ।"</string>
+    <string name="roots_ui_clear_local_tree">"ਸਥਾਨਕ ਰੁੱਖ ਸਾਫ਼ ਹੈ?"</string>
+</resources>

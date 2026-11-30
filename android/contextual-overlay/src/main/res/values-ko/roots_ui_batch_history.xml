@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"최근 100회 시도 · 데스크톱 완료는 인증된 응답을 의미합니다. 출처 텍스트는 여기에 저장되지 않습니다."</string>
+    <string name="roots_ui_clear_history">"명확한 이력"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"저장된 추론 이력을 삭제하시겠습니까?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"아직 등록된 요청이 없습니다."</string>
+</resources>

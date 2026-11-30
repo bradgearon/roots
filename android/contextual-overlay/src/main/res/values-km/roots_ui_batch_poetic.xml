@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"ការរៀបចំ"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"នាមសព្ទ និងកិរិយាសព្ទដែលចៃដន្យតាមបែបក្រាហ្វិករបស់កូនការពារ។ ម៉ូដែលបញ្ញាទូទៅដែលបានជ្រើសរើស នឹងជ្រើសរើសគូពីរបីគូ ហើយដោះស្រាយពួកវាដោយផ្ទាល់ក្នុងការស្នើសុំពីរលើក។ គ្មានអ្វីត្រូវបានរក្សាទុក ឬចែករំលែកឡើយ។"</string>
+    <string name="roots_ui_download_selected_model">"ទាញយកម៉ូដែលដែលបានជ្រើសរើស"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"បង្កើតនាម និងកិរិយាសព្ទថ្មីៗ"</string>
+    <string name="roots_ui_profile">"ប្រវត្តិរូប"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"វាយតម្លៃកម្រិតនៃការដោះស្រាយនីមួយៗនៅក្នុងសំណើទី ២"</string>
+    <string name="roots_ui_run_two_requests">"ដំណើរការសំណើចំនួនពីរ"</string>
+    <string name="roots_ui_ready">"រួចរាល់"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"១ · ការជ្រើសរើស និងសកម្មភាពធម្មតា"</string>
+    <string name="roots_ui_not_run">"មិនបានដំណើរការ"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"២ · ការប្តូរទីតាំង និងកម្រិតភាពច្បាស់"</string>
+    <string name="roots_ui_independent_request_2_input">"សំណើឯករាជ្យ ២ ធាតុបញ្ចូល"</string>
+    <string name="roots_ui_not_prepared">"មិនបានរៀបចំទុកជាមុន"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"នាមសព្ទ៖ %1$s\n\nកិរិយាសព្ទ៖ %2$s"</string>
+    <string name="roots_ui_waiting">"រង់ចាំ…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"រង់ចាំការជ្រើសរើសដែលត្រឹមត្រូវ"</string>
+    <string name="roots_ui_not_started">"មិនទាន់ចាប់ផ្ដើមនៅឡើយទេ"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"កំពុងរង់ចាំលើម៉ាស៊ីនសន្និដ្ឋានក្នុងមូលដ្ឋាន…"</string>
+    <string name="roots_ui_generating">"កំពុងបង្កើត…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"លទ្ធផលម៉ូដែលមិនត្រឹមត្រូវ៖\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"មិនទាន់ចាប់ផ្ដើម — សំណើទី ១ មិនត្រឹមត្រូវ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"មិនបានរៀបចំទុក — សំណើទី១ មិនបានបញ្ចប់"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"មិនទាន់ចាប់ផ្ដើម — សំណើទី ១ មិនបានបញ្ចប់"</string>
+    <string name="roots_ui_request_2_failed">"សំណើទី ២ បរាជ័យ"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\nសំណើ ២ · សរុប %2$s ms\nការជ្រើសរើស៖ %3$s tokens · កម្រិតភាពច្បាស់៖ %4$s tokens"</string>
+</resources>

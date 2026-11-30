@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"শেষ ১০০টি প্রচেষ্টা · ডেস্কটপ কমপ্লিশন মানে হলো একটি প্রমাণিত রেসপন্স। এখানে কোনো সোর্স টেক্সট সংরক্ষিত করা হয় না।"</string>
+    <string name="roots_ui_clear_history">"স্বচ্ছ ইতিহাস"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"সংরক্ষিত ইনফারেন্স হিস্ট্রি মুছে ফেলবেন?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"এখনও কোনো অনুরোধ রেকর্ড করা হয়নি।"</string>
+</resources>

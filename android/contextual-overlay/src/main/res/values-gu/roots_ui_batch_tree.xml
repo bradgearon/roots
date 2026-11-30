@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"વૃક્ષ ઉપલબ્ધ નથી"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nનેટિવ Tree અને sqlite3.c તથા sqlite3.h ધરાવતા SQLite એમેલગેશન સાથે Roots બનાવો."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite ને તમારી વાસ્તવિક SQLite સોર્સ ડિરેક્ટરી સાથે બદલો. ટ્રાન્સલેશન Tree વગર પણ કામ કરે છે; લોકલ કેપ્ચર કામ કરતું નથી."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nસુલભતા:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"વૃક્ષોનું નિદાન"</string>
+    <string name="roots_ui_compile_gguf">"GGUF કમ્પાઇલ કરો"</string>
+    <string name="roots_ui_capture">"કેપ્ચર"</string>
+    <string name="roots_ui_search_refresh_feed">"ફીડ શોધો / રિફ્રેશ કરો"</string>
+    <string name="roots_ui_branch_all_records">"શાખા: તમામ રેકોર્ડ્સ"</string>
+    <string name="roots_ui_view_grouped_records">"વ્યૂ: ગ્રુપ્ડ રેકોર્ડ્સ"</string>
+    <string name="roots_ui_view_all_raw_fragments">"વ્યૂ: તમામ રો ફ્રેગમેન્ટ્સ"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"સ્પષ્ટ સ્થાનિક વૃક્ષ અને સ્નેપશોટ્સ"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s આઇટમ્સ લોડ થયા છે"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nકુલ સ્ટોર કરેલા ફ્રેગમેન્ટ્સ: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s સ્ટોર કરેલા ફ્રેગમેન્ટ્સ · કેપ્ચર %2$s · %3$s લોડ કરેલા"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nટ્રી ઉપલબ્ધ નથી: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"કોઈ મેચિંગ ફ્રેગમેન્ટ્સ નથી."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"હજુ સુધી કોઈ ગ્રુપ કરેલા રેકોર્ડ્સ નથી. X બ્રાઉઝ કરો અથવા તમામ રો ફ્રેગમેન્ટ્સ પર સ્વિચ કરો."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s લોડ થયા · %2$s કેપ્ચર કરો"</string>
+    <string name="roots_ui_query_failed_1_s">"ક્વેરી નિષ્ફળ ગઈ: %1$s"</string>
+    <string name="roots_ui_choose_branch">"શાખા પસંદ કરો"</string>
+    <string name="roots_ui_branch_1_s">"શાખા: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"શાખાઓ ઉપલબ્ધ નથી: %1$s"</string>
+    <string name="roots_ui_branch_name">"શાખાનું નામ"</string>
+    <string name="roots_ui_literal_interest_phrase">"શબ્દશઃ રસનો શબ્દસમૂહ"</string>
+    <string name="roots_ui_create_local_branch_agent">"લોકલ બ્રાન્ચ એજન્ટ બનાવો"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"પ્રારંભિક એજન્ટો બેકફિલ કરે છે અને અનુરૂપ સ્થાનિક ફ્રેગમેન્ટ્સ એકત્રિત કરે છે. લિલી સીમેન્ટિક સેન્સર્સ અને બાહ્ય સંશોધન પછીની ક્ષમતાઓ છે."</string>
+    <string name="roots_ui_create">"બનાવો"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"આ એજન્ટ અને તેની બ્રાન્ચ મેમ્બરશિપ દૂર કરો? અવલોકનો અમાર્યાદી છે."</string>
+    <string name="roots_ui_clear_local_tree">"સ્થાનિક વૃક્ષ સાફ છે?"</string>
+</resources>

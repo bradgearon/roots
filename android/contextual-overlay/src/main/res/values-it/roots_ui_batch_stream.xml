@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Coordinamento modificato · tocca Rank / aggiorna"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Nuove conoscenze esterne memorizzate · toccare Rank / aggiorna quando pronto"</string>
+    <string name="roots_ui_native_tree_unavailable">"Albero nativo non disponibile"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nCrea radici con supporto Tree per conservare e sfogliare il testo della timeline. Apri Tree of Life per le istruzioni di creazione."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Abilita prima l\'elaborazione del testo X nelle Impostazioni. La conservazione delle conoscenze locali è una scelta separata."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Mantenere tutti i testi X visibili localmente?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Leggere le conoscenze locali…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Tutte le conoscenze corrispondenti visualizzate"</string>
+    <string name="roots_ui_ranking">"Classifica…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s record di conoscenza · %2$s frammenti · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Il tuo albero è vuoto. Ricevi conoscenze da Roots Mesh o abilita la cattura locale."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Nessun record di gruppo corrispondente. Cerca con un altro termine o sfoglia X."</string>
+    <string name="roots_ui_retry">"Riprovare"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Impossibile classificare l\'albero locale"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Conoscenze locali non disponibili. Controlla Tree of Life e configura l\'architettura."</string>
+</resources>

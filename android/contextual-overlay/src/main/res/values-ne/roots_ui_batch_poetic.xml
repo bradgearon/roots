@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"तयारी"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"क्रिप्टोग्राफिकली यादृच्छिक नाम र क्रियाहरू। छानिएको सामान्य बुद्धिमत्ता मोडेलले पाँचवटा जोडीहरू छनोट गर्दछ र दुईवटा अनुरोधहरूमा स्थानीय रूपमा तिनलाई समाधान गर्दछ। केही पनि सुरक्षित गरिँदैन वा साझा गरिँदैन।"</string>
+    <string name="roots_ui_download_selected_model">"छानिएको मोडेल डाउनलोड गर्नुहोस्"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"नयाँ नाम और क्रियाहरू उत्पन्न गर्नुहोस्"</string>
+    <string name="roots_ui_profile">"प्रोफाइल"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"अनुरोध २ मा प्रत्येक समाधानको रेटिङ निर्धारण गर्नुहोस्"</string>
+    <string name="roots_ui_run_two_requests">"दुईवटा अनुरोधहरू चलाउनुहोस्"</string>
+    <string name="roots_ui_ready">"तयार"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"१ · छनोट र साधारण कार्य"</string>
+    <string name="roots_ui_not_run">"चलाइएको छैन"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"२ · विस्थापन र रिजोलुसन"</string>
+    <string name="roots_ui_independent_request_2_input">"स्वतन्त्र अनुरोध २ इनपुट"</string>
+    <string name="roots_ui_not_prepared">"तयार छैन"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"नाम: %1$s\n\nक्रिया: %2$s"</string>
+    <string name="roots_ui_waiting">"पर्खिरहेको छु…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"वैध छनोटको प्रतीक्षामा"</string>
+    <string name="roots_ui_not_started">"सुरु गरिएको छैन"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"स्थानीय इन्फरेन्स इन्जिनमा लाइनमा…"</string>
+    <string name="roots_ui_generating">"जेनेरेट गर्दै…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"अमान्य मोडेल आउटपुट:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"सुरु गरिएको छैन — अनुरोध १ अमान्य"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"तयार छैन — अनुरोध १ पूरा भएको छैन"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"सुरु गरिएको छैन — अनुरोध १ पूरा भएको छैन"</string>
+    <string name="roots_ui_request_2_failed">"अनुरोध २ असफल भयो"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 अनुरोध · कुल %2$s ms\nछनोट: %3$s टोकन · रिजोलुसन: %4$s टोकन"</string>
+</resources>

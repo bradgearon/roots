@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Ruhusu kubadilishana karibu"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"U hali maalum: asili zilizounganishwa pekee. U hali kamili wa Root hapa chini unajumuisha maarifa yasiyounganishwa, uchunguzi wote wa Mti na matawi."</string>
+    <string name="roots_ui_share_full_root_graph">"Shiriki grafu kamili ya Root"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Maidhango ya karibu hudumu hata bila mtandao na huonekana kwenye skrini kuu ya Roots. Simamisha mtu mwenza ili kuzuia mabadilishano ya baadaye; maarifa yaliyohamishwa hapo awali yanabaki."</string>
+    <string name="roots_ui_recent_interactions">"Mwingiliano wa hivi karibuni"</string>
+    <string name="roots_ui_clear_interaction_history">"Historia ya mwingiliano iliyo wazi"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Historia ya mwingiliano imeondolewa?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Mifungaji iliyohifadhiwa na jumla za uhamisho zitabaki."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Inahitaji Android 12+ na BLE"</string>
+    <string name="roots_ui_off">"Nje"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s imefungwa · %2$s zimezuiwa · %3$s zimetumwa · %4$s zimepokelewa"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Hakuna mikutano bado. Mizizi itajiunga kiotomatiki wakati kuna mwenza karibu."</string>
+    <string name="roots_ui_blocked">"Imezuiliwa"</string>
+    <string name="roots_ui_connected_exchanging">"Imeunganishwa · inabadilishana"</string>
+    <string name="roots_ui_bound_offline">"Imefungwa · bila mtandao"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Mara ya mwisho kuonekana %1$s · %2$s kukutana\n%3$s kutuma · %4$s kupokea · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Simamia muunganisho"</string>
+    <string name="roots_ui_no_recorded_interactions">"Hakuna mwingiliano uliorekodiwa."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s zilitumwa · %5$s zilipokelewa"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Utambulisho: %1$s\nIlionekana kwa mara ya kwanza: %2$s\nWigo: maarifa yote ya msingi yanayotolewa\nKuzuia huzuia kuunganishwa tena kiotomatiki."</string>
+    <string name="roots_ui_rename">"Badilisha jina"</string>
+    <string name="roots_ui_unblock">"Futa kizuizi"</string>
+    <string name="roots_ui_block">"Kundi"</string>
+    <string name="roots_ui_local_label">"Lebo ya ndani"</string>
+    <string name="roots_ui_rename_axon">"Badilisha Jina la Axon"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Hikuweza kuhifadhi mabadiliko ya muunganisho"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Son 100 cəhd · masaüstü tamamlanma autentifikasiya edilmiş cavab deməkdir. Mənbə mətni burada saxlanılmır."</string>
+    <string name="roots_ui_clear_history">"Təmiz tarix"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Yadda saxlanılmış nəticə çıxarışı tarixçəsini silmək istəyirsiniz?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Hələ ki, qeydə alınmış sorğular yoxdur."</string>
+</resources>

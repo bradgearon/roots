@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Ағаш қолжетімсіз"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nNative Tree және sqlite3.c пен sqlite3.h файлдарын қамтитын SQLite комбинациясы арқылы Roots құрастырыңыз."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite жолын нақты SQLite дереккөз каталогыңызбен алмастырыңыз. Аударма Tree-сіз де жұмыс істейді; локальды түсіру жұмыс істемейді."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nҚолжетімділік:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Ағаштарды диагностикалау"</string>
+    <string name="roots_ui_compile_gguf">"GGUF-ты жинақтау"</string>
+    <string name="roots_ui_capture">"Қолға алу"</string>
+    <string name="roots_ui_search_refresh_feed">"Фидті іздеу / жаңарту"</string>
+    <string name="roots_ui_branch_all_records">"Түйін: барлық жазбалар"</string>
+    <string name="roots_ui_view_grouped_records">"Көрініс: топталған жазбалар"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Көрініс: барлық шикі фрагменттер"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Жергілікті ағаштар мен снимплерлерді тазалау"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s жинақталған заттарды алу"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nЖинақталған фрагменттердің жалпы саны: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s сақталған фрагменттер · %2$s қабылданды · %3$s жүктелді"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nАғаш қолжетімсіз: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Сәйкес келетін фрагменттер жоқ."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Әлі ешқандай топталған жазба жоқ. X-ті қараңыз немесе барлық шикі фрагменттерге ауысыңыз."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s жүктелді · %2$s түсірілді"</string>
+    <string name="roots_ui_query_failed_1_s">"Сұраныс сәтсіз аяқталды: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Бөлімді таңдаңыз"</string>
+    <string name="roots_ui_branch_1_s">"Түйін: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Түйіндер қолжетімсіз: %1$s"</string>
+    <string name="roots_ui_branch_name">"Бөлім атауы"</string>
+    <string name="roots_ui_literal_interest_phrase">"Сөзбе-сөз қызығушылық тіркесі"</string>
+    <string name="roots_ui_create_local_branch_agent">"Жергілікті бұтақ агентін жасау"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Бастапқы агенттер жергілікті сәйкес кесінділерді толықтырып, жинайды. Лили семантикалық сенсорлары мен сыртқы зерттеулер — кейінгі мүмкіндіктер."</string>
+    <string name="roots_ui_create">"Жасау"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Осы агентті және оның бөлімдік мүшелігін жойу керек пе? бақылаулар сақталды."</string>
+    <string name="roots_ui_clear_local_tree">"Жергілікті ағашты тазалаңыз ба?"</string>
+</resources>

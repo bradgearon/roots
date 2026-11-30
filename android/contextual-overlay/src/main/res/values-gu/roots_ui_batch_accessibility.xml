@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"અનુવાદ તૈયાર છે. જોવા માટે ટેપ કરો."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"સંપૂર્ણ અનુવાદ. બંધ કરવા માટે ટેપ કરો."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"આ X પોસ્ટનો PLaMo દ્વારા અનુવાદ કરો"</string>
+    <string name="roots_ui_roots_local_x_translation">"રૂટ્સ લોકલ X ટ્રાન્સલેશન"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nદૂર કરવા માટે ટેપ કરો"</string>
+    <string name="roots_ui_roots_nearby_exchange">"મૂળ · નજીકનું એક્સચેન્જ"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"નજીકના મૂળનો વિનિમય"</string>
+    <string name="context_overlay_title">"X ટ્રાન્સલેશન ઓવરલે"</string>
+    <string name="context_overlay_service_label">"રૂટ્સ X ટ્રાન્સલેશન ઓવરલે"</string>
+</resources>

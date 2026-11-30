@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"చివరి 100 ప్రయత్నాలు · డెస్క్‌టాప్ కంప్లీషన్ అంటే అథెంటికేటెడ్ రెస్పాన్స్. ఇక్కడ సోర్స్ టెక్స్ట్ సేవ్ చేయబడదు."</string>
+    <string name="roots_ui_clear_history">"స్పష్టమైన చరిత్ర"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"సేవ్ చేసిన ఇన్ఫరెన్స్ చరిత్రను తొలగించాలా?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"ఇప్పటివరకు ఎటువంటి అభ్యర్థనలు నమోదు కాలేదు."</string>
+</resources>

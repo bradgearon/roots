@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Vinjari kadi za node za umma zilizotia saini au tafuta lebo kamili ya mada ya umma. Utafiti huu unatumwa kwa External Mesh; usiingize maelekezo ya faragha au taarifa binafsi."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"muziki, sayansi ya neva, uhandisi…"</string>
+    <string name="roots_ui_search_browse_network">"Tafuta / pitia mtandao"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Mipangilio ya bootstrap ya nje"</string>
+    <string name="roots_ui_manage_nearby_connections">"Simamia miunganisho ya karibu"</string>
+    <string name="roots_ui_no_search_yet">"Hakuna utafutaji bado."</string>
+    <string name="roots_ui_nearby_bound_axons">"Axons zilizofungwa karibu"</string>
+    <string name="roots_ui_internet_directory">"Orodha ya mtandao"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Saini halali inathibitisha mmiliki wa kadi, si ukweli wa madai yake. Node za direktori pekee bado hazitoi ubadilishaji wa Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Weka node ya bootstrap ya nje ili iweze kuvinjari direktori ya Intaneti. Bindings zinazokaribia zinafanya kazi bila Intaneti."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Ufungaji wa kiotomatiki wa karibu · imewezeshwa"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Kufungia kiotomatiki karibu · zimezima"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Nodi za bootstrap za nje"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Ingiza anwani moja ya pamoja ya External Mesh ya umma kwa kila mstari (hadi nyingi nane). Usiweke kamwe anwani au ufunguo wa Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Mipangilio ya bootstrap ya nje imehifadhiwa."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Hakuna vifungo vilivyohifadhiwa karibu."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s zilizopokelewa"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Inatafuta nodi za mwelekeo za nje…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Kati ya nje haipatikani"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s kadi za orodha zilizothibitishwa%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Hakuna kadi zilizothibitishwa zinazolingana zilizorudishwa. Hii haimaanishi kuwa mtandao hauna nodi kama hizo."</string>
+    <string name="roots_ui_topics_1_s">"Mada: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Saini imethibitishwa · imegunduliwa (katalogi pekee)"</string>
+</resources>

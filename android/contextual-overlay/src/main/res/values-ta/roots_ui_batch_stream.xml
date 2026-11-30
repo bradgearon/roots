@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"ஒருங்கிணைப்பு மாற்றப்பட்டது · Rank-ஐ தட்டுக்கவும் / புதுப்பிக்கவும்"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"புதிய வெளிப்புற அறிவு உள்வாங்கப்பட்டது · தயாரானதும் Rank-ஐ அழுத்தவும் / மீண்டும் புதுப்பிக்கவும்"</string>
+    <string name="roots_ui_native_tree_unavailable">"உள்ளூர் மரம் கிடைக்கவில்லை"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nகாலவரிசை உரையைப் பராமரிக்கவும் அதைத் தேடவும், மர ஆதரவுடன் கூடிய வேர்களை உருவாக்கவும். உருவாக்க வழிமுறைகளுக்கு Tree of Life-ஐத் திறக்கவும்."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"முதலில் அமைப்புகளில் X உரைச் செயலாக்கத்தைச் செயல்படுத்தவும். உள்ளூர் அறிவுத் தக்கவைப்பு என்பது ஒரு தனித்தனி தேர்வாகும்."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"காணக்கூடிய அனைத்து X உரைகளையும் உள்ளூர் முறையில் தக்கவைக்க வேண்டுமா?"</string>
+    <string name="roots_ui_reading_local_knowledge">"உள்ளூர் தகவல்களைப் படித்தல்…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"பொருந்தும் அனைத்து அறிவுகளும் காட்டப்பட்டுள்ளன"</string>
+    <string name="roots_ui_ranking">"தரவரிசை…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s அறிவுப் பதிவுகள் · %2$s துண்டுகள் · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"உங்கள் மரம் காலியாக உள்ளது. Roots Mesh-லிருந்து அறிவைப் பெறுங்கள் அல்லது உள்ளூர் பிடிப்பைச் செயல்படுத்துங்கள்."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"குழுப்படுத்தப்பட்ட பதிவுகளில் பொருந்துவது ஏதுமில்லை. மற்றொரு சொல்லைத் தேடுங்கள் அல்லது X-ஐப் பார்வையிடுங்கள்."</string>
+    <string name="roots_ui_retry">"மீண்டும் முயற்சிக்கவும்"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"உள்ளூர் மரத்தை வரிசைப்படுத்த முடியவில்லை"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"உள்ளூர் தகவல்கள் கிடைக்கவில்லை. Tree of Life-ஐச் சரிபார்த்து கட்டமைப்பை உருவாக்கவும்."</string>
+</resources>

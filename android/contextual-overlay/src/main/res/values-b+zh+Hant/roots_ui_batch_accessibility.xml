@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"翻譯已完成。輕觸即可查看。"</string>
+    <string name="roots_ui_full_translation_tap_to_close">"完整翻譯。輕觸即可關閉。"</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"使用 PLaMo 翻譯這則 X 貼文"</string>
+    <string name="roots_ui_roots_local_x_translation">"Roots 本地 X 轉譯"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\n輕觸即可關閉"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Roots · 附近交易所"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"附近的根交換"</string>
+    <string name="context_overlay_title">"X 翻譯疊加層"</string>
+    <string name="context_overlay_service_label">"Roots X 翻譯疊加層"</string>
+</resources>

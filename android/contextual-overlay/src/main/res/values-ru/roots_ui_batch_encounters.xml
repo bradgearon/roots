@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Разрешить ближайшую обменную площадку"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Ограниченный режим: только связанные оригиналы. Полный режим Root ниже включает несвязанные знания, все наблюдения и ветви Дерева."</string>
+    <string name="roots_ui_share_full_root_graph">"Поделиться полной графом корней"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Ближайшие подписки сохраняются в автономном режиме и отображаются на главном экране Roots. Блокируйте пира, чтобы прекратить будущий обмен; ранее переданные знания остаются."</string>
+    <string name="roots_ui_recent_interactions">"Последние взаимодействия"</string>
+    <string name="roots_ui_clear_interaction_history">"Простое история взаимодействий"</string>
+    <string name="roots_ui_clear_interaction_history_2">"История взаимодействий чистая?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Сохраненные связки и суммы перевода останутся."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Требуется Android 12+ и BLE"</string>
+    <string name="roots_ui_off">"Выключено"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s ожидания · %2$s блокировки · %3$s отправлено · %4$s получено"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Встреч ещё не было. Корни будут связываться автоматически при наличии ближайшего коллеги."</string>
+    <string name="roots_ui_blocked">"Заблокировано"</string>
+    <string name="roots_ui_connected_exchanging">"Связанные · обменные"</string>
+    <string name="roots_ui_bound_offline">"Связанный · офлайн"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Последние встречи %1$s · %2$s\n%3$s отправлено · %4$s получено · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Управлять соединением"</string>
+    <string name="roots_ui_no_recorded_interactions">"Записанных взаимодействий нет."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s отправлено · %5$s получено"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Идентификация: %1$s\nВпервые замечено: %2$s\nОбласть действия: вся предоставляемая базовая информация\nБлокировка препятствует автоматическому восстановлению соединения."</string>
+    <string name="roots_ui_rename">"Переименовать"</string>
+    <string name="roots_ui_unblock">"Разблокировать"</string>
+    <string name="roots_ui_block">"Блок"</string>
+    <string name="roots_ui_local_label">"Местная лейбл-компания"</string>
+    <string name="roots_ui_rename_axon">"Переименование аксона"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Не удалось сохранить изменение соединения"</string>
+</resources>

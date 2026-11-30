@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"無法取得樹狀結構"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\n使用原生 Tree 以及包含 sqlite3.c 與 sqlite3.h 的 SQLite 組合來建構根。"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"將 G:/sdk/sqlite 替換為您實際的 SQLite 原始目錄。在沒有 Tree 的情況下仍可正常翻譯；但無法進行本地擷取。"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\n無障礙性：\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"樹木診斷"</string>
+    <string name="roots_ui_compile_gguf">"編譯 GGUF"</string>
+    <string name="roots_ui_capture">"擄獲"</string>
+    <string name="roots_ui_search_refresh_feed">"搜尋 / 重新整理饋送"</string>
+    <string name="roots_ui_branch_all_records">"分支：所有紀錄"</string>
+    <string name="roots_ui_view_grouped_records">"視圖：分組紀錄"</string>
+    <string name="roots_ui_view_all_raw_fragments">"視圖：所有原始片段"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"清除本地樹狀結構與快照"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"擷取 %1$s · %2$s 個項目"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\n儲存片段總數：%2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s 儲存片段 · 擷取 %2$s · %3$s 載入"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\n樹無法取得：%2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"沒有符合條件的片段。"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"尚未有分組紀錄。瀏覽 X 或切換至所有原始片段。"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s 載入 · 擷取 %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"查詢失敗：%1$s"</string>
+    <string name="roots_ui_choose_branch">"選擇分支"</string>
+    <string name="roots_ui_branch_1_s">"分支：%1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"無法取得分支：%1$s"</string>
+    <string name="roots_ui_branch_name">"分支名稱"</string>
+    <string name="roots_ui_literal_interest_phrase">"字面上的興趣短語"</string>
+    <string name="roots_ui_create_local_branch_agent">"建立本地分支代理"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"初始代理程式會進行回填並收集相符的本地片段。Lily 語義感測器與外部研究則是後續功能。"</string>
+    <string name="roots_ui_create">"建立"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"移除此代理及其分支成員？觀察結果仍在。"</string>
+    <string name="roots_ui_clear_local_tree">"當地樹木清除後？"</string>
+</resources>

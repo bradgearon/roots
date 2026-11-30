@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Ommaviy bilimlar yuklanmoqda…"</string>
+    <string name="roots_ui_encounters">"‹ Ko‘rishuvlar"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Tashqi nashrlarni o‘qish imkoni bo‘lmadi"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s so‘nggi qabul qilingan mablag‘lar · tashqi manbalar sifatida avtomatik saqlanadi"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"Manba peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"Asosiy daraxtda saqlanadi"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree saqlash"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree saqlashi"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Jamoatchilik bilishini o‘z daraxtingizga olib kirasizmi?"</string>
+    <string name="roots_ui_bring_inside">"Ichkariga olib kiring"</string>
+    <string name="roots_ui_imported_into_your_tree">"Darajangizga import qilingan"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Import muvaffaqiyatsiz yakunlandi · shaxsiy kirish huquqi berilmadi"</string>
+</resources>

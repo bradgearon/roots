@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Witung ora kasedhiya"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nGawe Roots nganggo Tree bawaan lan amalgamation SQLite sing ngemot sqlite3.c lan sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Ganti G:/sdk/sqlite karo direktori sumber SQLite sing saknyatane. Terjemahan isih bisa mlaku tanpa Tree; capture lokal ora bisa."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nAksesibilitas:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnosis wit"</string>
+    <string name="roots_ui_compile_gguf">"Kompilasi GGUF"</string>
+    <string name="roots_ui_capture">"Tangkap"</string>
+    <string name="roots_ui_search_refresh_feed">"Goleki / segeriake feed"</string>
+    <string name="roots_ui_branch_all_records">"Cabang: kabeh rekaman"</string>
+    <string name="roots_ui_view_grouped_records">"Tampilan: rekaman sing dikelompokake"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Tampilan: kabeh fragmen mentah"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Pohon lokal lan snapshot sing cetha"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Tangkap %1$s · %2$s barang sing wis dimuat"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nGunggung fragmen sing disimpen: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s fragmen sing disimpen · capture %2$s · %3$s dimuat"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nPohon ora kasedhiya: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Ora ana fragmen sing cocog."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Durung ana rekaman sing dikelompokake. Telusuri X utawa ganti menyang kabeh fragmen mentah."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s wis dimuat · tangkap %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Query gagal: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Pilih cabang"</string>
+    <string name="roots_ui_branch_1_s">"Cabang: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Cabang ora kasedhiya: %1$s"</string>
+    <string name="roots_ui_branch_name">"Jeneng cabang"</string>
+    <string name="roots_ui_literal_interest_phrase">"Frasa minat harfiah"</string>
+    <string name="roots_ui_create_local_branch_agent">"Gawe agen cabang lokal"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Agen awal ngisi rongga lan ngumpulake fragmen lokal sing cocog. Sensor semantik Lily lan riset eksternal minangka kapabilitas sabanjure."</string>
+    <string name="roots_ui_create">"Gawe"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Hapus agen iki lan keanggotaan cabange? Observasi isih ana."</string>
+    <string name="roots_ui_clear_local_tree">"Pohon lokal wis resik?"</string>
+</resources>

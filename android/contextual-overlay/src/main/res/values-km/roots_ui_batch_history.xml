@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"ការព្យាយាម ១០០ លើកចុងក្រោយ · ការបញ្ចប់ការងារលើកុំព្យូទ័រមានន័យថាមានការឆ្លើយតបដែលបានផ្ទៀងផ្ទាត់អត្តសញ្ញាណ។ មិនមានការរក្សាទុកអត្ថបទប្រភពនៅទីនេះទេ។"</string>
+    <string name="roots_ui_clear_history">"ប្រវត្តិសាស្ត្រច្បាស់លាស់"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"តើចង់លុបប្រវត្តិនៃការសន្និដ្ឋានដែលបានរក្សាទុកឬទេ?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"មិនទាន់មានការស្នើសុំដែលបានកត់ត្រាទុកនៅឡើយទេ។"</string>
+</resources>

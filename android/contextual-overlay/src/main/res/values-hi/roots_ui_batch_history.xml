@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"पिछले 100 प्रयास · डेस्कटॉप कम्प्लीशन का अर्थ है एक प्रमाणित प्रतिक्रिया। यहाँ कोई सोर्स टेक्स्ट सहेजा नहीं जाता है।"</string>
+    <string name="roots_ui_clear_history">"साफ़ इतिहास"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"सहेजे गए इनफरेंस हिस्ट्री को क्लियर करें?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"अभी तक कोई अनुरोध दर्ज नहीं हुआ है।"</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Maandalizi"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Vithali na vitenzi vya nasibu vya kikriptografia. Mfano wa akili ya jumla uliochaguliwa huchagua jozi tano na kuzitatua ndani ya ombi mbili. Hakuna kitu kinachohifadhiwa wala kushirikishwa."</string>
+    <string name="roots_ui_download_selected_model">"Pakua modeli iliyochaguliwa"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Tengeneza nomino na vitenzi vipya"</string>
+    <string name="roots_ui_profile">"Wasifu"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Tathmini kila azimio katika ombi 2"</string>
+    <string name="roots_ui_run_two_requests">"Endelea na maombi mawili"</string>
+    <string name="roots_ui_ready">"Tayari"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Uteuzi na hatua za kawaida"</string>
+    <string name="roots_ui_not_run">"Haijaendeshwa"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Uhamishaji na azimio"</string>
+    <string name="roots_ui_independent_request_2_input">"Ombi huru 2 pembejeo"</string>
+    <string name="roots_ui_not_prepared">"Haijaandaliwa"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Vithali: %1$s\n\nVitenzi: %2$s"</string>
+    <string name="roots_ui_waiting">"Ninasubiri…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Inasubiri uteuzi halali"</string>
+    <string name="roots_ui_not_started">"Haijaanza"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Imesubikwa kwenye injini ya inference ya ndani…"</string>
+    <string name="roots_ui_generating">"Inazalishwa…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Tokeo lisilo sahihi la modeli:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Haijaanza — ombi 1 haina uhalali"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Haijaandaliwa — ombi la 1 halijakamilika"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Haijaanza — ombi la 1 halijakamilika"</string>
+    <string name="roots_ui_request_2_failed">"Ombi la 2 limeshindwa"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\nmaombi 2 · %2$s ms jumla\nUchaguzi: %3$s tokeni · azimio: %4$s tokeni"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Majaribio 100 ya mwisho · ukamilishaji wa kompyuta ya mezani unamaanisha jibu lililothibitishwa. Maandishi ya chanzo hayajahifadhiwa hapa."</string>
+    <string name="roots_ui_clear_history">"Historia safi"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Je, tufute historia ya uchunguzi uliohifadhiwa?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Hakuna maombi yaliyorekodiwa bado."</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Cho phép trao đổi gần đó"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Chế độ hạn chế: chỉ bao gồm các bản gốc liên kết. Chế độ Root đầy đủ dưới đây bao gồm kiến thức không liên kết, tất cả các quan sát và nhánh của Cây."</string>
+    <string name="roots_ui_share_full_root_graph">"Chia sẻ toàn bộ đồ thị gốc"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Các gói đăng ký gần đó vẫn được duy trì ngoại tuyến và hiển thị trên màn hình chính của Roots. Chặn một bên đối tác để ngừng trao đổi trong tương lai; những kiến thức đã chuyển giao trước đó vẫn được giữ nguyên."</string>
+    <string name="roots_ui_recent_interactions">"Các tương tác gần đây"</string>
+    <string name="roots_ui_clear_interaction_history">"Lịch sử tương tác rõ ràng"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Lịch sử tương tác rõ ràng?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Các liên kết đã lưu và tổng số chuyển nhượng sẽ được giữ nguyên."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Yêu cầu Android 12 trở lên và BLE"</string>
+    <string name="roots_ui_off">"Tắt"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s giới hạn · %2$s bị chặn · %3$s gửi · %4$s nhận"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Chưa có lần chạm trán nào. Các cành rễ sẽ tự động liên kết khi có bạn cùng cấp ở gần."</string>
+    <string name="roots_ui_blocked">"Bị chặn"</string>
+    <string name="roots_ui_connected_exchanging">"Kết nối · trao đổi"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Lần cuối xuất hiện %1$s · %2$s lượt gặp gỡ\n%3$s gửi · %4$s nhận · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Quản lý kết nối"</string>
+    <string name="roots_ui_no_recorded_interactions">"Không có tương tác nào được ghi nhận."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s gửi · %5$s nhận"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Danh tính: %1$s\nLần đầu xuất hiện: %2$s\nPhạm vi: tất cả kiến thức gốc được cung cấp\nChặn ngăn chặn việc kết nối lại tự động."</string>
+    <string name="roots_ui_rename">"Đổi tên"</string>
+    <string name="roots_ui_unblock">"Mở khóa"</string>
+    <string name="roots_ui_block">"Khối"</string>
+    <string name="roots_ui_local_label">"Nhãn hiệu địa phương"</string>
+    <string name="roots_ui_rename_axon">"Đổi tên Axon"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Không thể lưu thay đổi kết nối"</string>
+</resources>

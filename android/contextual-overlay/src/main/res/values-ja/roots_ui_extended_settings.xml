@@ -3,7 +3,7 @@
     <string name="roots_ui_refresh_scan_diagnostics">"スキャン診断を更新"</string>
     <string name="roots_ui_x_timeline_inspector">"X タイムライン検査"</string>
     <string name="roots_ui_download_local_plamo_model_550_mb">"ローカル PLaMo モデルをダウンロード（約550 MB）"</string>
-    <string name="roots_ui_desktop_bridge_address_https_your_pc">"デスクトップ接続先（https://YOUR-PC:8223）"</string>
+    <string name="roots_ui_desktop_bridge_address_https_your_pc">"デスクトップブリッジアドレス (https://YOUR-PC:8223)"</string>
     <string name="roots_ui_remember_current_network_for_desktop">"現在のネットワークを記憶"</string>
     <string name="roots_ui_key_saved_securely_leave_blank_to">"キーを安全に保存済み。維持するには空欄に"</string>
     <string name="roots_ui_run_get_key_cmd_on_desktop">"PC で get-key.cmd を実行してキーを貼り付け"</string>

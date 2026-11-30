@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Omogući blisku razmenu"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Ograničeni režim: samo povezani originali. Puni Root režim u nastavku uključuje nepovezane znanje, sve Tree posmatranja i grane."</string>
+    <string name="roots_ui_share_full_root_graph">"Podeli ceo Root graf"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Obezbeđene pretplate u blizini ostaju i dostupne i na početnom ekranu Roots-a. Blokirajte račun sagovornika kako biste sprečili buduću razmenu; prethodno preneti znanje ostaje."</string>
+    <string name="roots_ui_recent_interactions">"Nedavne interakcije"</string>
+    <string name="roots_ui_clear_interaction_history">"Jasna istorija interakcija"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Jasna istorija interakcija?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Sačuvani vezivanja i ukupni iznosi prenosa ostaće."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Zahteva Android 12+ i BLE"</string>
+    <string name="roots_ui_off">"Isključeno"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s vremena · %2$s blokirano · %3$s poslato · %4$s primljeno"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Još uvek nema susreta. Koreni će se automatski povezati kada je neko sličan u blizini."</string>
+    <string name="roots_ui_blocked">"Blokirano"</string>
+    <string name="roots_ui_connected_exchanging">"Povezano · razmena"</string>
+    <string name="roots_ui_bound_offline">"Vezan · offline"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Poslednji put viđeno %1$s · %2$s susreta\n%3$s poslato · %4$s primljeno · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Upravljanje vezom"</string>
+    <string name="roots_ui_no_recorded_interactions">"Nema zabeleženih interakcija."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s poslato · %5$s primljeno"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identitet: %1$s\nPrvi put viđeno: %2$s\nOpseg: sva ponuđena korenna znanja\nBlokiranje sprečava automatsko ponovno povezivanje."</string>
+    <string name="roots_ui_rename">"Promeni ime"</string>
+    <string name="roots_ui_unblock">"Otklopite"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Lokalni label"</string>
+    <string name="roots_ui_rename_axon">"Preimenovanje aksona"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Nije moguće sačuvati promenu veze"</string>
+</resources>

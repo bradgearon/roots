@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"100 ครั้งล่าสุด · การดำเนินการเสร็จสมบูรณ์บนเดสก์ท็อปหมายถึงการส่งคำตอบที่ผ่านการยืนยันตัวตนแล้ว ไม่มีการบันทึกข้อความต้นทางไว้ที่นี่"</string>
+    <string name="roots_ui_clear_history">"ประวัติที่ชัดเจน"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"ล้างประวัติการอนุมานที่บันทึกไว้หรือไม่?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"ยังไม่มีคำขอที่บันทึกไว้"</string>
+</resources>

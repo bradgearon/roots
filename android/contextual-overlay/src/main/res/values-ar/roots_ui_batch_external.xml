@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"جاري تحميل المعرفة العامة…"</string>
+    <string name="roots_ui_encounters">"‹ اللقاءات"</string>
+    <string name="roots_ui_could_not_read_external_publications">"تعذر قراءة المنشورات الخارجية"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s الإيصالات الأخيرة · تُحفظ تلقائياً كمراجع خارجية"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"المصدر النظير %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"محفوظ في الشجرة الرئيسية"</string>
+    <string name="roots_ui_pending_tree_retention">"الاحتفاظ بالأشجار المعلقة"</string>
+    <string name="roots_ui_retry_tree_retention">"الاحتفاظ بأشجار إعادة المحاولة"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"هل تضفي طابعاً عاماً على شجرتك؟"</string>
+    <string name="roots_ui_bring_inside">"أدخل إلى الداخل"</string>
+    <string name="roots_ui_imported_into_your_tree">"مستورد إلى شجرتك"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"فشل الاستيراد · لم يتم منح وصول خاص"</string>
+</resources>

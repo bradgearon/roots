@@ -28,12 +28,12 @@
     <string name="roots_ui_1_s_transport_2_s_3">"%1$s\n전송: %2$s\n%3$s\n경과: %4$s ms"</string>
     <string name="roots_ui_use_desktop_intelligence">"데스크톱 지능 사용"</string>
     <string name="roots_ui_intelligence_key_saved_leave_blank_to">"지능 키 저장됨 — 유지하려면 비워 두세요"</string>
-    <string name="roots_ui_paste_key_from_get_intelligence_key">"get-intelligence-key.cmd의 키 붙여넣기"</string>
+    <string name="roots_ui_paste_key_from_get_intelligence_key">"get-intelligence-key.cmd 명령에서 가져온 키 붙여넣기"</string>
     <string name="roots_ui_save_the_pc_intelligence_address_and">"먼저 PC 지능 주소와 연결 키를 저장하세요."</string>
     <string name="roots_ui_save_intelligence_connection">"지능 연결 저장"</string>
     <string name="roots_ui_intelligence_connection_saved_test_it_then">"지능 연결이 저장되었습니다. 테스트 후 데스크톱 지능을 사용하세요."</string>
     <string name="roots_ui_copy_my_internal_mesh_device_identity">"내 Internal Mesh 기기 ID 복사"</string>
-    <string name="roots_ui_internal_device_identity_copied_on_your">"내부 기기 ID를 복사했습니다. PC에서 allow-internal-device.cmd를 실행하고 두 줄을 붙여넣으세요. 승인된 기기만 연결할 수 있습니다."</string>
+    <string name="roots_ui_internal_device_identity_copied_on_your">"내부 기기 ID를 복사했습니다. PC에서 allow-internal-device.cmd 명령을 실행하고 이 두 줄을 붙여넣으세요. 승인된 기기만 연결할 수 있습니다."</string>
     <string name="roots_ui_could_not_create_internal_mesh_identity">"Internal Mesh ID를 만들 수 없습니다. 먼저 Whirlwind Android 라이브러리를 빌드하세요."</string>
     <string name="roots_ui_test_desktop_intelligence_connection">"데스크톱 지능 연결 테스트"</string>
     <string name="roots_ui_save_intelligence_connection_first_then_test">"지능 연결을 먼저 저장한 뒤 저장된 주소를 테스트하세요."</string>

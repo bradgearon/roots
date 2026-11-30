@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Nag-load sa publikong kahibalo…"</string>
+    <string name="roots_ui_encounters">"‹ Mga Panagtagbo"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Wala makabasa og mga external nga publikasyon"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s bag-ong mga resibo · awtomatikong girekord isip external references"</string>
+    <string name="roots_ui_retained_in_main_tree">"Gipabilin sa main Tree"</string>
+    <string name="roots_ui_pending_tree_retention">"Pagpabilin sa Pending Tree"</string>
+    <string name="roots_ui_retry_tree_retention">"Pagpabilin sa Retry Tree"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Dad-a ba ang publikong kahibalo sa imong Tree?"</string>
+    <string name="roots_ui_bring_inside">"Dad-a sa sulod"</string>
+    <string name="roots_ui_imported_into_your_tree">"Gi-import sa imong Tree"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Napakyas ang import · walay private access nga gihatag"</string>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"மொழிபெயர்ப்பு தயார். காண்பிக்க தட்டுக்களைத் தட்டுக்கவும்."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"முழுமையான மொழிபெயர்ப்பு. மூடுவதற்கு தட்டுக்கவும்."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"இந்த X பதிவை PLaMo மூலம் மொழிபெயர்க்கவும்"</string>
+    <string name="roots_ui_roots_local_x_translation">"ரூட்ஸ் உள்ளூர் X மொழிபெயர்ப்பு"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nமறைக்க தட்டுக்கவும்"</string>
+    <string name="roots_ui_roots_nearby_exchange">"மூலங்கள் · அருகிலுள்ள பரிமாற்றம்"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"அருகிலுள்ள வேர்களின் பரிமாற்றம்"</string>
+    <string name="context_overlay_title">"X மொழிபெயர்ப்பு மேலோட்டம்"</string>
+</resources>

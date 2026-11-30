@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Permitir intercambio cercano"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Modo restringido: solo originales vinculados. El modo Root completo a continuación incluye el conocimiento no vinculado, todas las observaciones y ramas del árbol."</string>
+    <string name="roots_ui_share_full_root_graph">"Compartir grafo raíz completo"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Las suscripciones cercanas persisten fuera de línea y aparecen en la pantalla de inicio de Roots. Bloquee a un peer para detener el intercambio futuro; los conocimientos transferidos previamente se mantienen."</string>
+    <string name="roots_ui_recent_interactions">"Interacciones recientes"</string>
+    <string name="roots_ui_clear_interaction_history">"Historial de interacciones despejado"</string>
+    <string name="roots_ui_clear_interaction_history_2">"¿Historial de interacciones limpio?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Los vinculados guardados y los totales de transferencia se mantendrán."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Requiere Android 12 o superior y BLE"</string>
+    <string name="roots_ui_off">"Desactivado"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s vinculado · %2$s bloqueado · %3$s enviado · %4$s recibido"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Aún no hay encuentros. Las raíces se vincularán automáticamente cuando haya un par cercano."</string>
+    <string name="roots_ui_blocked">"Bloqueado"</string>
+    <string name="roots_ui_connected_exchanging">"Conectado · intercambiando"</string>
+    <string name="roots_ui_bound_offline">"Atado · fuera de línea"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Últimas apariciones %1$s · %2$s encuentros\n%3$s enviados · %4$s recibidos · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Gestionar conexión"</string>
+    <string name="roots_ui_no_recorded_interactions">"Sin interacciones registradas."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s enviados · %5$s recibidos"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identidad: %1$s\nVisto por primera vez: %2$s\nAlcance: todos los conocimientos raíz ofrecidos\nEl bloqueo impide la reconexión automática."</string>
+    <string name="roots_ui_rename">"Cambiar de nombre"</string>
+    <string name="roots_ui_unblock">"Desbloquear"</string>
+    <string name="roots_ui_block">"Bloque"</string>
+    <string name="roots_ui_local_label">"Sello local"</string>
+    <string name="roots_ui_rename_axon">"Cambiar nombre del axon"</string>
+    <string name="roots_ui_could_not_save_connection_change">"No se pudo guardar el cambio de conexión"</string>
+</resources>

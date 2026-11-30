@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Blader door ondertekende openbare node-kaarten of zoek naar een exacte openbare topic-tag. Deze query wordt verzonden naar het External Mesh; voer geen privéprompts of persoonlijke gegevens in."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"muziek, neurowetenschappen, techniek…"</string>
+    <string name="roots_ui_search_browse_network">"Netwerk doorzoeken / doorbladeren"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Externe bootstrap-instellingen"</string>
+    <string name="roots_ui_manage_nearby_connections">"Beheer lokale verbindingen"</string>
+    <string name="roots_ui_no_search_yet">"Nog geen zoekopdracht."</string>
+    <string name="roots_ui_nearby_bound_axons">"Nabijgelegen gebonden Axonen"</string>
+    <string name="roots_ui_internet_directory">"Internetgids"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Een geldige handtekening bewijst de eigenaar van een kaart, niet de waarheid van de beweringen ervan. Nodes die alleen een directory bieden, ondersteunen nog geen Internet Axon-uitwisseling."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Configureer een externe bootstrap-node om het Internet-directory te doorzoeken. Nabijgelegen bindingen werken zonder internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Bijnagelegen automatische binding · ingeschakeld"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Bijnagelegen automatische binding · uit"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Externe bootstrap-nodes"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Voer per regel één openbare External Mesh-multiadres in (maximaal acht). Plak nooit een Internal Mesh-adres of -sleutel."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Externe bootstrap-instellingen opgeslagen."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Er zijn nog geen bindingen in de buurt opgeslagen."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s ontvangen"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Zoekend naar externe routingnodes…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Externaal mappenpakket niet beschikbaar"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s geverifieerde directorykaarten%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Er zijn geen overeenkomstige geverifieerde kaarten teruggegeven. Dit betekent niet dat het netwerk geen dergelijke nodes heeft."</string>
+    <string name="roots_ui_topics_1_s">"Onderwerpen: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Handtekening geverifieerd · ontdekt (alleen directory)"</string>
+</resources>

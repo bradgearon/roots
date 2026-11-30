@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"સહી કરેલા પબ્લિક નોડ કાર્ડ્સ બ્રાઉઝ કરો અથવા ચોક્કસ પબ્લિક ટોપિક ટેગ શોધો. આ ક્વેરી એક્સટર્નલ મેશને મોકલવામાં આવે છે; કૃપા કરીને ખાનગી પ્રોમ્પ્ટ્સ અથવા વ્યક્તિગત માહિતી દાખલ કરશો નહીં."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"સંગીત, ન્યુરોસાયન્સ, એન્જિનિયરિંગ…"</string>
+    <string name="roots_ui_search_browse_network">"નેટવર્ક શોધો / બ્રાઉઝ કરો"</string>
+    <string name="roots_ui_external_bootstrap_settings">"બાહ્ય બૂટસ્ટ્રેપ સેટિંગ્સ"</string>
+    <string name="roots_ui_manage_nearby_connections">"નજીકના કનેક્શન્સનું સંચાલન કરો"</string>
+    <string name="roots_ui_no_search_yet">"હજુ સુધી કોઈ શોધ થઈ નથી."</string>
+    <string name="roots_ui_nearby_bound_axons">"નજીકના બાઉન્ડ એક્સોન્સ"</string>
+    <string name="roots_ui_internet_directory">"ઇન્ટરનેટ ડિરેક્ટરી"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"એક માન્ય સિગ્નેચર કાર્ડના માલિકની ઓળખ સાબિત કરે છે, તેના દાવાઓની સત્યતાની નહીં. ડિરેક્ટરી-ઓન્લી નોડ્સ હજુ સુધી ઇન્ટરનેટ એક્સોન એક્સચેન્જ પ્રદાન કરતા નથી."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ઇન્ટરનેટ ડિરેક્ટરી બ્રાઉઝ કરવા માટે એક એક્સટર્નલ બૂટસ્ટ્રેપ નોડ કન્ફિગર કરો. નજીકના બાઇન્ડિંગ્સ ઇન્ટરનેટ વગર પણ કામ કરે છે."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"નજીકનું ઓટોમેટિક બાઇન્ડિંગ · સક્રિય"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"નજીકનું ઓટોમેટિક બાઇન્ડિંગ · બંધ"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"બાહ્ય બૂટસ્ટ્રેપ નોડ્સ"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"દરેક લાઇનમાં એક જાહેર External Mesh મલ્ટીએડ્રેસ દાખલ કરો (મહત્તમ આઠ). ક્યારેય Internal Mesh એડ્રેસ અથવા કી પેસ્ટ કરશો નહીં."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"બાહ્ય બૂટસ્ટ્રેપ સેટિંગ્સ સેવ કરવામાં આવ્યા છે."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"હજુ સુધી નજીકમાં કોઈ બાઇન્ડિંગ્સ સેવ કરવામાં આવ્યા નથી."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s પ્રાપ્ત થયા"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"બાહ્ય રૂટિંગ નોડ્સ શોધી રહ્યા છે…"</string>
+    <string name="roots_ui_external_directory_unavailable">"બાહ્ય ડિરેક્ટરી ઉપલબ્ધ નથી"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s ચકાસાયેલી ડિરેક્ટરી કાર્ડ્સ%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"કોઈ પણ મેચિંગ વેરિફાઇડ કાર્ડ્સ પરત મળ્યા નથી. આનો અર્થ એ નથી કે નેટવર્કમાં આવા નોડ્સ નથી."</string>
+    <string name="roots_ui_topics_1_s">"વિષયો: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"સિગ્નેચર ચકાસાયેલ · શોધાયેલ (ડિરેક્ટરી જ છે)"</string>
+</resources>

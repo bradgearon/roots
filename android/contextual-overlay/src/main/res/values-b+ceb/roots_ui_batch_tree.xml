@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Dili available ang kahoy"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nPaghimo og mga Root gamit ang native Tree ug usa ka SQLite amalgamation nga naglangkob sa sqlite3.c ug sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Ilisdi ang G:/sdk/sqlite og imong aktuwal nga SQLite source directory. Mogana gihapon ang translation bisan walay Tree; ang local capture dili."</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnostika sa kahoy"</string>
+    <string name="roots_ui_compile_gguf">"I-compile ang GGUF"</string>
+    <string name="roots_ui_capture">"Kuha"</string>
+    <string name="roots_ui_search_refresh_feed">"Pangitaa / i-refresh ang feed"</string>
+    <string name="roots_ui_branch_all_records">"Branch: tanang rekord"</string>
+    <string name="roots_ui_view_grouped_records">"Tan-aw: mga grupong rekord"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Tan-aw: tanang raw nga mga fragment"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Klaro nga lokal nga kahoy ug mga snapshot"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Kuhaa ang %1$s · %2$s nga mga item nga gi-load"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nKinatibuk-ang mga tipaka nga gitipig: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s nga gitipigan nga mga fragment · capture %2$s · %3$s nga gi-load"</string>
+    <string name="roots_ui_no_matching_fragments">"Walay motugma nga mga fragment."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Wala pa\'y nagtapok nga mga rekord. Tan-awa ang X o ibalhin sa tanang raw fragments."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s na-load · capture %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Napakyas ang query: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Pili og sangay"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Mga sanga nga dili magamit: %1$s"</string>
+    <string name="roots_ui_branch_name">"Ngalan sa sangay"</string>
+    <string name="roots_ui_create_local_branch_agent">"Paghimo og local branch agent"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Ang mga unang agent mopuli sa backfill ug mokolekta og mga katugbang nga lokal nga fragment. Ang mga Lily semantic sensor ug eksternal nga panukiduki mga kapasidad sa ulahi."</string>
+    <string name="roots_ui_create">"Paghimo"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Tangtangon kining agent ug ang branch membership niini? Nagpabilin ang mga obserbasyon."</string>
+    <string name="roots_ui_clear_local_tree">"Klaro ba ang kahoy sa lokal nga dapit?"</string>
+</resources>

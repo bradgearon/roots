@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Explore tarjetas públicas de nodos firmadas o busque una etiqueta de tema público exacta. Esta consulta se envía al External Mesh; no introduzca prompts privados ni información personal."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"música, neurociencia, ingeniería…"</string>
+    <string name="roots_ui_search_browse_network">"Buscar / explorar la red"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Configuraciones de bootstrap externas"</string>
+    <string name="roots_ui_manage_nearby_connections">"Gestionar conexiones cercanas"</string>
+    <string name="roots_ui_no_search_yet">"Aún no hay búsqueda."</string>
+    <string name="roots_ui_nearby_bound_axons">"Axones vinculados cercanos"</string>
+    <string name="roots_ui_internet_directory">"Directorio de Internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Una firma válida acredita el propietario de una tarjeta, no la veracidad de sus afirmaciones. Los nodos de directorio exclusivo aún no ofrecen el intercambio de Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Configure un nodo de arranque externo para explorar el directorio de Internet. Los bindings cercanos funcionan sin Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Acerca de anidación automática · habilitado"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Ajuste automático cercano · desactivado"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Nodos de bootstrap externos"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Ingrese una dirección múltiple de External Mesh pública por línea (hasta ocho). Nunca pegue una dirección o clave de Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Configuración de bootstrap externa guardada."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Aún no hay vinculaciones guardadas cercanas."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s recibidos"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Buscando nodos de enrutamiento externos…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Directorio externo no disponible"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s tarjetas de directorio verificadas%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"No se han devuelto tarjetas verificadas coincidentes. Esto no significa que la red no tenga dichos nodos."</string>
+    <string name="roots_ui_topics_1_s">"Temas: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Firma verificada · descubierta (solo directorio)"</string>
+</resources>

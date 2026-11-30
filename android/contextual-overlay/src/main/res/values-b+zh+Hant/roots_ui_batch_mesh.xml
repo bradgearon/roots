@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"在分析變更後的設定之前，請先進行一次新的連線測試。"</string>
+    <string name="roots_ui_connection_report_ready">"連線報告已完成。"</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"準備好針對 %2$s 進行 %1$s 分析。模型會接收連線檢查；邀請憑證與圖內容則不包含在內。"</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"無法渲染連線報告 (%1$s)。"</string>
+    <string name="roots_ui_checking_this_device">"檢查此裝置…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"測試所選的對等連線…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"等待連線檢查…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"無法準備診斷請求 (%1$s)。"</string>
+    <string name="roots_ui_queued_for_1_s">"排隊等待 %1$s…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"分析過程中設定變更。請重新執行連線測試。"</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"情報解讀\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"無法取得智慧資訊：%1$s\n量測的連線報告仍處於上方。請在智慧模型設定中檢查所選的模型與連線。"</string>
+    <string name="roots_ui_clipboard_unavailable">"剪貼簿不可用。"</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"連線報告已複製。邀請憑證已排除。"</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"邀請函已複製。請僅與您打算邀請的對象分享。"</string>
+    <string name="roots_ui_start_listening_first">"先開始聆聽。"</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"已儲存的同儕存取權限將在聆聽者重新啟動後依然有效。僅在來源位址或存取權限變更時，才貼上新的邀請。"</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"所有知識預設均為「需要」。選填主題與 FFN 群組則優先排序其流程。範例：music | 7:12,8:2。"</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"編輯已儲存 .axon · %1$s 同儕"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">"將 .axon 綁定至 %1$s 的受邀同事"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"允許執行階段 Axon 存取？"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"啟用 30 分鐘的執行階段知識請求。"</string>
+    <string name="roots_ui_arm">"手臂"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · 鄰近的 Axon 會訂閱所有 Root 知識；私有 LAN 分配則另行處理。"</string>
+    <string name="roots_ui_calculating_local_flow">"計算局部流量…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"原生樹種無法獲取知識。"</string>
+    <string name="roots_ui_reading_axon_inventories">"讀取軸元庫…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"從選定的軸子接收知識…"</string>
+    <string name="roots_ui_private_lan_1_s">"私人 LAN · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"接收下方所示結果 · 公開 Axon 進度與私有 LAN 診斷無關。"</string>
+    <string name="roots_ui_topic_wanted_label">"主題 / 想要的標籤"</string>
+    <string name="roots_ui_shareable_remembrance">"可分享的回憶"</string>
+    <string name="roots_ui_optional_public_x_post_url">"可選的公開 X 貼文網址"</string>
+    <string name="roots_ui_language_code">"語言碼"</string>
+</resources>

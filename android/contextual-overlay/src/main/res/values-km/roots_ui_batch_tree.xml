@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"មិនមានដើមឈើទេ"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nបង្កើត Roots ជាមួយ Tree ដែលមានស្រាប់ និងការរួមបញ្ចូលគ្នារបស់ SQLite ដែលមានផ្ទុក sqlite3.c និង sqlite3.h។"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"ជំនួស G:/sdk/sqlite ដោយប្រើថតឯកសារ SQLite ជាក់ស្តែងរបស់អ្នក។ ការបកប្រែនៅតែដំណើរការបានដោយមិនចាំបាច់ប្រើ Tree ទេ ប៉ុន្តែការចាប់យកទិន្នន័យក្នុងម៉ាស៊ីនមិនអាចធ្វើបានទេ។"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nលទ្ធភាពទទួលបានប្រើប្រាស់៖\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"ការវិនិច្ឆ័យដើមឈើ"</string>
+    <string name="roots_ui_compile_gguf">"ចងក្រង GGUF"</string>
+    <string name="roots_ui_capture">"ចាប់យក"</string>
+    <string name="roots_ui_search_refresh_feed">"ស្វែងរក / ធ្វើបច្ចុប្បន្នភាពហ្វីដ"</string>
+    <string name="roots_ui_branch_all_records">"សាខា៖ កំណត់ត្រាទាំងអស់"</string>
+    <string name="roots_ui_view_grouped_records">"ទិដ្ឋភាព៖ កំណត់ត្រាដែលបានបែងចែកជាក្រុម"</string>
+    <string name="roots_ui_view_all_raw_fragments">"ទិដ្ឋភាព៖ បំណែកដើមទាំងអស់"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"ដើមឈើក្នុងតំបន់ និងរូបភាពបង្ហាញស្ថានភាពបច្ចុប្បន្ន"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"ចាប់យកទំនិញដែលបានផ្ទុកក្នុងរយៈពេល %1$s · %2$s"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nបំណែកសរុបដែលបានរក្សាទុក៖ %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s បំណែកដែលបានរក្សាទុក · ចាប់យក %2$s · %3$s ដែលបានផ្ទុក"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nមិនអាចប្រើប្រាស់ដើមឈើបានទេ៖ %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"មិនមានបំណែកដែលត្រូវគ្នាទេ។"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"មិនទាន់មានកំណត់ត្រាបញ្ចូលក្រុមនៅឡើយទេ។ ស្វែងរក X ឬប្តូរទៅកាន់បំណែកដើមទាំងអស់។"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s បានផ្ទុក · ចាប់យក %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"ការស្នើសុំបានបរាជ័យ៖ %1$s"</string>
+    <string name="roots_ui_choose_branch">"ជ្រើសរើសសាខា"</string>
+    <string name="roots_ui_branch_1_s">"សាខា៖ %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"មិនមានសាខាទេ៖ %1$s"</string>
+    <string name="roots_ui_branch_name">"ឈ្មោះសាខា"</string>
+    <string name="roots_ui_literal_interest_phrase">"ឃ្លាចំណាប់អារម្មណ៍តាមអត្ថន័យត្រង់"</string>
+    <string name="roots_ui_create_local_branch_agent">"បង្កើតភ្នាក់ងារសាខាក្នុងមូលដ្ឋាន"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ភ្នាក់ងារដំបូងនឹងបំពេញបន្ថែម និងប្រមូលបំណែកក្នុងតំបន់ដែលត្រូវគ្នា។ សេនស័រអត្ថន័យរបស់ Lily និងការស្រាវជ្រាវខាងក្រៅ គឺជាសមត្ថភាពដែលនឹងត្រូវបានបង្កើតឡើងនៅពេលក្រោយ។"</string>
+    <string name="roots_ui_create">"បង្កើត"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"លុបភ្នាក់ងារនេះ និងសមាជិកភាពសាខារបស់វាចេញ? ការសង្កេតនៅតែមាន។"</string>
+    <string name="roots_ui_clear_local_tree">"ដើមឈើក្នុងតំបន់ស្អាតទេ?"</string>
+</resources>

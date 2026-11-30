@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"ترجمه آماده شد. برای مشاهده ضربه بزنید."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"ترجمه کامل. برای بستن ضربه بزنید."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"این پست X را با PLaMo ترجمه کنید"</string>
+    <string name="roots_ui_roots_local_x_translation">"ترجمه X محلی Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nبرای پاک کردن ضربه بزنید"</string>
+    <string name="roots_ui_roots_nearby_exchange">"ریشه‌ها · صرافی نزدیکی"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"تبادل ریشه‌های نزدیکی"</string>
+    <string name="context_overlay_title">"پوشش ترجمه X"</string>
+    <string name="context_overlay_service_label">"پوشش ترجمه Roots X"</string>
+</resources>

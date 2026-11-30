@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"העץ אינו זמין"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nבניית שורשים באמצעות ה-Tree המקורי ושילוב SQLite הכולל sqlite3.c ו-sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"החליפו את G:/sdk/sqlite בתיקיית המקור הממשית של SQLite שלכם. התרגום עדיין עובד ללא Tree; הלכידה המקומית אינה עובדת."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nנגישות:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"אבחון עצים"</string>
+    <string name="roots_ui_compile_gguf">"ריכז GGUF"</string>
+    <string name="roots_ui_capture">"לכידה"</string>
+    <string name="roots_ui_search_refresh_feed">"חיפוש / רענון פיד"</string>
+    <string name="roots_ui_branch_all_records">"ענף: כל הרשומות"</string>
+    <string name="roots_ui_view_grouped_records">"תצוגה: רשומות מקובצות"</string>
+    <string name="roots_ui_view_all_raw_fragments">"תצוגה: כל הפרגמנטים הגולמיים"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"עץ מקומי ברור ותמונות תמונת אחת"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"לכידת פריטים של %1$s · %2$s שנטענו"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nסך הפרגמנטים המאוחסנים: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s פרגמנטים מאוחסנים · תפיסה %2$s · %3$s נטענים"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nהעץ אינו זמין: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"אין פרגמנטים תואמים."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"אין עדיין רשומות מקובצות. דפדפו ב-X או עברו לכל הפרגמנטים הגולמיים."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s נטענו · תפסו %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"פנייה כשלה: %1$s"</string>
+    <string name="roots_ui_choose_branch">"בחר סניף"</string>
+    <string name="roots_ui_branch_1_s">"ענף: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"ענפים לא זמינים: %1$s"</string>
+    <string name="roots_ui_branch_name">"שם הענף"</string>
+    <string name="roots_ui_literal_interest_phrase">"ביטוי עניין מילולי"</string>
+    <string name="roots_ui_create_local_branch_agent">"יצירת סוכן ענף מקומי"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"סוכנים ראשוניים ממלאים את החלל ואוספים פרגמנטים מקומיים תואמים. חיישני סמנטיקה של לילי ומחקר חיצוני הם יכולות נוספות מאוחר יותר."</string>
+    <string name="roots_ui_create">"יצור"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"הסרת הסוכן הזה וחברותו בענף? התצפיות נותרות."</string>
+    <string name="roots_ui_clear_local_tree">"עץ מקומי נקי?"</string>
+</resources>

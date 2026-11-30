@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"निकटवर्ती एक्सचेंज की अनुमति दें"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"प्रतिबंधित मोड: केवल लिंक्ड ओरिजिनल्स। नीचे दिया गया फुल रूट मोड अनलिंक्ड नॉलेज, सभी ट्री ऑब्जर्वेशन्स और ब्रांचेस को शामिल करता है।"</string>
+    <string name="roots_ui_share_full_root_graph">"पूर्ण Root ग्राफ साझा करें"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"पास के सब्सक्रिप्शन ऑफलाइन भी बने रहते हैं और Roots के होम स्क्रीन पर दिखाई देते हैं। भविष्य के एक्सचेंज को रोकने के लिए किसी पीयर को ब्लॉक करें; पहले से ट्रांसफर किया गया ज्ञान बरकरार रहता है।"</string>
+    <string name="roots_ui_recent_interactions">"हालिया बातचीत"</string>
+    <string name="roots_ui_clear_interaction_history">"स्पष्ट इंटरैक्शन हिस्ट्री"</string>
+    <string name="roots_ui_clear_interaction_history_2">"इंटरैक्शन हिस्ट्री क्लियर?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"सहेजे गए बाइंडिंग्स और ट्रांसफर कुल राशियाँ बरकरार रहेंगी।"</string>
+    <string name="roots_ui_roots_mesh">"‹ रूट्स मेश"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ और BLE की आवश्यकता है"</string>
+    <string name="roots_ui_off">"बंद"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s बाउंड · %2$s ब्लॉक किया गया · %3$s भेजा गया · %4$s प्राप्त हुआ"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"अभी तक कोई मुलाकात नहीं हुई है। जब कोई पीयर पास होगा, तो रूट्स स्वचालित रूप से बाइंड हो जाएंगे।"</string>
+    <string name="roots_ui_blocked">"ब्लॉक किया गया"</string>
+    <string name="roots_ui_connected_exchanging">"जुड़ा हुआ · आदान-प्रदान कर रहा है"</string>
+    <string name="roots_ui_bound_offline">"बाउंड · ऑफलाइन"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"अंतिम बार देखा गया %1$s · %2$s मुलाकातें\n%3$s भेजे गए · %4$s प्राप्त हुए · %5$s"</string>
+    <string name="roots_ui_manage_connection">"कनेक्शन प्रबंधित करें"</string>
+    <string name="roots_ui_no_recorded_interactions">"कोई रिकॉर्ड की गई बातचीत नहीं है।"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s भेजा · %5$s प्राप्त हुआ"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"पहचान: %1$s\nपहली बार देखा गया: %2$s\nदायरा: पेश की गई सभी रूट ज्ञान\nब्लॉकिंग स्वचालित पुनर्कनेकरण को रोकती है।"</string>
+    <string name="roots_ui_rename">"नाम बदलें"</string>
+    <string name="roots_ui_unblock">"ब्लॉक हटाएँ"</string>
+    <string name="roots_ui_block">"ब्लॉक"</string>
+    <string name="roots_ui_local_label">"स्थानीय लेबल"</string>
+    <string name="roots_ui_rename_axon">"एक्सॉन का नाम बदलें"</string>
+    <string name="roots_ui_could_not_save_connection_change">"कनेक्शन बदलाव को सेव नहीं किया जा सका"</string>
+</resources>

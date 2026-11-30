@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Bản dịch đã sẵn sàng. Nhấn để xem."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Dịch đầy đủ. Nhấn để đóng."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"Dịch bài đăng X này bằng PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"Dịch X cục bộ Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nChạm để gạt đi"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Roots · sàn giao dịch gần đó"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Sàn giao dịch gốc gần đó"</string>
+    <string name="context_overlay_title">"Lớp phủ dịch X"</string>
+</resources>

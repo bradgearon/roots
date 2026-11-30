@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"हस्ताक्षर गरिएका सार्वजनिक नोड कार्डहरू हेर्नुहोस् वा सटीक सार्वजनिक टपिक ट्याग खोज्नुहोस्। यो क्वेरी एक्सटर्नल मेशमा पठाइन्छ; निजी प्रम्प्टहरू वा व्यक्तिगत जानकारी प्रविष्ट नगर्नुहोस्।"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"संगीत, न्यूरोसाइन्स, इन्जिनियरिङ…"</string>
+    <string name="roots_ui_search_browse_network">"नेटवर्क खोज्नुहोस् / ब्राउज गर्नुहोस्"</string>
+    <string name="roots_ui_external_bootstrap_settings">"बाह्य बुटस्ट्र्याप सेटिङहरू"</string>
+    <string name="roots_ui_manage_nearby_connections">"नजिकैका कनेक्सनहरू व्यवस्थापन गर्नुहोस्"</string>
+    <string name="roots_ui_no_search_yet">"अझै कुनै खोजी भएको छैन।"</string>
+    <string name="roots_ui_nearby_bound_axons">"नजिकैका बाउन्ड एक्सोनहरू"</string>
+    <string name="roots_ui_internet_directory">"इन्टरनेट डाइरेक्टरी"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"एउटा मान्य हस्ताक्षरले कार्डको मालिकलाई प्रमाणित गर्छ, तर यसमा उल्लेखित दाबीहरूको सत्यतालाई होइन। डाइरेक्टरी-मात्र नोडहरूले अझै इन्टरनेट एक्सोन एक्सचेन्ज उपलब्ध गराउँदैनन्।"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"इन्टरनेट डाइरेक्टरी ब्राउज गर्नका लागि एउटा बाह्य बुटस्ट्र्याप नोड कन्फिगर गर्नुहोस्। इन्टरनेट बिना पनि नजिकैका बाइन्डिङहरूले काम गर्छन्।"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"नजिकैको स्वचालित बाइन्डिङ · सक्षम"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"नजिकैको स्वचालित बाइन्डिङ · बन्द"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"बाह्य बुटस्ट्र्याप नोडहरू"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"प्रति लाइन एक सार्वजनिक External Mesh मल्टि-एड्रेस (आठसम्म) प्रविष्ट गर्नुहोस्। कहिल्यै पनि Internal Mesh एड्रेस वा की पेस्ट नगर्नुहोस्।"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"बाह्य बुटस्ट्र्याप सेटिङहरू सुरक्षित गरिएका छन्।"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"अहिलेसम्म नजिकै कुनै बाइन्डिङहरू सुरक्षित गरिएका छैनन्।"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s प्राप्त भए"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"बाह्य राउटिङ नोडहरू खोज्दै…"</string>
+    <string name="roots_ui_external_directory_unavailable">"बाह्य डाइरेक्टरी उपलब्ध छैन"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s प्रमाणित डाइरेक्टरी कार्डहरू%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"कुनै पनि मिल्ने प्रमाणित कार्डहरू फिर्ता आएनन्। यसको अर्थ यो नेटवर्कमा त्यस्ता नोडहरू छैनन् भन्ने होइन।"</string>
+    <string name="roots_ui_topics_1_s">"विषयहरू: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"हस्ताक्षर प्रमाणित · फेला परेको (डाइरेक्टरी मात्र)"</string>
+</resources>

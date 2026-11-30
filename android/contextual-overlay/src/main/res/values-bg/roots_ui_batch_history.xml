@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Последните 100 опита · завършването на работата на компютъра означава автентифициран отговор. Нито един източник на текста не се съхранява тук."</string>
+    <string name="roots_ui_clear_history">"Чиста история"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Изчистване на съхранената история на извежданията?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Все още няма записани заявки."</string>
+</resources>

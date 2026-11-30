@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"អនុញ្ញាតឱ្យមានការផ្លាស់ប្តូរនៅក្បែរនោះ"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"របៀបកម្រិតកំណត់៖ មានតែឯកសារដើមដែលភ្ជាប់គ្នាប៉ុណ្ណោះ។ របៀបកម្រិត Root ពេញលេញខាងក្រោម រួមបញ្ចូលទាំងចំណេះដឹងដែលមិនបានភ្ជាប់គ្នា រាល់ការសង្កេតនៃដើមឈើ និងមែកទាំងអស់។"</string>
+    <string name="roots_ui_share_full_root_graph">"ចែករំលែកក្រាហ្វ Root ពេញលេញ"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"ការជាវដែលនៅក្បែរនោះនឹងបន្តមានទៅក្នុងស្ថានភាពក្រៅបណ្តាញ និងបង្ហាញនៅលើអេក្រង់ដើមនៃ Roots។ សម្រាប់រារាំងដៃគូដើម្បីបញ្ឈប់ការផ្លាស់ប្តូរទិន្នន័យនាពេលអនាគត ចំណែកឯចំណេះដឹងដែលបានផ្ទេរទុកពីមុននោះ នៅតែរក្សាទុក។"</string>
+    <string name="roots_ui_recent_interactions">"អន្តរកម្មថ្មីៗ"</string>
+    <string name="roots_ui_clear_interaction_history">"ប្រវត្តិអន្តរកម្មដែលច្បាស់លាស់"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ប្រវត្តិអន្តរកម្មច្បាស់លាស់មែនទេ?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"ការភ្ជាប់ និងចំនួនសរុបនៃការផ្ទេរដែលបានរក្សាទុក នឹងនៅតែរក្សាទុក។"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"តម្រូវឱ្យមាន Android 12 ឡើងទៅ និង BLE"</string>
+    <string name="roots_ui_off">"បិទ"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s កំណត់ពេល · %2$s រារាំង · %3$s ផ្ញើ · %4$s ទទួល"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"មិនទាន់មានការជួបគ្នានៅឡើយទេ។ Roots នឹងភ្ជាប់ដោយស្វ័យប្រវត្តិ នៅពេលដែលមាន peer នៅក្បែរនោះ។"</string>
+    <string name="roots_ui_blocked">"ត្រូវបានរារាំង"</string>
+    <string name="roots_ui_connected_exchanging">"ភ្ជាប់គ្នា · ផ្លាស់ប្តូរ"</string>
+    <string name="roots_ui_bound_offline">"ចងភ្ជាប់ · ក្រៅបណ្តាញ"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"បានឃើញចុងក្រោយ %1$s · %2$s ការជួបគ្នា\n%3$s បានផ្ញើ · %4$s បានទទួល · %5$s"</string>
+    <string name="roots_ui_manage_connection">"គ្រប់គ្រងការភ្ជាប់"</string>
+    <string name="roots_ui_no_recorded_interactions">"មិនមានការប្រាស្រ័យទាក់ទងដែលបានកត់ត្រាទុកនោះទេ។"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s បានផ្ញើ · %5$s បានទទួល"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"អត្តសញ្ញាណ៖ %1$s\nបានឃើញដំបូង៖ %2$s\nវិសាលភាព៖ ចំណេះដឹងមូលដ្ឋានទាំងអស់ដែលបានផ្តល់ជូន\nការរារាំងបង្ការការភ្ជាប់ឡើងវិញដោយស្វ័យប្រវត្តិ។"</string>
+    <string name="roots_ui_rename">"ប្តូរឈ្មោះ"</string>
+    <string name="roots_ui_unblock">"ដកចេញពីការរារាំង"</string>
+    <string name="roots_ui_block">"ប្លុក"</string>
+    <string name="roots_ui_local_label">"ស្លាកសញ្ញាក្នុងតំបន់"</string>
+    <string name="roots_ui_rename_axon">"ប្តូរឈ្មោះ Axon"</string>
+    <string name="roots_ui_could_not_save_connection_change">"មិនអាចរក្សាទុកការផ្លាស់ប្តូរការភ្ជាប់បានទេ"</string>
+</resources>

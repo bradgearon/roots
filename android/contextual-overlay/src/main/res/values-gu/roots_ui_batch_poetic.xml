@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"તૈયારી"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"ક્રિપ્ટોગ્રાફિકલી રેન્ડમ નામ અને ક્રિયાપદો. પસંદ કરેલ સામાન્ય બુદ્ધિ મોડેલ પાંચ જોડીઓ પસંદ કરે છે અને બે રિક્વેસ્ટ્સમાં તેમને લોકલી રીતે ઉકેલે છે. કંઈપણ સેવ કરવામાં આવતું નથી કે શેર કરવામાં આવતું નથી."</string>
+    <string name="roots_ui_download_selected_model">"પસંદ કરેલ મોડેલ ડાઉનલોડ કરો"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"નવા નામ અને ક્રિયાપદો તૈયાર કરો"</string>
+    <string name="roots_ui_profile">"પ્રોફાઇલ"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"રિક્વેસ્ટ 2 માં દરેક રિઝોલ્યુશનનું રેટિંગ આપો"</string>
+    <string name="roots_ui_run_two_requests">"બે રિક્વેસ્ટ્સ ચલાવો"</string>
+    <string name="roots_ui_ready">"તૈયાર"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · પસંદગી અને સામાન્ય કાર્ય"</string>
+    <string name="roots_ui_not_run">"ચલાવ્યું નથી"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · ડિસ્પ્લેસમેન્ટ અને રિઝોલ્યુશન"</string>
+    <string name="roots_ui_independent_request_2_input">"સ્વતંત્ર વિનંતી 2 ઇનપુટ"</string>
+    <string name="roots_ui_not_prepared">"તૈયાર નથી"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"નામ: %1$s\n\nક્રિયાપદો: %2$s"</string>
+    <string name="roots_ui_waiting">"રાહ જોઈ રહ્યો છું…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"માન્ય પસંદગીની રાહ જોઈ રહ્યું છે"</string>
+    <string name="roots_ui_not_started">"શરૂ કરવામાં આવ્યું નથી"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"લોકલ ઇન્ફરન્સ એન્જિન પર ક્યુમાં છે…"</string>
+    <string name="roots_ui_generating">"જનરેટ કરી રહ્યું છે…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"અમાન્ય મોડેલ આઉટપુટ:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"શરૂ કરવામાં આવ્યું નથી — વિનંતી 1 અમાન્ય છે"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"તૈયાર નથી — વિનંતી 1 પૂર્ણ થઈ નથી"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"શરૂ નથી થયું — વિનંતી 1 પૂર્ણ થઈ નથી"</string>
+    <string name="roots_ui_request_2_failed">"રિક્વેસ્ટ 2 નિષ્ફળ ગયું"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 રિક્વેસ્ટ્સ · કુલ %2$s ms\nપસંદગી: %3$s ટોકન્સ · રિઝોલ્યુશન: %4$s ટોકન્સ"</string>
+</resources>

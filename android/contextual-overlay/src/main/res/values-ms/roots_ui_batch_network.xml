@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Layari kad nod awam yang ditandatangani atau cari tag topik awam yang tepat. Kueri ini dihantar ke External Mesh; jangan masukkan prompt peribadi atau maklumat peribadi."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"muzik, sains saraf, kejuruteraan…"</string>
+    <string name="roots_ui_search_browse_network">"Cari / layari rangkaian"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Tetapan bootstrap luaran"</string>
+    <string name="roots_ui_manage_nearby_connections">"Uruskan sambungan berhampiran"</string>
+    <string name="roots_ui_no_search_yet">"Belum ada carian."</string>
+    <string name="roots_ui_nearby_bound_axons">"Axon berbatuan berhampiran"</string>
+    <string name="roots_ui_internet_directory">"Direktori internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Tandatangan yang sah membuktikan pemilik kad, bukannya kebenaran dakwaannya. Nod yang hanya menggunakan direktori masih belum menawarkan pertukaran Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Konfigurasikan nod bootstrap luaran untuk melayari direktori Internet. Binaan berhampiran berfungsi tanpa Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Pengikat automatik berhampiran · diaktifkan"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Pengikat automatik berhampiran · matikan"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"nod bootstrap luaran"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Masukkan satu alamat pelbagai External Mesh awam bagi setiap baris (sehingga lapan). Jangan sesekali tampal alamat atau kunci Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Tetapan bootstrap luaran telah disimpan."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Belum ada pengikatan tersimpan berhampiran."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s diterima"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Mencari noding penghalaan luaran…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Direktori luaran tidak tersedia"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s kad direktori yang disahkan%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Tiada kad disahkan yang sepadan dikembalikan. Ini tidak bermakna rangkaian tersebut tidak mempunyai nod sedemikian."</string>
+    <string name="roots_ui_topics_1_s">"Topik: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Tandatangan disahkan · ditemui (direktori sahaja)"</string>
+</resources>

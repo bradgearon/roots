@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Consulta les targetes públiques de node signades o cerca una etiqueta de tema públic exacta. Aquesta consulta s\'envia al Mesh External; no introdueixes prompts privats ni informació personal."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"música, neurociències, enginyeria…"</string>
+    <string name="roots_ui_search_browse_network">"Cerca / navegació per la xarxa"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Configuracions externes de bootstrap"</string>
+    <string name="roots_ui_manage_nearby_connections">"Gestionar connexions properes"</string>
+    <string name="roots_ui_no_search_yet">"Encara no hi ha cerques."</string>
+    <string name="roots_ui_nearby_bound_axons">"Axons vinculats propers"</string>
+    <string name="roots_ui_internet_directory">"Directori d\'internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Una signatura vàlida demostra el propietari d\'una targeta, no la veritat de les seves afirmacions. Els nodes només de directori encara no ofereixen l\'intercanvi d\'Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Configureu un node de bootstrap extern per navegar pel directori d\'Internet. Els bindings propers funcionen sense Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"A prop, unió automàtica · activada"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"A prop, unió automàtica · desactivada"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Nous de bootstrap externs"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Introduïu un multiadreça d\'External Mesh públic per línia (fins a vuit). Mai enganxeu una adreça o clau d\'Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Configuració de bootstrap externa guardada."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Encara no hi ha vincles desatats a prop."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s rebuts"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Cercant nodes de enrutament externs…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Directori extern no disponible"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s targetes de directori verificades%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"No s\'han retornat targetes verificades coincidents. Això no vol dir que la xarxa no tingui aquests nodes."</string>
+    <string name="roots_ui_topics_1_s">"Temas: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Signatura verificada · detectada (només directori)"</string>
+</resources>

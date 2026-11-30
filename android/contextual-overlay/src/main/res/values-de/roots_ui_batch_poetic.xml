@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Zubereitung"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kryptografisch zufällige Substantiven und Verben. Das ausgewählte Modell der allgemeinen Intelligenz wählt fünf Paare aus und löst diese lokal in zwei Anfragen auf. Nichts wird gespeichert oder geteilt."</string>
+    <string name="roots_ui_download_selected_model">"Ausgewähltes Modell herunterladen"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Neue Substantiven und Verben generieren"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Bewerten Sie jede Auflösung in Anfrage 2"</string>
+    <string name="roots_ui_run_two_requests">"Zwei Anfragen ausführen"</string>
+    <string name="roots_ui_ready">"Bereit"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Auswahl und ordentliches Verfahren"</string>
+    <string name="roots_ui_not_run">"Nicht ausgeführt"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Verschiebung und Auflösung"</string>
+    <string name="roots_ui_independent_request_2_input">"Unabhängiger Wunsch 2 Eingabe"</string>
+    <string name="roots_ui_not_prepared">"Nicht vorbereitet"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Substantive: %1$s\n\nVerben: %2$s"</string>
+    <string name="roots_ui_waiting">"Warten…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Warten auf gültige Auswahl"</string>
+    <string name="roots_ui_not_started">"Nicht begonnen"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"In der Warteschlange des lokalen Inferenz-Engines…"</string>
+    <string name="roots_ui_generating">"Erstellt wird…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Ungültiges Modell-Ergebnis:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Nicht gestartet — Anfrage 1 ungültig"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Nicht vorbereitet — Anfrage 1 wurde nicht abgeschlossen"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Nicht gestartet — Anfrage 1 wurde nicht abgeschlossen"</string>
+    <string name="roots_ui_request_2_failed">"Anfrage 2 fehlgeschlagen"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 Anfragen · %2$s ms Gesamtzeit\nAuswahl: %3$s Token · Auflösung: %4$s Token"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"100 upaya pungkasan · rampunge ing desktop tegese ana respon sing wis diautentikasi. Ora ana teks sumber sing disimpen ing kene."</string>
+    <string name="roots_ui_clear_history">"Riwayat sing cetha"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Ngilangake riwayat inferensi sing wis disimpen?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Durung ana panyuwunan sing dicathet."</string>
+</resources>

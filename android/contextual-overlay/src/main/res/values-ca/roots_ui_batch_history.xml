@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Últims 100 intents · la finalització al d\'escriptori significa una resposta autenticada. No s\'hi guarda cap text d\'origen."</string>
+    <string name="roots_ui_clear_history">"Història neta"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Esborrar l\'historial de inferències guardat?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Encara no hi ha sol·licituds registrades."</string>
+</resources>

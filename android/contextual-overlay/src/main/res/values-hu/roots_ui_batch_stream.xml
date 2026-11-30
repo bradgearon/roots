@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"A koordináció megváltozott · koppintson a Rangra / frissítés"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Új külső tudás rögzítve · koppintson a Rangra / frissítse, ha kész"</string>
+    <string name="roots_ui_native_tree_unavailable">"Nem érhető el őshonos fa"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nÉpítsen gyökereket Tree támogatással az idővonal-szöveg megőrzéséhez és böngészéséhez. Nyissa meg a Tree of Life-ot az építési útmutatóért."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Először engedélyezze az X szövegfeldolgozását a Beállításokban. A helyi tudás megőrzése külön opció."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Tartsuk meg minden látható X szöveget helyileg?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Helyi ismeretek átolvasása…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Minden egyező tudás megjelenítve"</string>
+    <string name="roots_ui_ranking">"Rangsorolás…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s tudásjegyzékek · %2$s töredékek · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"A fája üres. Szerezzen tudást a Roots Mesh-től, vagy engedélyezze a helyi rögzítést."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Nincs egyetlen csoportosított rekord sem. Keressen egy másik kifejezést, vagy böngésszen az X-ben."</string>
+    <string name="roots_ui_retry">"Ismétlés"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Nem sikerült rangsorolni a helyi fát"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Helyi ismeretek nem állnak rendelkezésre. Ellenőrizze a Tree of Life-ot, majd állítsa be a konfigurációt."</string>
+</resources>

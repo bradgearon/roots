@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"बदली हुई सेटअप का विश्लेषण करने से पहले एक नया कनेक्शन टेस्ट करें।"</string>
+    <string name="roots_ui_connection_report_ready">"कनेक्शन रिपोर्ट तैयार है।"</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"%2$s पर %1$s के साथ विश्लेषण करने के लिए तैयार है। मॉडल कनेक्शन चेक प्राप्त करता है; इन्विटेशन क्रेडेंशियल्स और ग्राफ कंटेंट को बाहर रखा गया है।"</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"कनेक्शन रिपोर्ट रेंडर नहीं की जा सकी (%1$s)।"</string>
+    <string name="roots_ui_checking_this_device">"इस डिवाइस की जाँच कर रहा हूँ…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"चुने गए पीयर कनेक्शन्स का परीक्षण कर रहा है…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"कनेक्शन चेक्स का इंतज़ार है…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"निदान अनुरोध तैयार नहीं किया जा सका (%1$s)।"</string>
+    <string name="roots_ui_queued_for_1_s">"%1$s के लिए क्यू में…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"विश्लेषण के दौरान सेटअप बदल गया है। एक नया कनेक्शन टेस्ट चलाएं।"</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"बुद्धिमत्ता व्याख्या\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"इंटेलिजेंस उपलब्ध नहीं है: %1$s\nमापी गई कनेक्शन रिपोर्ट ऊपर ही बनी हुई है। इंटेलिजेंस मॉडल सेटिंग्स में चुने गए मॉडल और कनेक्शन की जाँच करें।"</string>
+    <string name="roots_ui_clipboard_unavailable">"क्लिपबोर्ड उपलब्ध नहीं है।"</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"कनेक्शन रिपोर्ट कॉपी की गई है। इनविटेशन क्रेडेंशियल्स को बाहर रखा गया है।"</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"आमंत्रण कॉपी कर लिया गया है। इसे केवल अपने इच्छित साथी के साथ साझा करें।"</string>
+    <string name="roots_ui_start_listening_first">"पहले सुनना शुरू करें।"</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"सेव्ड पीयर एक्सेस लिसनर रीस्टार्ट्स के बाद भी बना रहता है। नए इनविटेशन को केवल तभी पेस्ट करें जब सोर्स एड्रेस या एक्सेस बदले।"</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"सभी ज्ञान को डिफ़ॉल्ट रूप से चाहा जाता है। वैकल्पिक विषयों और FFN ग्रुप्स इसके प्रवाह को प्राथमिकता देते हैं। उदाहरण: music | 7:12,8:2."</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"एडिट सेव किया गया .axon · %1$s peer(s)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">".axon को %1$s आमंत्रित पीयर(स) से बाइंड करें"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"रनटाइम Axon एक्सेस की अनुमति दें?"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"30 मिनट के लिए रनटाइम नॉलेज रिक्वेस्ट्स सक्षम करें।"</string>
+    <string name="roots_ui_arm">"बांह"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · निकटवर्ती एक्सॉन्स सभी रूट ज्ञान को सब्सक्राइब करते हैं; प्राइवेट LAN आवंटन अलग है।"</string>
+    <string name="roots_ui_calculating_local_flow">"स्थानीय प्रवाह की गणना कर रहा है…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"नेटिव ट्री ज्ञान प्राप्त करने के लिए उपलब्ध नहीं है।"</string>
+    <string name="roots_ui_reading_axon_inventories">"एक्सॉन इन्वेंट्रीज़ पढ़ रहे हैं…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"चुनिंदा एक्सॉन्स से ज्ञान प्राप्त करना…"</string>
+    <string name="roots_ui_private_lan_1_s">"प्राइवेट LAN · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"नीचे दिखाए गए परिणाम को प्राप्त करें · पब्लिक Axon प्रोग्रेस प्राइवेट LAN डायग्नोस्टिक्स से स्वतंत्र है।"</string>
+    <string name="roots_ui_topic_wanted_label">"टॉपिक / वांटेड लेबल"</string>
+    <string name="roots_ui_shareable_remembrance">"साझा किए जा सकने वाले स्मृति"</string>
+    <string name="roots_ui_optional_public_x_post_url">"वैकल्पिक पब्लिक X पोस्ट URL"</string>
+    <string name="roots_ui_language_code">"भाषा कोड"</string>
+</resources>

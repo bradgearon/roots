@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"عوامی علم کو لوڈ کیا جا رہا ہے…"</string>
+    <string name="roots_ui_encounters">"‹ ملاقاتیں"</string>
+    <string name="roots_ui_could_not_read_external_publications">"بیرونی اشاعتیں پڑھی نہیں جا سکیں"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s حالیہ رسیدیں · بیرونی حوالہ جات کے طور پر خودکار طور پر محفوظ کی جاتی ہیں"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"سورس پیئر %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"مرکزی درخت میں برقرار رکھا گیا"</string>
+    <string name="roots_ui_pending_tree_retention">"پینڈنگ ٹری ریٹینشن"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree کی ریٹینشن"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"اپنے Tree میں عوامی معلومات شامل کریں؟"</string>
+    <string name="roots_ui_bring_inside">"اندر لائیں"</string>
+    <string name="roots_ui_imported_into_your_tree">"آپ کے درخت میں درآمد شدہ"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"امپورٹ ناکام ہو گیا · نجی رسائی دی نہیں گئی"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"100 lần thử gần nhất · hoàn tất trên máy tính có nghĩa là có một phản hồi đã xác thực. Không có văn bản nguồn nào được lưu tại đây."</string>
+    <string name="roots_ui_clear_history">"Lịch sử rõ ràng"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Xóa lịch sử suy luận đã lưu?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Chưa có yêu cầu nào được ghi nhận."</string>
+</resources>

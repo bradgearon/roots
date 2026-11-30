@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"準備"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"暗号学的にランダムな名詞と動詞。選択された汎用知能モデルが5組を選び、2回のリクエストでローカルに解決する。保存や共有は一切行われない。"</string>
+    <string name="roots_ui_download_selected_model">"選択したモデルをダウンロード"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"新しい名詞と動詞を生成する"</string>
+    <string name="roots_ui_profile">"プロフィール"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"リクエスト2の各解像度を評価してください"</string>
+    <string name="roots_ui_run_two_requests">"2つのリクエストを実行する"</string>
+    <string name="roots_ui_ready">"準備完了"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"一 選択及び通常の行為"</string>
+    <string name="roots_ui_not_run">"実行されていない"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · 変位と分解能"</string>
+    <string name="roots_ui_independent_request_2_input">"独立リクエスト 2 入力"</string>
+    <string name="roots_ui_not_prepared">"準備不足"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"名詞：%1$s\n\n動詞：%2$s"</string>
+    <string name="roots_ui_waiting">"待機中…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"有効な選択待ち"</string>
+    <string name="roots_ui_not_started">"未開始"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"ローカル推論エンジンでキューに登録中…"</string>
+    <string name="roots_ui_generating">"生成中…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"無効なモデル出力:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"未開始 — リクエスト 1 が無効です"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"未準備 — リクエスト1が完了していません"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"未開始 — リクエスト 1 が完了しませんでした"</string>
+    <string name="roots_ui_request_2_failed">"リクエスト 2 が失敗しました"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2件のリクエスト · 合計 %2$s ms\n選択: %3$s トークン · 解像度: %4$s トークン"</string>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"الترجمة جاهزة. اضغط للعرض."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"ترجمة كاملة. اضغط للإغلاق."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"ترجم هذا المنشور X باستخدام PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"ترجمة X المحلية لـ Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nاضغط للإغلاق"</string>
+    <string name="roots_ui_roots_nearby_exchange">"الجذور · البورصة المجاورة"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"تبادل الجذور القريب"</string>
+    <string name="context_overlay_title">"طبقة ترجمة X"</string>
+    <string name="context_overlay_service_label">"طبقة ترجمة Roots X"</string>
+</resources>

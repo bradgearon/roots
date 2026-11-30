@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"الشجرة غير متاحة"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nابنِ الجذور باستخدام Tree الأصلي وتجميعة SQLite التي تحتوي على sqlite3.c وsqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"استبدل G:/sdk/sqlite بمجلد مصدر SQLite الفعلي. لا يزال الترجمة تعمل بدون Tree؛ أما الالتقاط المحلي فلا يعمل."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nإمكانية الوصول:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"تشخيص الأشجار"</string>
+    <string name="roots_ui_compile_gguf">"تجميع GGUF"</string>
+    <string name="roots_ui_capture">"الالتقاط"</string>
+    <string name="roots_ui_search_refresh_feed">"البحث / تحديث الخلاصة"</string>
+    <string name="roots_ui_branch_all_records">"الفرع: جميع السجلات"</string>
+    <string name="roots_ui_view_grouped_records">"عرض: السجلات المجمعة"</string>
+    <string name="roots_ui_view_all_raw_fragments">"عرض: جميع المقتطفات الخام"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"تصفية الأشجار المحلية واللقطات التلقائية"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"التقاط %1$s · %2$s من العناصر المحملة"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nإجمالي الشظايا المخزنة: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s الشظايا المخزنة · الالتقاط %2$s · %3$s المحملة"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nالشجرة غير متاحة: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"لا توجد شظايا مطابقة."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"لا توجد سجلات مجمعة بعد. تصفح X أو انتقل إلى جميع المقاطع الخام."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"تم تحميل %1$s · التقاط %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"فشل الاستعلام: %1$s"</string>
+    <string name="roots_ui_choose_branch">"اختر الفرع"</string>
+    <string name="roots_ui_branch_1_s">"الفرع: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"الفروع غير متاحة: %1$s"</string>
+    <string name="roots_ui_branch_name">"اسم الفرع"</string>
+    <string name="roots_ui_literal_interest_phrase">"عبارة الاهتمام الحرفي"</string>
+    <string name="roots_ui_create_local_branch_agent">"إنشاء وكيل فرعي محلي"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"تقوم الوكلاء الأولية بملء الفراغات وجمع الشظايا المحلية المطابقة. أما مستشعرات ليلي الدلالية والأبحاث الخارجية فهي إمكانات متأخرة."</string>
+    <string name="roots_ui_create">"إنشاء"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"إزالة هذا العنصر وعضويته في الفرع؟ لا تزال الملاحظات قائمة."</string>
+    <string name="roots_ui_clear_local_tree">"شجرة محلية نقية؟"</string>
+</resources>

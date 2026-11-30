@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"آخر 100 محاولة · يعني الإتمام عبر سطح المكتب استجابة مصادق عليها. لا يتم حفظ أي نص مصدر هنا."</string>
+    <string name="roots_ui_clear_history">"سجل نظيف"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"هل ستمسح سجل الاستنتاجات المحفوظ؟"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"لا توجد طلبات مسجلة بعد."</string>
+</resources>

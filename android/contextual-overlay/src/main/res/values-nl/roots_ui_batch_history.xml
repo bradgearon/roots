@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Laatste 100 pogingen · voltooiing op desktop betekent een geauthenticeerde respons. Er wordt hier geen brontekst opgeslagen."</string>
+    <string name="roots_ui_clear_history">"Duidelijke geschiedenis"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Opgeslagen inferentiegeschiedenis wissen?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Nog geen opgegeven verzoeken."</string>
+</resources>

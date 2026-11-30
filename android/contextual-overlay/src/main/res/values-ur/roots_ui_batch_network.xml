@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"دستخط شدہ پبلک نوڈ کارڈز دیکھیں یا کسی مخصوص پبلک ٹاپک ٹیگ کو تلاش کریں۔ یہ کوئری ایکسٹرنل میش کو بھیجی جاتی ہے؛ نجی پرومپٹس یا ذاتی معلومات درج نہ کریں۔"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"موسیقی، نیوروسائنس، انجینئرنگ…"</string>
+    <string name="roots_ui_search_browse_network">"نیٹ ورک میں تلاش / دیکھیں"</string>
+    <string name="roots_ui_external_bootstrap_settings">"بیرونی بوٹسٹراپ سیٹنگز"</string>
+    <string name="roots_ui_manage_nearby_connections">"قریبی کنکشنز کا انتظام کریں"</string>
+    <string name="roots_ui_no_search_yet">"ابھی تک کوئی تلاش نہیں ہوا۔"</string>
+    <string name="roots_ui_nearby_bound_axons">"قریبی باؤنڈ ایکسونز"</string>
+    <string name="roots_ui_internet_directory">"انٹرنیٹ ڈائریکٹری"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ایک درست دستخط کارڈ کے مالک کی شناخت ثابت کرتا ہے، نہ کہ اس کے دعووں کی سچائی۔ صرف ڈائریکٹری والے نوڈز ابھی تک انٹرنیٹ ایکسون ایکسچینج فراہم نہیں کرتے۔"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ایک بیرونی بوٹسٹراپ نوڈ کو انٹرنیٹ ڈائریکٹری براؤز کرنے کے لیے کنفیگر کریں۔ قریبی بائنڈنگز انٹرنیٹ کے بغیر بھی کام کرتی ہیں۔"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"قریبی خودکار بائنڈنگ · فعال"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"قریبی خودکار بائنڈنگ · آف"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"بیرونی بوٹسٹراپ نوڈز"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ہر لائن پر ایک عوامی External Mesh ملٹی ایڈریس (آٹھ تک) درج کریں۔ کبھی بھی Internal Mesh ایڈریس یا کی پیسٹ نہ کریں۔"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"بیرونی بوٹسٹراپ سیٹنگز محفوظ کر دی گئی ہیں۔"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"فی الحال قریب کی کوئی بائنڈنگز محفوظ نہیں ہیں۔"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s موصول ہوئے"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"بیرونی روٹنگ نوڈز کی تلاش کی جا رہی ہے…"</string>
+    <string name="roots_ui_external_directory_unavailable">"بیرونی ڈائریکٹری دستیاب نہیں ہے"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s تصدیق شدہ ڈائریکٹری کارڈز%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"کوئی مطابقت رکھنے والا تصدیق شدہ کارڈ واپس نہیں آیا۔ اس کا مطلب یہ نہیں ہے کہ نیٹ ورک میں ایسے نوڈز موجود نہیں ہیں۔"</string>
+    <string name="roots_ui_topics_1_s">"موضوعات: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"دستخط کی تصدیق ہو گئی · دریافت کیا گیا (صرف ڈائریکٹری)"</string>
+</resources>

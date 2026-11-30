@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Tan-awa ang mga signed public node card o pangitaa ang eksaktong public topic tag. Kini nga query ipadala sa External Mesh; ayaw pagpasulod og mga private prompt o personal nga impormasyon."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"musika, neuroscience, engineering…"</string>
+    <string name="roots_ui_search_browse_network">"Pagpangita / pagtan-aw sa network"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Mga external bootstrap settings"</string>
+    <string name="roots_ui_manage_nearby_connections">"Dumala sa mga koneksyon sa duol"</string>
+    <string name="roots_ui_no_search_yet">"Wala pa\'y pagpangita."</string>
+    <string name="roots_ui_nearby_bound_axons">"Mga Akson nga Duol nga Nakatali"</string>
+    <string name="roots_ui_internet_directory">"Direktoryo sa internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Ang usa ka balido nga pirma nagpamatuod sa tag-iya sa kard, dili sa kamatuoran sa mga pangangkon niini. Ang mga node nga directory-only wala pa nagtanyag og Internet Axon exchange."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"I-configure ang usa ka external bootstrap node aron maka-browse sa Internet directory. Ang mga nearby bindings mogana bisan walay Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Duol nga automatic binding · enabled"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Duol nga automatic binding · off"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Mga external bootstrap node"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Isulod ang usa ka publikong External Mesh multiaddress matag linya (hangtod sa walo). Ayaw gayod i-paste ang Internal Mesh address o key."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Na-save na ang mga external bootstrap settings."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Wala pa\'y na-save nga mga binding sa duol."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s nga nadawat"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Nagpangita og mga external routing node…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Dili magamit ang external directory"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Walay nakitang verified cards nga nibalik. Wala kini magpasabot nga walay ingon niana nga mga node sa network."</string>
+    <string name="roots_ui_topics_1_s">"Mga Topiko: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Signature na-verify · nadiskobrehan (directory lamang)"</string>
+</resources>

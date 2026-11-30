@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"ഒപ്പുവെച്ച പബ്ലിക് നോഡ് കാർഡുകൾ പരിശോധിക്കുക അല്ലെങ്കിൽ കൃത്യമായ ഒരു പബ്ലിക് ടോപ്പിക് ടാഗ് തിരയുക. ഈ ക്വറി എക്സ്റ്റേണൽ മെഷിലേക്ക് അയക്കുന്നതാണ്; സ്വകാര്യമായ പ്രോംപ്റ്റുകളോ വ്യക്തിഗത വിവരങ്ങളോ നൽകരുത്."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"സംഗീതം, ന്യൂറോസയൻസ്, എഞ്ചിനീയറിംഗ്…"</string>
+    <string name="roots_ui_search_browse_network">"നെറ്റ്‌വർക്ക് തിരയുക / പരിശോധിക്കുക"</string>
+    <string name="roots_ui_external_bootstrap_settings">"എക്സ്റ്റേണൽ ബൂട്ട്‌സ്ട്രാപ്പ് സെറ്റിംഗ്‌സ്"</string>
+    <string name="roots_ui_manage_nearby_connections">"സമീപത്തെ കണക്ഷനുകൾ കൈകാര്യം ചെയ്യുക"</string>
+    <string name="roots_ui_no_search_yet">"ഇതുവരെ തിരച്ചിലുകളൊന്നും നടന്നിട്ടില്ല."</string>
+    <string name="roots_ui_nearby_bound_axons">"സമീപത്തുള്ള ബൗണ്ട് ആക്സോണുകൾ"</string>
+    <string name="roots_ui_internet_directory">"ഇന്റർനെറ്റ് ഡയറക്ടറി"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ഒരു സാധുവായ ഒപ്പ് തെളിയിക്കുന്നത് കാർഡിന്റെ ഉടമയെയാണ്, അതിലെ അവകാശവാദങ്ങളുടെ സത്യതയെയല്ല. ഡയറക്ടറി-ഓൺലി നോഡുകൾ ഇപ്പോഴും ഇന്റർനെറ്റ് ആക്സോൺ എക്സ്ചേഞ്ച് നൽകുന്നില്ല."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ഇന്റർനെറ്റ് ഡയറക്ടറി ബ്രൗസ് ചെയ്യുന്നതിനായി ഒരു എക്സ്റ്റേണൽ ബൂട്ട്‌സ്റ്റ്രാപ്പ് നോഡ് കോൺഫിഗർ ചെയ്യുക. ഇന്റർനെറ്റ് ഇല്ലാതെ തന്നെ അടുത്തുള്ള ബൈൻഡിംഗുകൾ പ്രവർത്തിക്കും."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"സമീപത്തെ ഓട്ടോമാറ്റിക് ബൈൻഡിംഗ് · സക്രിയമാണ്"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"അടുത്തുള്ള ഓട്ടോമാറ്റിക് ബൈൻഡിംഗ് · ഓഫ്"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"എക്സ്റ്റേണൽ ബൂട്ട്‌സ്ട്രാപ്പ് നോഡുകൾ"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ഓരോ വരിയിലും ഒരു പബ്ലിക് എക്സ്റ്റേണൽ മെഷ് മൾട്ടിഅഡ്രസ്സ് നൽകുക (എട്ടു വരെ). ഇന്റേണൽ മെഷ് അഡ്രസ്സോ കീയോ ഒരിക്കലും പേസ്റ്റ് ചെയ്യരുത്."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"എക്സ്റ്റേണൽ ബൂട്ട്‌സ്ട്രാപ്പ് സെറ്റിംഗ്‌സ് സേവ് ചെയ്തു."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"അടുത്തുള്ള ബൈൻഡിംഗുകൾ ഇതുവരെ സേവ് ചെയ്തിട്ടില്ല."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s ലഭിച്ചു"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"ബാഹ്യ റൂട്ടിംഗ് നോഡുകൾ തിരയുന്നു…"</string>
+    <string name="roots_ui_external_directory_unavailable">"എക്സ്റ്റേണൽ ഡയറക്ടറി ലഭ്യമാകുന്നില്ല"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s പരിശോധിച്ച ഡയറക്ടറി കാർഡുകൾ%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"പൊരുത്തപ്പെടുന്ന സ്ഥിരീകരിച്ച കാർഡുകളൊന്നും തിരികെ ലഭിച്ചില്ല. നെറ്റ്‌വർക്കിൽ അത്തരം നോഡുകൾ ഇല്ലെന്ന് ഇതിനർത്ഥമില്ല."</string>
+    <string name="roots_ui_topics_1_s">"വിഷയങ്ങൾ: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"ഒപ്പ് സ്ഥിരീകരിച്ചു · കണ്ടെത്തി (ഡയറക്ടറി മാത്രം)"</string>
+</resources>

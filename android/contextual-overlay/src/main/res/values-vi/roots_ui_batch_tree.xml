@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Không tìm thấy cây"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nXây dựng Roots bằng Tree tích hợp sẵn và một bản tích hợp SQLite chứa sqlite3.c và sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Thay thế G:/sdk/sqlite bằng thư mục nguồn SQLite thực tế của bạn. Việc dịch vẫn hoạt động ngay cả khi không có Tree; nhưng không dịch được local capture."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nKhả năng tiếp cận:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Chẩn đoán cây"</string>
+    <string name="roots_ui_compile_gguf">"Biên dịch GGUF"</string>
+    <string name="roots_ui_capture">"Bắt giữ"</string>
+    <string name="roots_ui_search_refresh_feed">"Tìm kiếm / làm mới nguồn cấp"</string>
+    <string name="roots_ui_branch_all_records">"Chi nhánh: tất cả hồ sơ"</string>
+    <string name="roots_ui_view_grouped_records">"Hiển thị: các bản ghi nhóm"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Xem: tất cả các đoạn thô"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Xóa cây và ảnh chụp nhanh tại chỗ"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Chụp %1$s · %2$s mục đã tải"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nTổng số mảnh được lưu trữ: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s các đoạn mảnh lưu trữ · bắt chữ %2$s · %3$s được tải vào"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nKhông tìm thấy cây: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Không tìm thấy đoạn trùng khớp nào."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Chưa có bản ghi nhóm nào. Duyệt X hoặc chuyển sang tất cả các đoạn thô."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s đã tải · bắt %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Truy vấn thất bại: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Chọn nhánh"</string>
+    <string name="roots_ui_branch_1_s">"Chi nhánh: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Không có nhánh: %1$s"</string>
+    <string name="roots_ui_branch_name">"Tên nhánh"</string>
+    <string name="roots_ui_literal_interest_phrase">"Cụm từ quan tâm theo nghĩa đen"</string>
+    <string name="roots_ui_create_local_branch_agent">"Tạo agent nhánh cục bộ"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Các tác nhân ban đầu sẽ lấp đầy và thu thập các phân đoạn cục bộ tương ứng. Các cảm biến ngữ nghĩa của Lily và nghiên cứu bên ngoài là những khả năng được triển khai sau này."</string>
+    <string name="roots_ui_create">"Tạo"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Loại bỏ tác nhân này và tư cách thành viên của nó? Các quan sát vẫn được giữ nguyên."</string>
+    <string name="roots_ui_clear_local_tree">"Cây địa phương đã tháo dỡ chưa?"</string>
+</resources>

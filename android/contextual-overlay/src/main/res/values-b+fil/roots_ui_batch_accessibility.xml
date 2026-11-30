@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Handa na ang pagsasalin. I-tap para tingnan."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Buong pagsasalin. I-tap para isara."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"I-translate ang X post na ito gamit ang PLaMo"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nI-tap para itigil"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Mga Pinagmulan · kalapit na exchange"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Pagpapalitan ng mga ugat sa kalapit na lugar"</string>
+</resources>

@@ -3,7 +3,7 @@
     <string name="roots_ui_refresh_scan_diagnostics">"重新整理掃描診斷"</string>
     <string name="roots_ui_x_timeline_inspector">"X 動態消息檢查器"</string>
     <string name="roots_ui_download_local_plamo_model_550_mb">"下載本機 PLaMo 模型（約550 MB）"</string>
-    <string name="roots_ui_desktop_bridge_address_https_your_pc">"電腦橋接位址（https://YOUR-PC:8223）"</string>
+    <string name="roots_ui_desktop_bridge_address_https_your_pc">"桌面橋接位址 (https://YOUR-PC:8223)"</string>
     <string name="roots_ui_remember_current_network_for_desktop">"記住目前的電腦網路"</string>
     <string name="roots_ui_key_saved_securely_leave_blank_to">"金鑰已安全儲存；留空以保留"</string>
     <string name="roots_ui_run_get_key_cmd_on_desktop">"在電腦執行 get-key.cmd 並貼上金鑰"</string>

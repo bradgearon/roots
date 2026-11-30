@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Imzolangan ochiq node-kartalarni ko‘zdan kechiring yoki aniq ochiq mavzu tegini qidiring. Ushbu so‘rov External Mesh-ga yuboriladi; shaxsiy promptlar yoki shaxsiy ma’lumotlarni kiritmang."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"musiqa, neyrofanat, muhandislik…"</string>
+    <string name="roots_ui_search_browse_network">"Tarmoqni qidirish / ko‘zdan kechirish"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Tashqi bootstrap sozlamalari"</string>
+    <string name="roots_ui_manage_nearby_connections">"Yaqin atrofdagi ulanishlarni boshqarish"</string>
+    <string name="roots_ui_no_search_yet">"Hali qidiruv amalga oshirilmadi."</string>
+    <string name="roots_ui_nearby_bound_axons">"Yaqin atrofdagi bog‘langan aksonlar"</string>
+    <string name="roots_ui_internet_directory">"Internet katalogi"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Haqiqiy imzo kartaning egasini, uning daʼvolarining toʻgʻriligini isbotlamaydi. Faqat katalogli tugunlar hali Internet Axon almashinuvini taklif qilmaydi."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Internet katalogini ko‘zdan kechirish uchun tashqi bootstrap tugmasini sozlang. Yaqin atrofdagi bog‘lanishlar Internetsiz ham ishlaydi."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Yaqin atrofdagi avtomatik bog‘lash · yoqilgan"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Yaqin atrofdagi avtomatik bog‘lash · o‘chirish"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Tashqi bootstrap tugunlari"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Har bir qatorda bitta ochiq External Mesh ko‘p manzilini (sakkiztagacha) kiriting. Internal Mesh manzili yoki kalitini hech qachon yopishtirmang."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Tashqi bootstrap sozlamalari saqlandi."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Yaqin atrofda hali saqlangan bog‘lanishlar yo‘q."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s qabul qilingan"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Tashqi marshrut tugunlarini qidirmoqda…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Tashqi katalog mavjud emas"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s tasdiqlangan katalog kartalari%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Tegishli tasdiqlangan kartalar qaytarilmadi. Bu tarmoqda bunday tugunlar yo‘qligini anglatmaydi."</string>
+    <string name="roots_ui_topics_1_s">"Mavzular: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Imzo tasdiqlandi · topildi (faqat katalog)"</string>
+</resources>

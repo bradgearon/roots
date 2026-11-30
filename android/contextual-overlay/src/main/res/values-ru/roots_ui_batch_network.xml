@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Просмотрите подписанные публичные карты узлов или найдите точный тег публичной темы. Этот запрос отправляется в External Mesh; не вводите приватные подсказки или личную информацию."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"музыка, нейронауки, инженерия…"</string>
+    <string name="roots_ui_search_browse_network">"Поиск / просмотр сети"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Внешние настройки бутстраппинга"</string>
+    <string name="roots_ui_manage_nearby_connections">"Управление соседними связями"</string>
+    <string name="roots_ui_no_search_yet">"Поиск пока нет."</string>
+    <string name="roots_ui_nearby_bound_axons">"Близлежащие связанные аксоны"</string>
+    <string name="roots_ui_internet_directory">"Интернет-справочник"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Валидная подпись подтверждает личность владельца карты, а не достоверность её утверждений. Узлы только для справочника пока не предоставляют обмена Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Настройте внешний стартовый узел для просмотра каталога Internet. Ближайшие связи работают без доступа к Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Ближайшее автоматическое связывание · включено"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Рядом автоматическое связывание · выкл."</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Внешние ступенчатые узлы"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Введите по одному публичному многоадресу External Mesh на строку (максимум восемь). Никогда не вставляйте адрес или ключ Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Внешние настройки бутстрапа сохранены."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Сбереженных связей поблизости пока нет."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s получено"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Ищем внешние маршрутизационные узлы…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Внешняя директория недоступна"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s проверенных карт каталогов%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Не найдено соответствующих проверенных карт. Это не означает, что в сети нет таких узлов."</string>
+    <string name="roots_ui_topics_1_s">"Темы: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Подпись проверена · обнаружена (только директория)"</string>
+</resources>

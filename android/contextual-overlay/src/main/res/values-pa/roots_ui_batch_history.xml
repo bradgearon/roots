@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"ਆਖ਼ਰੀ 100 ਕੋਸ਼ਿਸ਼ਾਂ · ਡੈਸਕਟਾਪ ਕੰਪਲੀਸ਼ਨ ਦਾ ਮਤਲਬ ਹੈ ਇੱਕ ਪ੍ਰਮਾਣਿਤ ਜਵਾਬ। ਕੋਈ ਸੋਰਸ ਟੈਕਸਟ ਇੱਥੇ ਸੇਵ ਨਹੀਂ ਕੀਤਾ ਜਾਂਦਾ।"</string>
+    <string name="roots_ui_clear_history">"ਸਪਸ਼ਟ ਇਤਿਹਾਸ"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"ਸੇਵ ਕੀਤੇ ਗਏ ਇਨਫਰੈਂਸ ਹਿਸਟਰੀ ਨੂੰ ਕਲੀਅਰ ਕਰੋ?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"ਅਜੇ ਤੱਕ ਕੋਈ ਰਿਕਾਰਡ ਕੀਤੀ ਗਈ ਬੇਨਤੀ ਨਹੀਂ ਹੈ।"</string>
+</resources>

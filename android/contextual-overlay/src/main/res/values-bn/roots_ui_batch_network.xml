@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"স্বাক্ষরিত পাবলিক নোড কার্ডগুলো দেখুন অথবা একটি সঠিক পাবলিক টপিক ট্যাগ অনুসন্ধান করুন। এই কুয়েরিটি এক্সটারনাল মেশ-এ পাঠানো হবে; অনুগ্রহ করে কোনো প্রাইভেট প্রম্পট বা ব্যক্তিগত তথ্য দেবেন না।"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"সংগীত, স্নায়ুবিজ্ঞান, প্রকৌশল…"</string>
+    <string name="roots_ui_search_browse_network">"নেটওয়ার্ক অনুসন্ধান / ব্রাউজ করুন"</string>
+    <string name="roots_ui_external_bootstrap_settings">"বাহ্যিক বুটস্ট্র্যাপ সেটিংস"</string>
+    <string name="roots_ui_manage_nearby_connections">"নিকটবর্তী সংযোগগুলো পরিচালনা করুন"</string>
+    <string name="roots_ui_no_search_yet">"এখনও কোনো অনুসন্ধান নেই।"</string>
+    <string name="roots_ui_nearby_bound_axons">"নিকটবর্তী বাউন্ড অ্যাক্সনস"</string>
+    <string name="roots_ui_internet_directory">"ইন্টারনেট ডিরেক্টরি"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"একটি বৈধ সিগনেচার কার্ডের মালিকের পরিচয় প্রমাণ করে, এর দাবিগুলোর সত্যতা নয়। ডিরেক্টরি-অনলি নোডগুলো এখনও ইন্টারনেট অ্যাক্সন এক্সচেঞ্জ প্রদান করে না।"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ইন্টারনেট ডিরেক্টরি ব্রাউজ করার জন্য একটি এক্সটারনাল বুটস্ট্র্যাপ নোড কনফিগার করুন। ইন্টারনেট ছাড়াই নিকটবর্তী বাইন্ডিংগুলো কাজ করে।"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"নিকটবর্তী স্বয়ংক্রিয় বাইন্ডিং · সক্রিয়"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"নিকটবর্তী স্বয়ংক্রিয় বাইন্ডিং · বন্ধ"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"বাহ্যিক বুটস্ট্র্যাপ নোডসমূহ"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"প্রতি লাইনে একটি পাবলিক এক্সটারনাল মেশ মাল্টিঅ্যাড্রেস লিখুন (সর্বোচ্চ আটটি)। কখনোই ইন্টারনাল মেশ অ্যাড্রেস বা কী পেস্ট করবেন না।"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"বাহ্যিক বুটস্ট্র্যাপ সেটিংস সংরক্ষিত হয়েছে।"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"এখনো কোনো বাইন্ডিং সেভ করা হয়নি।"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s প্রাপ্ত"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"বাহ্যিক রাউটিং নোডগুলো খোঁজা হচ্ছে…"</string>
+    <string name="roots_ui_external_directory_unavailable">"বাহ্যিক ডিরেক্টরি উপলব্ধ নয়"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s যাচাইকৃত ডিরেক্টরি কার্ড%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"কোনো মেলে যাওয়া যাচাইকৃত কার্ড ফিরিয়ে আসেনি। এর মানে এই নয় যে নেটওয়ার্কে এই ধরনের নোড নেই।"</string>
+    <string name="roots_ui_topics_1_s">"বিষয়: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"সিগনেচার যাচাই করা হয়েছে · খুঁজে পাওয়া হয়েছে (ডিরেক্টরি মাত্র)"</string>
+</resources>

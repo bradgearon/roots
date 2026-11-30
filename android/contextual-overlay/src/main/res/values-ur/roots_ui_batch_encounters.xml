@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"قریبی ایکسچینج کی اجازت دیں"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"محدود موڈ: صرف منسلک اصل دستاویزات۔ نیچے دیا گیا مکمل روٹ موڈ میں غیر منسلک علم، تمام ٹری مشاہدات اور شاخیں شامل ہیں۔"</string>
+    <string name="roots_ui_share_full_root_graph">"مکمل روٹ گراف شیئر کریں"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"قریبی سبسکرپشنز آف لائن بھی برقرار رہتی ہیں اور Roots کی ہوم اسکرین پر ظاہر ہوتی ہیں۔ مستقبل کے تبادلے کو روکنے کے لیے کسی پیئر کو بلاک کریں؛ پہلے سے منتقل کی گئی معلومات برقرار رہتی ہیں۔"</string>
+    <string name="roots_ui_recent_interactions">"حالیہ تعاملات"</string>
+    <string name="roots_ui_clear_interaction_history">"انٹرایکشن کی تاریخ کو واضح کریں"</string>
+    <string name="roots_ui_clear_interaction_history_2">"انٹرایکشن کی ہسٹری واضح ہے؟"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"محفوظ کیے گئے بائنڈنگز اور ٹرانسفر کے کل مجموعے برقرار رہیں گے۔"</string>
+    <string name="roots_ui_roots_mesh">"‹ روٹس میش"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 یا اس سے اوپر اور BLE کی ضرورت ہے"</string>
+    <string name="roots_ui_off">"آف"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s باؤنڈ · %2$s بلاکڈ · %3$s بھیجا گیا · %4$s موصول ہوا"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"ابھی تک کوئی ملاقات نہیں ہوئی۔ جب کوئی پیئر قریب ہوگا تو روٹس خود بخود باندھ جائیں گے۔"</string>
+    <string name="roots_ui_blocked">"بلاک کیا گیا"</string>
+    <string name="roots_ui_connected_exchanging">"جڑا ہوا · تبادلہ کر رہا ہے"</string>
+    <string name="roots_ui_bound_offline">"باند · آف لائن"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"آخری بار دیکھا گیا %1$s · %2$s ملاقاتیں\n%3$s بھیجے گئے · %4$s وصول ہوئے · %5$s"</string>
+    <string name="roots_ui_manage_connection">"کنکشن کا انتظام کریں"</string>
+    <string name="roots_ui_no_recorded_interactions">"کوئی ریکارڈ شدہ تعاملات نہیں ہیں۔"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s بھیجے گئے · %5$s وصول ہوئے"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"شناخت: %1$s\nپہلی بار دیکھا گیا: %2$s\nدائرہ کار: پیش کردہ تمام جڑی ہوئی معلومات\nبلاکنگ خودکار دوبارہ منسلک ہونے کو روکتی ہے۔"</string>
+    <string name="roots_ui_rename">"نام تبدیل کریں"</string>
+    <string name="roots_ui_unblock">"بلاک کھولیں"</string>
+    <string name="roots_ui_block">"بلاک"</string>
+    <string name="roots_ui_local_label">"مقامی لیبل"</string>
+    <string name="roots_ui_rename_axon">"ایکسون کا نام تبدیل کریں"</string>
+    <string name="roots_ui_could_not_save_connection_change">"کنکشن کی تبدیلی کو محفوظ نہیں کیا جا سکا"</string>
+</resources>

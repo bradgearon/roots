@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Mag-browse ng mga signed public node card o maghanap ng eksaktong public topic tag. Ipinapadala ang query na ito sa External Mesh; huwag maglagay ng mga private prompt o personal na impormasyon."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"musika, neuroscience, engineering…"</string>
+    <string name="roots_ui_search_browse_network">"Maghanap / mag-browse ng network"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Mga external bootstrap setting"</string>
+    <string name="roots_ui_manage_nearby_connections">"Pamahalaan ang mga kalapit na koneksyon"</string>
+    <string name="roots_ui_no_search_yet">"Wala pang paghahanap."</string>
+    <string name="roots_ui_nearby_bound_axons">"Mga kalapit na bound Axon"</string>
+    <string name="roots_ui_internet_directory">"Direktoryo ng internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Ang isang valid na signature ay nagpapatunay sa may-ari ng card, hindi sa katotohanan ng mga claim nito. Ang mga directory-only node ay hindi pa nag-aalok ng Internet Axon exchange."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"I-configure ang isang external bootstrap node upang mag-browse sa Internet directory. Gumagana ang mga kalapit na binding nang walang Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Malapit na automatic binding · enabled"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Malapit na automatic binding · off"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Mga external bootstrap node"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Maglagay ng isang pampublikong External Mesh multiaddress bawat linya (hanggang walong). Huwag kailanman mag-paste ng Internal Mesh address o key."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Na-save na ang mga external bootstrap settings."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Wala pang nakatagong bindings sa malapit."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s na natanggap"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Naghahanap ng mga external routing node…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Hindi available ang external directory"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s na kinukumpirma na directory cards%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Walang naitalang card na tumutugma na naibalik. Hindi ito nangangahulugang walang ganoong mga node ang network."</string>
+    <string name="roots_ui_topics_1_s">"Mga Paksa: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Na-verify ang signature · natuklasan (directory lamang)"</string>
+</resources>

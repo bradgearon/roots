@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"සූදානම"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"ගුප්ත ක්‍රමවේදයට අනුව අහඹු නාම සහ ක්‍රියා පද. තෝරාගත් පොදු බුද්ධි ආකෘතිය විසින් යුගල පහක් තෝරාගෙන, ඒවා ඉල්ලීම් දෙකක් තුළ දේශීයව විසඳයි. කිසිවක් සුරැකෙන්නේ හෝ බෙදා ගන්නේ නැත."</string>
+    <string name="roots_ui_download_selected_model">"තෝරාගත් මාදිලිය බාගත කරගන්න"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"නව නාම සහ ක්‍රියා පද නිර්මාණය කරන්න"</string>
+    <string name="roots_ui_profile">"පැතිකඩ"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"ඉල්ලීම 2 හි ඇති සෑම විසඳුමක්ම ශ්‍රේණිගත කරන්න"</string>
+    <string name="roots_ui_run_two_requests">"ඉල්ලීම් දෙකක් සිදු කරන්න"</string>
+    <string name="roots_ui_ready">"සූදානම්"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · තේරීම සහ සාමාන්‍ය ක්‍රියාමාර්ග"</string>
+    <string name="roots_ui_not_run">"ක්‍රියාත්මක නොවීය"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · විස්ථාපනය සහ විභේදනය"</string>
+    <string name="roots_ui_independent_request_2_input">"ස්වාධීන ඉල්ලීම 2 ආදානය"</string>
+    <string name="roots_ui_not_prepared">"සූදානම් නොවීය"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"නාමයන්: %1$s\n\nක්‍රියා පද: %2$s"</string>
+    <string name="roots_ui_waiting">"බලා සිටිමින්…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"වලංගු තේරීමක් ලැබෙන තෙක් රැඳී සිටිමි"</string>
+    <string name="roots_ui_not_started">"ආරම්භ කර නැත"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"දේශීය අනුමාන එන්ජිමේ පෝලිමේ ඇත…"</string>
+    <string name="roots_ui_generating">"ජනනය වෙමින් පවතී…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"වලංගු නොවන මාදිලි ප්‍රතිදානය:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"ආරම්භ කර නැත — ඉල්ලීම 1 වලංගු නොවේ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"සූදානම් නොවීය — ඉල්ලීම 1 සම්පූර්ණ නොවීය"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"ආරම්භ කර නැත — ඉල්ලීම 1 සම්පූර්ණ නොවීය"</string>
+    <string name="roots_ui_request_2_failed">"ඉල්ලීම 2 අසාර්ථක විය"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\nඉල්ලීම් 2 · මුළු කාලය %2$s ms\nතේරීම: %3$s tokens · විභේදනය: %4$s tokens"</string>
+</resources>

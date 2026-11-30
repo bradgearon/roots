@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Andam na ang paghubad. I-tap aron makita."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Kompletong hubad. I-tap aron isira."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"I-translate kining X post gamit ang PLaMo"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nI-tap aron isira"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Mga Utang · duol nga exchange"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Pagbayloay sa mga gamot sa duol"</string>
+</resources>

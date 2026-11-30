@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"ပြင်ဆင်ခြင်း"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"လျှို့ဝှက်ကုဒ်ပညာရပ်ဆိုင်ရာ ကျပန်းနာမည်များနှင့် ကြိယာများ။ ရွေးချယ်ထားသော အထွေထွေဉာဏ်ရည်မော်ဒယ်သည် အစုံလိုက်ငါးစုကို ရွေးချယ်ပြီး တောင်းဆိုချက်နှစ်ခုအတွင်း ဒေသအလိုက် ဖြေရှင်းပေးပါသည်။ မည်သည့်အရာကိုမျှ သိမ်းဆည်းခြင်း သို့မဟုတ် မျှဝေခြင်း မပြုပါ။"</string>
+    <string name="roots_ui_download_selected_model">"ရွေးချယ်ထားသော မော်ဒယ်ကို ဒေါင်းလုဒ်ရယူပါ"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"နာမဝါသားနှင့် ကြိယာများအသစ်များကို ဖန်တီးပါ"</string>
+    <string name="roots_ui_profile">"ပရိုဖိုင်"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"တောင်းဆိုချက် ၂ ရှိ ဖြေရှင်းချက်တစ်ခုချင်းစီကို အဆင့်သတ်မှတ်ပါ။"</string>
+    <string name="roots_ui_run_two_requests">"တောင်းဆိုချက် နှစ်ခု လုပ်ဆောင်ပါ"</string>
+    <string name="roots_ui_ready">"အဆင်သင့်ဖြစ်သည်"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"၁ · ရွေးချယ်ခြင်းနှင့် ပုံမှန်လုပ်ဆောင်ခြင်း"</string>
+    <string name="roots_ui_not_run">"မလုပ်ဆောင်ခဲ့ပါ"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"၂ · ရွှေ့လျားမှုနှင့် ဖြေရှင်းနိုင်စွမ်း"</string>
+    <string name="roots_ui_independent_request_2_input">"သီးခြားတောင်းဆိုချက် ၂ အဝင်"</string>
+    <string name="roots_ui_not_prepared">"ပြင်ဆင်ထားခြင်းမရှိပါ"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"နာမဝါကြိုးများ: %1$s\n\nကြိယာများ: %2$s"</string>
+    <string name="roots_ui_waiting">"စောင့်နေပါတယ်…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"မှန်ကန်သော ရွေးချယ်မှုကို စောင့်ဆိုင်းနေသည်"</string>
+    <string name="roots_ui_not_started">"စတင်မထားသေးပါ"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"ဒေသဆိုင်ရာ inference engine တွင် စောင့်ဆိုင်းနေသည်…"</string>
+    <string name="roots_ui_generating">"ထုတ်လုပ်နေသည်…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"မော်ဒယ်ထုတ်ပေးမှု မမှန်ကန်ပါ:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"စတင်မထားပါ — တောင်းဆိုချက် ၁ မမှန်ကန်ပါ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"ပြင်ဆင်ထားခြင်းမရှိပါ — တောင်းဆိုချက် ၁ ပြီးမြောက်ခြင်းမရှိပါ"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"စတင်မလုပ်ရသေးပါ — တောင်းဆိုချက် ၁ ပြီးမြောက်ခြင်းမရှိပါ"</string>
+    <string name="roots_ui_request_2_failed">"တောင်းဆိုချက် ၂ မအောင်မြင်ခဲ့ပါ"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\nတောင်းဆိုမှု ၂ ခု · စုစုပေါင်း %2$s ms\nရွေးချယ်မှု: %3$s tokens · ဖြေရှင်းမှု: %4$s tokens"</string>
+</resources>

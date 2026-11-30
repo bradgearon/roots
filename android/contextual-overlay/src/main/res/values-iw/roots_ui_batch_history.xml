@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"100 ניסיונות אחרונים · השלמה במחשב פירושה תגובה מאומתת. לא נשמר טקסט מקור כאן."</string>
+    <string name="roots_ui_clear_history">"היסטוריה נקייה"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"למחוק את היסטוריית ההסקה שנשמרה?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"עדיין אין בקשות רשומות."</string>
+</resources>

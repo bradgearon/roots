@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Разгледайте подписани публични карти на ноубоди или потърсете точен публичен таг на тема. Това заявление се изпраща към External Mesh; не въвеждайте частни промптове или лична информация."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"музика, невробиология, инженерство…"</string>
+    <string name="roots_ui_search_browse_network">"Търсене / разглеждане на мрежата"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Външни настройки за бутстрапинг"</string>
+    <string name="roots_ui_manage_nearby_connections">"Управление на близките връзки"</string>
+    <string name="roots_ui_no_search_yet">"Още няма търсене."</string>
+    <string name="roots_ui_nearby_bound_axons">"Близки свързани аксони"</string>
+    <string name="roots_ui_internet_directory">"Интернет каталог"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Валидната подписка доказва собственика на картата, а не истинността на нейните твърдения. Узловете само за каталог все още не предлагат обмен на Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Конфигурирайте външен bootstrap възел да разглежда директорията на интернет. Близките свързвания работят и без интернет."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Близко до автоматично свързване · активирано"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Близо: автоматично свързване · изключено"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Външни бутстрап възли"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Въведете по един публичен External Mesh многоадрес на ред (до осем). Никога не поставяйте Internal Mesh адрес или ключ."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Външните настройки за бутстрап бяха запазени."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Все още няма съхранени свързания в близост."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s получени"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Търсене на външни маршрутизационни възли…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Външна директория недостъпна"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s проверени карти на директории%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Не са върнати съвпадащи проверени карти. Това не означава, че мрежата няма такива възли."</string>
+    <string name="roots_ui_topics_1_s">"Теми: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Подписът е проверен · открит (само директория)"</string>
+</resources>

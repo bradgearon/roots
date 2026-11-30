@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"浏览已签名的公开节点卡片，或搜索精确的公开主题标签。此查询将发送至外部网格；请勿输入私密提示词或个人信息。"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"音乐、神经科学、工程学……"</string>
+    <string name="roots_ui_search_browse_network">"搜索 / 浏览网络"</string>
+    <string name="roots_ui_external_bootstrap_settings">"外部 bootstrap 设置"</string>
+    <string name="roots_ui_manage_nearby_connections">"管理附近连接"</string>
+    <string name="roots_ui_no_search_yet">"暂无搜索结果。"</string>
+    <string name="roots_ui_nearby_bound_axons">"附近的绑定轴元"</string>
+    <string name="roots_ui_internet_directory">"互联网目录"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"有效的签名证明的是卡片所有者，而非其主张的真实性。仅限目录的节点目前尚未提供 Internet Axon 交换。"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"配置一个外部启动节点以浏览 Internet 目录。附近的绑定无需 Internet 即可工作。"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"附近自动绑定 · 已启用"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"附近自动绑定 · 关闭"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"外部引导节点"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"每行输入一个公开的 External Mesh 多地址（最多八个）。绝不要粘贴 Internal Mesh 地址或密钥。"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"外部 bootstrap 设置已保存。"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"暂无附近已保存的绑定项。"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s 已收到"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"正在搜索外部路由节点…"</string>
+    <string name="roots_ui_external_directory_unavailable">"无法使用外部目录"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s 验证后的目录卡%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"未返回任何匹配的已验证卡片。这并不意味着网络中不存在此类节点。"</string>
+    <string name="roots_ui_topics_1_s">"主题：%1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"签名已验证 · 已发现（仅目录）"</string>
+</resources>

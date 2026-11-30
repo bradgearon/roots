@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Дървото не е налично"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nИзградете корени с нативното Tree и SQLite amalgamation, съдържащ sqlite3.c и sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Заменете G:/sdk/sqlite с реалната си директория с изходен код на SQLite. Транслацията все още работи без Tree; локалното улавяне не работи."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nДостъпност:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Диагностика на дърветата"</string>
+    <string name="roots_ui_compile_gguf">"Компилиране на GGUF"</string>
+    <string name="roots_ui_capture">"Захват"</string>
+    <string name="roots_ui_search_refresh_feed">"Търсене / обновяване на лентата"</string>
+    <string name="roots_ui_branch_all_records">"Клон: всички записи"</string>
+    <string name="roots_ui_view_grouped_records">"Изглед: групирани записи"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Изглед: всички сурови фрагменти"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Изчистване на локалните дървета и снимки"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Захванат %1$s · %2$s елементи, заредени"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nОбщо съхранени фрагменти: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s съхранени фрагменти · захват %2$s · %3$s заредени"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nДървото не е налично: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Няма съвпадащи фрагменти."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Все още няма групирани записи. Прегледайте X или преминете към всички сурови фрагменти."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s заредени · захванете %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Запитването се провали: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Изберете клон"</string>
+    <string name="roots_ui_branch_1_s">"Клон: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Клоновете не са налични: %1$s"</string>
+    <string name="roots_ui_branch_name">"Име на клона"</string>
+    <string name="roots_ui_literal_interest_phrase">"Буквална фраза за интерес"</string>
+    <string name="roots_ui_create_local_branch_agent">"Създайте локален агент на клона"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Първоначалните агенти изпълняват запълването и събират съответстващи локални фрагменти. Семантичните сензори на Lily и външните изследвания са по-късни възможности."</string>
+    <string name="roots_ui_create">"Създай"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Премахнете този агент и членството му в клона? Наблюденията остават."</string>
+    <string name="roots_ui_clear_local_tree">"Чисто ли е на местното дърво?"</string>
+</resources>

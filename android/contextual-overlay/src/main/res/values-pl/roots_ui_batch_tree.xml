@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Drzewo niedostępne"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nZbuduj korzenie za pomocą natywnego drzewa oraz amalgamatu SQLite zawierającego pliki sqlite3.c i sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Zastąp G:/sdk/sqlite swoim rzeczywistym katalogiem źródłowym SQLite. Translacja nadal działa bez Tree; lokalne przechwytywanie nie."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nDostępność:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnostyka drzew"</string>
+    <string name="roots_ui_compile_gguf">"Kompiluj GGUF"</string>
+    <string name="roots_ui_capture">"Złap"</string>
+    <string name="roots_ui_search_refresh_feed">"Szukaj / odśwież kanał"</string>
+    <string name="roots_ui_branch_all_records">"Gałęź: wszystkie rekordy"</string>
+    <string name="roots_ui_view_grouped_records">"Wygląd: zgrupowane rekordy"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Wyświetl: wszystkie surowe fragmenty"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Przejrzyste lokalne drzewo i migawki"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Złap %1$s · %2$s ładowanych elementów"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nŁączna liczba zapisanych fragmentów: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s zapisanych fragmentów · przechwycenie %2$s · %3$s załadowanych"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nDrzewo niedostępne: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Brak pasujących fragmentów."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Brak zgrupowanych rekordów. Przeglądaj X lub przełącz na wszystkie surowe fragmenty."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s załadowano · przechwyć %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Zapytanie nie powiodło się: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Wybierz gałąź"</string>
+    <string name="roots_ui_branch_1_s">"Gałąź: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Gałęzie niedostępne: %1$s"</string>
+    <string name="roots_ui_branch_name">"Nazwa gałęzi"</string>
+    <string name="roots_ui_literal_interest_phrase">"Dosłowne zwroty zainteresowania"</string>
+    <string name="roots_ui_create_local_branch_agent">"Utwórz lokalnego agenta gałęzi"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Pierwsze agenty uzupełniają niezbędne fragmenty i gromadzą pasujące lokalne fragmenty. Sensory semantyczne Lily oraz zewnętrzne badania to późniejsze możliwości."</string>
+    <string name="roots_ui_create">"Utwórz"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Usuń ten agent oraz jego członkostwo w gałęzi? Obserwacje pozostają."</string>
+    <string name="roots_ui_clear_local_tree">"Czy lokalne drzewo jest wolne?"</string>
+</resources>

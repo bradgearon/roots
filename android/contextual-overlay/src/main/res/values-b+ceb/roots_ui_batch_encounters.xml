@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Tugoti ang exchange sa duol"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Restricted mode: mga linked originals lamang. Ang Full Root mode sa ubos naglakip sa unlinked knowledge, tanang Tree observations ug branches."</string>
+    <string name="roots_ui_share_full_root_graph">"Ipaambit ang tibuok Root graph"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Ang mga subscription sa duol magpabilin bisan offline ug mopakita sa Roots home screen. I-block ang usa ka peer aron mapugngan ang sunod nga pagbayloay; ang kahibalo nga nabalhin na kaniadto magpabilin."</string>
+    <string name="roots_ui_recent_interactions">"Mga bag-ong interaksyon"</string>
+    <string name="roots_ui_clear_interaction_history">"Klaro nga kasaysayan sa interaksyon"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Klaro ang interaction history?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Ang mga saved bindings ug transfer totals magpabilin."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Nagkinahanglan og Android 12+ ug BLE"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Wala pa\'y mga engkwentro. Awtomatikong mo-bind ang mga root kon adunay peer sa duol."</string>
+    <string name="roots_ui_blocked">"Nababagan"</string>
+    <string name="roots_ui_connected_exchanging">"Konektado · nagbayloay"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Katapusang nakit-an %1$s · %2$s ka engkwentro\n%3$s ang gipadala · %4$s ang nadawat · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Dumala sa koneksyon"</string>
+    <string name="roots_ui_no_recorded_interactions">"Walay nakatala nga mga interaksyon."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s gipadala · %5$s nadawat"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identidad: %1$s\nUnang nakita: %2$s\nSakop: tanang gitanyag nga Root knowledge\nAng pag-block nagpugong sa awtomatikong pagkonektar pag-usab."</string>
+    <string name="roots_ui_rename">"Usba ang ngalan"</string>
+    <string name="roots_ui_unblock">"I-unblock"</string>
+    <string name="roots_ui_local_label">"Lokal nga label"</string>
+    <string name="roots_ui_rename_axon">"Usba ang Ngalan sa Axon"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Wala makasave sa kausaban sa koneksyon"</string>
+</resources>

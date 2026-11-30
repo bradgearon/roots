@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"เลือกดูการ์ดโหนดสาธารณะที่มีการลงนาม หรือค้นหาแท็กหัวข้อสาธารณะที่ตรงเป๊ะ คำค้นหานี้จะถูกส่งไปยัง External Mesh โปรดอย่าใส่คำสั่งส่วนตัวหรือข้อมูลส่วนบุคคล"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"ดนตรี ประสาทวิทยา วิศวกรรมศาสตร์…"</string>
+    <string name="roots_ui_search_browse_network">"ค้นหา / เรียกดูเครือข่าย"</string>
+    <string name="roots_ui_external_bootstrap_settings">"การตั้งค่า bootstrap ภายนอก"</string>
+    <string name="roots_ui_manage_nearby_connections">"จัดการการเชื่อมต่อในบริเวณใกล้เคียง"</string>
+    <string name="roots_ui_no_search_yet">"ยังไม่มีการค้นหา"</string>
+    <string name="roots_ui_nearby_bound_axons">"Axons ที่จุดปลายใกล้เคียง"</string>
+    <string name="roots_ui_internet_directory">"ไดเรกทอรีอินเทอร์เน็ต"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ลายเซ็นที่ถูกต้องจะพิสูจน์ตัวตนของผู้ถือบัตร ไม่ใช่ความถูกต้องของข้อกล่าวอ้างที่ระบุไว้ โหนดที่รองรับเพียง Directory ยังไม่มีบริการแลกเปลี่ยน Internet Axon"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"กำหนดค่าโหนดบูตสตรัปภายนอกให้เรียกดูไดเรกทอรีอินเทอร์เน็ต การผูกการเชื่อมต่อในบริเวณใกล้เคียงสามารถทำงานได้โดยไม่ต้องมีอินเทอร์เน็ต"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"การผูกแบบอัตโนมัติในบริเวณใกล้เคียง · เปิดใช้งานแล้ว"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"การผูกแบบอัตโนมัติใกล้เคียง · ปิด"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"โหนดบูทสแตรปภายนอก"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ระบุ External Mesh multiaddress สาธารณะหนึ่งรายการต่อหนึ่งบรรทัด (สูงสุดแปดรายการ) ห้ามนำที่อยู่หรือคีย์ Internal Mesh มาวางโดยเด็ดขาด"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"บันทึกการตั้งค่า bootstrap ภายนอกเรียบร้อยแล้ว"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"ยังไม่มีการบันทึกการผูกที่ใกล้เคียง"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s ที่ได้รับ"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"กำลังค้นหาโหนดกำหนดเส้นทางภายนอก…"</string>
+    <string name="roots_ui_external_directory_unavailable">"ไม่พบไดเรกทอรีภายนอก"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s การตรวจสอบบัตรไดเรกทอรี%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"ไม่พบการส่งคืนบัตรที่ผ่านการตรวจสอบแล้วที่ตรงกัน ทั้งนี้ไม่ได้หมายความว่าเครือข่ายไม่มีโหนดดังกล่าว"</string>
+    <string name="roots_ui_topics_1_s">"หัวข้อ: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"ตรวจสอบลายเซ็นแล้ว · พบ (เฉพาะไดเรกทอรี)"</string>
+</resources>

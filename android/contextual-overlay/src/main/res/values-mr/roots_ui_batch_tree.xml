@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"वृक्ष उपलब्ध नाही"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nनेटिव्ह Tree आणि sqlite3.c तसेच sqlite3.h असलेल्या SQLite अमलगमेशनचा वापर करून Roots तयार करा."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite च्या जागी तुमचे प्रत्यक्ष SQLite सोर्स डिरेक्टरी वापरा. ट्रान्सलेशन Tree शिवायही काम करते; लोकल कॅप्चर काम करत नाही."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nसुलभता:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"झाडांचे निदान"</string>
+    <string name="roots_ui_compile_gguf">"GGUF कंपाइल करा"</string>
+    <string name="roots_ui_capture">"पकडणे"</string>
+    <string name="roots_ui_search_refresh_feed">"फीड शोधा / रिफ्रेश करा"</string>
+    <string name="roots_ui_branch_all_records">"शाखा: सर्व रेकॉर्ड्स"</string>
+    <string name="roots_ui_view_grouped_records">"दृश्य: गटबद्ध रेकॉर्ड्स"</string>
+    <string name="roots_ui_view_all_raw_fragments">"दृश्य: सर्व कच्चे तुकडे"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"स्थानिक झाडे आणि स्नॅपशॉट्स स्पष्ट करा"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s आयटम्स लोड केले आहेत"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nएकूण साठवलेले तुकडे: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s स्टोर केलेले फ्रॅगमेंट्स · कॅप्चर %2$s · %3$s लोड केलेले"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nट्री उपलब्ध नाही: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"कोणतेही जुळणारे तुकडे आढळले नाहीत."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"अद्याप कोणतीही गटबद्ध नोंदी नाहीत. X ब्राउझ करा किंवा सर्व रॉ फ्रॅगमेंट्सवर स्विच करा."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s लोड झाले · %2$s कॅप्चर करा"</string>
+    <string name="roots_ui_query_failed_1_s">"क्वेरी अयशस्वी झाली: %1$s"</string>
+    <string name="roots_ui_choose_branch">"शाखा निवडा"</string>
+    <string name="roots_ui_branch_1_s">"शाखा: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"शाखा उपलब्ध नाहीत: %1$s"</string>
+    <string name="roots_ui_branch_name">"शाखेचे नाव"</string>
+    <string name="roots_ui_literal_interest_phrase">"शब्दशः रस वाटणारे वाक्यांश"</string>
+    <string name="roots_ui_create_local_branch_agent">"लोकल ब्रँच एजंट तयार करा"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"सुरुवातीचे एजंट्स बॅकफिल करतात आणि जुळणारे स्थानिक फ्रॅगमेंट्स गोळा करतात. लिली सिमेंटिक सेन्सर्स आणि बाह्य संशोधन ही नंतरची क्षमता आहेत."</string>
+    <string name="roots_ui_create">"तयार करा"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"हा एजंट आणि त्याचे ब्रँच मेंबरशिप काढून टाकावे का? निरीक्षणे कायम आहेत."</string>
+    <string name="roots_ui_clear_local_tree">"स्थानिक वृक्ष साफ आहे का?"</string>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"加载公共知识…"</string>
+    <string name="roots_ui_encounters">"‹ 邂逅"</string>
+    <string name="roots_ui_could_not_read_external_publications">"无法读取外部出版物"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s 近期收款 · 自动保留为外部参考"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"源 Peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"保留在主树中"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree 保留"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree 保留"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"把公众知识引入你的 Tree 吗？"</string>
+    <string name="roots_ui_bring_inside">"带进来"</string>
+    <string name="roots_ui_imported_into_your_tree">"导入到您的树上"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"导入失败 · 未授予私有访问权限"</string>
+</resources>

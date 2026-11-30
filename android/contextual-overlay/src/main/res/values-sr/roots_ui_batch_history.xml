@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Poslednjih 100 pokušaja · završetak na računaru znači autentifikovan odgovor. Tekst izvora ovde se ne čuva."</string>
+    <string name="roots_ui_clear_history">"Čista istorija"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Da li treba da se obriše sačuvana istorija zaključaka?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Još uvek nema zabeleženih zahteva."</string>
+</resources>

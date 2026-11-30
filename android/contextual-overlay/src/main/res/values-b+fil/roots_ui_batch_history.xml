@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Huling 100 pagtatangka · ang desktop completion ay nangangahulugang may authenticated response. Walang source text na ini-save rito."</string>
+    <string name="roots_ui_clear_history">"Malinis na kasaysayan"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Alisin ba ang na-save na history ng inference?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Wala pang nakatalang mga request."</string>
+</resources>
