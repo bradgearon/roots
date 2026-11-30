@@ -14,12 +14,16 @@ internal sealed record VoicePreset(string Actor,string VoiceId,string Reference,
     public static VoicePreset Load(string root,string selection,string? id,string? reference,string? referenceText)
     {
         if(selection=="elusiaa"){
-            using var profile=JsonDocument.Parse(File.ReadAllText(Path.Combine(root,"src","Wds.SixStars.Api","Content","Stars","elusiaa.json")));
+            // Referenced project content is copied beside the built application.
+            // Never require a developer checkout at runtime.
+            string profilePath=SpeechSetup.RequireFile(Path.Combine(root,"Content","Stars","elusiaa.json"),
+                "Elusiaa voice profile","Rebuild with build-speech.cmd or select an existing registered voice with --voice default --voice-id ID.");
+            using var profile=JsonDocument.Parse(File.ReadAllText(profilePath));
             var p=profile.RootElement;
             string actor=p.GetProperty("actorId").GetString()!;
             string clone=p.GetProperty("voiceCloneAudioFile").GetString()!;
             return Validate(new(actor,id??p.GetProperty("voiceId").GetString()!,
-                reference??(id==null?Path.Combine(root,"src","Wds.SixStars.Api","Content","VoiceClones",clone):""),
+                reference??(id==null?Path.Combine(root,"Content","VoiceClones",clone):""),
                 referenceText??(id==null?p.GetProperty("voiceCloneRefText").GetString()!:"")));
         }
         // No Astral Stream asset/registration was found in the checked Six Stars
@@ -31,9 +35,10 @@ internal sealed record VoicePreset(string Actor,string VoiceId,string Reference,
         throw new ArgumentException("Choose elusiaa, or astral/default with an existing --voice-id.");
     }
     private static VoicePreset Validate(VoicePreset p){
-        if(string.IsNullOrWhiteSpace(p.VoiceId)||p.VoiceId.Length>128||
-            (p.Reference.Length!=0&&(!Path.IsPathFullyQualified(p.Reference)||!File.Exists(p.Reference))))
-            throw new ArgumentException("A registered voice or existing local reference WAV is required.");
+        if(string.IsNullOrWhiteSpace(p.VoiceId)||p.VoiceId.Length>128)
+            throw new SpeechSetupException("A valid registered voice ID is required.");
+        if(p.Reference.Length!=0)SpeechSetup.RequireFile(p.Reference,"Voice reference WAV",
+            "Supply --voice-reference with an existing WAV, or use a voice ID already registered with your local TTS service.");
         return p;
     }
 }
