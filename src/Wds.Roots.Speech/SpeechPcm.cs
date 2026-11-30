@@ -8,6 +8,8 @@ namespace Wds.Roots.Speech;
 internal sealed class SpeechSetupException(string message):Exception(message){}
 internal static class SpeechSetup
 {
+    internal const int SpeechSilenceEndMs=800,SpeechMaxSegmentMs=12000,SpeechProviderStallMs=30000;
+    internal const double SpeechRmsThreshold=0.012;
     internal static string OutputBackend(string? value){
         string backend=string.IsNullOrWhiteSpace(value)?"wasapi":value.Trim().ToLowerInvariant();
         if(backend is not ("wasapi" or "directsound"))throw new SpeechSetupException("ROOTS_SPEECH_OUTPUT must be wasapi or directsound.");
