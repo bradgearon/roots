@@ -789,7 +789,7 @@ struct OcrLane::Impl {
     uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
     uint64_t recognizedRows=0,admittedRows=0,unmatchedRows=0,staleFrameCount=0,recaptures=0;
     uint64_t cropAttempts=0,cropEmpty=0,cropWeak=0,cropCredible=0;
-    uint64_t settledChecks=0,deadlineChecks=0,recoveryChecks=0,lossChecks=0;
+    uint64_t settledChecks=0,deadlineChecks=0,recoveryChecks=0,lossChecks=0,localizedChecks=0;
 
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
@@ -976,8 +976,6 @@ struct OcrLane::Impl {
         if(FAILED(hr)){std::cerr<<"Surface: discovery worker WinRT unavailable\n";return;}
         try{
             roots::surface::TextDetector detector;
-            uint64_t lastEpoch=0;
-            TrackClock::time_point lastFullRecovery{};
             for(;;){
                 Job job;
                 {
@@ -989,7 +987,6 @@ struct OcrLane::Impl {
                         d.phase=detector.available()?DebugPhase::detecting:DebugPhase::fullOcr;
                         d.reason=reasonName(job.reason);d.backend=detector.available()?L"PP-OCRv6 Medium":L"Full OCR fallback";});
                 }
-                if(lastEpoch!=job.epoch){lastEpoch=job.epoch;lastFullRecovery={};}
                 struct Finish {Impl* self;Job const& job;bool failed=false;~Finish(){
                     self->debugJob(job,[&](DebugSnapshot& d){if(d.active==job.serial){d.active=0;d.phase=failed?DebugPhase::failed:DebugPhase::idle;}});
                 }} finish{this,job};
@@ -1018,6 +1015,17 @@ struct OcrLane::Impl {
                         incoming.push_back({shared,r,candidate.score,false,true,0,
                             roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,candidate.bounds)});
                     }
+                    // Prefer high-evidence, quick-to-recognize text crops over
+                    // long or weak scenery candidates. Stable within a tier.
+                    auto priority=[](CropTask const& task){
+                        if(task.full)return 0;
+                        const int tier=task.score>=.80f?3:task.score>=.65f?2:1;
+                        const bool quick=task.bounds.bottom-task.bounds.top<64&&
+                            uint64_t(task.bounds.right-task.bounds.left)*(task.bounds.bottom-task.bounds.top)<65536;
+                        return tier*2+int(quick);
+                    };
+                    auto earlier=[&](CropTask const& a,CropTask const& b){return priority(a)>priority(b);};
+                    std::stable_sort(incoming.begin(),incoming.end(),earlier);
                     std::lock_guard lock(workerGate);
                     if(stopping||shared->epoch!=captureEpoch)continue;
                     auto equivalent=[&](CropTask const& old,CropTask const& now){
@@ -1049,13 +1057,15 @@ struct OcrLane::Impl {
                         if(cropQueue.size()>=256)break;
                         task.id=++cropSerial;cropQueue.push_back(std::move(task));++queued;
                     }
-                    bool recovery=shared->reason==roots::surface::DiscoveryReason::recovery&&
-                        (lastFullRecovery==TrackClock::time_point{}||TrackClock::now()-lastFullRecovery>=std::chrono::seconds(12));
-                    if((!detected||safe.empty()||recovery)&&cropQueue.size()<256&&
+                    // A successful empty detector result is not a failure.
+                    // Recovery revisits model regions; unrestricted OCR is
+                    // reserved for an unavailable or failed neural detector.
+                    if(!detected&&cropQueue.size()<256&&
                         std::none_of(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return t.full&&t.job->epoch==shared->epoch;})&&
                         std::none_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return t.full&&t.job->epoch==shared->epoch;})){
-                        cropQueue.push_back({shared,{},0.f,true,detected,++cropSerial});lastFullRecovery=TrackClock::now();
+                        cropQueue.push_back({shared,{},0.f,true,false,++cropSerial});
                     }
+                    std::stable_sort(cropQueue.begin(),cropQueue.end(),earlier);
                     debugJob(*shared,[&](DebugSnapshot& d){if(d.result==shared->serial)d.crops=skipped;});
                     cropStatsLocked(shared->epoch);cropWake.notify_all();
                     std::cerr<<"Surface: detector queued "<<queued<<"; retained/skipped "<<skipped<<"; pool 4\n";
@@ -1064,10 +1074,10 @@ struct OcrLane::Impl {
         }catch(...){std::cerr<<"Surface: discovery worker unavailable\n";}
         RoUninitialize();
     }
-    void scheduleDiscovery(HWND hwnd,TrackClock::time_point now,bool lost){
+    void scheduleDiscovery(HWND hwnd,TrackClock::time_point now,bool lost,bool localPixels){
         if(!dynamicPixels||!worker.joinable()||!currentStructure.width)return;
         const auto tick=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
-        const auto reason=activity.observe(currentStructure,tick,lost);
+        const auto reason=activity.observe(currentStructure,tick,lost,localPixels);
         if(debug)debug->change(captureEpoch,[&](DebugSnapshot& d){
             d.gpu=gpuStructure;d.settling=activity.isSettling();d.motion=activity.changedCells();d.stableMs=activity.settledFor(tick);
         });
@@ -1096,6 +1106,7 @@ struct OcrLane::Impl {
             case roots::surface::DiscoveryReason::trackLoss:++lossChecks;break;
             case roots::surface::DiscoveryReason::deadline:++deadlineChecks;break;
             case roots::surface::DiscoveryReason::recovery:++recoveryChecks;break;
+            case roots::surface::DiscoveryReason::localized:++localizedChecks;break;
             default:break;
         }
         ++discoveryQueued;workerWake.notify_one();
@@ -1276,7 +1287,7 @@ struct OcrLane::Impl {
             sawStale=false;nativeReportsValid=false;acquired=0;takeFresh(12);
             if(!frame){state="dynamic-recapture-pending";return false;}
         }
-        bool fresh=false,reprojected=false,sameFrame=false;
+        bool fresh=false,reprojected=false,sameFrame=false,localPixels=false;
         if(frame){
             staleFrames=0;
             const auto actual=frame.ContentSize();
@@ -1355,6 +1366,11 @@ struct OcrLane::Impl {
                     dynamicPixels=std::move(pixels);++dynamicHash;dynamicFingerprintValid=false;
                     currentStructure=structure;gpuStructure=true;fresh=true;sameFrame=false;
                     handled=true;
+                    uint64_t changedArea=0;
+                    for(auto const& region:regions)changedArea+=uint64_t(region.right-region.left)*(region.bottom-region.top);
+                    // Small dirty regions (including a newly drawn badge) may
+                    // not appear in the sparsely sampled structural summary.
+                    localPixels=regions.size()<=4&&changedArea*16<=uint64_t(actual.Width)*actual.Height;
                     for(auto const& patch:patches)patchBytes+=patch.bgra.size();
                     return true;
                 };
@@ -1458,7 +1474,7 @@ struct OcrLane::Impl {
         auto now=TrackClock::now();
         const auto priorMisses=misses;
         const bool changed=advanceTracks(fresh,sameFrame,now);
-        scheduleDiscovery(hwnd,now,misses>priorMisses);
+        scheduleDiscovery(hwnd,now,misses>priorMisses,localPixels);
         if(fresh||changed||reprojected||!havePresentation){
             for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
             styles(dynamicColor,output,semantic,dynamicDesktop,dynamicMasks);
@@ -1487,6 +1503,7 @@ struct OcrLane::Impl {
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
                 <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
                 <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks
+                <<"; localized checks "<<localizedChecks
                 <<"; native unchanged "<<nativeQuietFrames<<"; native partial "<<nativePartialFrames
                 <<"; native fallback "<<nativeFallbackFrames<<"; GPU unchanged "<<gpuQuietFrames<<"; GPU partial "<<gpuPartialFrames
                 <<"; full frame reads "<<fullFrameReads<<"; patch bytes "<<patchBytes<<"\n";
