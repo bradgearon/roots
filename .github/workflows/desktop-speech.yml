@@ -1,0 +1,40 @@
+name: Desktop speech checks
+on:
+  pull_request:
+    paths:
+      - 'src/Wds.Roots.Speech/**'
+      - 'src/Wds.Roots.Api/Surface/**'
+      - 'native/desktop-surface/audio/**'
+      - 'native/desktop-surface/CMakeLists.txt'
+      - 'scripts/Build-DesktopSpeech.ps1'
+      - 'build-speech.cmd'
+      - 'launch-speech.cmd'
+      - '.github/workflows/desktop-speech.yml'
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: bradgearon/the-six-stars
+          ref: d8c4492ab221ed53d73374f00b23920896108917
+          path: six-stars-source
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Compile native process capture
+        run: |
+          cmake -S native/desktop-surface -B build/desktop-surface -G "Visual Studio 17 2022" -A x64 -DROOTS_SURFACE_OCR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/desktop-surface --config Release --target roots-surface-audio
+      - name: Build actual Six Stars API integration and run model-free checks
+        run: |
+          $env:SIX_STARS_ROOT=Join-Path $PWD 'six-stars-source'
+          dotnet build src/Wds.Roots.Speech -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --no-build --project src/Wds.Roots.Speech -c Release -- --self-test
+      - name: Existing Surface regression checks
+        run: dotnet run --project tests/Roots.SurfaceChecks -c Release
