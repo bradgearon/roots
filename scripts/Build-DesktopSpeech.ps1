@@ -28,22 +28,7 @@ if($env:ROOTS_INWORLD_SKIP_BUILD -ne '1'){
     Set-Content -LiteralPath (Join-Path $build 'inworld\Release\backend.txt') -Value $env:ROOTS_INWORLD_DEVICE -Encoding Ascii
 }
 if($env:ROOTS_SPEAKER_BUILD -eq '1'){
-    $sdkNames=@('ROOTS_NEMO_CMAKE_DIR','ROOTS_SHERPA_INCLUDE','ROOTS_SHERPA_LIBRARY')
-    $custom=@($sdkNames | Where-Object {[Environment]::GetEnvironmentVariable($_)})
-    if($custom.Count -eq 0){
-        . (Join-Path $PSScriptRoot 'Ensure-SpeakerDependencies.ps1')
-        Initialize-RootsSpeakerDependencies
-    }elseif($custom.Count -ne $sdkNames.Count){
-        throw 'Set all three custom speaker SDK paths or none for automatic pinned provisioning.'
-    }
-    foreach($name in $sdkNames){
-        $value=[Environment]::GetEnvironmentVariable($name)
-        if(-not $value -or -not (Test-Path $value)){throw "Configure explicit existing SDK path: $name"}
-    }
-    & $cmake -S (Join-Path $root 'native\desktop-surface') -B $build '-DROOTS_SURFACE_SPEAKER=ON' "-DNeMoSpeech_DIR=$env:ROOTS_NEMO_CMAKE_DIR" "-DROOTS_SHERPA_INCLUDE=$env:ROOTS_SHERPA_INCLUDE" "-DROOTS_SHERPA_LIBRARY=$env:ROOTS_SHERPA_LIBRARY" "-DROOTS_SPEAKER_DLL_DIRS=$env:ROOTS_SPEAKER_DLL_DIRS"
-    if($LASTEXITCODE -ne 0){throw 'Speaker SDK configuration failed.'}
-    & $cmake --build $build --config Release --target roots-speaker-worker --parallel
-    if($LASTEXITCODE -ne 0){throw 'Native speaker worker build failed.'}
+    & (Join-Path $PSScriptRoot 'Ensure-NativeSpeaker.ps1')
 }
 & dotnet build (Join-Path $root 'src\Wds.Roots.Speech') -c Release
 if($LASTEXITCODE -ne 0){throw 'Speech managed build failed.'}
@@ -71,6 +56,6 @@ if(Test-Path -LiteralPath $profile -PathType Leaf){
 }else{Write-Warning "Elusiaa profile not found: $profile. Select a registered voice explicitly."}
 $speaker=Join-Path $build 'speaker\Release\roots-speaker-worker.exe'
 if(-not (Test-Path -LiteralPath $speaker -PathType Leaf) -and (-not $env:ROOTS_SPEAKER_WORKER -or -not (Test-Path -LiteralPath $env:ROOTS_SPEAKER_WORKER -PathType Leaf))){
-    Write-Host 'Optional speaker-discovery worker not built. Ordinary interpretation is available; --discover-voices requires ROOTS_SPEAKER_BUILD=1 and configured SDK/model paths.'
+    Write-Host 'Optional speaker worker not built. First --discover-voices launch provisions the pinned native worker automatically; build-speech.cmd --speaker prepares it in advance.'
 }
 Write-Host 'Speech build complete. Run launch-speech.cmd --help.'
