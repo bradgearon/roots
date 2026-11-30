@@ -98,7 +98,7 @@ internal static class SpeechChecks
         for(int i=0;i<SurfaceWire.AudioRate/50;i++)
             BinaryPrimitives.WriteInt16LittleEndian(quiet.AsSpan((i+1000)*2),(short)(i%2==0?1000:-1000));
         Check(SpeakerActivity.HasSignal(quiet),"Brief speech activity must wake speaker inference");
-        Check(SpeakerActivity.QuietHoldFrames==SurfaceWire.AudioRate,"Speaker quiet tail budget");
+        Check(SpeakerActivity.QuietHoldFrames==3*SurfaceWire.AudioRate,"Conversational speaker continuity budget");
         Check(SpeechSetup.SpeakerBackend()==("cuda",0),"Default speaker GPU without environment configuration");
         Check(SpeechSetup.SpeakerBackend(" "," ")==("cuda",0),"Empty overrides use automatic CUDA defaults");
         Check(SpeechSetup.SpeakerBackend("cpu")==("cpu",-1)&&SpeechSetup.SpeakerBackend(null,"-1")==("cpu",-1),
@@ -128,6 +128,7 @@ internal static class SpeechChecks
         Check(VoicePreset.Select(null,reading,null,f,f)==f,"Missing preset retains configured fallback");
         CheckNeuralTurnsAsync().GetAwaiter().GetResult();
         CheckNeuralPromotionAsync().GetAwaiter().GetResult();
+        CheckNeuralAlternationAsync().GetAwaiter().GetResult();
         Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering, output startup and local service boundary checks passed.");
     }
     private static async Task CheckNeuralTurnsAsync(){
@@ -147,6 +148,42 @@ internal static class SpeechChecks
         readings.Observe(96000,144000,33,null,pcm,false);
         Check(readings.Get(null,96000,144000)==null,"New generation never inherits old provisional result");
     }
+    private static async Task CheckNeuralAlternationAsync(){
+        int calls=0;
+        var pcm=new byte[SurfaceVoiceReadingWire.MaxBytes];
+        var shortPcm=new byte[8000]; // 250 ms exclusive speech
+        var result=new VoiceReading(VoicePresentation.Male,.99f);
+        await using var readings=new SpeakerNeuralReadings((_,_)=>{
+            Interlocked.Increment(ref calls);return Task.FromResult(result);
+        },CancellationToken.None);
+        readings.Observe(0,48000,17,"a",pcm,false);
+        Check(await readings.GetForRenderAsync("a",0,48000,CancellationToken.None)==result,"First speaker classified");
+        for(int i=0;i<3;i++){
+            long start=48000+i*60000;
+            readings.Observe(start,start+12000,18,null,shortPcm,false);
+            readings.Observe(start+12000,start+60000,17,"a",pcm,false);
+        }
+        Check(await readings.GetForRenderAsync(null,168000,180000,CancellationToken.None)==result,"Short second-speaker replies accumulate a separate reading");
+        readings.Observe(228000,240000,18,null,shortPcm,false);
+        Check(readings.Get(null,228000,240000)==result,"Returning unbound channel reuses provisional class");
+        readings.Observe(240000,252000,18,"b",shortPcm,false);
+        Check(readings.Get("b",240000,252000)==result,"Second track inherits its channel reading on confirmation");
+        Check(readings.Get(null,228000,252000)==result,"Known class survives brief interjections");
+        Check(calls==2,"Exactly one reading per alternating channel");
+        readings.Observe(252000,264000,18,"c",shortPcm,true);
+        Check(readings.Get("c",252000,264000)==null,"Recycled channel cannot borrow old class after track change");
+        readings.Observe(264000,276000,34,null,shortPcm,false);
+        Check(readings.Get(null,264000,276000)==null,"Unbound new generation cannot inherit channel class");
+        readings.Observe(276000,288000,34,"b",shortPcm,false);
+        Check(readings.Get("b",276000,288000)==result,"Second confirmed track keeps class across generations");
+        readings.Observe(288000,300000,33,"a",shortPcm,false);
+        Check(readings.Get(null,276000,300000)==result,"Mixed identities with matching classes use common provisional preset");
+        var p=new SpeakerProfile("p",[1f,0f]);
+        var q=new SpeakerProfile("q",[0f,-1f]);
+        var usable=SpeakerProfileIndex.Decide([.65f,(float)Math.Sqrt(1-.65*.65)],[p,q],null,0);
+        Check(usable.Id=="p"&&usable.Collect&&!usable.Learn,"Moderate returning match can collect but not alter embedding");
+    }
+
     private static async Task CheckNeuralPromotionAsync(){
         var answer=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);
         var pcm=new byte[SurfaceVoiceReadingWire.MaxBytes];

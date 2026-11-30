@@ -4,16 +4,16 @@ using Wds.Roots.Api.Surface;
 
 namespace Wds.Roots.Speech;
 
-// Ephemeral presentation evidence, not gender identity. Use the same
-// generation/channel and two-second backfill horizon as SpeakerTimeline,
-// but only promote on a confirmed (not disputed) CAM++ association.
+// Keep an ephemeral, independent acoustic-presentation lane per exclusive
+// diarizer channel within a generation. Alternating short replies must not
+// discard another channel's PCM or reading. This is not identity recognition.
 internal sealed class SpeakerNeuralReadings : IAsyncDisposable
 {
-    private sealed class Turn(long channel,long first,long end,string? track,bool associable){
-        public readonly long Channel=channel,First=first;
-        public readonly bool Associable=associable;
-        public long End=end;
+    private sealed class Lane(long channel,long end,string? track){
+        public readonly long Channel=channel;
+        public long Last=end;
         public string? Track=track;
+        public bool Confirmed;
         public byte[]? Sample;
         public int Used;
         public Task? Work;
@@ -21,94 +21,96 @@ internal sealed class SpeakerNeuralReadings : IAsyncDisposable
         public VoiceReading? Reading;
         public bool Pending=>Work is { IsCompleted:false };
     }
+    private sealed record Turn(long First,long End,Lane Lane);
     private readonly Func<byte[],CancellationToken,Task<VoiceReading>> request;
     private readonly CancellationTokenSource stop;
     private readonly object gate=new();
     private readonly List<Turn> turns=[];
+    private readonly Dictionary<long,Lane> lanes=[];
     private readonly Dictionary<string,VoiceReading> profiles=new(StringComparer.Ordinal);
     private readonly List<Task> jobs=[];
-    private Turn? current;
     private long unavailableUntil;
     private const long Rate=SurfaceWire.AudioRate;
+    private const long LaneHorizon=8*Rate;
     internal const int RenderGraceMs=500;
     public SpeakerNeuralReadings(Func<byte[],CancellationToken,Task<VoiceReading>> request,CancellationToken ct){
         this.request=request;stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
     }
-    private static void ClearSample(Turn? t){
-        if(t?.Sample!=null){Array.Clear(t.Sample);t.Sample=null;t.Used=0;}
+    private static void ClearSample(Lane lane){
+        if(lane.Sample!=null){Array.Clear(lane.Sample);lane.Sample=null;lane.Used=0;}
     }
     private static string Label(string? track)=>track==null?"unbound":track[..Math.Min(8,track.Length)];
-    private void Promote(Turn turn){
-        if(!turn.Associable||turn.Track==null||turn.Reading is not { } reading||profiles.Count>=64)return;
-        // A first usable reading is sticky for the confirmed track; no
-        // repeated inference or preset flip on the next short utterance.
-        if(profiles.TryAdd(turn.Track,reading))
-            Console.WriteLine($"Voice neural reading: track {Label(turn.Track)} cached {reading.Presentation}-class ({reading.Score:0.00}).");
+    private void Promote(Lane lane){
+        if(!lane.Confirmed||lane.Track==null||lane.Reading is not { } reading||profiles.Count>=64)return;
+        if(profiles.TryAdd(lane.Track,reading))
+            Console.WriteLine($"Voice neural reading: track {Label(lane.Track)} cached {reading.Presentation}-class ({reading.Score:0.00}).");
     }
+    private VoiceReading? Known(Lane lane)=>
+        lane.Track!=null&&profiles.TryGetValue(lane.Track,out var cached)?cached:lane.Reading;
+
     public void Observe(long first,long end,long channel,string? confirmedTrack,byte[] pcm,bool voiceReady,
-        bool associable=true){
+        bool associable=true,string? assumedTrack=null){
         lock(gate){
             if(stop.IsCancellationRequested||end<=first)return;
-            if(channel==0){ClearSample(current);current=null;return;}
-            if(current==null||current.Channel!=channel||first<current.End||
-                first-current.End>Rate/10||current.Associable!=associable||
-                (current.Track!=null&&current.Track!=confirmedTrack)){
-                ClearSample(current);
-                current=new Turn(channel,first,end,confirmedTrack,associable);turns.Add(current);
-            }else{current.End=end;current.Track??=confirmedTrack;}
-            var turn=current;
-            turns.RemoveAll(x=>x.End<end-60*Rate);
-            while(turns.Count>128)turns.RemoveAt(0);
+            turns.RemoveAll(t=>t.End<end-60*Rate);
             jobs.RemoveAll(t=>t.IsCompleted);
-            if(confirmedTrack!=null&&associable){
-                // Confirmation may arrive after the reading, or while the
-                // promise is outstanding. Link only recent exclusive turns
-                // on this channel in this generation. Never traverse a
-                // conflicting channel, disputed match or known identity.
-                for(int i=turns.Count-1;i>=0;i--){
-                    var prior=turns[i];
-                    if(prior.End<first-2*Rate||prior.Channel!=channel||!prior.Associable||
-                        (prior.Track!=null&&prior.Track!=confirmedTrack))break;
-                    prior.Track=confirmedTrack;
-                    Promote(prior);
-                }
+            if(channel==0)return; // overlap supplies no exclusive sample
+            foreach(var pair in lanes.Where(p=>p.Key/16!=channel/16||first-p.Value.Last>LaneHorizon).ToArray()){
+                ClearSample(pair.Value);lanes.Remove(pair.Key);
             }
-            bool trackPending=confirmedTrack!=null&&turns.Any(t=>t!=turn&&t.Track==confirmedTrack&&t.Pending);
-            if(voiceReady||(confirmedTrack!=null&&profiles.ContainsKey(confirmedTrack))||trackPending||
-                turn.Reading!=null||turn.Pending||Environment.TickCount64<Math.Max(turn.RetryAfter,unavailableUntil)){
-                ClearSample(turn);return;
+            string? track=confirmedTrack??assumedTrack;
+            if(!lanes.TryGetValue(channel,out var lane)||first<lane.Last||
+                (track!=null&&lane.Track!=null&&lane.Track!=track)){
+                if(lane!=null)ClearSample(lane);
+                lane=new Lane(channel,end,track);lanes[channel]=lane;
             }
-            if(turn.Sample==null){turn.Sample=new byte[SurfaceVoiceReadingWire.MaxBytes];turn.Used=0;}
-            int count=Math.Min(pcm.Length,turn.Sample.Length-turn.Used)&~1;
-            if(count>0){Buffer.BlockCopy(pcm,0,turn.Sample,turn.Used,count);turn.Used+=count;}
-            if(turn.Used<SurfaceVoiceReadingWire.MinBytes)return;
-            // Do not keep a stale full sample around when the lane is busy.
-            if(jobs.Count>=4){ClearSample(turn);return;}
-            var sample=turn.Sample.AsSpan(0,turn.Used).ToArray();
-            ClearSample(turn);
-            turn.Work=Task.Run(()=>ResolveAsync(turn,sample));
-            jobs.Add(turn.Work);
+            lane.Last=end;
+            lane.Track??=track;
+            // Weak associations permit playback, not promotion to the
+            // confirmed track cache. A new distinct track retires this lane.
+            if(confirmedTrack!=null&&associable)lane.Confirmed=true;
+            else if(!associable)lane.Confirmed=false;
+            Promote(lane);
+            if(turns.Count>0&&ReferenceEquals(turns[^1].Lane,lane)&&turns[^1].End==first)
+                turns[^1]=turns[^1] with{End=end};
+            else turns.Add(new(first,end,lane));
+            while(turns.Count>512)turns.RemoveAt(0);
+            bool trackPending=lane.Track!=null&&turns.Any(t=>!ReferenceEquals(t.Lane,lane)&&
+                t.Lane.Track==lane.Track&&t.Lane.Confirmed&&t.Lane.Pending);
+            if(voiceReady||Known(lane)!=null||trackPending||lane.Pending||
+                Environment.TickCount64<Math.Max(lane.RetryAfter,unavailableUntil)){
+                ClearSample(lane);return;
+            }
+            // Accumulate exclusively labeled speech over short replies on
+            // this lane; never combine PCM from two different channels.
+            lane.Sample??=new byte[SurfaceVoiceReadingWire.MaxBytes];
+            int count=Math.Min(pcm.Length,lane.Sample.Length-lane.Used)&~1;
+            if(count>0){Buffer.BlockCopy(pcm,0,lane.Sample,lane.Used,count);lane.Used+=count;}
+            if(lane.Used<SurfaceVoiceReadingWire.MinBytes)return;
+            if(jobs.Count>=4){ClearSample(lane);return;}
+            var sample=lane.Sample.AsSpan(0,lane.Used).ToArray();
+            ClearSample(lane);
+            lane.Work=Task.Run(()=>ResolveAsync(lane,sample));
+            jobs.Add(lane.Work);
         }
     }
-    private async Task ResolveAsync(Turn turn,byte[] pcm){
+    private async Task ResolveAsync(Lane lane,byte[] pcm){
         var clock=Stopwatch.StartNew();
         try{
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            // Allow a cold CUDA session to finish without dropping its first
-            // useful reading. Rendering has its own much shorter grace.
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var reading=await request(pcm,timeout.Token);
             lock(gate){
-                if(stop.IsCancellationRequested||!turns.Contains(turn))return;
+                if(stop.IsCancellationRequested||!turns.Any(t=>ReferenceEquals(t.Lane,lane)))return;
                 if(reading.Presentation==VoicePresentation.Unavailable){
                     unavailableUntil=Environment.TickCount64+3000;return;
                 }
                 if(reading.Presentation is not (VoicePresentation.Male or VoicePresentation.Female)){
-                    turn.RetryAfter=Environment.TickCount64+750;return;
+                    lane.RetryAfter=Environment.TickCount64+750;return;
                 }
-                turn.Reading=reading;
-                Console.WriteLine($"Voice neural reading: {reading.Presentation}-class, score {reading.Score:0.00}; channel {turn.Channel}, track {Label(turn.Track)}, {clock.ElapsedMilliseconds} ms.");
-                Promote(turn);
+                lane.Reading=reading;
+                Console.WriteLine($"Voice neural reading: {reading.Presentation}-class, score {reading.Score:0.00}; channel {lane.Channel}, track {Label(lane.Track)}, {clock.ElapsedMilliseconds} ms.");
+                Promote(lane);
             }
         }catch(OperationCanceledException) when(stop.IsCancellationRequested){}
         catch(Exception ex){
@@ -117,29 +119,36 @@ internal sealed class SpeakerNeuralReadings : IAsyncDisposable
         }finally{Array.Clear(pcm);}
     }
 
-    // Caller holds gate. Reject contradictory or mixed-channel evidence
-    // before using a cached reading; otherwise use the same confirmed
-    // track across multiple turns or a single provisional channel.
+    // Select only evidence that overlaps the requested phrase, or a cached
+    // confirmed track. Mixed identities may use a common presentation
+    // class when all material channels agree, never a guessed forged voice.
     private (VoiceReading? Reading,Task[] Pending) Lookup(string? track,long first,long end){
-        if(end<=first)return (null,[]);
-        long minimum=Math.Min(Rate*12/100,Math.Max(1,(end-first)/4));
-        var matching=turns.Where(x=>Math.Min(end,x.End)-Math.Max(first,x.First)>=minimum).ToArray();
-        if(track==null){
-            if(matching.Select(x=>x.Channel).Distinct().Count()>1||
-                matching.Where(x=>x.Track!=null).Select(x=>x.Track).Distinct().Count()>1)return(null,[]);
-        }else{
-            if(matching.Any(x=>x.Track!=null&&x.Track!=track))return(null,[]);
-            var knownChannels=matching.Where(x=>x.Track==track).Select(x=>x.Channel).ToHashSet();
-            var unresolved=matching.Where(x=>x.Track==null).Select(x=>x.Channel).Distinct().ToArray();
-            if((knownChannels.Count>0&&unresolved.Any(c=>!knownChannels.Contains(c)))||
-                (knownChannels.Count==0&&unresolved.Length>1))return(null,[]);
-            if(profiles.TryGetValue(track,out var known))return(known,[]);
+        if(end<=first)return(null,[]);
+        long minimum=Math.Min(Rate/10,Math.Max(1,(end-first)/5));
+        var matching=turns.Select(t=>(t.Lane,Frames:Math.Min(end,t.End)-Math.Max(first,t.First)))
+            .Where(t=>t.Frames>0).GroupBy(t=>t.Lane)
+            .Select(g=>(Lane:g.Key,Frames:g.Sum(t=>t.Frames)))
+            .Where(t=>t.Frames>=minimum).OrderByDescending(t=>t.Frames).ToArray();
+        bool conflicting=track!=null&&matching.Any(t=>t.Lane.Track!=null&&t.Lane.Track!=track);
+        if(track!=null&&!conflicting&&profiles.TryGetValue(track,out var known)&&
+            (matching.Length<=1||matching.Any(t=>t.Lane.Track==track)))return(known,[]);
+        if(matching.Length==0){
+            if(track==null)return(null,[]);
+            return(null,turns.Where(t=>t.Lane.Track==track&&t.Lane.Confirmed&&t.Lane.Pending)
+                .Select(t=>t.Lane.Work!).Distinct().ToArray());
         }
-        var readings=matching.Where(x=>x.Reading.HasValue).Select(x=>x.Reading!.Value).ToArray();
-        if(readings.Select(x=>x.Presentation).Distinct().Count()>1)return(null,[]);
-        if(readings.Length>0)return(readings.OrderByDescending(x=>x.Score).First(),[]);
-        var pending=matching.Where(x=>x.Pending).Select(x=>x.Work!);
-        if(track!=null)pending=pending.Concat(turns.Where(x=>x.Track==track&&x.Pending).Select(x=>x.Work!));
+        if(conflicting&&matching.All(t=>t.Lane.Track!=null&&t.Lane.Track!=track))return(null,[]);
+        var candidates=matching.Select(t=>(t.Lane,t.Frames,Reading:Known(t.Lane))).ToArray();
+        var classified=candidates.Where(t=>t.Reading.HasValue).ToArray();
+        var pending=candidates.Where(t=>t.Lane.Pending).Select(t=>t.Lane.Work!).ToList();
+        if(track!=null)pending.AddRange(turns.Where(t=>t.Lane.Track==track&&t.Lane.Confirmed&&t.Lane.Pending).Select(t=>t.Lane.Work!));
+        if(classified.Length==0)return(null,pending.Distinct().ToArray());
+        if(classified.Select(t=>t.Reading!.Value.Presentation).Distinct().Count()>1)return(null,[]);
+        bool unanimous=classified.Length==candidates.Length;
+        bool dominant=!conflicting&&candidates[0].Reading.HasValue&&
+            candidates[0].Frames>=3*candidates.Skip(1).Sum(t=>t.Frames);
+        if(unanimous||dominant)
+            return(classified.Select(t=>t.Reading!.Value).OrderByDescending(x=>x.Score).First(),[]);
         return(null,pending.Distinct().ToArray());
     }
     public VoiceReading? Get(string? track,long first,long end){
@@ -158,9 +167,9 @@ internal sealed class SpeakerNeuralReadings : IAsyncDisposable
     }
     public async ValueTask DisposeAsync(){
         stop.Cancel();Task[] pending;
-        lock(gate){pending=jobs.ToArray();foreach(var t in turns)ClearSample(t);}
+        lock(gate){pending=jobs.ToArray();foreach(var lane in lanes.Values)ClearSample(lane);}
         try{await Task.WhenAll(pending);}catch{}
-        lock(gate){turns.Clear();profiles.Clear();current=null;}
+        lock(gate){turns.Clear();lanes.Clear();profiles.Clear();}
         stop.Dispose();
     }
 }

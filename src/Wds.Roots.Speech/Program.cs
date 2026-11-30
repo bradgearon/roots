@@ -519,7 +519,7 @@ namespace Wds.Roots.Speech
                         speakerTimeline.Add(regionFirst,regionEnd,track,channel);
                         bool confirmed=tracks.IsConfirmed(region.Slot,track);
                         neural?.Observe(regionFirst,regionEnd,channel,confirmed?track:null,
-                            region.Pcm,confirmed&&tracks.GetReady(track)!=null,track==null||confirmed);
+                            region.Pcm,confirmed&&tracks.GetReady(track)!=null,track==null||confirmed,track);
                         if(region.Slot!=assumedSlot||track!=assumedTrack){
                             assumedSlot=region.Slot;assumedTrack=track;
                             if(options.TraceSpeech)Console.WriteLine($"Speaker turn: channel {assumedSlot}; track {TrackLabel(track)}; {(track==null?"unconfirmed":"matched")}; acoustic changes {region.DirtyFrames}.");

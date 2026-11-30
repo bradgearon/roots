@@ -44,7 +44,7 @@ The live speech branch is included in this feature branch. The speech worker
 now has an optional native 48 kHz PCM16 → anti-aliased 16 kHz lane, continuous
 10 ms NeMo speaker probabilities, acoustic energy and eight-band Goertzel
 spectral-flux hints, 100 ms speaker-transition hysteresis, overlap/uncertainty
-handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after one second of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
+handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after three seconds of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
 Nemotron supplies the assumed active speaker channel. The native worker
 releases live evidence at least every one second of an active region.
 A small amplitude-normalized spectral texture per channel provides a
@@ -156,7 +156,7 @@ Only user-authorized application speech should enter the pipeline.
 
 Ordinary Inworld isolation and Whisper recognition remain independent of
 speaker discovery. The optional native lane consumes isolated audio in 250 ms
-batches on a bounded eight-second queue, at below-normal process priority. After one second of low-energy isolated PCM the neural stream finishes its pending tail and parks with both model weights resident; subsequent quiet batches do not invoke either model. On activity, the worker resets its streaming context, rechecks speaker assignments and uses one prior batch for pre-roll. This does not gate ordinary ASR or translation.
+batches on a bounded eight-second queue, at below-normal process priority. After three seconds of low-energy isolated PCM the neural stream finishes its pending tail and parks with both model weights resident; subsequent quiet batches do not invoke either model. On activity, the worker resets its streaming context, rechecks speaker assignments and uses one prior batch for pre-roll. This does not gate ordinary ASR or translation.
 If it falls behind, stale samples are discarded, the native stream and
 anonymous channel assignments reset, and processing resumes at the next
 retained interval. Only timestamp-correlated, sufficiently covered,
@@ -295,3 +295,26 @@ Never change a phrase already being synthesized. The class does not alter
 the speaker identity, embeddings, synthetic Forge registration or durable
 speaker catalogs. Live model graph compatibility, short-window multilingual
 quality, GPU occupancy and first-phrase latency require Windows/CUDA tests.
+
+
+### Short alternating speakers
+
+Retain a bounded, ephemeral provisional classification lane per exclusive
+diarizer channel/generation. Keep up to one second of that channel's clean
+PCM across brief interjections; other channels and overlap never enter its
+sample. Retain the result across short replies on the same channel even
+before CAM++ supplies a profile. Retire unbound channel lanes after an
+eight-second source-time absence or a generation/track change. Historical
+turn metadata continues to resolve already queued dialogue; a confirmed
+track can reuse its own class after a generation reset. A distinct track
+assignment starts a fresh lane. If multiple material channels have the
+same known class, use that shared provisional preset, not a guessed
+generated speaker. Unresolved or conflicting classes still fall back.
+
+Keep the diarizer alive for three seconds of quiet (instead of one) so
+normal conversational pauses do not repeatedly clear its per-channel
+embedding buffers. A usable returning embedding match (cosine >=0.60 and
+margin >=0.05) can accumulate exclusive synthetic-enrollment PCM without
+learning the profile; strong learning thresholds stay at 0.72/0.08.
+Weak or contradictory matches still cannot collect. These are initial
+heuristics that require multilingual short-turn and false-match tests.
