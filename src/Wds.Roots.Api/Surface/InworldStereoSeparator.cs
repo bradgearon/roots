@@ -7,6 +7,7 @@ namespace Wds.Roots.Api.Surface;
 // Adapter for the native C++ audio.cpp/Inworld worker. One owned warm
 // streaming model per capture epoch. The RVI1 PCM protocol is unchanged.
 public sealed record SurfaceSeparatedPacket(SurfaceAudioPacket Background, byte[] VoiceMonoPcm);
+public sealed class InworldStreamException(string message,Exception? inner=null):IOException(message,inner){}
 
 public sealed class InworldStereoSeparator : IAsyncDisposable
 {
@@ -78,7 +79,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
            original.Element!=0||original.Ordinal!=written||original.Frames is 0 or >SurfaceWire.MaxAudioFrames||
            original.Pcm.Length!=(int)original.Frames*4||written>uint.MaxValue-original.Frames||
            (long)written+original.Frames-read>MaxPending)
-            throw new InvalidDataException("Invalid or backed-up Inworld source.");
+            throw new InworldStreamException("invalid or backed-up separator input");
         try{
             byte[] request=new byte[4+(int)original.Frames*4];
             BinaryPrimitives.WriteUInt32LittleEndian(request,original.Frames);
@@ -98,7 +99,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             ulong first=BinaryPrimitives.ReadUInt64LittleEndian(header);
             uint count=BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8));
             if(first!=read||count>written-read||count>MaxPending)
-                throw new InvalidDataException("Inworld emitted unaligned PCM.");
+                throw new InworldStreamException($"unaligned native Inworld PCM (first {first}, expected {read}, count {count}, submitted {written})");
             var pairs=new byte[(int)count*8];await output.ReadExactlyAsync(pairs,token);
             var result=new List<SurfaceSeparatedPacket>();
             uint consumed=0;
@@ -113,7 +114,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
                     int pos=(int)((read+consumed+i)%MaxPending)*2;
                     if(!float.IsFinite(voice)||!float.IsFinite(residual)||
                        Math.Abs(voice+residual-(pending[pos]+pending[pos+1])/65536f)>0.001f)
-                        throw new InvalidDataException("Invalid separator estimate.");
+                        throw new InworldStreamException("nonfinite or unaligned native Inworld estimate");
                     float estimate=voice*32768f;
                     BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan((int)i*2),Saturate(estimate));
                     BinaryPrimitives.WriteInt16LittleEndian(stereo.AsSpan((int)i*4),Saturate(pending[pos]-estimate));
@@ -123,6 +124,13 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
                 consumed+=frames;
             }
             read+=count;return result;
+        }catch(OperationCanceledException ex) when(!ct.IsCancellationRequested){
+            failed=true;throw new InworldStreamException("native Inworld did not return PCM within 2 seconds",ex);
+        }catch(IOException ex) when(ex is not InworldStreamException){
+            failed=true;
+            try{await process.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromMilliseconds(250),ct);}catch(TimeoutException){}catch(OperationCanceledException){}
+            string state=process.HasExited?"native exit "+process.ExitCode:"native process still running";
+            throw new InworldStreamException($"native Inworld pipe failed ({state}, submitted {written}, emitted {read} frames)",ex);
         }catch{failed=true;throw;}
     }
     public async ValueTask DisposeAsync(){
