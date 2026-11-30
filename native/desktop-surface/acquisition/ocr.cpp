@@ -4,8 +4,7 @@
 #include "ocr_pixels.h"
 #include "ocr_quality.h"
 #include "element_tracking.h"
-#include "screen_activity.h"
-#include "texture_activity.h"
+#include "regional_discovery.h"
 #include "texture_change_map.h"
 #include "wgc_dirty_regions.h"
 #include <atomic>
@@ -176,19 +175,21 @@ void styles(SoftwareBitmap const& image,std::vector<SurfaceText>& optical,
 // Build the detector input only when discovery is queued. This is a
 // reduced BGR copy of the already redacted source texture; OCR keeps
 // its native-resolution luminance snapshot.
-roots::surface::DetectorImage detectorImage(SoftwareBitmap const& image){
+roots::surface::DetectorImage detectorImage(SoftwareBitmap const& image,roots::surface::PixelRect box){
     roots::surface::DetectorImage out;
     auto lock=image.LockBuffer(BitmapBufferAccessMode::Read);
     auto ref=lock.CreateReference();auto bytes=ref.as<MemoryBytes>();
     uint8_t* data=nullptr;uint32_t capacity=0;check_hresult(bytes->GetBuffer(&data,&capacity));
     const auto p=lock.GetPlaneDescription(0);
-    int w=image.PixelWidth(),h=image.PixelHeight();
-    if(!data||w<=0||h<=0||p.StartIndex<0||p.Stride<w*4||
-        uint64_t(p.StartIndex)+uint64_t(p.Stride)*(h-1)+uint64_t(w)*4>capacity)return out;
+    const int fullW=image.PixelWidth(),fullH=image.PixelHeight();
+    if(!data||fullW<=0||fullH<=0||p.StartIndex<0||p.Stride<fullW*4||
+        uint64_t(p.StartIndex)+uint64_t(p.Stride)*(fullH-1)+uint64_t(fullW)*4>capacity||
+        !roots::surface::containsRegion({0,0,fullW,fullH},box))return out;
+    const int w=box.right-box.left,h=box.bottom-box.top;
     const double scale=std::min(1.0,1280.0/std::max(w,h));
     auto multiple=[&](int n){return std::max(32,int(std::round(n*scale/32.0))*32);};
     out.sourceWidth=w;out.sourceHeight=h;out.width=multiple(w);out.height=multiple(h);
-    out.bgr.resize(size_t(out.width)*out.height*3);data+=p.StartIndex;
+    out.bgr.resize(size_t(out.width)*out.height*3);data+=p.StartIndex+size_t(box.top)*p.Stride+size_t(box.left)*4;
     for(int y=0;y<out.height;++y){
         double sy=std::clamp((y+.5)*h/out.height-.5,0.0,double(h-1));
         int y0=int(sy),y1=std::min(h-1,y0+1);double fy=sy-y0;
@@ -439,8 +440,12 @@ struct RecognitionEngine {
 
     struct Outcome {bool any=false,complete=false;const char* state="ocr-engine-failed";};
     Outcome scan(HWND hwnd,const Pixels& pixels,std::vector<SurfaceText>& output,
-                 std::vector<RECT> const& frameMasks,bool detail){
+                 std::vector<RECT> const& frameMasks,bool detail,std::optional<RECT> scope={}){
         filtered=recovered=0;
+        const RECT bounds=scope.value_or(RECT{0,0,pixels.width,pixels.height});
+        if(bounds.left<0||bounds.top<0||bounds.right>pixels.width||bounds.bottom>pixels.height||IsRectEmpty(&bounds))
+            return {false,false,"invalid-ocr-region"};
+        const int scopeW=bounds.right-bounds.left,scopeH=bounds.bottom-bounds.top;
         if(!available())return {false,false,"no-ocr-engine"};
         int limit=2200;
         if(engine){
@@ -452,9 +457,10 @@ struct RecognitionEngine {
         bool anyBackend=false,allTiles=true,usedPortable=false,usedWindows=false,usedCli=false;
         // Full-resolution overlapping tiles keep 4K/ultrawide windows
         // readable instead of silently rejecting them at the OCR size limit.
-        for(int y:roots::surface::tileStarts(pixels.height,limit))for(int x:roots::surface::tileStarts(pixels.width,limit)){
+        for(int ry:roots::surface::tileStarts(scopeH,limit))for(int rx:roots::surface::tileStarts(scopeW,limit)){
             if(GetForegroundWindow()!=hwnd){output.clear();return {false,false,"source-changed"};}
-            const int width=std::min(limit,pixels.width-x),height=std::min(limit,pixels.height-y);
+            const int x=bounds.left+rx,y=bounds.top+ry;
+            const int width=std::min(limit,scopeW-rx),height=std::min(limit,scopeH-ry);
             std::vector<uint8_t> tilePixels(static_cast<size_t>(width)*height);
             for(int row=0;row<height;++row)
                 std::memcpy(tilePixels.data()+static_cast<size_t>(row)*width,
@@ -481,7 +487,7 @@ struct RecognitionEngine {
             }
             if(output.size()>=512)break;
         }
-        if(anyBackend&&detail&&std::chrono::steady_clock::now()-primaryStarted<std::chrono::milliseconds(1800))
+        if(anyBackend&&detail&&!scope&&std::chrono::steady_clock::now()-primaryStarted<std::chrono::milliseconds(1800))
             recoverDetail(pixels,output,frameMasks);
         return {anyBackend,allTiles,allTiles?(usedCli?"tesseract-cli":usedPortable?(usedWindows?"mixed-ocr":"tesseract"):"windows-ocr"):"partial-ocr"};
     }
@@ -732,13 +738,16 @@ struct OcrLane::Impl {
     // latest discovery job/result cross the worker mailbox. A source epoch
     // invalidates outstanding work even when Windows reuses an HWND.
     struct Candidate {SurfaceText row;TrackingPattern pattern;};
+    struct DetectorInput {PixelRect bounds;roots::surface::DetectorImage image;};
     struct Job {
         HWND source{};uint64_t epoch{},hash{},serial{};
         std::shared_ptr<const Pixels> pixels;
         std::vector<RECT> masks;
-        roots::surface::DetectorImage image;
+        std::vector<DetectorInput> inputs;
+        roots::surface::FrameChangeMap tiles;
+        bool full=false;
         std::vector<RECT> known;
-        roots::surface::DiscoveryReason reason=roots::surface::DiscoveryReason::none;
+        roots::surface::RegionTrigger reason=roots::surface::RegionTrigger::none;
     };
     struct Discovery {uint64_t epoch{},hash{};std::vector<Candidate> candidates;};
     struct Track {
@@ -765,8 +774,8 @@ struct OcrLane::Impl {
     std::shared_ptr<roots::surface::DebugFeed> debug;
     using DebugPhase=roots::surface::DebugPhase;
     using DebugSnapshot=roots::surface::DebugSnapshot;
-    static std::wstring reasonName(roots::surface::DiscoveryReason reason){
-        auto s=roots::surface::discoveryReason(reason);return std::wstring(s,s+std::strlen(s));
+    static std::wstring reasonName(roots::surface::RegionTrigger reason){
+        auto s=roots::surface::regionTriggerName(reason);return std::wstring(s,s+std::strlen(s));
     }
     template<class F> void debugJob(Job const& job,F&& fn){
         if(debug)debug->change(job.epoch,std::forward<F>(fn));
@@ -776,15 +785,13 @@ struct OcrLane::Impl {
     RECT dynamicDesktop{};
     std::vector<RECT> dynamicMasks;
     std::vector<Track> tracks;
-    uint64_t dynamicHash=0,dynamicFingerprint=0;
-    bool dynamicFingerprintValid=false;
+    uint64_t dynamicHash=0;
     roots::surface::TextureChangeMap frameChanges;
     uint64_t nativeQuietFrames=0,nativePartialFrames=0,nativeFallbackFrames=0;
     uint64_t gpuQuietFrames=0,gpuPartialFrames=0,fullFrameReads=0,patchBytes=0;
-    roots::surface::SceneActivity activity;
-    roots::surface::ScreenStructure currentStructure{};
-    roots::surface::TextureActivity textureActivity;
-    bool gpuStructure=false;
+    roots::surface::RegionActivity activity;
+    bool hardwareChangeMap=false;
+    uint64_t regionalJobs=0,fullJobs=0,detectorInputs=0,detectorInputPixels=0;
     TrackClock::time_point lastTrackingReport{};
     uint64_t framesTracked=0,discoveryQueued=0,discoveryReceived=0,moves=0,misses=0;
     uint64_t recognizedRows=0,admittedRows=0,unmatchedRows=0,staleFrameCount=0,recaptures=0;
@@ -794,8 +801,8 @@ struct OcrLane::Impl {
     void invalidateDynamic() noexcept {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
-        dynamicHash=0;dynamicFingerprintValid=false;frameChanges.resetReference();nativeReferenceValid=false;
-        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};currentStructure={};gpuStructure=false;
+        dynamicHash=0;frameChanges.resetReference();nativeReferenceValid=false;
+        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};hardwareChangeMap=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.clear();cropQueue.clear();
         if(debug)debug->reset(captureEpoch);
     }
@@ -941,12 +948,15 @@ struct OcrLane::Impl {
                 try{
                     if(currentJob(job)){
                         if(task.full){
-                            recognition.scan(job.source,*job.pixels,rows,job.masks,false);
+                            // A regional detector failure must not turn into
+                            // unrestricted OCR of the rest of the screen.
+                            recognition.scan(job.source,*job.pixels,rows,job.masks,false,task.bounds);
                             if(!task.neural&&currentJob(job))debugJob(job,[&](DebugSnapshot& d){
                                 if(d.result>job.serial)return;
-                                d.result=job.serial;d.resultTick=GetTickCount64();d.fallback=true;d.found.clear();d.detectorMs=0;
-                                for(auto const& row:rows)d.found.push_back({row.bounds,uint64_t(d.found.size()+1)});
-                                d.total=static_cast<unsigned>(d.found.size());d.crops=d.lines=0;
+                                if(d.result!=job.serial){d.result=job.serial;d.found.clear();d.detectorMs=0;d.crops=d.lines=0;}
+                                d.resultTick=GetTickCount64();d.fallback=true;
+                                for(auto const& row:rows)if(d.found.size()<256)d.found.push_back({row.bounds,uint64_t(d.found.size()+1)});
+                                d.total=static_cast<unsigned>(d.found.size());
                             });
                         }else recognizeCrop(recognition,job,task.bounds,task.score,rows);
                         if(currentJob(job))publishCrop(job,rows);
@@ -985,38 +995,18 @@ struct OcrLane::Impl {
                     job=std::move(*pending);pending.reset();
                     debugJob(job,[&](DebugSnapshot& d){d.active=job.serial;d.queued=0;
                         d.phase=detector.available()?DebugPhase::detecting:DebugPhase::fullOcr;
-                        d.reason=reasonName(job.reason);d.backend=detector.available()?L"PP-OCRv6 Medium":L"Full OCR fallback";});
+                        d.reason=reasonName(job.reason);d.backend=detector.available()?L"PP-OCRv6 Medium":L"OCR fallback";});
                 }
                 struct Finish {Impl* self;Job const& job;bool failed=false;~Finish(){
                     self->debugJob(job,[&](DebugSnapshot& d){if(d.active==job.serial){d.active=0;d.phase=failed?DebugPhase::failed:DebugPhase::idle;}});
                 }} finish{this,job};
                 try{
                     if(!currentJob(job))continue;
-                    auto started=TrackClock::now();
-                    std::vector<roots::surface::DetectedRegion> regions;
-                    bool detected=detector.available()&&detector.detect(job.image,regions);
-                    if(!currentJob(job))continue;
-                    std::vector<roots::surface::DetectedRegion> safe;
-                    for(auto const& candidate:regions){
-                        RECT r=winRect(candidate.bounds);
-                        if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
-                    }
-                    if(detected)debugJob(job,[&](DebugSnapshot& d){
-                        d.result=job.serial;d.resultTick=GetTickCount64();d.fallback=false;d.found.clear();d.crops=d.lines=0;
-                        d.detectorMs=static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(TrackClock::now()-started).count());
-                        for(auto const& candidate:safe)d.found.push_back({winRect(candidate.bounds),uint64_t(d.found.size()+1)});
-                        d.total=static_cast<unsigned>(d.found.size());
-                    });
-                    job.image={};auto shared=std::make_shared<const Job>(job);
-                    // Precompute descriptors outside the shared queue lock.
-                    std::vector<CropTask> incoming;
-                    for(auto const& candidate:safe){RECT r=winRect(candidate.bounds);
-                        auto const& p=*shared->pixels;
-                        incoming.push_back({shared,r,candidate.score,false,true,0,
-                            roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,candidate.bounds)});
-                    }
-                    // Prefer high-evidence, quick-to-recognize text crops over
-                    // long or weak scenery candidates. Stable within a tier.
+                    // Release reduced BGR inputs from the shared OCR snapshot;
+                    // all crop workers reuse the same immutable luminance.
+                    auto inputs=std::move(job.inputs);job.inputs.clear();
+                    auto shared=std::make_shared<const Job>(job);
+                    unsigned skipped=0,queued=0,failedRegions=0;
                     auto priority=[](CropTask const& task){
                         if(task.full)return 0;
                         const int tier=task.score>=.80f?3:task.score>=.65f?2:1;
@@ -1025,88 +1015,156 @@ struct OcrLane::Impl {
                         return tier*2+int(quick);
                     };
                     auto earlier=[&](CropTask const& a,CropTask const& b){return priority(a)>priority(b);};
-                    std::stable_sort(incoming.begin(),incoming.end(),earlier);
-                    std::lock_guard lock(workerGate);
-                    if(stopping||shared->epoch!=captureEpoch)continue;
-                    auto equivalent=[&](CropTask const& old,CropTask const& now){
-                        if(old.full||old.job->epoch!=shared->epoch||RecognitionEngine::overlapFraction(old.bounds,now.bounds)<.82)return false;
-                        if(old.job->hash==shared->hash)return true;
-                        auto const& p=*shared->pixels;
-                        return roots::surface::shapeScore(old.pattern,p.data.data(),p.width,p.height,p.width,pixelRect(old.bounds))>=.85;
-                    };
-                    if(detected)cropQueue.erase(std::remove_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){
-                        return !t.full&&t.job->epoch==shared->epoch&&std::none_of(incoming.begin(),incoming.end(),[&](auto const& r){return equivalent(t,r);});
-                    }),cropQueue.end());
-                    unsigned skipped=0,queued=0;
-                    for(auto& task:incoming){
-                        RECT r=task.bounds;
-                        if(shared->reason!=roots::surface::DiscoveryReason::recovery&&
-                           std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
-                               RECT hit{};if(!IntersectRect(&hit,&r,&old))return false;
-                               auto area=[](RECT a){return double(a.right-a.left)*(a.bottom-a.top);};
-                               return area(hit)/(area(r)+area(old)-area(hit))>=.55;
-                           })){++skipped;continue;}
-                        auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);});
-                        if(waiting!=cropQueue.end()){
-                            // Refresh the queued frame but preserve its FIFO
-                            // position. Do not retain a different full image
-                            // for each detection pass during animation.
-                            task.id=waiting->id;*waiting=std::move(task);continue;
+                    for(auto& input:inputs){
+                        if(!currentJob(job))break;
+                        auto started=TrackClock::now();
+                        std::vector<roots::surface::DetectedRegion> regions;
+                        const bool detected=detector.available()&&detector.detect(input.image,regions);
+                        input.image={};
+                        if(!currentJob(job))break;
+                        const RECT scope=winRect(input.bounds);
+                        std::vector<roots::surface::DetectedRegion> safe;
+                        for(auto candidate:regions){
+                            // The model returns crop-local physical pixels.
+                            // Validate before converting to retained source space.
+                            if(!roots::surface::containsRegion({0,0,input.bounds.right-input.bounds.left,
+                                input.bounds.bottom-input.bounds.top},candidate.bounds))continue;
+                            candidate.bounds.left+=input.bounds.left;candidate.bounds.right+=input.bounds.left;
+                            candidate.bounds.top+=input.bounds.top;candidate.bounds.bottom+=input.bounds.top;
+                            RECT r=winRect(candidate.bounds);
+                            if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
                         }
-                        if(std::any_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return equivalent(t,task);})){++skipped;continue;}
-                        if(cropQueue.size()>=256)break;
-                        task.id=++cropSerial;cropQueue.push_back(std::move(task));++queued;
+                        if(detected)debugJob(job,[&](DebugSnapshot& d){
+                            if(d.result!=job.serial){
+                                d.result=job.serial;d.fallback=false;d.found.clear();d.crops=d.lines=0;d.detectorMs=0;
+                            }
+                            d.resultTick=GetTickCount64();
+                            d.detectorMs+=static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(TrackClock::now()-started).count());
+                            for(auto const& candidate:safe)if(d.found.size()<256)
+                                d.found.push_back({winRect(candidate.bounds),uint64_t(d.found.size()+1)});
+                            d.total=static_cast<unsigned>(d.found.size());
+                        });
+                        else ++failedRegions;
+                        // Publish the OCR tasks for each finished detector ROI
+                        // immediately, while the next ROI is still inferring.
+                        std::vector<CropTask> incoming;
+                        for(auto const& candidate:safe){RECT r=winRect(candidate.bounds);
+                            auto const& p=*shared->pixels;
+                            incoming.push_back({shared,r,candidate.score,false,true,0,
+                                roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,candidate.bounds)});
+                        }
+                        std::stable_sort(incoming.begin(),incoming.end(),earlier);
+                        {
+                            std::lock_guard lock(workerGate);
+                            if(stopping||shared->epoch!=captureEpoch)break;
+                            auto equivalent=[&](CropTask const& old,CropTask const& next){
+                                if(old.full||old.job->epoch!=shared->epoch||RecognitionEngine::overlapFraction(old.bounds,next.bounds)<.82)return false;
+                                if(old.job->hash==shared->hash)return true;
+                                auto const& p=*shared->pixels;
+                                return roots::surface::shapeScore(old.pattern,p.data.data(),p.width,p.height,p.width,pixelRect(old.bounds))>=.85;
+                            };
+                            // Only a region actually searched by this model
+                            // pass may invalidate an older pending crop. Never
+                            // delete work from a different part of the window.
+                            if(detected)cropQueue.erase(std::remove_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){
+                                return !t.full&&t.job->epoch==shared->epoch&&t.job->serial<shared->serial&&
+                                    roots::surface::containsRegion(input.bounds,pixelRect(t.bounds))&&
+                                    std::none_of(incoming.begin(),incoming.end(),[&](auto const& r){return equivalent(t,r);});
+                            }),cropQueue.end());
+                            for(auto& task:incoming){RECT r=task.bounds;
+                                if(shared->reason!=roots::surface::RegionTrigger::recovery&&
+                                   std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
+                                       RECT hit{};if(!IntersectRect(&hit,&r,&old))return false;
+                                       auto area=[](RECT a){return double(a.right-a.left)*(a.bottom-a.top);};
+                                       return area(hit)/(area(r)+area(old)-area(hit))>=.55;
+                                   })){++skipped;continue;}
+                                auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);});
+                                if(waiting!=cropQueue.end()){
+                                    task.id=waiting->id;*waiting=std::move(task);continue;
+                                }
+                                if(std::any_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return equivalent(t,task);})){++skipped;continue;}
+                                if(cropQueue.size()>=256)break;
+                                task.id=++cropSerial;cropQueue.push_back(std::move(task));++queued;
+                            }
+                            // Empty successful model output is not an OCR
+                            // fallback signal. Runtime failure uses only ROI.
+                            if(!detected&&cropQueue.size()<256){
+                                auto sameScope=[&](auto const& t){return t.full&&t.job->epoch==shared->epoch&&
+                                    EqualRect(&t.bounds,&scope)!=FALSE;};
+                                auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),sameScope);
+                                if(waiting!=cropQueue.end()){
+                                    auto id=waiting->id;*waiting={shared,scope,0.f,true,false,id};
+                                }else if(std::none_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){
+                                    return sameScope(t)&&t.job->hash==shared->hash;
+                                }))cropQueue.push_back({shared,scope,0.f,true,false,++cropSerial});
+                            }
+                            std::stable_sort(cropQueue.begin(),cropQueue.end(),earlier);
+                            cropStatsLocked(shared->epoch);cropWake.notify_all();
+                        }
                     }
-                    // A successful empty detector result is not a failure.
-                    // Recovery revisits model regions; unrestricted OCR is
-                    // reserved for an unavailable or failed neural detector.
-                    if(!detected&&cropQueue.size()<256&&
-                        std::none_of(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return t.full&&t.job->epoch==shared->epoch;})&&
-                        std::none_of(activeCrops.begin(),activeCrops.end(),[&](auto const& t){return t.full&&t.job->epoch==shared->epoch;})){
-                        cropQueue.push_back({shared,{},0.f,true,false,++cropSerial});
-                    }
-                    std::stable_sort(cropQueue.begin(),cropQueue.end(),earlier);
-                    debugJob(*shared,[&](DebugSnapshot& d){if(d.result==shared->serial)d.crops=skipped;});
-                    cropStatsLocked(shared->epoch);cropWake.notify_all();
-                    std::cerr<<"Surface: detector queued "<<queued<<"; retained/skipped "<<skipped<<"; pool 4\n";
+                    std::cerr<<"Surface: detector "<<(job.full?"full":"regional")<<" inputs "<<inputs.size()
+                        <<"; queued "<<queued<<"; retained/skipped "<<skipped<<"; failed regions "<<failedRegions<<"; pool 4\n";
                 }catch(...){finish.failed=true;std::cerr<<"Surface: discovery pass failed\n";}
             }
         }catch(...){std::cerr<<"Surface: discovery worker unavailable\n";}
         RoUninitialize();
     }
-    void scheduleDiscovery(HWND hwnd,TrackClock::time_point now,bool lost,bool localPixels){
-        if(!dynamicPixels||!worker.joinable()||!currentStructure.width)return;
+    void scheduleDiscovery(HWND hwnd,TrackClock::time_point now,roots::surface::FrameChangeMap const& dirty,
+            roots::surface::FrameChangeMap const& lost){
+        if(!dynamicPixels||!worker.joinable())return;
         const auto tick=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
-        const auto reason=activity.observe(currentStructure,tick,lost,localPixels);
+        activity.observe(dirty,lost,tick);
         if(debug)debug->change(captureEpoch,[&](DebugSnapshot& d){
-            d.gpu=gpuStructure;d.settling=activity.isSettling();d.motion=activity.changedCells();d.stableMs=activity.settledFor(tick);
+            d.gpu=hardwareChangeMap;d.settling=activity.isSettling();d.motion=activity.pendingCount();d.stableMs=activity.settledFor(tick);
         });
-        if(reason==roots::surface::DiscoveryReason::none)return;
-        // Read the already redacted capture texture only when a detection
-        // pass is due. The recognition job holds a matching immutable gray frame.
+        auto demand=activity.take(tick);
+        if(demand.reason==roots::surface::RegionTrigger::none)return;
         Job job;job.source=hwnd;job.epoch=captureEpoch;job.hash=dynamicHash;job.serial=discoveryQueued+1;
-        job.pixels=dynamicPixels;job.masks=dynamicMasks;job.reason=reason;
-        try{job.image=detectorImage(dynamicColor);}catch(...){}
+        job.pixels=dynamicPixels;job.masks=dynamicMasks;job.reason=demand.reason;
+        job.tiles=demand.tiles;job.full=demand.full;
+        // Latest-frame mailbox, with spatial union. Do not discard pending
+        // work for unrelated dirty tiles if inference is still busy.
+        {
+            std::lock_guard lock(workerGate);
+            if(stopping)return;
+            if(pending&&pending->epoch==job.epoch){
+                roots::surface::mergeDiscoveryTiles(job.tiles,pending->tiles);
+                job.full|=pending->full;
+                if(pending->reason==roots::surface::RegionTrigger::recovery||
+                   pending->reason==roots::surface::RegionTrigger::initial)job.reason=pending->reason;
+                pending.reset();
+            }
+        }
+        auto plan=roots::surface::planDiscovery(job.tiles,dynamicPixels->width,dynamicPixels->height,job.full);
+        job.full=plan.full;
+        if(plan.boxes.empty())return;
+        for(auto box:plan.boxes){
+            DetectorInput input;input.bounds=box;
+            try{input.image=detectorImage(dynamicColor,box);}catch(...){}
+            detectorInputPixels+=uint64_t(input.image.width)*input.image.height;
+            job.inputs.push_back(std::move(input));++detectorInputs;
+        }
         for(auto const& t:tracks)if(t.visible&&
             (roots::surface::translationCandidate(t.row.text,t.row.confidence,true,t.row.detectorScore)||
              (roots::surface::textEvidence(t.row.text).letters==0&&t.row.confidence>=80.f)))
             job.known.push_back(t.row.bounds);
+        const bool full=job.full;const auto reason=job.reason;
         {
             std::lock_guard lock(workerGate);
             if(stopping)return;
             if(debug)debug->change(captureEpoch,[&](DebugSnapshot& d){
-                d.queued=job.serial;d.queuedReason=reasonName(reason);d.settling=false;
+                d.queued=job.serial;d.queuedReason=reasonName(reason);d.settling=activity.isSettling();
             });
             pending=std::move(job);
         }
-        activity.markSubmitted(currentStructure,tick,reason);
+        if(full)++fullJobs;else ++regionalJobs;
         switch(reason){
-            case roots::surface::DiscoveryReason::initial:
-            case roots::surface::DiscoveryReason::settled:++settledChecks;break;
-            case roots::surface::DiscoveryReason::trackLoss:++lossChecks;break;
-            case roots::surface::DiscoveryReason::deadline:++deadlineChecks;break;
-            case roots::surface::DiscoveryReason::recovery:++recoveryChecks;break;
-            case roots::surface::DiscoveryReason::localized:++localizedChecks;break;
+            case roots::surface::RegionTrigger::initial:
+            case roots::surface::RegionTrigger::settled:++settledChecks;break;
+            case roots::surface::RegionTrigger::trackLoss:++lossChecks;break;
+            case roots::surface::RegionTrigger::deadline:++deadlineChecks;break;
+            case roots::surface::RegionTrigger::recovery:++recoveryChecks;break;
+            case roots::surface::RegionTrigger::localized:++localizedChecks;break;
             default:break;
         }
         ++discoveryQueued;workerWake.notify_one();
@@ -1129,7 +1187,7 @@ struct OcrLane::Impl {
         if(hit)return winRect(*hit);
         return {};
     }
-    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now){
+    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now,roots::surface::FrameChangeMap& lostTiles){
         bool changed=false;
         if(fresh){
             ++framesTracked;
@@ -1155,7 +1213,10 @@ struct OcrLane::Impl {
             for(size_t i=0;i<tracks.size();++i){
                 auto& t=tracks[i];
                 if(!t.visible){if(auto match=find(t.pattern,t.row.bounds,&claimed))assign(t,*match);}
-                if(wasVisible[i]!=t.visible){changed=true;if(!t.visible)++misses;}
+                if(wasVisible[i]!=t.visible){changed=true;if(!t.visible){
+                    ++misses;
+                    if(!lostTiles.includeRect(pixelRect(t.row.bounds),p.width,p.height))lostTiles=roots::surface::allDiscoveryTiles();
+                }}
             }
         }else for(auto& t:tracks)if(t.visible)t.lastVerified=now;
         tracks.erase(std::remove_if(tracks.begin(),tracks.end(),[&](auto const& t){
@@ -1287,7 +1348,8 @@ struct OcrLane::Impl {
             sawStale=false;nativeReportsValid=false;acquired=0;takeFresh(12);
             if(!frame){state="dynamic-recapture-pending";return false;}
         }
-        bool fresh=false,reprojected=false,sameFrame=false,localPixels=false;
+        bool fresh=false,reprojected=false,sameFrame=false;
+        roots::surface::FrameChangeMap dirtyForDiscovery;
         if(frame){
             staleFrames=0;
             const auto actual=frame.ContentSize();
@@ -1301,8 +1363,8 @@ struct OcrLane::Impl {
             if(IsRectEmpty(&before)||GetForegroundWindow()!=hwnd){frame.Close();invalidateDynamic();state="source-changed";return false;}
             std::vector<RECT> frameMasks;
             for(RECT mask:masks){OffsetRect(&mask,-before.left,-before.top);InflateRect(&mask,8,8);frameMasks.push_back(mask);}
-            roots::surface::ScreenStructure structure;
-            bool onGpu=false,handled=false;
+            bool handled=false,partialMutation=false;
+            std::optional<roots::surface::FrameChangeMap> exactDelta;
             const bool fullMonitor=fullyOnMonitor(before);
             // The GPU baseline contains raw source texture pixels, so use it
             // only for completely visible frames with no sensitive masks.
@@ -1338,14 +1400,11 @@ struct OcrLane::Impl {
                         std::all_of(semantic->begin(),semantic->end(),[&](auto const& row){
                             return std::any_of(lastSemantic.begin(),lastSemantic.end(),[&](auto const& old){return row==old;});
                         });
-                    fresh=!havePresentation||!semanticSame;sameFrame=true;handled=true;
+                    fresh=!havePresentation||!semanticSame;sameFrame=true;handled=true;hardwareChangeMap=true;
                 };
                 auto updateRegions=[&](std::vector<roots::surface::PixelRect> const& regions,bool metadata){
                     std::vector<roots::surface::ColorPatch> patches;
-                    // This small structural summary is only needed for
-                    // changed frames, to retain the existing discovery gate.
-                    if(!onGpu)onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);
-                    if(!onGpu||!frameChanges.readPatches(native.get(),regions,patches))return false;
+                    if(!frameChanges.readPatches(native.get(),regions,patches))return false;
                     if(metadata){
                         // Native reports do not provide opacity information.
                         // Preserve the existing grayscale conversion contract
@@ -1357,20 +1416,19 @@ struct OcrLane::Impl {
                     if(GetForegroundWindow()!=hwnd||!EqualRect(&verified,&before))return false;
                     auto pixels=dynamicPixels.use_count()==1?std::const_pointer_cast<Pixels>(dynamicPixels):
                         std::make_shared<Pixels>(*dynamicPixels);
+                    partialMutation=true;
                     applyColorPatches(dynamicColor,*pixels,patches);
                     // Partial metadata updates must not replace unreported
                     // pixels in the GPU reference, or a later exact audit
                     // could not detect missed changes.
                     nativeReferenceValid=metadata?frameChanges.commitPatches(native.get(),regions):frameChanges.commit(native.get());
                     if(!nativeReferenceValid)return false;
-                    dynamicPixels=std::move(pixels);++dynamicHash;dynamicFingerprintValid=false;
-                    currentStructure=structure;gpuStructure=true;fresh=true;sameFrame=false;
+                    dynamicPixels=std::move(pixels);++dynamicHash;
+                    hardwareChangeMap=true;fresh=true;sameFrame=false;
                     handled=true;
-                    uint64_t changedArea=0;
-                    for(auto const& region:regions)changedArea+=uint64_t(region.right-region.left)*(region.bottom-region.top);
-                    // Small dirty regions (including a newly drawn badge) may
-                    // not appear in the sparsely sampled structural summary.
-                    localPixels=regions.size()<=4&&changedArea*16<=uint64_t(actual.Width)*actual.Height;
+                    for(auto const& region:regions)
+                        if(!dirtyForDiscovery.includeRect(region,actual.Width,actual.Height))
+                            dirtyForDiscovery=roots::surface::allDiscoveryTiles();
                     for(auto const& patch:patches)patchBytes+=patch.bgra.size();
                     return true;
                 };
@@ -1389,10 +1447,10 @@ struct OcrLane::Impl {
                     bool compared=false;
                     try{compared=frameChanges.compare(native.get(),delta);}catch(...){frameChanges.resetReference();nativeReferenceValid=false;}
                     if(compared){
-                        exactCompared=true;
-                        if(delta.empty()){
+                        exactCompared=true;exactDelta=delta;
+                        if(delta.empty()&&!partialMutation){
                             reuseQuiet();++gpuQuietFrames;
-                        }else if(auto regions=delta.partial(actual.Width,actual.Height);regions&&!regions->empty()){
+                        }else if(auto regions=delta.partial(actual.Width,actual.Height);!partialMutation&&regions&&!regions->empty()){
                             try{if(updateRegions(*regions,false))++gpuPartialFrames;}
                             catch(...){frameChanges.resetReference();nativeReferenceValid=false;}
                         }
@@ -1402,9 +1460,6 @@ struct OcrLane::Impl {
             if(!handled){
                 // Unsupported adapter/format, protected masks, geometry
                 // change, large changes or any failure: original read path.
-                if(native&&!onGpu){
-                    try{onGpu=textureActivity.read(native.get(),actual.Width,actual.Height,frameMasks,structure);}catch(...){}
-                }
                 auto bitmap=SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();
                 auto gray=SoftwareBitmap::Convert(bitmap,BitmapPixelFormat::Gray8);
                 auto pixels=std::make_shared<Pixels>(gray);gray.Close();
@@ -1414,7 +1469,6 @@ struct OcrLane::Impl {
                     bitmap.Close();frame.Close();invalidateDynamic();state="geometry-changed";return false;
                 }
                 for(auto const& mask:frameMasks)pixels->fill(mask);
-                if(!onGpu)structure=roots::surface::describeScreen(pixels->data.data(),pixels->width,pixels->height,pixels->width);
                 auto color=safeColor(bitmap,before,frameMasks);bitmap.Close();
                 const RECT verified=screenBounds(hwnd);
                 if(!EqualRect(&before,&verified)||GetForegroundWindow()!=hwnd){
@@ -1426,20 +1480,23 @@ struct OcrLane::Impl {
                 }
                 nativeReferenceValid=gpuReference;
                 exactCompared=true;
-                if(gpuReference){
-                    // A GPU-confirmed changed frame gets a monotonically
-                    // increasing revision, no CPU-wide FNV pass.
-                    sameFrame=false;dynamicFingerprintValid=false;
+                // Even when the GPU partial-read budget is exceeded, retain
+                // its exact tile mask for regional discovery. With no reliable
+                // map, compare the old and new *redacted* luminance tiles.
+                if(!dynamicPixels||dynamicPixels->width!=pixels->width||dynamicPixels->height!=pixels->height||partialMutation){
+                    dirtyForDiscovery=roots::surface::allDiscoveryTiles();hardwareChangeMap=false;
+                }else if(exactDelta){
+                    dirtyForDiscovery=*exactDelta;hardwareChangeMap=true;
                 }else{
-                    frameChanges.resetReference();
-                    const auto hash=fingerprint(*pixels);
-                    sameFrame=dynamicPixels&&dynamicFingerprintValid&&hash==dynamicFingerprint;
-                    dynamicFingerprint=hash;dynamicFingerprintValid=true;
+                    dirtyForDiscovery=roots::surface::compareDiscoveryGray(dynamicPixels->data.data(),
+                        pixels->data.data(),pixels->width,pixels->height);hardwareChangeMap=false;
                 }
+                if(!gpuReference)frameChanges.resetReference();
+                sameFrame=dynamicPixels&&dirtyForDiscovery.empty();
                 if(!sameFrame)++dynamicHash;
                 if(dynamicColor)dynamicColor.Close();
                 dynamicColor=color;dynamicPixels=std::move(pixels);dynamicDesktop=before;dynamicMasks=std::move(frameMasks);
-                currentStructure=structure;gpuStructure=onGpu;fresh=true;++fullFrameReads;
+                fresh=true;++fullFrameReads;
             }
             // Every admitted frame establishes the next notice/time
             // boundary. A metadata failure is never treated as no change.
@@ -1472,9 +1529,9 @@ struct OcrLane::Impl {
             if(dx||dy){dynamicDesktop=nowBounds;reprojected=true;}
         }
         auto now=TrackClock::now();
-        const auto priorMisses=misses;
-        const bool changed=advanceTracks(fresh,sameFrame,now);
-        scheduleDiscovery(hwnd,now,misses>priorMisses,localPixels);
+        roots::surface::FrameChangeMap lostTiles;
+        const bool changed=advanceTracks(fresh,sameFrame,now,lostTiles);
+        scheduleDiscovery(hwnd,now,dirtyForDiscovery,lostTiles);
         if(fresh||changed||reprojected||!havePresentation){
             for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
             styles(dynamicColor,output,semantic,dynamicDesktop,dynamicMasks);
@@ -1501,9 +1558,11 @@ struct OcrLane::Impl {
                 <<"; discovery queued "<<discoveryQueued<<"; completed "<<discoveryReceived
                 <<"; OCR rows "<<recognizedRows<<"; admitted "<<admittedRows<<"; shape unmatched "<<unmatchedRows
                 <<"; stale frames "<<staleFrameCount<<"; recaptures "<<recaptures
-                <<"; activity "<<(gpuStructure?"GPU":"CPU")<<"; settled "<<settledChecks
+                <<"; activity "<<(hardwareChangeMap?"native/GPU":"CPU")<<"; settled "<<settledChecks
                 <<"; motion deadlines "<<deadlineChecks<<"; recovery "<<recoveryChecks<<"; urgent track loss "<<lossChecks
                 <<"; localized checks "<<localizedChecks
+                <<"; regional jobs "<<regionalJobs<<"; full jobs "<<fullJobs
+                <<"; detector inputs prepared "<<detectorInputs<<"; detector input pixels prepared "<<detectorInputPixels
                 <<"; native unchanged "<<nativeQuietFrames<<"; native partial "<<nativePartialFrames
                 <<"; native fallback "<<nativeFallbackFrames<<"; GPU unchanged "<<gpuQuietFrames<<"; GPU partial "<<gpuPartialFrames
                 <<"; full frame reads "<<fullFrameReads<<"; patch bytes "<<patchBytes<<"\n";
