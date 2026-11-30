@@ -19,6 +19,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
     private readonly short[] pending=new short[MaxPending*2];
     private uint written,read;
     private bool failed;
+    private int disposed;
     public uint LatencySamples {get;private set;}
     private InworldStereoSeparator(Process process,ulong epoch)
     {
@@ -149,6 +150,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
         }catch{failed=true;throw;}
     }
     public async ValueTask DisposeAsync(){
+        if(Interlocked.Exchange(ref disposed,1)!=0)return;
         failed=true;
         try{process.StandardInput.Close();}catch(Exception){}
         try{
