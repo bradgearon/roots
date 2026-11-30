@@ -1,0 +1,155 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Wds.Roots.Api.Surface;
+
+namespace Wds.Roots.Speech;
+
+// Local anonymous application-scoped tracks, never real-world identification.
+// Durable matching is explicitly enabled only for authorized fictional voices.
+// The model fingerprint partitions the embedding space across model revisions.
+internal sealed class SpeakerTracks : IAsyncDisposable
+{
+    internal sealed record Entry(string Id,float[] Vector);
+    private sealed class Track
+    {
+        public readonly List<byte> Sample=new(160000);
+        public long LastAttempt;
+    }
+    private readonly List<Entry> entries=[];
+    private readonly Dictionary<int,string> slots=[];
+    private readonly Dictionary<string,Track> tracks=new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string,VoicePreset> ready=new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string,Task> pending=new(StringComparer.Ordinal);
+    private readonly SurfaceVoiceForgeClient client;
+    private readonly CancellationTokenSource stop;
+    private readonly string application;
+    private readonly string? catalog;
+    private readonly FileStream? catalogLock;
+    private const int SampleBytes=5*SpeakerRegion.Rate*2;
+    private const int MaxEntries=64;
+
+    public SpeakerTracks(string applicationPath,string modelHash,bool remember,string local,
+        string token,CancellationToken ct){
+        string appHash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            Path.GetFullPath(applicationPath).ToUpperInvariant()))).ToLowerInvariant();
+        application=remember?"fictional-"+appHash:"session-"+Guid.NewGuid().ToString("N");
+        client=new SurfaceVoiceForgeClient(token);
+        stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try{
+            if(remember){
+                string dir=Path.Combine(local,"PrivateVoiceBindings",appHash,modelHash);
+                Directory.CreateDirectory(dir);
+                catalog=Path.Combine(dir,"tracks.json");
+                catalogLock=new FileStream(Path.Combine(dir,"session.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+                if(File.Exists(catalog)){
+                    if(new FileInfo(catalog).Length>2*1024*1024)throw new InvalidDataException("Speaker catalog too large.");
+                    var saved=JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(catalog))??throw new InvalidDataException();
+                    if(saved.Count>MaxEntries||saved.Select(x=>x.Id).Distinct(StringComparer.Ordinal).Count()!=saved.Count||
+                        saved.Any(x=>!Guid.TryParseExact(x.Id,"N",out _)||!Valid(x.Vector)))
+                        throw new InvalidDataException("Invalid local speaker catalog.");
+                    entries.AddRange(saved);
+                }
+            }
+        }catch{catalogLock?.Dispose();client.Dispose();stop.Dispose();throw;}
+    }
+    internal static bool Valid(float[]? v)=>v!=null&&v.Length is >0 and <=4096&&
+        v.All(float.IsFinite)&&Math.Abs(v.Sum(x=>(double)x*x)-1)<.03;
+    internal static double Similarity(float[] a,float[] b){
+        if(a.Length!=b.Length)return -1;
+        double n=0;for(int i=0;i<a.Length;i++)n+=(double)a[i]*b[i];return n;
+    }
+    // Two thresholds and a runner-up margin. Ambiguity never creates a Star
+    // or overwrites an enrolled identity. Defaults require real corpus tuning.
+    internal static string? Match(float[] vector,IEnumerable<Entry> candidates,out bool novel){
+        var ranked=candidates.Select(x=>(x.Id,Score:Similarity(x.Vector,vector))).OrderByDescending(x=>x.Score).ToArray();
+        novel=ranked.Length==0||ranked[0].Score<.45;
+        if(novel)return null;
+        if(ranked[0].Score>=.72&&(ranked.Length==1||ranked[0].Score-ranked[1].Score>=.08))return ranked[0].Id;
+        return null;
+    }
+    private void Save(){
+        if(catalog==null)return;
+        string tmp=catalog+".tmp-"+Guid.NewGuid().ToString("N");
+        try{
+            File.WriteAllText(tmp,JsonSerializer.Serialize(entries));
+            File.Move(tmp,catalog,true);
+        }finally{if(File.Exists(tmp))File.Delete(tmp);}
+    }
+
+    // Called only on the single diarization producer. PCM ownership remains
+    // with the ASR queue; copy at most five seconds for the optional Forge.
+    public string? Observe(SpeakerRegion region){
+        if(region.Slot<1)return null;
+        slots.TryGetValue(region.Slot,out string? id);
+        if(Valid(region.Embedding)){
+            if(id!=null){
+                var known=entries.First(x=>x.Id==id);
+                // If the diarizer reused a channel, stop using its old binding.
+                // Do not allow a low-confidence update to contaminate a profile.
+                if(Similarity(known.Vector,region.Embedding)<.60){
+                    slots.Remove(region.Slot);id=null;
+                }
+            }
+            if(id==null){
+                // Do not bind two simultaneously tracked channels to one ID.
+                var assigned=slots.Values.ToHashSet(StringComparer.Ordinal);
+                string? match=Match(region.Embedding,entries,out bool novel);
+                if(match!=null&&!assigned.Contains(match))id=match;
+                else if(novel&&entries.Count<MaxEntries){
+                    id=Guid.NewGuid().ToString("N");
+                    entries.Add(new(id,(float[])region.Embedding.Clone()));Save();
+                }
+                if(id!=null)slots[region.Slot]=id;
+            }
+        }
+        if(id==null)return null;
+        if(!tracks.TryGetValue(id,out var track))tracks.Add(id,track=new Track());
+        if(ready.ContainsKey(id))return id;
+        int remaining=SampleBytes-track.Sample.Count;
+        if(remaining>0)track.Sample.AddRange(region.Pcm.AsSpan(0,Math.Min(remaining,region.Pcm.Length)).ToArray());
+        // Durable bindings may already exist; resolve them without a new
+        // preview. For a newly enrolled track wait for a usable source sample.
+        bool enough=track.Sample.Count>=SampleBytes;
+        bool lookup=catalog!=null&&track.LastAttempt==0;
+        long now=Environment.TickCount64;
+        if(!pending.ContainsKey(id)&&(enough||lookup)&&(track.LastAttempt==0||now-track.LastAttempt>=2000)){
+            byte[]? pcm=enough?track.Sample.ToArray():null;
+            track.LastAttempt=now;
+            var work=ResolveAsync(id,pcm,stop.Token);
+            pending[id]=work;
+            // Do not create unbounded continuations on the capture callback.
+            _=work.ContinueWith(_=>pending.TryRemove(id,out var ignored),CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+        }
+        return id;
+    }
+    private async Task ResolveAsync(string id,byte[]? pcm,CancellationToken ct){
+        try{
+            using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromMinutes(11));var token=limit.Token;
+            var status=await client.ObserveAsync(application,id,pcm,token);
+            while(status?.State is "queued" or "working"){
+                await Task.Delay(1000,token);
+                status=await client.GetAsync(status.BindingKey,token);
+            }
+            if(status?.Ready==true&&status.Voice is { } v&&v.VoiceOnly&&
+                v.StarId.StartsWith("forged-",StringComparison.Ordinal)&&v.VoiceId==v.StarId&&
+                Path.IsPathFullyQualified(v.VoiceCloneAudioFile)&&File.Exists(v.VoiceCloneAudioFile)&&
+                !string.IsNullOrWhiteSpace(v.VoiceCloneRefText))
+                ready[id]=new(v.StarId,v.VoiceId,v.VoiceCloneAudioFile,v.VoiceCloneRefText);
+        }catch(OperationCanceledException){}
+        catch(Exception){/* fallback preset stays available; retry on a later clean region */}
+        finally{if(pcm!=null)Array.Clear(pcm);}
+    }
+    public VoicePreset? GetReady(string? id)=>id!=null&&ready.TryGetValue(id,out var v)?v:null;
+    public async ValueTask DisposeAsync(){
+        stop.Cancel();
+        try{await Task.WhenAll(pending.Values);}catch{}
+        foreach(var t in tracks.Values){for(int i=0;i<t.Sample.Count;i++)t.Sample[i]=0;t.Sample.Clear();}
+        foreach(var e in entries)Array.Clear(e.Vector);
+        client.Dispose();catalogLock?.Dispose();stop.Dispose();
+    }
+}
