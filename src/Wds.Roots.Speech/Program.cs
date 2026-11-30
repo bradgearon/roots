@@ -86,6 +86,7 @@ namespace Wds.Roots.Speech
         private readonly ExperienceCaptureControl control;
         private string policyEpoch="";
         private long completed,spoken,dropped,translationDropped;
+        private int speechDisabled;
         private string processName="";
         private NativeTree? tree;
         private Process? native;
@@ -134,7 +135,8 @@ namespace Wds.Roots.Speech
                 RequiredPath("ROOTS_INWORLD_PYTHON"),Path.Combine(options.Root,"native","desktop-surface","audio","inworld_worker.py"),
                 RequiredPath("ROOTS_INWORLD_CHECKPOINT"),Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??"cuda",
                 epoch,Token,children.Attach);
-            using var output=options.Interpret?new InterpretationOutput(epoch,stop):null;
+            using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
+            using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
             var renderer=generator==null?null:new ForgeVoiceRenderer(generator,options.Voice!);
             await using var translation=new SurfaceTranslationSocket(Path.Combine(local,"translation-token.txt"),Token);
             using var detector=new FastTextLanguageDetectionService();
@@ -154,7 +156,7 @@ namespace Wds.Roots.Speech
                 TranslateAsync(detector,translation),
                 WatchAsync()
             };
-            if(renderer!=null&&output!=null)tasks.Add(SpeakAsync(renderer,output));
+            if(renderer!=null&&output!=null)tasks.Add(SpeakAsync(renderer,output,speechStop.Token));
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
@@ -313,28 +315,48 @@ namespace Wds.Roots.Speech
                 }catch(OperationCanceledException) when(Token.IsCancellationRequested){throw;}
                 catch(Exception){Console.Error.WriteLine("Speech translation unavailable for one segment; original transcript retained.");continue;}
                 Commit(j,"translation",translated,options.Target);
-                if(options.Interpret&&!voices.Writer.TryWrite(new(j,translated)))Interlocked.Increment(ref dropped);
+                if(options.Interpret&&(Volatile.Read(ref speechDisabled)!=0||!voices.Writer.TryWrite(new(j,translated))))Interlocked.Increment(ref dropped);
             }
         }
-        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output){
-            await foreach(var job in voices.Reader.ReadAllAsync(Token)){
-                // Live latency is bounded. Keep knowledge even when rendering cannot keep up.
-                TimeSpan remaining=job.Source.End.AddSeconds(12)-DateTimeOffset.UtcNow;
-                if(remaining<=TimeSpan.Zero){Interlocked.Increment(ref dropped);continue;}
-                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(Token);
-                deadline.CancelAfter(remaining);
-                var req=new ForgeServiceRequest{
-                    Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(options.Voice!.Actor),
-                    Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
-                };
-                var timer=Stopwatch.StartNew();long frames=0,first=-1;
-                await renderer.RenderAsync(req,epoch,job.Source.Number,p=>{
-                    if(p.Kind==SurfaceWire.Pcm){if(first<0)first=timer.ElapsedMilliseconds;frames+=p.Frames;}
-                    output.Submit(p,deadline.Token);
-                },deadline.Token);
-                Interlocked.Increment(ref spoken);
-                // Aggregate performance only; no transcript, audio, voice prompt or path.
-                Console.WriteLine($"Speech render: first PCM {first} ms; output {frames*1000/SurfaceWire.AudioRate} ms; generation {timer.ElapsedMilliseconds} ms.");
+        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output,CancellationToken voiceToken){
+            var predictor=new SpeechLeadPredictor();
+            try{
+                await foreach(var job in voices.Reader.ReadAllAsync(voiceToken)){
+                    // A prediction uses measured generation speed, first PCM
+                    // latency and actual queued audio. Never infer past deadline
+                    // merely because a buffer could eventually hold the phrase.
+                    TimeSpan remaining=job.Source.End.AddSeconds(12)-DateTimeOffset.UtcNow;
+                    if(remaining.TotalMilliseconds<=predictor.EstimateStartMs(job.Text.Length,output.QueuedFrames,output.StartupFrames)){
+                        Interlocked.Increment(ref dropped);continue;
+                    }
+                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(voiceToken);
+                    deadline.CancelAfter(remaining);
+                    var req=new ForgeServiceRequest{
+                        Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(options.Voice!.Actor),
+                        Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
+                    };
+                    var timer=Stopwatch.StartNew();long frames=0,first=-1,deviceWaitMs=0;
+                    await renderer.RenderAsync(req,epoch,job.Source.Number,p=>{
+                        if(p.Kind==SurfaceWire.Pcm){if(first<0)first=timer.ElapsedMilliseconds;frames+=p.Frames;}
+                        long before=timer.ElapsedMilliseconds;
+                        output.Submit(p,deadline.Token);
+                        deviceWaitMs+=timer.ElapsedMilliseconds-before;
+                    },deadline.Token);
+                    Interlocked.Increment(ref spoken);
+                    double durationMs=frames*1000.0/SurfaceWire.AudioRate;
+                    predictor.Observe(job.Text.Length,first,durationMs,Math.Max(1,timer.ElapsedMilliseconds-deviceWaitMs));
+                    // Aggregate performance only, not captured text or audio.
+                    Console.WriteLine($"Speech render: first PCM {first} ms; output {durationMs:0} ms; generation {timer.ElapsedMilliseconds} ms; device backpressure {deviceWaitMs} ms.");
+                }
+            }catch(Exception ex) when(!Token.IsCancellationRequested){
+                Interlocked.Exchange(ref speechDisabled,1);
+                output.Disable();
+                // The renderer is not an acquisition dependency. In recording
+                // mode, keep the ASR and translation workers alive.
+                if(!options.Record)throw;
+                while(voices.Reader.TryRead(out _))Interlocked.Increment(ref dropped);
+                Console.Error.WriteLine("Speech presentation disabled ("+ex.GetType().Name+"); private transcription and translation continue.");
+                await Task.Delay(Timeout.Infinite,Token);
             }
         }
     }

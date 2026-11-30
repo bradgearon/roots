@@ -55,3 +55,27 @@ internal static class SpeechEndpoint
         return uri.AbsoluteUri.TrimEnd('/');
     }
 }
+
+
+// Conservative session-local predictor, not a claimed performance profile.
+// Seed values only until measured Qwen timings are available. All values are
+// independent of transcript content other than its character count.
+internal sealed class SpeechLeadPredictor
+{
+    private double firstMs=500,msPerCharacter=70,productionRate=1.0;
+    public double EstimateStartMs(int characters,int queuedFrames,int startupFrames){
+        double phrase=Math.Clamp(Math.Max(1,characters)*msPerCharacter,100,12000);
+        double reservoir=Math.Min(phrase,Math.Max(1,startupFrames)*1000.0/SurfaceWire.AudioRate);
+        double generation=firstMs+reservoir/Math.Clamp(productionRate,0.1,10);
+        double queued=Math.Max(0,queuedFrames)*1000.0/SurfaceWire.AudioRate;
+        return Math.Max(queued,generation)+150; // conservative device lead
+    }
+    public void Observe(int characters,double first,double audioMs,double generationMs){
+        if(characters<=0||!double.IsFinite(first)||!double.IsFinite(audioMs)||!double.IsFinite(generationMs)||
+            first<0||audioMs<=0||generationMs<=0)return;
+        firstMs=.7*firstMs+.3*Math.Clamp(first,25,10000);
+        msPerCharacter=.7*msPerCharacter+.3*Math.Clamp(audioMs/characters,10,1000);
+        double rate=audioMs/Math.Max(1,generationMs-first);
+        productionRate=.7*productionRate+.3*Math.Clamp(rate,0.1,10);
+    }
+}

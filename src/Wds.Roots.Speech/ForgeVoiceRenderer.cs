@@ -112,6 +112,9 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     private readonly ulong epoch;
     public WaveFormat WaveFormat {get;}=new(SurfaceWire.AudioRate,16,2);
     public long Underflows=>reader.Underflows;
+    public int QueuedFrames=>reader.BufferedSpeechFrames;
+    public int StartupFrames=>reader.StartupFrames;
+    private int disabled;
     public InterpretationOutput(ulong epoch,CancellationTokenSource stop){
         this.epoch=epoch;this.stop=stop;
         reader.Begin(epoch);
@@ -131,7 +134,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         return count;
     }
     public void Submit(SurfaceAudioPacket p,CancellationToken ct){
-        if(p.Epoch!=epoch)throw new InvalidDataException("Wrong output epoch.");
+        if(p.Epoch!=epoch||Volatile.Read(ref disabled)!=0)throw new InvalidDataException("Wrong output epoch or output disabled.");
         while(reader.BufferedSpeechFrames>SurfaceWire.AudioRate*3){
             int which=WaitHandle.WaitAny([consumed,ct.WaitHandle],1000);
             ct.ThrowIfCancellationRequested();
@@ -140,9 +143,13 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         ct.ThrowIfCancellationRequested();
         if(!reader.Accept(p,Environment.TickCount64))throw new IOException("Speech output order or capacity exceeded.");
     }
-    public void Dispose(){
+    public void Disable(){
+        if(Interlocked.Exchange(ref disabled,1)!=0)return;
         reader.Disconnect();
         device.PlaybackStopped-=OnStopped;
-        device.Stop();device.Dispose();consumed.Dispose();
+        try{device.Stop();}catch{}
+    }
+    public void Dispose(){
+        Disable();device.Dispose();consumed.Dispose();
     }
 }
