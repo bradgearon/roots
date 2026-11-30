@@ -9,8 +9,10 @@ internal static class SpeechChecks
         byte[] h=new byte[16];
         BinaryPrimitives.WriteUInt32LittleEndian(h,960);
         BinaryPrimitives.WriteUInt64LittleEndian(h.AsSpan(8),12345);
-        Check(SpeechPcm.Header(h)==(960u,12345ul),"Capture framing");
+        Check(SpeechPcm.Header(h)==(960u,12345ul,0u),"Capture framing");
         h[4]=1;
+        Check(SpeechPcm.Header(h)==(960u,12345ul,1u),"Capture coverage flag");
+        h[4]=2;
         try{SpeechPcm.Header(h);throw new Exception("Bad frame accepted");}catch(InvalidDataException){}
         Check(SpeechPcm.Mono([0,1,0,255]).SequenceEqual(new byte[]{0,0}),"Stereo average");
         var pcm=new Pcm24ToStereo48();
@@ -30,6 +32,13 @@ internal static class SpeechChecks
         string absent=Path.Combine(Path.GetTempPath(),"roots-speech-"+Guid.NewGuid().ToString("N"));
         try{SpeechSetup.RequireFile(absent,"test model","Configure the model.");throw new Exception("Missing setup file accepted");}
         catch(SpeechSetupException ex){Check(ex.Message.Contains("test model")&&ex.Message.Contains(absent),"Named setup diagnostic");}
-        Console.WriteLine("Speech framing, PCM, capture scope, setup and local service boundary checks passed.");
+        var queue=new AudioFrameQueue(1,"test");
+        var audio=new CaptureFrame(0,4800,DateTimeOffset.UtcNow,new byte[19200]);
+        for(int i=0;i<10;i++)queue.Add(audio);
+        Check(queue.BufferedFrames==48000,"Audio queue uses sample duration");
+        try{queue.Add(audio);throw new Exception("Audio backlog accepted");}catch(SpeechRuntimeException){}
+        Check(queue.BufferedFrames==48000,"Rejected frame does not leak budget");
+        queue.Complete();
+        Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering and local service boundary checks passed.");
     }
 }
