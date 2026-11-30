@@ -97,6 +97,9 @@ internal sealed record SpeakerProfile(string Id,float[] Vector)
     public List<float[]> Examples {get;init;}=[];
     public DateTimeOffset? FirstSeenUtc {get;set;}
     public DateTimeOffset? LastSeenUtc {get;set;}
+    // Metadata only. A stored ID does not authorize a local file or bypass
+    // the authenticated Forge registry lookup.
+    public string? ForgeVoiceId {get;set;}
 }
 internal sealed record SpeakerDecision(string? Id,bool Create,bool Learn,bool Collect,int NovelChecks,string Reason);
 internal static class SpeakerProfileIndex
@@ -131,7 +134,7 @@ internal static class SpeakerProfileIndex
                 return new(current,false,false,false,novelChecks+1,"retained known speaker; checking novel result");
             }
             bool confirmed=best.Id==current&&strong;
-            return new(current,false,confirmed,confirmed||prior>=.55,0,
+            return new(current,false,confirmed,confirmed,0,
                 confirmed?"confirmed cached profile":"retained known speaker through weak check");
         }
         if(returning)return new(best.Id,false,strong,strong,0,strong?"confirmed returning profile":"best returning profile");
