@@ -4,9 +4,8 @@ using System.Diagnostics;
 
 namespace Wds.Roots.Api.Surface;
 
-// Adapter for native/desktop-surface/audio/inworld_worker.py. This is an
-// explicitly started local worker, never an automatic download or new model
-// engine. One streaming session per routed capture epoch.
+// Adapter for the native C++ audio.cpp/Inworld worker. One owned warm
+// streaming model per capture epoch. The RVI1 PCM protocol is unchanged.
 public sealed record SurfaceSeparatedPacket(SurfaceAudioPacket Background, byte[] VoiceMonoPcm);
 
 public sealed class InworldStereoSeparator : IAsyncDisposable
@@ -29,20 +28,22 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
     private static async Task DrainAsync(StreamReader error){
         try{while(await error.ReadLineAsync()!=null){}}catch(IOException){}catch(ObjectDisposedException){}
     }
-    public static async Task<InworldStereoSeparator> OpenAsync(string python,string worker,
-        string checkpoint,string device,ulong epoch,CancellationToken ct,Action<Process>? ownChild=null)
+    public static async Task<InworldStereoSeparator> OpenAsync(string worker,string checkpoint,
+        string device,ulong epoch,CancellationToken ct,Action<Process>? ownChild=null)
     {
-        if(epoch==0||device is not ("cpu" or "cuda")||
-           new[]{python,worker,checkpoint}.Any(p=>!Path.IsPathFullyQualified(p)||!File.Exists(p))||
-           !checkpoint.EndsWith(".safetensors",StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Explicit existing local Inworld paths and device required.");
-        var start=new ProcessStartInfo(python){
+        if(epoch==0||device is not ("cpu" or "cuda" or "vulkan")||
+           new[]{worker,checkpoint}.Any(p=>!Path.IsPathFullyQualified(p)||!File.Exists(p))||
+           !worker.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)||
+           !checkpoint.EndsWith(".gguf",StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Existing native Inworld worker and realtime GGUF required.");
+        var start=new ProcessStartInfo(worker){
+            WorkingDirectory=Path.GetDirectoryName(worker)!,
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,
             RedirectStandardOutput=true,RedirectStandardError=true
         };
-        foreach(var a in new[]{"-u",worker,"--device",device,"--lookahead","2","--checkpoint",checkpoint})
-            start.ArgumentList.Add(a);
-        start.Environment["HF_HUB_OFFLINE"]="1";
+        string gpu=Environment.GetEnvironmentVariable("ROOTS_INWORLD_GPU")??"0";
+        string threads=Environment.GetEnvironmentVariable("ROOTS_INWORLD_THREADS")??"8";
+        foreach(var a in new[]{checkpoint,device,gpu,threads})start.ArgumentList.Add(a);
         var child=Process.Start(start)??throw new InvalidOperationException("Inworld worker did not start.");
         try{ownChild?.Invoke(child);}catch{try{child.Kill(entireProcessTree:true);}catch{}child.Dispose();throw;}
         var adapter=new InworldStereoSeparator(child,epoch);
