@@ -53,42 +53,19 @@ inline TextEvidence textEvidence(std::wstring_view text){
     }
     return e;
 }
-// Recognition confidence is evidence, not a language detector. Keep numbers
-// and legitimate one-character CJK labels in Experience. Never send numbers,
-// punctuation-only or likely decorative OCR fragments to translation.
+// OCR admission checks only usable geometry and an actual nonblank reading.
+// Do not infer language from character count, script, repeated glyphs or
+// punctuation ratios here. The managed FastText lane decides translation.
+// Keep a uniform floor for effectively failed OCR, not a short-label gate.
 inline bool plausibleOcr(std::wstring_view text,float confidence,int w,int h,float detectorScore=0.f){
-    auto e=textEvidence(text);
-    if(w<3||h<5||w>8192||h>(detectorScore>=.65f?1024:256)||e.letters+e.digits==0)return false;
-    if(e.symbols>e.letters+e.digits||e.longestRepeat>=7)return false;
-    if(confidence>=0){
-        const float minimum=e.cjk?(e.letters==1?55.f:42.f):
-            e.letters?(e.letters<=2?75.f:60.f):45.f;
-        if(confidence<(detectorScore>=.70f&&e.cjk>=2?std::max(28.f,minimum-12.f):minimum))return false;
-    }
-    // Very long thin rules are often recognized as rows of letters.
-    if(w>h*60&&e.letters+e.digits<5)return false;
-    return true;
+    if(w<3||h<5||w>8192||h>(detectorScore>0.f?1024:256))return false;
+    return text.find_first_not_of(L" \t\r\n\u3000")!=std::wstring_view::npos&&
+        (confidence<0||confidence>=20.f);
 }
-inline bool translationCandidate(std::wstring_view text,float confidence,bool optical,float detectorScore=0.f){
-    auto e=textEvidence(text);
-    if(!e.letters||e.symbols>e.letters||e.longestRepeat>=7)return false;
-    if(!optical)return true;
-    // Environmental texture can produce short, plausible-looking CJK strings.
-    // Require corroborating recognition when neural region evidence is weak;
-    // keep high-confidence short nameplates and strong longer title regions.
-    const bool weakRegion=detectorScore>0.f&&detectorScore<.65f;
-    if(confidence<0&&weakRegion)return false;
-    if(e.cjk){
-        if(confidence<0)return true;
-        if(e.letters==1)return confidence>=(weakRegion?85.f:65.f);
-        if(e.cjk*2<e.letters)return confidence>=65.f;
-        if(weakRegion)return confidence>=(e.letters<=3?78.f:65.f);
-        if(detectorScore>0.f&&e.letters==2)return confidence>=(detectorScore>=.80f?55.f:65.f);
-        return confidence>=(detectorScore>=.80f?45.f:52.f);
-    }
-    if(e.letters<=1)return false; // isolated Latin glyph/button icon
-    if(e.symbols+e.punctuation>e.letters&&e.letters<5)return false;
-    return confidence<0||confidence>=(weakRegion?80.f:e.letters<=3?78.f:65.f);
+inline bool translationCandidate(std::wstring_view text,float /*confidence*/,bool /*optical*/,float /*detectorScore*/=0.f){
+    // Includes numeric/symbol-only items: the managed lane cheaply marks
+    // non-language content original. No native character heuristics.
+    return text.find_first_not_of(L" \t\r\n\u3000")!=std::wstring_view::npos;
 }
 // Small, transient, contrast-normalized region signature. Not a screenshot;
 // no bytes from the frame are persisted or sent over the network. Use both
