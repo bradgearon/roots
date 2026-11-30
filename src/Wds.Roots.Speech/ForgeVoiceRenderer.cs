@@ -138,7 +138,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     }
     private SpeechRuntimeException DeviceError(string stage,Exception? ex){
         string detail=ex==null?"unexpected stop":
-            ex.GetType().Name+" (HRESULT 0x"+ex.HResult.ToString("X8",System.Globalization.CultureInfo.InvariantCulture)+")";
+            ex.GetType().Name+" (HRESULT 0x"+ex.HResult.ToString("X8",System.Globalization.CultureInfo.InvariantCulture)+")"+
+            (ex.HResult==unchecked((int)0x80004001)?" [E_NOTIMPL; backend operation not implemented]":"");
         return new SpeechRuntimeException(backend+" output "+stage+": "+detail,ex);
     }
     private void OnStopped(object? sender,StoppedEventArgs e){
@@ -158,8 +159,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
             if(device!=null)return;
             try{
                 // Same backend choices as the Six Stars desktop PCM player.
-                // Keep the Six Stars DirectSound default and its 260 ms device
-                // buffer. Shared WASAPI is an explicit experimental alternative.
+                // Shared WASAPI is the default after DirectSound returned E_NOTIMPL
+                // on the target machine before its first PCM callback.
                 IWavePlayer output=backend=="directsound"?new DirectSoundOut(260):
                     new WasapiOut(AudioClientShareMode.Shared,true,100);
                 Volatile.Write(ref device,output);
