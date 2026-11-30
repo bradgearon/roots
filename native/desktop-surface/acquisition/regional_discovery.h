@@ -50,6 +50,56 @@ inline FrameChangeMap compareDiscoveryGray(const uint8_t* oldPixels,const uint8_
     }
     return out;
 }
+// Source-local revision stamps: unrelated animation must not invalidate
+// a stationary track or an OCR result whose own tiles are still current.
+inline bool touchesDirty(FrameChangeMap const& dirty,PixelRect box,int w,int h){
+    FrameChangeMap region;
+    if(!region.includeRect(box,w,h))return true;
+    for(size_t i=0;i<dirty.bits.size();++i)if(region.bits[i]&dirty.bits[i])return true;
+    return false;
+}
+class RegionRevisions {
+    std::array<uint64_t,FrameChangeMap::columns*FrameChangeMap::rows> last{};
+public:
+    void update(FrameChangeMap const& dirty,uint64_t revision){
+        for(int y=0;y<dirty.rows;++y)for(int x=0;x<dirty.columns;++x)
+            if(dirty.changed(x,y))last[size_t(y)*dirty.columns+x]=revision;
+    }
+    bool unchangedSince(PixelRect box,int w,int h,uint64_t revision)const{
+        FrameChangeMap region;
+        if(!region.includeRect(box,w,h))return false;
+        for(int y=0;y<region.rows;++y)for(int x=0;x<region.columns;++x)
+            if(region.changed(x,y)&&last[size_t(y)*region.columns+x]>revision)return false;
+        return true;
+    }
+};
+inline PixelRect padRegion(PixelRect r,int w,int h,int x,int y){
+    return {std::max(0,r.left-x),std::max(0,r.top-y),std::min(w,r.right+x),std::min(h,r.bottom+y)};
+}
+// A dirty piece of an existing title requires the whole title as context.
+// Also include adjacent glyph bounds crossing the artificial crop border.
+inline void includeKnownText(FrameChangeMap& dirty,std::vector<PixelRect> const& known,int w,int h){
+    // Start from the original requested tiles, not a transitive flood
+    // through neighboring labels.
+    const auto original=dirty;
+    for(auto box:known)if(touchesDirty(original,box,w,h)){
+        auto context=padRegion(box,w,h,24,12);
+        if(!dirty.includeRect(context,w,h))dirty=allDiscoveryTiles();
+    }
+}
+// A DB box abutting an artificial ROI edge can be the first/last half of
+// a line. OCR can use the surrounding verified native-resolution snapshot.
+// Do not expand against a physical window boundary or through a mask.
+inline PixelRect extendClippedText(PixelRect bounds,PixelRect scope,int w,int h){
+    constexpr int edge=10;
+    const int lineHeight=std::max(1,bounds.bottom-bounds.top);
+    const int x=std::clamp(lineHeight*4,96,240),y=std::clamp(lineHeight,24,64);
+    if(scope.left>0&&bounds.left-scope.left<=edge)bounds.left=std::max(0,bounds.left-x);
+    if(scope.right<w&&scope.right-bounds.right<=edge)bounds.right=std::min(w,bounds.right+x);
+    if(scope.top>0&&bounds.top-scope.top<=edge)bounds.top=std::max(0,bounds.top-y);
+    if(scope.bottom<h&&scope.bottom-bounds.bottom<=edge)bounds.bottom=std::min(h,bounds.bottom+y);
+    return bounds;
+}
 enum class RegionTrigger {none,initial,localized,settled,deadline,recovery,trackLoss};
 inline const char* regionTriggerName(RegionTrigger r){
     switch(r){
@@ -75,7 +125,7 @@ class RegionActivity {
     bool initialized=false;
     uint64_t lastRecovery{};
 public:
-    static constexpr uint64_t settleMs=45,deadlineMs=220,minIntervalMs=150,recoveryMs=4000;
+    static constexpr uint64_t settleMs=25,deadlineMs=120,minIntervalMs=75,recoveryMs=4000;
     void observe(FrameChangeMap const& dirty,FrameChangeMap const& lost,uint64_t now){
         // A few exact dirty tiles are enough for immediate localized discovery.
         const bool localized=discoveryTileCount(dirty)<=6;
@@ -142,7 +192,7 @@ inline RegionPlan planDiscovery(FrameChangeMap const& map,int w,int h,bool force
         if(prior!=out.boxes.end())prior->bottom=r.bottom;else out.boxes.push_back(r);
         x=end;
     }
-    const int px=std::max(96,w/map.columns),py=std::max(48,h/map.rows);
+    const int px=std::max(128,w/map.columns),py=std::max(48,h/map.rows);
     for(auto& r:out.boxes)r={std::max(0,r.left-px),std::max(0,r.top-py),
         std::min(w,r.right+px),std::min(h,r.bottom+py)};
     // Merge only when the bounding rectangle is cheap. Two far-away labels
