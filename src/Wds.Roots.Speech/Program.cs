@@ -127,6 +127,10 @@ namespace Wds.Roots.Speech
                 "Native WASAPI helper","Run build-speech.cmd.");
             string tokenPath=SpeechSetup.RequireFile(Path.Combine(local,"translation-token.txt"),"Roots translation token",
                 "Start the existing Roots host with launch.cmd.");
+            // Start the optional neural socket before native dependency/model
+            // initialization so CUDA can warm while the rest of speech starts.
+            await using var neuralSocket=options.Discover?new SurfaceVoiceReadingSocket(File.ReadAllText(tokenPath).Trim(),Token):null;
+            Task? neuralWarm=neuralSocket?.WarmAsync(Token);
             string? separatorWorker=null,checkpoint=null,separatorBackend=null;
             if(!options.Raw){
                 separatorWorker=SpeechSetup.RequireFile(Environment.GetEnvironmentVariable("ROOTS_INWORLD_WORKER")??
@@ -173,8 +177,7 @@ namespace Wds.Roots.Speech
                 options.RememberFictional?(target?.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
                 speakerWorker.ModelFingerprint,options.RememberFictional,local,
                 File.ReadAllText(tokenPath).Trim(),Token);
-            await using var neuralSocket=speakerWorker==null?null:new SurfaceVoiceReadingSocket(File.ReadAllText(tokenPath).Trim(),Token);
-            if(neuralSocket!=null)await neuralSocket.WarmAsync(Token);
+            if(neuralWarm!=null)await neuralWarm;
             await using var neuralReadings=neuralSocket==null?null:new SpeakerNeuralReadings(neuralSocket.RequestAsync,Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
@@ -514,8 +517,9 @@ namespace Wds.Roots.Speech
                         long channel=region.Slot>0?streamGeneration*16+region.Slot:0;
                         long regionFirst=baseOffset+region.First*3,regionEnd=baseOffset+region.End*3;
                         speakerTimeline.Add(regionFirst,regionEnd,track,channel);
-                        neural?.Observe(regionFirst,regionEnd,channel,tracks.IsConfirmed(region.Slot,track)?track:null,
-                            region.Pcm,tracks.GetReady(track)!=null);
+                        bool confirmed=tracks.IsConfirmed(region.Slot,track);
+                        neural?.Observe(regionFirst,regionEnd,channel,confirmed?track:null,
+                            region.Pcm,confirmed&&tracks.GetReady(track)!=null,track==null||confirmed);
                         if(region.Slot!=assumedSlot||track!=assumedTrack){
                             assumedSlot=region.Slot;assumedTrack=track;
                             if(options.TraceSpeech)Console.WriteLine($"Speaker turn: channel {assumedSlot}; track {TrackLabel(track)}; {(track==null?"unconfirmed":"matched")}; acoustic changes {region.DirtyFrames}.");
@@ -688,7 +692,13 @@ namespace Wds.Roots.Speech
                     var discovered=tracks?.GetReady(track);
                     long readingFirst=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
                     long readingEnd=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
-                    VoiceReading? reading=discovered==null?neural?.Get(track,readingFirst,readingEnd):null;
+                    VoiceReading? reading=null;
+                    if(discovered==null&&neural!=null){
+                        // Only a matching in-flight reading gets a short
+                        // render grace. Never wait for voice design or delay ASR.
+                        reading=await neural.GetForRenderAsync(track,readingFirst,readingEnd,voiceToken);
+                        discovered=tracks?.GetReady(track); // Forge may have completed during the grace
+                    }
                     VoicePreset preset=VoicePreset.Select(discovered,reading,astral,elusiaa,options.Voice!);
                     if(options.TraceSpeech&&tracks!=null){
                         string selection=discovered!=null?$"discovered synthetic Star {TrackLabel(track)}":

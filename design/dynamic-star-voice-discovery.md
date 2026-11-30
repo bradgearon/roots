@@ -227,11 +227,14 @@ Submit an exclusive 0.75–1 second 16 kHz PCM16 window on the native
 speaker lane as soon as possible, even before CAM++ confirms a track.
 This is a separate neural operation, not gender identity recognition,
 not a voiceprint, and not a requirement for transcription. An anonymous
-turn is keyed by generation/channel and source sample interval; only a
-reading made entirely from confirmed-track evidence may populate the
-in-memory track cache. Overlap, different tracks, gaps and new generations
-cannot inherit the previous turn's provisional reading. An uncertain
-reading can be retried on fresh speech. Initial 0.55 softmax threshold is a
+turn is keyed by generation/channel and source sample interval. A reading
+can follow a subsequently confirmed CAM++ association, whether the promise
+completes before or after confirmation. Backfill only recent exclusive
+turns on that same channel/generation, stopping at a different channel,
+disputed match, known conflicting identity, or a two-second horizon.
+Once associated, reuse the cached reading for that confirmed track across
+quiet boundaries and generations. Unbound readings never cross generations.
+An uncertain reading can be retried on fresh speech. Initial 0.55 softmax threshold is a
 greedy heuristic, not calibrated confidence.
 
 The authenticated local binary WebSocket at
@@ -241,9 +244,17 @@ promises. Host admission is four active/queued requests with one GPU
 inference at a time. No HTTP polling, no PCM persistence or network
 publication, and no blocking capture, ASR, PLaMo or Forge. Class results
 are ephemeral; stale results can update only their original retained turn.
-The first request uses the already warming resident session. Failed readings
-keep the configured preset, with bounded demand-driven retries. A failed
-model initialization needs a host restart after the runtime/model is fixed.
+On --voice-forge startup, the host begins warming a cached model; the
+speech client also connects before opening other native models. Warmup
+executes the actual GPU graph once on a synthetic tone. Log elapsed warmup
+and per-reading latency with anonymous channel/track labels. The first
+request may take up to 45 seconds while cold without discarding a late
+useful result. At the render boundary only, wait up to 500 ms for an
+already pending, matching reading (never wait on voice creation or delay
+ASR/translation). Recheck the generated binding after this short grace.
+Failed readings keep the configured preset, with bounded demand-driven
+retries. A failed model initialization needs a host restart after the
+runtime/model is fixed.
 
 Pinned checkpoint:
 prithivMLmods/Common-Voice-Gender-Detection-ONNX at

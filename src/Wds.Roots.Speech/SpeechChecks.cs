@@ -127,6 +127,7 @@ internal static class SpeechChecks
         Check(VoicePreset.Select(forged,reading,m,f,f)==forged,"Ready synthetic voice always wins");
         Check(VoicePreset.Select(null,reading,null,f,f)==f,"Missing preset retains configured fallback");
         CheckNeuralTurnsAsync().GetAwaiter().GetResult();
+        CheckNeuralPromotionAsync().GetAwaiter().GetResult();
         Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering, output startup and local service boundary checks passed.");
     }
     private static async Task CheckNeuralTurnsAsync(){
@@ -145,5 +146,39 @@ internal static class SpeechChecks
         Check(readings.Get(null,0,96000)==null,"Mixed turns do not borrow a reading");
         readings.Observe(96000,144000,33,null,pcm,false);
         Check(readings.Get(null,96000,144000)==null,"New generation never inherits old provisional result");
+    }
+    private static async Task CheckNeuralPromotionAsync(){
+        var answer=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pcm=new byte[SurfaceVoiceReadingWire.MaxBytes];
+        int calls=0;
+        await using var readings=new SpeakerNeuralReadings((_,ct)=>{
+            Interlocked.Increment(ref calls);return answer.Task.WaitAsync(ct);
+        },CancellationToken.None);
+        readings.Observe(0,48000,17,null,pcm,false);
+        readings.Observe(48000,96000,17,"a",pcm,false);
+        var rendering=readings.GetForRenderAsync("a",0,96000,CancellationToken.None);
+        answer.SetResult(new(VoicePresentation.Male,.95f));
+        Check((await rendering)?.Presentation==VoicePresentation.Male,"In-flight provisional promise follows confirmed track");
+        readings.Observe(96000,100800,0,null,[],false);
+        readings.Observe(144000,192000,33,"a",pcm,false);
+        Check(readings.Get("a",144000,192000)?.Presentation==VoicePresentation.Male,"Confirmed reading survives a new generation");
+        Check(calls==1,"A confirmed cached reading avoids duplicate inference");
+        readings.Observe(192000,240000,34,"b",pcm,true);
+        Check(readings.Get("b",192000,240000)==null,"Different speaker cannot inherit cached reading");
+        Check(readings.Get("a",144000,240000)==null,"Conflicting tracks reject cached presentation");
+
+        await using var prior=new SpeakerNeuralReadings((_,_)=>Task.FromResult(new VoiceReading(VoicePresentation.Female,.95f)),CancellationToken.None);
+        prior.Observe(0,48000,17,null,pcm,false);
+        for(int i=0;i<100&&prior.Get(null,0,48000)==null;i++)await Task.Delay(10);
+        Check(prior.Get(null,0,48000)?.Presentation==VoicePresentation.Female,"Reading can arrive before identity");
+        prior.Observe(48000,50400,0,null,[],false);
+        prior.Observe(50400,98400,17,"a",pcm,false);
+        prior.Observe(144000,192000,33,"a",pcm,false);
+        Check(prior.Get("a",144000,192000)?.Presentation==VoicePresentation.Female,"Completed reading promoted on later confirmation");
+
+        var never=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var slow=new SpeakerNeuralReadings((_,ct)=>never.Task.WaitAsync(ct),CancellationToken.None);
+        slow.Observe(0,48000,17,null,pcm,false);
+        Check(await slow.GetForRenderAsync(null,0,48000,CancellationToken.None)==null,"Slow classifier never indefinitely blocks rendering");
     }
 }

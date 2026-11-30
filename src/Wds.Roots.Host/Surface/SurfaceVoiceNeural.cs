@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -16,6 +17,12 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
     private static string ModelPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","models","voice-reading-v1","model_fp16.onnx");
 
+    // Opt-in host startup can begin GPU initialization before any source
+    // speech arrives. Missing models remain demand-driven.
+    internal void WarmIfProvisioned(){
+        if(File.Exists(ModelPath))_ = model.Value;
+    }
+
     private static InferenceSession OpenLogged(){
         try{return Open();}
         catch(InvalidOperationException ex){
@@ -29,6 +36,8 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
     }
 
     private static InferenceSession Open(){
+        var clock=Stopwatch.StartNew();
+        Console.WriteLine("Roots neural reading: initializing pinned CUDA FP16 session.");
         using(var file=File.OpenRead(ModelPath)){
             if(!string.Equals(Convert.ToHexString(SHA256.HashData(file)),Sha256,StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Voice reading model checksum mismatch.");
@@ -44,7 +53,13 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
             if(!session.InputMetadata.ContainsKey("input_values")||!session.OutputMetadata.ContainsKey("logits")||
                 session.InputMetadata.Keys.Any(x=>x is not ("input_values" or "attention_mask")))
                 throw new InvalidDataException("Unexpected pinned voice model signature.");
-            Console.WriteLine($"Roots neural reading: Wav2Vec2 FP16 ONNX, CUDA device {gpu}; resident session.");
+            // Exercise the actual graph once, not merely construct the session.
+            // A synthetic tone is never classified as source speech or retained.
+            var warmPcm=new byte[SurfaceVoiceReadingWire.MaxBytes];
+            for(int i=0;i<warmPcm.Length/2;i++)
+                BinaryPrimitives.WriteInt16LittleEndian(warmPcm.AsSpan(i*2,2),(short)(3000*Math.Sin(2*Math.PI*220*i/16000)));
+            try{_ = Infer(session,warmPcm);}finally{Array.Clear(warmPcm);}
+            Console.WriteLine($"Roots neural reading: Wav2Vec2 FP16 ONNX, CUDA device {gpu}; resident session warmed in {clock.ElapsedMilliseconds} ms.");
             return session;
         }catch{session.Dispose();throw;}
     }
