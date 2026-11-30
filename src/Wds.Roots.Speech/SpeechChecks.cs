@@ -20,6 +20,13 @@ internal static class SpeechChecks
             BinaryPrimitives.ReadInt16LittleEndian(next.AsSpan(4))==1024,"Continuous interpolation across windows");
         try{SpeechEndpoint.Loopback("https://example.com");throw new Exception("Nonlocal endpoint accepted");}catch(ArgumentException){}
         Check(SpeechEndpoint.Loopback("http://127.0.0.1:8101")=="http://127.0.0.1:8101","Local endpoint");
-        Console.WriteLine("Speech framing, PCM, and local service boundary checks passed.");
+        Check(SpeechOptions.CaptureScope(null,false,false,false)==((int?)null,false),"Default mix without recording");
+        Check(SpeechOptions.CaptureScope(null,true,true,false)==((int?)null,true),"Explicit mix recording");
+        Check(SpeechOptions.CaptureScope(null,true,false,true)==((int?)null,false),"Explicit mix without recording");
+        int other=Environment.ProcessId==12345?12346:12345;
+        Check(SpeechOptions.CaptureScope(other.ToString(),false,false,false)==((int?)other,true),"Legacy process selection");
+        try{SpeechOptions.CaptureScope(other.ToString(),true,false,false);throw new Exception("Conflicting capture scopes accepted");}catch(ArgumentException){}
+        try{SpeechOptions.CaptureScope(null,true,true,true);throw new Exception("Conflicting recording flags accepted");}catch(ArgumentException){}
+        Console.WriteLine("Speech framing, PCM, capture scope and local service boundary checks passed.");
     }
 }
