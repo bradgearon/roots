@@ -44,9 +44,7 @@ The live speech branch is included in this feature branch. The speech worker
 now has an optional native 48 kHz PCM16 → anti-aliased 16 kHz lane, continuous
 10 ms NeMo speaker probabilities, acoustic energy and eight-band Goertzel
 spectral-flux hints, 100 ms speaker-transition hysteresis, overlap/uncertainty
-handling, bounded speech regions and CAM++ matching. The DSP runs on CPU
-without a shader dispatch or GPU readback. NeMo retains streaming context;
-the change detector does not gate arbitrary audio or guess speaker identity.
+handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after one second of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
 The CAM++ model is used on clean exclusive regions, initially after two
 seconds of accumulated speech and on subsequent acoustic-change/refresh
 events. The matching thresholds (0.72 match, 0.45 novel, 0.08 margin) are
@@ -75,7 +73,7 @@ pointing to the Six Stars checkout, run:
 
 This installs only the new speaker-lane dependencies in versioned directories
 under %LOCALAPPDATA%\Roots. No global PATH changes, upgrades, or replacement
-of existing models. The script downloads the NeMo-Speech.cpp 0.3.0 x64 CPU SDK
+of existing models. The script downloads the NeMo-Speech.cpp 0.3.0 x64 CUDA SDK by default (the upstream Windows CUDA 13.0 package)
 and sherpa-onnx 2.0.3 x64 MD Release no-TTS library SDK, the official pinned
 Nemotron-3-Diarization Q8_0 GGUF, and the bilingual CAM++ ONNX model. All four
 downloads have fixed SHA-256 checksums. Cached files with a mismatched hash
@@ -83,8 +81,7 @@ are rejected instead of overwritten. The speaker worker resolves these model
 paths and hashes automatically at launch. The build does not provision the
 separate Six Stars VoiceDesign model; use the normal Six Stars launcher.
 
-The default build is CPU-only for the new diarizer and CAM++ lane. To use an
-existing alternative native SDK, configure all three SDK path variables below.
+The default diarizer uses GPU 0. CAM++ uses one CPU thread only when an embedding is needed. CUDA and CPU worker binaries and their DLLs have separate output directories. The CUDA release digest is resolved from the publisher's exact v0.3.0 release once and cached, never upgraded to latest. To use an existing alternative native SDK, configure all three SDK path variables below and select the matching backend.
 Explicit model overrides require both the model path and its SHA-256 hash.
 
 ### Manual overrides
@@ -102,7 +99,8 @@ These variables are optional when using the automatic setup:
 | ROOTS_DIAR_MODEL_SHA256 | Actual 64-hex digest of that GGUF |
 | ROOTS_CAM_MODEL | Absolute local CAM++ ONNX path |
 | ROOTS_CAM_MODEL_SHA256 | Actual 64-hex digest of that ONNX file |
-| ROOTS_DIAR_GPU | -1 (CPU, default), or explicit GPU index |
+| ROOTS_SPEAKER_BACKEND | cuda (default), or cpu |
+| ROOTS_DIAR_GPU | 0 (default CUDA device), explicit GPU index, or -1 for CPU |
 | ROOTS_SPEAKER_WORKER | Optional absolute path overriding the built worker |
 
 Use the usual speech launch options, after starting Roots and Six Stars
@@ -129,7 +127,7 @@ Only user-authorized application speech should enter the pipeline.
 
 Ordinary Inworld isolation and Whisper recognition remain independent of
 speaker discovery. The optional native lane consumes isolated audio in 250 ms
-batches on a bounded eight-second queue, at below-normal process priority.
+batches on a bounded eight-second queue, at below-normal process priority. After one second of low-energy isolated PCM the neural stream finishes its pending tail and parks with both model weights resident; subsequent quiet batches do not invoke either model. On activity, the worker resets its streaming context, rechecks speaker assignments and uses one prior batch for pre-roll. This does not gate ordinary ASR or translation.
 If it falls behind, stale samples are discarded, the native stream and
 anonymous channel assignments reset, and processing resumes at the next
 retained interval. Only timestamp-correlated, sufficiently covered,
