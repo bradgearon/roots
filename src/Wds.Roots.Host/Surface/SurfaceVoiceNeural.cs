@@ -12,9 +12,21 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
 {
     internal const string Sha256="f619ba9f6f4007b9e0c36a8872a443bcfc8169bd54b1c3bfe1e71deff9880b57";
     private readonly SemaphoreSlim socketSlot=new(1,1);
-    private readonly Lazy<Task<InferenceSession>> model=new(()=>Task.Run(Open));
+    private readonly Lazy<Task<InferenceSession>> model=new(()=>Task.Run(OpenLogged));
     private static string ModelPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","models","voice-reading-v1","model_fp16.onnx");
+
+    private static InferenceSession OpenLogged(){
+        try{return Open();}
+        catch(InvalidOperationException ex){
+            Console.Error.WriteLine("Roots neural reading initialization failed: "+ex.Message);
+            throw;
+        }catch(Exception ex){
+            Console.Error.WriteLine("Roots neural reading initialization failed ("+ex.GetType().Name+
+                "); check the pinned model, CUDA 13/cuDNN runtime and NVIDIA driver. Restart Roots after correcting setup.");
+            throw;
+        }
+    }
 
     private static InferenceSession Open(){
         using(var file=File.OpenRead(ModelPath)){
@@ -23,6 +35,7 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
         }
         int gpu=int.Parse(Environment.GetEnvironmentVariable("ROOTS_VOICE_READING_GPU")??"0");
         if(gpu<0)throw new ArgumentException("Voice reading requires a CUDA device index.");
+        SurfaceVoiceCudaRuntime.Configure();
         using var options=Microsoft.ML.OnnxRuntime.SessionOptions.MakeSessionOptionWithCudaProvider(gpu);
         options.GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_ALL;
         options.IntraOpNumThreads=1;options.InterOpNumThreads=1;
@@ -98,8 +111,9 @@ internal sealed class SurfaceVoiceNeural : IAsyncDisposable
                         reading=Infer(session,pcm);
                     }catch(OperationCanceledException) when(stop.IsCancellationRequested){return;}
                     catch(Exception ex){
-                        Console.Error.WriteLine("Roots neural reading unavailable: "+ex.GetType().Name+
-                            "; verify pinned model and CUDA 13/cuDNN 9 runtime.");
+                        // The resident initialization task logs setup failures once.
+                        if(warm.IsCompletedSuccessfully)
+                            Console.Error.WriteLine("Roots neural reading inference failed: "+ex.GetType().Name+".");
                     }finally{inferenceGate.Release();}
                     if(!stop.IsCancellationRequested)await Reply(id,reading);
                 }catch(OperationCanceledException){}

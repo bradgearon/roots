@@ -253,10 +253,24 @@ f619ba9f6f4007b9e0c36a8872a443bcfc8169bd54b1c3bfe1e71deff9880b57.
 The optional script Ensure-VoiceReadingModel.ps1 caches and verifies it;
 build-speech.cmd --speaker and discovery launches provision it automatically.
 The Roots .NET host pins Microsoft.ML.OnnxRuntime.Gpu 1.27.0 (CUDA 13.0,
-cuDNN 9; compatible installed NVIDIA runtime DLLs required). Device 0 is
-the default, ROOTS_VOICE_READING_GPU selects another CUDA device. Existing
-NeMo, Inworld, CAM++, Qwen and PLaMo versions are unchanged. GPU session
-creation failure does not select a CPU model or block normal translation.
+cuDNN 9). Ensure-VoiceReadingRuntime.ps1 provisions the NVIDIA Windows x64
+cuDNN 9.21.1.3 CUDA 13 archive (SHA-256
+a511373690548296fb75897a259f58a44f2419c89e848e5c46030ee0bd369bf4,
+from the NVIDIA redistrib_9.21.1.json manifest). This is a separate local
+runtime under %LOCALAPPDATA%\Roots\voice-reading-runtime, not a global
+installation. Preserve the archive license and complete DLL family.
+The script runs on --speaker builds and voice-discovery launches; launch.cmd
+--voice-forge also provisions it if the classifier model is already cached.
+Cached installs are reused. The NVIDIA CUDA 13 x64 toolkit must already
+be installed; the host locates its compatible bin\x64 or bin DLL
+directory, preferring CUDA_PATH and then versioned installations.
+ROOTS_VOICE_READING_CUDA_BIN and ROOTS_VOICE_READING_CUDNN_BIN explicitly
+select existing compatible DLL directories without downloading replacements.
+Only the Roots host process PATH is changed, at model initialization.
+No global PATH edit or driver/toolkit upgrade. Device 0 is the default,
+ROOTS_VOICE_READING_GPU selects another CUDA device. Existing NeMo, Inworld,
+CAM++, Qwen and PLaMo versions are unchanged. GPU session creation failure
+is logged once and does not select a CPU model or block normal translation.
 
 At each phrase boundary, a loaded/generated synthetic voice always wins.
 Otherwise use a completed neural reading for the actual interval or the

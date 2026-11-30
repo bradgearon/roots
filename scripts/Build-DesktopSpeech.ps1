@@ -31,6 +31,8 @@ if($env:ROOTS_SPEAKER_BUILD -eq '1'){
     & (Join-Path $PSScriptRoot 'Ensure-NativeSpeaker.ps1')
     try{ & (Join-Path $PSScriptRoot 'Ensure-VoiceReadingModel.ps1') }
     catch{Write-Warning "Optional voice neural reading setup failed: $($_.Exception.Message)"}
+    try{ & (Join-Path $PSScriptRoot 'Ensure-VoiceReadingRuntime.ps1') }
+    catch{Write-Warning "Optional voice neural reading runtime setup failed: $($_.Exception.Message)"}
 }
 & dotnet build (Join-Path $root 'src\Wds.Roots.Speech') -c Release
 if($LASTEXITCODE -ne 0){throw 'Speech managed build failed.'}

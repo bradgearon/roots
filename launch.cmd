@@ -25,6 +25,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-LanguageDete
 if errorlevel 1 exit /b %ERRORLEVEL%
 dotnet build src\Wds.Roots.Host -c Release
 if errorlevel 1 exit /b %ERRORLEVEL%
+rem Prepare optional cuDNN on a voice-forge launch when the classifier is
+rem already cached. Fresh speech discovery also provisions it before connecting.
+set "ROOTS_PREPARE_VOICE_RUNTIME="
+for %%A in (%*) do if /i "%%~A"=="--voice-forge" set "ROOTS_PREPARE_VOICE_RUNTIME=1"
+if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voice-reading-v1\model_fp16.onnx" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-VoiceReadingRuntime.ps1
+    if errorlevel 1 echo Optional voice neural reading runtime unavailable. Continuing Roots normally.
+)
 rem Run the actual host directly; do not leave dotnet run supervising it.
 dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
 exit /b %ERRORLEVEL%

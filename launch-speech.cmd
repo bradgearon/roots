@@ -15,6 +15,8 @@ for %%A in (%*) do if /i "%%~A"=="--remember-fictional-voices" set "ROOTS_NEURAL
 if defined ROOTS_NEURAL_DISCOVERY (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Ensure-VoiceReadingModel.ps1"
   if errorlevel 1 echo Optional voice neural reading model unavailable. Continuing speech normally.
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Ensure-VoiceReadingRuntime.ps1"
+  if errorlevel 1 echo Optional voice neural reading runtime unavailable. Continuing speech normally.
 )
 dotnet "%SPEECH%" %*
 set "RC=%ERRORLEVEL%"
