@@ -132,17 +132,23 @@ int capture(DWORD pid,uint64_t creation,bool exclude) {
         if(wait!=WAIT_OBJECT_0){rc=7;break;}
         UINT32 available=0;
         while(!rc&&capture_safe(pid,target.value,exclude)) {
-            if(FAILED(source->GetNextPacketSize(&available))){rc=7;break;}
+            if(FAILED(hr=source->GetNextPacketSize(&available))){std::fprintf(stderr,"WASAPI GetNextPacketSize HRESULT 0x%08lX\n",static_cast<unsigned long>(hr));rc=7;break;}
             if(!available)break;
             BYTE* data=nullptr;UINT32 frames=0;DWORD flags=0;UINT64 pos=0,qpc=0;
-            if(FAILED(source->GetBuffer(&data,&frames,&flags,&pos,&qpc))){rc=7;break;}
-            // Never bridge a real device discontinuity as if the audio were contiguous.
-            if((flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)||
-                (!first&&(flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))||frames>48000) rc=8;
+            if(FAILED(hr=source->GetBuffer(&data,&frames,&flags,&pos,&qpc))){std::fprintf(stderr,"WASAPI GetBuffer HRESULT 0x%08lX\n",static_cast<unsigned long>(hr));rc=7;break;}
+            // Startup can report an invalid timestamp before the first valid
+            // packet. Drop only unanchored samples; never fabricate a clock.
+            if((flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)||!qpc){
+                if(!first)rc=10;
+                else {if(FAILED(source->ReleaseBuffer(frames)))rc=7;continue;}
+            }
+            if(frames>48000)rc=11;
+            // Forward the discontinuity marker with valid QPC timestamps.
+            const uint32_t coverage=(!first&&(flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))?1u:0u;
             if(!rc&&capture_safe(pid,target.value,exclude)) {
                 for(UINT32 offset=0;offset<frames;) {
                     UINT32 count=(frames-offset<4800)?frames-offset:4800;
-                    Header h{count,0,qpc+static_cast<uint64_t>(offset)*10000000/48000};
+                    Header h{count,offset==0?coverage:0u,qpc+static_cast<uint64_t>(offset)*10000000/48000};
                     const BYTE* bytes=(flags&AUDCLNT_BUFFERFLAGS_SILENT)?silence.data():data+offset*4;
                     if(!capture_safe(pid,target.value,exclude)||!write_bytes(&h,sizeof(h))||
                         !write_bytes(bytes,count*4)){rc=6;break;}
@@ -150,7 +156,7 @@ int capture(DWORD pid,uint64_t creation,bool exclude) {
                 }
             }
             first=false;
-            if(FAILED(source->ReleaseBuffer(frames)))rc=7;
+            if(FAILED(hr=source->ReleaseBuffer(frames))){std::fprintf(stderr,"WASAPI ReleaseBuffer HRESULT 0x%08lX\n",static_cast<unsigned long>(hr));rc=7;}
         }
     }
     client->Stop();
