@@ -507,7 +507,7 @@ namespace Wds.Roots.Speech
             void Observe(IReadOnlyList<SpeakerRegion> results){
                 foreach(var region in results){
                     try{
-                        string? track=tracks.Observe(region);
+                        string? track=tracks.Observe(region,sourceStart.AddSeconds((baseOffset+region.First*3)/(double)SurfaceWire.AudioRate));
                         long channel=region.Slot>0?streamGeneration*16+region.Slot:0;
                         speakerTimeline.Add(baseOffset+region.First*3,baseOffset+region.End*3,track,channel);
                         if(region.Slot!=assumedSlot||track!=assumedTrack){
