@@ -19,6 +19,7 @@ if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
     Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
     Console.WriteLine("Default: system playback mix, excluding this Roots process tree. No focus requirement; no microphone. Mix recording requires --record. Ctrl+C or desktop lock stops capture. --pid opts into the legacy foreground-only mode.");
+    Console.WriteLine("Speech playback defaults to shared WASAPI; set ROOTS_SPEECH_OUTPUT=directsound to use the legacy backend.");
     return 0;
 }
 try{
@@ -168,6 +169,7 @@ namespace Wds.Roots.Speech
                 File.ReadAllText(tokenPath).Trim(),Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
+            if(output!=null)Console.WriteLine("Roots speech: "+output.Backend+" playback configured; waiting for translated PCM.");
             var renderer=generator==null?null:new ForgeVoiceRenderer(generator,options.Voice!);
             await using var translation=new SurfaceTranslationSocket(tokenPath,Token);
             using var detector=new FastTextLanguageDetectionService();
@@ -194,7 +196,7 @@ namespace Wds.Roots.Speech
                 tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator)));
                 tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
             }else tasks.Add(Stage("Inworld / speaker discovery / Whisper",()=>RecognizeDiarizedAsync(asr,separator!,speakerWorker,speakerTracks!)));
-            if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / DirectSound playback",()=>SpeakAsync(renderer,output,speakerTracks,speechStop.Token)));
+            if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / "+output.Backend+" playback",()=>SpeakAsync(renderer,output,speakerTracks,speechStop.Token)));
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
@@ -518,12 +520,16 @@ namespace Wds.Roots.Speech
                 }
             }catch(Exception ex) when(!Token.IsCancellationRequested){
                 Interlocked.Exchange(ref speechDisabled,1);
+                var deviceFailure=output.Failure;
                 output.Disable();
-                // The renderer is not an acquisition dependency. In recording
-                // mode, keep the ASR and translation workers alive.
-                if(!options.Record)throw;
+                // Preserve the actual asynchronous device error instead of
+                // reporting its cancellation of the waiting speech worker.
+                if(!options.Record){
+                    if(deviceFailure!=null)throw deviceFailure;
+                    throw;
+                }
                 while(voices.Reader.TryRead(out _))Interlocked.Increment(ref dropped);
-                Console.Error.WriteLine("Speech presentation disabled ("+ex.GetType().Name+"); private transcription and translation continue.");
+                Console.Error.WriteLine("Speech presentation disabled ("+(deviceFailure?.Message??ex.GetType().Name)+"); private transcription and translation continue.");
                 await Task.Delay(Timeout.Infinite,Token);
             }
         }
