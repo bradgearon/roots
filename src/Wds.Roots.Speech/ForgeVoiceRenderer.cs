@@ -128,6 +128,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     public int StartupFrames=>reader.StartupFrames;
     public SpeechRuntimeException? Failure=>Volatile.Read(ref failure);
     public string Backend=>backend;
+    public bool CallbackActive=>Volatile.Read(ref firstRead)!=0;
     public InterpretationOutput(ulong epoch,CancellationTokenSource stop){
         this.epoch=epoch;this.stop=stop;
         backend=SpeechSetup.OutputBackend(Environment.GetEnvironmentVariable("ROOTS_SPEECH_OUTPUT"));
@@ -146,8 +147,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         var error=DeviceError("stopped",e.Exception);
         if(Interlocked.CompareExchange(ref failure,error,null)==null){
             Console.Error.WriteLine("Speech playback device: "+error.Message);
+            try{consumed.Set();}catch(ObjectDisposedException){}
             try{stop.Cancel();}catch(ObjectDisposedException){}
-            consumed.Set();
         }
     }
     private void EnsureStarted(){
@@ -167,9 +168,9 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
                 output.Play();
                 Console.WriteLine("Roots speech: "+backend+" output start requested; adaptive PCM reservoir ready.");
             }catch(Exception ex){
-                var error=DeviceError("initialization failed",ex);
-                Interlocked.CompareExchange(ref failure,error,null);
-                throw error;
+                var initializationFailure=DeviceError("initialization failed",ex);
+                Interlocked.CompareExchange(ref failure,initializationFailure,null);
+                throw initializationFailure;
             }
         }
     }
@@ -178,9 +179,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         int aligned=buffer.Length-buffer.Length%4;
         reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer[..aligned]));
         buffer[aligned..].Clear();
-        if(aligned>0&&Interlocked.Exchange(ref firstRead,1)==0)
-            Console.WriteLine("Roots speech: "+backend+" output PCM callback active.");
-        consumed.Set();
+        if(aligned>0)Interlocked.CompareExchange(ref firstRead,1,0);
+        try{consumed.Set();}catch(ObjectDisposedException){} 
         return buffer.Length;
     }
     public void Submit(SurfaceAudioPacket p,CancellationToken ct){
