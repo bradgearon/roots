@@ -19,7 +19,7 @@ if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
     Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
     Console.WriteLine("Default: system playback mix, excluding this Roots process tree. No focus requirement; no microphone. Mix recording requires --record. Ctrl+C or desktop lock stops capture. --pid opts into the legacy foreground-only mode.");
-    Console.WriteLine("Speech playback defaults to shared WASAPI; set ROOTS_SPEECH_OUTPUT=directsound to use the legacy backend.");
+    Console.WriteLine("Speech playback defaults to DirectSound (the Six Stars desktop backend); ROOTS_SPEECH_OUTPUT=wasapi is an optional alternative.");
     return 0;
 }
 try{
