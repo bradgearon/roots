@@ -122,15 +122,24 @@ of the local speaker catalog. Changing model hash isolates the matching
 space; deleting the local catalog or changing the Roots token breaks reuse.
 Only user-authorized application speech should enter the pipeline.
 
-Diarization and ASR run in separate bounded stages. Each exclusive known
-speaker's region carries its track ID through transcription and translation.
-Ambiguous speech uses the configured preset rather than an invented identity.
-Forge requests are asynchronous; at synthesis start a ready Star replaces the
-preset, without altering an in-flight phrase. The existing Qwen C++ generator
-registers the synthetic reference WAV through its existing voice registration
-API and caches the registration. Its PCM chunks enter the existing adaptive
-continuous output; no separate utterance-completion prediction is used.
-The source application's audio is not suppressed by this interpretation path.
+Ordinary Inworld isolation and Whisper recognition remain independent of
+speaker discovery. The optional native lane consumes isolated audio in 250 ms
+batches on a bounded eight-second queue, at below-normal process priority.
+If it falls behind, stale samples are discarded, the native stream and
+anonymous channel assignments reset, and processing resumes at the next
+retained interval. Only timestamp-correlated, sufficiently covered,
+unambiguous speaker evidence may select a ready synthetic voice. Otherwise
+the configured preset remains in use. A native speaker failure disables only
+the optional lane for that session, not translation.
+
+Once a track has accumulated five seconds of clean speech, Roots submits a
+voice observation asynchronously. The local console reports sample collection,
+request submission, queued/working, ready, busy/unavailable, and failed states.
+The Forge job can take longer than a phrase; never interrupt a phrase to
+change its voice. The separate host acoustic-description/VoiceDesign service
+must be configured for actual creation. Native diarization alone does not
+create a voice, and the existing Timbre host analyzer still needs a native
+replacement. No Python is installed by the native speaker setup.
 
 Native model-free region checks can be built with the existing Surface CMake
 tree and run using CTest. Verify the full Windows build and actual model

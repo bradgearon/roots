@@ -40,8 +40,10 @@ public sealed class SurfaceVoiceForgeClient : IDisposable
     {
         using var response = await http.PostAsJsonAsync("observe",
             new { applicationKey, speakerKey, pcm }, ct);
-        if (response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests)
-            return null;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            return new("", "unavailable", null, null);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+            return new("", "busy", null, null);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<ObservationStatus>(cancellationToken: ct);
     }
@@ -51,7 +53,9 @@ public sealed class SurfaceVoiceForgeClient : IDisposable
         if (bindingKey.Length != 64 || !bindingKey.All(Uri.IsHexDigit))
             throw new ArgumentException("Invalid binding key.");
         using var response = await http.GetAsync(bindingKey, ct);
-        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.ServiceUnavailable)
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            return new(bindingKey, "unavailable", null, null);
+        if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<ObservationStatus>(cancellationToken: ct);

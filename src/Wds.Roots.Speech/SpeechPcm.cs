@@ -34,27 +34,78 @@ internal static class SpeechSetup
 internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
 internal sealed class SpeechRuntimeException(string message,Exception? inner=null):IOException(message,inner){}
 
-// Limit actual queued PCM duration, not the size of individual WASAPI packets.
+// Bounded recent PCM. Never block WASAPI or terminate on an inference backlog.
+// Absolute sample offsets expose discarded intervals to downstream consumers.
 internal sealed class AudioFrameQueue(int seconds,string label){
     private readonly Channel<CaptureFrame> queue=Channel.CreateBounded<CaptureFrame>(new BoundedChannelOptions(seconds*200){
-        SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
-    private long frames;
-    public long BufferedFrames=>Interlocked.Read(ref frames);
-    public void Add(CaptureFrame frame){
-        long pending=Interlocked.Add(ref frames,frame.Frames);
-        if(pending>seconds*(long)SurfaceWire.AudioRate||!queue.Writer.TryWrite(frame)){
-            Interlocked.Add(ref frames,-(long)frame.Frames);
-            throw new SpeechRuntimeException(label+" backlog exceeded ("+seconds+" seconds of PCM); inference is not keeping up.");
+        SingleReader=false,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
+    private readonly object gate=new();
+    private long frames,dropped;
+    private bool closed;
+    public long BufferedFrames{get{lock(gate)return frames;}}
+    public long DroppedFrames{get{lock(gate)return dropped;}}
+    public long Add(CaptureFrame frame){
+        lock(gate){
+            if(closed)return 0;
+            long limit=seconds*(long)SurfaceWire.AudioRate;
+            if(frame.Frames>limit)throw new InvalidDataException(label+" packet exceeds PCM capacity.");
+            long lost=0;
+            if(frames+frame.Frames>limit){
+                // Trim back to half the budget to avoid repeated tiny gaps.
+                long target=Math.Min(limit/2,limit-frame.Frames);
+                while(frames>target&&queue.Reader.TryRead(out var stale)){
+                    frames-=stale.Frames;lost+=stale.Frames;
+                }
+            }
+            while(!queue.Writer.TryWrite(frame)){
+                if(!queue.Reader.TryRead(out var stale))throw new InvalidOperationException(label+" queue invariant.");
+                frames-=stale.Frames;lost+=stale.Frames;
+            }
+            frames+=frame.Frames;dropped+=lost;return lost;
         }
     }
     public async IAsyncEnumerable<CaptureFrame> ReadAllAsync([EnumeratorCancellation] CancellationToken ct){
-        await foreach(var frame in queue.Reader.ReadAllAsync(ct)){
-            Interlocked.Add(ref frames,-(long)frame.Frames);yield return frame;
+        while(await queue.Reader.WaitToReadAsync(ct)){
+            CaptureFrame? next=null;
+            lock(gate){if(queue.Reader.TryRead(out var frame)){frames-=frame.Frames;next=frame;}}
+            if(next!=null){ct.ThrowIfCancellationRequested();yield return next;}
         }
     }
-    public void Complete()=>queue.Writer.TryComplete();
+    public void Complete(){lock(gate){closed=true;queue.Writer.TryComplete();}}
+    public void DiscardPending(){lock(gate){while(queue.Reader.TryRead(out var frame))frames-=frame.Frames;}}
 }
 
+// Metadata only: match a phrase to the interval actually analyzed by
+// the optional speaker worker. Unknown or conflicting voices use the preset.
+internal sealed class SpeakerTimeline
+{
+    private sealed record Span(long First,long End,string? Track);
+    private readonly object gate=new();
+    private readonly Queue<Span> spans=new();
+    private const long Horizon=60L*SurfaceWire.AudioRate;
+    public void Add(long first,long end,string? track){
+        if(first<0||end<=first)return;
+        lock(gate){
+            while(spans.Count>0&&(spans.Peek().End<end-Horizon||spans.Count>=1024))spans.Dequeue();
+            spans.Enqueue(new(first,end,track));
+        }
+    }
+    public string? Match(long first,long end){
+        if(first<0||end<=first)return null;
+        lock(gate){
+            string? candidate=null;
+            long known=0,unknown=0;
+            foreach(var span in spans){
+                long overlap=Math.Min(end,span.End)-Math.Max(first,span.First);
+                if(overlap<=0)continue;
+                if(span.Track==null){unknown+=overlap;continue;}
+                if(candidate!=null&&candidate!=span.Track)return null;
+                candidate=span.Track;known+=overlap;
+            }
+            return candidate!=null&&known>=(end-first)*.65&&unknown<=SurfaceWire.AudioRate/10?candidate:null;
+        }
+    }
+}
 
 internal static class SpeechPcm
 {

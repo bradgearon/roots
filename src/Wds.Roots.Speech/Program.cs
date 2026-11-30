@@ -89,6 +89,8 @@ namespace Wds.Roots.Speech
         private readonly ChildProcessJob children=ChildProcessJob.Create();
         private readonly AudioFrameQueue capture=new(4,"WASAPI capture");
         private readonly AudioFrameQueue isolated=new(12,"Whisper input");
+        private readonly AudioFrameQueue speakerAudio=new(8,"Speaker discovery");
+        private readonly SpeakerTimeline speakerTimeline=new();
         private readonly Channel<TranscriptJob> transcripts=Channel.CreateBounded<TranscriptJob>(new BoundedChannelOptions(8){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly Channel<VoiceJob> voices=Channel.CreateBounded<VoiceJob>(new BoundedChannelOptions(4){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly string local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Roots");
@@ -99,7 +101,8 @@ namespace Wds.Roots.Speech
         private long completed,rendered,dropped,translationDropped,capturedFrames,isolatedFrames,clockGaps;
         private long lastRenderBoundary,renderDrainReported;
         private long lastGapSerial;
-        private int speechDisabled;
+        private int speechDisabled,speakerDisabled;
+        private long speakerFrames,speakerInferenceMs,speakerRegions;
         private string processName="";
         private NativeTree? tree;
         private Process? native;
@@ -160,8 +163,9 @@ namespace Wds.Roots.Speech
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));await generator.ConnectAsync(deadline.Token);}
             // Native worker owns one warm model; no Python or silent raw fallback.
             if(!options.Raw)Console.WriteLine("Roots speech: opening native Inworld separator ("+separatorBackend+").");
-            await using var separator=options.Raw?null:await InworldStereoSeparator.OpenAsync(
+            Task<InworldStereoSeparator> OpenSeparatorAsync()=>InworldStereoSeparator.OpenAsync(
                 separatorWorker!,checkpoint!,separatorBackend!,epoch,Token,children.Attach);
+            await using var separator=options.Raw?null:await OpenSeparatorAsync();
             if(options.Discover)Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
             await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
@@ -192,12 +196,11 @@ namespace Wds.Roots.Speech
                 Stage("translation",()=>TranslateAsync(detector,translation)),
                 Stage("capture watchdog",()=>WatchAsync(output))
             };
-            if(speakerWorker==null){
-                // Completed-utterance Whisper HTTP calls must never block
-                // Inworld or the native capture pipe while inference runs.
-                tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator)));
-                tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
-            }else tasks.Add(Stage("Inworld / speaker discovery / Whisper",()=>RecognizeDiarizedAsync(asr,separator!,speakerWorker,speakerTracks!)));
+            // Discovery annotates the same PCM independently of ordinary ASR.
+            tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator,options.Raw?null:OpenSeparatorAsync,speakerWorker!=null)));
+            tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
+            Task? discovery=speakerWorker!=null&&speakerTracks!=null?
+                DiscoverAsync(speakerWorker,speakerTracks):null;
             if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / "+output.Backend+" playback",()=>SpeakAsync(renderer,output,speakerTracks,speechStop.Token)));
             try{
                 Task first=await Task.WhenAny(tasks);
@@ -209,12 +212,14 @@ namespace Wds.Roots.Speech
             }finally{
                 stop.Cancel();
                 children.Dispose(); // stop native capture and owned separator even if an inference call stalls
-                capture.Complete();isolated.Complete();transcripts.Writer.TryComplete();voices.Writer.TryComplete();
+                capture.Complete();isolated.Complete();speakerAudio.Complete();transcripts.Writer.TryComplete();voices.Writer.TryComplete();
                 try{await Task.WhenAll(tasks);}catch{}
+                if(discovery!=null){try{await discovery;}catch{}}
                 try{await drain.WaitAsync(TimeSpan.FromSeconds(1));}catch{}
                 if(native.HasExited&&native.ExitCode is >=2 and <=11)
                     Console.Error.WriteLine("Native capture exit code: "+native.ExitCode+" ("+CaptureExitReason(native.ExitCode)+").");
-                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; rendered/queued {rendered}; skipped synthesis {dropped}; skipped translation {translationDropped}; output callback active {output?.CallbackActive??false}; delivered PCM {(output?.DeliveredFrames??0)/(double)SurfaceWire.AudioRate:0.00}s of {(output?.SubmittedFrames??0)/(double)SurfaceWire.AudioRate:0.00}s; output refills {output?.Underflows??0}.");
+                if(options.Discover)Console.WriteLine($"Speaker discovery: analyzed {speakerFrames/(double)SurfaceWire.AudioRate:0.00}s; inference {speakerInferenceMs} ms; regions {speakerRegions}; skipped audio {speakerAudio.DroppedFrames/(double)SurfaceWire.AudioRate:0.00}s; disabled {Volatile.Read(ref speakerDisabled)!=0}.");
+                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; overload PCM skipped {capture.DroppedFrames/(double)SurfaceWire.AudioRate:0.00}s capture / {isolated.DroppedFrames/(double)SurfaceWire.AudioRate:0.00}s ASR; transcripts {completed}; rendered/queued {rendered}; skipped synthesis {dropped}; skipped translation {translationDropped}; output callback active {output?.CallbackActive??false}; delivered PCM {(output?.DeliveredFrames??0)/(double)SurfaceWire.AudioRate:0.00}s of {(output?.SubmittedFrames??0)/(double)SurfaceWire.AudioRate:0.00}s; output refills {output?.Underflows??0}.");
             }
         }
 
@@ -282,15 +287,22 @@ namespace Wds.Roots.Speech
                     if(offset>uint.MaxValue-missing)throw new SpeechRuntimeException("Audio sample counter exhausted.");
                     while(missing>0){
                         uint count=Math.Min(missing,(uint)SurfaceWire.MaxAudioFrames);
-                        capture.Add(new(offset,count,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),new byte[(int)count*4]));
+                        QueueCapture(new(offset,count,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),new byte[(int)count*4]));
                         offset+=count;missing-=count;
                     }
                 }else if(delta>2.0||delta< -0.25)throw new SpeechRuntimeException($"audio timeline discontinuity ({delta:0.000}s); stopped without inventing audio coverage");
                 if(offset>uint.MaxValue-frames)throw new SpeechRuntimeException("Audio sample counter exhausted.");
                 var packet=new CaptureFrame(offset,frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),pcm);
-                capture.Add(packet);Interlocked.Add(ref capturedFrames,frames);
+                QueueCapture(packet);Interlocked.Add(ref capturedFrames,frames);
                 offset+=frames;
                 Interlocked.Exchange(ref lastCaptureUtcMs,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate).ToUnixTimeMilliseconds());
+            }
+        }
+        private void QueueCapture(CaptureFrame frame){
+            long lost=capture.Add(frame);
+            if(lost>0){
+                Console.Error.WriteLine($"WASAPI capture overload: skipped {lost/(double)SurfaceWire.AudioRate:0.00}s stale queued audio; continuing.");
+                RecordGap("capture_inference_overload");
             }
         }
         private void RecordGap(string reason){
@@ -323,22 +335,58 @@ namespace Wds.Roots.Speech
                 }
             }
         }
-        private async Task SeparateAsync(InworldStereoSeparator? separator){
+        private void QueueIsolated(CaptureFrame frame,bool discover){
+            long lost=isolated.Add(frame);
+            if(lost>0){
+                Console.Error.WriteLine($"Whisper overload: skipped {lost/(double)SurfaceWire.AudioRate:0.00}s stale queued audio; continuing.");
+                RecordGap("whisper_inference_overload");
+            }
+            Interlocked.Add(ref isolatedFrames,frame.Frames);
+            if(discover&&Volatile.Read(ref speakerDisabled)==0){
+                long skipped=speakerAudio.Add(frame);
+                if(skipped>0)Console.Error.WriteLine($"Speaker discovery overload: skipped {skipped/(double)SurfaceWire.AudioRate:0.00}s stale audio; translation continues.");
+            }
+        }
+        private async Task SeparateAsync(InworldStereoSeparator? separator,Func<Task<InworldStereoSeparator>>? reopen,bool discover){
+            var current=separator;
+            uint expected=0,baseOffset=0;
             try{
                 await foreach(var f in capture.ReadAllAsync(Token)){
-                    if(separator==null){
-                        isolated.Add(f with{Pcm=SpeechPcm.Mono(f.Pcm)});
-                        Interlocked.Add(ref isolatedFrames,f.Frames);
-                    }else{
-                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
-                        foreach(var separated in await separator.PushSeparatedAsync(input,Token)){
-                            var p=separated.Background;
-                            isolated.Add(new(p.Ordinal,p.Frames,sourceStart.AddSeconds(p.Ordinal/(double)SurfaceWire.AudioRate),separated.VoiceMonoPcm));
-                            Interlocked.Add(ref isolatedFrames,p.Frames);
+                    try{
+                        if(current==null&&reopen!=null){
+                            await Task.Delay(2000,Token);
+                            current=await reopen();
+                            baseOffset=expected=f.Offset;
+                            Console.WriteLine("Native Inworld recovered; speech isolation resumed.");
                         }
+                        if(f.Offset!=expected){
+                            // Retain the model; reset its streaming context across a gap.
+                            if(current!=null)await current.ResetStreamAsync(Token);
+                            baseOffset=f.Offset;
+                            Console.Error.WriteLine("Audio isolation resumed at the next retained capture interval.");
+                        }
+                        expected=checked(f.Offset+f.Frames);
+                        if(current==null)QueueIsolated(f with{Pcm=SpeechPcm.Mono(f.Pcm)},false);
+                        else{
+                            var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset-baseOffset,f.Frames,0,0,f.Pcm);
+                            foreach(var separated in await current.PushSeparatedAsync(input,Token)){
+                                var p=separated.Background;
+                                uint offset=checked(baseOffset+p.Ordinal);
+                                QueueIsolated(new(offset,p.Frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),separated.VoiceMonoPcm),discover);
+                            }
+                        }
+                    }catch(Exception ex) when(reopen!=null&&!Token.IsCancellationRequested&&
+                        (ex is IOException or OperationCanceledException or TimeoutException or InvalidDataException or System.ComponentModel.Win32Exception)){
+                        if(current!=null)await current.DisposeAsync();
+                        current=null;
+                        Console.Error.WriteLine("Native Inworld stalled or failed ("+ex.GetType().Name+"); restarting isolation without stopping capture.");
+                        RecordGap("inworld_provider_recovery");
                     }
                 }
-            }finally{isolated.Complete();}
+            }finally{
+                if(current!=null)await current.DisposeAsync();
+                isolated.Complete();speakerAudio.Complete();
+            }
         }
         private async Task RecognizeAsync(IWhisperSpeechStreamer asr){
             var format=new PcmAudioFormat{SampleRateHz=SurfaceWire.AudioRate,Channels=1,BitsPerSample=16,Encoding="pcm_s16le"};
@@ -380,85 +428,86 @@ namespace Wds.Roots.Speech
                     CapturedAt=sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),Source="roots-wasapi"},Token);
             }
             try{
-                await foreach(var f in isolated.ReadAllAsync(Token))await Feed(f.Pcm,f.Offset,f.Frames);
+                uint expected=0;
+                await foreach(var f in isolated.ReadAllAsync(Token)){
+                    if(f.Offset!=expected){
+                        await pipeline.CancelListeningAsync(Token);
+                        await pipeline.StartListeningAsync(Token);
+                        Console.Error.WriteLine("Whisper resumed after a PCM coverage gap; partial utterance reset.");
+                    }
+                    expected=checked(f.Offset+f.Frames);
+                    try{await Feed(f.Pcm,f.Offset,f.Frames);}
+                    catch(Exception ex) when(!Token.IsCancellationRequested&&(ex is HttpRequestException or OperationCanceledException or IOException)){
+                        Console.Error.WriteLine("Whisper segment failed or timed out ("+ex.GetType().Name+"); continuing with the next utterance.");
+                        RecordGap("whisper_provider_failure");
+                        if(segmentId.Length!=0)try{await asr.CancelSegmentAsync(segmentId,CancellationToken.None);}catch{}
+                        await pipeline.CancelListeningAsync(Token);
+                        await pipeline.StartListeningAsync(Token);
+                    }
+                }
             }finally{await pipeline.CancelListeningAsync(CancellationToken.None);}
         }
 
 
-        // NeMo owns the speaker-change timeline; ASR receives completed,
-        // bounded regions in order. No source audio is written to disk.
-        // A separate bounded ASR worker lets diarization keep advancing
-        // while the previous utterance is being transcribed.
-        private async Task RecognizeDiarizedAsync(IWhisperSpeechStreamer asr,InworldStereoSeparator separator,
-            SpeakerWorker worker,SpeakerTracks tracks){
-            using var linked=CancellationTokenSource.CreateLinkedTokenSource(Token);
-            var ct=linked.Token;
-            var regions=Channel.CreateBounded<(SpeakerRegion Audio,string? Track)>(new BoundedChannelOptions(12){
-                SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
-            async Task Produce(){
-                void Queue(IReadOnlyList<SpeakerRegion> batch){
-                    foreach(var r in batch){
-                        string? track=tracks.Observe(r);
-                        // Keep even short/ambiguous speech for ASR; only a
-                        // confidently matched exclusive channel gets a Star.
-                        if(!regions.Writer.TryWrite((r,track)))
-                            throw new IOException("Speech region queue exhausted.");
-                    }
-                }
-                try{
-                    await foreach(var f in capture.ReadAllAsync(ct)){
-                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
-                        foreach(var separated in await separator.PushSeparatedAsync(input,ct)){
-                            Interlocked.Add(ref isolatedFrames,separated.Background.Frames);
-                            Queue(await worker.PushAsync(separated.VoiceMonoPcm,separated.Background.Ordinal,ct));
-                        }
-                    }
-                    if(!ct.IsCancellationRequested)Queue(await worker.FinishAsync(ct));
-                }finally{regions.Writer.TryComplete();}
-            }
-            async Task Consume(){
-                ulong next=0;
-                var format=PcmAudioFormat.Mono16Khz();
-                await foreach(var item in regions.Reader.ReadAllAsync(ct)){
-                    var r=item.Audio;
-                    string id=Guid.NewGuid().ToString("N");
+        // Optional speaker inference runs on its own queue and cannot
+        // interrupt ordinary translation. Batch 250 ms to reduce pipe overhead.
+        private async Task DiscoverAsync(SpeakerWorker worker,SpeakerTracks tracks){
+            const int batchFrames=SurfaceWire.AudioRate/4;
+            var batch=new byte[(batchFrames+SurfaceWire.MaxAudioFrames)*2];
+            int used=0;
+            uint expected=0,first=0,baseOffset=0;
+            long lastReport=0;
+            void Observe(IReadOnlyList<SpeakerRegion> results){
+                foreach(var region in results){
                     try{
-                        await asr.BeginSegmentAsync(id,format,new WhisperTranscriptionOptions{
-                            Language="auto",Prompt="",TranslateToEnglish=false
-                        },ct);
-                        await asr.PushAudioAsync(id,r.Pcm,0,r.Pcm.Length,ct);
-                        var result=await asr.EndSegmentAsync(id,ct);
-                        ct.ThrowIfCancellationRequested();
-                        if(result.SegmentId!=id)throw new InvalidDataException("ASR region correlation.");
-                        string text=result.Text.Trim();
-                        if(text.Length==0)continue;
-                        if(text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>SurfaceWire.MaxText)
-                            throw new InvalidDataException("Invalid transcript length.");
-                        var job=new TranscriptJob(++next,sourceStart.AddSeconds(r.First/(double)SpeakerRegion.Rate),
-                            sourceStart.AddSeconds(r.End/(double)SpeakerRegion.Rate),text,item.Track);
-                        ReportTranscript(job);
-                        // No voice embeddings or source voice associations
-                        // enter Experience until the explicit later feature.
-                        CommitOriginal(job,"und");Interlocked.Increment(ref completed);
-                        if(!transcripts.Writer.TryWrite(job)){
-                    Interlocked.Increment(ref translationDropped);
-                    Console.Error.WriteLine($"Speech segment {job.Number}: translation queue full; segment not submitted.");
-                }
-                    }catch{
-                        try{await asr.CancelSegmentAsync(id,CancellationToken.None);}catch{}
-                        throw;
-                    }finally{Array.Clear(r.Pcm);}
+                        string? track=tracks.Observe(region);
+                        speakerTimeline.Add(baseOffset+region.First*3,baseOffset+region.End*3,track);
+                        Interlocked.Increment(ref speakerRegions);
+                    }finally{Array.Clear(region.Pcm);Array.Clear(region.Embedding);}
                 }
             }
-            Task producer=Produce(),consumer=Consume();
+            async Task SendAsync(){
+                if(used==0)return;
+                var pcm=batch.AsSpan(0,used).ToArray();
+                int frames=used/2;
+                var clock=Stopwatch.StartNew();
+                try{
+                    var regions=await worker.PushAsync(pcm,first-baseOffset,Token);
+                    Interlocked.Add(ref speakerInferenceMs,clock.ElapsedMilliseconds);
+                    Interlocked.Add(ref speakerFrames,frames);
+                    Observe(regions);
+                    if(options.TraceSpeech&&speakerFrames-lastReport>=5L*SurfaceWire.AudioRate){
+                        lastReport=speakerFrames;
+                        Console.WriteLine($"Speaker discovery: analyzed {speakerFrames/(double)SurfaceWire.AudioRate:0.00}s; pending {speakerAudio.BufferedFrames/(double)SurfaceWire.AudioRate:0.00}s; inference {speakerInferenceMs} ms; regions {speakerRegions}.");
+                    }
+                }finally{Array.Clear(pcm);}
+                used=0;
+            }
             try{
-                Task first=await Task.WhenAny(producer,consumer);await first;
-                if(first==producer)await consumer;
-                else await producer;
+                await foreach(var frame in speakerAudio.ReadAllAsync(Token)){
+                    if(frame.Offset!=expected){
+                        used=0;tracks.ResetStream();
+                        await worker.ResetAsync(Token);
+                        baseOffset=frame.Offset;
+                        Console.WriteLine("Speaker discovery resumed at the next retained audio interval.");
+                    }
+                    expected=checked(frame.Offset+frame.Frames);
+                    if(used==0)first=frame.Offset;
+                    if(frame.Pcm.Length!=(int)frame.Frames*2||used+frame.Pcm.Length>batch.Length)
+                        throw new InvalidDataException("Speaker input geometry.");
+                    Buffer.BlockCopy(frame.Pcm,0,batch,used,frame.Pcm.Length);
+                    used+=frame.Pcm.Length;
+                    if(used>=batchFrames*2)await SendAsync();
+                }
+                if(!Token.IsCancellationRequested){await SendAsync();Observe(await worker.FinishAsync(Token));}
+            }catch(OperationCanceledException) when(Token.IsCancellationRequested){}
+            catch(Exception ex){
+                Interlocked.Exchange(ref speakerDisabled,1);
+                Console.Error.WriteLine("Voice discovery unavailable for this session ("+ex.GetType().Name+"); ordinary translation continues with the configured voice.");
             }finally{
-                linked.Cancel();
-                try{await Task.WhenAll(producer,consumer);}catch{}
-                while(regions.Reader.TryRead(out var item))Array.Clear(item.Audio.Pcm);
+                Array.Clear(batch);
+                speakerAudio.Complete();speakerAudio.DiscardPending();
+                await worker.DisposeAsync();
             }
         }
 
@@ -526,20 +575,47 @@ namespace Wds.Roots.Speech
                     deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
                     // Snapshot the selection once at the phrase boundary.
                     // A pending Forge never delays already translated text.
-                    VoicePreset preset=tracks?.GetReady(job.Source.TrackId)??options.Voice!;
+                    string? track=null;
+                    if(tracks!=null&&Volatile.Read(ref speakerDisabled)==0){
+                        long first=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
+                        long end=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
+                        track=speakerTimeline.Match(first,end);
+                    }
+                    VoicePreset preset=tracks?.GetReady(track)??options.Voice!;
+                    if(options.TraceSpeech&&tracks!=null)
+                        Console.WriteLine($"Speech segment {job.Source.Number}: voice {(preset==options.Voice?"fallback preset":"discovered synthetic Star")}.");
                     var req=new ForgeServiceRequest{
                         Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(preset.Actor),
                         Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
                     };
                     var timer=Stopwatch.StartNew();long frames=0,first=-1,deviceWaitMs=0;
-                    await renderer.WithPreset(preset).RenderAsync(req,epoch,job.Source.Number,p=>{
-                        deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
-                        if(p.Kind==SurfaceWire.Pcm){if(first<0)first=timer.ElapsedMilliseconds;frames+=p.Frames;}
-                        long before=timer.ElapsedMilliseconds;
-                        output.Submit(p,deadline.Token);
-                        deviceWaitMs+=timer.ElapsedMilliseconds-before;
-                        deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
-                    },deadline.Token);
+                    uint nextOrdinal=0;
+                    bool ended=false;
+                    Exception? outputFailure=null;
+                    try{
+                        await renderer.WithPreset(preset).RenderAsync(req,epoch,job.Source.Number,p=>{
+                            deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
+                            if(p.Kind==SurfaceWire.Pcm&&first<0)first=timer.ElapsedMilliseconds;
+                            long before=timer.ElapsedMilliseconds;
+                            try{output.Submit(p,deadline.Token);}
+                            catch(Exception ex){outputFailure=ex;throw;}
+                            deviceWaitMs+=timer.ElapsedMilliseconds-before;
+                            if(p.Kind==SurfaceWire.Pcm){frames+=p.Frames;nextOrdinal=p.Ordinal+1;}
+                            else if(p.Kind==SurfaceWire.End)ended=true;
+                            deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
+                        },deadline.Token);
+                    }catch(Exception ex) when(!voiceToken.IsCancellationRequested&&output.Failure==null&&
+                        (outputFailure==null||outputFailure is OperationCanceledException)&&
+                        (ex is IOException or HttpRequestException or OperationCanceledException or TimeoutException)){
+                        // Close only the incomplete phrase. The output queue
+                        // keeps every accepted PCM frame and later phrases.
+                        if(nextOrdinal>0&&!ended)
+                            output.Submit(new(SurfaceWire.End,epoch,job.Source.Number,nextOrdinal,0,0,0,[]),voiceToken);
+                        Interlocked.Increment(ref dropped);
+                        Interlocked.Exchange(ref lastRenderBoundary,output.SubmittedFrames);
+                        Console.Error.WriteLine($"Speech segment {job.Source.Number}: TTS stalled or failed ({ex.GetType().Name}); preserving accepted audio and continuing.");
+                        continue;
+                    }
                     Interlocked.Exchange(ref lastRenderBoundary,output.SubmittedFrames);
                     Interlocked.Increment(ref rendered);
                     double durationMs=frames*1000.0/SurfaceWire.AudioRate;

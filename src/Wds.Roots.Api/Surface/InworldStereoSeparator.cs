@@ -19,6 +19,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
     private readonly short[] pending=new short[MaxPending*2];
     private uint written,read;
     private bool failed;
+    private int disposed;
     public uint LatencySamples {get;private set;}
     private InworldStereoSeparator(Process process,ulong epoch)
     {
@@ -61,6 +62,21 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             return adapter;
         }catch{await adapter.DisposeAsync();throw;}
     }
+    // The same native model survives a dropped PCM interval; only its
+    // streaming context and uncommitted alignment buffer are discarded.
+    public async Task ResetStreamAsync(CancellationToken ct){
+        if(failed)throw new InworldStreamException("cannot reset a failed native Inworld stream");
+        try{
+            using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(10));
+            var token=limit.Token;
+            byte[] command=new byte[4];BinaryPrimitives.WriteUInt32LittleEndian(command,uint.MaxValue);
+            await input.WriteAsync(command,token);await input.FlushAsync(token);
+            byte[] ack=new byte[4];await output.ReadExactlyAsync(ack,token);
+            if(!ack.AsSpan().SequenceEqual("RVR1"u8))throw new InworldStreamException("native Inworld reset handshake");
+            written=read=0;
+        }catch{failed=true;throw;}
+    }
     private static short Sample(byte[] p,int index)=>BinaryPrimitives.ReadInt16LittleEndian(p.AsSpan(index*2));
     private static short Saturate(float x)=>(short)Math.Clamp(MathF.Round(x),short.MinValue,short.MaxValue);
     // One caller serializes input. Returns final background packets in source
@@ -92,7 +108,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             }
             written+=original.Frames;
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
             var token=timeout.Token;
             await input.WriteAsync(request,token);await input.FlushAsync(token);
             byte[] header=new byte[12];await output.ReadExactlyAsync(header,token);
@@ -125,7 +141,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
             }
             read+=count;return result;
         }catch(OperationCanceledException ex) when(!ct.IsCancellationRequested){
-            failed=true;throw new InworldStreamException("native Inworld did not return PCM within 2 seconds",ex);
+            failed=true;throw new InworldStreamException("native Inworld did not return PCM within 15 seconds",ex);
         }catch(IOException ex) when(ex is not InworldStreamException){
             failed=true;
             try{await process.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromMilliseconds(250),ct);}catch(TimeoutException){}catch(OperationCanceledException){}
@@ -134,6 +150,7 @@ public sealed class InworldStereoSeparator : IAsyncDisposable
         }catch{failed=true;throw;}
     }
     public async ValueTask DisposeAsync(){
+        if(Interlocked.Exchange(ref disposed,1)!=0)return;
         failed=true;
         try{process.StandardInput.Close();}catch(Exception){}
         try{

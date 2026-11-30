@@ -21,6 +21,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     private readonly Task drain;
     private readonly Stream input,output;
     private long sent,lastEnd;
+    private int disposed;
     public string ModelFingerprint {get;}
     private SpeakerWorker(Process child,string fingerprint){
         this.child=child;ModelFingerprint=fingerprint;
@@ -106,6 +107,8 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         // Both model files are verified above; the SDKs load only these paths.
         var p=Process.Start(start)??throw new IOException("Speaker worker failed to start.");
         var worker=new SpeakerWorker(p,camPin.Hash.ToLowerInvariant());
+        // Optional inference should yield CPU time to the live audio path.
+        try{p.PriorityClass=ProcessPriorityClass.BelowNormal;}catch{}
         try{
             owner.Attach(p);
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -121,10 +124,19 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         sent+=pcm.Length/2;
         return await ExchangeAsync(pcm,ct);
     }
+    public async Task ResetAsync(CancellationToken ct){
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(15));
+        byte[] command=new byte[4];BinaryPrimitives.WriteUInt32LittleEndian(command,uint.MaxValue);
+        await input.WriteAsync(command,limit.Token);await input.FlushAsync(limit.Token);
+        byte[] ack=new byte[4];await output.ReadExactlyAsync(ack,limit.Token);
+        if(!ack.AsSpan().SequenceEqual("RSR1"u8))throw new InvalidDataException("Speaker reset handshake.");
+        sent=lastEnd=0;
+    }
     public Task<IReadOnlyList<SpeakerRegion>> FinishAsync(CancellationToken ct)=>ExchangeAsync([],ct);
     private async Task<IReadOnlyList<SpeakerRegion>> ExchangeAsync(byte[] pcm,CancellationToken ct){
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(8));var token=timeout.Token;
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));var token=timeout.Token;
         byte[] h=new byte[24];
         BinaryPrimitives.WriteUInt32LittleEndian(h,(uint)pcm.Length/2);
         await input.WriteAsync(h.AsMemory(0,4),token);
@@ -161,6 +173,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         return regions;
     }
     public async ValueTask DisposeAsync(){
+        if(Interlocked.Exchange(ref disposed,1)!=0)return;
         try{if(!child.HasExited){child.Kill(entireProcessTree:true);await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));}}catch{}
         try{await drain.WaitAsync(TimeSpan.FromMilliseconds(500));}catch{}
         child.Dispose();
