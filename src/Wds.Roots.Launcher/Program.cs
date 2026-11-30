@@ -36,8 +36,8 @@ internal static class Program
                 if (!owned) return 0;
                 // The tray launches this role normally; direct execution also
                 // starts the service without recursively opening another UI.
-                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                try { LauncherProtocol.SendOrStartAsync(new("start"), deadline.Token).GetAwaiter().GetResult(); }
+                using var uiDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                try { LauncherProtocol.SendOrStartAsync(new("start"), uiDeadline.Token).GetAwaiter().GetResult(); }
                 catch (Exception e) { RootsDailyLog.Write("Launcher", e.Message); }
                 using var window = new RootsWindow();
                 try { Application.Run(window); }
