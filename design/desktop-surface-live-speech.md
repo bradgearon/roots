@@ -4,12 +4,12 @@ The opt-in system-playback speech sidecar does not change the existing Surface l
 
 ## Actual service boundary
 
-Six Stars already provides WhisperSpeechInputPipeline (PCM input, VAD, completed utterance transcription), LocalWhisperHttpSpeechStreamer, QwenCppHttpStreamingVoiceGenerator (24 kHz mono PCM windows), and transport-neutral ForgeServiceRequest, ForgeActorReference and ForgeOperations.VoiceRender. IForgeService currently implements content generation and review only; there is no existing remote voice.render service. Roots binds the real Forge voice.render request to the existing local streaming generator without calling actor.respond or updating actor memory, emotion or relationships. The optional project references an existing Six Stars checkout; no vendored provider, model upgrades, new ASR engine or hosted fallback. The integration was authored against the observed Six Stars API revision. The provider repository is private, so public CI never checks it out or receives private-repository credentials. The full provider build runs locally with the existing checkout.
+Six Stars already provides WhisperSpeechInputPipeline (PCM input, VAD, completed utterance transcription), LocalWhisperHttpSpeechStreamer, QwenCppHttpStreamingVoiceGenerator (24 kHz mono PCM windows), and transport-neutral ForgeServiceRequest, ForgeActorReference and ForgeOperations.VoiceRender. IForgeService currently implements content generation and review only; there is no existing remote voice.render service. Roots binds the real Forge voice.render request to the existing local streaming generator without calling actor.respond or updating actor memory, emotion or relationships. The optional project references an existing Six Stars checkout at build time; no vendored provider, model upgrades, new ASR engine or hosted fallback. The built app reads its copied voice profile and reference from its output directory, not the source checkout at runtime. The integration was authored against the observed Six Stars API revision. The provider repository is private, so public CI never checks it out or receives private-repository credentials. The full provider build runs locally with the existing checkout.
 
 ## Build and launch
 
 1. Start the existing Roots host with launch.cmd. Start your existing Six Stars local Whisper and qwentts.cpp services separately; verify the ports (defaults below). No Roots launcher changes those processes.
-2. In a Windows command shell, configure paths to the existing local resources. Example values are placeholders, not installed paths.
+2. In a Windows command shell, configure paths to the existing local resources. The build automatically selects a single adjacent checkout containing Wds.SixStars.Api, or accepts an explicit SIX_STARS_ROOT if there are several. That variable is not required when launching a built application. Example values are placeholders, not installed paths.
 
     set "SIX_STARS_ROOT=U:\the-six-stars"
     set "ROOTS_INWORLD_PYTHON=C:\path\to\existing\python.exe"
@@ -21,7 +21,7 @@ Six Stars already provides WhisperSpeechInputPipeline (PCM input, VAD, completed
     launch-speech.cmd --target en --interpret --voice elusiaa
     launch-speech.cmd --all-audio --target en --interpret --voice elusiaa --record
 
-   Mix mode does not record transcripts unless `--record` is supplied and Experience is enabled. Use it only when all audible playback is intended for processing. A legacy `--pid 12345` option still selects one application tree and requires focus within 15 seconds.
+   Startup reports missing local files, configuration names and the optional speaker worker explicitly, without logging captured speech, provider messages or token contents. Mix mode does not record transcripts unless `--record` is supplied and Experience is enabled. Use it only when all audible playback is intended for processing. A legacy `--pid 12345` option still selects one application tree and requires focus within 15 seconds.
 
    Default ASR is http://127.0.0.1:8000/inference and TTS http://127.0.0.1:8101; override with --asr or --tts for existing local services. Only numeric loopback HTTP is accepted; redirects and proxies disabled. Source is automatic. The existing Roots FastText model and correlated local Surface v2 translation socket are used, no model/llama/CUDA changes. Qwen target language support is the existing Six Stars normalizer subset, not every PLaMo language.
 
