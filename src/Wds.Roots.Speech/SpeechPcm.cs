@@ -9,7 +9,7 @@ internal sealed class SpeechSetupException(string message):Exception(message){}
 internal static class SpeechSetup
 {
     internal static string OutputBackend(string? value){
-        string backend=string.IsNullOrWhiteSpace(value)?"wasapi":value.Trim().ToLowerInvariant();
+        string backend=string.IsNullOrWhiteSpace(value)?"directsound":value.Trim().ToLowerInvariant();
         if(backend is not ("wasapi" or "directsound"))throw new SpeechSetupException("ROOTS_SPEECH_OUTPUT must be wasapi or directsound.");
         return backend;
     }
