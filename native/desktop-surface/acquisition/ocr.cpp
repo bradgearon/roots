@@ -790,6 +790,7 @@ struct OcrLane::Impl {
     uint64_t nativeQuietFrames=0,nativePartialFrames=0,nativeFallbackFrames=0;
     uint64_t gpuQuietFrames=0,gpuPartialFrames=0,fullFrameReads=0,patchBytes=0;
     roots::surface::RegionActivity activity;
+    roots::surface::RegionRevisions regionRevisions;
     bool hardwareChangeMap=false;
     uint64_t regionalJobs=0,fullJobs=0,detectorInputs=0,detectorInputPixels=0;
     TrackClock::time_point lastTrackingReport{};
@@ -802,7 +803,7 @@ struct OcrLane::Impl {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
         dynamicHash=0;frameChanges.resetReference();nativeReferenceValid=false;
-        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};hardwareChangeMap=false;
+        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};regionRevisions={};hardwareChangeMap=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.clear();cropQueue.clear();
         if(debug)debug->reset(captureEpoch);
     }
@@ -1029,7 +1030,10 @@ struct OcrLane::Impl {
                             // Validate before converting to retained source space.
                             auto source=roots::surface::mapDetectionToSource(input.bounds,candidate.bounds);
                             if(!source)continue;
-                            candidate.bounds=*source;
+                            // Recover text clipped by an artificial detector ROI
+                            // edge using the retained safe, native-resolution image.
+                            candidate.bounds=roots::surface::extendClippedText(*source,input.bounds,
+                                job.pixels->width,job.pixels->height);
                             RECT r=winRect(candidate.bounds);
                             if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
                         }
@@ -1134,6 +1138,13 @@ struct OcrLane::Impl {
                 pending.reset();
             }
         }
+        // If part of a known title or line changes, discover the whole line.
+        // Hidden but recently verified bounds also supply context after a fade.
+        std::vector<PixelRect> knownBounds;
+        knownBounds.reserve(tracks.size());
+        for(auto const& t:tracks)if(now-t.lastVerified<=std::chrono::seconds(2))
+            knownBounds.push_back(pixelRect(t.row.bounds));
+        roots::surface::includeKnownText(job.tiles,knownBounds,dynamicPixels->width,dynamicPixels->height);
         auto plan=roots::surface::planDiscovery(job.tiles,dynamicPixels->width,dynamicPixels->height,job.full);
         job.full=plan.full;
         if(plan.boxes.empty())return;
@@ -1144,9 +1155,10 @@ struct OcrLane::Impl {
             job.inputs.push_back(std::move(input));++detectorInputs;
         }
         for(auto const& t:tracks)if(t.visible&&
-            (roots::surface::translationCandidate(t.row.text,t.row.confidence,true,t.row.detectorScore)||
-             (roots::surface::textEvidence(t.row.text).letters==0&&t.row.confidence>=80.f)))
+            !roots::surface::touchesDirty(job.tiles,pixelRect(t.row.bounds),dynamicPixels->width,dynamicPixels->height))
             job.known.push_back(t.row.bounds);
+        // An overlapping old track is not proof that changed glyphs were read.
+        // Only skip verified text outside the dirty tiles, even on broad scans.
         const bool full=job.full;const auto reason=job.reason;
         {
             std::lock_guard lock(workerGate);
@@ -1186,7 +1198,8 @@ struct OcrLane::Impl {
         if(hit)return winRect(*hit);
         return {};
     }
-    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now,roots::surface::FrameChangeMap& lostTiles){
+    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now,
+            roots::surface::FrameChangeMap const& dirty,roots::surface::FrameChangeMap& lostTiles){
         bool changed=false;
         if(fresh){
             ++framesTracked;
@@ -1203,7 +1216,9 @@ struct OcrLane::Impl {
             for(auto& t:tracks){
                 wasVisible.push_back(t.visible);t.visible=false;
                 auto r=pixelRect(t.row.bounds);
-                if(eligible(r)&&(sameFrame&&wasVisible.back()||
+                const bool locallyUnchanged=wasVisible.back()&&
+                    (sameFrame||!roots::surface::touchesDirty(dirty,r,p.width,p.height));
+                if(eligible(r)&&(locallyUnchanged||
                    roots::surface::shapeScore(t.pattern,p.data.data(),p.width,p.height,p.width,r)>=(t.row.detectorScore>=.65f?.80:.90))&&
                    std::none_of(claimed.begin(),claimed.end(),[&](auto const& used){
                        return RecognitionEngine::overlapFraction(used,t.row.bounds)>=0.75;
@@ -1231,7 +1246,9 @@ struct OcrLane::Impl {
             // If the source has not changed since OCR, its own bounds are
             // authoritative. For delayed discovery use approximate shape motion.
             std::optional<RECT> match;
-            if(result->hash==dynamicHash&&eligible(pixelRect(item.row.bounds)))match=item.row.bounds;
+            const bool localFresh=result->hash==dynamicHash||
+                regionRevisions.unchangedSince(pixelRect(item.row.bounds),dynamicPixels->width,dynamicPixels->height,result->hash);
+            if(localFresh&&eligible(pixelRect(item.row.bounds)))match=item.row.bounds;
             else{
                 auto const& p=*dynamicPixels;
                 if(item.row.detectorScore>=.65f&&eligible(pixelRect(item.row.bounds))&&
@@ -1270,7 +1287,7 @@ struct OcrLane::Impl {
                 // numeric counter or a weaker contradictory OCR reading.
                 if(roots::surface::translationCandidate(prior->row.text,prior->row.confidence,true,prior->row.detectorScore)&&
                    !roots::surface::translationCandidate(item.row.text,item.row.confidence,true,item.row.detectorScore))continue;
-                if(result->hash!=dynamicHash&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
+                if(!localFresh&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
                 if(same!=tracks.end()){
                     auto id=same->row.trackingId;
                     if(prior!=same)prior->visible=false;
@@ -1529,7 +1546,8 @@ struct OcrLane::Impl {
         }
         auto now=TrackClock::now();
         roots::surface::FrameChangeMap lostTiles;
-        const bool changed=advanceTracks(fresh,sameFrame,now,lostTiles);
+        regionRevisions.update(dirtyForDiscovery,dynamicHash);
+        const bool changed=advanceTracks(fresh,sameFrame,now,dirtyForDiscovery,lostTiles);
         scheduleDiscovery(hwnd,now,dirtyForDiscovery,lostTiles);
         if(fresh||changed||reprojected||!havePresentation){
             for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
