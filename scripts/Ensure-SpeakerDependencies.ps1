@@ -54,10 +54,15 @@ function Initialize-RootsSpeakerDependencies([switch]$ModelsOnly,[switch]$SdkOnl
         $nemo=Get-Sdk 'nemo-speech-0.3.0-win-x64-cpu' 'https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/nemo-speech-0.3.0-windows-x86_64-cpu.zip' '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05' '.zip'
         $sherpa=Get-Sdk 'sherpa-onnx-2.0.3-win-x64-md-release-no-tts' 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts-lib.tar.bz2' 'ebf6e870716c0a733b73048acff8efdd7d45febad8c7f06723e028194f09f045' '.tar.bz2'
         $nemoConfig=Find-One $nemo 'NeMoSpeechConfig.cmake'
-        $header=Find-One $sherpa 'c-api.h'
-        if($header.Directory.Name -ne 'c-api' -or $header.Directory.Parent.Name -ne 'sherpa-onnx'){
-            throw 'Unexpected sherpa SDK include layout.'
-        }
+        # The Windows no-TTS library package is a binary distribution.
+        # It need not contain c-api.h. Fetch the self-contained public header
+        # from the exact v2.0.3 source commit, not master or another release.
+        # Keep it outside the extracted archive so cached SDKs need no changes.
+        $sherpaInclude=Join-Path $base 'sherpa-onnx-2.0.3-include'
+        $headerDir=Join-Path $sherpaInclude 'sherpa-onnx\c-api'
+        [void](New-Item -ItemType Directory -Force -Path $headerDir)
+        $headerPath=Join-Path $headerDir 'c-api.h'
+        Get-VerifiedFile 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/38016c6e0622e90bf417c35e8b47e0eb805af417/sherpa-onnx/c-api/c-api.h' '1f738de63a206328253ff471edda96b011fa1bd6f2a028f82967a7761abc2edd' $headerPath
         $import=Find-One $sherpa 'sherpa-onnx-c-api.lib'
         $null=Find-One $nemo 'nemo_speech_asr_c.dll'
         $null=Find-One $sherpa 'sherpa-onnx-c-api.dll'
@@ -69,7 +74,7 @@ function Initialize-RootsSpeakerDependencies([switch]$ModelsOnly,[switch]$SdkOnl
             }
         }
         $env:ROOTS_NEMO_CMAKE_DIR=$nemoConfig.Directory.FullName
-        $env:ROOTS_SHERPA_INCLUDE=$header.Directory.Parent.Parent.FullName
+        $env:ROOTS_SHERPA_INCLUDE=$sherpaInclude
         $env:ROOTS_SHERPA_LIBRARY=$import.FullName
         $env:ROOTS_SPEAKER_DLL_DIRS=(@($dlls | ForEach-Object {$_.Directory.FullName} | Sort-Object -Unique) -join ';')
     }
