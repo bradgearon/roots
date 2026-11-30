@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"การเตรียมการ"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"คำนามและคำกริยาแบบสุ่มทางวิทยาการรหัสลับ แบบจำลองสติปัญญาทั่วไปที่คัดเลือกจะเลือกคู่คำ 5 คู่ และแก้ไขในระดับท้องถิ่นผ่านการร้องขอสองครั้ง ไม่มีการบันทึกหรือแชร์ข้อมูลใดๆ"</string>
+    <string name="roots_ui_download_selected_model">"ดาวน์โหลดโมเดลที่เลือก"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"สร้างคำนามและคำกริยาใหม่"</string>
+    <string name="roots_ui_profile">"โปรไฟล์"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"ให้คะแนนแต่ละความละเอียดในคำขอ 2"</string>
+    <string name="roots_ui_run_two_requests">"รันคำขอ 2 รายการ"</string>
+    <string name="roots_ui_ready">"พร้อมแล้ว"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · การเลือกและการดำเนินการทั่วไป"</string>
+    <string name="roots_ui_not_run">"ไม่ได้รัน"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · การเลื่อนตำแหน่งและความละเอียด"</string>
+    <string name="roots_ui_independent_request_2_input">"คำขออิสระ 2 อินพุต"</string>
+    <string name="roots_ui_not_prepared">"ไม่ได้เตรียมไว้"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"คำนาม: %1$s\n\nคำกริยา: %2$s"</string>
+    <string name="roots_ui_waiting">"กำลังรอ…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"กำลังรอการเลือกที่ถูกต้อง"</string>
+    <string name="roots_ui_not_started">"ยังไม่เริ่มต้น"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"รออยู่ในเอนจินเทียมคำสั่งท้องถิ่น…"</string>
+    <string name="roots_ui_generating">"กำลังสร้าง…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"ผลลัพธ์โมเดลไม่ถูกต้อง:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"ยังไม่เริ่มต้น — คำขอที่ 1 ไม่ถูกต้อง"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"ไม่พร้อม — คำขอที่ 1 ไม่เสร็จสมบูรณ์"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"ยังไม่เริ่มต้น — คำขอที่ 1 ไม่เสร็จสมบูรณ์"</string>
+    <string name="roots_ui_request_2_failed">"คำขอที่ 2 ล้มเหลว"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 คำขอ · รวม %2$s ms\nการคัดเลือก: %3$s tokens · ความละเอียด: %4$s tokens"</string>
+</resources>

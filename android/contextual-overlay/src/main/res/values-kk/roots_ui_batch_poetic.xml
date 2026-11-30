@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Дайындау"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Криптографиялық тұрғыдан кездейсоқ аттар мен етістіктер. Таңдалған жалпы интеллект моделі бес жұпты таңдап, оларды екі сұраныс арқылы жергілікті түрде шешеді. Ештеңе сақталмайды немесе бөлісілмейді."</string>
+    <string name="roots_ui_download_selected_model">"Таңдалған модельді жүктеу"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Жаңа зат есімдер мен етістіктерді жасаңыз"</string>
+    <string name="roots_ui_profile">"Профиль"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Сұраныс 2-дегі әрбір шешімді бағалаңыз"</string>
+    <string name="roots_ui_run_two_requests">"Екі сұраныс орындау"</string>
+    <string name="roots_ui_ready">"Дайын"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Таңдау және әдеттегі әрекет"</string>
+    <string name="roots_ui_not_run">"Жүргізілмеді"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Жылжыма және ажыратымдылық"</string>
+    <string name="roots_ui_independent_request_2_input">"Тәуелсіз сұраныс 2 кіріс"</string>
+    <string name="roots_ui_not_prepared">"Дайындалмаған"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Есімдіктер: %1$s\n\nЕрекшеліктер: %2$s"</string>
+    <string name="roots_ui_waiting">"Күтіп тұрмын…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Тиісті таңдауды күтуде"</string>
+    <string name="roots_ui_not_started">"Басталмады"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Жергілікті инференция қозғалтқышында кезекте…"</string>
+    <string name="roots_ui_generating">"Жасалып жатыр…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Модель шығысы жарамсыз:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Басталмады — 1 сұраныс жарамсыз"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Дайындалмаған — 1-ші сұраныс толық орындалмады"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Басталмады — 1-ші сұраныс аяқталмады"</string>
+    <string name="roots_ui_request_2_failed">"2-ші сұраныс сәтсіз аяқталды"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 сұраныс · жалпы %2$s мс\nТаңдау: %3$s токен · ажыратымдылық: %4$s токен"</string>
+</resources>

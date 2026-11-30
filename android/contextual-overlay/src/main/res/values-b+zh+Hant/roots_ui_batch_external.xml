@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"載入公開知識…"</string>
+    <string name="roots_ui_encounters">"‹ 邂逅"</string>
+    <string name="roots_ui_could_not_read_external_publications">"無法讀取外部出版物"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s 近期收據 · 自動保留為外部參考"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"來源對等方 %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"保留於主樹狀結構中"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree 保留"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree 保留"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"要把公眾資訊引入你的 Tree 嗎？"</string>
+    <string name="roots_ui_bring_inside">"帶進室內"</string>
+    <string name="roots_ui_imported_into_your_tree">"匯入您的樹狀系統"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"匯入失敗 · 未授予私人存取權限"</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"ညှိနှိုင်းမှု ပြောင်းလဲသွားပါသည် · Rank ကို နှိပ်ပါ / အပ်ဒိတ်လုပ်ပါ"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"အပြင်ဘက်အသိပညာအသစ်များကို သိမ်းဆည်းထားသည် · အဆင်သင့်ဖြစ်ပါက Rank ကို နှိပ်ပါ / အသစ်ပြန်လည်ဖြည့်စွက်ပါ"</string>
+    <string name="roots_ui_native_tree_unavailable">"ဒေသခံသစ်ပင် မရရှိနိုင်ပါ"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nအချိန်မှတ်တမ်းရှိ စာသားများကို သိမ်းဆည်းရန်နှင့် ရှာဖွေကြည့်ရှုရန် Tree အထောက်အကူပြုမှုဖြင့် Roots များကို တည်ဆောက်ပါ။ တည်ဆောက်နည်းလမ်းများအတွက် Tree of Life ကို ဖွင့်ကြည့်ပါ။"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ပထမဦးစွာ Settings တွင် X စာသားလုပ်ဆောင်ခြင်းကို အသက်သွင်းပါ။ ဒေသဆိုင်ရာ အသိပညာများကို သိမ်းဆည်းခြင်းသည် သီးခြားရွေးချယ်မှုတစ်ခု ဖြစ်ပါသည်။"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"မြင်တွေ့ရသော X စာသားအားလုံးကို ဒေသတွင်း၌ပင် ထိန်းသိမ်းမလား?"</string>
+    <string name="roots_ui_reading_local_knowledge">"ဒေသဆိုင်ရာ အချက်အလက်များကို ဖတ်ရှုခြင်း…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"ကိုက်ညီသော အသိပညာအားလုံးကို ပြသထားသည်"</string>
+    <string name="roots_ui_ranking">"အဆင့်သတ်မှတ်ခြင်း…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s အသိပညာမှတ်တမ်းများ · %2$s အပိုင်းအစများ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"သင့်သစ်ပင်တွင် အရာမရှိပါ။ Roots Mesh မှ အသိပညာများကို လက်ခံရယူပါ သို့မဟုတ် local capture ကို အသက်သွင်းပါ။"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"တူညီသော မှတ်တမ်းများ မတွေ့ရှိပါ။ အခြားစကားလုံးတစ်ခုဖြင့် ရှာဖွေပါ သို့မဟုတ် X ကို ကြည့်ရှုပါ။"</string>
+    <string name="roots_ui_retry">"ပြန်လည်ကြိုးစားရန်"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"ဒေသတွင်း Tree ကို rank ပြုလုပ်၍မရခဲ့ပါ။"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"ဒေသဆိုင်ရာ အချက်အလက်များ မရှိပါ။ Tree of Life ကို စစ်ဆေးပြီး configuration ကို တည်ဆောက်ပါ။"</string>
+</resources>

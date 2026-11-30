@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"கடைசி 100 முயற்சிகள் · டெஸ்க்டாப் நிறைவு என்பது அங்கீகரிக்கப்பட்ட பதிலைக் குறிக்கும். ஆதார உரை இங்கே சேமிக்கப்படுவதில்லை."</string>
+    <string name="roots_ui_clear_history">"தெளிவான வரலாறு"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"சேமிக்கப்பட்ட அனுமான வரலாற்றை நீக்குவதா?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"இதுவரை எந்தக் கோரிக்கைகளும் பதிவு செய்யப்படவில்லை."</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"കോർഡിനേഷൻ മാറി · Rank ടാപ്പ് ചെയ്യുക / റിഫ്രഷ് ചെയ്യുക"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"പുതിയ ബാഹ്യ അറിവ് സംഭരിച്ചു · തയ്യാറായിക്കഴിഞ്ഞാൽ Rank ടാപ്പ് ചെയ്യുക / റിഫ്രഷ് ചെയ്യുക"</string>
+    <string name="roots_ui_native_tree_unavailable">"നേറ്റീവ് ട്രീ ലഭ്യമല്ല"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nടൈംലൈൻ ടെക്സ്റ്റ് സൂക്ഷിക്കുന്നതിനും പരിശോധിക്കുന്നതിനുമായി ട്രീ സപ്പോർട്ട് ഉള്ള ബിൽഡ് റൂട്ടുകൾ നിർമ്മിക്കുക. നിർമ്മാണ നിർദ്ദേശങ്ങൾക്കായി ട്രീ ഓഫ് ലൈഫ് തുറക്കുക."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ആദ്യം Settings-ൽ X ടെക്സ്റ്റ് പ്രോസസ്സിംഗ് സക്രിയമാക്കുക. ലോക്കൽ നോളജ് റിറ്റെൻഷൻ എന്നത് പ്രത്യേകമായി തിരഞ്ഞെടുക്കാവുന്ന ഒന്നാണ്."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"കാണുന്നതെല്ലാം X ടെക്സ്റ്റുകളും ലോക്കലായി നിലനിർത്തണോ?"</string>
+    <string name="roots_ui_reading_local_knowledge">"പ്രാദേശിക അറിവ് വായിക്കുന്നു…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"പൊരുത്തപ്പെടുന്ന എല്ലാ അറിവുകളും പ്രദർശിപ്പിച്ചിരിക്കുന്നു"</string>
+    <string name="roots_ui_ranking">"റാങ്കിംഗ്…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s അറിവ് രേഖകൾ · %2$s ഭാഗങ്ങൾ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"നിങ്ങളുടെ മരം ശൂന്യമാണ്. റൂട്ട്‌സ് മെഷിൽ നിന്ന് അറിവ് ലഭ്യമാക്കുക അല്ലെങ്കിൽ ലോക്കൽ ക്യാപ്‌ചർ സക്രിയമാക്കുക."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"ഗ്രൂപ്പ് ചെയ്ത റെക്കോർഡുകളിൽ പൊരുത്തപ്പെടുന്നതൊന്നുമില്ല. മറ്റൊരു പദം തിരയുക അല്ലെങ്കിൽ X ബ്രൗസ് ചെയ്യുക."</string>
+    <string name="roots_ui_retry">"പുനർശ്രമിക്കുക"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"ലോക്കൽ ട്രീ റാങ്ക് ചെയ്യാൻ കഴിഞ്ഞില്ല"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"പ്രാദേശിക വിവരങ്ങൾ ലഭ്യമല്ല. Tree of Life പരിശോധിച്ച് കോൺഫിഗറേഷൻ തയ്യാറാക്കുക."</string>
+</resources>

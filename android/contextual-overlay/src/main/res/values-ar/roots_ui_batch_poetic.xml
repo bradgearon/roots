@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"التحضير"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"أسماء وأفعال عشوائية تشفيرياً. يختار نموذج الذكاء العام المعتمد خمسة أزواج ويحلها محلياً في طلبين. لا يتم حفظ أو مشاركة أي شيء."</string>
+    <string name="roots_ui_download_selected_model">"تنزيل النموذج المختار"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"إنشاء أسماء وأفعال جديدة"</string>
+    <string name="roots_ui_profile">"الملف الشخصي"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"قيّم كل دقة في الطلب 2"</string>
+    <string name="roots_ui_run_two_requests">"تنفيذ طلبين"</string>
+    <string name="roots_ui_ready">"جاهز"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · الاختيار والإجراء العادي"</string>
+    <string name="roots_ui_not_run">"لم يُشغل"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · الإزاحة والدقة"</string>
+    <string name="roots_ui_independent_request_2_input">"طلب مستقل 2 مدخلات"</string>
+    <string name="roots_ui_not_prepared">"غير مجهز"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"أسماء: %1$s\n\nأفعال: %2$s"</string>
+    <string name="roots_ui_waiting">"انتظار…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"ينتظر الاختيار الصحيح"</string>
+    <string name="roots_ui_not_started">"لم يبدأ"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"متوقف على محرك الاستدلال المحلي…"</string>
+    <string name="roots_ui_generating">"جاري التوليد…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"مخرجات النموذج غير صالحة:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"لم يتم البدء — طلب 1 غير صالح"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"غير جاهز — لم تكتمل الطلب 1"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"لم يتم البدء — لم تكتمل الطلب 1"</string>
+    <string name="roots_ui_request_2_failed">"فشل الطلب 2"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\nطلبان · %2$s مللي ثانية إجمالاً\nالاختيار: %3$s رموز · الدقة: %4$s رموز"</string>
+</resources>

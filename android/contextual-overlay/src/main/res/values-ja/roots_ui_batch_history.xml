@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"直近100回の試行 · デスクトップでの完了は認証済みレスポンスを意味します。ソーステキストはここに保存されません。"</string>
+    <string name="roots_ui_clear_history">"履歴をクリア"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"保存済みの推論履歴をクリアしますか？"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"まだリクエストの記録はありません。"</string>
+</resources>

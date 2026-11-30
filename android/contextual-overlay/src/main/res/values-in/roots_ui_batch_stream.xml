@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Koordinasi berubah · ketuk Peringkat / refresh"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Pengetahuan eksternal baru telah disimpan · ketuk Peringkat / segarkan saat siap"</string>
+    <string name="roots_ui_native_tree_unavailable">"Pohon asli tidak tersedia"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nBangun Root dengan dukungan Tree untuk menyimpan dan menelusuri teks lini masa. Buka Tree of Life untuk instruksi pembangunan."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Pertama, aktifkan pemrosesan teks X di Pengaturan. Retensi pengetahuan lokal adalah pilihan terpisah."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Simpan semua teks X yang terlihat secara lokal?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Membaca pengetahuan lokal…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Semua pengetahuan yang sesuai ditampilkan"</string>
+    <string name="roots_ui_ranking">"Peringkat…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s catatan pengetahuan · %2$s fragmen · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Pohon Anda kosong. Dapatkan pengetahuan dari Roots Mesh atau aktifkan penangkapan lokal."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Tidak ada catatan grup yang cocok. Cari kata kunci lain atau telusuri X."</string>
+    <string name="roots_ui_retry">"Coba Ulang"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Tidak dapat mengurutkan Pohon lokal"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Pengetahuan lokal tidak tersedia. Periksa Tree of Life dan buat konfigurasi."</string>
+</resources>

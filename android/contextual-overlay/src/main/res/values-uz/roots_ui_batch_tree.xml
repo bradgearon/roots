@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Daraxt mavjud emas"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nNative Tree va sqlite3.c hamda sqlite3.h fayllarini o‘z ichiga olgan SQLite amalgamatiyasi yordamida Roots-larni quring."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite bo‘limini haqiqiy SQLite manba katalogingiz bilan almashtiring. Treesiz ham translyatsiya ishlaydi; mahalliy qayd etish esa ishlamaydi."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nKirish imkoniyati:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Daraxtlarni diagnostika qilish"</string>
+    <string name="roots_ui_compile_gguf">"GGUFni kompilyatsiya qiling"</string>
+    <string name="roots_ui_capture">"Qo‘lga kiritish"</string>
+    <string name="roots_ui_search_refresh_feed">"Feedni qidirish / yangilash"</string>
+    <string name="roots_ui_branch_all_records">"Tarmoq: barcha yozuvlar"</string>
+    <string name="roots_ui_view_grouped_records">"Ko‘rinish: guruhlangan yozuvlar"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Ko‘rinish: barcha xom fragmentlar"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Mahalliy daraxtlar va snapshotlarni tozalash"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s buyumlari yuklangan"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nJami saqlangan fragmentlar: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s saqlangan fragmentlar · %2$s qayd etildi · %3$s yuklandi"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nDaraxt mavjud emas: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Tegishli fragmentlar topilmadi."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Hali hech qanday guruhlangan yozuvlar yo‘q. Xni ko‘zdan kechiring yoki barcha xom fragmentlarga o‘ting."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s yuklandi · %2$sni qayd etish"</string>
+    <string name="roots_ui_query_failed_1_s">"So‘rov muvaffaqiyatsiz tugadi: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Tarmoqni tanlang"</string>
+    <string name="roots_ui_branch_1_s">"Tarmoq: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Shoxlar mavjud emas: %1$s"</string>
+    <string name="roots_ui_branch_name">"Tarmoq nomi"</string>
+    <string name="roots_ui_literal_interest_phrase">"So‘zma-so‘z qiziqish ifodasi"</string>
+    <string name="roots_ui_create_local_branch_agent">"Mahalliy branch agentini yarating"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Dastlabki agentlar mos keluvchi mahalliy fragmentlarni to‘ldiradi va to‘playdi. Lily semantik sensorlari va tashqi tadqiqotlar keyinchalik amalga oshiriladigan imkoniyatlardir."</string>
+    <string name="roots_ui_create">"Yaratish"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Ushbu agentni va uning tarmoq a\'zoligini olib tashlashmi? Kuzatuvlar saqlanib qolmoqda."</string>
+    <string name="roots_ui_clear_local_tree">"Mahalliy daraxtni tozalash?"</string>
+</resources>

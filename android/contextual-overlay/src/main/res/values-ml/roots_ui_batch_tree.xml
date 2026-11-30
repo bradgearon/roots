@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"മരം ലഭ്യമല്ല"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nനേറ്റീവ് ട്രീയും sqlite3.c, sqlite3.h എന്നിവ അടങ്ങിയ ഒരു SQLite അമല്ഗേഷനും ഉപയോഗിച്ച് റൂട്ട്‌സ് നിർമ്മിക്കുക."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite എന്നതിന് പകരം നിങ്ങളുടെ യഥാർത്ഥ SQLite സോഴ്സ് ഡയറക്ടറി നൽകുക. Tree ഇല്ലാതെ പോലും ട്രാൻസ്‌ലേഷൻ പ്രവർത്തിക്കും; ലോക്കൽ ക്യാപ്‌ചർ പ്രവർത്തിക്കില്ല."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nലഭ്യത:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"മരങ്ങളുടെ പരിശോധന"</string>
+    <string name="roots_ui_compile_gguf">"GGUF കംപൈൽ ചെയ്യുക"</string>
+    <string name="roots_ui_capture">"പിടിക്കുക"</string>
+    <string name="roots_ui_search_refresh_feed">"ഫീഡ് തിരയുക / പുതുക്കുക"</string>
+    <string name="roots_ui_branch_all_records">"ബ്രാഞ്ച്: എല്ലാ റെക്കോർഡുകളും"</string>
+    <string name="roots_ui_view_grouped_records">"കാഴ്ച: ഗ്രൂപ്പ് ചെയ്ത റെക്കോർഡുകൾ"</string>
+    <string name="roots_ui_view_all_raw_fragments">"കാഴ്ച: എല്ലാ റോ ഫ്രാഗ്‌മെന്റുകളും"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"ലോക്കൽ ട്രീയും സ്നാപ്ഷോട്ടുകളും ക്ലിയർ ചെയ്യുക"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s ഐറ്റങ്ങൾ ലോഡ് ചെയ്തു"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nആകെ സംഭരിച്ച ഫ്രാഗ്‌മെന്റുകൾ: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s സ്റ്റോർ ചെയ്ത ഫ്രാഗ്‌മെന്റുകൾ · ക്യാപ്‌ചർ %2$s · %3$s ലോഡ് ചെയ്തു"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nട്രീ ലഭ്യമാകുന്നില്ല: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"പൊരുത്തപ്പെടുന്ന ഫ്രാഗ്‌മെന്റുകളൊന്നുമില്ല."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"ഇതുവരെ ഗ്രൂപ്പ് ചെയ്ത റെക്കോർഡുകൾ ഇല്ല. X ബ്രൗസ് ചെയ്യുക അല്ലെങ്കിൽ എല്ലാ റോ ഫ്രാഗ്‌മെന്റുകളിലേക്ക് മാറുക."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s ലോഡ് ചെയ്തു · %2$s ക്യാപ്ചർ ചെയ്തു"</string>
+    <string name="roots_ui_query_failed_1_s">"ക്വറി പരാജയപ്പെട്ടു: %1$s"</string>
+    <string name="roots_ui_choose_branch">"ശാഖ തിരഞ്ഞെടുക്കുക"</string>
+    <string name="roots_ui_branch_1_s">"ബ്രാഞ്ച്: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"ബ്രാഞ്ചുകൾ ലഭ്യമല്ല: %1$s"</string>
+    <string name="roots_ui_branch_name">"ശാഖയുടെ പേര്"</string>
+    <string name="roots_ui_literal_interest_phrase">"ലിറ്ററൽ ഇന്ററസ്റ്റ് ഫ്രേസ്"</string>
+    <string name="roots_ui_create_local_branch_agent">"ലോക്കൽ ബ്രാഞ്ച് ഏജന്റ് സൃഷ്ടിക്കുക"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"പ്രാരംഭ ഏജന്റുകൾ മികച്ച ലോക്കൽ ഫ്രാഗ്‌മെന്റുകൾ തിരിച്ചുകൊണ്ടുവരുകയും അവയുമായി പൊരുത്തപ്പെടുന്നവ ശേഖരിക്കുകയും ചെയ്യുന്നു. ലിലി സെമാന്റിക് സെൻസറുകളും ബാഹ്യ ഗവേഷണങ്ങളും പിന്നീടുള്ള സൗകര്യങ്ങളാണ്."</string>
+    <string name="roots_ui_create">"സൃഷ്ടിക്കുക"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"ഈ ഏജന്റിനെയും അതിന്റെ ബ്രാഞ്ച് അംഗത്വത്തെയും നീക്കം ചെയ്യുക? നിരീക്ഷണങ്ങൾ തുടരുന്നു."</string>
+    <string name="roots_ui_clear_local_tree">"പ്രാദേശിക മരം നീക്കം ചെയ്തോ?"</string>
+</resources>

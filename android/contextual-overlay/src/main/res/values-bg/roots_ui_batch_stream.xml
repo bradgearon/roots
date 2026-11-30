@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Координацията се промени · докоснете Rank / обновете"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Нови външни знания, запазени · натисни Rank / обнови, когато сте готови"</string>
+    <string name="roots_ui_native_tree_unavailable">"Местно дърво не е налично"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nСъздайте корени с подкрепата на дърво, за да запазите и разгледате текста в хронологията. Отворете „Дървото на живота“ за инструкции за изграждане."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Първо активирайте обработката на текст в X в Настройките. Запазването на локалните знания е отделен избор."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Запазване на всички видими текстове с X локално?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Четене на местни знания…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Показани са всички съвпадащи знания"</string>
+    <string name="roots_ui_ranking">"Ранжиране…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s записи за знания · %2$s фрагменти · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Дървото ви е празно. Получете знания от Roots Mesh или активирайте локалното улавяне."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Няма съвпадащи групирани записи. Потърсете друг термин или разгледайте X."</string>
+    <string name="roots_ui_retry">"Опит отново"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Не успях да класирам локалното дърво"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Локалните знания не са налични. Проверете Tree of Life и конфигурирайте конфигурацията."</string>
+</resources>

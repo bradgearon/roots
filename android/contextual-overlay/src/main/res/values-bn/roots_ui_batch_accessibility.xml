@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"অনুবাদ প্রস্তুত। দেখতে ট্যাপ করুন।"</string>
+    <string name="roots_ui_full_translation_tap_to_close">"সম্পূর্ণ অনুবাদ। বন্ধ করতে ট্যাপ করুন।"</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"PLaMo দিয়ে এই X পোস্টটি অনুবাদ করুন"</string>
+    <string name="roots_ui_roots_local_x_translation">"রুটস লোকাল এক্স ট্রান্সলেশন"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nবন্ধ করতে ট্যাপ করুন"</string>
+    <string name="roots_ui_roots_nearby_exchange">"রুটস · নিকটস্থ এক্সচেঞ্জ"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"নিকটবর্তী শিকড় বিনিময়"</string>
+    <string name="context_overlay_title">"X ট্রান্সলেশন ওভারলে"</string>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"প্রকাশ্য জ্ঞান লোড করা হচ্ছে…"</string>
+    <string name="roots_ui_encounters">"‹ সাক্ষাত"</string>
+    <string name="roots_ui_could_not_read_external_publications">"বাহ্যিক প্রকাশনাগুলো পড়া সম্ভব হয়নি"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s-এর সাম্প্রতিক রসিদসমূহ · বাহ্যিক রেফারেন্স হিসেবে স্বয়ংক্রিয়ভাবে সংরক্ষিত"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"সোর্স পিয়ার %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"মূল ট্রিতে সংরক্ষিত"</string>
+    <string name="roots_ui_pending_tree_retention">"পেন্ডিং ট্রি রিটেনশন"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree রিটেনশন"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"আপনার ট্রিতে জনসমক্ষে জানানোর বিষয়গুলো যুক্ত করুন?"</string>
+    <string name="roots_ui_bring_inside">"ভেতরে আনুন"</string>
+    <string name="roots_ui_imported_into_your_tree">"আপনার গাছে আমদানি করা হয়েছে"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"ইমপোর্ট ব্যর্থ · প্রাইভেট অ্যাক্সেস প্রদান করা হয়নি"</string>
+</resources>

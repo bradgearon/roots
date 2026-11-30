@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"署名済みの公開ノードカードを閲覧するか、特定の公開トピックタグを検索してください。このクエリはExternal Meshに送信されます。非公開のプロンプトや個人情報は入力しないでください。"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"音楽、神経科学、工学…"</string>
+    <string name="roots_ui_search_browse_network">"ネットワークを検索／閲覧"</string>
+    <string name="roots_ui_external_bootstrap_settings">"外部ブートストラップ設定"</string>
+    <string name="roots_ui_manage_nearby_connections">"周辺の接続を管理する"</string>
+    <string name="roots_ui_no_search_yet">"まだ検索していません。"</string>
+    <string name="roots_ui_nearby_bound_axons">"近傍境界軸性子"</string>
+    <string name="roots_ui_internet_directory">"インターネットディレクトリ"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"有効な署名はカードの所有者を証明するものであり、その主張の真偽を証明するものではありません。ディレクトリ専用ノードでは、まだInternet Axonの交換は提供されていません。"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"外部ブートストラップノードを設定して、インターネットディレクトリを閲覧できるようにします。近接バインディングはインターネットなしでも動作します。"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"付近の自動製本 · 有効"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"付近の自動製本 · オフ"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"外部ブートストラップノード"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"1行につき1つの公開External Meshマルチアドレス（最大8つ）を入力してください。Internal Meshアドレスやキーは絶対に貼り付けないでください。"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"外部ブートストラップ設定を保存しました。"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"近くに保存済みのバインディングはまだありません。"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s 受信済み"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"外部ルーティングノードを検索中…"</string>
+    <string name="roots_ui_external_directory_unavailable">"外部ディレクトリが利用できません"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s 検証済みディレクトリカード%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"一致する認証済みカードは返却されませんでした。これは、ネットワークにそのようなノードが存在しないことを意味するわけではありません。"</string>
+    <string name="roots_ui_topics_1_s">"トピック: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"署名検証済み · 発見済み（ディレクトリのみ）"</string>
+</resources>

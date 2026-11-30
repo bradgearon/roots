@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Telusuri kartu node publik sing wis ditandatangani utawa goleki tag topik publik sing persis. Kueri iki dikirim menyang External Mesh; aja nglebokake prompt pribadi utawa informasi pribadi."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"musik, ilmu saraf, rekayasa…"</string>
+    <string name="roots_ui_search_browse_network">"Goleki / telusuri jaringan"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Setelan bootstrap eksternal"</string>
+    <string name="roots_ui_manage_nearby_connections">"Kelola koneksi ing sakiwa tengene"</string>
+    <string name="roots_ui_no_search_yet">"Durung ana pencarian."</string>
+    <string name="roots_ui_nearby_bound_axons">"Axon sing cedhak"</string>
+    <string name="roots_ui_internet_directory">"Direktori internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Tandhatangan sing valid mbuktekake pemilik kartu, dudu kebenaran klaime. Node sing mung nggunakake direktori durung nyediakake pertukaran Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Konfigurasi node bootstrap eksternal supaya bisa njelajah direktori Internet. Binding sing cedhak bisa digunakake tanpa Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Pengikat otomatis ing sakiwa tengene · aktif"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Pengikat otomatis ing cedhake · off"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Node bootstrap eksternal"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Lebokake siji External Mesh multiaddress publik saben baris (nganti wolu). Aja pisan-pisan nempelake alamat utawa kunci Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Setelan bootstrap eksternal wis disimpen."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Durung ana binding sing disimpen ing sakiwa tengene."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s sing ditampa"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Nggoleki node routing eksternal…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Direktori eksternal ora kasedhiya"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s kertu direktori sing wis diverifikasi%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Ora ana kartu verifikasi sing cocog sing dibalekake. Iki ora tegese jaringan kasebut ora duwe node kaya mangkono."</string>
+    <string name="roots_ui_topics_1_s">"Topik: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Tandatangani wis diverifikasi · ditemokake (mung direktori)"</string>
+</resources>

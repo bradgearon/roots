@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"อนุญาตให้แลกเปลี่ยนในบริเวณใกล้เคียง"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"โหมดจำกัด: เฉพาะต้นฉบับที่เชื่อมโยงกันเท่านั้น โหมด Root เต็มรูปแบบด้านล่างนี้รวมถึงความรู้ที่ไม่ได้เชื่อมโยงกัน การสังเกตทั้งหมดใน Tree และกิ่งต่าง ๆ"</string>
+    <string name="roots_ui_share_full_root_graph">"แชร์กราฟรากเดอร์แบบเต็ม"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"การสมัครสมาชิกในบริเวณใกล้เคียงจะคงอยู่แม้ในโหมดออฟไลน์ และปรากฏบนหน้าจอหลักของ Roots สามารถบล็อก peer เพื่อหยุดการแลกเปลี่ยนข้อมูลในอนาคตได้ โดยความรู้ที่เคยถ่ายโอนไปก่อนหน้านี้จะยังคงอยู่"</string>
+    <string name="roots_ui_recent_interactions">"ปฏิสัมพันธ์ล่าสุด"</string>
+    <string name="roots_ui_clear_interaction_history">"ประวัติการโต้ตอบที่ชัดเจน"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ประวัติการโต้ตอบชัดเจนหรือไม่?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"การผูกมัดและยอดรวมการโอนเงินที่บันทึกไว้จะยังคงอยู่"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"ต้องใช้ Android 12 ขึ้นไป และ BLE"</string>
+    <string name="roots_ui_off">"ปิด"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s จำกัด · %2$s ถูกบล็อก · %3$s ส่งออก · %4$s รับเข้า"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"ยังไม่มีการพบกัน รากจะเชื่อมต่อโดยอัตโนมัติเมื่อมี peer อยู่ใกล้ๆ"</string>
+    <string name="roots_ui_blocked">"ถูกบล็อก"</string>
+    <string name="roots_ui_connected_exchanging">"เชื่อมต่อ · แลกเปลี่ยน"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"เห็นครั้งล่าสุด %1$s · %2$s การพบปะ\n%3$s ส่งไป · %4$s ได้รับ · %5$s"</string>
+    <string name="roots_ui_manage_connection">"จัดการการเชื่อมต่อ"</string>
+    <string name="roots_ui_no_recorded_interactions">"ไม่พบปฏิสัมพันธ์ที่บันทึกไว้"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s ส่ง · %5$s รับ"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"อัตลักษณ์: %1$s\nเห็นครั้งแรก: %2$s\nขอบเขต: ความรู้พื้นฐานทั้งหมดที่เสนอ\nการบล็อกจะป้องกันการเชื่อมต่อใหม่โดยอัตโนมัติ"</string>
+    <string name="roots_ui_rename">"เปลี่ยนชื่อ"</string>
+    <string name="roots_ui_unblock">"ปลดล็อก"</string>
+    <string name="roots_ui_block">"บล็อก"</string>
+    <string name="roots_ui_local_label">"ค่ายเพลงท้องถิ่น"</string>
+    <string name="roots_ui_rename_axon">"เปลี่ยนชื่อแอกซอน"</string>
+    <string name="roots_ui_could_not_save_connection_change">"ไม่สามารถบันทึกการเปลี่ยนแปลงการเชื่อมต่อได้"</string>
+</resources>

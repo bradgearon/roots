@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Разреши близкото обменяне"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Ограничен режим: само свързани оригинали. Пълният режим Root по-долу включва несвързано знание, всички наблюдения на дървото и клоновете."</string>
+    <string name="roots_ui_share_full_root_graph">"Споделете пълния граф на корените"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Близките абонаменти се запазват и без интернет и се появяват на началния екран на Roots. Блокирайте колега, за да спрете бъдещата размяна; предварително пренесената информация остава."</string>
+    <string name="roots_ui_recent_interactions">"Последни взаимодействия"</string>
+    <string name="roots_ui_clear_interaction_history">"Прозрачна история на взаимодействията"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Чиста история на взаимодействията?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Запазените свързвания и общите суми за пренос ще останат."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Изисква Android 12+ и BLE"</string>
+    <string name="roots_ui_off">"Изключено"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s ограничено · %2$s блокирано · %3$s изпратено · %4$s получено"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Още няма срещи. Корените ще се свържат автоматично, когато има съпътник наблизо."</string>
+    <string name="roots_ui_blocked">"Блокирано"</string>
+    <string name="roots_ui_connected_exchanging">"Свързано · разменящо се"</string>
+    <string name="roots_ui_bound_offline">"Свързан · офлайн"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Последно забелязани %1$s · %2$s срещи\n%3$s изпратени · %4$s получени · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Управление на връзката"</string>
+    <string name="roots_ui_no_recorded_interactions">"Няма записани взаимодействия."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s изпратени · %5$s получени"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Идентификация: %1$s\nПърво появяване: %2$s\nОбхват: всички предлагани коренни знания\nБлокирането предотвратява автоматичното възстановяване на връзката."</string>
+    <string name="roots_ui_rename">"Преименуване"</string>
+    <string name="roots_ui_unblock">"Премахване на блокирането"</string>
+    <string name="roots_ui_block">"Блок"</string>
+    <string name="roots_ui_local_label">"Локален лейбъл"</string>
+    <string name="roots_ui_rename_axon">"Преименуване на аксона"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Не успях да запазя промяната в връзката"</string>
+</resources>

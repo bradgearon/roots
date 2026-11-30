@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"瀏覽已簽名的公開節點卡片，或搜尋精確的公開主題標籤。此查詢將發送至外部網絡；請勿輸入私密提示詞或個人資訊。"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"音樂、神經科學、工程學…"</string>
+    <string name="roots_ui_search_browse_network">"搜尋 / 瀏覽網路"</string>
+    <string name="roots_ui_external_bootstrap_settings">"外部 bootstrap 設定"</string>
+    <string name="roots_ui_manage_nearby_connections">"管理附近連線"</string>
+    <string name="roots_ui_no_search_yet">"尚未搜尋。"</string>
+    <string name="roots_ui_nearby_bound_axons">"鄰近的束縛軸子"</string>
+    <string name="roots_ui_internet_directory">"網路目錄"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"有效的簽名證明的是卡片的所有者，而非其主張的真實性。僅限目錄的節點目前尚未提供 Internet Axon 交換。"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"設定外部啟動節點以瀏覽 Internet 目錄。鄰近的綁定無需 Internet 即可運作。"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"附近自動綁定 · 已啟用"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"附近自動綁定 · 關閉"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"外部 bootstrap 節點"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"每行輸入一個公開的 External Mesh 多地址（最多八個）。切勿貼上 Internal Mesh 地址或金鑰。"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"外部 bootstrap 設定已儲存。"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"目前尚未儲存附近的綁定項目。"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s 已收到"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"正在搜尋外部路由節點…"</string>
+    <string name="roots_ui_external_directory_unavailable">"無法使用外部目錄"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s 驗證後的目錄卡%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"未回傳任何匹配的驗證卡片。這並不代表該網路沒有此類節點。"</string>
+    <string name="roots_ui_topics_1_s">"主題：%1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"簽名已驗證 · 已發現（僅限目錄）"</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"कोऑर्डिनेशन बदलले · Rank वर टॅप करा / रिफ्रेश करा"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"नवीन बाह्य ज्ञान साठवले आहे · तयार झाल्यावर Rank टॅप करा / रिफ्रेश करा"</string>
+    <string name="roots_ui_native_tree_unavailable">"मूळ वृक्ष उपलब्ध नाही"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nटाइमलाइन मजकूर जतन करण्यासाठी आणि तपासण्यासाठी ट्री सपोर्टसह रूट्स तयार करा. निर्मितीच्या सूचनांसाठी ट्री ऑफ लाईफ उघडा."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"प्रथम सेटिंग्समध्ये X टेक्स्ट प्रोसेसिंग सक्षम करा. लोकल नॉलेज रिटेंशन हा एक स्वतंत्र पर्याय आहे."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"सर्व दृश्यमान X मजकूर स्थानिक पातळीवर ठेवायचा का?"</string>
+    <string name="roots_ui_reading_local_knowledge">"स्थानिक माहिती वाचत आहे…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"सर्व संबंधित ज्ञान दर्शविले आहे"</string>
+    <string name="roots_ui_ranking">"रँकिंग…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s ज्ञान नोंदी · %2$s तुकडे · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"तुमचे ट्री रिकामे आहे. रूट्स मेशकडून ज्ञान मिळवा किंवा लोकल कॅप्चर सक्षम करा."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"कोणतीही गटबद्ध नोंद जुळली नाही. दुसरा शब्द शोधा किंवा X पहा."</string>
+    <string name="roots_ui_retry">"पुन्हा प्रयत्न करा"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"स्थानिक ट्री रँक करता आले नाही"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"स्थानिक माहिती उपलब्ध नाही. Tree of Life तपासा आणि कॉन्फिगरेशन तयार करा."</string>
+</resources>

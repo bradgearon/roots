@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"אפשר חילופי מטבע בסביבה"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"מצב מוגבל: רק מקורות מקושרים. מצב Root מלא להלן כולל ידע שאינו מקושר, כל תצפיות העץ והענפים."</string>
+    <string name="roots_ui_share_full_root_graph">"שיתוף גרף השורש המלא"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"מנויים סמוכים נשמרים גם במצב לא מקוון ומופיעים במסך הבית של Roots. חסום עמית כדי למנוע חילופי מידע עתידיים; ידע שהועבר בעבר נשמר."</string>
+    <string name="roots_ui_recent_interactions">"אינטראקציות עדכניות"</string>
+    <string name="roots_ui_clear_interaction_history">"היסטוריית אינטראקציות ברורה"</string>
+    <string name="roots_ui_clear_interaction_history_2">"היסטוריית אינטראקציות נקייה?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"קישורי קשרים וסכומי העברה שנשמרו יישמרו."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"דורש Android 12 ומעלה ו-BLE"</string>
+    <string name="roots_ui_off">"הפסקה"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s הגבלה · %2$s חסימה · %3$s שליחה · %4$s קבלה"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"עדיין אין מפגשים. השורשים יקשרו באופן אוטומטי כאשר יש עמית בקרבתם."</string>
+    <string name="roots_ui_blocked">"חסום"</string>
+    <string name="roots_ui_connected_exchanging">"מחובר · מחליף"</string>
+    <string name="roots_ui_bound_offline">"קשור · לא מקוון"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"אחרונה נראתה %1$s · %2$s מפגשים\n%3$s שלחו · %4$s קיבלו · %5$s"</string>
+    <string name="roots_ui_manage_connection">"ניהול חיבור"</string>
+    <string name="roots_ui_no_recorded_interactions">"אין אינטראקציות רשומות."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s שולחו · %5$s קיבלו"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"זהות: %1$s\nהופעה ראשונה: %2$s\nהיקף: כל הידע הבסיסי המוצע\nחסימה מונעת חיבור אוטומטי מחדש."</string>
+    <string name="roots_ui_rename">"שינוי שם"</string>
+    <string name="roots_ui_unblock">"פתיחת חסימות"</string>
+    <string name="roots_ui_block">"בלוק"</string>
+    <string name="roots_ui_local_label">"לייבל מקומי"</string>
+    <string name="roots_ui_rename_axon">"שינוי שם אקסון"</string>
+    <string name="roots_ui_could_not_save_connection_change">"לא ניתן להשאיר שינוי חיבור"</string>
+</resources>

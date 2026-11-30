@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"트리를 사용할 수 없습니다"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\n네이티브 Tree와 sqlite3.c 및 sqlite3.h를 포함하는 SQLite 어뮬게이션을 사용하여 루트를 빌드합니다."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite를 실제 SQLite 소스 디렉터리로 대체하세요. 번역은 Tree 없이도 작동하지만, 로컬 캡처는 작동하지 않습니다."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\n접근성:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"수목 진단"</string>
+    <string name="roots_ui_compile_gguf">"GGUF 컴파일"</string>
+    <string name="roots_ui_capture">"캡처"</string>
+    <string name="roots_ui_search_refresh_feed">"피드 검색 / 새로고침"</string>
+    <string name="roots_ui_branch_all_records">"분기: 모든 레코드"</string>
+    <string name="roots_ui_view_grouped_records">"보기: 그룹화된 레코드"</string>
+    <string name="roots_ui_view_all_raw_fragments">"뷰: 모든 원시 단편"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"로컬 트리 및 스냅샷 정리"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s 항목 로드 완료"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\n저장된 파편 총수: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s 저장된 단편 · 캡처 %2$s · %3$s 로드됨"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\n트리를 사용할 수 없습니다: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"일치하는 단편이 없습니다."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"아직 그룹화된 레코드가 없습니다. X를 탐색하거나 모든 원시 단편으로 전환하세요."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s 로드 · %2$s 캡처"</string>
+    <string name="roots_ui_query_failed_1_s">"쿼리 실패: %1$s"</string>
+    <string name="roots_ui_choose_branch">"지점 선택"</string>
+    <string name="roots_ui_branch_1_s">"분기: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"분기를 사용할 수 없습니다: %1$s"</string>
+    <string name="roots_ui_branch_name">"지점명"</string>
+    <string name="roots_ui_literal_interest_phrase">"문자 그대로의 관심 문구"</string>
+    <string name="roots_ui_create_local_branch_agent">"로컬 브랜치 에이전트 생성"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"초기 에이전트는 백필(backfill)을 수행하고 일치하는 로컬 단편을 수집합니다. 릴리(Lily) 의미론적 센서와 외부 연구는 이후에 추가되는 기능입니다."</string>
+    <string name="roots_ui_create">"생성"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"이 에이전트와 해당 브랜치 멤버십을 제거하시겠습니까? 관측 결과는 유지됩니다."</string>
+    <string name="roots_ui_clear_local_tree">"주변 나무 제거 완료?"</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Permetre el canvi proper"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Mode restringit: només originals vinculats. El mode Root complet a continuació inclou el coneixement no vinculat, totes les observacions i branques de l\'arbre."</string>
+    <string name="roots_ui_share_full_root_graph">"Compartir el graf de arrel complet"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Les subscripcions properes es mantenen fora de línia i apareixen a la pantalla d\'inici de Roots. Bloqueja un peer per aturar l\'intercanvi futur; els coneixements transferits prèviament es mantenen."</string>
+    <string name="roots_ui_recent_interactions">"Interaccions recents"</string>
+    <string name="roots_ui_clear_interaction_history">"Història d\'interaccions clara"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Historial d\'interaccions net?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Els vincles i els totals de transferència guardats es mantindran."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Requereix Android 12 o superior i BLE"</string>
+    <string name="roots_ui_off">"Desactivat"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s lligat · %2$s bloquejat · %3$s enviat · %4$s rebut"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Encors még no hi ha. Les arrels s\'uniran automàticament quan hi hagi un company a prop."</string>
+    <string name="roots_ui_blocked">"Bloquejat"</string>
+    <string name="roots_ui_connected_exchanging">"Connectat · intercanviant"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Últims encuentres fa %1$s · %2$s\n%3$s enviats · %4$s rebuts · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Gestionar la connexió"</string>
+    <string name="roots_ui_no_recorded_interactions">"No hi ha interaccions registrades."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s enviats · %5$s rebuts"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identitat: %1$s\nVistes per primera vegada: %2$s\nAlcàmpe: tots els coneixements de Root oferts\nEl bloqueig impedeix la reconexió automàtica."</string>
+    <string name="roots_ui_rename">"Canviar el nom"</string>
+    <string name="roots_ui_unblock">"Desbloquejar"</string>
+    <string name="roots_ui_block">"Bloc"</string>
+    <string name="roots_ui_local_label">"Etiqueta local"</string>
+    <string name="roots_ui_rename_axon">"Canviar el nom de l\'axone"</string>
+    <string name="roots_ui_could_not_save_connection_change">"No s\'ha pogut desar el canvi de connexió"</string>
+</resources>

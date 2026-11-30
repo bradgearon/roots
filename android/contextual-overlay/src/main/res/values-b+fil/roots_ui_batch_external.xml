@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Nag-lo-load ng pampublikong kaalaman…"</string>
+    <string name="roots_ui_encounters">"‹ Mga Pagkikita"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Hindi nabasa ang mga panlabas na publikasyon"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s mga kamakailang resepsyo · awtomatikong itinatago bilang mga panlabas na sanggunian"</string>
+    <string name="roots_ui_retained_in_main_tree">"Pinanatili sa pangunahing Tree"</string>
+    <string name="roots_ui_pending_tree_retention">"Pagpapanatili ng Pending Tree"</string>
+    <string name="roots_ui_retry_tree_retention">"Pagpapanatili ng Retry Tree"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Ilagay mo ba ang pampublikong kaalaman sa iyong Tree?"</string>
+    <string name="roots_ui_bring_inside">"Ipasok sa loob"</string>
+    <string name="roots_ui_imported_into_your_tree">"Inimport sa iyong Tree"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Nagkamali ang import · walang private access na ibinigay"</string>
+</resources>

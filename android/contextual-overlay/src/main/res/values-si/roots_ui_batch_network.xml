@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"අත්සන් කරන ලද පොදු නෝඩ් කාඩ්පත් පරීක්ෂා කරන්න හෝ නිශ්චිත පොදු මාතෘකා ටැගයක් සෙව්වන්න. මෙම විමසුම External Mesh වෙත යොමු කරනු ලැබේ; පෞද්ගලික ප්‍රොම්ප්ට් හෝ පුද්ගලික තොරතුරු ඇතුළත් නොකරන්න."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"සංගීතය, ස්නායු විද්‍යාව, ඉංජිනේරු විද්‍යාව…"</string>
+    <string name="roots_ui_search_browse_network">"ජාලය සෙවීම / පරිශීලනය කිරීම"</string>
+    <string name="roots_ui_external_bootstrap_settings">"බාහිර බූට්ස්ට්‍රැප් සැකසුම්"</string>
+    <string name="roots_ui_manage_nearby_connections">"අසල ඇති සම්බන්ධතා කළමනාකරණය කරන්න"</string>
+    <string name="roots_ui_no_search_yet">"තවමත් සෙවීමක් සිදු වී නැත."</string>
+    <string name="roots_ui_nearby_bound_axons">"අසල ඇති බවුන්ඩ් ඇක්සෝන්"</string>
+    <string name="roots_ui_internet_directory">"අන්තර්ජාල නාමාවලිය"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"වලංගු අත්සනක් මගින් ඔප්පු වන්නේ කාඩ්පතක හිමිකරු බව මිස, එහි ප්‍රකාශයන්හි සත්‍යතාවය නොවේ. ඩයිරෙක්ටරි-පමණක් සහිත නෝඩ්ස් මගින් තවමත් Internet Axon හුවමාරුව ලබා නොදෙයි."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"අන්තර්ජාල ඩිරෙක්ටරිය පරීක්ෂා කිරීම සඳහා බාහිර බූට්ස්ට්‍රැප් නෝඩ් එකක් වින්‍යාස කරන්න. අන්තර්ජාලය නොමැතිව අසල ඇති බයින්ඩින්ග්ස් ක්‍රියා කරයි."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"අසල ස්වයංක්‍රීය බයින්ඩින් · සක්‍රිය"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"අසල ස්වයංක්‍රීය බයින්ඩින් · අක්‍රිය"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"බාහිර බූට්ස්ට්‍රැප් නෝඩ්ස්"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"එක් පේළියකට පොදු External Mesh බහු-ලිපිනයක් (උපරිම වශයෙන් අටක්) ඇතුළත් කරන්න. Internal Mesh ලිපිනයක් හෝ යතුරක් කිසිවිටෙකත් ඇලවීමට නොතබන්න."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"බාහිර බූට්ස්ට්‍රැප් සැකසුම් සුරැකුණා."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"අසල කිසිදු සුරැකියට ගත් බයින්ඩින් එකක් තවමත් නොමැත."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s ලැබුණා"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"බාහිර රූටින් නෝඩ්ස් සෙවීමක් සිදු කරයි…"</string>
+    <string name="roots_ui_external_directory_unavailable">"බාහිර ඩිරෙක්ටරිය ලබාගත නොහැක"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s සත්‍යාපනය කරන ලද නාමාවලි කාඩ්පත්%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"ගැලපෙන සත්‍යාපනය කරන ලද කාඩ්පත් කිසිවක් ලබා නොදී ඇත. මෙයින් අදහස් වන්නේ ජාලයේ එවැනි නෝඩ්ස් නොමැති බව නොවේ."</string>
+    <string name="roots_ui_topics_1_s">"මාතෘකා: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"අත්සන සත්‍යාපනය කර ඇත · සොයාගෙන ඇත (නාමාවලිය පමණක්)"</string>
+</resources>

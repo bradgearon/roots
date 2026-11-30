@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"അവസാന 100 ശ്രമങ്ങൾ · ഡെസ്‌ക്‌ടോപ്പ് കംപ്ലീഷൻ എന്നാൽ ഓതന്റിക്കേറ്റഡ് റെസ്‌പോൺസ് എന്നാണ് അർത്ഥം. സോഴ്സ് ടെക്സ്റ്റ് ഇവിടെ സേവ് ചെയ്യപ്പെടുന്നില്ല."</string>
+    <string name="roots_ui_clear_history">"വ്യക്തമായ ചരിത്രം"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"സേവ് ചെയ്ത ഇൻഫറൻസ് ഹിസ്റ്ററി ക്ലിയർ ചെയ്യണോ?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"ഇതുവരെ രേഖപ്പെടുത്തിയ അഭ്യർത്ഥനകളൊന്നുമില്ല."</string>
+</resources>

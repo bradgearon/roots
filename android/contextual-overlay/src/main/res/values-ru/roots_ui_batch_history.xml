@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Последние 100 попыток · завершение на рабочем столе означает аутентифицированный ответ. Текст источника здесь не сохраняется."</string>
+    <string name="roots_ui_clear_history">"Чистая история"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Очистить сохраненную историю выводов?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Запросов пока нет."</string>
+</resources>

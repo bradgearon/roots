@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"છેલ્લા 100 પ્રયાસો · ડેસ્કટોપ કમ્પ્લીશનનો અર્થ એ છે કે પ્રતિસાદ પ્રમાણિત છે. અહીં કોઈ સોર્સ ટેક્સ્ટ સેવ કરવામાં આવતો નથી."</string>
+    <string name="roots_ui_clear_history">"સ્પષ્ટ ઇતિહાસ"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"સેવ કરેલો ઇન્ફરન્સ હિસ્ટ્રી ક્લિયર કરવો છે?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"હજુ સુધી કોઈ વિનંતીઓ નોંધાયેલી નથી."</string>
+</resources>

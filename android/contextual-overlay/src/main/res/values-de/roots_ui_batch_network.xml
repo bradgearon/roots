@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Durchsuchen Sie unterzeichnete öffentliche Node-Karten oder suchen Sie nach einem exakten öffentlichen Thementag. Diese Abfrage wird an das External Mesh gesendet; geben Sie keine privaten Prompts oder persönliche Informationen ein."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"Musik, Neurowissenschaften, Ingenieurwesen…"</string>
+    <string name="roots_ui_search_browse_network">"Netzwerk durchsuchen / durchblättern"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Externe Bootstrap-Einstellungen"</string>
+    <string name="roots_ui_manage_nearby_connections">"Nächste Verbindungen verwalten"</string>
+    <string name="roots_ui_no_search_yet">"Noch keine Suche."</string>
+    <string name="roots_ui_nearby_bound_axons">"Benachbarte Axone"</string>
+    <string name="roots_ui_internet_directory">"Internetverzeichnis"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Eine gültige Signatur belegt den Besitzer einer Karte, nicht die Wahrheit ihrer Angaben. Knoten, die nur ein Verzeichnis besitzen, bieten noch keinen Internet-Axon-Austausch an."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Konfigurieren Sie einen externen Bootstrap-Knoten, um in das Internet-Verzeichnis zu navigieren. Beinahe liegende Bindings funktionieren ohne Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"In der Nähe automatische Bindung · aktiviert"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"In der Nähe automatische Bindung · aus"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Externe Bootstrap-Knoten"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Geben Sie pro Zeile eine öffentliche External Mesh-Multiadresse ein (bis zu acht). Fügen Sie niemals eine Internal Mesh-Adresse oder einen Schlüssel ein."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Externe Bootstrap-Einstellungen gespeichert."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Noch keine verwandelten Bindungen in der Nähe gespeichert."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s empfangen"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Externe Routing-Knoten gesucht…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Externe Verzeichnis nicht verfügbar"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s verifizierte Verzeichniskarten%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Keine passenden verifizierten Karten wurden zurückgegeben. Das bedeutet nicht, dass das Netzwerk keine solchen Knoten besitzt."</string>
+    <string name="roots_ui_topics_1_s">"Themen: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Signatur verifiziert · gefunden (nur Verzeichnis)"</string>
+</resources>

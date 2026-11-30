@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Duyệt các thẻ node công khai đã ký hoặc tìm kiếm một thẻ chủ đề công khai chính xác. Truy vấn này được gửi đến External Mesh; vui lòng không nhập các câu lệnh riêng tư hoặc thông tin cá nhân."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"âm nhạc, khoa học thần kinh, kỹ thuật…"</string>
+    <string name="roots_ui_search_browse_network">"Tìm kiếm / duyệt mạng"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Cài đặt bootstrap bên ngoài"</string>
+    <string name="roots_ui_manage_nearby_connections">"Quản lý các kết nối gần đó"</string>
+    <string name="roots_ui_no_search_yet">"Chưa có kết quả tìm kiếm nào."</string>
+    <string name="roots_ui_nearby_bound_axons">"Các Axon gần đó"</string>
+    <string name="roots_ui_internet_directory">"Danh bạ Internet"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Một chữ ký hợp lệ chứng minh chủ sở hữu của thẻ, chứ không phải tính xác thực của các tuyên bố trên đó. Các nút chỉ dùng danh mục hiện chưa cung cấp dịch vụ trao đổi Internet Axon."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Cấu hình một nút bootstrap bên ngoài để duyệt thư mục Internet. Các binding gần đó hoạt động mà không cần Internet."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Liên kết tự động gần đó · đã được kích hoạt"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Kết nối tự động gần đó · tắt"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Các nút bootstrap bên ngoài"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Nhập một địa chỉ đa địa chỉ External Mesh công khai mỗi dòng (tối đa tám). Tuyệt đối không dán địa chỉ hoặc khóa Internal Mesh."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Các cài đặt bootstrap bên ngoài đã được lưu."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Chưa có liên kết nào được lưu gần đây."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s đã nhận được"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Đang tìm kiếm các nút định tuyến bên ngoài…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Không thể sử dụng thư mục bên ngoài"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s danh bạ đã xác minh%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Không có thẻ đã xác minh nào khớp kết quả trả về. Điều này không có nghĩa là mạng không có các nút như vậy."</string>
+    <string name="roots_ui_topics_1_s">"Chủ đề: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Chữ ký đã được xác minh · tìm thấy (chỉ trong thư mục)"</string>
+</resources>

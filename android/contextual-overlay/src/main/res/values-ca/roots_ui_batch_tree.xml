@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Arbre no disponible"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nConstrueix roots amb l\'arbre nativ i una amalgama de SQLite que inclou sqlite3.c i sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Substitueix G:/sdk/sqlite pel teu directori de codi SQLite real. La traducció encara funciona sense Tree; la captura local no."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nAccessibilitat:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnòstic d\'arbres"</string>
+    <string name="roots_ui_compile_gguf">"Compila GGUF"</string>
+    <string name="roots_ui_capture">"Captura"</string>
+    <string name="roots_ui_search_refresh_feed">"Cerca / actualitza el flux"</string>
+    <string name="roots_ui_branch_all_records">"Ram: tots els registres"</string>
+    <string name="roots_ui_view_grouped_records">"Vista: registres agrupats"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Vista: tots els fragments bruts"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Arbre local i instantànies netes"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Captura de %1$s · %2$s d\'elements carregats"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nTotal de fragments emmagatzemats: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s fragments emmagatzemats · captura %2$s · %3$s carregats"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nArbre no disponible: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"No hi ha fragments coincidents."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Encara no hi ha registres agrupats. Navega per X o canvia a tots els fragments bruts."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s carregat · capturar %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Consulta fallida: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Tria rami"</string>
+    <string name="roots_ui_branch_1_s">"Ram: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Rames no disponibles: %1$s"</string>
+    <string name="roots_ui_branch_name">"Nom de la branca"</string>
+    <string name="roots_ui_literal_interest_phrase">"Frase d\'interès literal"</string>
+    <string name="roots_ui_create_local_branch_agent">"Crear agent de branca local"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Els agents inicials recuperen i recullen fragments locals corresponents. Els sensors semàntics de Lily i la recerca externa són capacitats posteriors."</string>
+    <string name="roots_ui_create">"Crear"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Eliminar aquest agent i la seva membresia a la branca? Les observacions es mantenen."</string>
+    <string name="roots_ui_clear_local_tree">"Arbre local net?"</string>
+</resources>

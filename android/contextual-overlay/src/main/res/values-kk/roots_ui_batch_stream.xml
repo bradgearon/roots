@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Координация өзгерді · Rank-ты басыңыз / жаңартыңыз"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Жаңа сыртқы білім сақталды · дайын болғанда Rank-ты басыңыз / тазалаңыз"</string>
+    <string name="roots_ui_native_tree_unavailable">"Жергілікті ағаш қолжетімсіз"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nУақыт сызбасындағы мәтінді сақтау және қарау үшін ағаш қолдауымен түйіндерді құрыңыз. Құрылыс нұсқаулықтары үшін Tree of Life бетін ашыңыз."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Алдымен Баптауларда X мәтінді өңдеу мүмкіндігін қосыңыз. Жергілікті білімді сақтау — бөлек таңдау."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Барлық көрінетін X мәтінін жергілікті түрде сақтау ма?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Жергілікті мәліметтерді оқу…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Барлық сәйкес келетін білім көрсетілді"</string>
+    <string name="roots_ui_ranking">"Рейтинг…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s білім жазбалары · %2$s фрагменттері · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Ағашыңыз бос. Roots Mesh-тен білім алыңыз немесе жергілікті түсіруді қосыңыз."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Топталған жазбалардың ешбірі сәйкес келмеді. Басқа терминді іздеңіз немесе X-ті қараңыз."</string>
+    <string name="roots_ui_retry">"Қайта әрекет жасау"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Жергілікті ағашты рейтингтеу мүмкін болмады"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Жергілікті мәліметтер қолжетімді емес. Tree of Life-ды тексеріп, конфигурацияны құрастырыңыз."</string>
+</resources>

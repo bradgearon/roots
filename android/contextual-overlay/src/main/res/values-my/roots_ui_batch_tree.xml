@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"သစ်ပင်ကို ရရှိနိုင်ခြင်းမရှိပါ"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nNative Tree နှင့် sqlite3.c နှင့် sqlite3.h တို့ ပါဝင်သော SQLite amalgamation တို့ကို အသုံးပြု၍ Roots များကို တည်ဆောက်ပါ။"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite ကို သင်အမှန်တကယ် အသုံးပြုနေသော SQLite source directory ဖြင့် အစားထိုးပါ။ Tree မပါဘဲနှင့်လည်း translation အလုပ်လုပ်ပါသေးသည်၊ သို့သော် local capture မှာမူ အလုပ်မလုပ်ပါ။"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nအသုံးပြုနိုင်စွမ်း-\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"သစ်ပင်များကို စစ်ဆေးအကဲဖြတ်ခြင်း"</string>
+    <string name="roots_ui_compile_gguf">"GGUF ကို စုစည်းပါ"</string>
+    <string name="roots_ui_capture">"ဖမ်းဆီးခြင်း"</string>
+    <string name="roots_ui_search_refresh_feed">"ဖီဒ်ကို ရှာဖွေရန် / အသစ်ပြန်လည်ဖြည့်စွက်ရန်"</string>
+    <string name="roots_ui_branch_all_records">"အခွဲကဏ္ဍ- မှတ်တမ်းအားလုံး"</string>
+    <string name="roots_ui_view_grouped_records">"ကြည့်ရှုမှု- အုပ်စုလိုက်စာရင်းများ"</string>
+    <string name="roots_ui_view_all_raw_fragments">"ကြည့်ရှုချက်- မူလအပိုင်းအစအားလုံး"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"ဒေသတွင်းရှိ သစ်ပင်နှင့် စနေပရက်တ်များကို ရှင်းလင်းခြင်း"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"အကြိမ်ရေ %1$s · %2$s ပစ္စည်းများကို ဖမ်းယူခဲ့သည်"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nစုဆောင်းထားသော အပိုင်းအစများ စုစုပေါင်း- %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s သိမ်းဆည်းထားသော အပိုင်းအစများ · ဖမ်းယူမှု %2$s · %3$s တင်သွင်းမှု"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nသစ်ပင်ကို ရရှိနိုင်ခြင်းမရှိပါ: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"ကိုက်ညီသော အပိုင်းအစများ မရှိပါ။"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"စုစည်းထားသော မှတ်တမ်းများ မရှိသေးပါ။ X ကို ကြည့်ရှုပါ သို့မဟုတ် raw fragment အားလုံးသို့ ပြောင်းလဲပါ။"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s တင်ပြီးပြီ · %2$s ဖမ်းယူပါ"</string>
+    <string name="roots_ui_query_failed_1_s">"Query မအောင်မြင်ပါသည်- %1$s"</string>
+    <string name="roots_ui_choose_branch">"ဌာနကို ရွေးချယ်ပါ"</string>
+    <string name="roots_ui_branch_1_s">"အခွဲလိုက်ခြင်း- %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"အကိုင်းအခက်များ မရရှိနိုင်ပါ: %1$s"</string>
+    <string name="roots_ui_branch_name">"ဌာနခွဲအမည်"</string>
+    <string name="roots_ui_literal_interest_phrase">"စာသားအတိုင်း စိတ်ဝင်စားမှုဆိုင်ရာ စကားစု"</string>
+    <string name="roots_ui_create_local_branch_agent">"ဒေသဆိုင်ရာ branch agent တစ်ခု ဖန်တီးပါ"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ကနဦးအေဂျင့်များသည် ကိုက်ညီသော ဒေသဆိုင်ရာ အပိုင်းအစများကို ပြန်လည်ဖြည့်စွက်ပြီး စုဆောင်းကြသည်။ Lily အဓိပ္ပာယ်ဆိုင်ရာ အာရုံခံကိရိယာများနှင့် ပြင်ပသုတေသနများသည် နောက်ပိုင်းတွင် ဖြစ်လာမည့် စွမ်းဆောင်ရည်များ ဖြစ်ကြသည်။"</string>
+    <string name="roots_ui_create">"ဖန်တီးပါ"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"ဒီ agent နဲ့ သူ့ရဲ့ branch membership ကို ဖယ်ရှားလိုက်ပါမလား? လေ့လာတွေ့ရှိချက်တွေကတော့ ရှိနေဆဲပါ။"</string>
+    <string name="roots_ui_clear_local_tree">"ဒေသတွင်းရှိ သစ်ပင်ကို ရှင်းလင်းပေးပါဦး။"</string>
+</resources>

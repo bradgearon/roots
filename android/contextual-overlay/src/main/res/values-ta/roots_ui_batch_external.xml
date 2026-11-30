@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"பொது அறிவை ஏற்றுமதி செய்து வருகிறது…"</string>
+    <string name="roots_ui_encounters">"‹ சந்திப்புகள்"</string>
+    <string name="roots_ui_could_not_read_external_publications">"வெளிப்புற வெளியீடுகளைப் படிக்க முடியவில்லை"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s சமீபத்திய வரவுசெலவுகள் · வெளிப்புற குறிப்புகளாகத் தானாகவே பராமரிக்கப்படுகின்றன"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"மூல நிகழ்வுகள் %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"முதன்மை மரத்தில் தக்கவைக்கப்பட்டது"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree தக்கவைப்பு"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree தக்கவைப்பு"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"உங்கள் மரத்தில் பொதுக் கண்டறியப்பட்ட தகவல்களைக் கொண்டு வருகிறீர்களா?"</string>
+    <string name="roots_ui_bring_inside">"உள்ளே கொண்டு வாருங்கள்"</string>
+    <string name="roots_ui_imported_into_your_tree">"உங்கள் மரத்தில் இறக்குமதி செய்யப்பட்டது"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"இறக்குமதி தோல்வி · தனிப்பட்ட அணுகல் வழங்கப்படவில்லை"</string>
+</resources>

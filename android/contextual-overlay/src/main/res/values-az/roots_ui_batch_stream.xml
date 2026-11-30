@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Koordinasiya dəyişdi · Rank-ı toxun / yenilə"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Yeni xarici biliklər saxlanıldı · hazır olduqda Rank-ı düyməyə basın / yeniləyin"</string>
+    <string name="roots_ui_native_tree_unavailable">"Yerli ağac mövcud deyil"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nZaman xətti mətnini saxlamaq və gəzmək üçün ağac dəstəkli köklər qurun. Qurma təlimatları üçün \"Tree of Life\" səhifəsini açın."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"İlk növbədə Ayarlarda X mətn emalını aktivləşdirin. Yerli biliklərin saxlanılması ayrı bir seçimdir."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Bütün görünən X mətnlərini yerli şəkildə saxlayım?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Yerli məlumatları oxumaq…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Bütün uyğun biliklər göstərildi"</string>
+    <string name="roots_ui_ranking">"Reytinq…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s bilik qeydləri · %2$s fraqmentlər · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Ağacınız boşdur. Roots Mesh-dən bilik əldə edin və ya yerli tutuşu aktivləşdirin."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Qruplaşdırılmış heç bir qeyd uyğun gəlmir. Başqa bir terminlə axtarış edin və ya X-i gəzin."</string>
+    <string name="roots_ui_retry">"Yenidən cəhd et"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Yerli ağacı sıralamaq mümkün olmadı"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Yerli məlumatlar mövcud deyil. Tree of Life-u yoxlayın və konfiqurasiyanı qurun."</string>
+</resources>

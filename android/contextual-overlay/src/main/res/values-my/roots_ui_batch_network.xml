@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"လက်မှတ်ရေးထိုးထားသော အများပြည်သူဆိုင်ရာ node card များကို ကြည့်ရှုပါ သို့မဟုတ် တိကျသော အများပြည်သူဆိုင်ရာ topic tag တစ်ခုကို ရှာဖွေပါ။ ဤစုံစမ်းမေးမြန်းချက်ကို External Mesh သို့ ပေးပို့မည်ဖြစ်သောကြောင့် သီးသန့်ပရွန်ပ်များ သို့မဟုတ် ကိုယ်ရေးအချက်အလက်များကို ထည့်သွင်းခြင်းမပြုပါနှင့်။"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"ဂီတ၊ အာရုံကြောသိပ္ပံ၊ အင်ဂျင်နီယာ…"</string>
+    <string name="roots_ui_search_browse_network">"ကွန်ရက်ကို ရှာဖွေခြင်း / ကြည့်ရှုခြင်း"</string>
+    <string name="roots_ui_external_bootstrap_settings">"ပြင်ပ bootstrap ဆက်တင်များ"</string>
+    <string name="roots_ui_manage_nearby_connections">"အနီးနားရှိ ချိတ်ဆက်မှုများကို စီမံခန့်ခွဲပါ"</string>
+    <string name="roots_ui_no_search_yet">"ရှာဖွေမှု မရှိသေးပါ။"</string>
+    <string name="roots_ui_nearby_bound_axons">"အနီးနားရှိ ဘွန်းဒ်အက်ဆွန်များ"</string>
+    <string name="roots_ui_internet_directory">"အင်တာနက် လမ်းညွှန်စာရင်း"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"တရားဝင်လက်မှတ်တစ်ခုသည် ကတ်ပိုင်ရှင်ကို သက်သေပြသည်ဖြစ်ပြီး၊ ၎င်းတွင် ဖော်ပြထားသော အချက်အလက်များ၏ မှန်ကန်မှုကို သက်သေပြခြင်းမဟုတ်ပါ။ Directory-only node များသည် Internet Axon exchange ကို လက်ရှိတွင် ပံ့ပိုးပေးခြင်းမရှိသေးပါ။"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"အင်တာနက်ဒိုင်ရက်တီကို ရှာဖွေနိုင်ရန် ပြင်ပ bootstrap node တစ်ခုကို သတ်မှတ်ပါ။ အနီးနားရှိ binding များသည် အင်တာနက်မရှိဘဲလည်း အလုပ်လုပ်ပါသည်။"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"အနီးနားရှိ အလိုအလျောက် စုစည်းမှု · အသက်သွင်းထားသည်"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"အနီးနားရှိ အလိုအလျောက် ချိတ်ဆက်ခြင်း · ပိတ်ခြင်း"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"ပြင်ပ bootstrap node များ"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"တစ်ကြောင်းလျှင် အများပြည်သူသုံး External Mesh multiaddress တစ်ခုစီ (အများဆုံး ရှစ်ခုအထိ) ရိုက်ထည့်ပါ။ Internal Mesh address သို့မဟုတ် key ကို ဘယ်သောအခါမှ ကူးယူမထည့်ပါနှင့်။"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"ပြင်ပ bootstrap ဆက်တင်များကို သိမ်းဆည်းပြီးပါပြီ။"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"အနီးအနားတွင် သိမ်းဆည်းထားသော binding များ မရှိသေးပါ။"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s လက်ခံရရှိသည်"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"ပြင်ပ routing node များကို ရှာဖွေနေသည်…"</string>
+    <string name="roots_ui_external_directory_unavailable">"ပြင်ပဒိုင်ရက်ကီရီကို အသုံးပြု၍မရပါ"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s အတည်ပြုပြီးသော ဒီရက်တာကတ်များ%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"ကိုက်ညီသော အတည်ပြုပြီးသား ကတ်များ ပြန်လည်ရရှိခြင်း မရှိပါ။ ဤအချက်သည် ကွန်ရက်တွင် ထိုကဲ့သို့သော နုတ်ဒ်များ မရှိဟု ဆိုလိုခြင်းမဟုတ်ပါ။"</string>
+    <string name="roots_ui_topics_1_s">"အကြောင်းအရာများ: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"လက်မှတ်အတည်ပြုပြီးဖြစ်သည် · တွေ့ရှိသည် (ဒီရက်တာသာ)"</string>
+</resources>

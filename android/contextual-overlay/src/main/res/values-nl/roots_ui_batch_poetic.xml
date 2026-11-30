@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Voorbereiding"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kriptografisch willekeurige zelfstandige naamwoorden en werkwoorden. Het geselecteerde algemene intelligentiemodel kiest vijf paren en lost deze lokaal op in twee verzoeken. Er wordt niets opgeslagen of gedeeld."</string>
+    <string name="roots_ui_download_selected_model">"Geselecteerd model downloaden"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Genereer nieuwe zelfstandige naamwoorden en werkwoorden"</string>
+    <string name="roots_ui_profile">"Profiel"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Beoordeel elke resolutie in verzoek 2"</string>
+    <string name="roots_ui_run_two_requests">"Twee requests uitvoeren"</string>
+    <string name="roots_ui_ready">"Klaar"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Selectie en gewone handeling"</string>
+    <string name="roots_ui_not_run">"Niet uitgevoerd"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Verdringing en resolutie"</string>
+    <string name="roots_ui_independent_request_2_input">"Onafhankelijke verzoek 2 invoer"</string>
+    <string name="roots_ui_not_prepared">"Niet voorbereid"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Zaken: %1$s\n\nWerkwoorden: %2$s"</string>
+    <string name="roots_ui_waiting">"Wachten…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Wachten op geldige selectie"</string>
+    <string name="roots_ui_not_started">"Niet gestart"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"In wachtrij op lokale inferentie-engine…"</string>
+    <string name="roots_ui_generating">"Genereren…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Ongeldig modeloutput:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Niet gestart — verzoek 1 ongeldig"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Niet voorbereid — verzoek 1 is niet voltooid"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Niet gestart — verzoek 1 is niet voltooid"</string>
+    <string name="roots_ui_request_2_failed">"Verzoek 2 mislukt"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 verzoeken · %2$s ms totaal\nSelectie: %3$s tokens · resolutie: %4$s tokens"</string>
+</resources>

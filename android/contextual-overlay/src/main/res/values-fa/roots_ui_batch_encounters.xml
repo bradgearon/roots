@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"اجازه دادن به تبادل در نزدیکی"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"حالت محدود: تنها نسخه‌های اصلی مرتبط. حالت ریشه‌کامل در ادامه شامل دانش غیرمرتبط، تمامی مشاهدات درخت و شاخه‌ها است."</string>
+    <string name="roots_ui_share_full_root_graph">"اشتراک‌گذاری گراف ریشه کامل"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"اشتراک‌های نزدیک به این مکان در حالت آفلاین نیز حفظ می‌شوند و در صفحه اصلی Roots نمایش داده می‌شوند. برای متوقف کردن تبادلات آتی، یک طرف مشابه را مسدود کنید؛ دانش منتقل‌شده پیش‌تر باقی می‌ماند."</string>
+    <string name="roots_ui_recent_interactions">"تعاملات اخیر"</string>
+    <string name="roots_ui_clear_interaction_history">"تاریخچه تعاملات شفاف"</string>
+    <string name="roots_ui_clear_interaction_history_2">"تاریخچه تعاملات شفاف؟"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"پیوندهای ذخیره‌شده و مجموعه‌های انتقال باقی خواهند ماند."</string>
+    <string name="roots_ui_roots_mesh">"‹ شبکه ریشه‌ای"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"نیازمند اندروید ۱۲ و بالاتر و BLE است"</string>
+    <string name="roots_ui_off">"خاموش"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s محدود · %2$s مسدود · %3$s ارسالی · %4$s دریافتی"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"هنوز هیچ مواجهه‌ای نبوده است. وقتی یک هم‌سطح در نزدیکی باشد، ریشه‌ها به‌طور خودکار متصل می‌شوند."</string>
+    <string name="roots_ui_blocked">"مسدود"</string>
+    <string name="roots_ui_connected_exchanging">"متصل · تبادل"</string>
+    <string name="roots_ui_bound_offline">"محدود · آفلاین"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"آخرین دیده شدن %1$s · %2$s مواجهه‌ها\n%3$s ارسال شد · %4$s دریافت شد · %5$s"</string>
+    <string name="roots_ui_manage_connection">"مدیریت اتصال"</string>
+    <string name="roots_ui_no_recorded_interactions">"هیچ تعاملی ثبت‌شده نیست."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s ارسال شد · %5$s دریافت شد"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"هویت: %1$s\nنخستین دیدن: %2$s\nدامنه: تمام دانش ریشه‌ای ارائه‌شده\nمسدود کردن مانع از اتصال مجدد خودکار می‌شود."</string>
+    <string name="roots_ui_rename">"نام‌گذاری مجدد"</string>
+    <string name="roots_ui_unblock">"رفع مسدودی"</string>
+    <string name="roots_ui_block">"بلوک"</string>
+    <string name="roots_ui_local_label">"لیبل محلی"</string>
+    <string name="roots_ui_rename_axon">"تغییر نام آکسون"</string>
+    <string name="roots_ui_could_not_save_connection_change">"ناتوانی در ذخیره تغییرات اتصال"</string>
+</resources>

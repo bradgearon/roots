@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"准备"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"密码学随机名词与动词。所选的通用智能模型会选择五对，并在两次请求中进行本地解析。不存储也不共享任何内容。"</string>
+    <string name="roots_ui_download_selected_model">"下载选定模型"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"生成新的名词和动词"</string>
+    <string name="roots_ui_profile">"个人资料"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"对请求 2 中的每项解析度进行评分"</string>
+    <string name="roots_ui_run_two_requests">"运行两个请求"</string>
+    <string name="roots_ui_ready">"准备好了"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · 选择与普通行为"</string>
+    <string name="roots_ui_not_run">"未运行"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · 位移与分辨率"</string>
+    <string name="roots_ui_independent_request_2_input">"独立请求 2 输入"</string>
+    <string name="roots_ui_not_prepared">"未准备好"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"名词：%1$s\n\n动词：%2$s"</string>
+    <string name="roots_ui_waiting">"等待中…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"等待有效选择"</string>
+    <string name="roots_ui_not_started">"未开始"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"正在本地推理引擎中排队…"</string>
+    <string name="roots_ui_generating">"生成中…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"模型输出无效：\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"未开始 — 请求 1 无效"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"未准备好 — 请求 1 未完成"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"未开始 — 请求 1 未完成"</string>
+    <string name="roots_ui_request_2_failed">"请求 2 失败"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 次请求 · 总计 %2$s ms\n选择：%3$s 个 token · 分辨率：%4$s 个 token"</string>
+</resources>

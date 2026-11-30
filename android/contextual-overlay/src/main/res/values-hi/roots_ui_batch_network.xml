@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"हस्ताक्षरित पब्लिक नोड कार्ड्स देखें या एक सटीक पब्लिक टॉपिक टैग खोजें। यह क्वेरी एक्सटर्नल मेश को भेजी जाती है; निजी प्रॉम्प्ट्स या व्यक्तिगत जानकारी न दर्ज करें।"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"संगीत, न्यूरोसाइंस, इंजीनियरिंग…"</string>
+    <string name="roots_ui_search_browse_network">"नेटवर्क खोजें / ब्राउज़ करें"</string>
+    <string name="roots_ui_external_bootstrap_settings">"बाहरी बूटस्ट्रैप सेटिंग्स"</string>
+    <string name="roots_ui_manage_nearby_connections">"निकटले कनेक्शन्स को प्रबंधित करें"</string>
+    <string name="roots_ui_no_search_yet">"अभी तक कोई खोज नहीं हुई है।"</string>
+    <string name="roots_ui_nearby_bound_axons">"निकटवर्ती बाउंड एक्सॉन्स"</string>
+    <string name="roots_ui_internet_directory">"इंटरनेट डायरेक्टरी"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"एक वैध सिग्नेचर कार्ड के मालिक को प्रमाणित करता है, न कि उसके दावों की सत्यता को। डायरेक्टरी-ओनली नोड्स अभी तक इंटरनेट एक्सॉन एक्सचेंज प्रदान नहीं करते हैं।"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"इंटरनेट डायरेक्टरी ब्राउज़ करने के लिए एक एक्सटर्नल बूटस्ट्रैप नोड कॉन्फ़िगर करें। नज़दीकी बाइंडिंग्स इंटरनेट के बिना भी काम करती हैं।"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"पास स्वचालित बाइंडिंग · सक्षम"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"पास में ऑटोमैटिक बाइंडिंग · बंद"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"बाहरी बूटस्ट्रैप नोड्स"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"प्रति लाइन एक सार्वजनिक External Mesh मल्टीएड्रेस (अधिकतम आठ) दर्ज करें। कभी भी Internal Mesh एड्रेस या की पेस्ट न करें।"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"बाहरी बूटस्ट्रैप सेटिंग्स सहेज दी गई हैं।"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"अभी तक पास में कोई बाइंडिंग सहेजी नहीं गई है।"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s प्राप्त"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"बाहरी राउटिंग नोड्स खोज रहे हैं…"</string>
+    <string name="roots_ui_external_directory_unavailable">"बाहरी डायरेक्टरी उपलब्ध नहीं है"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s सत्यापित डायरेक्टरी कार्ड्स%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"कोई भी मैचिंग वेरिफाइड कार्ड वापस नहीं आए। इसका मतलब यह नहीं है कि नेटवर्क में ऐसे नोड्स नहीं हैं।"</string>
+    <string name="roots_ui_topics_1_s">"विषय: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"सिग्नेचर सत्यापित · खोजा गया (केवल डायरेक्टरी)"</string>
+</resources>

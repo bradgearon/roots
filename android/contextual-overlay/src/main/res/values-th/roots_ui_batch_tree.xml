@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"ไม่พบต้นไม้"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nสร้าง Roots ด้วย Tree แบบ native และ SQLite amalgamation ที่ประกอบด้วย sqlite3.c และ sqlite3.h"</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"แทนที่ G:/sdk/sqlite ด้วยไดเรกทอรีซอร์ส SQLite จริงของคุณ การแปลยังคงใช้งานได้โดยไม่ต้องใช้ Tree แต่การจับข้อมูลในเครื่องจะไม่ทำงาน"</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nการเข้าถึง:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"การวินิจฉัยสภาพต้นไม้"</string>
+    <string name="roots_ui_compile_gguf">"คอมไพล์ GGUF"</string>
+    <string name="roots_ui_capture">"จับกุม"</string>
+    <string name="roots_ui_search_refresh_feed">"ค้นหา / รีเฟรชฟีด"</string>
+    <string name="roots_ui_branch_all_records">"สาขา: บันทึกทั้งหมด"</string>
+    <string name="roots_ui_view_grouped_records">"มุมมอง: รายการที่จัดกลุ่มไว้"</string>
+    <string name="roots_ui_view_all_raw_fragments">"มุมมอง: เศษเสี้ยวดิบทั้งหมด"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"จัดการต้นไม้ในพื้นที่และภาพถ่ายวินิจฉัย"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"จับค่าไอเทมที่โหลดแล้ว %1$s · %2$s"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nเศษเสี้ยวที่จัดเก็บทั้งหมด: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s เศษเสี้ยวที่จัดเก็บไว้ · จับภาพ %2$s · %3$s โหลดเข้ามา"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nไม่พบต้นไม้: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"ไม่พบเศษเสี้ยวที่ตรงกัน"</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"ยังไม่มีรายการที่จัดกลุ่ม เรียกดู X หรือเปลี่ยนไปใช้เศษเสี้ยวดิบทั้งหมด"</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s โหลดเสร็จ · จับค่า %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"คำสั่งคิวรีล้มเหลว: %1$s"</string>
+    <string name="roots_ui_choose_branch">"เลือกสาขา"</string>
+    <string name="roots_ui_branch_1_s">"สาขา: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"ไม่มีกิ่งให้เลือก: %1$s"</string>
+    <string name="roots_ui_branch_name">"ชื่อสาขา"</string>
+    <string name="roots_ui_literal_interest_phrase">"วลีแสดงความสนใจโดยตรง"</string>
+    <string name="roots_ui_create_local_branch_agent">"สร้าง Local Branch Agent"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"เอเจนต์เริ่มต้นจะทำการเติมข้อมูลและรวบรวมเศษเสี้ยวในท้องถิ่นที่ตรงกัน ส่วนเซนเซอร์ทางความหมายของ Lily และการวิจัยภายนอกจะเป็นความสามารถเพิ่มเติมในภายหลัง"</string>
+    <string name="roots_ui_create">"สร้าง"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"ลบเอเจนต์นี้และสมาชิกสาขาออกหรือไม่? ยังคงมีข้อสังเกตอยู่"</string>
+    <string name="roots_ui_clear_local_tree">"ต้นไม้ในบริเวณนี้ไม่มีหรือ?"</string>
+</resources>

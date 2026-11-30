@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"ការសម្របសម្រួលបានផ្លាស់ប្តូរ · ចុច Rank / បន្សាយក្រាលពិន្ទុ"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"ចំណេះដឹងខាងក្រៅថ្មីៗដែលបានរក្សាទុក · ចុច Rank / បន្សាយនៅពេលរួចរាល់"</string>
+    <string name="roots_ui_native_tree_unavailable">"ដើមឈើដើមមិនមានផ្តល់ជូនទេ"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nបង្កើតឫសគល់ជាមួយនឹងការគាំទ្រពី Tree ដើម្បីរក្សា និងពិនិត្យមើលអត្ថបទក្នុងកាលប្បវត្តិពេលវេលា។ បើក Tree of Life ដើម្បីមើលការណែនាំអំពីការបង្កើត។"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ដំបូង ត្រូវបើកដំណើរការការដំណើរការអត្ថបទ X នៅក្នុងការកំណត់។ ការរក្សាទុកចំណេះដឹងក្នុងតំបន់ គឺជាជម្រើសដាច់ដោយឡែកមួយ។"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"រក្សាទុកអត្ថបទ X ដែលមើលឃើញទាំងអស់នៅក្នុងមួយកន្លែងឬទេ?"</string>
+    <string name="roots_ui_reading_local_knowledge">"អានចំណេះដឹងក្នុងតំបន់…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"បង្ហាញព័ត៌មានដែលត្រូវគ្នាទាំងអស់"</string>
+    <string name="roots_ui_ranking">"ការចាត់ថ្នាក់…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s កំណត់ត្រាចំណេះដឹង · %2$s បំណែកខ្លីៗ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"ដើមឈើរបស់អ្នកគ្មានទារពាង។ ទទួលបានចំណេះដឹងពី Roots Mesh ឬបើកដំណើរការការចាប់យកក្នុងតំបន់។"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"មិនមានកំណត់ត្រាដែលត្រូវគ្នាទេ។ ស្វែងរកពាក្យផ្សេងទៀត ឬរុករកតាម X។"</string>
+    <string name="roots_ui_retry">"ព្យាយាមម្តងទៀត"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"មិនអាចកំណត់ចំណាត់ថ្នាក់ដើមឈើក្នុងតំបន់បានទេ"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"មិនមានព័ត៌មានក្នុងតំបន់នោះទេ។ សូមពិនិត្យមើល Tree of Life និងបង្កើតការកំណត់រចនាសម្ព័ន្ធ។"</string>
+</resources>

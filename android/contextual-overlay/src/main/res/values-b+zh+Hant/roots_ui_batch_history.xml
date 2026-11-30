@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"最後 100 次嘗試 · 桌面完成即表示已收到認證回應。此處不儲存原始文本。"</string>
+    <string name="roots_ui_clear_history">"清除歷史"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"清除已儲存的推論紀錄？"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"尚未有記錄的請求。"</string>
+</resources>

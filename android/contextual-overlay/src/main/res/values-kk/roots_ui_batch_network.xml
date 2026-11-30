@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"Қол қойылған жария нод карталарын қараңыз немесе нақты жария тақырып тегін іздеңіз. Бұл сұраныс External Mesh-ке жіберіледі; жеке нұсқауларды немесе жеке мәліметтерді енгізбеңіз."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"музыка, нейробиология, инженерия…"</string>
+    <string name="roots_ui_search_browse_network">"Желіні іздеу / қарау"</string>
+    <string name="roots_ui_external_bootstrap_settings">"Сыртқы бутстрап баптаулары"</string>
+    <string name="roots_ui_manage_nearby_connections">"Жақын маңдағы байланыстарды басқару"</string>
+    <string name="roots_ui_no_search_yet">"Әлі іздеу жүрген жоқ."</string>
+    <string name="roots_ui_nearby_bound_axons">"Жақын маңдағы байланысқан аксондар"</string>
+    <string name="roots_ui_internet_directory">"Интернет каталогы"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"Күшті қол қойылым карта иесін дәлелдейді, оның мәлімдемелерінің шындығын емес. Тек тізілімдік түйіндер әлі қазіргі уақытта Internet Axon алмасуын ұсынбайды."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"Сыртқы бутстрап түйінін Интернет каталогын қарауға баптаңыз. Жақын маңдағы байланыстар Интернетсіз де жұмыс істейді."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"Жақын маңдағы автоматты байланыс · қосылған"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"Жақын маңдағы автоматты байланыс · өшіру"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"Сыртқы бутстрап түйіндері"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"Әр жолға бір жария External Mesh көпмекелді мекенжайын (сегізге дейін) енгізіңіз. Internal Mesh мекенжайын немесе кілтін ешқашан қоюға болмайды."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"Сыртқы бутстрап параметрлері сақталды."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"Жақын маңда әлі ешқандай байланыстырулар сақталмаған."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s қабылданды"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"Сыртқы маршрутизация түйіндерін іздеуде…"</string>
+    <string name="roots_ui_external_directory_unavailable">"Сыртқы каталог қолжетімсіз"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s расталған карталар%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"Сәйкес келетін расталған карталар қайтарылмады. Бұл желіде мұндай түйіндердің жоқ дегенді білдірмейді."</string>
+    <string name="roots_ui_topics_1_s">"Тақырыптар: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"Қол қойылымы расталды · табылды (тек каталог)"</string>
+</resources>

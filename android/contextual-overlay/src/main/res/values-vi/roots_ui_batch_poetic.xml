@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Chuẩn bị"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Các danh từ và động từ ngẫu nhiên về mặt mật mã. Mô hình trí tuệ tổng quát được chọn ra sẽ chọn năm cặp và giải quyết chúng cục bộ trong hai yêu cầu. Không có gì được lưu trữ hay chia sẻ."</string>
+    <string name="roots_ui_download_selected_model">"Tải xuống mô hình được chọn"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Tạo các danh từ và động từ mới"</string>
+    <string name="roots_ui_profile">"Hồ sơ"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Đánh giá mỗi phân giải trong yêu cầu 2"</string>
+    <string name="roots_ui_run_two_requests">"Chạy hai yêu cầu"</string>
+    <string name="roots_ui_ready">"Sẵn sàng"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Lựa chọn và hành động thông thường"</string>
+    <string name="roots_ui_not_run">"Không chạy"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Nhược dịch và độ phân giải"</string>
+    <string name="roots_ui_independent_request_2_input">"Yêu cầu độc lập 2 đầu vào"</string>
+    <string name="roots_ui_not_prepared">"Chưa chuẩn bị"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Danh từ: %1$s\n\nĐộng từ: %2$s"</string>
+    <string name="roots_ui_waiting">"Đang chờ…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Đang chờ lựa chọn hợp lệ"</string>
+    <string name="roots_ui_not_started">"Chưa bắt đầu"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Đang chờ trên engine suy luận cục bộ…"</string>
+    <string name="roots_ui_generating">"Đang tạo…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Kết quả xuất mô hình không hợp lệ:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Chưa bắt đầu — yêu cầu 1 không hợp lệ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Chưa chuẩn bị — yêu cầu 1 chưa hoàn tất"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Chưa bắt đầu — yêu cầu 1 không hoàn tất"</string>
+    <string name="roots_ui_request_2_failed">"Yêu cầu 2 thất bại"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 yêu cầu · %2$s ms tổng cộng\nChọn: %3$s token · độ phân giải: %4$s token"</string>
+</resources>

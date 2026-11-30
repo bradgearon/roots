@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"ဘာသာပြန်ချက် ပြင်ဆင်ပြီးပါပြီ။ ကြည့်ရန် နှိပ်ပါ။"</string>
+    <string name="roots_ui_full_translation_tap_to_close">"အပြည့်အစုံ ဘာသာပြန်ချက်။ ပိတ်ရန် နှိပ်ပါ။"</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"ဒီ X ပို့စ်ကို PLaMo နဲ့ ဘာသာပြန်ပေးပါ။"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nပိတ်ရန် နှိပ်ပါ"</string>
+    <string name="roots_ui_roots_nearby_exchange">"အမြစ်များ · အနီးနားရှိ အလဲအလှယ်စင်တာ"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"အနီးနားရှိ အမြစ်များ အပြန်အလှန် ဖလှယ်မှု"</string>
+</resources>

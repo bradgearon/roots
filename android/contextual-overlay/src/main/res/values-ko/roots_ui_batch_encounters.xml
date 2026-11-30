@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"인근 교환 허용"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"제한 모드: 연결된 원본만 가능. 아래의 전체 루트 모드에는 연결되지 않은 지식, 모든 트리 관측치 및 분기가 포함됩니다."</string>
+    <string name="roots_ui_share_full_root_graph">"루트 그래프 전체 공유"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"인근 구독은 오프라인 상태에서도 유지되며 Roots 홈 화면에 표시됩니다. 피어를 차단하면 향후 교환이 중단되며, 이전에 전송된 지식은 그대로 유지됩니다."</string>
+    <string name="roots_ui_recent_interactions">"최근 상호작용"</string>
+    <string name="roots_ui_clear_interaction_history">"명확한 상호작용 기록"</string>
+    <string name="roots_ui_clear_interaction_history_2">"상호작용 내역이 명확한가요?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"저장된 바인딩 및 전송 합계는 유지됩니다."</string>
+    <string name="roots_ui_roots_mesh">"‹ 루츠 메시"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 이상 및 BLE 필요"</string>
+    <string name="roots_ui_off">"꺼짐"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s 제한 · %2$s 차단 · %3$s 전송 · %4$s 수신"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"아직 만남이 없습니다. 인접한 피어가 있으면 루트가 자동으로 연결됩니다."</string>
+    <string name="roots_ui_blocked">"차단됨"</string>
+    <string name="roots_ui_connected_exchanging">"연결 · 교환 중"</string>
+    <string name="roots_ui_bound_offline">"바운드 · 오프라인"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"최근 접속 %1$s · %2$s 대화\n%3$s 보냄 · %4$s 받음 · %5$s"</string>
+    <string name="roots_ui_manage_connection">"연결 관리"</string>
+    <string name="roots_ui_no_recorded_interactions">"기록된 상호작용이 없습니다."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s 송신 · %5$s 수신"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"정체: %1$s\n최초 감지: %2$s\n범위: 제공되는 모든 루트 지식\n차단 상태에서는 자동 재연결이 되지 않습니다."</string>
+    <string name="roots_ui_rename">"이름 변경"</string>
+    <string name="roots_ui_unblock">"차단 해제"</string>
+    <string name="roots_ui_block">"블록"</string>
+    <string name="roots_ui_local_label">"로컬 레이블"</string>
+    <string name="roots_ui_rename_axon">"액손 이름 변경"</string>
+    <string name="roots_ui_could_not_save_connection_change">"연결 변경 사항을 저장할 수 없습니다"</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"तैयारी"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"क्रिप्टोग्राफिकली रैंडम संज्ञाएँ और क्रियाएँ। चुना गया सामान्य बुद्धिमत्ता मॉडल पाँच जोड़े चुनता है और उन्हें दो अनुरोधों में लोकल रूप से हल करता है। कुछ भी सहेजा या साझा नहीं किया जाता है।"</string>
+    <string name="roots_ui_download_selected_model">"चुना हुआ मॉडल डाउनलोड करें"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"नए सर्वनाम और क्रियाएं तैयार करें"</string>
+    <string name="roots_ui_profile">"प्रोफाइल"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"अनुरोध 2 में प्रत्येक रिज़ॉल्यूशन को रेट करें"</string>
+    <string name="roots_ui_run_two_requests">"दो रिक्वेस्ट चलाएं"</string>
+    <string name="roots_ui_ready">"तैयार"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · चयन और सामान्य कार्रवाई"</string>
+    <string name="roots_ui_not_run">"नहीं चलाया गया"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · विस्थापन और रिज़ॉल्यूशन"</string>
+    <string name="roots_ui_independent_request_2_input">"स्वतंत्र अनुरोध 2 इनपुट"</string>
+    <string name="roots_ui_not_prepared">"तैयार नहीं है"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"सर्वनाम: %1$s\n\nक्रिया: %2$s"</string>
+    <string name="roots_ui_waiting">"इंतज़ार कर रहा हूँ…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"वैध चयन की प्रतीक्षा में"</string>
+    <string name="roots_ui_not_started">"शुरू नहीं किया गया"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"लोकल इन्फरेंस इंजन पर क्यू में…"</string>
+    <string name="roots_ui_generating">"जेनरेट कर रहा है…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"अमान्य मॉडल आउटपुट:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"शुरू नहीं हुआ — अनुरोध 1 अमान्य"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"तैयार नहीं है — अनुरोध 1 पूरा नहीं हुआ"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"शुरू नहीं हुआ — अनुरोध 1 पूरा नहीं हुआ"</string>
+    <string name="roots_ui_request_2_failed">"अनुरोध 2 विफल रहा"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 अनुरोध · कुल %2$s ms\nचयन: %3$s टोकन · रिज़ॉल्यूशन: %4$s टोकन"</string>
+</resources>

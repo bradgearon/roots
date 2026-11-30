@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Coördinatie gewijzigd · tik op Rang / verversen"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Nieuwe externe kennis opgenomen · tik op Rank / refresh wanneer klaar"</string>
+    <string name="roots_ui_native_tree_unavailable">"Inheemse boom niet beschikbaar"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nBouw wortels met Tree-ondersteuning om tijdlijntekst te behouden en te doorzoeken. Open Tree of Life voor bouwinstructies."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Schakel eerst X-tekstverwerking in via Instellingen. Lokale kennisbehoud is een aparte keuze."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Alle zichtbare X-tekst lokaal behouden?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Lokale kennis lezen…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Alle overeenkomstige kennis getoond"</string>
+    <string name="roots_ui_ranking">"Rangschikking…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s kennisregistraties · %2$s fragmenten · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Je boom is leeg. Ontvang kennis via Roots Mesh of activeer lokale vangst."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Er zijn geen gegroepeerde records overeenkomen. Zoek naar een andere term of blader door X."</string>
+    <string name="roots_ui_retry">"Herhalen"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Lokale boom kon niet worden gerangschikt"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Lokale kennis niet beschikbaar. Controleer Tree of Life en bouw de configuratie op."</string>
+</resources>

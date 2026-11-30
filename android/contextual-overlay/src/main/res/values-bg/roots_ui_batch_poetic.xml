@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Подготовка"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Криптографично случайни съществителни и глаголи. Избраният модел за общ интелект избира пет двойки и ги разрешава локално в два заявления. Нищо не се съхранява и не се споделя."</string>
+    <string name="roots_ui_download_selected_model">"Изтегляне на избрания модел"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Генерирайте нови съществителни и глаголи"</string>
+    <string name="roots_ui_profile">"Профил"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Оценете всяко решение в заявка 2"</string>
+    <string name="roots_ui_run_two_requests">"Изпълнете два заявки"</string>
+    <string name="roots_ui_ready">"Готов"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Избор и обикновено действие"</string>
+    <string name="roots_ui_not_run">"Не е изпълнено"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Изместване и разрешение"</string>
+    <string name="roots_ui_independent_request_2_input">"Независимо заявление 2 вход"</string>
+    <string name="roots_ui_not_prepared">"Не е подготвен"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Съществителни: %1$s\n\nГлаголи: %2$s"</string>
+    <string name="roots_ui_waiting">"Чакам…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Очакване на валиден избор"</string>
+    <string name="roots_ui_not_started">"Не е започнало"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Чакае в опашка на локалния инферентен двигател…"</string>
+    <string name="roots_ui_generating">"Генериране…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Невалиден изход от модела:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Не е започнато — заявка 1 невалидна"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Не е подготвено — заявка 1 не е завършена"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Не е започнато — заявка 1 не е завършена"</string>
+    <string name="roots_ui_request_2_failed">"Заявка 2 не е успешна"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 заявки · %2$s ms общо\nИзбор: %3$s токени · разделителна способност: %4$s токени"</string>
+</resources>

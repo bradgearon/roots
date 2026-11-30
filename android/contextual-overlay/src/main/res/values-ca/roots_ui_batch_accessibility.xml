@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Traducció preparada. Toca per veure."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Traducció completa. Toca per tancar."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"Traduï aquest post de X amb PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"Traducció local X de Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nToca per desfer-te"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Arrans · intercanvi proper"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Intercanvi de arrels proper"</string>
+    <string name="context_overlay_title">"Sobreposició de traducció X"</string>
+    <string name="context_overlay_service_label">"Superposició de traducció de Roots X"</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"तयारी"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"क्रिप्टोग्राफिकली यादृच्छिक नाम आणि क्रियापदे. निवडलेले सामान्य बुद्धिमत्ता मॉडेल पाच जोड्या निवडते आणि दोन विनंत्यांमध्ये त्या स्थानिकपणे सोडवते. कशाचीही साठवणूक किंवा शेअरिंग केली जात नाही."</string>
+    <string name="roots_ui_download_selected_model">"निवडलेले मॉडेल डाउनलोड करा"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"नवीन नाम आणि क्रियापदे तयार करा"</string>
+    <string name="roots_ui_profile">"प्रोफाइल"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"विनंती २ मधील प्रत्येक रिझोल्यूशनचे रेटिंग द्या"</string>
+    <string name="roots_ui_run_two_requests">"दोन विनंत्या करा"</string>
+    <string name="roots_ui_ready">"तयार"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · निवड आणि सामान्य कृती"</string>
+    <string name="roots_ui_not_run">"चालवले नाही"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"२ · विस्थापन आणि रिझोल्यूशन"</string>
+    <string name="roots_ui_independent_request_2_input">"स्वतंत्र विनंती २ इनपुट"</string>
+    <string name="roots_ui_not_prepared">"तयार नाही"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"नाम: %1$s\n\nक्रिया: %2$s"</string>
+    <string name="roots_ui_waiting">"वाट पाहत आहे…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"वैध निवडीची प्रतीक्षा"</string>
+    <string name="roots_ui_not_started">"सुरू झालेले नाही"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"स्थानिक इन्फरन्स इंजिनवर क्यूमध्ये आहे…"</string>
+    <string name="roots_ui_generating">"तयार करत आहे…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"अवैध मॉडेल आउटपुट:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"सुरू झाले नाही — विनंती १ अवैध"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"तयार नाही — विनंती १ पूर्ण झालेली नाही"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"सुरू झाले नाही — विनंती १ पूर्ण झाली नाही"</string>
+    <string name="roots_ui_request_2_failed">"विनंती २ अयशस्वी झाली"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 विनंत्या · एकूण %2$s ms\nनिवड: %3$s टोकन्स · रिझोल्यूशन: %4$s टोकन्स"</string>
+</resources>

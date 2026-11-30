@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"ਕੋਆਰਡੀਨੇਸ਼ਨ ਬਦਲ ਗਈ · Rank \'ਤੇ ਟੈਪ ਕਰੋ / ਰਿਫ੍ਰੈਸ਼ ਕਰੋ"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"ਨਵਾਂ ਬਾਹਰੀ ਗਿਆਨ ਸਟੋਰ ਕੀਤਾ ਗਿਆ · ਤਿਆਰ ਹੋਣ \'ਤੇ Rank ਨੂੰ ਟੈਪ ਕਰੋ / ਰਿਫ੍ਰੈਸ਼ ਕਰੋ"</string>
+    <string name="roots_ui_native_tree_unavailable">"ਮੂਲ ਰੁੱਖ ਉਪਲਬਧ ਨਹੀਂ ਹੈ"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nਟਾਈਮਲਾਈਨ ਟੈਕਸਟ ਨੂੰ ਸੰਭਾਲਣ ਅਤੇ ਬ੍ਰਾਊਜ਼ ਕਰਨ ਲਈ ਟ੍ਰੀ ਸਪੋਰਟ ਦੇ ਨਾਲ ਰੂਟਸ ਬਣਾਓ। ਬਿਲਡ ਦੇ ਨਿਰਦੇਸ਼ਾਂ ਲਈ ਟ੍ਰੀ ਆਫ ਲਾਈਫ ਖੋਲ੍ਹੋ।"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ਪਹਿਲਾਂ Settings ਵਿੱਚ X ਟੈਕਸਟ ਪ੍ਰੋਸੈਸਿੰਗ ਨੂੰ ਸਮਰੱਥ ਕਰੋ। ਲੋਕਲ ਗਿਆਨ ਦੀ ਸੰਭਾਲ ਇੱਕ ਵੱਖਰਾ ਵਿਕਲਪ ਹੈ।"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"ਕੀ ਸਾਰੇ ਦਿਖਾਈ ਦੇਣ ਵਾਲੇ X ਟੈਕਸਟ ਨੂੰ ਲੋਕਲ ਤੌਰ \'ਤੇ ਰੱਖਣਾ ਹੈ?"</string>
+    <string name="roots_ui_reading_local_knowledge">"ਸਥਾਨਕ ਜਾਣਕਾਰੀ ਪੜ੍ਹਨਾ…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"ਸਾਰਾ ਮੇਲ ਖਾਣ ਵਾਲਾ ਗਿਆਨ ਦਿਖਾਇਆ ਗਿਆ ਹੈ"</string>
+    <string name="roots_ui_ranking">"ਰੈਂਕਿੰਗ…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s ਗਿਆਨ ਰਿਕਾਰਡ · %2$s ਟੁਕੜੇ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"ਤੁਹਾਡਾ ਟ੍ਰੀ ਖਾਲੀ ਹੈ। Roots Mesh ਤੋਂ ਗਿਆਨ ਪ੍ਰਾਪਤ ਕਰੋ ਜਾਂ ਲੋਕਲ ਕੈਪਚਰ ਨੂੰ ਸਰਗਰਮ ਕਰੋ।"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"ਕੋਈ ਵੀ ਸਮੂਹਿਤ ਰਿਕਾਰਡ ਮੇਲ ਨਹੀਂ ਖਾਂਦਾ। ਕੋਈ ਹੋਰ ਸ਼ਬਦ ਲੱਭੋ ਜਾਂ X ਦੇਖੋ।"</string>
+    <string name="roots_ui_retry">"ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"ਸਥਾਨਕ ਟ੍ਰੀ ਨੂੰ ਰੈਂਕ ਨਹੀਂ ਕੀਤਾ ਜਾ ਸਕਿਆ"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"ਸਥਾਨਕ ਜਾਣਕਾਰੀ ਉਪਲਬਧ ਨਹੀਂ ਹੈ। Tree of Life ਚੈੱਕ ਕਰੋ ਅਤੇ ਕੌਂਫਿਗਰੇਸ਼ਨ ਬਣਾਓ।"</string>
+</resources>

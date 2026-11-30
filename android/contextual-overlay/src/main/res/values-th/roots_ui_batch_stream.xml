@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"การประสานงานเปลี่ยนแปลง · แตะ Rank / รีเฟรช"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"ความรู้ภายนอกใหม่ที่บันทึกไว้ · กด Rank / รีเฟรชเมื่อพร้อม"</string>
+    <string name="roots_ui_native_tree_unavailable">"ไม่มีต้นไม้พื้นเมือง"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nสร้างรากด้วยการสนับสนุน Tree เพื่อเก็บรักษาและเรียกดูข้อความในไทม์ไลน์ เปิด Tree of Life เพื่อดูคำแนะนำในการสร้าง"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"เริ่มต้นการประมวลผลข้อความ X ในส่วนการตั้งค่า ส่วนการเก็บรักษาความรู้ในท้องถิ่นเป็นตัวเลือกแยกต่างหาก"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"เก็บข้อความ X ที่มองเห็นได้ทั้งหมดไว้ในเครื่องหรือไม่?"</string>
+    <string name="roots_ui_reading_local_knowledge">"อ่านความรู้ท้องถิ่น…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"แสดงความรู้ที่ตรงกันทั้งหมด"</string>
+    <string name="roots_ui_ranking">"จัดอันดับ…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s บันทึกความรู้ · %2$s เศษเสี้ยว · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"ต้นไม้ของคุณว่างเปล่า รับความรู้จาก Roots Mesh หรือเปิดใช้งานการจับข้อมูลในท้องถิ่น"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"ไม่พบรายการที่จัดกลุ่ม โปรดค้นหาคำอื่นหรือเลือกดู X"</string>
+    <string name="roots_ui_retry">"ลองใหม่"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"ไม่สามารถจัดลำดับ Tree ท้องถิ่นได้"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"ไม่มีข้อมูลท้องถิ่น โปรดตรวจสอบ Tree of Life และสร้างการกำหนดค่า"</string>
+</resources>

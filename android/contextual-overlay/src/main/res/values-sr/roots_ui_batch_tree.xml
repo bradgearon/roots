@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Drvo nije dostupno"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nIzgradite korenove pomoću nativnog Tree-a i SQLite amalgamacije koja sadrži sqlite3.c i sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Zamenite G:/sdk/sqlite svojim stvarnim SQLite izvornim direktorijumom. Prevod i dalje radi bez Tree-a; lokalno zapisivanje ne radi."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nPristupačnost:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Dijagnostika stabala"</string>
+    <string name="roots_ui_compile_gguf">"Kompiliraj GGUF"</string>
+    <string name="roots_ui_capture">"Uhvatanje"</string>
+    <string name="roots_ui_search_refresh_feed">"Pretraži / osveži feed"</string>
+    <string name="roots_ui_branch_all_records">"Grana: svi zapisi"</string>
+    <string name="roots_ui_view_grouped_records">"Pregled: grupisani zapisi"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Pregled: svi sirovi fragmenti"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Prozirni lokalni drvo i snimci trenutka"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Uhvatite %1$s · %2$s nalozenih stavki"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nUkupno sačuvani fragmenti: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s sačuvanih fragmenta · zabeleženo %2$s · %3$s učitano"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nDrvo nedostupno: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Nema odgovarajućih fragmenta."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Još uvek nema grupisanih zapisa. Pregledajte X ili prebacite na sve sirove fragmente."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s učitano · zabeleži %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Upit nije uspeo: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Izaberite granu"</string>
+    <string name="roots_ui_branch_1_s">"Grana: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Grane nisu dostupne: %1$s"</string>
+    <string name="roots_ui_branch_name">"Naziv grane"</string>
+    <string name="roots_ui_literal_interest_phrase">"Literalna fraza za interesovanje"</string>
+    <string name="roots_ui_create_local_branch_agent">"Kreiraj lokalnog agenta za granu"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Početni agenti popunjavaju praznine i prikupljaju odgovarajuće lokalne fragmente. Lily-jevi semantički senzori i eksterni istraživanja su kasnije dostupne funkcionalnosti."</string>
+    <string name="roots_ui_create">"Kreiraj"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Ukloniti ovaj agent i njegovo članstvo u grani? Proučavanja ostaju."</string>
+    <string name="roots_ui_clear_local_tree">"Čist lokalni drvo?"</string>
+</resources>

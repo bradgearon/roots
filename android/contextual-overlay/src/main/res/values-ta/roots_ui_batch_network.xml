@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"கையொப்பமிடப்பட்ட பொதுவான நோட் கார்டுகளைப் பார்வையிடவும் அல்லது துல்லியமான பொதுவான தலைப்பு டேக்கைத் தேடவும். இந்தக் கேள்வி வெளிப்புற மெஷ்-க்கு அனுப்பப்படும்; தனிப்பட்ட குறிப்புகளையோ அல்லது தனிப்பட்ட தகவல்களையோ உள்ளிடாதீர்கள்."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"இசை, நரம்பியல் அறிவியல், பொறியியல்…"</string>
+    <string name="roots_ui_search_browse_network">"நெட்வொர்க்கைத் தேடுங்கள் / உலாவுங்கள்"</string>
+    <string name="roots_ui_external_bootstrap_settings">"வெளிப்புற பூட்ஸ்ட்ராப் அமைப்புகள்"</string>
+    <string name="roots_ui_manage_nearby_connections">"அருகிலுள்ள இணைப்புகளை நிர்வகிக்கவும்"</string>
+    <string name="roots_ui_no_search_yet">"இன்னும் தேடல் இல்லை."</string>
+    <string name="roots_ui_nearby_bound_axons">"அருகிலுள்ள பவுண்ட் அக்சோன்கள்"</string>
+    <string name="roots_ui_internet_directory">"இணைய வழிகாட்டி"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ஒரு செல்லுபடியாகும் கையொப்பம் ஒரு கார்டின் உரிமையாளரை நிரூபிக்கிறது, அதன் கூற்றுகளின் உண்மைத்தன்மையை அல்ல. டைரக்டரி-மட்டுமே கொண்ட நோட்கள் இன்னும் இணைய அக்சன் பரிமாற்றத்தை வழங்கவில்லை."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"இணைய கோப்பகத்தைத் தேடுவதற்காக ஒரு வெளிப்புற பூட்ஸ்ட்ராப் நோட்டை உள்ளமைக்கவும். இணையம் இல்லாமலும் அருகிலுள்ள பைண்டிங்குகள் இயங்கும்."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"அருகிலுள்ள தானியங்கி பிணைப்பு · செயல்படுத்தப்பட்டுள்ளது"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"அருகில் உள்ள தானியங்கி பிணைப்பு · அணைக்கவும்"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"வெளிப்புற பூட்ஸ்ட்ராப் கணுக்கள்"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ஒவ்வொரு வரியிலும் ஒரு பொதுவான External Mesh பல முகவரிகளை (எட்டு வரை) உள்ளிடவும். Internal Mesh முகவரியையோ அல்லது கீயையோ ஒருபோதும் ஒட்டாதீர்கள்."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"வெளிப்புற பூட்ஸ்ட்ராப் அமைப்புகள் சேமிக்கப்பட்டுள்ளன."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"அருகில் இன்னும் மாதிரியான பிணைப்புகள் சேமிக்கப்படவில்லை."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s பெறப்பட்டன"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"வெளிப்புற வழித்தட முனையங்களைத் தேடுகிறது…"</string>
+    <string name="roots_ui_external_directory_unavailable">"வெளிப்புற கோப்பகம் கிடைக்கவில்லை"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s சரிபார்க்கப்பட்ட கோப்பக அட்டைகள்%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"பொருத்தமான சரிபார்க்கப்பட்ட கார்டுகள் எதுவும் திருப்பி அளிக்கப்படவில்லை. இதன் பொருள் நெட்வொர்க்கில் அத்தகைய நோட்கள் இல்லை என்பது அல்ல."</string>
+    <string name="roots_ui_topics_1_s">"தலைப்புகள்: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"கையொப்பம் சரிபார்க்கப்பட்டது · கண்டறியப்பட்டது (கோப்பகம் மட்டும்)"</string>
+</resources>

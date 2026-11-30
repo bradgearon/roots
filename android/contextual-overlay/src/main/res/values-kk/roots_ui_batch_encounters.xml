@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Жақын маңдағы айырбас ретінде рұқсат ету"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Шектеулі режим: тек байланысты түпнұсқалар. Төмендегі толық Root режимі байланыссыз білімді, барлық Таңғыш бақылаулары мен бұтақтарын қамтиды."</string>
+    <string name="roots_ui_share_full_root_graph">"Түбір графының толық нұсқасын бөлісу"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Жақын аумақтағы жазылымдар офлайн режимде де сақталады және Roots бас бетінде көрінеді. Болашақ алмасуды тоқтату үшін әріптесті бұғаттаңыз; бұрын берілген білім сақталады."</string>
+    <string name="roots_ui_recent_interactions">"Соңғы өзара әрекеттесулер"</string>
+    <string name="roots_ui_clear_interaction_history">"Әрекеттесу тарихын анықтау"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Әрекеттесу тарихы анық па?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Сақталған байланыстар мен ауыстыру жиынтықтары сақталады."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 және одан жоғары нұсқасы мен BLE қажет"</string>
+    <string name="roots_ui_off">"Отырмай"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s байланыс орнатылды · %2$s бұғатталды · %3$s жіберілді · %4$s қабылданды"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Әлі ешқандай кездесу болған жоқ. Жақын маңда әріптес болғанда, түйіндер автоматты түрде байланысады."</string>
+    <string name="roots_ui_blocked">"Бұғатталды"</string>
+    <string name="roots_ui_connected_exchanging">"Байланысқан · алмасу"</string>
+    <string name="roots_ui_bound_offline">"Байланысты · офлайн"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Соңғы рет көрілген %1$s · %2$s кездесулері\n%3$s жіберілді · %4$s қабылданды · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Байланысты басқару"</string>
+    <string name="roots_ui_no_recorded_interactions">"Жазбаланған өзара әрекеттесулер жоқ."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s жіберілді · %5$s қабылданды"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Жеке басындау: %1$s\nАлғаш рет көрілген уақыт: %2$s\nАуқымы: ұсынылған барлық Root білімі\nБұғаттау автоматты қайта қосылуды болдырмайды."</string>
+    <string name="roots_ui_rename">"Атауын өзгерту"</string>
+    <string name="roots_ui_unblock">"Бұғаттан шығару"</string>
+    <string name="roots_ui_block">"Блок"</string>
+    <string name="roots_ui_local_label">"Жергілік лейбл"</string>
+    <string name="roots_ui_rename_axon">"Аксонды қайта атау"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Байланысты өзгертуді сақтай алмады"</string>
+</resources>

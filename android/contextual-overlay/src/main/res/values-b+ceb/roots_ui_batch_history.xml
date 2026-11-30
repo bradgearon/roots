@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Katapusang 100 ka pagsulay · ang desktop completion nagpasabot og authenticated nga tubag. Walay source text nga gitipig dinhi."</string>
+    <string name="roots_ui_clear_history">"Klaro nga kasaysayan"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"I-clear ba ang na-save nga history sa inference?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Wala pa\'y nakatala nga mga hangyo."</string>
+</resources>

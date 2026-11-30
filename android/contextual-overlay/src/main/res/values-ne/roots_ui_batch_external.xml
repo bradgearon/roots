@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"सार्वजनिक ज्ञान लोड गर्दै…"</string>
+    <string name="roots_ui_encounters">"‹ भेटघाटहरू"</string>
+    <string name="roots_ui_could_not_read_external_publications">"बाह्य प्रकाशनहरू पढ्न सकिएन"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s हालैका रसिदहरू · बाह्य सन्दर्भका रूपमा स्वचालित रूपमा सुरक्षित गरिएका"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"स्रोत पियर %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"मुख्य रूखमा राखिएको"</string>
+    <string name="roots_ui_pending_tree_retention">"Pending Tree रिटेन्सन"</string>
+    <string name="roots_ui_retry_tree_retention">"Retry Tree को संरक्षण"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"आफ्नो ट्रीमा सार्वजनिक जानकारी ल्याउनुहुन्छ?"</string>
+    <string name="roots_ui_bring_inside">"भित्र ल्याउनुहोस्"</string>
+    <string name="roots_ui_imported_into_your_tree">"तपाईंको रूखमा आयात गरिएको"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"इम्पोर्ट असफल भयो · निजी पहुँच प्रदान गरिएको छैन"</string>
+</resources>

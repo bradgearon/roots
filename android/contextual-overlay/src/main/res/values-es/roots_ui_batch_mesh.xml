@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"Realice una prueba de conexión nueva antes de analizar la configuración modificada."</string>
+    <string name="roots_ui_connection_report_ready">"Informe de conexión listo."</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"Listo para analizar con %1$s sobre %2$s. El modelo recibe comprobaciones de conexión; las credenciales de invitación y el contenido del grafo quedan excluidos."</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"No se pudo renderizar el informe de conexión (%1$s)."</string>
+    <string name="roots_ui_checking_this_device">"Comprueban este dispositivo…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"Probando las conexiones con los pares seleccionados…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"Esperando comprobaciones de conexión…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"No se pudo preparar la solicitud de diagnóstico (%1$s)."</string>
+    <string name="roots_ui_queued_for_1_s">"En cola por %1$s…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"La configuración cambió durante el análisis. Ejecutar una prueba de conexión nueva."</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"Interpretación de inteligencia\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"Inteligencia no disponible: %1$s\nEl informe de conexión medido sigue situándose en alto. Verifique el modelo y la conexión seleccionados en la configuración del modelo de Inteligencia."</string>
+    <string name="roots_ui_clipboard_unavailable">"Hoja de recuerdo no disponible."</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"Informe de conexión copiado. Las credenciales de la invitación están excluidas."</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"Invitación copiada. Compártala solo con la persona a la que la destinas."</string>
+    <string name="roots_ui_start_listening_first">"Empieza a escuchar primero."</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"El acceso entre pares guardado persiste tras reiniciar el listener. Pegue una nueva invitación solo si la dirección de origen o el acceso cambian."</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"Todos los conocimientos se requieren por defecto. Los temas opcionales y los grupos de FFN priorizan su flujo. Ejemplo: música | 7:12,8:2."</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"Edit guardado .axon · %1$s par(es)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">"Vincular .axon con los peers invitados %1$s"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"¿Permitir el acceso a Axon en tiempo de ejecución?"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"Habilitar las solicitudes de conocimiento en tiempo de ejecución durante 30 minutos."</string>
+    <string name="roots_ui_arm">"Brazo"</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · los Axons cercanos se suscriben a todo el conocimiento de Root; la asignación de LAN privada es independiente."</string>
+    <string name="roots_ui_calculating_local_flow">"Calculando el flujo local…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"Árbol nativo no disponible para recibir conocimiento."</string>
+    <string name="roots_ui_reading_axon_inventories">"Lecturando inventarios de Axon…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"Recibiendo conocimiento de Axones seleccionados…"</string>
+    <string name="roots_ui_private_lan_1_s">"LAN privada · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"Reciba el resultado que se muestra a continuación · el progreso público de Axon es independiente de las diagnósticos de la LAN privada."</string>
+    <string name="roots_ui_topic_wanted_label">"Tema / etiqueta deseada"</string>
+    <string name="roots_ui_shareable_remembrance">"Recuerdo compartible"</string>
+    <string name="roots_ui_optional_public_x_post_url">"URL opcional para publicar en X"</string>
+    <string name="roots_ui_language_code">"Código de idioma"</string>
+</resources>

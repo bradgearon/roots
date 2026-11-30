@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Priprema"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kriptografski nasumični imena i glagoli. Izabrani model opšte inteligencije bira pet parova i rešava ih lokalno u dva zahteva. Ništa se ne čuva niti deli."</string>
+    <string name="roots_ui_download_selected_model">"Preuzmite izabrani model"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Generiši nove imenice i glagolove"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Ocenite svaku rezoluciju u zahtevu 2"</string>
+    <string name="roots_ui_run_two_requests">"Izvrši dva zahteva"</string>
+    <string name="roots_ui_ready">"Spremno"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Odabir i obična radnja"</string>
+    <string name="roots_ui_not_run">"Nije pokrenuto"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Pomer i rezolucija"</string>
+    <string name="roots_ui_independent_request_2_input">"Nezavisna zahteva 2 ulaza"</string>
+    <string name="roots_ui_not_prepared">"Nije pripremljeno"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Imena: %1$s\n\nGlajivi: %2$s"</string>
+    <string name="roots_ui_waiting">"Čekanje…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Čekanje važećeg izbora"</string>
+    <string name="roots_ui_not_started">"Nije početo"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"U redu na lokalnom mehanizmu za inferenciju…"</string>
+    <string name="roots_ui_generating">"Generiše…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Nevalidan izlaz modela:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Nije pokrenuto — zahtev 1 nije validan"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Nije pripremljeno — zahtev 1 nije završen"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Nije pokrenuto — zahtev 1 nije završen"</string>
+    <string name="roots_ui_request_2_failed">"Zahtev 2 nije uspeo"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 zahteva · %2$s ms ukupno\nOdabir: %3$s tokena · rezolucija: %4$s tokena"</string>
+</resources>

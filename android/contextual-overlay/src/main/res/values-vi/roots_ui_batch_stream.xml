@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Điều phối đã thay đổi · nhấn Rank / làm mới"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Kiến thức bên ngoài mới được lưu lại · nhấn Rank / làm mới khi sẵn sàng"</string>
+    <string name="roots_ui_native_tree_unavailable">"Không có cây bản địa"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nXây dựng các rễ cùng với hỗ trợ Tree để lưu trữ và duyệt văn bản dòng thời gian. Mở Tree of Life để xem hướng dẫn xây dựng."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Trước tiên, hãy bật tính năng xử lý văn bản X trong Cài đặt. Việc lưu giữ kiến thức cục bộ là một tùy chọn riêng biệt."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Giữ toàn bộ văn bản X hiển thị tại chỗ?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Đọc hiểu kiến thức địa phương…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Hiển thị tất cả các kiến thức khớp"</string>
+    <string name="roots_ui_ranking">"Xếp hạng…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s ghi chép kiến thức · %2$s đoạn trích · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Cây của bạn đang trống. Hãy nhận kiến thức từ Roots Mesh hoặc bật chụp ảnh cục bộ."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Không tìm thấy bản ghi nào khớp. Nhấp vào từ khóa khác hoặc duyệt X."</string>
+    <string name="roots_ui_retry">"Thử lại"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Không thể xếp hạng Cây cục bộ"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Không có thông tin địa phương. Kiểm tra Tree of Life và xây dựng cấu hình."</string>
+</resources>

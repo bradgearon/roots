@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Зареждане на публичните знания…"</string>
+    <string name="roots_ui_encounters">"‹ Срещи"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Не успях да прочета външни публикации"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s последни касови плащания · автоматично съхранявани като външни референции"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"Източник peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"Запазен в основното дърво"</string>
+    <string name="roots_ui_pending_tree_retention">"Запазване на дървото Pending"</string>
+    <string name="roots_ui_retry_tree_retention">"Запазване на дървото Retry"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Внасяте ли обществената информация в вашето дърво?"</string>
+    <string name="roots_ui_bring_inside">"Донесете вътре"</string>
+    <string name="roots_ui_imported_into_your_tree">"Импортирано в вашето дърво"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Импортът се е провалил · не е предоставен частен достъп"</string>
+</resources>

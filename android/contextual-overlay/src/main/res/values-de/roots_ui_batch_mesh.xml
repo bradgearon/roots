@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_run_a_fresh_connection_test_before">"Führen Sie vor der Analyse der geänderten Konfiguration einen neuen Verbindungstest durch."</string>
+    <string name="roots_ui_connection_report_ready">"Verbindungsbericht fertig."</string>
+    <string name="roots_ui_ready_to_analyze_with_1_s">"Bereit zur Analyse mit %1$s auf %2$s. Das Modell erhält Verbindungsprüfungen; Einladungsdaten und Graphinhalte werden ausgeschlossen."</string>
+    <string name="roots_ui_could_not_render_the_connection_report">"Verbindungsbericht konnte nicht ausgegeben werden (%1$s)."</string>
+    <string name="roots_ui_checking_this_device">"Dieses Gerät wird überprüft…"</string>
+    <string name="roots_ui_testing_the_selected_peer_connections">"Ausgewählte Peer-Verbindungen werden getestet…"</string>
+    <string name="roots_ui_waiting_for_connection_checks">"Wartezeit für Verbindungsprüfungen…"</string>
+    <string name="roots_ui_could_not_prepare_the_diagnosis_request">"Anfrage zur Diagnose konnte nicht vorbereitet werden (%1$s)."</string>
+    <string name="roots_ui_queued_for_1_s">"In der Warteschlange für %1$s…"</string>
+    <string name="roots_ui_setup_changed_during_analysis_run_a">"Einstellungen während der Analyse geändert. Neuen Verbindungstest ausführen."</string>
+    <string name="roots_ui_intelligence_interpretation_1_s">"Intelligence-Interpretation\n%1$s"</string>
+    <string name="roots_ui_intelligence_unavailable_1_s_the_measured">"Intelligence nicht verfügbar: %1$s\nDer gemessene Verbindungsbericht bleibt hoch. Prüfen Sie das ausgewählte Modell und die Verbindung in den Einstellungen des Intelligence-Modells."</string>
+    <string name="roots_ui_clipboard_unavailable">"Zwischenablage nicht verfügbar."</string>
+    <string name="roots_ui_connection_report_copied_invitation_credentials_are">"Verbindungsbericht kopiert. Einladungsdaten sind ausgeschlossen."</string>
+    <string name="roots_ui_invitation_copied_share_it_only_with">"Einladung kopiert. Teilen Sie diese nur mit Ihrem beabsichtigten Partner."</string>
+    <string name="roots_ui_start_listening_first">"Hören Sie zuerst an."</string>
+    <string name="roots_ui_saved_peer_access_survives_listener_restarts">"Gespeicherter Peer-Zugriff bleibt nach einem Neustart des Listeners erhalten. Fügen Sie eine neue Einladung nur dann ein, wenn sich die Quelladresse oder der Zugriff ändern."</string>
+    <string name="roots_ui_all_knowledge_is_wanted_by_default">"Alle Kenntnisse werden standardmäßig erwartet. Optionale Themen und FFN-Gruppen priorisieren den Fluss davon. Beispiel: music | 7:12,8:2."</string>
+    <string name="roots_ui_music_science_7_12">"music\nscience | 7:12\n*"</string>
+    <string name="roots_ui_edit_saved_axon_1_s_peer">"Edit abgespeichert .axon · %1$s Peer(s)"</string>
+    <string name="roots_ui_bind_axon_to_1_s_invited">"Binden Sie .axon an %1$s eingeladene Peer(s)"</string>
+    <string name="roots_ui_allow_runtime_axon_access">"Axon-Zugriff während der Laufzeit erlauben?"</string>
+    <string name="roots_ui_enable_runtime_knowledge_requests_for_30">"Runtime-Wissensabfragen für 30 Minuten aktivieren."</string>
+    <string name="roots_ui_1_s_nearby_axons_subscribe_to">"%1$s · benachbarte Axons abonnieren alle Root-Wissen; die private LAN-Allokation ist separat."</string>
+    <string name="roots_ui_calculating_local_flow">"Lokaler Fluss berechnet…"</string>
+    <string name="roots_ui_native_tree_unavailable_for_knowledge_receive">"Native Tree nicht verfügbar für das Erhalten von Wissen."</string>
+    <string name="roots_ui_reading_axon_inventories">"Axon-Inventar lesen…"</string>
+    <string name="roots_ui_receiving_knowledge_from_selected_axons">"Erhalt von Wissen aus ausgewählten Axonen…"</string>
+    <string name="roots_ui_private_lan_1_s">"Privates LAN · %1$s"</string>
+    <string name="roots_ui_receive_result_shown_below_public_axon">"Erhalten Sie das unten angezeigte Ergebnis · der öffentliche Axon-Fortschritt ist unabhängig von privaten LAN-Diagnosen."</string>
+    <string name="roots_ui_topic_wanted_label">"Thema / gesuchte Bezeichnung"</string>
+    <string name="roots_ui_shareable_remembrance">"Teilbares Andenken"</string>
+    <string name="roots_ui_optional_public_x_post_url">"Optionaler URL für einen öffentlichen X-Post"</string>
+    <string name="roots_ui_language_code">"Sprachcode"</string>
+</resources>

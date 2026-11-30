@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Mti haupatikani"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nJenga Roots kwa kutumia Tree ya asili na mchanganyiko wa SQLite unaojumuisha sqlite3.c na sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Badilisha G:/sdk/sqlite kuwa folda yako halisi ya chanzo cha SQLite. Tafsiri bado inafanya kazi bila Tree; kunasa ndani haifanyi kazi."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nUfikiaji:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Utambuzi wa miti"</string>
+    <string name="roots_ui_compile_gguf">"Andika GGUF"</string>
+    <string name="roots_ui_capture">"Kunasa"</string>
+    <string name="roots_ui_search_refresh_feed">"Tafuta / hariri mkondo wa habari"</string>
+    <string name="roots_ui_branch_all_records">"Tawi: rekodi zote"</string>
+    <string name="roots_ui_view_grouped_records">"Muonekano: rekodi zilizowekwa pamoja"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Muonekano: vipande vyote visivyohaririwa"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Miti ya ndani na picha za ghafla"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Kunasa vitu vya %1$s · %2$s vilivyopakiwa"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nJumla ya vipande vilivohifadhiwa: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s vipande vilivohifadhiwa · kunasa %2$s · %3$s vilivyopakiwa"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nMti haupatikani: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Hakuna vipande vinavyolingana."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Hakuna rekodi zilizokusanywa bado. Pitia X au badilisha kwenda kwenye vipande vyote vya asili."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s zimepakiwa · rekodi %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Uchunguzi ulishindwa: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Chagua tawi"</string>
+    <string name="roots_ui_branch_1_s">"Tawi: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Tawi hazipatikani: %1$s"</string>
+    <string name="roots_ui_branch_name">"Jina la tawi"</string>
+    <string name="roots_ui_literal_interest_phrase">"Kifungu cha nia ya maana ya moja kwa moja"</string>
+    <string name="roots_ui_create_local_branch_agent">"Tengeneza wakala wa tawi la ndani"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Mawakala wa awali hujaza na kukusanya vipande vya ndani vinavyolingana. Vihisi vya kisemantiki vya Lily na utafiti wa nje ni uwezo wa baadaye."</string>
+    <string name="roots_ui_create">"Tengeneza"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Ondoa wakala huyu na uanachama wake wa tawi? Uchunguzi unaendelea."</string>
+    <string name="roots_ui_clear_local_tree">"Mti wa eneo hilo umeondolewa?"</string>
+</resources>

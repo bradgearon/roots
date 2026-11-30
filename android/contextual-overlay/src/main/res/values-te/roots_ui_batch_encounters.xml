@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"సమీపంలోని ఎక్స్ఛేంజ్‌కు అనుమతించండి"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"పరిమిత మోడ్: లింక్ చేయబడిన ఒరిజినల్స్ మాత్రమే. క్రింద ఉన్న ఫుల్ రూట్ మోడ్‌లో లింక్ చేయని నాలెడ్జ్, అన్ని ట్రీ పరిశీలనలు మరియు బ్రాంచ్‌లు ఉంటాయి."</string>
+    <string name="roots_ui_share_full_root_graph">"పూర్తి Root గ్రాఫ్‌ను పంచుకోండి"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"సమీపంలోని సబ్‌స్క్రిప్షన్లు ఆఫ్‌లైన్‌లో కూడా కొనసాగుతాయి మరియు Roots హోమ్ స్క్రీన్‌పై కనిపిస్తాయి. భవిష్యత్తులో మార్పిడిని నిరోధించడానికి పీర్‌ను బ్లాక్ చేయండి; గతంలో బదిలీ చేసిన జ్ఞానం అలాగే ఉంటుంది."</string>
+    <string name="roots_ui_recent_interactions">"ఇటీవలి పరస్పర చర్యలు"</string>
+    <string name="roots_ui_clear_interaction_history">"స్పష్టమైన ఇంటరాక్షన్ చరిత్ర"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ఇంటరాక్షన్ చరిత్ర స్పష్టంగా ఉందా?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"సేవ్ చేసిన బైండింగ్‌లు మరియు ట్రాన్స్‌ఫర్ మొత్తాలు అలాగే ఉంటాయి."</string>
+    <string name="roots_ui_roots_mesh">"‹ రూట్స్ మెష్"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ మరియు BLE అవసరం"</string>
+    <string name="roots_ui_off">"ఆఫ్"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s బౌండ్ · %2$s బ్లాక్ చేయబడింది · %3$s పంపబడింది · %4$s అందింది"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"ఇప్పటివరకు ఎటువంటి ఎన్‌కౌంటర్లు లేవు. పీర్ సమీపంలో ఉన్నప్పుడు రూట్స్ స్వయంచాలకంగా బైండ్ అవుతాయి."</string>
+    <string name="roots_ui_blocked">"బ్లాక్ చేయబడింది"</string>
+    <string name="roots_ui_connected_exchanging">"అనుసంధానించబడిన · మార్పిడి చేసుకుంటున్న"</string>
+    <string name="roots_ui_bound_offline">"బౌండ్ · ఆఫ్‌లైన్"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"చివరిగా చూసిన %1$s · %2$s ఎన్‌కౌంటర్లు\n%3$s పంపినవి · %4$s అందుకున్నవి · %5$s"</string>
+    <string name="roots_ui_manage_connection">"కనెక్షన్‌ను నిర్వహించండి"</string>
+    <string name="roots_ui_no_recorded_interactions">"రికార్డ్ చేయబడిన పరస్పర చర్యలు లేవు."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s పంపబడ్డాయి · %5$s అందాయి"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"గుర్తింపు: %1$s\nమొదటిసారి కనిపించిన సమయం: %2$s\nపరిధి: అందించబడిన అన్ని రూట్ జ్ఞానాలు\nబ్లాకింగ్ ఆటోమేటిక్ రీకనెక్షన్‌ను నిరోధిస్తుంది."</string>
+    <string name="roots_ui_rename">"పేరు మార్చండి"</string>
+    <string name="roots_ui_unblock">"బ్లాక్‌ను తొలగించండి"</string>
+    <string name="roots_ui_block">"బ్లాక్"</string>
+    <string name="roots_ui_local_label">"స్థానిక లేబుల్"</string>
+    <string name="roots_ui_rename_axon">"యాక్సాన్‌ను పేరు మార్చండి"</string>
+    <string name="roots_ui_could_not_save_connection_change">"కనెక్షన్ మార్పును సేవ్ చేయలేకపోయింది"</string>
+</resources>

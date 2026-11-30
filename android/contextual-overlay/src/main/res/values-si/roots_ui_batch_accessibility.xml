@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"පරිවර්තනය සූදානම් කර ඇත. බලන්න ටැප් කරන්න."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"සම්පූර්ණ පරිවර්තනය. වසා දැමීමට ටැප් කරන්න."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"මෙම X පෝස්ට් එක PLaMo භාවිතයෙන් පරිවර්තනය කරන්න"</string>
+    <string name="roots_ui_roots_local_x_translation">"Roots දේශීය X පරිවර්තනය"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nඉවත් කිරීමට ටැප් කරන්න"</string>
+    <string name="roots_ui_roots_nearby_exchange">"මූලාශ්‍ර · අසල ඇති හුවමාරුව"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"අසල ඇති මුල් හුවමාරුව"</string>
+    <string name="context_overlay_title">"X පරිවර්තන මතුපිට ආවරණය"</string>
+</resources>

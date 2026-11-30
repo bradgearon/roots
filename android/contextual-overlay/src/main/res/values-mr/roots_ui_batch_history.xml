@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"शेवटचे १०० प्रयत्न · डेस्कटॉप कम्प्लीशन म्हणजे प्रमाणित प्रतिसाद होय. येथे कोणताही स्रोत मजकूर सहेजलेला नाही."</string>
+    <string name="roots_ui_clear_history">"स्पष्ट इतिहास"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"सेव्ह केलेला इन्फरन्स हिस्ट्री क्लिअर करायचा आहे का?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"अद्याप कोणतीही विनंती नोंदवलेली नाही."</string>
+</resources>

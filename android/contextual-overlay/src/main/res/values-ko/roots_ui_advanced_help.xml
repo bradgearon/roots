@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="roots_ui_desktop_intelligence_help">"데스크톱 지능은 공개 Axon이 아니라 비공개 Internal Mesh를 사용합니다. 외부에서는 launch-intelligence-remote.cmd, LAN에서는 launch-intelligence.cmd를 실행하고 get-intelligence-key.cmd로 페어링하세요. 활성화하면 일반 지능 요청, Mesh 진단 보고서 및 승인된 Axon 참조 메모가 페어링된 PC로 전송됩니다. Poetic Movement와 요소 흐름 프로파일링은 휴대전화에서 계속 실행됩니다."</string>
+    <string name="roots_ui_desktop_intelligence_help">"데스크톱 지능은 공개 Axon이 아니라 비공개 Internal Mesh를 사용합니다. 외부에서는 launch-intelligence-remote.cmd 명령을, LAN에서는 launch-intelligence.cmd 명령을 실행하고 get-intelligence-key.cmd 명령으로 페어링하세요. 활성화하면 일반 지능 요청, Mesh 진단 보고서 및 승인된 Axon 참조 메모가 페어링된 PC로 전송됩니다. Poetic Movement와 요소 흐름 프로파일링은 휴대전화에서 계속 실행됩니다."</string>
     <string name="roots_ui_flow_help">"하나의 prefill 행과 최대 8개의 decode 행에서 32채널 FFN, 어텐션 출력 및 잔차 그룹의 상대 활성화 에너지를 측정합니다. 기준선은 정확한 모델과 작업별로 비공개 관리됩니다. 완전한 밀집 추론을 유지합니다. 프로파일링으로 생성 속도가 느려질 수 있습니다."</string>
     <string name="roots_ui_mesh_receive_help">"수신은 자동으로 연결된 주변 피어를 포함해 저장된 Axon을 동기화합니다. 대량 전송에는 Wi-Fi를 우선하며, Bluetooth는 오프라인 대체 수단입니다. 추가 비공개 LAN 피어를 등록할 때만 초대를 입력하세요."</string>
 </resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"Memuatkan pengetahuan awam…"</string>
+    <string name="roots_ui_encounters">"‹ Pertemuan"</string>
+    <string name="roots_ui_could_not_read_external_publications">"Tidak dapat membaca penerbitan luaran"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s resit terbaharu · disimpan secara automatik sebagai rujukan luaran"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"Sumber peer %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"Kekal dalam Pokok Utama"</string>
+    <string name="roots_ui_pending_tree_retention">"Penyimpanan Pokok Tertunggak"</string>
+    <string name="roots_ui_retry_tree_retention">"Penyimpanan Tree Retry"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"Bawa pengetahuan awam ke dalam Pokok anda?"</string>
+    <string name="roots_ui_bring_inside">"Bawa masuk"</string>
+    <string name="roots_ui_imported_into_your_tree">"Diimport ke dalam Pokok Anda"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"Import gagal · akses peribadi tidak diberikan"</string>
+</resources>

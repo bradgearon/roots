@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Uratibu ubadilika · gusa Rank / sasisha"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Maarifa mapya ya nje yamehifadhiwa · bonyeza Rank / refresh wakati unapokuwa tayari"</string>
+    <string name="roots_ui_native_tree_unavailable">"Mti wa asili haupatikani"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nTengeneza mizizi kwa msaada wa mti ili kuhifadhi na kuvinjari maandishi ya mtiririko wa muda. Fungua Tree of Life kwa maelekezo ya ujenzi."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Kwanza wezesha uchakataji wa maandishi ya X katika Mipangilio. Uhifadhi wa maarifa ya ndani ni chaguo tofauti."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Je, kubakiza maandishi yote ya X yanayoonekana ndani?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Kusoma maarifa ya ndani…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Maarifa yote yanayolingana yameonyeshwa"</string>
+    <string name="roots_ui_ranking">"Kufanya orodha…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s rekodi za maarifa · %2$s vipande · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Mti wako umewazi. Pata maarifa kutoka kwa Roots Mesh au uwashe uwezo wa kunasa ndani."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Hakuna rekodi zilizokusanywa zinazolingana. Tafuta neno lingine au tuangalie X."</string>
+    <string name="roots_ui_retry">"Jaribu tena"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Haikuweza kupanga Tree ya ndani"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Maarifa ya ndani hayapatikani. Angalia Tree of Life na tengeneza usanidi."</string>
+</resources>

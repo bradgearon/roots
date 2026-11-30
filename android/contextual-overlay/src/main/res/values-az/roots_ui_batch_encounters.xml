@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Yaxınlıqdakı mübadiləyə icazə verin"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Məhdudlaşdırılmış rejim: yalnız bağlı orijinallar. Aşağıdakı tam Kök rejimi bağlı olmayan bilikləri, bütün Ağac müşahidələrini və budaqlarını əhatə edir."</string>
+    <string name="roots_ui_share_full_root_graph">"Tam kök qrafını paylaş"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Yaxınlıqdakı abunəliklər oflayn rejimdə də saxlanılır və Roots ana ekranında görünür. Gələcəkdə mübadilənin dayanması üçün həmkarı bloklayın; əvvəllər ötürülmüş biliklər saxlanılır."</string>
+    <string name="roots_ui_recent_interactions">"Son qarşılıqlı əlaqələr"</string>
+    <string name="roots_ui_clear_interaction_history">"Açıq qarşılıqlı əlaqə tarixçəsi"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Qarşılıqlı əlaqə tarixçəsi təmizlənib?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Yadda saxlanılmış bağlamalar və köçürmə cəmləri saxlanılacaq."</string>
+    <string name="roots_ui_roots_mesh">"‹ Kök Şəbəkəsi"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 və daha yüksək versiyası və BLE tələb olunur"</string>
+    <string name="roots_ui_off">"Sönüb"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s bağlanıb · %2$s bloklanıb · %3$s göndərilib · %4$s qəbul edilib"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Hələ ki, heç bir qarşılaşma olmayıb. Həmkar yaxınlıqda olduqda köklər avtomatik olaraq birləşəcək."</string>
+    <string name="roots_ui_blocked">"Bloklaşdırılıb"</string>
+    <string name="roots_ui_connected_exchanging">"Bağlantılı · mübadilə"</string>
+    <string name="roots_ui_bound_offline">"Bağlanmış · oflayn"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Son dəfə göründü %1$s · %2$s qarşılaşmaları\n%3$s göndərildi · %4$s qəbul edildi · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Bağlantını idarə et"</string>
+    <string name="roots_ui_no_recorded_interactions">"Qeydə alınmış qarşılıqlı əlaqələr yoxdur."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s göndərdi · %5$s qəbul etdi"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Kimlik: %1$s\nİlk görünmə: %2$s\nDəyişən: təklif olunan bütün kök biliklər\nBloklama avtomatik yenidən qoşulmanı əngəlləyir."</string>
+    <string name="roots_ui_rename">"Adını dəyişdir"</string>
+    <string name="roots_ui_unblock">"Bloklamanı aradan qaldır"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Yerli leybl"</string>
+    <string name="roots_ui_rename_axon">"Aksoni yenidən adlandır"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Bağlantı dəyişikliyini yadda saxlamaq mümkün olmadı"</string>
+</resources>

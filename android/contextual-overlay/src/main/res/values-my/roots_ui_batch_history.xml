@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"နောက်ဆုံး ကြိုးပမ်းမှု ၁၀၀ ကြိုးပမ်းမှု · ဒက်စတော့ပ်တွင် အပြီးသတ်နိုင်ခြင်းဆိုသည်မှာ အတည်ပြုချက်ရရှိထားသော တုံ့ပြန်ချက်တစ်ခု ဖြစ်ပါသည်။ အရင်းအမြစ်စာသားကို ဤနေရာတွင် သိမ်းဆည်းထားခြင်း မရှိပါ။"</string>
+    <string name="roots_ui_clear_history">"ရှင်းလင်းသော သမိုင်းကြောင်း"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"သိမ်းဆည်းထားသော ခန့်မှန်းချက်မှတ်တမ်းများကို ရှင်းလင်းမလား။"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"မှတ်တမ်းတင်ထားသော တောင်းဆိုချက်များ မရှိသေးပါ။"</string>
+</resources>

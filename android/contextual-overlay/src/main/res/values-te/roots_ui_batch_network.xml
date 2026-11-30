@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"సంతకం చేసిన పబ్లిక్ నోడ్ కార్డ్‌లను బ్రౌజ్ చేయండి లేదా ఖచ్చితమైన పబ్లిక్ టాపిక్ ట్యాగ్‌ను శోధించండి. ఈ క్వెరీ ఎక్స్‌టర్నల్ మెష్‌కు పంపబడుతుంది; ప్రైవేట్ ప్రాంప్ట్‌లు లేదా వ్యక్తిగత సమాచారాన్ని నమోదు చేయవద్దు."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"సంగీతం, న్యూరోసైన్స్, ఇంజనీరింగ్…"</string>
+    <string name="roots_ui_search_browse_network">"నెట్‌వర్క్‌ను శోధించండి / బ్రౌజ్ చేయండి"</string>
+    <string name="roots_ui_external_bootstrap_settings">"బాహ్య బూట్‌స్ట్రాప్ సెట్టింగ్‌లు"</string>
+    <string name="roots_ui_manage_nearby_connections">"సమీపంలోని కనెక్షన్లను నిర్వహించండి"</string>
+    <string name="roots_ui_no_search_yet">"ఇంకా ఎటువంటి శోధన లేదు."</string>
+    <string name="roots_ui_nearby_bound_axons">"సమీపంలోని బౌండ్ యాక్సాన్లు"</string>
+    <string name="roots_ui_internet_directory">"ఇంటర్నెట్ డైరెక్టరీ"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ఒక చెల్లుబాటు అయ్యే సంతకం కార్డు యజమానిని నిరూపిస్తుంది, దానిలోని వాదనల సత్యత్వాన్ని కాదు. డైరెక్టరీ-ఓన్లీ నోడ్‌లు ఇంకా ఇంటర్నెట్ యాక్సాన్ ఎక్స్ఛేంజ్‌ను అందించడం లేదు."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ఇంటర్నెట్ డైరెక్టరీని బ్రౌజ్ చేయడానికి ఒక ఎక్స్‌టర్నల్ బూట్‌స్ట్రాప్ నోడ్‌ను కాన్ఫిగర్ చేయండి. ఇంటర్నెట్ లేకపోయినా సమీపంలోని బైండింగ్‌లు పనిచేస్తాయి."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"సమీపంలోని ఆటోమేటిక్ బైండింగ్ · ఎనేబుల్ చేయబడింది"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"సమీపంలోని ఆటోమేటిక్ బైండింగ్ · ఆఫ్"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"బాహ్య బూట్‌స్ట్రాప్ నోడ్‌లు"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ప్రతి లైన్‌కు ఒక పబ్లిక్ ఎక్స్‌టర్నల్ మెష్ మల్టీఅడ్రస్‌ను (గరిష్టంగా ఎనిమిది) నమోదు చేయండి. ఇంటర్నల్ మెష్ అడ్రస్ లేదా కీని ఎప్పుడూ పేస్ట్ చేయకండి."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"బాహ్య బూట్‌స్ట్రాప్ సెట్టింగ్‌లు సేవ్ చేయబడ్డాయి."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"ఇంకా సమీపంలో సేవ్ చేసిన బైండింగ్‌లు లేవు."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s అందినవి"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"బాహ్య రూటింగ్ నోడ్‌లను శోధిస్తున్నారు…"</string>
+    <string name="roots_ui_external_directory_unavailable">"బాహ్య డైరెక్టరీ అందుబాటులో లేదు"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s ధృవీకరించబడిన డైరెక్టరీ కార్డ్‌లు%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"సరిపోయే ధృవీకరించబడిన కార్డులు తిరిగి రాలేదు. దీని అర్థం నెట్‌వర్క్‌లో అటువంటి నోడ్‌లు లేవని కాదు."</string>
+    <string name="roots_ui_topics_1_s">"అంశాలు: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"సంతకం ధృవీకరించబడింది · కనుగొనబడింది (డైరెక్టరీ మాత్రమే)"</string>
+</resources>

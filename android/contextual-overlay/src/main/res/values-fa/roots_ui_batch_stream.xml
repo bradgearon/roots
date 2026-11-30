@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"هماهنگی تغییر کرد · رتبه را ضربه بزنید / نوسازی کنید"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"دانش خارجی جدید حفظ شد · زمان آماده شدن، Rank را ضربه بزنید / آپدیت کنید"</string>
+    <string name="roots_ui_native_tree_unavailable">"درخت بومی در دسترس نیست"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nریشه‌ها را با پشتیبانی Tree ساخته‌ی کنید تا متن خط زمانی را نگه دارید و آن را مرور کنید. برای دریافت دستورالعمل‌های ساخت، Tree of Life را باز کنید."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ابتدا پردازش متن X را در تنظیمات فعال کنید. حفظ دانش محلی یک گزینه مجزا است."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"آیا تمام متن‌های X قابل مشاهده را به‌صورت محلی نگه داریم؟"</string>
+    <string name="roots_ui_reading_local_knowledge">"خواندن دانش محلی…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"تمام دانش مطابقت‌دار نمایش داده شده است"</string>
+    <string name="roots_ui_ranking">"رتبه‌بندی…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s سوابق دانش · %2$s تکه‌های دانش · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"درخت شما خالی است. دانش را از Roots Mesh دریافت کنید یا ثبت محلی را فعال کنید."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"هیچ ثبت گروه‌بندی‌شده‌ای مطابقت ندارد. مفهوم دیگری را جست‌وجو کنید یا X را مرور کنید."</string>
+    <string name="roots_ui_retry">"تلاش مجدد"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"نمی‌توانست شجر محلی را رتبه‌بندی کند"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"دانش محلی در دسترس نیست. Tree of Life را بررسی کرده و پیکربندی را اجرا کنید."</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"준비"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"암호학적으로 무작위인 명사와 동사. 선택된 일반 지능 모델이 다섯 쌍을 선택하여 두 번의 요청을 통해 로컬에서 해결합니다. 아무것도 저장되거나 공유되지 않습니다."</string>
+    <string name="roots_ui_download_selected_model">"선택한 모델 다운로드"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"새로운 명사와 동사 생성"</string>
+    <string name="roots_ui_profile">"프로필"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"요청 2의 각 해결책을 평가하십시오."</string>
+    <string name="roots_ui_run_two_requests">"요청 두 건 실행"</string>
+    <string name="roots_ui_ready">"준비됨"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · 선택 및 통상적 행위"</string>
+    <string name="roots_ui_not_run">"실행되지 않음"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · 변위 및 해상도"</string>
+    <string name="roots_ui_independent_request_2_input">"독립 요청 2 입력"</string>
+    <string name="roots_ui_not_prepared">"준비되지 않음"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"명사: %1$s\n\n동사: %2$s"</string>
+    <string name="roots_ui_waiting">"대기 중…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"유효한 선택 대기 중"</string>
+    <string name="roots_ui_not_started">"시작하지 않음"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"로컬 추론 엔진에서 대기 중…"</string>
+    <string name="roots_ui_generating">"생성 중…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"유효하지 않은 모델 출력:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"시작되지 않음 — 요청 1 무효"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"준비되지 않음 — 요청 1 완료되지 않음"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"시작되지 않음 — 요청 1이 완료되지 않음"</string>
+    <string name="roots_ui_request_2_failed">"요청 2 실패"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n요청 2건 · 총 %2$s ms\n선택: %3$s 토큰 · 해상도: %4$s 토큰"</string>
+</resources>

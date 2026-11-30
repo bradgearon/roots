@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Oxirgi 100 ta urinish · ish stolidagi yakunlash autentifikatsiya qilingan javobni anglatadi. Manba matni bu yerda saqlanmaydi."</string>
+    <string name="roots_ui_clear_history">"Shaffof tarix"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Saqlangan xulosalar tarixini o‘chirishmi?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Hali hech qanday so‘rov qayd etilmagan."</string>
+</resources>

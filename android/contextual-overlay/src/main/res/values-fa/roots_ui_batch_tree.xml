@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"درخت در دسترس نیست"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nجذرها را با استفاده از Tree بومی و یک ترکیب SQLite حاوی sqlite3.c و sqlite3.h ساخته‌یابید."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite را با دایرکتوری منبع واقعی SQLite خود جایگزین کنید. ترجمه بدون Tree همچنان کار می‌کند؛ اما ثبت محلی کار نمی‌کند."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nدسترسی‌پذیری:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"تشخیص درختان"</string>
+    <string name="roots_ui_compile_gguf">"تدوین GGUF"</string>
+    <string name="roots_ui_capture">"ثبت"</string>
+    <string name="roots_ui_search_refresh_feed">"جستجو / نمایش مجدد فید"</string>
+    <string name="roots_ui_branch_all_records">"شاخه: تمام سوابق"</string>
+    <string name="roots_ui_view_grouped_records">"نمایش: سوابق گروه‌بندی‌شده"</string>
+    <string name="roots_ui_view_all_raw_fragments">"نمایش: تمام قطعات خام"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"درخت محلی و نمای زمانی شفاف"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"ثبت آیتم‌های %1$s · %2$s بارگذاری‌شده"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nجمع کل تکه‌های ذخیره‌شده: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s تکه‌های ذخیره‌شده · ثبت %2$s · %3$s بارگذاری شده"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nدرخت در دسترس نیست: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"هیچ قطعه مطابقت‌داری یافت نشد."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"هنوز هیچ سوابق گروه‌بندی‌شده‌ای وجود ندارد. مرور کنید X یا به تمام قطعات خام بروید."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s بارگذاری شد · ثبت %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"پرس‌وجو شکست خورد: %1$s"</string>
+    <string name="roots_ui_choose_branch">"شاخه را انتخاب کنید"</string>
+    <string name="roots_ui_branch_1_s">"شاخه: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"شاخه‌ها در دسترس نیستند: %1$s"</string>
+    <string name="roots_ui_branch_name">"نام شاخه"</string>
+    <string name="roots_ui_literal_interest_phrase">"عبارت علاقه حرفی"</string>
+    <string name="roots_ui_create_local_branch_agent">"ایجاد آژانت شاخه محلی"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"عامل‌های اولیه، فراگانی مجدد و جمع‌آوری کوه‌های محلی مطابقت‌دار را انجام می‌دهند. حسگرهای معنایی لیلی و پژوهش‌های خارجی، قابلیت‌های بعدی هستند."</string>
+    <string name="roots_ui_create">"ایجاد"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"این عامل و عضویت شاخه‌ای‌اش را حذف کنید؟ مشاهدات همچنان ادامه دارد."</string>
+    <string name="roots_ui_clear_local_tree">"درخت محلی پاک؟"</string>
+</resources>

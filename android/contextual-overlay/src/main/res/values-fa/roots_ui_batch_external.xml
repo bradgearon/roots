@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_loading_public_knowledge">"در حال بارگذاری دانش عمومی…"</string>
+    <string name="roots_ui_encounters">"‹ ملاقات‌ها"</string>
+    <string name="roots_ui_could_not_read_external_publications">"نمی‌توانستند نشریات خارجی را خوانده باشند"</string>
+    <string name="roots_ui_1_s_recent_receipts_automatically_retained">"%1$s دریافت‌های اخیر · به‌طور خودکار به‌عنوان مراجع خارجی نگهداری می‌شوند"</string>
+    <string name="roots_ui_source_peer_1_s_2_s">"منبع پیر %1$s · %2$s · %3$s"</string>
+    <string name="roots_ui_retained_in_main_tree">"در شجر اصلی حفظ شده"</string>
+    <string name="roots_ui_pending_tree_retention">"حفظ درخت‌های در جریان"</string>
+    <string name="roots_ui_retry_tree_retention">"حفظ درخت ری‌ترای"</string>
+    <string name="roots_ui_bring_public_knowledge_into_your_tree">"اطلاعات عمومی را به درخت خود بیاورید؟"</string>
+    <string name="roots_ui_bring_inside">"وارد کنید"</string>
+    <string name="roots_ui_imported_into_your_tree">"وارد درخت شما"</string>
+    <string name="roots_ui_import_failed_no_private_access_granted">"وارد کردن شکست · دسترسی خصوصی اعطا نشد"</string>
+</resources>

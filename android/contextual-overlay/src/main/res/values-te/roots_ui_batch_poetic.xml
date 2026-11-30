@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"తయారీ"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"క్రిప్టోగ్రాఫికల్‌గా యాదృచ్ఛికమైన నామాలు మరియు క్రియలు. ఎంపిక చేయబడిన జనరల్ ఇంటెలిజెన్స్ మోడల్ ఐదు జంటలను ఎంచుకుని, రెండు రిక్వెస్ట్‌లలో వాటిని లోకల్‌గా పరిష్కరిస్తుంది. ఏదీ సేవ్ చేయబడదు లేదా పంచుకోబడదు."</string>
+    <string name="roots_ui_download_selected_model">"ఎంచుకున్న మోడల్‌ను డౌన్‌లోడ్ చేయండి"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"కొత్త నామాలు మరియు క్రియలను రూపొందించండి"</string>
+    <string name="roots_ui_profile">"ప్రొఫైల్"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"రిక్వెస్ట్ 2లోని ప్రతి రిజల్యూషన్‌కు రేటింగ్ ఇవ్వండి"</string>
+    <string name="roots_ui_run_two_requests">"రెండు రిక్వెస్ట్‌లను రన్ చేయండి"</string>
+    <string name="roots_ui_ready">"సిద్ధంగా ఉంది"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · ఎంపిక మరియు సాధారణ చర్య"</string>
+    <string name="roots_ui_not_run">"నడిపించలేదు"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · డిస్‌ప్లేస్‌మెంట్ మరియు రిజల్యూషన్"</string>
+    <string name="roots_ui_independent_request_2_input">"స్వతంత్ర అభ్యర్థన 2 ఇన్‌పుట్"</string>
+    <string name="roots_ui_not_prepared">"సిద్ధం కాలేదు"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"నామాలు: %1$s\n\nక్రియలు: %2$s"</string>
+    <string name="roots_ui_waiting">"వేచి ఉంటున్నాను…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"చెల్లుబాటు అయ్యే ఎంపిక కోసం వేచి ఉంది"</string>
+    <string name="roots_ui_not_started">"ప్రారంభించలేదు"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"లోకల్ ఇన్‌ఫరెన్స్ ఇంజిన్‌లో క్యూలో ఉంది…"</string>
+    <string name="roots_ui_generating">"జనరేట్ చేస్తున్నాను…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"చెల్లని మోడల్ అవుట్‌పుట్:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"ప్రారంభించలేదు — రిక్వెస్ట్ 1 చెల్లదు"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"సిద్ధం చేయబడలేదు — రిక్వెస్ట్ 1 పూర్తి కాలేదు"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"ప్రారంభించలేదు — రిక్వెస్ట్ 1 పూర్తి కాలేదు"</string>
+    <string name="roots_ui_request_2_failed">"రిక్వెస్ట్ 2 విఫలమైంది"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 రిక్వెస్ట్‌లు · మొత్తం %2$s ms\nఎంపిక: %3$s టోకెన్లు · రిజల్యూషన్: %4$s టోకెన్లు"</string>
+</resources>

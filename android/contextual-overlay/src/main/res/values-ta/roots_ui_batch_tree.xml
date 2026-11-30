@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"மரம் கிடைக்கவில்லை"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nபூர்வீக Tree மற்றும் sqlite3.c மற்றும் sqlite3.h ஆகியவற்றைக் கொண்ட SQLite ஒருங்கிணைப்பைப் பயன்படுத்தி Roots-ஐ உருவாக்கவும்."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite-ஐ உங்கள் உண்மையான SQLite மூல கோப்பகத்தால் மாற்றவும். Tree இல்லாமலும் மொழிபெயர்ப்பு இயங்கும்; உள்ளூர் கேப்ச்சர் இயங்காது."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nஅணுகல்தன்மை:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"மரங்களின் நோயறிதல்"</string>
+    <string name="roots_ui_compile_gguf">"GGUF-ஐத் தொகுக்கவும்"</string>
+    <string name="roots_ui_capture">"பிடிப்பு"</string>
+    <string name="roots_ui_search_refresh_feed">"ஃபீடைத் தேடுங்கள் / மீண்டும் புதுப்பியுங்கள்"</string>
+    <string name="roots_ui_branch_all_records">"கிளை: அனைத்துப் பதிவுகள்"</string>
+    <string name="roots_ui_view_grouped_records">"காட்சி: குழுப்படுத்தப்பட்ட பதிவுகள்"</string>
+    <string name="roots_ui_view_all_raw_fragments">"காட்சி: அனைத்து மூல துண்டுகளும்"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"உள்ளூர் மரம் மற்றும் ஸ்னாப்ஷாட்களைத் துடைக்கவும்"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s பொருட்கள் ஏற்றுக்கொள்ளப்பட்டன"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nமொத்தம் சேமிக்கப்பட்ட துண்டுகள்: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s சேமிக்கப்பட்ட துண்டுகள் · கைப்பற்றுதல் %2$s · %3$s ஏற்றுமதி செய்யப்பட்டது"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nமரம் கிடைக்கவில்லை: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"பொருத்தமான துண்டுகள் ஏதுமில்லை."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"இன்னும் குழுப்படுத்தப்பட்ட பதிவுகள் இல்லை. X-ஐப் பார்வையிடவும் அல்லது அனைத்து மூல துண்டுகளுக்கும் மாறவும்."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s ஏற்றுக்கொள்ளப்பட்டது · %2$s பிடிக்கப்பட்டது"</string>
+    <string name="roots_ui_query_failed_1_s">"குவெரி தோல்வியடைந்தது: %1$s"</string>
+    <string name="roots_ui_choose_branch">"கிளையைத் தேர்ந்தெடுக்கவும்"</string>
+    <string name="roots_ui_branch_1_s">"கிளை: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"கிளைகள் கிடைக்கவில்லை: %1$s"</string>
+    <string name="roots_ui_branch_name">"கிளையின் பெயர்"</string>
+    <string name="roots_ui_literal_interest_phrase">"உண்மையான ஆர்வ வாசகம்"</string>
+    <string name="roots_ui_create_local_branch_agent">"உள்ளூர் பிராஞ்ச் ஏஜென்ட்டை உருவாக்கவும்"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ஆரம்பக்கட்ட முகவர்கள் பொருத்தமான உள்ளூர் துண்டுகளை நிரப்பி ஒருங்கிணைக்கின்றனர். லில்லி செமாண்டிக் சென்சார்கள் மற்றும் வெளிப்புற ஆராய்ச்சிகள் பின்னர் கிடைக்கும் வசதிகளாகும்."</string>
+    <string name="roots_ui_create">"உருவாக்கு"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"இந்த முகவரையும் அதன் கிளை உறுப்பினர் அந்தஸ்தையும் நீக்குவதா? அவதானிப்புகள் நீடிக்கின்றன."</string>
+    <string name="roots_ui_clear_local_tree">"உள்ளூர் மரம் நீக்கப்பட்டுவிட்டதா?"</string>
+</resources>

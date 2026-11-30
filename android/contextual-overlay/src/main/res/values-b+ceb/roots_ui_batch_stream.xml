@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Nausab ang koordinasyon · i-tap ang Rank / refresh"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Bag-ong external nga kahibalo nga na-retain · i-tap ang Rank / i-refresh kon andam na"</string>
+    <string name="roots_ui_native_tree_unavailable">"Wala ang Native Tree"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nPaghimo og mga Root nga adunay suporta nga Tree aron mapreserbar ug masuhid ang teksto sa timeline. Ablihi ang Tree of Life para sa mga instruksyon sa paghimo."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"I-enable una ang X text processing sa Settings. Ang local knowledge retention usa ka bulag nga kapilian."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"I-retain ba ang tanang makita nga X text sa lokal nga paagi?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Pagbasa sa lokal nga kahibalo…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Tanan nga motugma nga kahibalo nga gipakita"</string>
+    <string name="roots_ui_ranking">"Pag-rank…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s mga rekord sa kahibalo · %2$s mga tipaka · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Wala\'y sulod ang imong kahoy. Pagdawat og kahibalo gikan sa Roots Mesh o i-enable ang local capture."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Walay nakitang grupong rekord. Pangita og laing termino o tan-awa ang X."</string>
+    <string name="roots_ui_retry">"Sulayan pag-usab"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Wala ma-rank ang lokal nga Tree"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Walay lokal nga kahibalo. Susiha ang Tree of Life ug paghimo og configuration."</string>
+</resources>

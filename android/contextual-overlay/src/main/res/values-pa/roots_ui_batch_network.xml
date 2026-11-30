@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"ਸਹਿਮਤੀ ਵਾਲੇ ਪਬਲਿਕ ਨੋਡ ਕਾਰਡਾਂ ਦੇਖੋ ਜਾਂ ਇੱਕ ਸਟੀਕ ਪਬਲਿਕ ਟਾਪਿਕ ਟੈਗ ਖੋਜੋ। ਇਹ ਕੁਏਰੀ ਐਕਸਟਰਨਲ ਮੈਸ਼ ਨੂੰ ਭੇਜੀ ਜਾਂਦੀ ਹੈ; ਕਿਰਪਾ ਕਰਕੇ ਨਿੱਜੀ ਪ੍ਰੋਂਪਟਸ ਜਾਂ ਨਿੱਜੀ ਜਾਣਕਾਰੀ ਨਾ ਦਰਜ ਕਰੋ।"</string>
+    <string name="roots_ui_music_neuroscience_engineering">"ਸੰਗੀਤ, ਨਿਊਰੋਸਾਇੰਸ, ਇੰਜੀਨੀਅਰਿੰਗ…"</string>
+    <string name="roots_ui_search_browse_network">"ਨੈੱਟਵਰਕ ਵਿੱਚ ਖੋਜ ਕਰੋ / ਬ੍ਰਾਊਜ਼ ਕਰੋ"</string>
+    <string name="roots_ui_external_bootstrap_settings">"ਬਾਹਰੀ ਬੂਟਸਟ੍ਰੈਪ ਸੈਟਿੰਗਾਂ"</string>
+    <string name="roots_ui_manage_nearby_connections">"ਨੇੜਲੇ ਸੰਪਰਕਾਂ ਦਾ ਪ੍ਰਬੰਧਨ ਕਰੋ"</string>
+    <string name="roots_ui_no_search_yet">"ਅਜੇ ਤੱਕ ਕੋਈ ਖੋਜ ਨਹੀਂ ਹੋਈ ਹੈ।"</string>
+    <string name="roots_ui_nearby_bound_axons">"ਨੇੜਲੇ ਬਾਊਂਡ ਐਕਸੋਨਸ"</string>
+    <string name="roots_ui_internet_directory">"ਇੰਟਰਨੈੱਟ ਡਾਇਰੈਕਟਰੀ"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"ਇੱਕ ਵੈਧ ਸਿਗਨੇਚਰ ਕਾਰਡ ਦੇ ਮਾਲਕ ਦੀ ਪੁਸ਼ਟੀ ਕਰਦਾ ਹੈ, ਨਾ ਕਿ ਇਸ ਦੇ ਦਾਅਵਿਆਂ ਦੀ ਸੱਚਾਈ ਦੀ। ਡਾਇਰੈਕਟਰੀ-ਓਨਲੀ ਨੋਡਸ ਅਜੇ ਤੱਕ ਇੰਟਰਨੈੱਟ ਐਕਸੋਨ ਐਕਸਚੇਂਜ ਪ੍ਰਦਾਨ ਨਹੀਂ ਕਰਦੇ।"</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"ਇੰਟਰਨੈੱਟ ਡਾਇਰੈਕਟਰੀ ਬ੍ਰਾਊਜ਼ ਕਰਨ ਲਈ ਇੱਕ ਬਾਹਰੀ ਬੂਟਸਟ੍ਰੈਪ ਨੋਡ ਕੌਂਫਿਗਰ ਕਰੋ। ਨੇੜਲੇ ਬਾਈਂਡਿੰਗਸ ਇੰਟਰਨੈੱਟ ਤੋਂ ਬਿਨਾਂ ਵੀ ਕੰਮ ਕਰਦੇ ਹਨ।"</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"ਨੇੜਲਾ ਆਟੋਮੈਟਿਕ ਬਾਈਂਡਿੰਗ · ਸਮਰੱਥ"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"ਨੇੜਲਾ ਆਟੋਮੈਟਿਕ ਬਾਈਂਡਿੰਗ · ਆਫ"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"ਬਾਹਰੀ ਬੂਟਸਟ੍ਰੈਪ ਨੋਡਸ"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"ਪ੍ਰਤੀ ਲਾਈਨ ਇੱਕ ਜਨਤਕ External Mesh ਮਲਟੀਐਡਰੈੱਸ਼ਨ ਦਰਜ ਕਰੋ (ਵੱਧ ਤੋਂ ਵੱਧ ਅੱਠ)। ਕਦੇ ਵੀ Internal Mesh ਐਡਰੈੱਸ ਜਾਂ ਕੀ ਪੇਸਟ ਨਾ ਕਰੋ।"</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"ਬਾਹਰੀ ਬੂਟਸਟ੍ਰੈਪ ਸੈਟਿੰਗਾਂ ਸੇਵ ਕੀਤੀਆਂ ਗਈਆਂ ਹਨ।"</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"ਨੇੜੇ ਕੋਈ ਸੇਵ ਕੀਤੇ ਬਾਈਂਡਿੰਗਸ ਅਜੇ ਤੱਕ ਨਹੀਂ ਹਨ।"</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s ਪ੍ਰਾਪਤ ਹੋਏ"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"ਬਾਹਰੀ ਰੂਟਿੰਗ ਨੋਡਾਂ ਦੀ ਖੋਜ ਕਰ ਰਹੇ ਹਾਂ…"</string>
+    <string name="roots_ui_external_directory_unavailable">"ਬਾਹਰੀ ਡਾਇਰੈਕਟਰੀ ਉਪਲਬਧ ਨਹੀਂ ਹੈ"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s ਪ੍ਰਮਾਣਿਤ ਡਾਇਰੈਕਟਰੀ ਕਾਰਡਾਂ%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"ਕੋਈ ਵੀ ਮੇਲ ਖਾਣ ਵਾਲੇ ਪ੍ਰਮਾਣਿਤ ਕਾਰਡ ਵਾਪਸ ਨਹੀਂ ਆਏ। ਇਸਦਾ ਮਤਲਬ ਇਹ ਨਹੀਂ ਹੈ ਕਿ ਨੈੱਟਵਰਕ ਵਿੱਚ ਅਜਿਹੇ ਨੋਡ ਨਹੀਂ ਹਨ।"</string>
+    <string name="roots_ui_topics_1_s">"ਵਿਸ਼ੇ: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"ਸਿਗਨੇਚਰ ਦੀ ਪੁਸ਼ਟੀ ਹੋ ਗਈ · ਮਿਲਿਆ (ਸਿਰਫ਼ ਡਾਇਰੈਕਟਰੀ)"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"آخری 100 کوششیں · ڈیسک ٹاپ کمپلیشن کا مطلب ہے کہ جواب تصدیق شدہ ہے۔ یہاں کوئی ذریعہ متن محفوظ نہیں کیا جاتا۔"</string>
+    <string name="roots_ui_clear_history">"صاف ہسٹری"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"سیو کی گئی انفرنس ہسٹری کو کلیئر کریں؟"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"ابھی تک کوئی درخواست ریکارڈ نہیں ہوئی ہے۔"</string>
+</resources>

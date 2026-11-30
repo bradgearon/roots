@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Zezwól na wymianę w pobliżu"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Tryb ograniczony: tylko powiązane oryginały. Pełny tryb Root poniżej obejmuje niepowiązaną wiedzę, wszystkie obserwacje i gałęzie Drzewa."</string>
+    <string name="roots_ui_share_full_root_graph">"Udostępnij pełny graf korzeniowy"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Bliskie subskrypcje pozostają aktywne w trybie offline i pojawiają się na ekranie głównym Roots. Blokuj rówieśnika, aby zatrzymać przyszłą wymianę; wcześniej przekazana wiedza pozostaje zachowana."</string>
+    <string name="roots_ui_recent_interactions">"Ostatnie interakcje"</string>
+    <string name="roots_ui_clear_interaction_history">"Przejrzysta historia interakcji"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Przejrzysta historia interakcji?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Zapisane wiązania i łączne kwoty przeniesienia zostaną zachowane."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Wymaga systemu Android 12+ oraz BLE"</string>
+    <string name="roots_ui_off">"Wyłączono"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s wyczerpane · %2$s zablokowane · %3$s wysłane · %4$s odebrane"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Brak spotkań. Korzenie zostaną powiązane automatycznie, gdy w pobliżu znajdzie się rówieśnik."</string>
+    <string name="roots_ui_blocked">"Zablokowane"</string>
+    <string name="roots_ui_connected_exchanging">"Połączone · wymieniające się"</string>
+    <string name="roots_ui_bound_offline">"Związany · offline"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Ostatnio widziane %1$s · %2$s spotkań\n%3$s wysłanych · %4$s otrzymanych · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Zarządzaj połączeniem"</string>
+    <string name="roots_ui_no_recorded_interactions">"Brak zarejestrowanych interakcji."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s wysłano · %5$s otrzymano"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Tożsamość: %1$s\nPierwsze wyświetlenie: %2$s\nZakres: wszystkie oferowane wiadomości źródłowe\nBlokowanie zapobiega automatycznemu ponownemu połączeniu."</string>
+    <string name="roots_ui_rename">"Zmień nazwę"</string>
+    <string name="roots_ui_unblock">"Odblokuj"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Lokalna wytwórnia"</string>
+    <string name="roots_ui_rename_axon">"Zmiana nazwy aksonu"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Nie udało się zapisać zmiany połączenia"</string>
+</resources>

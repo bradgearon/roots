@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"අසල ඇති හුවමාරුවට ඉඩ දෙන්න"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"සීමිත මාදිලිය: සම්බන්ධ කරන ලද මුල් ද්‍රව්‍ය පමණි. පහත දැක්වෙන පූර්ණ Root මාදිලියට සම්බන්ධ නොකළ දැනුම, සියලුම Tree නිරීක්ෂණ සහ ශාඛා ඇතුළත් වේ."</string>
+    <string name="roots_ui_share_full_root_graph">"සම්පූර්ණ Root ග්‍රාෆ් එක බෙදාගන්න"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"අසල ඇති දායකත්වයන් අන්තර්ජාලයෙන් බැහැරව පවතින අතර ඒවා Roots මුල් තිරයේ දිස්වේ. අනාගත හුවමාරුවක් නැවැත්වීම සඳහා සමාජවරයෙකු අවහිර කරන්න; මීට පෙර හුවමාරු කරන ලද දැනුම එලෙසම පවතී."</string>
+    <string name="roots_ui_recent_interactions">"මෑතකාලීන අන්තර්ක්‍රියා"</string>
+    <string name="roots_ui_clear_interaction_history">"පැහැදිලි අන්තර්ක්‍රියා ඉතිහාසය"</string>
+    <string name="roots_ui_clear_interaction_history_2">"අන්තර්ක්‍රියා ඉතිහාසය පැහැදිලිද?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"සුරැකිලා ඇති බයින්ඩින් සහ මාරු කිරීමේ මුළු එකතුවන් එලෙසම පවතිනු ඇත."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12 හෝ ඊට වැඩි සංස්කරණයක් සහ BLE අවශ්‍ය වේ"</string>
+    <string name="roots_ui_off">"අත්හිටුවා ඇත"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s කාලය පුරා · %2$s අවහිර විය · %3$s යවන ලද · %4$s ලැබුණා"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"තවමත් කිසිදු හමුවීමක් සිදු වී නැත. සමාන පුද්ගලයෙකු අසල සිටින විට Roots ස්වයංක්‍රීයව බැඳී පවතිනු ඇත."</string>
+    <string name="roots_ui_blocked">"අවහිර කර ඇත"</string>
+    <string name="roots_ui_connected_exchanging">"සම්බන්ධ වී ඇති · හුවමාරු කරගනිමින්"</string>
+    <string name="roots_ui_bound_offline">"බැඳී සිටින · අන්තර්ජාලයෙන් බැහැර"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"අවසන් වරට දුටු %1$s · %2$s හමුවීම්\n%3$s යැවූ · %4$s ලැබුණු · %5$s"</string>
+    <string name="roots_ui_manage_connection">"සම්බන්ධතාවය කළමනාකරණය කරන්න"</string>
+    <string name="roots_ui_no_recorded_interactions">"පටිගත කළ අන්තර්ක්‍රියා නොමැත."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s යවන ලදී · %5$s ලැබුණා"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"අනන්‍යතාවය: %1$s\nපළමු වරට දුටු මොහොත: %2$s\nවිෂය පථය: පිරිනමන සියලුම Root දැනුම\nබ්ලොක් කිරීම මගින් ස්වයංක්‍රීයව නැවත සම්බන්ධ වීම වළක්වයි."</string>
+    <string name="roots_ui_rename">"නම වෙනස් කරන්න"</string>
+    <string name="roots_ui_unblock">"බ්ලොක් කිරීම ඉවත් කරන්න"</string>
+    <string name="roots_ui_block">"බ්ලොක්"</string>
+    <string name="roots_ui_local_label">"දේශීය ලේබලය"</string>
+    <string name="roots_ui_rename_axon">"ඇක්සෝනයේ නම වෙනස් කරන්න"</string>
+    <string name="roots_ui_could_not_save_connection_change">"සම්බන්ධතාවය වෙනස් කිරීම සුරැකිය නොහැකි විය"</string>
+</resources>

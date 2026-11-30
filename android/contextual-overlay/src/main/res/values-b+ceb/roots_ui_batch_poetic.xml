@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Pagpangandam"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Mga noun ug verb nga cryptographically random. Ang napili nga general intelligence model mopili og lima ka pares ug sulbaron kini sa lokal nga paagi sa duha ka request. Walay i-save o i-share."</string>
+    <string name="roots_ui_download_selected_model">"I-download ang napili nga modelo"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Paghimo og mga bag-ong noun ug verb"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"I-rate ang matag resolusyon sa request 2"</string>
+    <string name="roots_ui_run_two_requests">"Pagpadagan og duha ka request"</string>
+    <string name="roots_ui_ready">"Andam na"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Pagpili ug ordinaryong aksyon"</string>
+    <string name="roots_ui_not_run">"Wala padaganon"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Displacement ug resolusyon"</string>
+    <string name="roots_ui_independent_request_2_input">"Independyenteng hangyo 2 ka input"</string>
+    <string name="roots_ui_not_prepared">"Wala pagpangandam"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Mga Pangalan: %1$s\n\nMga Berbo: %2$s"</string>
+    <string name="roots_ui_waiting">"Naghulat…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Naghulat sa balido nga pagpili"</string>
+    <string name="roots_ui_not_started">"Wala pa nagsugod"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Naghulat sa local inference engine…"</string>
+    <string name="roots_ui_generating">"Nag-generate…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Dili balido ang output sa modelo:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Wala pa nagsugod — request 1 invalid"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Wala pag-andam — wala makompleto ang request 1"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Wala pa nagsugod — wala makompleto ang request 1"</string>
+    <string name="roots_ui_request_2_failed">"Napakyas ang Request 2"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 ka request · %2$s ms total\nPagpili: %3$s tokens · resolusyon: %4$s tokens"</string>
+</resources>

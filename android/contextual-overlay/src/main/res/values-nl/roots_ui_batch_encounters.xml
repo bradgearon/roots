@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Toestaan nabijgelegen uitwisseling"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Beperkte modus: alleen gekoppelde originelen. De volledige Root-modus hieronder omvat ongekoppelde kennis, alle Tree-observaties en takken."</string>
+    <string name="roots_ui_share_full_root_graph">"Volledige rootgraaf delen"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Naburige abonnementen blijven offline beschikbaar en verschijnen op het startscherm van Roots. Blokkeer een peer om toekomstige uitwisseling te stoppen; eerder overgedragen kennis blijft behouden."</string>
+    <string name="roots_ui_recent_interactions">"Recente interacties"</string>
+    <string name="roots_ui_clear_interaction_history">"Duidelijke interactiegeschiedenis"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Duidelijke interactiegeschiedenis?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Opgeslagen bindingen en overdrachtstotalen blijven behouden."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Vereist Android 12+ en BLE"</string>
+    <string name="roots_ui_off">"Uit"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s gebonden · %2$s geblokkeerd · %3$s verzonden · %4$s ontvangen"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Nog geen ontmoetingen. Roots worden automatisch gebonden wanneer er een peer in de buurt is."</string>
+    <string name="roots_ui_blocked">"geblokkeerd"</string>
+    <string name="roots_ui_connected_exchanging">"Verbonden · uitwisselend"</string>
+    <string name="roots_ui_bound_offline">"Gebonden · offline"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Laatst gezien %1$s · %2$s ontmoetingen\n%3$s verzonden · %4$s ontvangen · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Verbinding beheren"</string>
+    <string name="roots_ui_no_recorded_interactions">"Geen geregistreerde interacties."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s verzonden · %5$s ontvangen"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identiteit: %1$s\nEerste waarneming: %2$s\nBereik: alle aangeboden Root-kennis\nBlokkeren voorkomt automatische herverbinding."</string>
+    <string name="roots_ui_rename">"Naam wijzigen"</string>
+    <string name="roots_ui_unblock">"Onblokkeren"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Lokale label"</string>
+    <string name="roots_ui_rename_axon">"Axon hernoemen"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Verbindingswijziging kon niet worden opgeslagen"</string>
+</resources>

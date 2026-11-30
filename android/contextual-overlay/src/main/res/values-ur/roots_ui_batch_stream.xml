@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"کوآرڈینیشن تبدیل ہو گئی · Rank پر ٹیپ کریں / ریفریش کریں"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"نئے بیرونی علم کو محفوظ کیا گیا · تیار ہونے پر Rank ٹیپ کریں / ریفریش کریں"</string>
+    <string name="roots_ui_native_tree_unavailable">"مقامی درخت دستیاب نہیں ہے"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nٹائم لائن کے متن کو محفوظ رکھنے اور اسے براؤز کرنے کے لیے ٹری سپورٹ کے ساتھ روٹس تیار کریں۔ تعمیر کی ہدایات کے لیے ٹری آف لائف کھولیں۔"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"سب سے پہلے سیٹنگز میں X ٹیکسٹ پروسیسنگ فعال کریں۔ مقامی علم کی حفظ کا اختیار ایک علیحدہ آپشن ہے۔"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"کیا تمام ظاہر ہونے والے X ٹیکسٹ کو مقامی طور پر برقرار رکھنا ہے؟"</string>
+    <string name="roots_ui_reading_local_knowledge">"مقامی معلومات کی پڑھائی…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"تمام مطابقت رکھنے والے علم کی نمائش"</string>
+    <string name="roots_ui_ranking">"رینکنگ…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s علم کے ریکارڈز · %2$s ٹکڑے · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"آپ کا درخت خالی ہے۔ Roots Mesh سے علم حاصل کریں یا لوکل کیپچر فعال کریں۔"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"کوئی بھی گروپ شدہ ریکارڈ مطابقت نہیں پایا۔ کوئی دوسرا لفظ تلاش کریں یا X دیکھیں۔"</string>
+    <string name="roots_ui_retry">"دوبارہ کوشش کریں"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"مقامی Tree کی رینکنگ نہیں کی جا سکی"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"مقامی معلومات دستیاب نہیں ہیں۔ Tree of Life چیک کریں اور کنفیگریشن تیار کریں۔"</string>
+</resources>

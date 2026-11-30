@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"100 percobaan terakhir · penyelesaian desktop berarti respons yang telah diautentikasi. Tidak ada teks sumber yang disimpan di sini."</string>
+    <string name="roots_ui_clear_history">"Riwayat yang jelas"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Hapus riwayat inferensi yang tersimpan?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Belum ada permintaan yang tercatat."</string>
+</resources>

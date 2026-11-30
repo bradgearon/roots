@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"서명된 공개 노드 카드를 둘러보거나 정확한 공개 토픽 태그를 검색하세요. 이 쿼리는 External Mesh로 전송되므로, 비공개 프롬프트나 개인정보를 입력하지 마세요."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"음악, 신경과학, 공학…"</string>
+    <string name="roots_ui_search_browse_network">"네트워크 검색 / 탐색"</string>
+    <string name="roots_ui_external_bootstrap_settings">"외부 부트스트랩 설정"</string>
+    <string name="roots_ui_manage_nearby_connections">"주변 연결 관리"</string>
+    <string name="roots_ui_no_search_yet">"아직 검색되지 않았습니다."</string>
+    <string name="roots_ui_nearby_bound_axons">"인근 바운드 액손"</string>
+    <string name="roots_ui_internet_directory">"인터넷 디렉터리"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"유효한 서명은 카드 소유자를 증명하는 것이지, 카드 주장의 진위 여부를 증명하는 것이 아닙니다. 디렉터리 전용 노드는 아직 Internet Axon 교환을 제공하지 않습니다."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"외부 부트스트랩 노드가 Internet 디렉터리를 브라우징하도록 설정하십시오. 인터넷 없이도 인근 바인딩은 작동합니다."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"인근 자동 제본 · 활성화됨"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"인근 자동 결속 · 해제"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"외부 부트스트랩 노드"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"줄당 하나의 공개 External Mesh 다중 주소(최대 8개)를 입력하십시오. Internal Mesh 주소나 키는 절대 붙여넣지 마십시오."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"외부 부트스트랩 설정이 저장되었습니다."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"아직 주변에 저장된 바인딩이 없습니다."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s 수신됨"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"외부 라우팅 노드 검색 중…"</string>
+    <string name="roots_ui_external_directory_unavailable">"외부 디렉터리를 사용할 수 없습니다"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s 검증된 디렉터리 카드%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"일치하는 검증된 카드가 반환되지 않았습니다. 이는 네트워크에 해당 노드가 없다는 의미가 아닙니다."</string>
+    <string name="roots_ui_topics_1_s">"주제: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"서명 검증됨 · 발견됨 (디렉터리만)"</string>
+</resources>

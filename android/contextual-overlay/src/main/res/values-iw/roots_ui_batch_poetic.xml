@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"הכנה"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"שמות עצם ופעלים אקראיים מבחינה קריפטוגרפית. מודל האינטליגנציה הכללית הנבחר בוחר חמישה זוגות ופותר אותם באופן מקומי בשני בקשות. שום דבר אינו נשמר או נשותף."</string>
+    <string name="roots_ui_download_selected_model">"הורדת מודל נבחר"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"יצור שמות עצם ופעלים חדשים"</string>
+    <string name="roots_ui_profile">"פרופיל"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"דרגו כל פתרון בבקשה 2"</string>
+    <string name="roots_ui_run_two_requests">"בצע שני בקשות"</string>
+    <string name="roots_ui_ready">"מוכן"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · בחירה ופעולה רגילה"</string>
+    <string name="roots_ui_not_run">"לא הופעל"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · דחיפה ורזולוציה"</string>
+    <string name="roots_ui_independent_request_2_input">"בקשה עצמאית 2 קלט"</string>
+    <string name="roots_ui_not_prepared">"לא מוכן"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"שמות: %1$s\n\nפעלים: %2$s"</string>
+    <string name="roots_ui_waiting">"ממתין…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"ממתין לבחירה תקפה"</string>
+    <string name="roots_ui_not_started">"לא התחיל"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"ברצף במנוע הסקה מקומי…"</string>
+    <string name="roots_ui_generating">"מייצרים…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"פלט מודל לא תקין:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"לא התחיל — בקשה 1 לא תקינה"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"לא מוכן — בקשה 1 לא הושלמה"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"לא התחיל — בקשה 1 לא הושלמה"</string>
+    <string name="roots_ui_request_2_failed">"בקשה 2 נכשלה"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 בקשות · %2$s ms בסך הכל\nבחירה: %3$s טוקנים · רזולוציה: %4$s טוקנים"</string>
+</resources>

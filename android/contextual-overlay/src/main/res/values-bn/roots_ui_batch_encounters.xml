@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"নিকটবর্তী এক্সচেঞ্জ অনুমোদন করুন"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"সীমিত মোড: শুধুমাত্র সংযুক্ত মূল উৎস। নিচের পূর্ণ রুট মোডে অসংযুক্ত জ্ঞান, সমস্ত ট্রি পর্যবেক্ষণ এবং শাখা অন্তর্ভুক্ত রয়েছে।"</string>
+    <string name="roots_ui_share_full_root_graph">"সম্পূর্ণ Root গ্রাফ শেয়ার করুন"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"নিকটবর্তী সাবস্ক্রিপশনগুলো অফলাইনেও বজায় থাকে এবং Roots-এর হোম স্ক্রিনে প্রদর্শিত হয়। ভবিষ্যতে আদান-প্রদান বন্ধ করতে একটি পিয়ারকে ব্লক করুন; আগে স্থানান্তরিত জ্ঞান অপরিবর্তিত থাকে।"</string>
+    <string name="roots_ui_recent_interactions">"সাম্প্রতিক মিথস্ক্রিয়া"</string>
+    <string name="roots_ui_clear_interaction_history">"স্পষ্ট ইন্টারঅ্যাকশন হিস্ট্রি"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ইন্টারঅ্যাকশন হিস্ট্রি ক্লিয়ার?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"সংরক্ষিত বাইন্ডিং এবং ট্রান্সফার মোট সংখ্যা অপরিবর্তিত থাকবে।"</string>
+    <string name="roots_ui_roots_mesh">"‹ রুটস মেশ"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ এবং BLE প্রয়োজন"</string>
+    <string name="roots_ui_off">"বন্ধ"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s বাঁধা · %2$s ব্লক করা · %3$s পাঠানো · %4$s পাওয়া"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"এখনও কোনো এনকাউন্টার হয়নি। পিয়ার কাছাকাছি থাকলে রুটস স্বয়ংক্রিয়ভাবে বাইন্ড হবে।"</string>
+    <string name="roots_ui_blocked">"ব্লক করা হয়েছে"</string>
+    <string name="roots_ui_connected_exchanging">"সংযুক্ত · আদান-প্রদান"</string>
+    <string name="roots_ui_bound_offline">"বাউন্ড · অফলাইন"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"সর্বশেষ দেখা হয়েছে %1$s · %2$s সাক্ষাতের\n%3$s পাঠানো · %4$s পাওয়া · %5$s"</string>
+    <string name="roots_ui_manage_connection">"কানেকশন পরিচালনা করুন"</string>
+    <string name="roots_ui_no_recorded_interactions">"কোনো নথিভুক্ত মিথস্ক্রিয়া নেই।"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s পাঠানো · %5$s প্রাপ্ত"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"পরিচয়: %1$s\nপ্রথম দেখা হয়েছে: %2$s\nপরিধি: প্রদানকৃত সমস্ত Root জ্ঞান\nব্লকিং স্বয়ংক্রিয় পুনরুনিয়োগ রোধ করে।"</string>
+    <string name="roots_ui_rename">"নাম পরিবর্তন করুন"</string>
+    <string name="roots_ui_unblock">"ব্লক সরিয়ে দিন"</string>
+    <string name="roots_ui_block">"ব্লক"</string>
+    <string name="roots_ui_local_label">"স্থানীয় লেবেল"</string>
+    <string name="roots_ui_rename_axon">"অ্যাক্সনের নাম পরিবর্তন করুন"</string>
+    <string name="roots_ui_could_not_save_connection_change">"কানেকশন পরিবর্তন সেভ করা সম্ভব হয়নি"</string>
+</resources>

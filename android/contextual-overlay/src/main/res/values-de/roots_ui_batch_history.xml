@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Letzte 100 Versuche · Vollendung am Desktop bedeutet eine authentifizierte Antwort. Kein Quelltext wird hier gespeichert."</string>
+    <string name="roots_ui_clear_history">"Klare Historie"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Gespeicherte Schlussfolgerungshistorie löschen?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Noch keine aufgezeichneten Anfragen."</string>
+</resources>

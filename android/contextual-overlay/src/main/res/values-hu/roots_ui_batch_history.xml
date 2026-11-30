@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"Utolsó 100 próbálkozás · az asztali befejezés egy hitelesített választ jelent. Itt nem kerül mentésre forrásszöveg."</string>
+    <string name="roots_ui_clear_history">"Tiszta történet"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"Törölni a mentett következtetési előzményeket?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"Még nincsenek rögzített kérések."</string>
+</resources>

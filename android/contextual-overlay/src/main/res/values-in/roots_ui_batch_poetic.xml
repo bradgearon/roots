@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Persiapan"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kata benda dan kata kerja acak secara kriptografis. Model kecerdasan umum yang dipilih memilih lima pasangan dan menyelesaikannya secara lokal dalam dua permintaan. Tidak ada yang disimpan atau dibagikan."</string>
+    <string name="roots_ui_download_selected_model">"Unduh model terpilih"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Hasilkan kata benda dan kata kerja baru"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Nilai setiap resolusi dalam permintaan 2"</string>
+    <string name="roots_ui_run_two_requests">"Jalankan dua permintaan"</string>
+    <string name="roots_ui_ready">"Siap"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Pemilihan dan tindakan biasa"</string>
+    <string name="roots_ui_not_run">"Tidak dijalankan"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Pergeseran dan resolusi"</string>
+    <string name="roots_ui_independent_request_2_input">"Permintaan independen 2 input"</string>
+    <string name="roots_ui_not_prepared">"Belum siap"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Kata Benda: %1$s\n\nKata Kerja: %2$s"</string>
+    <string name="roots_ui_waiting">"Menunggu…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Menunggu pemilihan yang valid"</string>
+    <string name="roots_ui_not_started">"Belum dimulai"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Mengantre pada mesin inferensi lokal…"</string>
+    <string name="roots_ui_generating">"Membuat…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Output model tidak valid:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Belum dimulai — permintaan 1 tidak valid"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Belum siap — permintaan 1 tidak selesai"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Belum dimulai — permintaan 1 tidak selesai"</string>
+    <string name="roots_ui_request_2_failed">"Permintaan 2 gagal"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 permintaan · %2$s ms total\nPemilihan: %3$s token · resolusi: %4$s token"</string>
+</resources>

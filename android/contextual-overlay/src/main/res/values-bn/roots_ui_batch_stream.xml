@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"সমন্বয় পরিবর্তিত হয়েছে · র‍্যাঙ্ক ট্যাপ করুন / রিফ্রেশ করুন"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"নতুন বাহ্যিক জ্ঞান সংরক্ষিত হয়েছে · প্রস্তুত হলে Rank ট্যাপ করুন / রিফ্রেশ করুন"</string>
+    <string name="roots_ui_native_tree_unavailable">"নেটিভ ট্রি উপলব্ধ নেই"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nটাইমলাইন টেক্সট ধরে রাখতে এবং ব্রাউজ করতে Tree সাপোর্টসহ Roots তৈরি করুন। তৈরির নির্দেশনার জন্য Tree of Life খুলুন।"</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"প্রথমে Settings-এ X টেক্সট প্রসেসিং সক্রিয় করুন। লোকাল নলেজ রিটেনশন একটি আলাদা বিকল্প।"</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"সব দৃশ্যমান X টেক্সট লোকালি রাখবেন?"</string>
+    <string name="roots_ui_reading_local_knowledge">"স্থানীয় জ্ঞান পড়া…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"সমস্ত মেলে এমন জ্ঞান প্রদর্শিত হয়েছে"</string>
+    <string name="roots_ui_ranking">"র‍্যাঙ্কিং…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s জ্ঞানের রেকর্ড · %2$s খণ্ডাংশ · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"আপনার ট্রিটি খালি। Roots Mesh থেকে জ্ঞান পান অথবা লোকাল ক্যাপচার সক্রিয় করুন।"</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"কোনো গ্রুপ করা রেকর্ড খুঁজে পাওয়া যায়নি। অন্য শব্দ ব্যবহার করে খুঁজুন অথবা X ব্রাউজ করুন।"</string>
+    <string name="roots_ui_retry">"পুনরায় চেষ্টা করুন"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"স্থানীয় ট্রিটি র‍্যাঙ্ক করা সম্ভব হয়নি"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"স্থানীয় তথ্য উপলব্ধ নেই। Tree of Life যাচাই করে কনফিগারেশন তৈরি করুন।"</string>
+</resources>

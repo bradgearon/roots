@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"തയ്യാറെടുപ്പ്"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"ക്രിപ്റ്റോഗ്രാഫിക്കലായി യാദൃച്ഛികമായ നാമങ്ങളും ക്രിയകളും. തിരഞ്ഞെടുത്ത ജനറൽ ഇന്റലിജൻസ് മോഡൽ അഞ്ച് ജോടികൾ തിരഞ്ഞെടുത്ത് രണ്ട് റിക്വസ്റ്റുകളിലൂടെ ലോക്കലായി പരിഹരിക്കുന്നു. ഒന്നും സേവ് ചെയ്യുകയോ പങ്കുവെക്കുകയോ ചെയ്യുന്നില്ല."</string>
+    <string name="roots_ui_download_selected_model">"തിരഞ്ഞെടുത്ത മോഡൽ ഡൗൺലോഡ് ചെയ്യുക"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"പുതിയ നാമങ്ങളും ക്രിയകളും സൃഷ്ടിക്കുക"</string>
+    <string name="roots_ui_profile">"പ്രൊഫൈൽ"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"റിക്വസ്റ്റ് 2-ലെ ഓരോ റെസല്യൂഷനും റേറ്റിംഗ് നൽകുക"</string>
+    <string name="roots_ui_run_two_requests">"രണ്ട് റിക്വസ്റ്റുകൾ പ്രവർത്തിപ്പിക്കുക"</string>
+    <string name="roots_ui_ready">"തയ്യാറാണ്"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · തിരഞ്ഞെടുപ്പും സാധാരണ നടപടികളും"</string>
+    <string name="roots_ui_not_run">"പ്രവർത്തിച്ചില്ല"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · ഡിസ്‌പ്ലേസ്‌മെന്റും റെസല്യൂഷനും"</string>
+    <string name="roots_ui_independent_request_2_input">"സ്വതന്ത്ര അഭ്യർത്ഥന 2 ഇൻപുട്ട്"</string>
+    <string name="roots_ui_not_prepared">"തയ്യാറായിട്ടില്ല"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"നാമങ്ങൾ: %1$s\n\nക്രിയകൾ: %2$s"</string>
+    <string name="roots_ui_waiting">"കാത്തിരിക്കുന്നു…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"സാധുവായ തിരഞ്ഞെടുപ്പിനായി കാത്തിരിക്കുന്നു"</string>
+    <string name="roots_ui_not_started">"ആരംഭിച്ചിട്ടില്ല"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"ലോക്കൽ ഇൻഫർൻസ് എൻജിനിൽ ക്യൂവിൽ ഉണ്ട്…"</string>
+    <string name="roots_ui_generating">"ജനറേറ്റിംഗ്…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"അസാധുവായ മോഡൽ ഔട്ട്‌പുട്ട്:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"ആരംഭിച്ചിട്ടില്ല — റിക്വസ്റ്റ് 1 അസാധുവാണ്"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"തയ്യാറാക്കിയിട്ടില്ല — റിക്വസ്റ്റ് 1 പൂർത്തിയായിട്ടില്ല"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"ആരംഭിച്ചിട്ടില്ല — റിക്വസ്റ്റ് 1 പൂർത്തിയായില്ല"</string>
+    <string name="roots_ui_request_2_failed">"റിക്വസ്റ്റ് 2 പരാജയപ്പെട്ടു"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 റിക്വസ്റ്റുകൾ · ആകെ %2$s ms\nതിരഞ്ഞെടുപ്പ്: %3$s ടോക്കണുകൾ · റെസല്യൂഷൻ: %4$s ടോക്കണുകൾ"</string>
+</resources>

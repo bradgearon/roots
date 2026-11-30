@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Preparación"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Sustantivos y verbos criptográficamente aleatorios. El modelo de inteligencia general seleccionado elige cinco pares y los resuelve localmente en dos solicitudes. Nada se guarda ni se comparte."</string>
+    <string name="roots_ui_download_selected_model">"Descargar modelo seleccionado"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Generar nuevos sustantivos y verbos"</string>
+    <string name="roots_ui_profile">"Perfil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Califique cada resolución en la solicitud 2"</string>
+    <string name="roots_ui_run_two_requests">"Ejecutar dos solicitudes"</string>
+    <string name="roots_ui_ready">"Listo"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Selección y acción ordinaria"</string>
+    <string name="roots_ui_not_run">"No se ejecutó"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Desplazamiento y resolución"</string>
+    <string name="roots_ui_independent_request_2_input">"Solicitud independiente 2 entrada"</string>
+    <string name="roots_ui_not_prepared">"No preparado"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Sustantivos: %1$s\n\nVerbos: %2$s"</string>
+    <string name="roots_ui_waiting">"Esperando…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Esperando selección válida"</string>
+    <string name="roots_ui_not_started">"No iniciado"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"En cola en el motor de inferencia local…"</string>
+    <string name="roots_ui_generating">"Generando…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Salida del modelo no válida:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"No ha comenzado — solicitud 1 no válida"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"No preparado — la solicitud 1 no se completó"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"No se ha iniciado — la solicitud 1 no se completó"</string>
+    <string name="roots_ui_request_2_failed">"Solicitud 2 falló"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 solicitudes · %2$s ms total\nSelección: %3$s tokens · resolución: %4$s tokens"</string>
+</resources>

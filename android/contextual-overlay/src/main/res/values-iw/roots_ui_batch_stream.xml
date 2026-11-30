@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"התיאום השתנה · הקש על Rank / רענן"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"ידע חיצוני חדש שנשמר · לחיצו על Rank / רענן כשיהיה מוכן"</string>
+    <string name="roots_ui_native_tree_unavailable">"עץ מקומי אינו זמין"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nבניית שורשים עם תמיכה בעץ כדי לשמור ולגלו טקסט מהציר הזמן. פתחו את Tree of Life לקבלת הוראות בנייה."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"ראשית, הפעילו את עיבוד הטקסט של X בהגדרות. שימור ידע מקומי הוא בחירה נפרדת."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"להשאיר את כל הטקסט X הנראה במקום?"</string>
+    <string name="roots_ui_reading_local_knowledge">"קריאת ידע מקומי…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"כל הידע התואם מוצג"</string>
+    <string name="roots_ui_ranking">"דירוג…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s רשומות ידע · %2$s פרגמנטים · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"העץ שלך ריק. קבל ידע מ-Roots Mesh או הפעיל לכידה מקומית."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"לא נמצאו רשומות מקובצות. ابحث במונח אחר או דפדף ב-X."</string>
+    <string name="roots_ui_retry">"ניסיון חוזר"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"לא ניתן היה לדרג את העץ המקומי"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"ידע מקומי אינו זמין. בדקו את Tree of Life ובנו הגדרות."</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Koordinacija se promenila · dodirni Rang / osveži"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Novo spoljno znanje zapamćeno · pritisnite Rank / osvežite kada bude spremno"</string>
+    <string name="roots_ui_native_tree_unavailable">"Autohtoni drvo nije dostupno"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nIzgradite korenove uz podršku Drveta kako biste zadržali i pretraživali tekst vremenske linije. Otvorite Tree of Life za uputstva za izgradnju."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Prvo omogućite obradu teksta u X-u u Podešavanjima. Zachovanje lokalnog znanja je zasebna opcija."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Da li zadržati sve vidljive X tekstove lokalno?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Čitanje lokalnog znanja…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Prikazano je sve odgovarajuće znanje"</string>
+    <string name="roots_ui_ranking">"Rangiranje…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s zapisa o znanju · %2$s fragmenta · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Vaše drvo je prazno. Primajte znanje iz Roots Mesh-a ili omogućite lokalno hvatanje."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Nema podudarajućih grupisanih zapisa. Pretražite drugim pojmom ili pregledajte X."</string>
+    <string name="roots_ui_retry">"Ponovni pokušaj"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Nije bilo moguće rangirati lokalno stablo"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Lokalno znanje nije dostupno. Proverite Tree of Life i konfigurišite."</string>
+</resources>

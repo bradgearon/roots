@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"చెట్టు అందుబాటులో లేదు"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nనేటివ్ Tree మరియు sqlite3.c, sqlite3.h కలిగిన SQLite అమల్జమేషన్‌తో Rootsను నిర్మించండి."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"G:/sdk/sqlite ను మీ అసలు SQLite సోర్స్ డైరెక్టరీతో భర్తీ చేయండి. ట్రేన్ లేకపోయినా ట్రాన్స్‌లేషన్ ఇప్పటికీ పనిచేస్తుంది; లోకల్ క్యాప్చర్ పనిచేయదు."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nఅందుబాటు:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"చెట్ల నిర్ధారణ"</string>
+    <string name="roots_ui_compile_gguf">"GGUF కంపైల్ చేయండి"</string>
+    <string name="roots_ui_capture">"క్యాప్చర్"</string>
+    <string name="roots_ui_search_refresh_feed">"ఫీడ్‌ను శోధించండి / రిఫ్రెష్ చేయండి"</string>
+    <string name="roots_ui_branch_all_records">"బ్రాంచ్: అన్ని రికార్డులు"</string>
+    <string name="roots_ui_view_grouped_records">"వ్యూ: గ్రూప్ చేయబడిన రికార్డులు"</string>
+    <string name="roots_ui_view_all_raw_fragments">"వ్యూ: అన్ని రా ఫ్రాగ్మెంట్లు"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"లోకల్ ట్రీ మరియు స్నాప్‌షాట్‌లను క్లియర్ చేయండి"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"%1$s · %2$s ఐటమ్‌లను క్యాప్చర్ చేయండి"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nమొత్తం నిల్వ చేయబడిన ఫ్రాగ్మెంట్లు: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s స్టోర్ చేయబడిన ఫ్రాగ్మెంట్లు · క్యాప్చర్ %2$s · %3$s లోడ్ చేయబడినవి"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nట్రీ అందుబాటులో లేదు: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"సరిపోయే ఫ్రాగ్మెంట్లు లేవు."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"ఇంకా గ్రూప్ చేయబడిన రికార్డులు లేవు. Xను బ్రౌజ్ చేయండి లేదా అన్ని రా ఫ్రాగ్మెంట్‌లకు మారండి."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s లోడ్ అయింది · %2$s క్యాప్చర్ చేయండి"</string>
+    <string name="roots_ui_query_failed_1_s">"క్వెరీ విఫలమైంది: %1$s"</string>
+    <string name="roots_ui_choose_branch">"బ్రాంచ్‌ను ఎంచుకోండి"</string>
+    <string name="roots_ui_branch_1_s">"బ్రాంచ్: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"బ్రాంచ్‌లు అందుబాటులో లేవు: %1$s"</string>
+    <string name="roots_ui_branch_name">"శాఖ పేరు"</string>
+    <string name="roots_ui_literal_interest_phrase">"లిటరల్ ఇంటరెస్ట్ ఫ్రేజ్"</string>
+    <string name="roots_ui_create_local_branch_agent">"లోకల్ బ్రాంచ్ ఏజెంట్‌ను సృష్టించండి"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"ప్రారంభ ఏజెంట్లు బ్యాక్‌ఫిల్ చేసి, సరిపోయే లోకల్ ఫ్రాగ్మెంట్‌లను సేకరిస్తాయి. లిల్లీ సీమాంటిక్ సెన్సార్లు మరియు బాహ్య పరిశోధనలు తర్వాతి సామర్థ్యాలు."</string>
+    <string name="roots_ui_create">"సృష్టించండి"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"ఈ ఏజెంట్‌ను మరియు దాని బ్రాంచ్ సభ్యత్వాన్ని తొలగించాలా? పరిశీలనలు కొనసాగుతున్నాయి."</string>
+    <string name="roots_ui_clear_local_tree">"స్థానిక చెట్టు తొలగించారా?"</string>
+</resources>

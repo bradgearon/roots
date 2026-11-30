@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"Координация изменилась · нажмите Ранг / обновить"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Новые внешние знания усвоены · нажмите Rank / обновите, когда будет готово"</string>
+    <string name="roots_ui_native_tree_unavailable">"Травяное дерево недоступно"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nСоздайте корни с поддержкой дерева, чтобы сохранять и просматривать текст временной шкалы. Откройте «Дерево жизни», чтобы ознакомиться с инструкциями по созданию."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Сначала включите обработку текста в X в настройках. Сохранение локальных знаний — это отдельный пункт выбора."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Сохранить все видимые тексты X локально?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Чтение местных сведений…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Показаны все соответствующие знания"</string>
+    <string name="roots_ui_ranking">"Рейтинг…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s записей знаний · %2$s фрагментов · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"Ваше дерево пусто. Получите знания от Roots Mesh или включите локальную захватку."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"Соответствующих группированных записей не найдено. Попробуйте ввести другой термин или просмотрите X."</string>
+    <string name="roots_ui_retry">"Повторить"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"Не удалось ранжировать локальное дерево"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"Местные знания отсутствуют. Проверьте Tree of Life и сформируйте конфигурацию."</string>
+</resources>

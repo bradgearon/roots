@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"ਨੇੜਲੇ ਐਕਸਚੇਂਜ ਦੀ ਇਜਾਜ਼ਤ ਦਿਓ"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"ਪ੍ਰਤਿਬੰਧਿਤ ਮੋਡ: ਸਿਰਫ਼ ਲਿੰਕ ਕੀਤੇ ਮੂਲ ਸਰੋਤ। ਹੇਠਾਂ ਦਿੱਤਾ ਪੂਰਾ ਰੂਟ ਮੋਡ ਗੈਰ-ਲਿੰਕ ਕੀਤੇ ਗਿਆਨ, ਸਾਰੇ ਟ੍ਰੀ ਨਿਰੀਖਣਾਂ ਅਤੇ ਸ਼ਾਖਾਵਾਂ ਨੂੰ ਸ਼ਾਮਲ ਕਰਦਾ ਹੈ।"</string>
+    <string name="roots_ui_share_full_root_graph">"ਪੂਰਾ ਰੂਟ ਗ੍ਰਾਫ ਸਾਂਝਾ ਕਰੋ"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"ਨੇੜਲੀਆਂ ਸਬਸਕ੍ਰਿਪਸ਼ਨਾਂ ਆਫਲਾਈਨ ਵਿੱਚ ਵੀ ਬਰਕਰਾਰ ਰਹਿੰਦੀਆਂ ਹਨ ਅਤੇ Roots ਦੀ ਹੋਮ ਸਕ੍ਰੀਨ \'ਤੇ ਦਿਖਾਈ ਦਿੰਦੀਆਂ ਹਨ। ਭਵਿੱਖ ਦੇ ਆਦਾਨ-ਪ੍ਰਦਾਨ ਨੂੰ ਰੋਕਣ ਲਈ ਕਿਸੇ ਪੀਅਰ ਨੂੰ ਬਲੌਕ ਕਰੋ; ਪਹਿਲਾਂ ਟ੍ਰਾਂਸਫਰ ਕੀਤਾ ਗਿਆ ਗਿਆਨ ਬਰਕਰਾਰ ਰਹਿੰਦਾ ਹੈ।"</string>
+    <string name="roots_ui_recent_interactions">"ਹਾਲੀਆ ਪਰਸਪਰ ਕਿਰਿਆਵਾਂ"</string>
+    <string name="roots_ui_clear_interaction_history">"ਇੰਟਰੈਕਸ਼ਨ ਦਾ ਇਤਿਹਾਸ ਸਪਸ਼ਟ"</string>
+    <string name="roots_ui_clear_interaction_history_2">"ਇੰਟਰੈਕਸ਼ਨ ਦਾ ਇਤਿਹਾਸ ਸਾਫ਼ ਹੈ?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"ਸੇਵ ਕੀਤੇ ਗਏ ਬਾਈਂਡਿੰਗਸ ਅਤੇ ਟ੍ਰਾਂਸਫਰ ਟੋਟਲ ਬਰਕਰਾਰ ਰਹਿਣਗੇ।"</string>
+    <string name="roots_ui_roots_mesh">"‹ ਰੂਟਸ ਮੈਸ਼"</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Android 12+ ਅਤੇ BLE ਦੀ ਲੋੜ ਹੈ"</string>
+    <string name="roots_ui_off">"ਬੰਦ"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s ਬਾਊਂਡ · %2$s ਬਲੌਕ ਕੀਤਾ · %3$s ਭੇਜਿਆ · %4$s ਪ੍ਰਾਪਤ ਕੀਤਾ"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"ਅਜੇ ਤੱਕ ਕੋਈ ਮੁਲਾਕਾਤ ਨਹੀਂ ਹੋਈ ਹੈ। ਜਦੋਂ ਕੋਈ ਸਾਥੀ ਨੇੜੇ ਹੋਵੇਗਾ, ਤਾਂ ਰੂਟਸ ਆਪਣੇ ਆਪ ਬਾਈਂਡ ਹੋ ਜਾਣਗੇ।"</string>
+    <string name="roots_ui_blocked">"ਬਲੌਕ ਕੀਤਾ ਗਿਆ"</string>
+    <string name="roots_ui_connected_exchanging">"ਜੁੜੇ ਹੋਏ · ਆਦਾਨ-ਪ੍ਰਦਾਨ ਕਰਦੇ ਹੋਏ"</string>
+    <string name="roots_ui_bound_offline">"ਬਾਊਂਡ · ਆਫਲਾਈਨ"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"ਆਖ਼ਰੀ ਵਾਰ ਦੇਖਿਆ ਗਿਆ %1$s · %2$s ਮੁਲਾਕਾਤਾਂ\n%3$s ਭੇਜੇ ਗਏ · %4$s ਪ੍ਰਾਪਤ ਕੀਤੇ ਗਏ · %5$s"</string>
+    <string name="roots_ui_manage_connection">"ਕਨੈਕਸ਼ਨ ਪ੍ਰਬੰਧਿਤ ਕਰੋ"</string>
+    <string name="roots_ui_no_recorded_interactions">"ਕੋਈ ਰਿਕਾਰਡ ਕੀਤੀ ਗਈ ਗੱਲਬਾਤ ਨਹੀਂ ਹੈ।"</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s ਭੇਜੇ ਗਏ · %5$s ਪ੍ਰਾਪਤ ਹੋਏ"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"ਪਛਾਣ: %1$s\nਪਹਿਲੀ ਵਾਰ ਦੇਖਿਆ ਗਿਆ: %2$s\nਦਾਇਰਾ: ਪੇਸ਼ ਕੀਤਾ ਗਿਆ ਸਾਰਾ Root ਗਿਆਨ\nਬਲਾਕਿੰਗ ਸਵੈਚਾਲਿਤ ਮੁੜ-ਜੁੜਾਅ ਨੂੰ ਰੋਕਦੀ ਹੈ।"</string>
+    <string name="roots_ui_rename">"ਨਾਮ ਬਦਲੋ"</string>
+    <string name="roots_ui_unblock">"ਬਲੌਕ ਹਟਾਓ"</string>
+    <string name="roots_ui_block">"ਬਲਾਕ"</string>
+    <string name="roots_ui_local_label">"ਸਥਾਨਕ ਲੇਬਲ"</string>
+    <string name="roots_ui_rename_axon">"ਐਕਸਨ ਦਾ ਨਾਮ ਬਦਲੋ"</string>
+    <string name="roots_ui_could_not_save_connection_change">"ਕਨੈਕਸ਼ਨ ਬਦਲਣ ਨੂੰ ਸੇਵ ਨਹੀਂ ਕੀਤਾ ਜਾ ਸਕਿਆ"</string>
+</resources>

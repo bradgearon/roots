@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Tafsiri imeandaliwa. Gusa ili kuona."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Tafsiri kamili. Gusa ili kufunga."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"Tafsiri chapisho hili la X kwa kutumia PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"Tafsiri ya X ya ndani ya Roots"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nGusa ili kufuta"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Nchizi · soko la karibu"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Mabadilishano ya mizizi ya karibu"</string>
+    <string name="context_overlay_title">"Tabaka la tafsiri la X"</string>
+</resources>

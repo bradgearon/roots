@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Paghahanda"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Mga pangalan at pandiwang cryptographically random. Pinipili ng napiling general intelligence model ang limang pares at nilulutas ang mga ito nang lokal sa dalawang request. Walang anumang ini-save o ibinabahagi."</string>
+    <string name="roots_ui_download_selected_model">"I-download ang piniling modelo"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Lumikha ng mga bagong pangalan at pandiwang"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"I-rate ang bawat resolusyon sa request 2"</string>
+    <string name="roots_ui_run_two_requests">"Magpatakbo ng dalawang request"</string>
+    <string name="roots_ui_ready">"Handa na"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Pagpili at ordinaryong aksyon"</string>
+    <string name="roots_ui_not_run">"Hindi pinatakbo"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Displacement at resolusyon"</string>
+    <string name="roots_ui_independent_request_2_input">"Independiyenteng kahilingan 2 input"</string>
+    <string name="roots_ui_not_prepared">"Hindi handa"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Mga Pangalan: %1$s\n\nMga Pandiwang: %2$s"</string>
+    <string name="roots_ui_waiting">"Naghihintay…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Naghihintay ng valid na seleksyon"</string>
+    <string name="roots_ui_not_started">"Hindi pa nagsimula"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Naka-queue sa local inference engine…"</string>
+    <string name="roots_ui_generating">"Nagbuo…"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Hindi pa nagsimula — request 1 invalid"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Hindi handa — hindi natapos ang request 1"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Hindi pa nagsimula — hindi natapos ang request 1"</string>
+    <string name="roots_ui_request_2_failed">"Nagkamali ang Request 2"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 request · %2$s ms total\nPagpili: %3$s tokens · resolusyon: %4$s tokens"</string>
+</resources>

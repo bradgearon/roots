@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_allow_nearby_exchange">"Biarkan pertukaran berhampiran"</string>
+    <string name="roots_ui_restricted_mode_linked_originals_only_full">"Mod terhad: hanya asal yang dikaitkan. Mod Root penuh di bawah merangkumi pengetahuan yang tidak dikaitkan, semua pemerhatian Pokok dan cawangan."</string>
+    <string name="roots_ui_share_full_root_graph">"Kongsi graf Akar penuh"</string>
+    <string name="roots_ui_nearby_subscriptions_persist_offline_and_appear">"Langganan berhampiran kekal secara luar talian dan muncul pada skrin utama Roots. Halangi rakan sejawat untuk menghentikan pertukaran pada masa hadapan; pengetahuan yang telah dipindahkan sebelum ini tetap kekal."</string>
+    <string name="roots_ui_recent_interactions">"Interaksi terkini"</string>
+    <string name="roots_ui_clear_interaction_history">"Sejarah interaksi yang jelas"</string>
+    <string name="roots_ui_clear_interaction_history_2">"Sejarah interaksi jelas?"</string>
+    <string name="roots_ui_saved_bindings_and_transfer_totals_will">"Sambungan yang disimpan dan jumlah pemindahan akan kekal."</string>
+    <string name="roots_ui_requires_android_12_and_ble">"Memerlukan Android 12+ dan BLE"</string>
+    <string name="roots_ui_1_s_bound_2_s_blocked">"%1$s terikat · %2$s disekat · %3$s dihantar · %4$s diterima"</string>
+    <string name="roots_ui_no_encounters_yet_roots_will_bind">"Belum ada pertemuan. Akar akan terikat secara automatik apabila terdapat rakan sejawat berhampiran."</string>
+    <string name="roots_ui_blocked">"Terhalang"</string>
+    <string name="roots_ui_connected_exchanging">"Terhubung · bertukar"</string>
+    <string name="roots_ui_bound_offline">"Terikat · luar talian"</string>
+    <string name="roots_ui_last_seen_1_s_2_s">"Kata terakhir dilihat %1$s · %2$s pertemuan\n%3$s dihantar · %4$s diterima · %5$s"</string>
+    <string name="roots_ui_manage_connection">"Uruskan sambungan"</string>
+    <string name="roots_ui_no_recorded_interactions">"Tiada interaksi yang direkodkan."</string>
+    <string name="roots_ui_1_s_2_s_3_s">"%1$s · %2$s\n%3$s · %4$s dihantar · %5$s diterima"</string>
+    <string name="roots_ui_identity_1_s_first_seen_2">"Identiti: %1$s\nDilihat buat kali pertama: %2$s\nSkop: semua pengetahuan Root yang ditawarkan\nPemblokiran menghalang sambungan semula secara automatik."</string>
+    <string name="roots_ui_rename">"Tukar nama"</string>
+    <string name="roots_ui_unblock">"Buka blok"</string>
+    <string name="roots_ui_block">"Blok"</string>
+    <string name="roots_ui_local_label">"Label tempatan"</string>
+    <string name="roots_ui_rename_axon">"Beralih Nama Akson"</string>
+    <string name="roots_ui_could_not_save_connection_change">"Tidak dapat menyimpan perubahan sambungan"</string>
+</resources>

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_tree_unavailable">"Albero non disponibile"</string>
+    <string name="roots_ui_1_s_build_roots_with_the">"%1$s\n\nCostruire le radici con l\'Tree nativo e un\'amalgama SQLite contenente sqlite3.c e sqlite3.h."</string>
+    <string name="roots_ui_build_android_cmd_app_installdebug_prootsenabletree">"build-android.cmd :app:installDebug -ProotsEnableTree=true -ProotsSqliteAmalgamationDir=G:/sdk/sqlite"</string>
+    <string name="roots_ui_replace_g_sdk_sqlite_with_your">"Sostituisci G:/sdk/sqlite con la tua directory sorgente SQLite effettiva. La traduzione funziona comunque senza Tree; la cattura locale no."</string>
+    <string name="roots_ui_1_s_accessibility_2_s">"%1$s\n\nAccessibilità:\n%2$s"</string>
+    <string name="roots_ui_tree_diagnostics">"Diagnostica degli alberi"</string>
+    <string name="roots_ui_compile_gguf">"Compila GGUF"</string>
+    <string name="roots_ui_capture">"Cattura"</string>
+    <string name="roots_ui_search_refresh_feed">"Cerca / aggiorna feed"</string>
+    <string name="roots_ui_branch_all_records">"Ramo: tutti i record"</string>
+    <string name="roots_ui_view_grouped_records">"Visualizzazione: record raggruppati"</string>
+    <string name="roots_ui_view_all_raw_fragments">"Visualizzazione: tutti i frammenti grezzi"</string>
+    <string name="roots_ui_clear_local_tree_and_snapshots">"Albero locale e snapshot chiari"</string>
+    <string name="roots_ui_capture_1_s_2_s_items">"Cattura degli elementi caricati %1$s · %2$s"</string>
+    <string name="roots_ui_1_s_total_stored_fragments_2">"%1$s\nFrammenti memorizzati totali: %2$s"</string>
+    <string name="roots_ui_1_s_stored_fragments_capture_2">"%1$s frammenti memorizzati · cattura %2$s · %3$s caricati"</string>
+    <string name="roots_ui_1_s_tree_unavailable_2_s">"%1$s\nAlbero non disponibile: %2$s"</string>
+    <string name="roots_ui_no_matching_fragments">"Nessun frammento corrispondente."</string>
+    <string name="roots_ui_no_grouped_records_yet_browse_x">"Non ci sono ancora record raggruppati. Sfoglia X o passa a tutti i frammenti grezzi."</string>
+    <string name="roots_ui_1_s_loaded_capture_2_s">"%1$s caricati · cattura %2$s"</string>
+    <string name="roots_ui_query_failed_1_s">"Query fallita: %1$s"</string>
+    <string name="roots_ui_choose_branch">"Scegli branca"</string>
+    <string name="roots_ui_branch_1_s">"Ramo: %1$s"</string>
+    <string name="roots_ui_branches_unavailable_1_s">"Rami non disponibili: %1$s"</string>
+    <string name="roots_ui_branch_name">"Nome della branca"</string>
+    <string name="roots_ui_literal_interest_phrase">"Frase di interesse letterale"</string>
+    <string name="roots_ui_create_local_branch_agent">"Crea agente di branch locale"</string>
+    <string name="roots_ui_initial_agents_backfill_and_collect_matching">"Gli agenti iniziali effettuano il backfill e raccolgono i frammenti locali corrispondenti. I sensori semantici di Lily e la ricerca esterna sono funzionalità successive."</string>
+    <string name="roots_ui_create">"Crea"</string>
+    <string name="roots_ui_remove_this_agent_and_its_branch">"Rimuovere questo agente e la sua appartenenza alla branch? Le osservazioni rimangono."</string>
+    <string name="roots_ui_clear_local_tree">"Albero locale rimosso?"</string>
+</resources>

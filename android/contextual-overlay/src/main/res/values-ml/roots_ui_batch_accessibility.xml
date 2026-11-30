@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"വിവർത്തനം തയ്യാറാക്കിയിട്ടുണ്ട്. കാണുന്നതിനായി ടാപ്പ് ചെയ്യുക."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"പൂർണ്ണമായ വിവർത്തനം. അടയ്ക്കാൻ ടാപ്പ് ചെയ്യുക."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"ഈ X പോസ്റ്റ് PLaMo ഉപയോഗിച്ച് വിവർത്തനം ചെയ്യുക"</string>
+    <string name="roots_ui_roots_local_x_translation">"റൂട്ട്‌സ് ലോക്കൽ X ട്രാൻസ്‌ലേഷൻ"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nഡിസ്‌കാർട്ട് ചെയ്യാൻ ടാപ്പ് ചെയ്യുക"</string>
+    <string name="roots_ui_roots_nearby_exchange">"റൂട്ട്‌സ് · സമീപത്തെ എക്സ്ചേഞ്ച്"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"സമീപത്തെ റൂട്ട്‌സ് എക്സ്ചേഞ്ച്"</string>
+    <string name="context_overlay_title">"X ട്രാൻസ്‌ലേഷൻ ഓവർലേ"</string>
+</resources>

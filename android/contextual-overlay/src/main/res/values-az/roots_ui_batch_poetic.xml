@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"Hazırlanma"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"Kriptoqrafik olaraq təsadüfi isimlər və fellər. Seçilmiş ümumi zəka modeli beş cüt seçir və onları iki sorğuda lokal olaraq həll edir. Heç nə yadda saxlanılmır və ya paylaşılmır."</string>
+    <string name="roots_ui_download_selected_model">"Seçilmiş modeli yükləyin"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"Yeni isimlər və fellər yaradın"</string>
+    <string name="roots_ui_profile">"Profil"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"Sorğu 2-dəki hər bir qərarı qiymətləndirin"</string>
+    <string name="roots_ui_run_two_requests">"İki sorğu icra et"</string>
+    <string name="roots_ui_ready">"Hazır"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · Seçim və adi tədbir"</string>
+    <string name="roots_ui_not_run">"İşlətmədən"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · Məsafə və qətnamə"</string>
+    <string name="roots_ui_independent_request_2_input">"Müstəqil sorğu 2 giriş"</string>
+    <string name="roots_ui_not_prepared">"Hazırlanmayıb"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"Ismlər: %1$s\n\nFəsilələr: %2$s"</string>
+    <string name="roots_ui_waiting">"Gözləyirəm…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"Keçərli seçim gözlənilir"</string>
+    <string name="roots_ui_not_started">"Başlanmayıb"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"Yerli inferensiya mühərrikində növbədə…"</string>
+    <string name="roots_ui_generating">"Yaradılır…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"Keçərsiz model çıxışı:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"Başlanmayıb — sorğu 1 etibarsızdır"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"Hazırlanmayıb — sorğu 1 tamamlanmayıb"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"Başlanmayıb — 1-ci sorğu tamamlanmayıb"</string>
+    <string name="roots_ui_request_2_failed">"Sorğu 2 uğursuz oldu"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 sorğu · ümumi %2$s ms\nSeçim: %3$s token · qətnamə: %4$s token"</string>
+</resources>

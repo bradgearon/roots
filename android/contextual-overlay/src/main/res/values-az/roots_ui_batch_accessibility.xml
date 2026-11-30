@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Tərcümə hazırdır. Baxmaq üçün toxunun."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Tam tərcümə. Bağlamaq üçün toxun."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"Bu X paylaşımını PLaMo ilə tərcümə edin"</string>
+    <string name="roots_ui_roots_local_x_translation">"Roots-un yerli X tərcüməsi"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nBağlamaq üçün toxun"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Köklər · yaxınlıqdakı mübadilə"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Yaxınlıqdakı kök mübadiləsi"</string>
+    <string name="context_overlay_title">"X tərcümə üstü örtüyü"</string>
+</resources>

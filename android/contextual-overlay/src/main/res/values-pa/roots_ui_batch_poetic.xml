@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"ਤਿਆਰੀ"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"ਕ੍ਰਿਪਟੋਗ੍ਰਾਫਿਕਲੀ ਰੈਂਡਮ ਨਾਮ ਅਤੇ ਕਿਰਿਆਵਾਂ। ਚੁਣਿਆ ਗਿਆ ਜਨਰਲ ਇੰਟੈਲੀਜੈਂਸ ਮਾਡਲ ਪੰਜ ਜੋੜੇ ਚੁਣਦਾ ਹੈ ਅਤੇ ਉਨ੍ਹਾਂ ਨੂੰ ਦੋ ਰਿਕੁਐਸਟਾਂ ਵਿੱਚ ਲੋਕਲ ਤੌਰ \'ਤੇ ਹੱਲ ਕਰਦਾ ਹੈ। ਕੁਝ ਵੀ ਸੇਵ ਜਾਂ ਸਾਂਝਾ ਨਹੀਂ ਕੀਤਾ ਜਾਂਦਾ।"</string>
+    <string name="roots_ui_download_selected_model">"ਚੁਣਿਆ ਹੋਇਆ ਮਾਡਲ ਡਾਊਨਲੋਡ ਕਰੋ"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"ਨਵੇਂ ਨਾਮ ਅਤੇ ਕਿਰਿਆਵਾਂ ਤਿਆਰ ਕਰੋ"</string>
+    <string name="roots_ui_profile">"ਪ੍ਰੋਫਾਈਲ"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"ਰਿਕੁਐਸਟ 2 ਵਿੱਚ ਹਰੇਕ ਰੈਜ਼ੋਲਿਊਸ਼ਨ ਦਾ ਰੇਟਿੰਗ ਦਿਓ"</string>
+    <string name="roots_ui_run_two_requests">"ਦੋ ਰਿਕੁਐਸਟਾਂ ਚਲਾਓ"</string>
+    <string name="roots_ui_ready">"ਤਿਆਰ"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · ਚੋਣ ਅਤੇ ਆਮ ਕਾਰਵਾਈ"</string>
+    <string name="roots_ui_not_run">"ਚਲਾਇਆ ਨਹੀਂ ਗਿਆ"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · ਡਿਸਪਲੇਸਮੈਂਟ ਅਤੇ ਰੈਜ਼ੋਲਿਊਸ਼ਨ"</string>
+    <string name="roots_ui_independent_request_2_input">"ਸੁਤੰਤਰ ਬੇਨਤੀ 2 ਇਨਪੁੱਟ"</string>
+    <string name="roots_ui_not_prepared">"ਤਿਆਰ ਨਹੀਂ ਹੈ"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"ਨਾਮ: %1$s\n\nਕਿਰਿਆਵਾਂ: %2$s"</string>
+    <string name="roots_ui_waiting">"ਇੰਤਜ਼ਾਰ ਕਰ ਰਿਹਾ ਹਾਂ…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"ਵੈਧ ਚੋਣ ਦੀ ਉਡੀਕ ਹੈ"</string>
+    <string name="roots_ui_not_started">"ਸ਼ੁਰੂ ਨਹੀਂ ਕੀਤਾ ਗਿਆ"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"ਲੋਕਲ ਇਨਫਰੈਂਸ ਇੰਜਣ \'ਤੇ ਕਿਊ ਵਿੱਚ…"</string>
+    <string name="roots_ui_generating">"ਜਨਰੇਟ ਕਰ ਰਿਹਾ ਹੈ…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"ਗਲਤ ਮਾਡਲ ਆਉਟਪੁੱਟ:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"ਸ਼ੁਰੂ ਨਹੀਂ ਕੀਤਾ — ਰਿਕੁਐਸਟ 1 ਗਲਤ ਹੈ"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"ਤਿਆਰ ਨਹੀਂ ਹੈ — ਰਿਕੁਐਸਟ 1 ਪੂਰਾ ਨਹੀਂ ਹੋਇਆ"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"ਸ਼ੁਰੂ ਨਹੀਂ ਕੀਤਾ — ਰਿਕੁਐਸਟ 1 ਪੂਰਾ ਨਹੀਂ ਹੋਇਆ"</string>
+    <string name="roots_ui_request_2_failed">"ਰਿਕੁਐਸਟ 2 ਅਸਫਲ ਰਿਹਾ"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 ਰਿਕੁਐਸਟਾਂ · ਕੁੱਲ %2$s ms\nਚੋਣ: %3$s ਟੋਕਨਾਂ · ਰੈਜ਼ੋਲਿਊਸ਼ਨ: %4$s ਟੋਕਨਾਂ"</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"最近 100 次尝试 · 桌面完成意味着已收到身份验证响应。此处不保存源文本。"</string>
+    <string name="roots_ui_clear_history">"清空历史"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"清除已保存的推理历史？"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"暂无记录的请求。"</string>
+</resources>

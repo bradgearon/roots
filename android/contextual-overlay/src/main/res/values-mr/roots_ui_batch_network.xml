@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"स्वाक्षरी केलेल्या पब्लिक नोड कार्ड्स पहा किंवा अचूक पब्लिक टॉपिक टॅग शोधा. हा क्वेरी एक्सटर्नल मेशला पाठवला जातो; कृपया खाजगी प्रॉम्प्ट्स किंवा वैयक्तिक माहिती प्रविष्ट करू नका."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"संगीत, न्यूरोसायन्स, इंजिनिअरिंग…"</string>
+    <string name="roots_ui_search_browse_network">"नेटवर्क शोधा / पाहा"</string>
+    <string name="roots_ui_external_bootstrap_settings">"बाह्य बूटस्ट्रॅप सेटिंग्स"</string>
+    <string name="roots_ui_manage_nearby_connections">"जवळच्या कनेक्शन्स व्यवस्थापित करा"</string>
+    <string name="roots_ui_no_search_yet">"अद्याप शोध झालेला नाही."</string>
+    <string name="roots_ui_nearby_bound_axons">"जवळचे बाउंड ॲक्सॉन्स"</string>
+    <string name="roots_ui_internet_directory">"इंटरनेट डिरेक्टरी"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"एक वैध स्वाक्षरी कार्डच्या मालकाची पुष्टी करते, त्याच्या दाव्यांच्या सत्याची नाही. डिरेक्टरी-ओनली नोड्स अद्याप इंटरनेट ॲक्सॉन एक्सचेंज उपलब्ध करून देत नाहीत."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"इंटरनेट डिरेक्टरी ब्राउझ करण्यासाठी एक बाह्य बूटस्ट्रॅप नोड कॉन्फिगर करा. जवळचे बाइंडिंग्स इंटरनेटशिवायही कार्य करतात."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"जवळचे स्वयंचलित बाइंडिंग · सक्षम"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"जवळचे स्वयंचलित बाइंडिंग · बंद"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"बाह्य बूटस्ट्रॅप नोड्स"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"प्रत्येक ओळीत एक सार्वजनिक External Mesh मल्टीॲड्रेस प्रविष्ट करा (जास्तीत जास्त आठ). Internal Mesh ॲड्रेस किंवा की कधीही पेस्ट करू नका."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"बाह्य बूटस्ट्रॅप सेटिंग्ज सेव्ह केल्या आहेत."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"अजून जवळपास कोणतेही बाइंडिंग्स सेव्ह केलेले नाहीत."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s प्राप्त"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"बाह्य राउटिंग नोड्स शोधत आहे…"</string>
+    <string name="roots_ui_external_directory_unavailable">"बाह्य डिरेक्टरी उपलब्ध नाही"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s पडताळणी केलेल्या डिरेक्टरी कार्ड्स%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"जुळणारी कोणतीही पडताळणी केलेली कार्डे पुनर्प्राप्त झाली नाहीत. याचा अर्थ असा नाही की नेटवर्कमध्ये अशा नोड्स नाहीत."</string>
+    <string name="roots_ui_topics_1_s">"विषय: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"स्वाक्षरी पडताळणी केली · शोधले (केवळ डिरेक्टरी)"</string>
+</resources>

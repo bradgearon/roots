@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"අවසන් උත්සාහයන් 100 · ඩෙස්ක්ටොප් සම්පූර්ණ කිරීම යනු සත්‍යාපනය කරන ලද ප්‍රතිචාරයකි. මූලාශ්‍ර පෙළ මෙහි සුරැකෙන්නේ නැත."</string>
+    <string name="roots_ui_clear_history">"පැහැදිලි ඉතිහාසය"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"සුරැකිලා ඇති අනුමාන ඉතිහාසය මකා දමන්නේද?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"තවමත් ලියාපදිංචි කරන ලද ඉල්ලීම් නොමැත."</string>
+</resources>

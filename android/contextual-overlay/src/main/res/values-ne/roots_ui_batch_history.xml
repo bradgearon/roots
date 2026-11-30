@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_last_100_attempts_desktop_completion_means">"अन्तिम १०० प्रयासहरू · डेस्कटप कम्प्लिशनको अर्थ प्रमाणित प्रतिक्रिया हो। यहाँ कुनै पनि स्रोत पाठ सुरक्षित गरिएको छैन।"</string>
+    <string name="roots_ui_clear_history">"स्पष्ट इतिहास"</string>
+    <string name="roots_ui_clear_the_saved_inference_history">"सुरक्षित गरिएको अनुमानको इतिहास हटाउने?"</string>
+    <string name="roots_ui_no_recorded_requests_yet">"अहिलेसम्म कुनै अनुरोध दर्ता भएको छैन।"</string>
+</resources>

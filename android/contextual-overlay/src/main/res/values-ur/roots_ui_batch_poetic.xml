@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_preparation">"تیاری"</string>
+    <string name="roots_ui_cryptographically_random_nouns_and_verbs_the">"کرپٹوگرافک طور پر بے ترتیب اسم اور فعل۔ منتخب کردہ عمومی ذہانت کا ماڈل پانچ جوڑے منتخب کرتا ہے اور انہیں دو ریکوئسٹس میں مقامی طور پر حل کرتا ہے۔ کچھ بھی محفوظ یا شیئر نہیں کیا جاتا۔"</string>
+    <string name="roots_ui_download_selected_model">"منتخب ماڈل ڈاؤن لوڈ کریں"</string>
+    <string name="roots_ui_generate_new_nouns_and_verbs">"نئے اسم اور فعلیں تیار کریں"</string>
+    <string name="roots_ui_profile">"پروفائل"</string>
+    <string name="roots_ui_rate_each_resolution_in_request_2">"درخواست 2 میں ہر ریزولوشن کی ریٹنگ دیں۔"</string>
+    <string name="roots_ui_run_two_requests">"دو ریکوئسٹس چلائیں"</string>
+    <string name="roots_ui_ready">"تیار"</string>
+    <string name="roots_ui_1_selection_and_ordinary_action">"1 · انتخاب اور معمول کا عمل"</string>
+    <string name="roots_ui_not_run">"نہیں چلایا گیا"</string>
+    <string name="roots_ui_2_displacement_and_resolution">"2 · ڈسپلیسمنٹ اور ریزولوشن"</string>
+    <string name="roots_ui_independent_request_2_input">"آزاد درخواست 2 ان پٹ"</string>
+    <string name="roots_ui_not_prepared">"تیار نہیں ہے"</string>
+    <string name="roots_ui_nouns_1_s_verbs_2_s">"اسم: %1$s\n\nفعل: %2$s"</string>
+    <string name="roots_ui_waiting">"انتظار ہے…"</string>
+    <string name="roots_ui_awaiting_valid_selection">"درست انتخاب کے منتظر"</string>
+    <string name="roots_ui_not_started">"شروع نہیں کیا گیا"</string>
+    <string name="roots_ui_queued_on_local_inference_engine">"مقامی انفرنس انجن پر قطار میں…"</string>
+    <string name="roots_ui_generating">"تیار کیا جا رہا ہے…"</string>
+    <string name="roots_ui_invalid_model_output_1_s">"غیر درست ماڈل آؤٹ پٹ:\n%1$s"</string>
+    <string name="roots_ui_not_started_request_1_invalid">"شروع نہیں کیا — درخواست 1 غیر درست ہے"</string>
+    <string name="roots_ui_not_prepared_request_1_did_not">"تیار نہیں ہے — درخواست 1 مکمل نہیں ہوئی"</string>
+    <string name="roots_ui_not_started_request_1_did_not">"شروع نہیں ہوا — درخواست 1 مکمل نہیں ہوئی"</string>
+    <string name="roots_ui_request_2_failed">"درخواست 2 ناکام ہو گئی"</string>
+    <string name="roots_ui_1_s_2_requests_2_s">"%1$s\n2 درخواستیں · کل %2$s ms\nانتخاب: %3$s ٹوکنز · ریزولوشن: %4$s ٹوکنز"</string>
+</resources>

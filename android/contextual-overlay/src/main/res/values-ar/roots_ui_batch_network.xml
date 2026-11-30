@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_browse_signed_public_node_cards_or">"تصفح بطاقات العقد العامة الموقعة أو ابحث عن وسم موضوع عام محدد. يتم إرسال هذا الاستعلام إلى الشبكة الخارجية؛ لذا لا تدخل مطالبات خاصة أو معلومات شخصية."</string>
+    <string name="roots_ui_music_neuroscience_engineering">"الموسيقى، العلوم العصبية، الهندسة…"</string>
+    <string name="roots_ui_search_browse_network">"البحث / تصفح الشبكة"</string>
+    <string name="roots_ui_external_bootstrap_settings">"إعدادات البوتستراب الخارجية"</string>
+    <string name="roots_ui_manage_nearby_connections">"إدارة الاتصالات القريبة"</string>
+    <string name="roots_ui_no_search_yet">"لا يوجد بحث بعد."</string>
+    <string name="roots_ui_nearby_bound_axons">"المحورات المرتبطة القريبة"</string>
+    <string name="roots_ui_internet_directory">"دليل الإنترنت"</string>
+    <string name="roots_ui_a_valid_signature_proves_a_card">"يثبت التوقيع الصحيح هوية مالك البطاقة، وليس صحة ادعاءاتها. ولا تقدم العقد المخصصة للدليل فقط تبادل Internet Axon بعد."</string>
+    <string name="roots_ui_configure_an_external_bootstrap_node_to">"قم بتكوين عقدة تحميل خارجية لتصفح دليل الإنترنت. تعمل الربطات القريبة دون الحاجة إلى الإنترنت."</string>
+    <string name="roots_ui_nearby_automatic_binding_enabled">"الربط التلقائي القريب · ممكّن"</string>
+    <string name="roots_ui_nearby_automatic_binding_off">"الربط التلقائي القريب · إيقاف"</string>
+    <string name="roots_ui_external_bootstrap_nodes">"عقد البوتستراب الخارجية"</string>
+    <string name="roots_ui_enter_one_public_external_mesh_multiaddress">"أدخل عنوان عدة عناوين (multiaddress) واحداً لشبكة الخارجية (External Mesh) عامة في كل سطر (بحد أقصى ثمانية عناوين). لا تلصق أبداً عنواناً أو مفتاحاً لشبكة الداخلية (Internal Mesh)."</string>
+    <string name="roots_ui_external_bootstrap_settings_saved">"تم حفظ إعدادات البوتستراب الخارجية."</string>
+    <string name="roots_ui_no_saved_nearby_bindings_yet">"لا توجد ربطات محفوظة في الجوار بعد."</string>
+    <string name="roots_ui_1_s_2_s_received">"%1$s · %2$s استلمت"</string>
+    <string name="roots_ui_searching_external_routing_nodes">"جاري البحث عن عقد توجيه خارجية…"</string>
+    <string name="roots_ui_external_directory_unavailable">"الدليل الخارجي غير متاح"</string>
+    <string name="roots_ui_1_s_verified_directory_cards_2">"%1$s بطاقات الدليل الموثقة%2$s"</string>
+    <string name="roots_ui_no_matching_verified_cards_returned_this">"لم يتم إرجاع أي بطاقات مُوثقة مطابقة. وهذا لا يعني أن الشبكة لا تملك مثل هذه العقد."</string>
+    <string name="roots_ui_topics_1_s">"المواضيع: %1$s"</string>
+    <string name="roots_ui_signature_verified_discovered_directory_only">"تم التحقق من التوقيع · تم الاكتشاف (الدليل فقط)"</string>
+</resources>

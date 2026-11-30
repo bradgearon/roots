@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_translation_prepared_tap_to_view">"Übersetzung vorbereitet. Tippen Sie, um anzuzeigen."</string>
+    <string name="roots_ui_full_translation_tap_to_close">"Vollständige Übersetzung. Tippen zum Schließen."</string>
+    <string name="roots_ui_translate_this_x_post_with_plamo">"Übersetze diesen X-Post mit PLaMo"</string>
+    <string name="roots_ui_roots_local_x_translation">"Roots lokale X-Übersetzung"</string>
+    <string name="roots_ui_translation_dismiss">"%1$s\nTippen, um zu deaktivieren"</string>
+    <string name="roots_ui_roots_nearby_exchange">"Roots · nahegelegene Exchange"</string>
+    <string name="roots_ui_roots_nearby_exchange_2">"Wurzeln in der Nähe des Tauschhandels"</string>
+    <string name="context_overlay_title">"X-Übersetzungsüberlagerung"</string>
+</resources>

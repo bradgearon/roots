@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roots_ui_coordination_changed_tap_rank_refresh">"La coordinació ha canviat · toca Rank / actualitza"</string>
+    <string name="roots_ui_new_external_knowledge_retained_tap_rank">"Nous coneixements externs retenits · tocar Rank / actualitzar quan estigui llest"</string>
+    <string name="roots_ui_native_tree_unavailable">"Arbre nativ no disponible"</string>
+    <string name="roots_ui_1_s_build_roots_with_tree">"%1$s\n\nConstrueix arrels amb el suport de l\'Ar per conservar i explorar el text de la línia temporal. Obre el Tree of Life per consultar les instruccions de construcció."</string>
+    <string name="roots_ui_first_enable_x_text_processing_in">"Per començar, activeu el processament de text de X a la Configuració. La retenció de coneixements locals és una opció separada."</string>
+    <string name="roots_ui_retain_all_visible_x_text_locally">"Mantenir tot el text X visible localment?"</string>
+    <string name="roots_ui_reading_local_knowledge">"Llegint els coneixements locals…"</string>
+    <string name="roots_ui_all_matching_knowledge_shown">"Tots els coneixements coincidents mostrats"</string>
+    <string name="roots_ui_ranking">"Rànking…"</string>
+    <string name="roots_ui_1_s_knowledge_records_2_s">"%1$s registres de coneixement · %2$s fragments · %3$s\n%4$s%5$s"</string>
+    <string name="roots_ui_your_tree_is_empty_receive_knowledge">"El teu arbre està buit. Rep coneixements de Roots Mesh o activa la captura local."</string>
+    <string name="roots_ui_no_grouped_records_match_search_another">"No s\'han trobat registres agrupats. Busqueu un altre terme o navegueu per X."</string>
+    <string name="roots_ui_retry">"Tornar-ho"</string>
+    <string name="roots_ui_could_not_rank_the_local_tree">"No s\'ha pogut classificar l\'arbre local"</string>
+    <string name="roots_ui_local_knowledge_unavailable_check_tree_of">"No hi ha coneixements locals disponibles. Consulta l\'Arbre de la Vida i configura la configuració."</string>
+</resources>
