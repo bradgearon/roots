@@ -162,15 +162,19 @@ public sealed class SmartSurfaceAudioReader
     // Interpretation is a distinct mode. It never claims the source is
     // routed or mutes/mixes another application's original endpoint.
     // A persistent output callback can drain this FIFO even without source PCM.
-    public void ReadInterpretation(Span<short> interleavedStereo)
+    public int ReadInterpretation(Span<short> interleavedStereo)
     {
         if(interleavedStereo.Length%2!=0)throw new ArgumentException("Incomplete stereo frame.");
         lock(gate){
+            long before=speechAt;
             for(int i=0;i<interleavedStereo.Length;i+=2){
                 int l=0,r=0;
                 if(ready)MixSpeech(ref l,ref r);
                 interleavedStereo[i]=Saturate(l);interleavedStereo[i+1]=Saturate(r);
             }
+            // Speech FIFO frames, excluding idle padding. This is delivery to
+            // the output callback, not a claim about audible playback.
+            return (int)(speechAt-before);
         }
     }
     private void MixSpeech(ref int l,ref int r)
@@ -185,6 +189,9 @@ public sealed class SmartSurfaceAudioReader
             l+=(int)(speech[pos]*gain);r+=(int)(speech[pos+1]*gain);
             if(rampFrames>0)--rampFrames;
             ++speechAt;
+            // When a completed phrase drains, re-arm the adaptive reservoir
+            // for the next still-producing phrase, even if it has queued PCM.
+            if(speechAt==finishedThrough){speechStarted=false;rampFrames=0;}
         }else if(speechStarted){
             // An unexpected gap pauses only speech, not the output
             // clock or soundtrack. Refill before the next speech.
