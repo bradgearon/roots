@@ -749,11 +749,12 @@ struct OcrLane::Impl {
         std::vector<RECT> known;
         roots::surface::RegionTrigger reason=roots::surface::RegionTrigger::none;
     };
-    struct Discovery {uint64_t epoch{},hash{};std::vector<Candidate> candidates;};
+    struct Discovery {uint64_t epoch{},hash{},serial{};std::vector<Candidate> candidates;};
     struct Track {
         SurfaceText row;TrackingPattern pattern;
         TrackClock::time_point lastVerified{};
         bool visible=false;
+        uint64_t recognizedRevision{},recognizedSerial{};
     };
     std::mutex workerGate;
     std::condition_variable workerWake;
@@ -907,7 +908,7 @@ struct OcrLane::Impl {
     }
     void publishCrop(Job const& job,std::vector<SurfaceText> const& rows){
         if(rows.empty()||GetForegroundWindow()!=job.source)return;
-        Discovery result;result.epoch=job.epoch;result.hash=job.hash;
+        Discovery result;result.epoch=job.epoch;result.hash=job.hash;result.serial=job.serial;
         for(auto const& row:rows){
             auto pattern=roots::surface::makePattern(job.pixels->data.data(),job.pixels->width,
                 job.pixels->height,job.pixels->width,pixelRect(row.bounds));
@@ -1013,7 +1014,11 @@ struct OcrLane::Impl {
                         const int tier=task.score>=.80f?3:task.score>=.65f?2:1;
                         const bool quick=task.bounds.bottom-task.bounds.top<64&&
                             uint64_t(task.bounds.right-task.bounds.left)*(task.bounds.bottom-task.bounds.top)<65536;
-                        return tier*2+int(quick);
+                        // Reserve the front of the crop queue for newly
+                        // appearing text, not periodic full-scene recovery.
+                        const bool recovery=task.job->reason==roots::surface::RegionTrigger::recovery;
+                        const bool local=!task.job->full;
+                        return tier*2+int(quick)+(recovery?0:local?12:8);
                     };
                     auto earlier=[&](CropTask const& a,CropTask const& b){return priority(a)>priority(b);};
                     for(auto& input:inputs){
@@ -1032,10 +1037,14 @@ struct OcrLane::Impl {
                             if(!source)continue;
                             // Recover text clipped by an artificial detector ROI
                             // edge using the retained safe, native-resolution image.
-                            candidate.bounds=roots::surface::extendClippedText(*source,input.bounds,
+                            const RECT original=winRect(*source);
+                            if(std::any_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,original);}))continue;
+                            auto expanded=roots::surface::extendClippedText(*source,input.bounds,
                                 job.pixels->width,job.pixels->height);
-                            RECT r=winRect(candidate.bounds);
-                            if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
+                            const RECT context=winRect(expanded);
+                            candidate.bounds=std::any_of(job.masks.begin(),job.masks.end(),
+                                [&](auto const& m){return overlaps(m,context);})?*source:expanded;
+                            safe.push_back(candidate);
                         }
                         if(detected)debugJob(job,[&](DebugSnapshot& d){
                             if(d.result!=job.serial){
@@ -1075,11 +1084,9 @@ struct OcrLane::Impl {
                                     std::none_of(incoming.begin(),incoming.end(),[&](auto const& r){return equivalent(t,r);});
                             }),cropQueue.end());
                             for(auto& task:incoming){RECT r=task.bounds;
-                                if(shared->reason!=roots::surface::RegionTrigger::recovery&&
-                                   std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
-                                       RECT hit{};if(!IntersectRect(&hit,&r,&old))return false;
-                                       auto area=[](RECT a){return double(a.right-a.left)*(a.bottom-a.top);};
-                                       return area(hit)/(area(r)+area(old)-area(hit))>=.55;
+                                if(std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
+                                       return roots::surface::knownCoversProposal(pixelRect(old),pixelRect(r),
+                                           shared->pixels->width,shared->pixels->height);
                                    })){++skipped;continue;}
                                 auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);});
                                 if(waiting!=cropQueue.end()){
@@ -1154,11 +1161,11 @@ struct OcrLane::Impl {
             detectorInputPixels+=uint64_t(input.image.width)*input.image.height;
             job.inputs.push_back(std::move(input));++detectorInputs;
         }
-        for(auto const& t:tracks)if(t.visible&&
-            !roots::surface::touchesDirty(job.tiles,pixelRect(t.row.bounds),dynamicPixels->width,dynamicPixels->height))
+        for(auto const& t:tracks)if(t.visible&&job.reason!=roots::surface::RegionTrigger::recovery&&
+            regionRevisions.unchangedSince(pixelRect(t.row.bounds),dynamicPixels->width,dynamicPixels->height,t.recognizedRevision))
             job.known.push_back(t.row.bounds);
-        // An overlapping old track is not proof that changed glyphs were read.
-        // Only skip verified text outside the dirty tiles, even on broad scans.
+        // Skip only a locally unchanged OCR reading; a matching smaller
+        // track never suppresses a wider detector proposal.
         const bool full=job.full;const auto reason=job.reason;
         {
             std::lock_guard lock(workerGate);
@@ -1268,6 +1275,7 @@ struct OcrLane::Impl {
                 return t.visible&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=0.75;
             });
             if(same!=tracks.end()&&(prior==tracks.end()||prior==same)){
+                if(result->serial<same->recognizedSerial)continue;
                 auto id=same->row.trackingId;
                 bool moved=!EqualRect(&same->row.bounds,&*match);
                 if(moved)++moves;
@@ -1276,23 +1284,31 @@ struct OcrLane::Impl {
                 item.row.detectorScore=std::max(same->row.detectorScore,item.row.detectorScore);
                 same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
                 same->visible=true;same->lastVerified=now;
+                same->recognizedRevision=localFresh?dynamicHash:result->hash;
+                same->recognizedSerial=result->serial;
                 auto const& p=*dynamicPixels;
                 same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
                 continue;
             }
             if(prior!=tracks.end()){
-                // Keep already verified text unless the new OCR reading has
-                // materially stronger evidence. A changed reading gets a new ID.
-                // Don't replace a usable Japanese line with an icon,
-                // numeric counter or a weaker contradictory OCR reading.
-                if(roots::surface::translationCandidate(prior->row.text,prior->row.confidence,true,prior->row.detectorScore)&&
-                   !roots::surface::translationCandidate(item.row.text,item.row.confidence,true,item.row.detectorScore))continue;
-                if(!localFresh&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
+                // A late crop must never overwrite a more recent reading.
+                if(result->serial<prior->recognizedSerial)continue;
+                const bool priorUnchanged=regionRevisions.unchangedSince(pixelRect(prior->row.bounds),
+                    dynamicPixels->width,dynamicPixels->height,prior->recognizedRevision);
+                // Preserve the full unchanged title if a small rediscovery
+                // reads only a substring. Changed titles can be replaced,
+                // including by shorter new names, without the old confidence gate.
+                if(priorUnchanged&&prior->row.text.size()>item.row.text.size()&&
+                   prior->row.text.find(item.row.text)!=std::wstring::npos&&
+                   roots::surface::containsRegion(pixelRect(prior->row.bounds),pixelRect(*match)))continue;
+                if(priorUnchanged&&!localFresh&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
                 if(same!=tracks.end()){
                     auto id=same->row.trackingId;
                     if(prior!=same)prior->visible=false;
                     same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
                     same->visible=true;same->lastVerified=now;
+                    same->recognizedRevision=localFresh?dynamicHash:result->hash;
+                    same->recognizedSerial=result->serial;
                     auto const& p=*dynamicPixels;
                     same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
                     changed=true;continue;
@@ -1301,7 +1317,8 @@ struct OcrLane::Impl {
             }
             if(tracks.size()>=512)continue;
             item.row.trackingId=++nextTrack;item.row.retained=false;
-            tracks.push_back({std::move(item.row),item.pattern,now,true});++admittedRows;changed=true;
+            tracks.push_back({std::move(item.row),item.pattern,now,true,
+                localFresh?dynamicHash:result->hash,result->serial});++admittedRows;changed=true;
         }
         }
         return changed;
