@@ -8,6 +8,7 @@ FrameChangeMap tile(int x,int y){
     FrameChangeMap m;m.includeRect({x*60,y*60,x*60+1,y*60+1},1920,1080);return m;
 }
 int main(){
+    static_assert(RegionActivity::settleMs==30&&RegionActivity::deadlineMs==30&&RegionActivity::minIntervalMs==30);
     FrameChangeMap empty;
     RegionActivity activity;
     auto initial=activity.take(0);
@@ -21,8 +22,8 @@ int main(){
     activity.observe(b,empty,152);
     auto independent=activity.take(152);
     check(independent.tiles.changed(27,12)&&!independent.tiles.changed(2,3),"independent cooldown");
-    check(activity.take(224).tiles.empty(),"cooldown not bypassed");
-    check(activity.take(225).tiles.changed(2,3),"queued dirt survives cooldown");
+    check(activity.take(179).tiles.empty(),"cooldown not bypassed");
+    check(activity.take(180).tiles.changed(2,3),"queued dirt survives cooldown");
     activity.observe(empty,b,302);
     check(activity.take(302).reason==RegionTrigger::trackLoss,"track loss urgent and localized");
 
@@ -33,12 +34,17 @@ int main(){
     auto both=moving;mergeDiscoveryTiles(both,tile(20,2));
     motion.observe(both,empty,150);
     motion.observe(moving,empty,170);
-    check(motion.take(174).tiles.empty(),"settle delay");
-    auto settled=motion.take(175);
-    check(settled.tiles.changed(20,2)&&discoveryTileCount(settled.tiles)==1,"animation cannot starve stable region");
-    for(uint64_t t=180;t<=270;t+=10)motion.observe(moving,empty,t);
-    auto deadline=motion.take(270);
-    check(deadline.reason==RegionTrigger::deadline&&discoveryTileCount(deadline.tiles)==7,"motion deadline");
+    check(motion.take(179).tiles.empty(),"settle and deadline delay");
+    // With both limits at 30 ms, a stable tile settles while the animated
+    // tiles become eligible at their motion deadline in the same dispatch.
+    auto ready=motion.take(180);
+    check(ready.tiles.changed(20,2)&&discoveryTileCount(ready.tiles)==8,"stable region and moving regions dispatch at 30 ms");
+    motion.observe(moving,empty,181);
+    motion.observe(moving,empty,200);
+    motion.observe(moving,empty,210);
+    check(motion.take(210).tiles.empty(),"new motion has not reached its deadline");
+    auto deadline=motion.take(211);
+    check(deadline.reason==RegionTrigger::deadline&&discoveryTileCount(deadline.tiles)==7,"30 ms motion deadline");
     check(motion.take(4000).reason==RegionTrigger::recovery,"full periodic recovery");
 
     RegionActivity recovery;

@@ -174,8 +174,8 @@ suppress a wider proposal. OCR serials prevent old completions from replacing
 newer text. Updated local text need not exceed the old reading's confidence
 merely because some other part of the screen changed.
 
-Regional scheduling now uses 25 ms settling, a 120 ms motion deadline and a
-75 ms per-tile minimum interval. Ready local changes take precedence over
+Regional scheduling now uses 30 ms settling, a 30 ms motion deadline and a
+30 ms per-tile minimum interval. Ready local changes take precedence over
 periodic recovery; recovery still runs by its separate 8-second hard
 scheduling deadline. Regional and new-scene OCR work is prioritized above
 recovery work; completion wakes the existing coalesced owner immediately
