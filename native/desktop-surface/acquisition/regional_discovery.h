@@ -136,7 +136,7 @@ class RegionActivity {
     bool initialized=false;
     uint64_t lastRecovery{};
 public:
-    static constexpr uint64_t settleMs=25,deadlineMs=120,minIntervalMs=75,recoveryMs=4000;
+    static constexpr uint64_t settleMs=30,deadlineMs=30,minIntervalMs=30,recoveryMs=4000;
     void observe(FrameChangeMap const& dirty,FrameChangeMap const& lost,uint64_t now){
         // A few exact dirty tiles are enough for immediate localized discovery.
         const bool localized=discoveryTileCount(dirty)<=6;
