@@ -27,6 +27,9 @@ internal static class SpeechChecks
         Check(SpeechOptions.CaptureScope(other.ToString(),false,false,false)==((int?)other,true),"Legacy process selection");
         try{SpeechOptions.CaptureScope(other.ToString(),true,false,false);throw new Exception("Conflicting capture scopes accepted");}catch(ArgumentException){}
         try{SpeechOptions.CaptureScope(null,true,true,true);throw new Exception("Conflicting recording flags accepted");}catch(ArgumentException){}
-        Console.WriteLine("Speech framing, PCM, capture scope and local service boundary checks passed.");
+        string absent=Path.Combine(Path.GetTempPath(),"roots-speech-"+Guid.NewGuid().ToString("N"));
+        try{SpeechSetup.RequireFile(absent,"test model","Configure the model.");throw new Exception("Missing setup file accepted");}
+        catch(SpeechSetupException ex){Check(ex.Message.Contains("test model")&&ex.Message.Contains(absent),"Named setup diagnostic");}
+        Console.WriteLine("Speech framing, PCM, capture scope, setup and local service boundary checks passed.");
     }
 }
