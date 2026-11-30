@@ -99,7 +99,10 @@ internal sealed class SpeakerTracks : IAsyncDisposable
                 SpeakerProfileIndex.Observe(profile,seenAt);
                 entries.Add(profile);catalogDirty=true;Save();
                 Console.WriteLine($"Voice discovery: new anonymous track {Short(id)}; collecting a clean voice sample.");
-            }else if(decision.Create)id=previous;
+            }else if(decision.Create){
+                id=previous;
+                decision=decision with{Create=false,Collect=false,Reason="profile capacity reached; retaining cached voice"};
+            }
             if(id!=null){
                 // Exclusive speech only. Move the cached binding when the
                 // diarizer reuses a channel; do not create a second Star.
@@ -119,7 +122,9 @@ internal sealed class SpeakerTracks : IAsyncDisposable
             }else slots.Remove(region.Slot);
         }
         if(id==null)return null;
-        SpeakerProfileIndex.Observe(entries.First(x=>x.Id==id),seenAt);
+        var observed=entries.First(x=>x.Id==id);
+        SpeakerProfileIndex.Observe(observed,seenAt);
+        if(ready.TryGetValue(id,out var registered))observed.ForgeVoiceId=registered.VoiceId;
         catalogDirty=true;
         if(catalog!=null&&Environment.TickCount64-lastCatalogSave>=10000)Save();
         if(!tracks.TryGetValue(id,out var track))tracks.Add(id,track=new Track());
@@ -175,7 +180,7 @@ internal sealed class SpeakerTracks : IAsyncDisposable
                 !string.IsNullOrWhiteSpace(v.VoiceCloneRefText))
             {
                 ready[id]=new(v.StarId,v.VoiceId,v.VoiceCloneAudioFile,v.VoiceCloneRefText);
-                Console.WriteLine($"Voice Forge {Short(id)}: synthetic Star ready; eligible for future phrases.");
+                Console.WriteLine($"Voice Forge {Short(id)}: synthetic Star ready; voice ID {v.VoiceId}; registered/located UTC {DateTimeOffset.UtcNow:O}; eligible for future phrases.");
             }else{
                 string state=status?.State switch{
                     "failed"=>"generation failed","unbound"=>"no existing binding","ready"=>"invalid or missing reference audio",
@@ -195,6 +200,11 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         stop.Cancel();
         try{await Task.WhenAll(pending.Values);}catch{}
         foreach(var t in tracks.Values){for(int i=0;i<t.Sample.Count;i++)t.Sample[i]=0;t.Sample.Clear();}
+        foreach(var entry in entries){
+            if(ready.TryGetValue(entry.Id,out var registered)&&entry.ForgeVoiceId!=registered.VoiceId){
+                entry.ForgeVoiceId=registered.VoiceId;catalogDirty=true;
+            }
+        }
         try{if(catalogDirty)Save();}catch(Exception ex){Console.Error.WriteLine("Voice discovery: profile catalog save failed ("+ex.GetType().Name+").");}
         foreach(var e in entries){Array.Clear(e.Vector);foreach(var example in e.Examples)Array.Clear(example);}
         client.Dispose();catalogLock?.Dispose();stop.Dispose();
