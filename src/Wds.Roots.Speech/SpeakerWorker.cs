@@ -42,7 +42,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     }
     public static async Task<SpeakerWorker> OpenAsync(string root,ChildProcessJob owner,CancellationToken ct){
         string exe=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
-            Path.Combine(root,"build","desktop-surface","Release","roots-speaker-worker.exe");
+            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe");
         if(!Path.IsPathFullyQualified(exe)||!File.Exists(exe))throw new FileNotFoundException("Build native speaker worker first.");
         string diar=Pinned("ROOTS_DIAR_MODEL"),cam=Pinned("ROOTS_CAM_MODEL");
         if(!int.TryParse(Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU")??"-1",out int gpu)||gpu< -1)
