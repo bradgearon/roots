@@ -542,6 +542,7 @@ struct OcrLane::Impl {
     IDirect3DDevice device{nullptr};
     const bool live;
     void(*const wakeOwner)();
+    void(*const wakeResults)();
     std::unique_ptr<RecognitionEngine> recognizer;
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -570,7 +571,7 @@ struct OcrLane::Impl {
     std::vector<TrackedLine> tracked;
     unsigned carried=0;
 
-    explicit Impl(bool dynamic,bool diagnostics,void(*wake)()):live(dynamic),wakeOwner(wake),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
+    explicit Impl(bool dynamic,bool diagnostics,void(*wake)(),void(*results)()):live(dynamic),wakeOwner(wake),wakeResults(results),debug(diagnostics?std::make_shared<roots::surface::DebugFeed>():nullptr) {
         if(!live)recognizer=std::make_unique<RecognitionEngine>();
         try{
             if (!GraphicsCaptureSession::IsSupported()){state="wgc-unavailable";return;}
@@ -749,11 +750,12 @@ struct OcrLane::Impl {
         std::vector<RECT> known;
         roots::surface::RegionTrigger reason=roots::surface::RegionTrigger::none;
     };
-    struct Discovery {uint64_t epoch{},hash{};std::vector<Candidate> candidates;};
+    struct Discovery {uint64_t epoch{},hash{},serial{};std::vector<Candidate> candidates;};
     struct Track {
         SurfaceText row;TrackingPattern pattern;
         TrackClock::time_point lastVerified{};
         bool visible=false;
+        uint64_t recognizedRevision{},recognizedSerial{};
     };
     std::mutex workerGate;
     std::condition_variable workerWake;
@@ -790,6 +792,7 @@ struct OcrLane::Impl {
     uint64_t nativeQuietFrames=0,nativePartialFrames=0,nativeFallbackFrames=0;
     uint64_t gpuQuietFrames=0,gpuPartialFrames=0,fullFrameReads=0,patchBytes=0;
     roots::surface::RegionActivity activity;
+    roots::surface::RegionRevisions regionRevisions;
     bool hardwareChangeMap=false;
     uint64_t regionalJobs=0,fullJobs=0,detectorInputs=0,detectorInputPixels=0;
     TrackClock::time_point lastTrackingReport{};
@@ -802,7 +805,7 @@ struct OcrLane::Impl {
         try{if(dynamicColor)dynamicColor.Close();}catch(...){}
         dynamicColor=nullptr;dynamicPixels.reset();dynamicDesktop={};dynamicMasks.clear();tracks.clear();
         dynamicHash=0;frameChanges.resetReference();nativeReferenceValid=false;
-        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};hardwareChangeMap=false;
+        lastNativeNotice=0;lastNativeTime=0;lastExactChangeCheck={};activity={};regionRevisions={};hardwareChangeMap=false;
         std::lock_guard lock(workerGate);++captureEpoch;pending.reset();completed.clear();cropQueue.clear();
         if(debug)debug->reset(captureEpoch);
     }
@@ -906,7 +909,7 @@ struct OcrLane::Impl {
     }
     void publishCrop(Job const& job,std::vector<SurfaceText> const& rows){
         if(rows.empty()||GetForegroundWindow()!=job.source)return;
-        Discovery result;result.epoch=job.epoch;result.hash=job.hash;
+        Discovery result;result.epoch=job.epoch;result.hash=job.hash;result.serial=job.serial;
         for(auto const& row:rows){
             auto pattern=roots::surface::makePattern(job.pixels->data.data(),job.pixels->width,
                 job.pixels->height,job.pixels->width,pixelRect(row.bounds));
@@ -921,7 +924,7 @@ struct OcrLane::Impl {
         }
         // A quiet source may not publish another frame after OCR finishes.
         // Prompt the owner to admit completed results without waiting for a timer.
-        if(wakeOwner)wakeOwner();
+        if(wakeResults)wakeResults();else if(wakeOwner)wakeOwner();
     }
     void cropStatsLocked(uint64_t epoch){
         if(debug)debug->change(epoch,[&](DebugSnapshot& d){
@@ -1012,7 +1015,11 @@ struct OcrLane::Impl {
                         const int tier=task.score>=.80f?3:task.score>=.65f?2:1;
                         const bool quick=task.bounds.bottom-task.bounds.top<64&&
                             uint64_t(task.bounds.right-task.bounds.left)*(task.bounds.bottom-task.bounds.top)<65536;
-                        return tier*2+int(quick);
+                        // Reserve the front of the crop queue for newly
+                        // appearing text, not periodic full-scene recovery.
+                        const bool recovery=task.job->reason==roots::surface::RegionTrigger::recovery;
+                        const bool local=!task.job->full;
+                        return tier*2+int(quick)+(recovery?0:local?12:8);
                     };
                     auto earlier=[&](CropTask const& a,CropTask const& b){return priority(a)>priority(b);};
                     for(auto& input:inputs){
@@ -1029,9 +1036,16 @@ struct OcrLane::Impl {
                             // Validate before converting to retained source space.
                             auto source=roots::surface::mapDetectionToSource(input.bounds,candidate.bounds);
                             if(!source)continue;
-                            candidate.bounds=*source;
-                            RECT r=winRect(candidate.bounds);
-                            if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
+                            // Recover text clipped by an artificial detector ROI
+                            // edge using the retained safe, native-resolution image.
+                            const RECT original=winRect(*source);
+                            if(std::any_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,original);}))continue;
+                            auto expanded=roots::surface::extendClippedText(*source,input.bounds,
+                                job.pixels->width,job.pixels->height);
+                            const RECT context=winRect(expanded);
+                            candidate.bounds=std::any_of(job.masks.begin(),job.masks.end(),
+                                [&](auto const& m){return overlaps(m,context);})?*source:expanded;
+                            safe.push_back(candidate);
                         }
                         if(detected)debugJob(job,[&](DebugSnapshot& d){
                             if(d.result!=job.serial){
@@ -1071,11 +1085,9 @@ struct OcrLane::Impl {
                                     std::none_of(incoming.begin(),incoming.end(),[&](auto const& r){return equivalent(t,r);});
                             }),cropQueue.end());
                             for(auto& task:incoming){RECT r=task.bounds;
-                                if(shared->reason!=roots::surface::RegionTrigger::recovery&&
-                                   std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
-                                       RECT hit{};if(!IntersectRect(&hit,&r,&old))return false;
-                                       auto area=[](RECT a){return double(a.right-a.left)*(a.bottom-a.top);};
-                                       return area(hit)/(area(r)+area(old)-area(hit))>=.55;
+                                if(std::any_of(shared->known.begin(),shared->known.end(),[&](auto const& old){
+                                       return roots::surface::knownCoversProposal(pixelRect(old),pixelRect(r),
+                                           shared->pixels->width,shared->pixels->height);
                                    })){++skipped;continue;}
                                 auto waiting=std::find_if(cropQueue.begin(),cropQueue.end(),[&](auto const& t){return equivalent(t,task);});
                                 if(waiting!=cropQueue.end()){
@@ -1134,6 +1146,13 @@ struct OcrLane::Impl {
                 pending.reset();
             }
         }
+        // If part of a known title or line changes, discover the whole line.
+        // Hidden but recently verified bounds also supply context after a fade.
+        std::vector<PixelRect> knownBounds;
+        knownBounds.reserve(tracks.size());
+        for(auto const& t:tracks)if(now-t.lastVerified<=std::chrono::seconds(2))
+            knownBounds.push_back(pixelRect(t.row.bounds));
+        roots::surface::includeKnownText(job.tiles,knownBounds,dynamicPixels->width,dynamicPixels->height);
         auto plan=roots::surface::planDiscovery(job.tiles,dynamicPixels->width,dynamicPixels->height,job.full);
         job.full=plan.full;
         if(plan.boxes.empty())return;
@@ -1143,10 +1162,11 @@ struct OcrLane::Impl {
             detectorInputPixels+=uint64_t(input.image.width)*input.image.height;
             job.inputs.push_back(std::move(input));++detectorInputs;
         }
-        for(auto const& t:tracks)if(t.visible&&
-            (roots::surface::translationCandidate(t.row.text,t.row.confidence,true,t.row.detectorScore)||
-             (roots::surface::textEvidence(t.row.text).letters==0&&t.row.confidence>=80.f)))
+        for(auto const& t:tracks)if(t.visible&&job.reason!=roots::surface::RegionTrigger::recovery&&
+            regionRevisions.unchangedSince(pixelRect(t.row.bounds),dynamicPixels->width,dynamicPixels->height,t.recognizedRevision))
             job.known.push_back(t.row.bounds);
+        // Skip only a locally unchanged OCR reading; a matching smaller
+        // track never suppresses a wider detector proposal.
         const bool full=job.full;const auto reason=job.reason;
         {
             std::lock_guard lock(workerGate);
@@ -1186,7 +1206,8 @@ struct OcrLane::Impl {
         if(hit)return winRect(*hit);
         return {};
     }
-    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now,roots::surface::FrameChangeMap& lostTiles){
+    bool advanceTracks(bool fresh,bool sameFrame,TrackClock::time_point now,
+            roots::surface::FrameChangeMap const& dirty,roots::surface::FrameChangeMap& lostTiles){
         bool changed=false;
         if(fresh){
             ++framesTracked;
@@ -1203,7 +1224,9 @@ struct OcrLane::Impl {
             for(auto& t:tracks){
                 wasVisible.push_back(t.visible);t.visible=false;
                 auto r=pixelRect(t.row.bounds);
-                if(eligible(r)&&(sameFrame&&wasVisible.back()||
+                const bool locallyUnchanged=wasVisible.back()&&
+                    (sameFrame||!roots::surface::touchesDirty(dirty,r,p.width,p.height));
+                if(eligible(r)&&(locallyUnchanged||
                    roots::surface::shapeScore(t.pattern,p.data.data(),p.width,p.height,p.width,r)>=(t.row.detectorScore>=.65f?.80:.90))&&
                    std::none_of(claimed.begin(),claimed.end(),[&](auto const& used){
                        return RecognitionEngine::overlapFraction(used,t.row.bounds)>=0.75;
@@ -1231,7 +1254,9 @@ struct OcrLane::Impl {
             // If the source has not changed since OCR, its own bounds are
             // authoritative. For delayed discovery use approximate shape motion.
             std::optional<RECT> match;
-            if(result->hash==dynamicHash&&eligible(pixelRect(item.row.bounds)))match=item.row.bounds;
+            const bool localFresh=result->hash==dynamicHash||
+                regionRevisions.unchangedSince(pixelRect(item.row.bounds),dynamicPixels->width,dynamicPixels->height,result->hash);
+            if(localFresh&&eligible(pixelRect(item.row.bounds)))match=item.row.bounds;
             else{
                 auto const& p=*dynamicPixels;
                 if(item.row.detectorScore>=.65f&&eligible(pixelRect(item.row.bounds))&&
@@ -1251,6 +1276,7 @@ struct OcrLane::Impl {
                 return t.visible&&RecognitionEngine::overlapFraction(t.row.bounds,*match)>=0.75;
             });
             if(same!=tracks.end()&&(prior==tracks.end()||prior==same)){
+                if(result->serial<same->recognizedSerial)continue;
                 auto id=same->row.trackingId;
                 bool moved=!EqualRect(&same->row.bounds,&*match);
                 if(moved)++moves;
@@ -1259,23 +1285,31 @@ struct OcrLane::Impl {
                 item.row.detectorScore=std::max(same->row.detectorScore,item.row.detectorScore);
                 same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
                 same->visible=true;same->lastVerified=now;
+                same->recognizedRevision=localFresh?dynamicHash:result->hash;
+                same->recognizedSerial=result->serial;
                 auto const& p=*dynamicPixels;
                 same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
                 continue;
             }
             if(prior!=tracks.end()){
-                // Keep already verified text unless the new OCR reading has
-                // materially stronger evidence. A changed reading gets a new ID.
-                // Don't replace a usable Japanese line with an icon,
-                // numeric counter or a weaker contradictory OCR reading.
-                if(roots::surface::translationCandidate(prior->row.text,prior->row.confidence,true,prior->row.detectorScore)&&
-                   !roots::surface::translationCandidate(item.row.text,item.row.confidence,true,item.row.detectorScore))continue;
-                if(result->hash!=dynamicHash&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
+                // A late crop must never overwrite a more recent reading.
+                if(result->serial<prior->recognizedSerial)continue;
+                const bool priorUnchanged=regionRevisions.unchangedSince(pixelRect(prior->row.bounds),
+                    dynamicPixels->width,dynamicPixels->height,prior->recognizedRevision);
+                // Preserve the full unchanged title if a small rediscovery
+                // reads only a substring. Changed titles can be replaced,
+                // including by shorter new names, without the old confidence gate.
+                if(priorUnchanged&&prior->row.text.size()>item.row.text.size()&&
+                   prior->row.text.find(item.row.text)!=std::wstring::npos&&
+                   roots::surface::containsRegion(pixelRect(prior->row.bounds),pixelRect(*match)))continue;
+                if(priorUnchanged&&!localFresh&&(item.row.confidence<0||item.row.confidence<prior->row.confidence+12.f))continue;
                 if(same!=tracks.end()){
                     auto id=same->row.trackingId;
                     if(prior!=same)prior->visible=false;
                     same->row=std::move(item.row);same->row.trackingId=id;same->row.retained=false;
                     same->visible=true;same->lastVerified=now;
+                    same->recognizedRevision=localFresh?dynamicHash:result->hash;
+                    same->recognizedSerial=result->serial;
                     auto const& p=*dynamicPixels;
                     same->pattern=roots::surface::makePattern(p.data.data(),p.width,p.height,p.width,pixelRect(same->row.bounds));
                     changed=true;continue;
@@ -1284,7 +1318,8 @@ struct OcrLane::Impl {
             }
             if(tracks.size()>=512)continue;
             item.row.trackingId=++nextTrack;item.row.retained=false;
-            tracks.push_back({std::move(item.row),item.pattern,now,true});++admittedRows;changed=true;
+            tracks.push_back({std::move(item.row),item.pattern,now,true,
+                localFresh?dynamicHash:result->hash,result->serial});++admittedRows;changed=true;
         }
         }
         return changed;
@@ -1529,7 +1564,8 @@ struct OcrLane::Impl {
         }
         auto now=TrackClock::now();
         roots::surface::FrameChangeMap lostTiles;
-        const bool changed=advanceTracks(fresh,sameFrame,now,lostTiles);
+        regionRevisions.update(dirtyForDiscovery,dynamicHash);
+        const bool changed=advanceTracks(fresh,sameFrame,now,dirtyForDiscovery,lostTiles);
         scheduleDiscovery(hwnd,now,dirtyForDiscovery,lostTiles);
         if(fresh||changed||reprojected||!havePresentation){
             for(auto const& t:tracks)if(t.visible)output.push_back(t.row);
@@ -1678,7 +1714,7 @@ struct OcrLane::Impl {
         return true;
     }
 };
-OcrLane::OcrLane(bool dynamic,bool debug,void(*wakeOwner)()):impl(std::make_unique<Impl>(dynamic,debug,wakeOwner)){}
+OcrLane::OcrLane(bool dynamic,bool debug,void(*wakeOwner)(),void(*wakeResults)()):impl(std::make_unique<Impl>(dynamic,debug,wakeOwner,wakeResults)){}
 OcrLane::~OcrLane(){reset();}
 void OcrLane::reset()noexcept{impl->reset();}
 const char* OcrLane::status()const noexcept{return impl->state;}

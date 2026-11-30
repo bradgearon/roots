@@ -40,16 +40,26 @@ public sealed class FastTextLanguageDetectionService : ILanguageDetectionService
         return Task.Run(() => Detect(text, cancellationToken), cancellationToken);
     }
 
-    private LanguageDetectionResult Detect(string text, CancellationToken token)
+    // Surface already runs a dedicated background classification worker.
+    // Avoid scheduling another Task per label and apply FastText confidence
+    // and margin directly, without a minimum character/letter count.
+    public LanguageDetectionResult DetectSurface(string text, CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 12000)
+            throw new ArgumentException("Text must contain 1 to 12000 characters.", nameof(text));
+        return Detect(text, token, surface: true);
+    }
+
+    private LanguageDetectionResult Detect(string text, CancellationToken token, bool surface = false)
     {
         var timer = Stopwatch.StartNew();
         token.ThrowIfCancellationRequested();
-        string clean = Whitespace.Replace(Noise.Replace(text, " "), " ").Trim();
-        int letters = clean.Count(char.IsLetter);
+        string clean = Whitespace.Replace(surface ? text : Noise.Replace(text, " "), " ").Trim();
+        int letters = surface ? 0 : clean.Count(char.IsLetter);
         LanguageDetectionResult Unknown() => new("und", 0, false, ModelName, timer.ElapsedMilliseconds);
         // Even one or two characters can form a complete UI label. Score
         // them normally; keep the separate reliability/margin policy below.
-        if (letters == 0) return Unknown();
+        if (!surface && letters == 0) return Unknown();
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
@@ -68,7 +78,7 @@ public sealed class FastTextLanguageDetectionService : ILanguageDetectionService
             string language = candidates[0].Label.Replace("__label__", "").ToLowerInvariant();
             double confidence = candidates[0].Probability;
             double margin = confidence - (candidates.Length > 1 ? candidates[1].Probability : 0);
-            bool reliable = letters >= 6 && confidence >= 0.70 && margin >= 0.15;
+            bool reliable = (surface || letters >= 6) && confidence >= 0.70 && margin >= 0.15;
             return new(language, confidence, reliable, ModelName, timer.ElapsedMilliseconds);
         }
     }

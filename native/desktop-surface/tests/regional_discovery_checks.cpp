@@ -21,8 +21,8 @@ int main(){
     activity.observe(b,empty,152);
     auto independent=activity.take(152);
     check(independent.tiles.changed(27,12)&&!independent.tiles.changed(2,3),"independent cooldown");
-    check(activity.take(299).tiles.empty(),"cooldown not bypassed");
-    check(activity.take(300).tiles.changed(2,3),"queued dirt survives cooldown");
+    check(activity.take(224).tiles.empty(),"cooldown not bypassed");
+    check(activity.take(225).tiles.changed(2,3),"queued dirt survives cooldown");
     activity.observe(empty,b,302);
     check(activity.take(302).reason==RegionTrigger::trackLoss,"track loss urgent and localized");
 
@@ -32,14 +32,38 @@ int main(){
     for(int i=0;i<7;++i)mergeDiscoveryTiles(moving,tile(i,16));
     auto both=moving;mergeDiscoveryTiles(both,tile(20,2));
     motion.observe(both,empty,150);
-    motion.observe(moving,empty,180);
-    check(motion.take(194).tiles.empty(),"settle delay");
-    auto settled=motion.take(195);
+    motion.observe(moving,empty,170);
+    check(motion.take(174).tiles.empty(),"settle delay");
+    auto settled=motion.take(175);
     check(settled.tiles.changed(20,2)&&discoveryTileCount(settled.tiles)==1,"animation cannot starve stable region");
-    for(uint64_t t=200;t<=370;t+=10)motion.observe(moving,empty,t);
-    auto deadline=motion.take(370);
+    for(uint64_t t=180;t<=270;t+=10)motion.observe(moving,empty,t);
+    auto deadline=motion.take(270);
     check(deadline.reason==RegionTrigger::deadline&&discoveryTileCount(deadline.tiles)==7,"motion deadline");
     check(motion.take(4000).reason==RegionTrigger::recovery,"full periodic recovery");
+
+    RegionActivity recovery;
+    recovery.take(0);
+    recovery.observe(a,empty,4000);
+    auto popup=recovery.take(4000);
+    check(!popup.full&&popup.reason==RegionTrigger::localized,"ready popup precedes recovery");
+    check(recovery.take(4001).reason==RegionTrigger::recovery,"deferred recovery still runs");
+    RegionRevisions revisions;
+    revisions.update(allDiscoveryTiles(),1);
+    revisions.update(a,2);
+    check(!revisions.unchangedSince({120,180,180,240},1920,1080,1),"changed title is not fresh");
+    check(revisions.unchangedSince({1620,720,1680,780},1920,1080,1),"unrelated animation does not invalidate OCR");
+    check(revisions.unchangedSince({120,180,180,240},1920,1080,2),"new OCR revision accepted");
+    auto titleDirty=tile(29,1);
+    const PixelRect title{1300,60,1850,110};
+    includeKnownText(titleDirty,{title},1920,1080);
+    auto titlePlan=planDiscovery(titleDirty,1920,1080);
+    check(std::any_of(titlePlan.boxes.begin(),titlePlan.boxes.end(),[&](auto r){return containsRegion(r,title);}),"dirty title part discovers whole title");
+    check(!knownCoversProposal({1700,60,1850,110},title,1920,1080),"partial title must not skip wider proposal");
+    check(knownCoversProposal(title,{1304,62,1848,109},1920,1080),"unchanged complete title can skip");
+    auto clipped=extendClippedText({1652,60,1850,100},{1650,0,1920,180},1920,1080);
+    check(clipped.left<1650&&clipped.right==1850,"extend artificial left edge");
+    auto physical=extendClippedText({1,60,190,100},{0,0,400,180},1920,1080);
+    check(physical.left==1,"do not extend a physical edge");
 
     auto unionMap=a;mergeDiscoveryTiles(unionMap,b);
     auto plan=planDiscovery(unionMap,1920,1080);

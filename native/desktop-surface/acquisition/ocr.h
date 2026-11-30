@@ -22,7 +22,7 @@ struct SurfaceText {
 };
 class OcrLane {
 public:
-    explicit OcrLane(bool dynamic=false,bool debug=false,void(*wakeOwner)()=nullptr);
+    explicit OcrLane(bool dynamic=false,bool debug=false,void(*wakeOwner)()=nullptr,void(*wakeResults)()=nullptr);
     ~OcrLane();
     OcrLane(const OcrLane&) = delete;
     OcrLane& operator=(const OcrLane&) = delete;
