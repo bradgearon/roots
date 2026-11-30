@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using NAudio.Wave;
+using NAudio.CoreAudioApi;
 using Wds.Roots.Api.Surface;
 using Wds.SixStars.Api.Forge.Contracts;
 using Wds.SixStars.Api.Voice;
@@ -108,56 +109,109 @@ internal sealed class ForgeVoiceRenderer(IStreamingVoiceGenerator generator,Voic
     }
 }
 
-// One output for the entire session. A fast producer waits for the device
-// callback to consume audio rather than opening a player for every PCM packet.
+// One output for the entire session, created only when translated PCM is
+// ready. No device churn between phrases; the reader emits silence when idle.
 internal sealed class InterpretationOutput : IWaveProvider,IDisposable
 {
     private readonly SmartSurfaceAudioReader reader=new();
     private readonly AutoResetEvent consumed=new(false);
-    private readonly DirectSoundOut device=new(100);
+    private readonly object deviceGate=new();
+    private IWavePlayer? device;
+    private SpeechRuntimeException? failure;
     private readonly CancellationTokenSource stop;
     private readonly ulong epoch;
+    private readonly string backend;
+    private int disabled,firstRead;
     public WaveFormat WaveFormat {get;}=new(SurfaceWire.AudioRate,16,2);
     public long Underflows=>reader.Underflows;
     public int QueuedFrames=>reader.BufferedSpeechFrames;
     public int StartupFrames=>reader.StartupFrames;
-    private int disabled;
+    public SpeechRuntimeException? Failure=>Volatile.Read(ref failure);
+    public string Backend=>backend;
     public InterpretationOutput(ulong epoch,CancellationTokenSource stop){
         this.epoch=epoch;this.stop=stop;
+        backend=SpeechSetup.OutputBackend(Environment.GetEnvironmentVariable("ROOTS_SPEECH_OUTPUT"));
         reader.Begin(epoch);
         if(!reader.Accept(new(SurfaceWire.Reset,epoch,0,0,0,0,0,[]),Environment.TickCount64))
             throw new InvalidOperationException();
-        device.PlaybackStopped+=OnStopped;
-        try{device.Init(this);device.Play();}catch{device.Dispose();consumed.Dispose();throw;}
+    }
+    private SpeechRuntimeException DeviceError(string stage,Exception? ex){
+        string detail=ex==null?"unexpected stop":
+            ex.GetType().Name+" (HRESULT 0x"+ex.HResult.ToString("X8",System.Globalization.CultureInfo.InvariantCulture)+")";
+        return new SpeechRuntimeException(backend+" output "+stage+": "+detail,ex);
     }
     private void OnStopped(object? sender,StoppedEventArgs e){
-        if(!stop.IsCancellationRequested)stop.Cancel();
+        // Do not call Stop/Dispose from the driver's callback thread.
+        if(Volatile.Read(ref disabled)!=0||!ReferenceEquals(sender,Volatile.Read(ref device)))return;
+        var error=DeviceError("stopped",e.Exception);
+        if(Interlocked.CompareExchange(ref failure,error,null)==null){
+            Console.Error.WriteLine("Speech playback device: "+error.Message);
+            try{stop.Cancel();}catch(ObjectDisposedException){}
+            consumed.Set();
+        }
+    }
+    private void EnsureStarted(){
+        lock(deviceGate){
+            if(Failure is { } error)throw error;
+            if(Volatile.Read(ref disabled)!=0)throw new SpeechRuntimeException("Speech output disabled.");
+            if(device!=null)return;
+            try{
+                // Same backend choices as the Six Stars desktop PCM player.
+                // Shared WASAPI avoids DirectSound's legacy cooperative-level/
+                // notification thread initialization in headless console hosts.
+                IWavePlayer output=backend=="directsound"?new DirectSoundOut(260):
+                    new WasapiOut(AudioClientShareMode.Shared,true,100);
+                Volatile.Write(ref device,output);
+                output.PlaybackStopped+=OnStopped;
+                output.Init(this);
+                output.Play();
+                Console.WriteLine("Roots speech: "+backend+" output start requested; adaptive PCM reservoir ready.");
+            }catch(Exception ex){
+                var error=DeviceError("initialization failed",ex);
+                Interlocked.CompareExchange(ref failure,error,null);
+                throw error;
+            }
+        }
     }
     public int Read(byte[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
     public int Read(Span<byte> buffer){
         int aligned=buffer.Length-buffer.Length%4;
         reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer[..aligned]));
         buffer[aligned..].Clear();
+        if(aligned>0&&Interlocked.Exchange(ref firstRead,1)==0)
+            Console.WriteLine("Roots speech: "+backend+" output PCM callback active.");
         consumed.Set();
         return buffer.Length;
     }
     public void Submit(SurfaceAudioPacket p,CancellationToken ct){
+        if(Failure is { } error)throw error;
         if(p.Epoch!=epoch||Volatile.Read(ref disabled)!=0)throw new InvalidDataException("Wrong output epoch or output disabled.");
         while(reader.BufferedSpeechFrames>SurfaceWire.AudioRate*3){
             int which=WaitHandle.WaitAny([consumed,ct.WaitHandle],1000);
+            if(Failure is { } failed)throw failed;
             ct.ThrowIfCancellationRequested();
-            if(which==WaitHandle.WaitTimeout)throw new IOException("Audio output is no longer draining.");
+            if(which==WaitHandle.WaitTimeout)throw new SpeechRuntimeException(backend+" output is no longer draining PCM.");
         }
         ct.ThrowIfCancellationRequested();
-        if(!reader.Accept(p,Environment.TickCount64))throw new IOException("Speech output order or capacity exceeded.");
+        if(!reader.Accept(p,Environment.TickCount64))throw new SpeechRuntimeException("Speech output order or capacity exceeded.");
+        // Wait for the adaptive reservoir, or a short completed phrase. This
+        // also prevents idle device failures before any audio has been queued.
+        if(SpeechSetup.ShouldStartPlayback(reader.BufferedSpeechFrames,reader.StartupFrames,p.Kind==SurfaceWire.End))
+            EnsureStarted();
     }
     public void Disable(){
         if(Interlocked.Exchange(ref disabled,1)!=0)return;
         reader.Disconnect();
-        device.PlaybackStopped-=OnStopped;
-        try{device.Stop();}catch{}
+        lock(deviceGate){
+            var output=Interlocked.Exchange(ref device,null);
+            if(output!=null){
+                output.PlaybackStopped-=OnStopped;
+                try{output.Stop();}catch{}
+                try{output.Dispose();}catch{}
+            }
+        }
     }
     public void Dispose(){
-        Disable();device.Dispose();consumed.Dispose();
+        Disable();consumed.Dispose();
     }
 }
