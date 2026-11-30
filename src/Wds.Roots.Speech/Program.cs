@@ -60,44 +60,17 @@ namespace Wds.Roots.Speech
             string root=Path.GetFullPath(Environment.CurrentDirectory);
             string six=Environment.GetEnvironmentVariable("SIX_STARS_ROOT")??"";
             if(!Path.IsPathFullyQualified(six)||!Directory.Exists(six))throw new ArgumentException("Set SIX_STARS_ROOT.");
-            string asr=Loopback(Get("--asr")??"http://127.0.0.1:8000/inference");
-            string tts=Loopback(Get("--tts")??"http://127.0.0.1:8101");
+            string asr=SpeechEndpoint.Loopback(Get("--asr")??"http://127.0.0.1:8000/inference");
+            string tts=SpeechEndpoint.Loopback(Get("--tts")??"http://127.0.0.1:8101");
             var preset=interpret?VoicePreset.Load(six,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
             return new(pid,target,interpret,record,flags.Contains("--raw"),root,six,asr,tts,preset);
         }
-        internal static string Loopback(string value){
-            if(!Uri.TryCreate(value,UriKind.Absolute,out var uri)||uri.Scheme!="http"||
-                uri.Host!="127.0.0.1"||uri.UserInfo.Length!=0||uri.Query.Length!=0||uri.Fragment.Length!=0)
-                throw new ArgumentException("Only explicit numeric loopback HTTP services are accepted.");
-            return uri.AbsoluteUri.TrimEnd('/');
-        }
+
     }
 
     internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
     internal sealed record TranscriptJob(ulong Number,DateTimeOffset Start,DateTimeOffset End,string Text);
     internal sealed record VoiceJob(TranscriptJob Source,string Text);
-
-    internal static class SpeechPcm
-    {
-        public static byte[] Mono(byte[] stereo){
-            if(stereo.Length==0||stereo.Length%4!=0)throw new InvalidDataException("Incomplete stereo frame.");
-            byte[] mono=new byte[stereo.Length/2];
-            for(int i=0;i<mono.Length/2;i++){
-                int l=BinaryPrimitives.ReadInt16LittleEndian(stereo.AsSpan(i*4));
-                int r=BinaryPrimitives.ReadInt16LittleEndian(stereo.AsSpan(i*4+2));
-                BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan(i*2),(short)((l+r)/2));
-            }
-            return mono;
-        }
-        public static (uint Frames,ulong Qpc) Header(ReadOnlySpan<byte> h){
-            if(h.Length!=16)throw new InvalidDataException("Incomplete capture header.");
-            uint count=BinaryPrimitives.ReadUInt32LittleEndian(h);
-            ulong qpc=BinaryPrimitives.ReadUInt64LittleEndian(h[8..]);
-            if(count is 0 or >SurfaceWire.MaxAudioFrames||BinaryPrimitives.ReadUInt32LittleEndian(h[4..])!=0||qpc==0)
-                throw new InvalidDataException("Invalid capture frame.");
-            return(count,qpc);
-        }
-    }
 
     internal sealed class SpeechRun : IDisposable
     {
@@ -112,11 +85,12 @@ namespace Wds.Roots.Speech
         private readonly ulong epoch=1;
         private readonly ExperienceCaptureControl control;
         private string policyEpoch="";
-        private long completed,spoken,dropped;
+        private long completed,spoken,dropped,translationDropped;
         private string processName="";
         private NativeTree? tree;
         private Process? native;
         private DateTimeOffset sourceStart;
+        private long lastCaptureUtcMs;
         private CancellationToken Token=>stop.Token;
         public SpeechRun(SpeechOptions options){
             this.options=options;
@@ -184,6 +158,10 @@ namespace Wds.Roots.Speech
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
+            }catch(Exception ex) when(!Token.IsCancellationRequested){
+                RecordGap(ex is OperationCanceledException?"provider_deadline":"capture_or_provider_failure");
+                if(ex is OperationCanceledException)throw new IOException("Local speech provider deadline exceeded.",ex);
+                throw;
             }finally{
                 stop.Cancel();
                 children.Dispose(); // stop native capture and owned separator even if an inference call stalls
@@ -192,7 +170,7 @@ namespace Wds.Roots.Speech
                 try{await drain;}catch{}
                 if(native.HasExited&&native.ExitCode!=0&&completed==0)
                     Console.Error.WriteLine("Native capture exit code: "+native.ExitCode);
-                Console.WriteLine($"Roots speech stopped. Transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; output refills {output?.Underflows??0}.");
+                Console.WriteLine($"Roots speech stopped. Transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output refills {output?.Underflows??0}.");
             }
         }
 
@@ -222,12 +200,28 @@ namespace Wds.Roots.Speech
                 var packet=new CaptureFrame(offset,frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),pcm);
                 if(!capture.Writer.TryWrite(packet))throw new IOException("Capture backlog exceeded; stopping without spooling PCM.");
                 offset+=frames;
+                Interlocked.Exchange(ref lastCaptureUtcMs,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate).ToUnixTimeMilliseconds());
             }
+        }
+        private void RecordGap(string reason){
+            if(tree==null)return;
+            long ms=Interlocked.Read(ref lastCaptureUtcMs);
+            if(ms<=0)return;
+            string id=$"local:experience:speech:{run}:coverage-gap";
+            try{
+                control.TryCommit(policyEpoch,()=>tree.Observe([
+                    new Observation("record.experience.body",id,"Speech coverage interrupted.","en",ms),
+                    new Observation("record.experience.kind",id,"speech.gap","",ms),
+                    new Observation("record.experience.process",id,processName,"",ms),
+                    new Observation("record.experience.parent",id,$"local:experience:speech:{run}","",ms),
+                    new Observation("record.experience.evidence",id,JsonSerializer.Serialize(new{version=1,reason,lastAcceptedCaptureUtcMs=ms}),"",ms)
+                ]));
+            }catch(Exception){Console.Error.WriteLine("Speech coverage gap could not be committed.");}
         }
         private async Task WatchAsync(){
             using var tick=new PeriodicTimer(TimeSpan.FromMilliseconds(200));
             while(await tick.WaitForNextTickAsync(Token)){
-                if(native?.HasExited==true)return;
+                if(native?.HasExited==true){if(native.ExitCode!=0)throw new IOException("Native capture stopped unexpectedly.");return;}
                 if(options.Record){
                     var current=control.Read();
                     if(!current.Enabled||current.Epoch!=policyEpoch)return;
@@ -256,8 +250,11 @@ namespace Wds.Roots.Speech
                 if(text.Length==0)return;
                 if(text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>SurfaceWire.MaxText)
                     throw new InvalidDataException("Invalid transcript length.");
-                if(!transcripts.Writer.TryWrite(new(++next,begin,end,text)))
-                    throw new IOException("Transcript backlog exceeded.");
+                var job=new TranscriptJob(++next,begin,end,text);
+                // Persist recognized source independently of translation or TTS
+                // queue pressure. FastText language evidence is attached later.
+                CommitOriginal(job,"und");Interlocked.Increment(ref completed);
+                if(!transcripts.Writer.TryWrite(job))Interlocked.Increment(ref translationDropped);
             };
             await pipeline.StartListeningAsync(Token);
             async Task Feed(byte[] mono,uint offset,uint count){
@@ -303,7 +300,7 @@ namespace Wds.Roots.Speech
                     var d=await detector.DetectAsync(j.Text,Token);
                     if(d.Reliable&&d.Language!="und"&&SurfaceWire.LanguageValid(d.Language))source=d.Language;
                 }catch(OperationCanceledException){throw;}catch(Exception){Console.Error.WriteLine("Speech language detection unavailable; use automatic source selection.");}
-                CommitOriginal(j,source??"und");Interlocked.Increment(ref completed);
+                if(source!=null)Commit(j,"language",source,"");
                 if(source==options.Target||!j.Text.Any(char.IsLetter))continue;
                 string translated;
                 try{
@@ -312,6 +309,7 @@ namespace Wds.Roots.Speech
                     var result=await translation.RequestAsync(new SurfaceTextPacket(SurfaceWire.Observe,1,0,0,1,1,64,0,0,options.Target,j.Text),source,deadline.Token);
                     if(result.Kind!=SurfaceWire.Translated)continue;
                     translated=result.Text;
+                    if(string.IsNullOrWhiteSpace(translated)||translated.Contains('\0'))continue;
                 }catch(OperationCanceledException) when(Token.IsCancellationRequested){throw;}
                 catch(Exception){Console.Error.WriteLine("Speech translation unavailable for one segment; original transcript retained.");continue;}
                 Commit(j,"translation",translated,options.Target);

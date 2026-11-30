@@ -83,3 +83,5 @@ Check(output[400*2]==800&&output[400*2+1]==600,"Interpretation drains without so
 reader.Disconnect();reader.ReadInterpretation(output);
 Check(output.All(x=>x==0),"Failed interpretation must be silent");
 Console.WriteLine("Independent continuous interpretation checks passed.");
+
+Wds.Roots.Speech.SpeechChecks.Run();

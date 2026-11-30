@@ -18,8 +18,8 @@ internal static class SpeechChecks
         var next=pcm.Convert([0,4]);
         Check(first.Length==8&&next.Length==8&&BinaryPrimitives.ReadInt16LittleEndian(next)==512&&
             BinaryPrimitives.ReadInt16LittleEndian(next.AsSpan(4))==1024,"Continuous interpolation across windows");
-        try{SpeechOptions.Loopback("https://example.com");throw new Exception("Nonlocal endpoint accepted");}catch(ArgumentException){}
-        Check(SpeechOptions.Loopback("http://127.0.0.1:8101")=="http://127.0.0.1:8101","Local endpoint");
+        try{SpeechEndpoint.Loopback("https://example.com");throw new Exception("Nonlocal endpoint accepted");}catch(ArgumentException){}
+        Check(SpeechEndpoint.Loopback("http://127.0.0.1:8101")=="http://127.0.0.1:8101","Local endpoint");
         Console.WriteLine("Speech framing, PCM and local service boundary checks passed.");
     }
 }

@@ -101,27 +101,6 @@ internal sealed class ForgeVoiceRenderer(IStreamingVoiceGenerator generator,Voic
     }
 }
 
-internal sealed class Pcm24ToStereo48
-{
-    private short previous;
-    private bool started;
-    public byte[] Convert(ReadOnlySpan<byte> mono){
-        if(mono.Length%2!=0)throw new InvalidDataException("Incomplete PCM sample.");
-        byte[] result=new byte[checked(mono.Length*4)];
-        for(int i=0;i<mono.Length/2;i++){
-            short s=BinaryPrimitives.ReadInt16LittleEndian(mono[(i*2)..]);
-            if(!started){previous=s;started=true;}
-            short middle=(short)(((int)previous+s)/2);
-            BinaryPrimitives.WriteInt16LittleEndian(result.AsSpan(i*8),middle);
-            BinaryPrimitives.WriteInt16LittleEndian(result.AsSpan(i*8+2),middle);
-            BinaryPrimitives.WriteInt16LittleEndian(result.AsSpan(i*8+4),s);
-            BinaryPrimitives.WriteInt16LittleEndian(result.AsSpan(i*8+6),s);
-            previous=s;
-        }
-        return result;
-    }
-}
-
 // One output for the entire session. A fast producer waits for the device
 // callback to consume audio rather than opening a player for every PCM packet.
 internal sealed class InterpretationOutput : IWaveProvider,IDisposable
