@@ -89,6 +89,72 @@ internal sealed class AudioFrameQueue(int seconds,string label){
 
 // Metadata only: match a phrase to the interval actually analyzed by
 // the optional speaker worker. Unknown or conflicting voices use the preset.
+// Profile metadata is local and scoped to an authorized application or this
+// session. The randomly assigned ID never changes with the acoustic samples.
+// Retain the original anchor and at most three independently confirmed examples.
+internal sealed record SpeakerProfile(string Id,float[] Vector)
+{
+    public List<float[]> Examples {get;init;}=[];
+    public DateTimeOffset? FirstSeenUtc {get;set;}
+    public DateTimeOffset? LastSeenUtc {get;set;}
+    // Metadata only. A stored ID does not authorize a local file or bypass
+    // the authenticated Forge registry lookup.
+    public string? ForgeVoiceId {get;set;}
+}
+internal sealed record SpeakerDecision(string? Id,bool Create,bool Learn,bool Collect,int NovelChecks,string Reason);
+internal static class SpeakerProfileIndex
+{
+    internal const int MaxExamples=3;
+    internal static bool Valid(float[]? v)=>v!=null&&v.Length is >0 and <=4096&&
+        v.All(float.IsFinite)&&Math.Abs(v.Sum(x=>(double)x*x)-1)<.03;
+    internal static double Similarity(float[] a,float[] b){
+        if(a.Length!=b.Length)return -1;
+        double n=0;for(int i=0;i<a.Length;i++)n+=(double)a[i]*b[i];return n;
+    }
+    internal static double Score(SpeakerProfile profile,float[] v){
+        double best=Similarity(profile.Vector,v);
+        foreach(var example in profile.Examples)best=Math.Max(best,Similarity(example,v));
+        return best;
+    }
+    // Greedy playback continuity, conservative enrollment and profile updates.
+    // A weak refresh is not evidence that an established speaker disappeared.
+    internal static SpeakerDecision Decide(float[] v,IEnumerable<SpeakerProfile> profiles,string? current,int novelChecks){
+        var ranked=profiles.Select(x=>(x.Id,Score:Score(x,v))).OrderByDescending(x=>x.Score).ToArray();
+        if(ranked.Length==0)return new(null,true,false,true,0,"first speaker");
+        var best=ranked[0];
+        double margin=ranked.Length==1?2:best.Score-ranked[1].Score;
+        bool strong=best.Score>=.72&&margin>=.08;
+        bool returning=best.Score>=.50&&margin>=.035;
+        if(current!=null){
+            double prior=ranked.FirstOrDefault(x=>x.Id==current).Score;
+            if(best.Id!=current&&best.Score>=.60&&best.Score-prior>=.10&&margin>=.035)
+                return new(best.Id,false,strong,strong,0,"confirmed competing profile");
+            if(best.Score<.40){
+                if(novelChecks>=1)return new(null,true,false,true,0,"repeated novel profile");
+                return new(current,false,false,false,novelChecks+1,"retained known speaker; checking novel result");
+            }
+            bool confirmed=best.Id==current&&strong;
+            return new(current,false,confirmed,confirmed,0,
+                confirmed?"confirmed cached profile":"retained known speaker through weak check");
+        }
+        if(returning)return new(best.Id,false,strong,strong,0,strong?"confirmed returning profile":"best returning profile");
+        if(best.Score<.40)return new(null,true,false,true,0,"new distinct profile");
+        return new(null,false,false,false,0,"unresolved profile");
+    }
+    internal static void Learn(SpeakerProfile profile,float[] vector){
+        if(Score(profile,vector)>=.98)return;
+        if(profile.Examples.Count>=MaxExamples){
+            Array.Clear(profile.Examples[0]);profile.Examples.RemoveAt(0);
+        }
+        profile.Examples.Add((float[])vector.Clone());
+    }
+    internal static void Observe(SpeakerProfile profile,DateTimeOffset when){
+        when=when.ToUniversalTime();
+        if(profile.FirstSeenUtc==null||when<profile.FirstSeenUtc.Value)profile.FirstSeenUtc=when;
+        if(profile.LastSeenUtc==null||when>profile.LastSeenUtc.Value)profile.LastSeenUtc=when;
+    }
+}
+
 internal sealed record SpeakerSlice(long First,long End,string? Track);
 internal sealed record SpeakerMatch(string? Track,string Reason,long KnownFrames,long UncertainFrames);
 
@@ -147,9 +213,9 @@ internal sealed class SpeakerTimeline
         long duration=end-first;
         // ASR includes pre-roll and trailing silence; absence of a speech
         // label is not a conflicting speaker. Require meaningful coverage
-        // and a majority of labeled audio, not 65% of the entire VAD window.
-        if(candidate.Value<Math.Min(Rate/4,duration/2)||candidate.Value<duration*.40||
-            uncertain>candidate.Value*.60)
+        // and usable evidence, rather than requiring most of the padded VAD window.
+        if(candidate.Value<Math.Min(Rate*12/100,duration/4)||candidate.Value<duration*.20||
+            uncertain>candidate.Value*1.25)
             return new(null,"insufficient or ambiguous speaker coverage",candidate.Value,uncertain);
         return new(candidate.Key,"matched",candidate.Value,uncertain);
     }
