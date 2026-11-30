@@ -2,7 +2,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -43,27 +42,9 @@ catch(Exception ex){
 
 namespace Wds.Roots.Speech
 {
-    internal sealed class SpeechSetupException(string message):Exception(message){}
-    internal static class SpeechSetup
-    {
-        internal static string RequireFile(string path,string label,string remedy){
-            if(!Path.IsPathFullyQualified(path)||!File.Exists(path))
-                throw new SpeechSetupException(label+" is missing: "+(string.IsNullOrWhiteSpace(path)?"(not configured)":path)+". "+remedy);
-            return path;
-        }
-        internal static string EnvironmentFile(string name)=>RequireFile(Environment.GetEnvironmentVariable(name)??"",name,
-            "Set "+name+" to the existing local file; no model is downloaded automatically.");
-    }
     internal sealed record SpeechOptions(int? Pid,string Target,bool Interpret,bool Record,bool Raw,
         string Root,string Asr,string Tts,VoicePreset? Voice,bool Discover,bool RememberFictional)
     {
-        internal static (int? Pid,bool Record) CaptureScope(string? requestedPid,bool all,bool record,bool noRecord){
-            if(record&&noRecord)throw new ArgumentException("Conflicting recording switches.");
-            if(requestedPid==null)return (null,record);
-            if(all||!int.TryParse(requestedPid,out int pid)||pid<=0||pid==Environment.ProcessId)
-                throw new ArgumentException("Invalid or conflicting source scope.");
-            return (pid,!noRecord); // preserve legacy opt-in process recording behavior
-        }
         public static SpeechOptions Parse(string[] args){
             var flags=new HashSet<string>(StringComparer.Ordinal);
             var values=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -76,7 +57,7 @@ namespace Wds.Roots.Speech
                 }else throw new ArgumentException("Unsupported option (replacement is not enabled).");
             }
             string? Get(string k)=>values.GetValueOrDefault(k);
-            var (pid,record)=CaptureScope(Get("--pid"),flags.Contains("--all-audio"),flags.Contains("--record"),flags.Contains("--no-record"));
+            var (pid,record)=SpeechSetup.CaptureScope(Get("--pid"),flags.Contains("--all-audio"),flags.Contains("--record"),flags.Contains("--no-record"));
             if(pid==null&&flags.Contains("--remember-fictional-voices"))
                 throw new ArgumentException("Durable fictional voice enrollment requires an explicitly selected application.");
             string target=Get("--target")??"en";
@@ -97,29 +78,6 @@ namespace Wds.Roots.Speech
 
     }
 
-    internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
-    internal sealed class SpeechRuntimeException(string message,Exception? inner=null):IOException(message,inner){}
-
-    // Limit actual queued PCM duration, not the size of individual WASAPI packets.
-    internal sealed class AudioFrameQueue(int seconds,string label){
-        private readonly Channel<CaptureFrame> queue=Channel.CreateBounded<CaptureFrame>(new BoundedChannelOptions(seconds*200){
-            SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
-        private long frames;
-        public long BufferedFrames=>Interlocked.Read(ref frames);
-        public void Add(CaptureFrame frame){
-            long pending=Interlocked.Add(ref frames,frame.Frames);
-            if(pending>seconds*(long)SurfaceWire.AudioRate||!queue.Writer.TryWrite(frame)){
-                Interlocked.Add(ref frames,-(long)frame.Frames);
-                throw new SpeechRuntimeException(label+" backlog exceeded ("+seconds+" seconds of PCM); inference is not keeping up.");
-            }
-        }
-        public async IAsyncEnumerable<CaptureFrame> ReadAllAsync([EnumeratorCancellation] CancellationToken ct){
-            await foreach(var frame in queue.Reader.ReadAllAsync(ct)){
-                Interlocked.Add(ref frames,-(long)frame.Frames);yield return frame;
-            }
-        }
-        public void Complete()=>queue.Writer.TryComplete();
-    }
     internal sealed record TranscriptJob(ulong Number,DateTimeOffset Start,DateTimeOffset End,string Text,string? TrackId=null);
     internal sealed record VoiceJob(TranscriptJob Source,string Text);
 
@@ -218,8 +176,8 @@ namespace Wds.Roots.Speech
             if(target==null)start.ArgumentList.Add("--exclude-tree");
             native=Process.Start(start)??throw new IOException("Audio helper failed to start.");
             try{children.Attach(native);}catch{try{native.Kill(entireProcessTree:true);}catch{}throw;}
-            // stderr has only bounded numeric diagnostic codes; never forward content.
-            var drain=native.StandardError.ReadToEndAsync(Token);
+            // Only known numeric WASAPI diagnostic lines are forwarded.
+            var drain=DrainCaptureDiagnosticsAsync(native.StandardError);
             Console.WriteLine(target==null?
                 "Roots speech: system playback mix, excluding Roots output. Switch applications freely. Original audio is unchanged.":
                 "Roots speech: focus the explicitly chosen application within 15 seconds. Capture stops when focus is lost. Original audio is unchanged.");
@@ -249,13 +207,22 @@ namespace Wds.Roots.Speech
                 children.Dispose(); // stop native capture and owned separator even if an inference call stalls
                 capture.Complete();isolated.Complete();transcripts.Writer.TryComplete();voices.Writer.TryComplete();
                 try{await Task.WhenAll(tasks);}catch{}
-                try{await drain;}catch{}
+                try{await drain.WaitAsync(TimeSpan.FromSeconds(1));}catch{}
                 if(native.HasExited&&native.ExitCode is >=2 and <=11)
                     Console.Error.WriteLine("Native capture exit code: "+native.ExitCode+" ("+CaptureExitReason(native.ExitCode)+").");
                 Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output refills {output?.Underflows??0}.");
             }
         }
 
+        private static async Task DrainCaptureDiagnosticsAsync(StreamReader stream){
+            try{
+                while(await stream.ReadLineAsync() is string line){
+                    if(line.Length<=100&&System.Text.RegularExpressions.Regex.IsMatch(line,
+                       @"\AWASAPI (GetNextPacketSize|GetBuffer|ReleaseBuffer) HRESULT 0x[0-9A-Fa-f]{8}\z"))
+                        Console.Error.WriteLine(line);
+                }
+            }catch(IOException){}catch(ObjectDisposedException){}
+        }
         private async Task Stage(string name,Func<Task> work){
             try{await work();}
             catch(OperationCanceledException) when(Token.IsCancellationRequested){throw;}
@@ -266,6 +233,7 @@ namespace Wds.Roots.Speech
                     OperationCanceledException=>"worker deadline or audio device cancellation",
                     _=>ex.GetType().Name+" (HRESULT 0x"+ex.HResult.ToString("X8",CultureInfo.InvariantCulture)+")"
                 };
+                Console.Error.WriteLine("Speech worker failed: "+name+": "+detail);
                 throw new SpeechRuntimeException(name+": "+detail,ex);
             }
         }
