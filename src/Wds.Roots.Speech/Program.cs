@@ -19,7 +19,7 @@ if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
     Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--discover-voices] [--remember-fictional-voices]");
     Console.WriteLine("Default: system playback mix, excluding this Roots process tree. No focus requirement; no microphone. Mix recording requires --record. Ctrl+C or desktop lock stops capture. --pid opts into the legacy foreground-only mode.");
-    Console.WriteLine("Speech playback defaults to DirectSound (the Six Stars desktop backend); ROOTS_SPEECH_OUTPUT=wasapi is an optional alternative.");
+    Console.WriteLine("Speech playback defaults to shared WASAPI; ROOTS_SPEECH_OUTPUT=directsound explicitly selects DirectSound.");
     return 0;
 }
 try{
@@ -96,7 +96,7 @@ namespace Wds.Roots.Speech
         private readonly ulong epoch=1;
         private readonly ExperienceCaptureControl control;
         private string policyEpoch="";
-        private long completed,spoken,dropped,translationDropped,capturedFrames,isolatedFrames,clockGaps;
+        private long completed,rendered,dropped,translationDropped,capturedFrames,isolatedFrames,clockGaps;
         private long lastGapSerial;
         private int speechDisabled;
         private string processName="";
@@ -137,7 +137,7 @@ namespace Wds.Roots.Speech
             if(options.Discover)SpeakerWorker.CheckConfiguration(options.Root);
             using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
             using var self=Process.GetCurrentProcess();
-            var anchor=target??self; // exclude the actual DirectSound renderer and its children
+            var anchor=target??self; // exclude Roots playback and its children, regardless of output backend
             processName=target?.ProcessName??"system-playback";
             string processCreation=anchor.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(CultureInfo.InvariantCulture);
             if(options.Record){
@@ -212,7 +212,7 @@ namespace Wds.Roots.Speech
                 try{await drain.WaitAsync(TimeSpan.FromSeconds(1));}catch{}
                 if(native.HasExited&&native.ExitCode is >=2 and <=11)
                     Console.Error.WriteLine("Native capture exit code: "+native.ExitCode+" ("+CaptureExitReason(native.ExitCode)+").");
-                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output callback active {output?.CallbackActive??false}; output refills {output?.Underflows??0}.");
+                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; rendered/queued {rendered}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output callback active {output?.CallbackActive??false}; output refills {output?.Underflows??0}.");
             }
         }
 
@@ -513,10 +513,10 @@ namespace Wds.Roots.Speech
                         output.Submit(p,deadline.Token);
                         deviceWaitMs+=timer.ElapsedMilliseconds-before;
                     },deadline.Token);
-                    Interlocked.Increment(ref spoken);
+                    Interlocked.Increment(ref rendered);
                     double durationMs=frames*1000.0/SurfaceWire.AudioRate;
                     // Aggregate performance only, not captured text or audio.
-                    Console.WriteLine($"Speech render: first PCM {first} ms; output {durationMs:0} ms; generation {timer.ElapsedMilliseconds} ms; device backpressure {deviceWaitMs} ms.");
+                    Console.WriteLine($"Speech render: first PCM {first} ms; queued PCM {durationMs:0} ms; generation {timer.ElapsedMilliseconds} ms; device backpressure {deviceWaitMs} ms.");
                 }
             }catch(Exception ex) when(!Token.IsCancellationRequested){
                 Interlocked.Exchange(ref speechDisabled,1);
