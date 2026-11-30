@@ -122,6 +122,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     private readonly ulong epoch;
     private readonly string backend;
     private int disabled,firstRead;
+    private long submittedFrames,deliveredFrames;
     public WaveFormat WaveFormat {get;}=new(SurfaceWire.AudioRate,16,2);
     public long Underflows=>reader.Underflows;
     public int QueuedFrames=>reader.BufferedSpeechFrames;
@@ -129,6 +130,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     public SpeechRuntimeException? Failure=>Volatile.Read(ref failure);
     public string Backend=>backend;
     public bool CallbackActive=>Volatile.Read(ref firstRead)!=0;
+    public long SubmittedFrames=>Interlocked.Read(ref submittedFrames);
+    public long DeliveredFrames=>Interlocked.Read(ref deliveredFrames);
     public InterpretationOutput(ulong epoch,CancellationTokenSource stop){
         this.epoch=epoch;this.stop=stop;
         backend=SpeechSetup.OutputBackend(Environment.GetEnvironmentVariable("ROOTS_SPEECH_OUTPUT"));
@@ -178,7 +181,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     public int Read(byte[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
     public int Read(Span<byte> buffer){
         int aligned=buffer.Length-buffer.Length%4;
-        reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer[..aligned]));
+        int delivered=reader.ReadInterpretation(MemoryMarshal.Cast<byte,short>(buffer[..aligned]));
+        Interlocked.Add(ref deliveredFrames,delivered);
         buffer[aligned..].Clear();
         if(aligned>0)Interlocked.CompareExchange(ref firstRead,1,0);
         try{consumed.Set();}catch(ObjectDisposedException){} 
@@ -195,6 +199,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         }
         ct.ThrowIfCancellationRequested();
         if(!reader.Accept(p,Environment.TickCount64))throw new SpeechRuntimeException("Speech output order or capacity exceeded.");
+        if(p.Kind!=SurfaceWire.End)Interlocked.Add(ref submittedFrames,(long)p.Frames+p.Head+p.Tail);
         // Wait for the adaptive reservoir, or a short completed phrase. This
         // also prevents idle device failures before any audio has been queued.
         if(SpeechSetup.ShouldStartPlayback(reader.BufferedSpeechFrames,reader.StartupFrames,p.Kind==SurfaceWire.End))
