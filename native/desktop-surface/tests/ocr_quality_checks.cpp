@@ -20,6 +20,10 @@ int main(){
     // but does not admit numeric-only or non-letter fragments.
     if(!translationCandidate(L"冒険家",45,true,.85f)||translationCandidate(L"冒険家",45,true)||
         translationCandidate(L"805 / 6414",99,true,.99f)||!plausibleOcr(L"千年物語",38,400,320,.85f))return 12;
+    // Weak detector regions must not paint OCR guesses from scenery.
+    if(translationCandidate(L"草木",60,true,.50f)||translationCandidate(L"草木",49,true,.90f)||
+       translationCandidate(L"Abcd",-1,true,.50f)||!translationCandidate(L"草木",89,true,.50f)||
+       !translationCandidate(L"エリオット",90,true,.75f)||!translationCandidate(L"次",90,true,.52f))return 14;
     if(canonicalOcrText(L" 冒 険 家  エリオット ")!=L"冒険家エリオット"||
        canonicalOcrText(L" A  normal word ")!=L"A normal word")return 13;
     constexpr int w=96,h=32;
