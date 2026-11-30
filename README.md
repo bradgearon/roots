@@ -6,12 +6,16 @@ See the [Roots design area](design/README.md) for the proposed ChristEye [Tree o
 
 Independent local-first translation and social integration platform. The initial code is extracted directly from Six Stars and Resone, not a replacement implementation of the X integration. No game, companion, Gemma, ASR or TTS dependencies are needed to use translation.
 
-## Windows desktop host
+## Windows desktop application
+
+Run `install-desktop.cmd` to build and register the resident Roots launcher. Open **Roots** from Start or the tray; the Forge host runs independently of the window. Surface, speech, Experience capture, and sign-in startup are separate preferences. See [resident launcher](design/desktop-resident-launcher.md) for the managed modules and foreground debugging paths.
+
+## Windows desktop host (foreground diagnostics)
 
 Install the .NET 9 SDK and Visual C++ 2015–2022 runtime, then run from this checkout:
 
 ```cmd
-launch.cmd
+launch-host.cmd
 ```
 
 The launcher builds the Roots host and its API, downloads the small FastText model, then uses Resone's AI_ROOT resolution, hardware selection, engine pack installer and resumable model provisioner. The default desktop model is the original PLaMo 3 Translate 2B Q4_K_M (about 1.81 GB). To choose the smaller 0.8B version, change the enabled model in config/runtime.json; enable exactly one LLM model. Model digest comes from the publisher's HTTPS X-Linked-Etag if no SHA-256 has been pinned in the manifest. Pin the digest before production; first-run digest retrieval requires network access. The private llama.cpp server listens on 127.0.0.1:8081, Roots gateway on 127.0.0.1:8224. The console displays the token path (%LOCALAPPDATA%/Roots/translation-token.txt). The desktop bridge uses port 8223; the private model still uses 8081, so do not run another model server on 8081 concurrently.

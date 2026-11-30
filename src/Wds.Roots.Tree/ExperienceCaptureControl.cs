@@ -67,13 +67,13 @@ public sealed class ExperienceCaptureControl
 
     private Setting ReadUnlocked()
     {
-        // Preserve the preexisting behavior on first launch. Only an explicit
-        // resume can recover an invalid policy; never silently enable it.
+        // Fresh installations are opt-in. Existing explicit policy is preserved.
+        // Only an explicit resume can enable or recover a policy.
         try{
             var value=JsonSerializer.Deserialize<Setting>(ReadSharedText(PolicyPath));
             return value!=null&&Guid.TryParseExact(value.Epoch,"N",out _)?value:new(false,"");
-        }catch(FileNotFoundException){return new(true,Guid.Empty.ToString("N"));}
-        catch(DirectoryNotFoundException){return new(true,Guid.Empty.ToString("N"));}
+        }catch(FileNotFoundException){return new(false,Guid.Empty.ToString("N"));}
+        catch(DirectoryNotFoundException){return new(false,Guid.Empty.ToString("N"));}
         catch(IOException){return new(false,"");}
         catch(UnauthorizedAccessException){return new(false,"");}
         catch(JsonException){return new(false,"");}

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Roots</AssemblyName>
+    <ApplicationIcon>Roots.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
+    <Compile Include="../Wds.Roots.Host/Runtime/ChildProcessJob.cs" Link="Runtime/ChildProcessJob.cs" />
+    <Compile Include="../Wds.Roots.Host/Runtime/ResoneDailyLog.cs" Link="Runtime/RootsDailyLog.cs" />
+    <EmbeddedResource Include="Roots.ico" LogicalName="Roots.ico" />
+  </ItemGroup>
+</Project>

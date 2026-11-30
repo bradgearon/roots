@@ -1,38 +1,14 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-set "ROOTS_LAN=--lan"
-for %%A in (%*) do if "%%~A"=="--local-only" set "ROOTS_LAN="
-if defined ROOTS_LAN (
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1
-    if errorlevel 1 echo Roots LAN firewall setup was not completed. Continuing launch.
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8233
-    if errorlevel 1 echo Roots Mesh firewall setup was not completed. Continuing launch.
+if "%~1"=="" goto desktop
+if /i "%~1"=="--voice-forge" if "%~2"=="" goto desktop
+rem Explicit developer host profiles remain foreground.
+call "%~dp0launch-host.cmd" %*
+exit /b %errorlevel%
+:desktop
+if not exist "%~dp0src\Wds.Roots.Launcher\bin\Release\net9.0-windows\Roots.exe" (
+    call "%~dp0install-desktop.cmd" -NoLaunch
+    if errorlevel 1 exit /b 1
 )
-rem Optional Windows WinRT BLE route reader. Local IP discovery works without it.
-if defined ROOTS_LAN (
-    if not "%ROOTS_PUBLIC_AXONS_DISABLED%"=="1" (
-        dotnet build src\Wds.Roots.BleDiscovery -c Release
-        if errorlevel 1 echo BLE route reader build unavailable. Continuing with local IP discovery.
-    )
-)
-call build-desktop-tree.cmd
-if errorlevel 1 (
-    set "ROOTS_TREE_DISABLED=1"
-    echo Roots Tree build failed. Continuing translation-only host.
-)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-LanguageDetectorModel.ps1
-if errorlevel 1 exit /b %ERRORLEVEL%
-dotnet build src\Wds.Roots.Host -c Release
-if errorlevel 1 exit /b %ERRORLEVEL%
-rem Prepare optional cuDNN on a voice-forge launch when the classifier is
-rem already cached. Fresh speech discovery also provisions it before connecting.
-set "ROOTS_PREPARE_VOICE_RUNTIME="
-for %%A in (%*) do if /i "%%~A"=="--voice-forge" set "ROOTS_PREPARE_VOICE_RUNTIME=1"
-if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voice-reading-v1\model_fp16.onnx" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-VoiceReadingRuntime.ps1
-    if errorlevel 1 echo Optional voice neural reading runtime unavailable. Continuing Roots normally.
-)
-rem Run the actual host directly; do not leave dotnet run supervising it.
-dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
-exit /b %ERRORLEVEL%
+call "%~dp0launch-desktop.cmd"
+exit /b %errorlevel%

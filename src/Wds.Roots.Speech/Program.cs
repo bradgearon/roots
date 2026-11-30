@@ -114,6 +114,7 @@ namespace Wds.Roots.Speech
             this.options=options;
             control=new ExperienceCaptureControl(Path.Combine(local,"Experience"));
             Console.CancelKeyPress+=OnCancel;
+            ManagedShutdown.Watch(stop);
         }
         private void OnCancel(object? sender,ConsoleCancelEventArgs e){e.Cancel=true;stop.Cancel();}
         public void Dispose(){

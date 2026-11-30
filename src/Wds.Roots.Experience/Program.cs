@@ -61,7 +61,7 @@ try
         }
         return 0;
     }
-    if (args[0] != "--capture" || Console.IsInputRedirected || Console.IsOutputRedirected) return Usage();
+    if (args[0] != "--capture" || (!ManagedShutdown.Active && (Console.IsInputRedirected || Console.IsOutputRedirected))) return Usage();
     var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     bool noOcr = false, diagnostics = false, softwareOverlay = false, overlayProbe = false, overlayDebug = false, recordOverlay = false;
     string? targetLanguage=null, ocrLanguage=null;
@@ -99,6 +99,7 @@ try
     var device = Guid.Parse(File.ReadAllText(devicePath));
     using var cancellation = new CancellationTokenSource();
     using var shutdown = new ConsoleShutdown(cancellation, "Roots Surface", TimeSpan.FromSeconds(5));
+    ManagedShutdown.Watch(cancellation, () => shutdown.BeginShutdown());
     using var privateTree = new NativeTree(database);
     // The enclosing finally arms the deadline before the using declarations
     // dispose the database and lease, even if startup fails after Tree open.

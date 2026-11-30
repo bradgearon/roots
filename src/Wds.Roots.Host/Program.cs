@@ -9,6 +9,7 @@ if (args.Contains("--voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VO
 var root = Directory.GetCurrentDirectory();
 using var quit = new CancellationTokenSource();
 using var shutdownControl = new ConsoleShutdown(quit, "Roots host", TimeSpan.FromSeconds(22));
+ManagedShutdown.Watch(quit, () => shutdownControl.BeginShutdown());
 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
 {
@@ -136,6 +137,7 @@ try
     if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
     gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots);
     await gateway.StartAsync(quit.Token);
+    if (ManagedShutdown.Active) Console.WriteLine("ROOTS_LAUNCHER_READY");
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
     if (engine != null)
     {

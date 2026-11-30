@@ -4,6 +4,7 @@
     <ProjectReference Include="../Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
     <ProjectReference Include="../Wds.Roots.Api/Wds.Roots.Api.csproj" />
     <Compile Include="../Wds.Roots.Host/Runtime/ChildProcessJob.cs" Link="Runtime/ChildProcessJob.cs" />
+    <Compile Include="../Wds.Roots.Host/Runtime/ManagedShutdown.cs" Link="Runtime/ManagedShutdown.cs" />
     <Compile Include="../Wds.Roots.Host/Runtime/ConsoleShutdown.cs" Link="Runtime/ConsoleShutdown.cs" />
   </ItemGroup>
 </Project>

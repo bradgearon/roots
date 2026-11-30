@@ -1,0 +1,28 @@
+name: Roots desktop launcher build
+on:
+  pull_request:
+    paths:
+      - 'src/Wds.Roots.Launcher/**'
+      - 'src/Wds.Roots.Host/**'
+      - 'src/Wds.Roots.Tree/**'
+      - 'src/Wds.Roots.Experience/**'
+      - 'scripts/Install-Desktop.ps1'
+      - '.github/workflows/desktop-launcher.yml'
+  push:
+    branches: ['feature/desktop-resident-launcher']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet build src/Wds.Roots.Launcher -c Release
+      - run: dotnet build src/Wds.Roots.Host -c Release
+      - run: dotnet build src/Wds.Roots.Experience -c Release
+      - run: dotnet run --project tests/Roots.TreeBindingChecks -c Release
