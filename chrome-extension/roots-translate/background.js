@@ -25,8 +25,135 @@ function isAllowedXSender(sender) {
   try { return ALLOWED_HOSTS.has(new URL(sender.url).hostname); }
   catch { return false; }
 }
-function validToken(value) {
-  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+function keyParts(value) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/i.test(value)) return null;
+  const [token,pin] = value.toLowerCase().split(":");
+  return {token,pin:pin||null};
+}
+function validToken(value) { return keyParts(value)!==null; }
+async function keyHash(key) {
+  const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key.toLowerCase()));
+  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function bindingFor(key) {
+  const {hostBinding}=await chrome.storage.local.get("hostBinding");
+  return hostBinding?.keyHash===await keyHash(key) && /^[0-9a-f]{64}$/.test(hostBinding.pin||"")
+    ? hostBinding : null;
+}
+
+// Browser workers cannot perform UDP/mDNS or pin a self-signed LAN cert.
+// Native messaging carries the same socket frames to the Windows helper;
+// only that helper opens the authenticated, pinned TLS connection.
+class NativeRootsSocket {
+  constructor(config) {
+    this.nativeBridge=true;
+    this.readyState=WebSocket.CONNECTING;
+    this.config=config;
+    this.treeCalls=new Map();
+    this.sequence=0;
+    this.port=chrome.runtime.connectNative("io.roots.browser_bridge");
+    this.port.onMessage.addListener(message=>{
+      if(message?.type==="treeResult") {
+        const pending=this.treeCalls.get(message.id);
+        if(pending) {
+          this.treeCalls.delete(message.id);
+          clearTimeout(pending.timer);
+          const result=message.result||{};
+          pending.resolve({...result,ok:message.httpOk!==false&&result.ok!==false,
+            error:result.error||(message.httpOk===false?"tree_request_failed":undefined)});
+        }
+        return;
+      }
+      this.onmessage?.({data:JSON.stringify(message)});
+    });
+    this.port.onDisconnect.addListener(()=>{
+      const detail=chrome.runtime.lastError?.message||"";
+      this.error=/not found|not registered|access.*forbidden/i.test(detail)
+        ?"browser_bridge_not_installed":"roots_bridge_disconnected";
+      this.closed();
+    });
+    queueMicrotask(()=>{
+      if(this.readyState!==WebSocket.CONNECTING)return;
+      this.readyState=WebSocket.OPEN;
+      this.onopen?.();
+    });
+  }
+  send(data) {
+    if(this.readyState!==WebSocket.OPEN)throw new Error("roots_bridge_disconnected");
+    const message=JSON.parse(data);
+    this.port.postMessage(message.type==="auth"
+      ? {...message,...this.config}:message);
+  }
+  closed() {
+    if(this.readyState===WebSocket.CLOSED)return;
+    this.readyState=WebSocket.CLOSED;
+    for(const pending of this.treeCalls.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ok:false,error:"tree_service_unavailable"});
+    }
+    this.treeCalls.clear();
+    this.onclose?.();
+  }
+  close() {
+    try{this.port.disconnect();}catch{}
+    this.closed();
+  }
+  callTree(path,method,body,timeout) {
+    if(this.readyState!==WebSocket.OPEN)return Promise.resolve({ok:false,error:"tree_service_unavailable"});
+    return new Promise(resolve=>{
+      const id="tree-"+(++this.sequence);
+      const timer=setTimeout(()=>{
+        this.treeCalls.delete(id);
+        resolve({ok:false,error:"tree_query_timeout"});
+      },timeout+500);
+      this.treeCalls.set(id,{resolve,timer});
+      try{this.port.postMessage({type:"tree",id,path,method,body,timeout});}
+      catch{clearTimeout(timer);this.treeCalls.delete(id);resolve({ok:false,error:"tree_service_unavailable"});}
+    });
+  }
+}
+let routeConnection=null,routeKey=null,routeGeneration=0,routeError=null;
+function resetRoute() {
+  ++routeGeneration;routeConnection=null;routeKey=null;routeError=null;
+  closeSocket("translation_binding_changed");
+}
+async function getSocket(key,force=false) {
+  const parts=keyParts(key);
+  if(!parts)throw new Error("invalid_token");
+  key=key.toLowerCase();
+  if(routeKey===key&&socketAuthenticated&&socket?.readyState===WebSocket.OPEN)return socket;
+  if(routeKey===key&&routeConnection)return routeConnection;
+  if(!force&&routeError?.key===key&&Date.now()<routeError.until)throw new Error(routeError.message);
+  closeSocket();
+  routeKey=key;routeError=null;
+  const generation=++routeGeneration;
+  const current=()=>{
+    if(generation!==routeGeneration)throw new Error("translation_binding_changed");
+  };
+  const promise=(async()=>{
+    const bound=await bindingFor(key);
+    current();
+    if(!bound) {
+      try {const ws=await openSocket(parts.token);current();return ws;}
+      catch {current();}
+    }
+    const ws=await openSocket(parts.token,{pin:parts.pin||bound?.pin||null,address:bound?.address||null});
+    current();
+    const info=ws.hostInfo;
+    if(!info?.pin||!/^[0-9a-f]{64}$/.test(info.pin)) {closeSocket();throw new Error("invalid_host_identity");}
+    const hash=await keyHash(key);
+    current();
+    await chrome.storage.local.set({hostBinding:{pin:info.pin,address:info.address,host:info.host,keyHash:hash}});
+    current();
+    return ws;
+  })();
+  routeConnection=promise;
+  try{return await promise;}
+  catch(e){
+    if(generation===routeGeneration)routeError={key,message:e.message,until:Date.now()+15000};
+    throw e;
+  }
+  finally{if(routeConnection===promise)routeConnection=null;}
 }
 
 function stopHeartbeat() {
@@ -65,17 +192,10 @@ function startHeartbeat(ws) {
 // Only the authenticated background worker owns this connection.
 // Chrome may suspend/restart the worker; reconnect automatically on the next
 // translation, or use the existing HTTP endpoint if no socket is available.
-async function getSocket(token) {
+async function openSocket(token,nativeConfig=null) {
   if (typeof WebSocket === "undefined") throw new Error("websocket_unavailable");
-  if (!validToken(token)) throw new Error("invalid_token");
-
-  if (socket && socketToken === token) {
-    if (socketAuthenticated && socket.readyState === WebSocket.OPEN) return socket;
-    if (socketConnection) return socketConnection;
-  }
   closeSocket();
-
-  const ws = new WebSocket(SOCKET_URL);
+  const ws = nativeConfig ? new NativeRootsSocket(nativeConfig) : new WebSocket(SOCKET_URL);
   socket = ws;
   socketToken = token;
   socketAuthenticated = false;
@@ -84,7 +204,7 @@ async function getSocket(token) {
     let settled = false;
     const timer = setTimeout(() => {
       fail(new Error("websocket_handshake_timeout"));
-    }, HANDSHAKE_TIMEOUT_MS);
+    }, nativeConfig ? 38000 : HANDSHAKE_TIMEOUT_MS);
 
     function fail(error) {
       if (settled) return;
@@ -113,8 +233,8 @@ async function getSocket(token) {
       catch { return; }
 
       if (message?.type === "auth") {
-        if (message.ok === true) success();
-        else fail(new Error("websocket_auth_rejected"));
+        if (message.ok === true) {ws.hostInfo=message;success();}
+        else fail(new Error(message.error||"websocket_auth_rejected"));
         return;
       }
       if (!settled || !socketAuthenticated) return;
@@ -129,7 +249,7 @@ async function getSocket(token) {
       if (!settled) fail(new Error("websocket_connect_failed"));
     };
     ws.onclose = () => {
-      if (!settled) fail(new Error("websocket_closed_before_auth"));
+      if (!settled) fail(new Error(ws.error||"websocket_closed_before_auth"));
       else onSocketLost(ws, "websocket_disconnected");
     };
   });
@@ -184,7 +304,7 @@ function translateOverSocket(ws, body, signal, operation = "translate") {
 async function translateOverHttp(body, token, signal, operation = "translate") {
   const response = await fetch(HTTP_BASE + "/" + operation, {
     method:"POST",
-    headers:{"Content-Type":"application/json","X-SixStars-Token":token},
+    headers:{"Content-Type":"application/json","X-SixStars-Token":keyParts(token).token},
     body:JSON.stringify(body),
     signal:AbortSignal.any([signal, AbortSignal.timeout(operation === "detect" ? 5000 : REQUEST_TIMEOUT_MS)])
   });
@@ -197,17 +317,22 @@ async function translate(body, token, signal, operation = "translate") {
   // request is sent over the socket, do not duplicate GPU work on disconnect.
   let ws;
   try { ws = await getSocket(token); }
-  catch { return translateOverHttp(body, token, signal, operation); }
+  catch (error) {
+    // Never silently fall back to another machine after binding.
+    if(await bindingFor(token))throw error;
+    try{return await translateOverHttp(body, token, signal, operation);}
+    catch{throw error;}
+  }
   const result = await translateOverSocket(ws, body, signal, operation);
   return result.ok === true
-    ? {ok:true, ...result, transport:"websocket"}
+    ? {ok:true, ...result, transport:ws.nativeBridge?"lan-websocket":"websocket"}
     : {ok:false,error:result.error || "translation_unavailable"};
 }
 
 // Secret rotation invalidates the old connection. Content scripts receive
 // only booleans, never the token or arbitrary settings.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.token) closeSocket("translation_token_changed");
+  if (area === "local" && (changes.token||(changes.hostBinding&&!changes.hostBinding.newValue))) resetRoute();
 });
 
 // The browser worker owns the existing local token. Capturing DOM data
@@ -217,9 +342,13 @@ async function treeCall(path, method="GET", body, timeout=10000) {
   const settings=await chrome.storage.local.get(["token"]);
   if(!validToken(settings.token))return {ok:false,error:"configure_token"};
   try{
+    let ws;
+    try{ws=await getSocket(settings.token);}
+    catch(e){if(await bindingFor(settings.token))return {ok:false,error:e.message};}
+    if(ws?.nativeBridge)return ws.callTree(path,method,body,timeout);
     const signal=AbortSignal.timeout(timeout);
     const response=await fetch(TREE_BASE+path,{
-      method,headers:{"Content-Type":"application/json","X-SixStars-Token":settings.token},
+      method,headers:{"Content-Type":"application/json","X-SixStars-Token":keyParts(settings.token).token},
       body:body===undefined?undefined:JSON.stringify(body),signal
     });
     const result=await response.json().catch(()=>({}));
@@ -502,23 +631,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request?.type === "sixStarsHealth") {
-    (async () => {
-      try {
-        const response = await fetch(HTTP_BASE + "/health", {signal:AbortSignal.timeout(3000)});
-        const health = await response.json();
-        let wsReady = socketAuthenticated && socket?.readyState === WebSocket.OPEN;
-        if (response.ok && !wsReady) {
-          // The popup's connection check also establishes the persistent
-          // transport so users can verify that WebSocket is really in use.
-          const settings = await chrome.storage.local.get(["token"]);
-          if (validToken(settings.token)) {
-            try { await getSocket(settings.token); wsReady = true; }
-            catch { /* Older gateway: retain working HTTP fallback. */ }
-          }
-        }
-        sendResponse({ok:response.ok,...health,
-          transport:wsReady ? "websocket" : "http-fallback"});
-      } catch (error) { sendResponse({ok:false,error:error.message}); }
+    if(!allowedTreePage(sender)){sendResponse({ok:false,error:"untrusted_sender"});return false;}
+    (async()=>{
+      try{
+        const settings=await chrome.storage.local.get(["token"]);
+        if(!validToken(settings.token)){sendResponse({ok:false,error:"configure_token"});return;}
+        const ws=await getSocket(settings.token,request.force===true);
+        sendResponse(ws.nativeBridge
+          ? {ok:true,transport:"lan-websocket",host:ws.hostInfo.host,address:ws.hostInfo.address,treeAvailable:ws.hostInfo.treeAvailable}
+          : {ok:true,transport:"websocket"});
+      }catch(error){sendResponse({ok:false,error:error.message});}
     })();
     return true;
   }

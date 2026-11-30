@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - 'src/Wds.Roots.Host/**'
+      - 'src/Wds.Roots.BrowserBridge/**'
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'scripts/Install-BrowserBridge.ps1'
+      - 'install-browser-bridge.cmd'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
       - 'tests/Roots.PublicAxonChecks/**'
@@ -20,6 +25,11 @@ on:
     branches: ['feature/native-tree-core']
     paths:
       - 'src/Wds.Roots.Host/**'
+      - 'src/Wds.Roots.BrowserBridge/**'
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'scripts/Install-BrowserBridge.ps1'
+      - 'install-browser-bridge.cmd'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
       - 'tests/Roots.PublicAxonChecks/**'
@@ -50,6 +60,10 @@ jobs:
         with:
           dotnet-version: '9.0.x'
       - run: dotnet build src/Wds.Roots.Host -c Release
+      - run: dotnet build src/Wds.Roots.BrowserBridge -c Release
+      - run: node --check chrome-extension/roots-translate/background.js
+      - run: node --check chrome-extension/roots-translate/popup.js
+      - run: node tests/browser-bridge/routing.mjs
       - if: runner.os == 'Windows'
         run: dotnet build src/Wds.Roots.BleDiscovery -c Release
       - run: dotnet run --project tests/Roots.PublicAxonChecks -c Release

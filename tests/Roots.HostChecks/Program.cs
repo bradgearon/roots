@@ -78,6 +78,22 @@ Directory.CreateDirectory(scratch);
 int passed = 0;
 try
 {
+    await Run("Browser LAN discovery binds key, fresh nonce, certificate and advertised capability", () =>
+    {
+        string key = new('a',64), other = new('b',64), nonce = new('c',64), pin = new('d',64);
+        string query = BrowserLanProtocol.QueryProof(key,nonce);
+        string answer = BrowserLanProtocol.HostProof(key,nonce,pin,"Desktop",true);
+        Require(BrowserLanProtocol.Hex(query)&&BrowserLanProtocol.Hex(answer),"Invalid proof encoding.");
+        Require(!BrowserLanProtocol.Equal(query,answer),"Query and answer not domain separated.");
+        Require(!BrowserLanProtocol.Equal(query,BrowserLanProtocol.QueryProof(other,nonce)),"Wrong key accepted.");
+        Require(!BrowserLanProtocol.Equal(answer,BrowserLanProtocol.HostProof(key,other,pin,"Desktop",true)),"Old nonce replay accepted.");
+        Require(!BrowserLanProtocol.Equal(answer,BrowserLanProtocol.HostProof(key,nonce,other,"Desktop",true)),"Changed certificate accepted.");
+        Require(!BrowserLanProtocol.Equal(answer,BrowserLanProtocol.HostProof(key,nonce,pin,"Other desktop",true)),"Changed host label accepted.");
+        Require(!BrowserLanProtocol.Equal(answer,BrowserLanProtocol.HostProof(key,nonce,pin,"Desktop",false)),"Changed capability accepted.");
+        Require(!BrowserLanProtocol.Equal("invalid",answer),"Malformed proof accepted.");
+        Require(!BrowserLanProtocol.OnLink(IPAddress.Loopback)&&!BrowserLanProtocol.OnLink(IPAddress.Parse("8.8.8.8")),"Non-private address accepted.");
+        return Task.CompletedTask;
+    });
     await Run("Experience pause survives restart and fences old native and DOM observations", async () =>
     {
         string directory=Path.Combine(scratch,"experience-policy");

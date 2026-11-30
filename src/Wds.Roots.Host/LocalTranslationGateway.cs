@@ -20,6 +20,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 {
     private readonly int _port;
     private readonly bool _lan;
+    private readonly bool _browserLan;
     private readonly DesktopRootsHost? _roots;
     private readonly CancellationTokenSource _stopping = new();
     private CancellationTokenRegistration _stopRegistration;
@@ -29,10 +30,11 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private readonly SurfaceVoiceNeural _voiceNeural=new();
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
-    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
+    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null, bool browserLan = false)
     {
         _port = port;
         _lan = lan;
+        _browserLan = lan && browserLan;
         _roots = roots;
         _translator = new PLaMoLocalTranslationService(llamaChatEndpoint);
     }
@@ -62,10 +64,12 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         app.Lifetime.ApplicationStopping.Register(() => _stopping.Cancel());
         app.Use(async (context, next) =>
         {
-            // LAN port accepts only the existing authenticated mobile socket and health.
+            // LAN compute and authenticated discovery only; Tree is separately opted in.
             if (context.Connection.LocalPort == _port &&
                 context.Request.Path != "/api/translation/v1/socket" &&
-                context.Request.Path != "/api/translation/v1/health")
+                context.Request.Path != "/api/translation/v1/health" &&
+                context.Request.Path != "/api/translation/v1/discover" &&
+                !(_browserLan && context.Request.Path.StartsWithSegments("/api/tree/v1")) )
             { context.Response.StatusCode = 404; return; }
             // Link all HTTP operations to host shutdown, not merely the
             // client's willingness to disconnect.
@@ -151,6 +155,21 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
               catch (Exception) { return Results.StatusCode(503); }
         });
 
+        app.MapGet("/api/translation/v1/discover", (HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (!_lan || context.Connection.LocalPort != _port || !BrowserLanAccess.IsPeer(context))
+                return Results.NotFound();
+            string nonce = context.Request.Query["nonce"].ToString();
+            string proof = context.Request.Query["proof"].ToString();
+            if (!BrowserLanProtocol.Hex(nonce) || !BrowserLanProtocol.Equal(proof, BrowserLanProtocol.QueryProof(secret, nonce)))
+                return Results.Unauthorized();
+            string pin = BrowserLanProtocol.Pin(_identity!);
+            string name = Environment.MachineName;
+            bool treeAvailable = _browserLan && _roots != null;
+            return Results.Json(new { name, pin, treeAvailable, proof = BrowserLanProtocol.HostProof(secret, nonce, pin, name, treeAvailable) });
+        });
+
         app.MapGet("/api/translation/v1/health", () => Results.Json(new
         {
             ok = true, capability = "translate", languageDetection = FastTextLanguageDetectionService.ModelName, model = PLaMoLocalTranslationService.ModelName,
@@ -212,7 +231,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             }
         });
 
-        DesktopRootsHost.Map(app, secret, _port + 1, _roots);
+        DesktopRootsHost.Map(app, secret, _port + 1, _roots, _browserLan ? _port : null);
         await app.StartAsync(cancellationToken);
         if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
         Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
