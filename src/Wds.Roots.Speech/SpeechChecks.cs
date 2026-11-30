@@ -56,6 +56,12 @@ internal static class SpeechChecks
             BinaryPrimitives.WriteInt16LittleEndian(quiet.AsSpan((i+1000)*2),(short)(i%2==0?1000:-1000));
         Check(SpeakerActivity.HasSignal(quiet),"Brief speech activity must wake speaker inference");
         Check(SpeakerActivity.QuietHoldFrames==SurfaceWire.AudioRate,"Speaker quiet tail budget");
+        Check(SpeechSetup.SpeakerBackend()==("cuda",0),"Default speaker GPU without environment configuration");
+        Check(SpeechSetup.SpeakerBackend(" "," ")==("cuda",0),"Empty overrides use automatic CUDA defaults");
+        Check(SpeechSetup.SpeakerBackend("cpu")==("cpu",-1)&&SpeechSetup.SpeakerBackend(null,"-1")==("cpu",-1),
+            "Explicit CPU override");
+        Check(SpeechSetup.SpeakerBackend("cuda","1")==("cuda",1),"Explicit alternate GPU");
+        try{SpeechSetup.SpeakerBackend("cpu","0");throw new Exception("Conflicting backend accepted");}catch(SpeechSetupException){}
         Check(SpeechSetup.OutputBackend(null)=="wasapi"&&SpeechSetup.OutputBackend("directsound")=="directsound"&&SpeechSetup.OutputBackend("wasapi")=="wasapi","Playback backend selection");
         try{SpeechSetup.OutputBackend("invalid");throw new Exception("Invalid backend accepted");}catch(SpeechSetupException){}
         Check(!SpeechSetup.ShouldStartPlayback(0,24000,true)&&!SpeechSetup.ShouldStartPlayback(4800,24000,false),
