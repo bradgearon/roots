@@ -15,22 +15,34 @@ int main(){
     check(gate.observe(a,200)==DiscoveryReason::none);
     check(gate.observe(b,500)==DiscoveryReason::none);
     check(gate.observe(c,550)==DiscoveryReason::none);
-    check(gate.observe(c,629)==DiscoveryReason::none);
-    check(gate.observe(c,630)==DiscoveryReason::settled);gate.markSubmitted(c,630,DiscoveryReason::settled);
-    for(uint64_t ms=800;ms<1200;ms+=100)check(gate.observe(ms%200?a:b,ms)==DiscoveryReason::none);
-    check(gate.observe(b,1200)==DiscoveryReason::deadline);gate.markSubmitted(b,1200,DiscoveryReason::deadline);
+    check(gate.observe(c,594)==DiscoveryReason::none);
+    check(gate.observe(c,595)==DiscoveryReason::settled);gate.markSubmitted(c,595,DiscoveryReason::settled);
+    for(uint64_t ms=800;ms<1020;ms+=100)check(gate.observe(ms%200?a:b,ms)==DiscoveryReason::none);
+    check(gate.observe(b,1020)==DiscoveryReason::deadline);gate.markSubmitted(b,1020,DiscoveryReason::deadline);
     check(gate.observe(b,4000)==DiscoveryReason::recovery);gate.markSubmitted(b,4000,DiscoveryReason::recovery);
     check(gate.observe(a,4300)==DiscoveryReason::none);
-    check(gate.observe(a,4380)==DiscoveryReason::settled);gate.markSubmitted(a,4380,DiscoveryReason::settled);
+    check(gate.observe(a,4345)==DiscoveryReason::settled);gate.markSubmitted(a,4345,DiscoveryReason::settled);
     // Loss is urgent but must respect the minimum interval, even when
     // the tracker reports the actual loss on only one observation.
-    check(gate.observe(a,4390,true)==DiscoveryReason::none);
-    check(gate.observe(a,4529)==DiscoveryReason::none);
-    check(gate.observe(a,4530)==DiscoveryReason::trackLoss);gate.markSubmitted(a,4530,DiscoveryReason::trackLoss);
-    check(gate.observe(a,4540)==DiscoveryReason::none);
+    check(gate.observe(a,4355,true)==DiscoveryReason::none);
+    check(gate.observe(a,4494)==DiscoveryReason::none);
+    check(gate.observe(a,4495)==DiscoveryReason::trackLoss);gate.markSubmitted(a,4495,DiscoveryReason::trackLoss);
+    check(gate.observe(a,4505)==DiscoveryReason::none);
     check(gate.observe(b,4700,true)==DiscoveryReason::trackLoss);gate.markSubmitted(b,4700,DiscoveryReason::trackLoss);
     check(gate.observe(b,7900)==DiscoveryReason::none);
     check(gate.observe(b,8000)==DiscoveryReason::recovery);
+    // A single small badge is urgent even when its structural change is weak.
+    SceneActivity badge;auto name=a;name.tiles[100].horizontal=12;
+    check(badge.observe(a,0)==DiscoveryReason::initial);badge.markSubmitted(a,0,DiscoveryReason::initial);
+    check(badge.observe(name,10)==DiscoveryReason::none);
+    check(badge.observe(name,149)==DiscoveryReason::none);
+    check(badge.observe(name,150)==DiscoveryReason::localized);badge.markSubmitted(name,150,DiscoveryReason::localized);
+    check(badge.observe(name,151)==DiscoveryReason::none);
+    // Exact small dirty rectangles can reveal text missed by the sampled summary.
+    check(badge.observe(name,170,false,true)==DiscoveryReason::none);
+    check(badge.observe(name,299)==DiscoveryReason::none);
+    check(badge.observe(name,300)==DiscoveryReason::localized);badge.markSubmitted(name,300,DiscoveryReason::localized);
+    check(badge.observe(name,500)==DiscoveryReason::none);
     FrameChangeMap changeMap;changeMap.opaque=true;
     check(changeMap.empty());
     auto set=[&](int x,int y){int i=y*changeMap.columns+x;changeMap.bits[i/32]|=uint32_t(1)<<(i%32);};
