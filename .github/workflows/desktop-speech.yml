@@ -8,6 +8,8 @@ on:
       - 'native/desktop-surface/CMakeLists.txt'
       - 'tests/Roots.SurfaceChecks/**'
       - 'scripts/Build-DesktopSpeech.ps1'
+      - 'scripts/Ensure-NativeInworld.ps1'
+      - 'scripts/Ensure-SpeakerDependencies.ps1'
       - 'build-speech.cmd'
       - 'launch-speech.cmd'
       - '.github/workflows/desktop-speech.yml'
@@ -20,6 +22,19 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+      - name: Validate Windows PowerShell speech build scripts
+        shell: powershell
+        run: |
+          $paths = @('scripts/Build-DesktopSpeech.ps1','scripts/Ensure-NativeInworld.ps1','scripts/Ensure-SpeakerDependencies.ps1')
+          foreach ($path in $paths) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $path).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.ToString() }
+              throw "PowerShell syntax errors in $path"
+            }
+          }
       - name: Compile native process capture
         run: |
           cmake -S native/desktop-surface -B build/desktop-surface -G "Visual Studio 17 2022" -A x64 -DROOTS_SURFACE_OCR=OFF
