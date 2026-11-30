@@ -39,7 +39,7 @@ internal static class SpeechChecks
         try{queue.Add(audio);throw new Exception("Audio backlog accepted");}catch(SpeechRuntimeException){}
         Check(queue.BufferedFrames==48000,"Rejected frame does not leak budget");
         queue.Complete();
-        Check(SpeechSetup.OutputBackend(null)=="wasapi"&&SpeechSetup.OutputBackend("directsound")=="directsound","Playback backend selection");
+        Check(SpeechSetup.OutputBackend(null)=="directsound"&&SpeechSetup.OutputBackend("directsound")=="directsound"&&SpeechSetup.OutputBackend("wasapi")=="wasapi","Playback backend selection");
         try{SpeechSetup.OutputBackend("invalid");throw new Exception("Invalid backend accepted");}catch(SpeechSetupException){}
         Check(!SpeechSetup.ShouldStartPlayback(0,24000,true)&&!SpeechSetup.ShouldStartPlayback(4800,24000,false),
             "Do not start an idle or underfilled device");
