@@ -30,40 +30,82 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     private static async Task DrainAsync(StreamReader reader){
         try{while(await reader.ReadLineAsync()!=null){}}catch(IOException){}catch(ObjectDisposedException){}
     }
-    private static string ModelPath(string name){
-        string path=SpeechSetup.EnvironmentFile(name);
-        string hash=Environment.GetEnvironmentVariable(name+"_SHA256")??"";
-        if(hash.Length!=64||!hash.All(Uri.IsHexDigit))
-            throw new SpeechSetupException("Set "+name+"_SHA256 to the verified 64-character SHA-256 of the existing model.");
-        return path;
+    // The default paths and SHA-256 values match Ensure-SpeakerDependencies.ps1.
+    // An explicit user override is never downloaded over or silently replaced.
+    private static (string Path,string Hash) ModelPin(string name,string file,string defaultHash){
+        string? configured=Environment.GetEnvironmentVariable(name);
+        string? digest=Environment.GetEnvironmentVariable(name+"_SHA256");
+        if(!string.IsNullOrWhiteSpace(configured)){
+            string path=SpeechSetup.RequireFile(configured,name,"Provide an existing local pinned model.");
+            if(digest==null||digest.Length!=64||!digest.All(Uri.IsHexDigit))
+                throw new SpeechSetupException("Set "+name+"_SHA256 to the verified SHA-256 of the configured model.");
+            return (path,digest);
+        }
+        if(!string.IsNullOrWhiteSpace(digest)&&!string.Equals(digest,defaultHash,StringComparison.OrdinalIgnoreCase))
+            throw new SpeechSetupException("Set "+name+" with its custom digest, or clear "+name+"_SHA256 to use the pinned default.");
+        return (Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Roots","models","speaker-v1",file),defaultHash);
     }
-    private static string Pinned(string name){
-        string path=ModelPath(name);
-        string hash=Environment.GetEnvironmentVariable(name+"_SHA256")!;
+    private static (string Path,string Hash) DiarPin()=>ModelPin("ROOTS_DIAR_MODEL",
+        "Nemotron-3-Diarization.q8_0.gguf","08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1");
+    private static (string Path,string Hash) CamPin()=>ModelPin("ROOTS_CAM_MODEL",
+        "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx","53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b");
+    private static string Pinned(string name,(string Path,string Hash) pin){
+        string path=SpeechSetup.RequireFile(pin.Path,name,"Run build-speech.cmd --speaker or launch with --discover-voices.");
         using var f=File.OpenRead(path);
-        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),hash,StringComparison.OrdinalIgnoreCase))
-            throw new SpeechSetupException(name+" checksum mismatch; verify the existing pinned model.");
+        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),pin.Hash,StringComparison.OrdinalIgnoreCase))
+            throw new SpeechSetupException(name+" checksum mismatch; verify the pinned model. No automatic overwrite.");
         return path;
     }
-    private static string WorkerPath(string root)=>SpeechSetup.RequireFile(
-        Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
-            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe"),
-        "Native speaker worker (--discover-voices)",
-        "Set ROOTS_SPEAKER_BUILD=1 and configure the existing NeMo/sherpa SDK paths before build-speech.cmd, or omit --discover-voices for ordinary speech translation.");
-    internal static void CheckConfiguration(string root){
-        WorkerPath(root);ModelPath("ROOTS_DIAR_MODEL");ModelPath("ROOTS_CAM_MODEL");
+    private static string DefaultWorkerPath(string root)=>
+        Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe");
+    private static string WorkerCandidate(string root){
+        string? custom=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER");
+        return string.IsNullOrWhiteSpace(custom)?DefaultWorkerPath(root):
+            SpeechSetup.RequireFile(custom,"ROOTS_SPEAKER_WORKER","Provide an existing custom native speaker worker or clear this override.");
+    }
+    private static string WorkerPath(string root)=>SpeechSetup.RequireFile(WorkerCandidate(root),
+        "Native speaker worker (--discover-voices)","Run build-speech.cmd --speaker to provision the pinned native dependencies.");
+    internal static async Task EnsureConfigurationAsync(string root,ChildProcessJob owner,CancellationToken ct){
+        var diar=DiarPin();var cam=CamPin();
+        string exe=WorkerCandidate(root);
+        bool buildWorker=!File.Exists(exe);
+        bool modelsMissing=!File.Exists(diar.Path)||!File.Exists(cam.Path);
+        if(!buildWorker&&!modelsMissing)return; // cached launch: no installer or network request
+        string script=SpeechSetup.RequireFile(Path.Combine(root,"scripts","Ensure-NativeSpeaker.ps1"),
+            "Native speaker provisioning script","Pull the current Inworld branch.");
+        string powershell=SpeechSetup.RequireFile(Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe"),
+            "Windows PowerShell","Use Windows PowerShell 5.1 to provision the native SDKs.");
+        Console.WriteLine("Roots speech: preparing missing pinned native speaker dependencies before capture.");
+        var start=new ProcessStartInfo(powershell){WorkingDirectory=root,UseShellExecute=false};
+        foreach(string arg in new[]{"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",script})
+            start.ArgumentList.Add(arg);
+        if(!buildWorker)start.ArgumentList.Add("-ModelsOnly");
+        using var setup=Process.Start(start)??throw new SpeechSetupException("Could not start native speaker provisioning.");
+        try{
+            owner.Attach(setup);
+            await setup.WaitForExitAsync(ct);
+        }catch{
+            try{if(!setup.HasExited)setup.Kill(entireProcessTree:true);}catch{}
+            throw;
+        }
+        if(setup.ExitCode!=0)throw new SpeechSetupException("Native speaker provisioning failed (exit "+setup.ExitCode+"). See setup output above.");
+        WorkerPath(root);
+        SpeechSetup.RequireFile(diar.Path,"Nemotron diarization model","Speaker setup did not produce the pinned model.");
+        SpeechSetup.RequireFile(cam.Path,"CAM++ model","Speaker setup did not produce the pinned model.");
     }
     public static async Task<SpeakerWorker> OpenAsync(string root,ChildProcessJob owner,CancellationToken ct){
         string exe=WorkerPath(root);
-        string diar=Pinned("ROOTS_DIAR_MODEL"),cam=Pinned("ROOTS_CAM_MODEL");
+        var diarPin=DiarPin();var camPin=CamPin();
+        string diar=Pinned("ROOTS_DIAR_MODEL",diarPin),cam=Pinned("ROOTS_CAM_MODEL",camPin);
         if(!int.TryParse(Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU")??"-1",out int gpu)||gpu< -1)
             throw new ArgumentException("Invalid diarizer GPU index.");
-        var start=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,
+        var start=new ProcessStartInfo(exe){WorkingDirectory=Path.GetDirectoryName(exe)!,UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
         start.ArgumentList.Add(diar);start.ArgumentList.Add(cam);start.ArgumentList.Add(gpu.ToString(CultureInfo.InvariantCulture));
         // Both model files are verified above; the SDKs load only these paths.
         var p=Process.Start(start)??throw new IOException("Speaker worker failed to start.");
-        var worker=new SpeakerWorker(p,(Environment.GetEnvironmentVariable("ROOTS_CAM_MODEL_SHA256")??"").ToLowerInvariant());
+        var worker=new SpeakerWorker(p,camPin.Hash.ToLowerInvariant());
         try{
             owner.Attach(p);
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
