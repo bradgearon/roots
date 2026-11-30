@@ -58,8 +58,18 @@ internal sealed class SpeakerWorker : IAsyncDisposable
             throw new SpeechSetupException(name+" checksum mismatch; verify the pinned model. No automatic overwrite.");
         return path;
     }
+    private static (string Backend,int Gpu) Backend(){
+        string? configured=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_BACKEND");
+        string? index=Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU");
+        string backend=string.IsNullOrWhiteSpace(configured)?(index=="-1"?"cpu":"cuda"):configured.Trim().ToLowerInvariant();
+        if(backend is not ("cpu" or "cuda")||
+           !int.TryParse(index??(backend=="cpu"?"-1":"0"),out int gpu)||gpu< -1||
+           (backend=="cpu"&&gpu!=-1)||(backend=="cuda"&&gpu<0))
+            throw new SpeechSetupException("Configure ROOTS_SPEAKER_BACKEND=cuda or cpu and a matching ROOTS_DIAR_GPU index.");
+        return (backend,gpu);
+    }
     private static string DefaultWorkerPath(string root)=>
-        Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe");
+        Path.Combine(root,"build","desktop-surface","speaker-"+Backend().Backend,"Release","roots-speaker-worker.exe");
     private static string WorkerCandidate(string root){
         string? custom=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER");
         return string.IsNullOrWhiteSpace(custom)?DefaultWorkerPath(root):
@@ -99,8 +109,8 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         string exe=WorkerPath(root);
         var diarPin=DiarPin();var camPin=CamPin();
         string diar=Pinned("ROOTS_DIAR_MODEL",diarPin),cam=Pinned("ROOTS_CAM_MODEL",camPin);
-        if(!int.TryParse(Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU")??"-1",out int gpu)||gpu< -1)
-            throw new ArgumentException("Invalid diarizer GPU index.");
+        var (backend,gpu)=Backend();
+        Console.WriteLine($"Roots speaker: Nemotron {backend} (device {gpu}); CAM++ CPU (one thread, on clean regions only).");
         var start=new ProcessStartInfo(exe){WorkingDirectory=Path.GetDirectoryName(exe)!,UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
         start.ArgumentList.Add(diar);start.ArgumentList.Add(cam);start.ArgumentList.Add(gpu.ToString(CultureInfo.InvariantCulture));
