@@ -173,7 +173,7 @@ internal sealed class SpeakerTracks : IAsyncDisposable
             }else{
                 string state=status?.State switch{
                     "failed"=>"generation failed","unbound"=>"no existing binding","ready"=>"invalid or missing reference audio",
-                    "busy"=>"queue busy","unavailable"=>"service unavailable (check Roots host Forge configuration)",
+                    "busy"=>"queue busy","unavailable"=>"service unavailable (restart Roots and Six Stars with launch.cmd --voice-forge)",
                     _=>"no usable result"
                 };
                 Console.Error.WriteLine($"Voice Forge {Short(id)}: {state}; retaining fallback preset.");

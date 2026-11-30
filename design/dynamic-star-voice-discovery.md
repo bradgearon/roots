@@ -8,30 +8,35 @@ capture or playback callback. Real model/device qualification remains open.
 
 ## Configure (opt-in, same Windows machine)
 
-Use separately provisioned local, pinned Hugging Face snapshots of
-laion/timbre-whisper and Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign, with their
-respective model dependencies. Keep the current PLaMo, whisper/ASR, and TTS
-Base model pins unchanged. Do not point the worker at an unpinned model alias.
-Timbre-Whisper is CC BY 4.0; see its upstream model card for attribution.
+Start the updated Six Stars `feature/translation-main` launcher:
 
-Set these environment variables before starting the Roots host:
+    launch.cmd --voice-forge
 
-| Variable | Value |
-| --- | --- |
-| ROOTS_VOICE_FORGE_ENABLED | 1 |
-| ROOTS_TIMBRE_PYTHON | absolute path to isolated Python interpreter with torch, numpy, transformers |
-| ROOTS_TIMBRE_WORKER | absolute path to native/desktop-surface/audio/timbre_worker.py |
-| ROOTS_TIMBRE_MODEL_DIR | absolute path to the local Timbre-Whisper snapshots/<commit-sha> directory |
-| ROOTS_TIMBRE_REVISION | matching lowercase 40-character commit SHA |
-| ROOTS_TIMBRE_DEVICE | cpu (default), or cuda:0 |
-| ROOTS_VOICE_FORGE_TOKEN_FILE | absolute path to a private shared token file, 64 lowercase hex characters |
-| ROOTS_VOICE_FORGE_PORT | 8102 (default), same as Six Stars |
+Then start Roots `feature/desktop-surface-inworld`:
 
-Start the Six Stars voice Forge branch with the corresponding token file,
-registry directory and pinned VoiceDesign snapshot. The existing Roots
-translation token authenticates the trusted local observation client; it is
-separate from the Forge token. Keep both files private and stable. Rotating the
-Roots translation secret changes the binding namespace in this first version.
+    launch.cmd --voice-forge
+
+Six Stars uses its normal model downloader to obtain the pinned Qwen3-TTS
+1.7B VoiceDesign GGUF and owns the authenticated loopback Forge on port 8102.
+The design model loads only on demand and normally unloads after the synthetic
+reference is generated. The existing 0.6B Base model stays on port 8101.
+The launcher creates a stable random token at
+%LOCALAPPDATA%\SixStars\forge-token.txt and defaults the registry to
+%LOCALAPPDATA%\SixStars\VoiceForge. Roots uses the same token path by default,
+reading it at request time. No Python or separate acoustic model is needed.
+
+Roots now uses deterministic .NET analysis of clean 16 kHz PCM for coarse
+pitch, pitch variation and vocal dynamics. This is not a native port of
+Timbre-Whisper and does not reproduce its learned timbre captions. The
+legacy timbreRevision field carries the descriptor algorithm version, not
+a learned model checkpoint. Only broad acoustic descriptors reach Six Stars;
+the created voice is an original synthetic reference, not a source recording.
+
+Overrides: ROOTS_VOICE_FORGE_ENABLED=1, ROOTS_VOICE_FORGE_TOKEN_FILE,
+ROOTS_VOICE_FORGE_PORT; SIX_STARS_START_VOICE_FORGE=true,
+SIX_STARS_VOICE_FORGE_TOKEN_FILE, SIX_STARS_VOICE_FORGE_PORT,
+SIX_STARS_VOICE_FORGE_REGISTRY. Keep token paths and ports matched.
+The existing Roots translation secret remains separate.
 
 ## Native audio activity and speaker tracking
 
@@ -76,7 +81,7 @@ Nemotron-3-Diarization Q8_0 GGUF, and the bilingual CAM++ ONNX model. All four
 downloads have fixed SHA-256 checksums. Cached files with a mismatched hash
 are rejected instead of overwritten. The speaker worker resolves these model
 paths and hashes automatically at launch. The build does not provision the
-separate Timbre-Whisper and VoiceDesign Forge dependencies.
+separate Six Stars VoiceDesign model; use the normal Six Stars launcher.
 
 The default build is CPU-only for the new diarizer and CAM++ lane. To use an
 existing alternative native SDK, configure all three SDK path variables below.
@@ -136,10 +141,7 @@ Once a track has accumulated five seconds of clean speech, Roots submits a
 voice observation asynchronously. The local console reports sample collection,
 request submission, queued/working, ready, busy/unavailable, and failed states.
 The Forge job can take longer than a phrase; never interrupt a phrase to
-change its voice. The separate host acoustic-description/VoiceDesign service
-must be configured for actual creation. Native diarization alone does not
-create a voice, and the existing Timbre host analyzer still needs a native
-replacement. No Python is installed by the native speaker setup.
+change its voice. The Roots host's .NET acoustic descriptor and the Six Stars native VoiceDesign service must be enabled for actual creation. Native diarization alone does not create a voice.
 
 Native model-free region checks can be built with the existing Surface CMake
 tree and run using CTest. Verify the full Windows build and actual model
@@ -171,18 +173,14 @@ reference-audio TTS request fields. The reference audio is the generated
 synthetic preview, not the captured speaker's recording.
 
 At a later encounter, first resolve the application/speaker keys without
-audio. A persisted Six Stars registration can be reused without loading
-Timbre or regenerating a preview. A missing binding can be supplied a sample
+audio. A persisted Six Stars registration can be reused without acoustic analysis or regenerating a preview. A missing binding can be supplied a sample
 on the next clean speech segment. No source recording is written to disk or
 sent to Six Stars. Only a keyed local binding and filtered acoustic qualities
 are sent. Stop capture/observation when the application is no longer authorized.
 
 ## Verification
 
-From native/desktop-surface/audio:
-    python -m unittest -v test_timbre_worker.py
-
-These tests use a fake analyzer and require no checkpoints. Actual checkpoint
+Run dotnet run --project tests/Roots.SurfaceChecks -c Release. Synthetic acoustic fixtures require no checkpoints. Actual checkpoint
 compatibility, generation latency, cross-language accuracy, VRAM contention,
 speaker segmentation, and end-to-end live playback must still be qualified.
 Do not replace original speech or mute the application as a consequence of
