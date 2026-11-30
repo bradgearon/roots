@@ -1,7 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -131,9 +130,12 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
                     if (prior.HasValue) { Set(new(job.Key, "ready", prior)); continue; }
                     if (job.Pcm == null) { Set(new(job.Key, "unbound")); continue; }
                     string prompt = await AnalyzeAsync(job.Pcm, ct);
-                    using var response = await http.PostAsJsonAsync(
-                        new Uri(http.BaseAddress!.AbsoluteUri.TrimEnd('/')),
-                        new { bindingKey = job.Key, designPrompt = prompt, timbreRevision = revision }, ct);
+                    // The loopback Forge accepts a bounded, Content-Length request.
+                    using var body = new StringContent(JsonSerializer.Serialize(
+                        new { bindingKey = job.Key, designPrompt = prompt, timbreRevision = revision }),
+                        Encoding.UTF8, "application/json");
+                    using var response = await http.PostAsync(
+                        new Uri(http.BaseAddress!.AbsoluteUri.TrimEnd('/')), body, ct);
                     response.EnsureSuccessStatusCode();
                     Set(new(job.Key, "ready", await ReadVoiceAsync(response, job.Key, ct)));
                 }
