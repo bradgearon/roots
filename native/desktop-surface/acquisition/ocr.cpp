@@ -1027,10 +1027,9 @@ struct OcrLane::Impl {
                         for(auto candidate:regions){
                             // The model returns crop-local physical pixels.
                             // Validate before converting to retained source space.
-                            if(!roots::surface::containsRegion({0,0,input.bounds.right-input.bounds.left,
-                                input.bounds.bottom-input.bounds.top},candidate.bounds))continue;
-                            candidate.bounds.left+=input.bounds.left;candidate.bounds.right+=input.bounds.left;
-                            candidate.bounds.top+=input.bounds.top;candidate.bounds.bottom+=input.bounds.top;
+                            auto source=roots::surface::mapDetectionToSource(input.bounds,candidate.bounds);
+                            if(!source)continue;
+                            candidate.bounds=*source;
                             RECT r=winRect(candidate.bounds);
                             if(std::none_of(job.masks.begin(),job.masks.end(),[&](auto const& m){return overlaps(m,r);}))safe.push_back(candidate);
                         }
