@@ -114,7 +114,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromMinutes(2));
             byte[] magic=new byte[4];await worker.output.ReadExactlyAsync(magic,timeout.Token);
-            if(!magic.AsSpan().SequenceEqual("RSV1"u8))throw new InvalidDataException("Speaker worker handshake.");
+            if(!magic.AsSpan().SequenceEqual("RSV2"u8))throw new InvalidDataException("Speaker worker handshake.");
             return worker;
         }catch{await worker.DisposeAsync();throw;}
     }
@@ -134,11 +134,12 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         sent=lastEnd=0;
     }
     public Task<IReadOnlyList<SpeakerRegion>> FinishAsync(CancellationToken ct)=>ExchangeAsync([],ct);
-    private async Task<IReadOnlyList<SpeakerRegion>> ExchangeAsync(byte[] pcm,CancellationToken ct){
+    public Task<IReadOnlyList<SpeakerRegion>> ParkAsync(CancellationToken ct)=>ExchangeAsync([],ct,uint.MaxValue-1);
+    private async Task<IReadOnlyList<SpeakerRegion>> ExchangeAsync(byte[] pcm,CancellationToken ct,uint? command=null){
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));var token=timeout.Token;
         byte[] h=new byte[24];
-        BinaryPrimitives.WriteUInt32LittleEndian(h,(uint)pcm.Length/2);
+        BinaryPrimitives.WriteUInt32LittleEndian(h,command??(uint)pcm.Length/2);
         await input.WriteAsync(h.AsMemory(0,4),token);
         if(pcm.Length!=0)await input.WriteAsync(pcm,token);
         await input.FlushAsync(token);
