@@ -10,6 +10,18 @@ internal static class SpeechSetup
 {
     internal const int SpeechSilenceEndMs=800,SpeechMaxSegmentMs=12000,SpeechProviderStallMs=30000;
     internal const double SpeechRmsThreshold=0.012;
+    // The normal install/launch requires no environment configuration.
+    // Overrides are retained only for explicitly selected alternate hardware.
+    internal static (string Backend,int Gpu) SpeakerBackend(string? configured=null,string? index=null){
+        configured=string.IsNullOrWhiteSpace(configured)?null:configured.Trim().ToLowerInvariant();
+        index=string.IsNullOrWhiteSpace(index)?null:index.Trim();
+        string backend=configured??(index=="-1"?"cpu":"cuda");
+        if(backend is not ("cpu" or "cuda")||
+           !int.TryParse(index??(backend=="cpu"?"-1":"0"),out int gpu)||gpu< -1||
+           (backend=="cpu"&&gpu!=-1)||(backend=="cuda"&&gpu<0))
+            throw new SpeechSetupException("Invalid optional speaker backend override. The default is CUDA device 0.");
+        return (backend,gpu);
+    }
     internal static string OutputBackend(string? value){
         string backend=string.IsNullOrWhiteSpace(value)?"wasapi":value.Trim().ToLowerInvariant();
         if(backend is not ("wasapi" or "directsound"))throw new SpeechSetupException("ROOTS_SPEECH_OUTPUT must be wasapi or directsound.");
