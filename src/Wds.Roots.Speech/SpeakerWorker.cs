@@ -30,20 +30,31 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     private static async Task DrainAsync(StreamReader reader){
         try{while(await reader.ReadLineAsync()!=null){}}catch(IOException){}catch(ObjectDisposedException){}
     }
-    private static string Pinned(string name){
-        string path=Environment.GetEnvironmentVariable(name)??"";
+    private static string ModelPath(string name){
+        string path=SpeechSetup.EnvironmentFile(name);
         string hash=Environment.GetEnvironmentVariable(name+"_SHA256")??"";
-        if(!Path.IsPathFullyQualified(path)||!File.Exists(path)||hash.Length!=64||!hash.All(Uri.IsHexDigit))
-            throw new ArgumentException("Explicit pinned speaker model configuration required: "+name);
-        using var f=File.OpenRead(path);
-        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),hash,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Speaker model checksum mismatch.");
+        if(hash.Length!=64||!hash.All(Uri.IsHexDigit))
+            throw new SpeechSetupException("Set "+name+"_SHA256 to the verified 64-character SHA-256 of the existing model.");
         return path;
     }
+    private static string Pinned(string name){
+        string path=ModelPath(name);
+        string hash=Environment.GetEnvironmentVariable(name+"_SHA256")!;
+        using var f=File.OpenRead(path);
+        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),hash,StringComparison.OrdinalIgnoreCase))
+            throw new SpeechSetupException(name+" checksum mismatch; verify the existing pinned model.");
+        return path;
+    }
+    private static string WorkerPath(string root)=>SpeechSetup.RequireFile(
+        Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
+            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe"),
+        "Native speaker worker (--discover-voices)",
+        "Set ROOTS_SPEAKER_BUILD=1 and configure the existing NeMo/sherpa SDK paths before build-speech.cmd, or omit --discover-voices for ordinary speech translation.");
+    internal static void CheckConfiguration(string root){
+        WorkerPath(root);ModelPath("ROOTS_DIAR_MODEL");ModelPath("ROOTS_CAM_MODEL");
+    }
     public static async Task<SpeakerWorker> OpenAsync(string root,ChildProcessJob owner,CancellationToken ct){
-        string exe=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
-            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe");
-        if(!Path.IsPathFullyQualified(exe)||!File.Exists(exe))throw new FileNotFoundException("Build native speaker worker first.");
+        string exe=WorkerPath(root);
         string diar=Pinned("ROOTS_DIAR_MODEL"),cam=Pinned("ROOTS_CAM_MODEL");
         if(!int.TryParse(Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU")??"-1",out int gpu)||gpu< -1)
             throw new ArgumentException("Invalid diarizer GPU index.");
