@@ -27,6 +27,10 @@ try{
     await session.RunAsync();
     return 0;
 }catch(OperationCanceledException){return 0;}
+catch(SpeechSetupException ex){
+    // Only our own configuration diagnostics are printed; never provider messages or captured speech.
+    Console.Error.WriteLine("Roots speech setup: "+ex.Message);return 1;
+}
 catch(Exception ex){
     // Captured words, provider response bodies and credentials must never enter logs.
     Console.Error.WriteLine("Roots speech stopped: "+ex.GetType().Name+". Verify the configured local services and capture route.");
@@ -35,8 +39,19 @@ catch(Exception ex){
 
 namespace Wds.Roots.Speech
 {
+    internal sealed class SpeechSetupException(string message):Exception(message){}
+    internal static class SpeechSetup
+    {
+        internal static string RequireFile(string path,string label,string remedy){
+            if(!Path.IsPathFullyQualified(path)||!File.Exists(path))
+                throw new SpeechSetupException(label+" is missing: "+(string.IsNullOrWhiteSpace(path)?"(not configured)":path)+". "+remedy);
+            return path;
+        }
+        internal static string EnvironmentFile(string name)=>RequireFile(Environment.GetEnvironmentVariable(name)??"",name,
+            "Set "+name+" to the existing local file; no model is downloaded automatically.");
+    }
     internal sealed record SpeechOptions(int? Pid,string Target,bool Interpret,bool Record,bool Raw,
-        string Root,string SixStarsRoot,string Asr,string Tts,VoicePreset? Voice,bool Discover,bool RememberFictional)
+        string Root,string Asr,string Tts,VoicePreset? Voice,bool Discover,bool RememberFictional)
     {
         internal static (int? Pid,bool Record) CaptureScope(string? requestedPid,bool all,bool record,bool noRecord){
             if(record&&noRecord)throw new ArgumentException("Conflicting recording switches.");
@@ -66,16 +81,14 @@ namespace Wds.Roots.Speech
             if(!interpret&&!record)throw new ArgumentException("Enable recording or interpretation.");
             if(interpret&&!VoiceLanguageNormalizer.IsSupported(target))throw new ArgumentException("Target is unsupported by the existing Qwen voice service.");
             string root=Path.GetFullPath(Environment.CurrentDirectory);
-            string six=Environment.GetEnvironmentVariable("SIX_STARS_ROOT")??"";
-            if(!Path.IsPathFullyQualified(six)||!Directory.Exists(six))throw new ArgumentException("Set SIX_STARS_ROOT.");
             string asr=SpeechEndpoint.Loopback(Get("--asr")??"http://127.0.0.1:8000/inference");
             string tts=SpeechEndpoint.Loopback(Get("--tts")??"http://127.0.0.1:8101");
-            var preset=interpret?VoicePreset.Load(six,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
+            var preset=interpret?VoicePreset.Load(AppContext.BaseDirectory,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
             bool remember=flags.Contains("--remember-fictional-voices");
             bool discover=flags.Contains("--discover-voices")||remember;
             if(discover&&(!interpret||flags.Contains("--raw")))
                 throw new ArgumentException("Voice discovery requires interpretation and isolated speech.");
-            return new(pid,target,interpret,record,flags.Contains("--raw"),root,six,asr,tts,preset,discover,remember);
+            return new(pid,target,interpret,record,flags.Contains("--raw"),root,asr,tts,preset,discover,remember);
         }
 
     }
@@ -116,12 +129,20 @@ namespace Wds.Roots.Speech
             stop.Cancel();children.Dispose();tree?.Dispose();native?.Dispose();stop.Dispose();
         }
         private static HttpClient LocalClient()=>new(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false});
-        private static string RequiredPath(string name){
-            string path=Environment.GetEnvironmentVariable(name)??"";
-            if(!Path.IsPathFullyQualified(path)||!File.Exists(path))throw new FileNotFoundException(name);
-            return path;
-        }
         public async Task RunAsync(){
+            // Check local dependencies before creating devices, starting capture or connecting providers.
+            string helper=SpeechSetup.RequireFile(Path.Combine(options.Root,"build","desktop-surface","Release","roots-surface-audio.exe"),
+                "Native WASAPI helper","Run build-speech.cmd.");
+            string tokenPath=SpeechSetup.RequireFile(Path.Combine(local,"translation-token.txt"),"Roots translation token",
+                "Start the existing Roots host with launch.cmd.");
+            string? python=null,checkpoint=null,separatorScript=null;
+            if(!options.Raw){
+                python=SpeechSetup.EnvironmentFile("ROOTS_INWORLD_PYTHON");
+                checkpoint=SpeechSetup.EnvironmentFile("ROOTS_INWORLD_CHECKPOINT");
+                separatorScript=SpeechSetup.RequireFile(Path.Combine(options.Root,"native","desktop-surface","audio","inworld_worker.py"),
+                    "Inworld worker script","Restore the existing Roots checkout.");
+            }
+            if(options.Discover)SpeakerWorker.CheckConfiguration(options.Root);
             using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
             using var self=Process.GetCurrentProcess();
             var anchor=target??self; // exclude the actual DirectSound renderer and its children
@@ -141,26 +162,26 @@ namespace Wds.Roots.Speech
             using var ttsClient=LocalClient();
             using var generator=options.Interpret?new QwenCppHttpStreamingVoiceGenerator(new QwenCppHttpTtsOptions{
                 BaseUrl=options.Tts,ResponseFormat="pcm",PcmPacketMilliseconds=120,TimeoutSeconds=15},ttsClient):null;
-            if(generator!=null){using var deadline=CancellationTokenSource.CreateLinkedTokenSource(Token);
+            if(generator!=null){Console.WriteLine("Roots speech: connecting to local Six Stars Qwen TTS.");
+                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));await generator.ConnectAsync(deadline.Token);}
             // The separator is explicitly configured and uses the pre-existing pinned
             // worker. There is no silent raw/hosted fallback or model provisioning.
+            if(!options.Raw)Console.WriteLine("Roots speech: opening Inworld separator.");
             await using var separator=options.Raw?null:await InworldStereoSeparator.OpenAsync(
-                RequiredPath("ROOTS_INWORLD_PYTHON"),Path.Combine(options.Root,"native","desktop-surface","audio","inworld_worker.py"),
-                RequiredPath("ROOTS_INWORLD_CHECKPOINT"),Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??"cuda",
+                python!,separatorScript!,checkpoint!,Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??"cuda",
                 epoch,Token,children.Attach);
+            if(options.Discover)Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
             await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
                 options.RememberFictional?(target?.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
                 speakerWorker.ModelFingerprint,options.RememberFictional,local,
-                File.ReadAllText(Path.Combine(local,"translation-token.txt")).Trim(),Token);
+                File.ReadAllText(tokenPath).Trim(),Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
             var renderer=generator==null?null:new ForgeVoiceRenderer(generator,options.Voice!);
-            await using var translation=new SurfaceTranslationSocket(Path.Combine(local,"translation-token.txt"),Token);
+            await using var translation=new SurfaceTranslationSocket(tokenPath,Token);
             using var detector=new FastTextLanguageDetectionService();
-            string helper=Path.Combine(options.Root,"build","desktop-surface","Release","roots-surface-audio.exe");
-            if(!File.Exists(helper))throw new FileNotFoundException("Build speech first.");
             var start=new ProcessStartInfo(helper){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
             start.ArgumentList.Add(anchor.Id.ToString(CultureInfo.InvariantCulture));start.ArgumentList.Add(processCreation);
             if(target==null)start.ArgumentList.Add("--exclude-tree");

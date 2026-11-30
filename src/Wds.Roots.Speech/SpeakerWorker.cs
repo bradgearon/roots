@@ -30,31 +30,31 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     private static async Task DrainAsync(StreamReader reader){
         try{while(await reader.ReadLineAsync()!=null){}}catch(IOException){}catch(ObjectDisposedException){}
     }
-    private static string Pinned(string name){
-        string path=Environment.GetEnvironmentVariable(name)??"";
+    private static string ModelPath(string name){
+        string path=SpeechSetup.EnvironmentFile(name);
         string hash=Environment.GetEnvironmentVariable(name+"_SHA256")??"";
-        // Defaults match Ensure-SpeakerDependencies.ps1. Explicit custom
-        // model paths require their own checksum, never an inferred trust pin.
-        if(path.Length==0&&hash.Length==0){
-            string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Roots","models","speaker-v1");
-            (path,hash)=name switch{
-                "ROOTS_DIAR_MODEL"=>(Path.Combine(root,"Nemotron-3-Diarization.q8_0.gguf"),"08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"),
-                "ROOTS_CAM_MODEL"=>(Path.Combine(root,"3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),"53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"),
-                _=>throw new ArgumentException("Unknown speaker model.")
-            };
-        }
-        if(!Path.IsPathFullyQualified(path)||!File.Exists(path)||hash.Length!=64||!hash.All(Uri.IsHexDigit))
-            throw new ArgumentException("Explicit pinned speaker model configuration required: "+name);
-        using var f=File.OpenRead(path);
-        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),hash,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Speaker model checksum mismatch.");
+        if(hash.Length!=64||!hash.All(Uri.IsHexDigit))
+            throw new SpeechSetupException("Set "+name+"_SHA256 to the verified 64-character SHA-256 of the existing model.");
         return path;
     }
+    private static string Pinned(string name){
+        string path=ModelPath(name);
+        string hash=Environment.GetEnvironmentVariable(name+"_SHA256")!;
+        using var f=File.OpenRead(path);
+        if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),hash,StringComparison.OrdinalIgnoreCase))
+            throw new SpeechSetupException(name+" checksum mismatch; verify the existing pinned model.");
+        return path;
+    }
+    private static string WorkerPath(string root)=>SpeechSetup.RequireFile(
+        Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
+            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe"),
+        "Native speaker worker (--discover-voices)",
+        "Set ROOTS_SPEAKER_BUILD=1 and configure the existing NeMo/sherpa SDK paths before build-speech.cmd, or omit --discover-voices for ordinary speech translation.");
+    internal static void CheckConfiguration(string root){
+        WorkerPath(root);ModelPath("ROOTS_DIAR_MODEL");ModelPath("ROOTS_CAM_MODEL");
+    }
     public static async Task<SpeakerWorker> OpenAsync(string root,ChildProcessJob owner,CancellationToken ct){
-        string exe=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_WORKER")??
-            Path.Combine(root,"build","desktop-surface","speaker","Release","roots-speaker-worker.exe");
-        if(!Path.IsPathFullyQualified(exe)||!File.Exists(exe))throw new FileNotFoundException("Build native speaker worker first.");
+        string exe=WorkerPath(root);
         string diar=Pinned("ROOTS_DIAR_MODEL"),cam=Pinned("ROOTS_CAM_MODEL");
         if(!int.TryParse(Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU")??"-1",out int gpu)||gpu< -1)
             throw new ArgumentException("Invalid diarizer GPU index.");
@@ -63,8 +63,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
         start.ArgumentList.Add(diar);start.ArgumentList.Add(cam);start.ArgumentList.Add(gpu.ToString(CultureInfo.InvariantCulture));
         // Both model files are verified above; the SDKs load only these paths.
         var p=Process.Start(start)??throw new IOException("Speaker worker failed to start.");
-        var worker=new SpeakerWorker(p,(Environment.GetEnvironmentVariable("ROOTS_CAM_MODEL_SHA256")??
-            "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b").ToLowerInvariant());
+        var worker=new SpeakerWorker(p,(Environment.GetEnvironmentVariable("ROOTS_CAM_MODEL_SHA256")??"").ToLowerInvariant());
         try{
             owner.Attach(p);
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
