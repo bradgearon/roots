@@ -55,11 +55,11 @@ public sealed class FastTextLanguageDetectionService : ILanguageDetectionService
         var timer = Stopwatch.StartNew();
         token.ThrowIfCancellationRequested();
         string clean = Whitespace.Replace(surface ? text : Noise.Replace(text, " "), " ").Trim();
-        int letters = clean.Count(char.IsLetter);
+        int letters = surface ? 0 : clean.Count(char.IsLetter);
         LanguageDetectionResult Unknown() => new("und", 0, false, ModelName, timer.ElapsedMilliseconds);
         // Even one or two characters can form a complete UI label. Score
         // them normally; keep the separate reliability/margin policy below.
-        if (letters == 0) return Unknown();
+        if (!surface && letters == 0) return Unknown();
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
