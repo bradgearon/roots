@@ -154,26 +154,43 @@ public sealed class SmartSurfaceAudioReader
                 bool replace=ready&&backgroundTags[slot]==outputAt;
                 int l=replace?background[at]:original[at],r=replace?background[at+1]:original[at+1];
                 ++outputAt;
-                if(replace){
-                    long buffered=speechEnd-speechAt;
-                    if(!speechStarted&&buffered>0&&(buffered>=startup||finishedThrough>speechAt)){
-                        speechStarted=true;rampFrames=Rate/200; // 5 ms recovery ramp
-                    }
-                    if(speechStarted&&buffered>0){
-                        int pos=(int)(speechAt%SpeechCapacity)*2;
-                        double gain=rampFrames>0?1.0-rampFrames/(Rate/200.0):1.0;
-                        l+=(int)(speech[pos]*gain);r+=(int)(speech[pos+1]*gain);
-                        if(rampFrames>0)--rampFrames;
-                        ++speechAt;
-                    }else if(speechStarted){
-                        // An unexpected gap pauses only speech, not the output
-                        // clock or soundtrack. Refill before the next speech.
-                        if(element!=0)++Underflows;
-                        speechStarted=false;
-                    }
-                }
+                if(replace)MixSpeech(ref l,ref r);
                 interleavedStereo[i]=Saturate(l);interleavedStereo[i+1]=Saturate(r);
             }
         }
+    }
+    // Interpretation is a distinct mode. It never claims the source is
+    // routed or mutes/mixes another application's original endpoint.
+    // A persistent output callback can drain this FIFO even without source PCM.
+    public void ReadInterpretation(Span<short> interleavedStereo)
+    {
+        if(interleavedStereo.Length%2!=0)throw new ArgumentException("Incomplete stereo frame.");
+        lock(gate){
+            for(int i=0;i<interleavedStereo.Length;i+=2){
+                int l=0,r=0;
+                if(ready)MixSpeech(ref l,ref r);
+                interleavedStereo[i]=Saturate(l);interleavedStereo[i+1]=Saturate(r);
+            }
+        }
+    }
+    private void MixSpeech(ref int l,ref int r)
+    {
+        long buffered=speechEnd-speechAt;
+        if(!speechStarted&&buffered>0&&(buffered>=startup||finishedThrough>speechAt)){
+            speechStarted=true;rampFrames=Rate/200; // 5 ms recovery ramp
+        }
+        if(speechStarted&&buffered>0){
+            int pos=(int)(speechAt%SpeechCapacity)*2;
+            double gain=rampFrames>0?1.0-rampFrames/(Rate/200.0):1.0;
+            l+=(int)(speech[pos]*gain);r+=(int)(speech[pos+1]*gain);
+            if(rampFrames>0)--rampFrames;
+            ++speechAt;
+        }else if(speechStarted){
+            // An unexpected gap pauses only speech, not the output
+            // clock or soundtrack. Refill before the next speech.
+            if(element!=0)++Underflows;
+            speechStarted=false;
+        }
+
     }
 }

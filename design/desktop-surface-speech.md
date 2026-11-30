@@ -3,6 +3,10 @@
 Status: proposed companion to [Desktop Surface and Experience](desktop-surface-experience.md), 2026-11-27. No runtime code or model configuration changes.
 Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 
+## First integration branch
+
+See [Desktop live speech](desktop-surface-live-speech.md) for the opt-in native WASAPI / existing Six Stars provider implementation, build commands, independent continuous interpretation and remaining verified-route requirements. The contract below remains the target, not a claim that all gates are complete.
+
 ## 1. Architecture decision
 
 Roots captures the authorized application's original audio stream and sends it to the Six Stars speech service as-is, with format and timing metadata. Roots does not need its own separate ASR, VAD, or voice-classification implementation. The Six Stars adapter owns those functions, including any necessary normalization, resampling or segmentation. Recognition produces time-aligned text and voice evidence. Roots uses the existing language detection and translation path, then asks Six Stars to render the translated speech with the chosen preset voice. Do not send a conversational prompt to a Star: this is faithful translation/dubbing, not a character response or roleplay.

@@ -6,5 +6,7 @@
     <Compile Include="../../src/Wds.Roots.Api/Surface/SmartSurfaceAudioReader.cs" Link="SmartSurfaceAudioReader.cs" />
     <Compile Include="../../src/Wds.Roots.Api/Surface/SurfaceAudioSession.cs" Link="SurfaceAudioSession.cs" />
     <Compile Include="../../src/Wds.Roots.Api/Surface/InworldStereoSeparator.cs" Link="InworldStereoSeparator.cs" />
+    <Compile Include="../../src/Wds.Roots.Speech/SpeechPcm.cs" Link="SpeechPcm.cs" />
+    <Compile Include="../../src/Wds.Roots.Speech/SpeechChecks.cs" Link="SpeechChecks.cs" />
   </ItemGroup>
 </Project>

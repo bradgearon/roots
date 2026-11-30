@@ -1,0 +1,32 @@
+name: Desktop speech checks
+on:
+  pull_request:
+    paths:
+      - 'src/Wds.Roots.Speech/**'
+      - 'src/Wds.Roots.Api/Surface/**'
+      - 'native/desktop-surface/audio/**'
+      - 'native/desktop-surface/CMakeLists.txt'
+      - 'tests/Roots.SurfaceChecks/**'
+      - 'scripts/Build-DesktopSpeech.ps1'
+      - 'build-speech.cmd'
+      - 'launch-speech.cmd'
+      - '.github/workflows/desktop-speech.yml'
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Compile native process capture
+        run: |
+          cmake -S native/desktop-surface -B build/desktop-surface -G "Visual Studio 17 2022" -A x64 -DROOTS_SURFACE_OCR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/desktop-surface --config Release --target roots-surface-audio
+      - name: Model-free speech framing, PCM and Surface checks
+        run: dotnet run --project tests/Roots.SurfaceChecks -c Release
+      # The actual Six Stars project is private. Do not fetch it in public CI,
+      # request broad credentials, or check in the private provider source.
+      # Use build-speech.cmd with the existing local Six Stars checkout.

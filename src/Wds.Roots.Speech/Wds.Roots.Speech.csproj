@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net9.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <SixStarsRoot Condition="'$(SixStarsRoot)' == ''">$(SIX_STARS_ROOT)</SixStarsRoot>
+  </PropertyGroup>
+  <Target Name="RequireSixStars" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(SixStarsRoot)' == '' Or !Exists('$(SixStarsRoot)/src/Wds.SixStars.Api/Wds.SixStars.Api.csproj')" Text="Set SIX_STARS_ROOT to your existing Six Stars source checkout. No runtime is downloaded." />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="../Wds.Roots.Api/Wds.Roots.Api.csproj" />
+    <ProjectReference Include="../Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
+    <ProjectReference Include="$(SixStarsRoot)/src/Wds.SixStars.Api/Wds.SixStars.Api.csproj" />
+    <PackageReference Include="NAudio" Version="3.1.1-preview.1" />
+    <Compile Include="../Wds.Roots.Host/Runtime/ChildProcessJob.cs" Link="Runtime/ChildProcessJob.cs" />
+    <Compile Include="../Wds.Roots.Experience/SurfaceTranslationSocket.cs" Link="SurfaceTranslationSocket.cs" />
+  </ItemGroup>
+</Project>
