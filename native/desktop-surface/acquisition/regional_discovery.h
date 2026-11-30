@@ -87,6 +87,17 @@ inline void includeKnownText(FrameChangeMap& dirty,std::vector<PixelRect> const&
         if(!dirty.includeRect(context,w,h))dirty=allDiscoveryTiles();
     }
 }
+// Detector proposals are padded around glyphs. A known line covers a
+// proposal only if nearly all of it lies in that line, not merely if their
+// intersection is large relative to the smaller of the two rectangles.
+inline bool knownCoversProposal(PixelRect known,PixelRect proposal,int w,int h){
+    const int tolerance=std::clamp((known.bottom-known.top)/5,4,16);
+    const auto padded=padRegion(known,w,h,tolerance,tolerance);
+    if(!regionArea(proposal))return false;
+    PixelRect overlap{std::max(padded.left,proposal.left),std::max(padded.top,proposal.top),
+        std::min(padded.right,proposal.right),std::min(padded.bottom,proposal.bottom)};
+    return regionArea(overlap)*100>=regionArea(proposal)*90;
+}
 // A DB box abutting an artificial ROI edge can be the first/last half of
 // a line. OCR can use the surrounding verified native-resolution snapshot.
 // Do not expand against a physical window boundary or through a mask.
@@ -150,13 +161,17 @@ public:
     }
     RegionDemand take(uint64_t now){
         RegionDemand out;
-        if(!initialized||now-lastRecovery>=recoveryMs){
-            out.full=true;out.tiles=allDiscoveryTiles();
-            out.reason=initialized?RegionTrigger::recovery:RegionTrigger::initial;
+        auto recovery=[&]{
+            RegionDemand result;
+            result.full=true;result.tiles=allDiscoveryTiles();
+            result.reason=initialized?RegionTrigger::recovery:RegionTrigger::initial;
             initialized=true;lastRecovery=now;
             for(auto& c:cells){c=Cell{};c.ever=true;c.submitted=now;}
-            return out;
-        }
+            return result;
+        };
+        // A ready popup must not wait for an unrelated recovery pass.
+        // A separate hard deadline still prevents perpetual recovery starvation.
+        if(!initialized||now-lastRecovery>=2*recoveryMs)return recovery();
         for(size_t i=0;i<cells.size();++i){
             auto& c=cells[i];
             if(!c.pending||(c.ever&&now-c.submitted<minIntervalMs))continue;
@@ -168,6 +183,7 @@ public:
             out.tiles.bits[i/32]|=uint32_t(1)<<(i%32);
             c=Cell{};c.ever=true;c.submitted=now;
         }
+        if(out.reason==RegionTrigger::none&&now-lastRecovery>=recoveryMs)return recovery();
         return out;
     }
 };
