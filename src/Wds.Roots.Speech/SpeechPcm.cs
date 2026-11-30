@@ -8,6 +8,12 @@ namespace Wds.Roots.Speech;
 internal sealed class SpeechSetupException(string message):Exception(message){}
 internal static class SpeechSetup
 {
+    internal static string OutputBackend(string? value){
+        string backend=string.IsNullOrWhiteSpace(value)?"wasapi":value.Trim().ToLowerInvariant();
+        if(backend is not ("wasapi" or "directsound"))throw new SpeechSetupException("ROOTS_SPEECH_OUTPUT must be wasapi or directsound.");
+        return backend;
+    }
+    internal static bool ShouldStartPlayback(int buffered,int startup,bool ended)=>buffered>0&&(buffered>=startup||ended);
     internal static (int? Pid,bool Record) CaptureScope(string? requestedPid,bool all,bool record,bool noRecord){
         if(record&&noRecord)throw new ArgumentException("Conflicting recording switches.");
         if(requestedPid==null)return (null,record);
