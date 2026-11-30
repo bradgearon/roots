@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -30,6 +31,9 @@ try{
 catch(SpeechSetupException ex){
     // Only our own configuration diagnostics are printed; never provider messages or captured speech.
     Console.Error.WriteLine("Roots speech setup: "+ex.Message);return 1;
+}
+catch(SpeechRuntimeException ex){
+    Console.Error.WriteLine("Roots speech stopped: "+ex.Message);return 1;
 }
 catch(Exception ex){
     // Captured words, provider response bodies and credentials must never enter logs.
@@ -94,6 +98,28 @@ namespace Wds.Roots.Speech
     }
 
     internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
+    internal sealed class SpeechRuntimeException(string message,Exception? inner=null):IOException(message,inner){}
+
+    // Limit actual queued PCM duration, not the size of individual WASAPI packets.
+    internal sealed class AudioFrameQueue(int seconds,string label){
+        private readonly Channel<CaptureFrame> queue=Channel.CreateBounded<CaptureFrame>(new BoundedChannelOptions(seconds*200){
+            SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
+        private long frames;
+        public long BufferedFrames=>Interlocked.Read(ref frames);
+        public void Add(CaptureFrame frame){
+            long pending=Interlocked.Add(ref frames,frame.Frames);
+            if(pending>seconds*(long)SurfaceWire.AudioRate||!queue.Writer.TryWrite(frame)){
+                Interlocked.Add(ref frames,-(long)frame.Frames);
+                throw new SpeechRuntimeException(label+" backlog exceeded ("+seconds+" seconds of PCM); inference is not keeping up.");
+            }
+        }
+        public async IAsyncEnumerable<CaptureFrame> ReadAllAsync([EnumeratorCancellation] CancellationToken ct){
+            await foreach(var frame in queue.Reader.ReadAllAsync(ct)){
+                Interlocked.Add(ref frames,-(long)frame.Frames);yield return frame;
+            }
+        }
+        public void Complete()=>queue.Writer.TryComplete();
+    }
     internal sealed record TranscriptJob(ulong Number,DateTimeOffset Start,DateTimeOffset End,string Text,string? TrackId=null);
     internal sealed record VoiceJob(TranscriptJob Source,string Text);
 
@@ -102,7 +128,8 @@ namespace Wds.Roots.Speech
         private readonly SpeechOptions options;
         private readonly CancellationTokenSource stop=new();
         private readonly ChildProcessJob children=ChildProcessJob.Create();
-        private readonly Channel<CaptureFrame> capture=Channel.CreateBounded<CaptureFrame>(new BoundedChannelOptions(64){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
+        private readonly AudioFrameQueue capture=new(4,"WASAPI capture");
+        private readonly AudioFrameQueue isolated=new(12,"Whisper input");
         private readonly Channel<TranscriptJob> transcripts=Channel.CreateBounded<TranscriptJob>(new BoundedChannelOptions(8){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly Channel<VoiceJob> voices=Channel.CreateBounded<VoiceJob>(new BoundedChannelOptions(4){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly string local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Roots");
@@ -110,7 +137,8 @@ namespace Wds.Roots.Speech
         private readonly ulong epoch=1;
         private readonly ExperienceCaptureControl control;
         private string policyEpoch="";
-        private long completed,spoken,dropped,translationDropped;
+        private long completed,spoken,dropped,translationDropped,capturedFrames,isolatedFrames,clockGaps;
+        private long lastGapSerial;
         private int speechDisabled;
         private string processName="";
         private NativeTree? tree;
@@ -198,32 +226,55 @@ namespace Wds.Roots.Speech
             if(target==null&&options.Record)Console.WriteLine("System playback transcript recording enabled explicitly; no original PCM is stored.");
             if(options.Raw)Console.WriteLine("Raw diagnostic mode: Inworld separation disabled explicitly.");
             var tasks=new List<Task>{
-                CaptureAsync(native.StandardOutput.BaseStream),
-                speakerWorker==null?RecognizeAsync(asr,separator):
-                    RecognizeDiarizedAsync(asr,separator!,speakerWorker,speakerTracks!),
-                TranslateAsync(detector,translation),
-                WatchAsync()
+                Stage("WASAPI capture",()=>CaptureAsync(native.StandardOutput.BaseStream)),
+                Stage("translation",()=>TranslateAsync(detector,translation)),
+                Stage("capture watchdog",WatchAsync)
             };
-            if(renderer!=null&&output!=null)tasks.Add(SpeakAsync(renderer,output,speakerTracks,speechStop.Token));
+            if(speakerWorker==null){
+                // Completed-utterance Whisper HTTP calls must never block
+                // Inworld or the native capture pipe while inference runs.
+                tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator)));
+                tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
+            }else tasks.Add(Stage("Inworld / speaker discovery / Whisper",()=>RecognizeDiarizedAsync(asr,separator!,speakerWorker,speakerTracks!)));
+            if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / DirectSound playback",()=>SpeakAsync(renderer,output,speakerTracks,speechStop.Token)));
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
             }catch(Exception ex) when(!Token.IsCancellationRequested){
                 RecordGap(ex is OperationCanceledException?"provider_deadline":"capture_or_provider_failure");
-                if(ex is OperationCanceledException)throw new IOException("Local speech provider deadline exceeded.",ex);
+                if(ex is OperationCanceledException)throw new SpeechRuntimeException("Local speech provider deadline exceeded.",ex);
                 throw;
             }finally{
                 stop.Cancel();
                 children.Dispose(); // stop native capture and owned separator even if an inference call stalls
-                capture.Writer.TryComplete();transcripts.Writer.TryComplete();voices.Writer.TryComplete();
+                capture.Complete();isolated.Complete();transcripts.Writer.TryComplete();voices.Writer.TryComplete();
                 try{await Task.WhenAll(tasks);}catch{}
                 try{await drain;}catch{}
-                if(native.HasExited&&native.ExitCode!=0&&completed==0)
-                    Console.Error.WriteLine("Native capture exit code: "+native.ExitCode);
-                Console.WriteLine($"Roots speech stopped. Transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output refills {output?.Underflows??0}.");
+                if(native.HasExited&&native.ExitCode is >=2 and <=11)
+                    Console.Error.WriteLine("Native capture exit code: "+native.ExitCode+" ("+CaptureExitReason(native.ExitCode)+").");
+                Console.WriteLine($"Roots speech stopped. Captured {capturedFrames/(double)SurfaceWire.AudioRate:0.00}s; isolated/PCM {isolatedFrames/(double)SurfaceWire.AudioRate:0.00}s; clock gaps {clockGaps}; transcripts {completed}; spoken {spoken}; expired/skipped synthesis {dropped}; skipped translation {translationDropped}; output refills {output?.Underflows??0}.");
             }
         }
 
+        private async Task Stage(string name,Func<Task> work){
+            try{await work();}
+            catch(OperationCanceledException) when(Token.IsCancellationRequested){throw;}
+            catch(Exception ex){
+                string detail=ex switch{
+                    SpeechRuntimeException e=>e.Message,
+                    InworldStreamException e=>e.Message,
+                    OperationCanceledException=>"worker deadline or audio device cancellation",
+                    _=>ex.GetType().Name+" (HRESULT 0x"+ex.HResult.ToString("X8",CultureInfo.InvariantCulture)+")"
+                };
+                throw new SpeechRuntimeException(name+": "+detail,ex);
+            }
+        }
+        internal static string CaptureExitReason(int code)=>code switch{
+            2=>"capture anchor invalid",3=>"desktop unavailable or focus lost",4=>"WASAPI activation failed",5=>"audio client initialization failed",
+            6=>"capture pipe closed",7=>"WASAPI packet or device failure",8=>"audio discontinuity",9=>"another Roots speech session active",
+            10=>"invalid WASAPI timestamp",11=>"oversized audio packet",_=>"native worker stopped"
+        };
+        private SpeechRuntimeException CaptureExited(int code)=>new("native exit "+code+" ("+CaptureExitReason(code)+")");
         private async Task CaptureAsync(Stream stream){
             byte[] magic=new byte[4];
             using(var start=CancellationTokenSource.CreateLinkedTokenSource(Token)){
@@ -235,20 +286,37 @@ namespace Wds.Roots.Speech
             uint offset=0;ulong firstQpc=0;
             while(!Token.IsCancellationRequested){
                 int n=await stream.ReadAsync(h.AsMemory(0,1),Token);
-                if(n==0){await native!.WaitForExitAsync(Token);if(native.ExitCode!=0)throw new IOException("Capture discontinuity.");return;}
+                if(n==0){await native!.WaitForExitAsync(Token);if(native.ExitCode!=0)throw CaptureExited(native.ExitCode);return;}
                 await stream.ReadExactlyAsync(h.AsMemory(1),Token);
-                var (frames,qpc)=SpeechPcm.Header(h);
+                var (frames,qpc,flags)=SpeechPcm.Header(h);
                 byte[] pcm=new byte[(int)frames*4];await stream.ReadExactlyAsync(pcm,Token);
                 if(firstQpc==0){
                     firstQpc=qpc;
                     double lag=Stopwatch.GetTimestamp()/(double)Stopwatch.Frequency-qpc/10000000.0;
-                    if(lag is < -0.5 or >10)throw new InvalidDataException("Capture clock not aligned.");
+                    if(lag is < -0.5 or >10)throw new SpeechRuntimeException($"first capture timestamp invalid (lag {lag:0.000}s)");
                     sourceStart=DateTimeOffset.UtcNow.AddSeconds(-lag);
                 }
                 double delta=(qpc-(double)firstQpc)/10000000.0-offset/(double)SurfaceWire.AudioRate;
-                if(Math.Abs(delta)>0.25||offset>uint.MaxValue-frames)throw new IOException("Audio timeline discontinuity.");
+                // A flag does not necessarily imply a missing time interval.
+                // Mark real gaps; insert only bounded, explicitly unobserved
+                // silence to keep subsequent PCM aligned to its sample clock.
+                if(flags!=0||Math.Abs(delta)>0.05){
+                    Interlocked.Increment(ref clockGaps);
+                    Console.Error.WriteLine($"WASAPI coverage discontinuity: flags {flags}, clock delta {delta:0.000}s.");
+                    RecordGap("wasapi_discontinuity");
+                }
+                if(delta>0.05&&delta<=2.0){
+                    uint missing=(uint)Math.Round(delta*SurfaceWire.AudioRate);
+                    if(offset>uint.MaxValue-missing)throw new SpeechRuntimeException("Audio sample counter exhausted.");
+                    while(missing>0){
+                        uint count=Math.Min(missing,(uint)SurfaceWire.MaxAudioFrames);
+                        capture.Add(new(offset,count,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),new byte[(int)count*4]));
+                        offset+=count;missing-=count;
+                    }
+                }else if(delta>2.0||delta< -0.25)throw new SpeechRuntimeException($"audio timeline discontinuity ({delta:0.000}s); stopped without inventing audio coverage");
+                if(offset>uint.MaxValue-frames)throw new SpeechRuntimeException("Audio sample counter exhausted.");
                 var packet=new CaptureFrame(offset,frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),pcm);
-                if(!capture.Writer.TryWrite(packet))throw new IOException("Capture backlog exceeded; stopping without spooling PCM.");
+                capture.Add(packet);Interlocked.Add(ref capturedFrames,frames);
                 offset+=frames;
                 Interlocked.Exchange(ref lastCaptureUtcMs,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate).ToUnixTimeMilliseconds());
             }
@@ -257,7 +325,7 @@ namespace Wds.Roots.Speech
             if(tree==null)return;
             long ms=Interlocked.Read(ref lastCaptureUtcMs);
             if(ms<=0)return;
-            string id=$"local:experience:speech:{run}:coverage-gap";
+            string id=$"local:experience:speech:{run}:coverage-gap:{Interlocked.Increment(ref lastGapSerial)}";
             try{
                 control.TryCommit(policyEpoch,()=>tree.Observe([
                     new Observation("record.experience.body",id,"Speech coverage interrupted.","en",ms),
@@ -271,14 +339,31 @@ namespace Wds.Roots.Speech
         private async Task WatchAsync(){
             using var tick=new PeriodicTimer(TimeSpan.FromMilliseconds(200));
             while(await tick.WaitForNextTickAsync(Token)){
-                if(native?.HasExited==true){if(native.ExitCode!=0)throw new IOException("Native capture stopped unexpectedly.");return;}
+                if(native?.HasExited==true){if(native.ExitCode!=0)throw CaptureExited(native.ExitCode);return;}
                 if(options.Record){
                     var current=control.Read();
                     if(!current.Enabled||current.Epoch!=policyEpoch)return;
                 }
             }
         }
-        private async Task RecognizeAsync(IWhisperSpeechStreamer asr,InworldStereoSeparator? separator){
+        private async Task SeparateAsync(InworldStereoSeparator? separator){
+            try{
+                await foreach(var f in capture.ReadAllAsync(Token)){
+                    if(separator==null){
+                        isolated.Add(f with{Pcm=SpeechPcm.Mono(f.Pcm)});
+                        Interlocked.Add(ref isolatedFrames,f.Frames);
+                    }else{
+                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
+                        foreach(var separated in await separator.PushSeparatedAsync(input,Token)){
+                            var p=separated.Background;
+                            isolated.Add(new(p.Ordinal,p.Frames,sourceStart.AddSeconds(p.Ordinal/(double)SurfaceWire.AudioRate),separated.VoiceMonoPcm));
+                            Interlocked.Add(ref isolatedFrames,p.Frames);
+                        }
+                    }
+                }
+            }finally{isolated.Complete();}
+        }
+        private async Task RecognizeAsync(IWhisperSpeechStreamer asr){
             var format=new PcmAudioFormat{SampleRateHz=SurfaceWire.AudioRate,Channels=1,BitsPerSample=16,Encoding="pcm_s16le"};
             var pipeline=new WhisperSpeechInputPipeline(asr,new RmsSpeechActivityDetector(),new VoiceCaptureSettings{
                 RequireHotwordWhenIdle=false,MuteInputWhileStarSpeaking=false,MinSoundMs=100,PreRollMs=200,
@@ -314,14 +399,7 @@ namespace Wds.Roots.Speech
                     CapturedAt=sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),Source="roots-wasapi"},Token);
             }
             try{
-                await foreach(var f in capture.Reader.ReadAllAsync(Token)){
-                    if(separator==null)await Feed(SpeechPcm.Mono(f.Pcm),f.Offset,f.Frames);
-                    else{
-                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
-                        foreach(var separated in await separator.PushSeparatedAsync(input,Token))
-                            await Feed(separated.VoiceMonoPcm,separated.Background.Ordinal,separated.Background.Frames);
-                    }
-                }
+                await foreach(var f in isolated.ReadAllAsync(Token))await Feed(f.Pcm,f.Offset,f.Frames);
             }finally{await pipeline.CancelListeningAsync(CancellationToken.None);}
         }
 
@@ -347,10 +425,12 @@ namespace Wds.Roots.Speech
                     }
                 }
                 try{
-                    await foreach(var f in capture.Reader.ReadAllAsync(ct)){
+                    await foreach(var f in capture.ReadAllAsync(ct)){
                         var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset,f.Frames,0,0,f.Pcm);
-                        foreach(var separated in await separator.PushSeparatedAsync(input,ct))
+                        foreach(var separated in await separator.PushSeparatedAsync(input,ct)){
+                            Interlocked.Add(ref isolatedFrames,separated.Background.Frames);
                             Queue(await worker.PushAsync(separated.VoiceMonoPcm,separated.Background.Ordinal,ct));
+                        }
                     }
                     if(!ct.IsCancellationRequested)Queue(await worker.FinishAsync(ct));
                 }finally{regions.Writer.TryComplete();}
