@@ -1,7 +1,52 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using Wds.Roots.Api.Surface;
 
 namespace Wds.Roots.Speech;
+
+internal sealed class SpeechSetupException(string message):Exception(message){}
+internal static class SpeechSetup
+{
+    internal static (int? Pid,bool Record) CaptureScope(string? requestedPid,bool all,bool record,bool noRecord){
+        if(record&&noRecord)throw new ArgumentException("Conflicting recording switches.");
+        if(requestedPid==null)return (null,record);
+        if(all||!int.TryParse(requestedPid,out int pid)||pid<=0||pid==Environment.ProcessId)
+            throw new ArgumentException("Invalid or conflicting source scope.");
+        return (pid,!noRecord); // preserve legacy opt-in process recording behavior
+    }
+    internal static string RequireFile(string path,string label,string remedy){
+        if(!Path.IsPathFullyQualified(path)||!File.Exists(path))
+            throw new SpeechSetupException(label+" is missing: "+(string.IsNullOrWhiteSpace(path)?"(not configured)":path)+". "+remedy);
+        return path;
+    }
+    internal static string EnvironmentFile(string name)=>RequireFile(Environment.GetEnvironmentVariable(name)??"",name,
+        "Set "+name+" to the existing local file; no model is downloaded automatically.");
+}
+internal sealed record CaptureFrame(uint Offset,uint Frames,DateTimeOffset Start,byte[] Pcm);
+internal sealed class SpeechRuntimeException(string message,Exception? inner=null):IOException(message,inner){}
+
+// Limit actual queued PCM duration, not the size of individual WASAPI packets.
+internal sealed class AudioFrameQueue(int seconds,string label){
+    private readonly Channel<CaptureFrame> queue=Channel.CreateBounded<CaptureFrame>(new BoundedChannelOptions(seconds*200){
+        SingleReader=true,SingleWriter=true,FullMode=BoundedChannelFullMode.Wait});
+    private long frames;
+    public long BufferedFrames=>Interlocked.Read(ref frames);
+    public void Add(CaptureFrame frame){
+        long pending=Interlocked.Add(ref frames,frame.Frames);
+        if(pending>seconds*(long)SurfaceWire.AudioRate||!queue.Writer.TryWrite(frame)){
+            Interlocked.Add(ref frames,-(long)frame.Frames);
+            throw new SpeechRuntimeException(label+" backlog exceeded ("+seconds+" seconds of PCM); inference is not keeping up.");
+        }
+    }
+    public async IAsyncEnumerable<CaptureFrame> ReadAllAsync([EnumeratorCancellation] CancellationToken ct){
+        await foreach(var frame in queue.Reader.ReadAllAsync(ct)){
+            Interlocked.Add(ref frames,-(long)frame.Frames);yield return frame;
+        }
+    }
+    public void Complete()=>queue.Writer.TryComplete();
+}
+
 
 internal static class SpeechPcm
 {
