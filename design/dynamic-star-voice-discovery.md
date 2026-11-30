@@ -80,12 +80,14 @@ Configure these variables before build-speech.cmd (after build-surface.cmd):
 Use the usual speech launch options, after starting Roots and Six Stars
 (including the voice Forge server):
 
-    launch-speech.cmd --pid 12345 --target en --interpret --discover-voices
+    launch-speech.cmd --all-audio --target en --interpret --discover-voices
 
 For a user-authorized fictional-character application where the user wishes
 to reuse voices across launches, explicitly use:
 
     launch-speech.cmd --pid 12345 --target en --interpret --remember-fictional-voices
+
+The system playback mix uses anonymous session-only speaker discovery. Durable fictional-voice enrollment remains restricted to an explicitly selected application, because the mixed stream has no application attribution.
 
 The latter keeps bounded normalized speaker embeddings and anonymous track
 IDs in an application- and model-scoped private local catalog. Do not enable
