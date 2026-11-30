@@ -134,6 +134,8 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
                     if (job.Pcm == null) { Set(new(job.Key, "unbound")); continue; }
                     string prompt = AcousticVoiceDescription.Describe(job.Pcm, ct);
                     Console.WriteLine("Surface voice Forge: acoustic description ready; requesting native synthetic preview.");
+                    if (!Hex(AcousticVoiceDescription.Revision, 40))
+                        throw new InvalidDataException("Acoustic descriptor revision must be 40 lowercase hex characters.");
                     // The loopback Forge accepts a bounded, Content-Length request.
                     using var body = new StringContent(JsonSerializer.Serialize(
                         new { bindingKey = job.Key, designPrompt = prompt, timbreRevision = AcousticVoiceDescription.Revision }),
