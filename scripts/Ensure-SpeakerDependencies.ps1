@@ -1,14 +1,18 @@
 # Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 # Shared by the explicit speaker build and on-demand voice discovery setup.
 # No PATH edits, global installs or model upgrades.
+# Same default and override policy as SpeechSetup.SpeakerBackend.
 function Get-RootsSpeakerBackend {
     $backend=$env:ROOTS_SPEAKER_BACKEND
-    if(-not $backend){$backend=if($env:ROOTS_DIAR_GPU -eq '-1'){'cpu'}else{'cuda'}}
+    $index=$env:ROOTS_DIAR_GPU
+    if([string]::IsNullOrWhiteSpace($index)){$index=$null}else{$index=$index.Trim()}
+    if([string]::IsNullOrWhiteSpace($backend)){$backend=if($index -eq '-1'){'cpu'}else{'cuda'}}
     $backend=$backend.Trim().ToLowerInvariant()
-    if($backend -notin @('cpu','cuda')){throw 'ROOTS_SPEAKER_BACKEND must be cuda or cpu.'}
-    if(($backend -eq 'cuda' -and $env:ROOTS_DIAR_GPU -eq '-1') -or
-       ($backend -eq 'cpu' -and $env:ROOTS_DIAR_GPU -and $env:ROOTS_DIAR_GPU -ne '-1')){
-        throw 'ROOTS_DIAR_GPU conflicts with ROOTS_SPEAKER_BACKEND.'
+    if($null -eq $index){$index=if($backend -eq 'cpu'){'-1'}else{'0'}}
+    $gpu=0
+    if($backend -notin @('cpu','cuda') -or -not [int]::TryParse($index,[ref]$gpu) -or
+       ($backend -eq 'cpu' -and $gpu -ne -1) -or ($backend -eq 'cuda' -and $gpu -lt 0)){
+        throw 'Invalid optional speaker backend override. The default is CUDA device 0.'
     }
     return $backend
 }

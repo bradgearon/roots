@@ -37,11 +37,13 @@ class Worker {
     std::array<std::vector<int16_t>,slots> clean;
     std::array<unsigned,slots> cadence{};
     std::array<bool,slots> embedded{};
+    std::array<VoiceTexture,slots> texture{};
+    std::array<unsigned,slots> drift{};
     std::vector<int16_t> pending;
     std::vector<float> probs;
     uint64_t base=0,nextFrame=0;
     Decimator resampler;
-    Regions regions;
+    Regions regions{rate};
     void close(){
         if(stream)nemo_speech_diar_stream_close(stream);
         if(model)nemo_speech_diar_destroy(model);
@@ -74,15 +76,30 @@ class Worker {
         Result out{r,{}};
         if(r.label>0){
             auto index=size_t(r.label-1);auto& buffer=clean[index];
-            // Only exclusive labeled speech. Embedding every ~4s after the
-            // first 2s, so uncertain or drifted tracks get another chance.
+            // Diarization supplies the current assumed slot. Keep its
+            // latest two seconds of exclusive speech and a cheap texture
+            // profile. A sustained texture change prompts confirmation,
+            // not an identity change; ordinary phonemes do not run CAM++.
             cadence[index]+=unsigned(r.pcm.size());
-            size_t n=std::min(embedSamples-buffer.size(),r.pcm.size());
+            size_t n=std::min(embedSamples,r.pcm.size());
+            if(buffer.size()+n>embedSamples)
+                buffer.erase(buffer.begin(),buffer.begin()+(buffer.size()+n-embedSamples));
             buffer.insert(buffer.end(),r.pcm.end()-n,r.pcm.end());
+            auto current=voiceTexture(r.pcm);
+            if(current.valid&&texture[index].valid){
+                if(textureDistance(current,texture[index])>.24f)
+                    drift[index]=std::min(unsigned(2*rate),drift[index]+unsigned(n));
+                else drift[index]=0;
+            }
+            bool changed=drift[index]>=unsigned(rate/2);
             if(buffer.size()>=embedSamples&&(!embedded[index]||
-                (cadence[index]>=4*rate&&(r.dirty>0||cadence[index]>=8*rate)))){
+                (cadence[index]>=2*rate&&changed)||cadence[index]>=8*rate)){
                 out.embedding=embedding(buffer);
-                embedded[index]=!out.embedding.empty();
+                if(!out.embedding.empty()){
+                    embedded[index]=true;
+                    texture[index]=voiceTexture(buffer);
+                    drift[index]=0;
+                }else embedded[index]=false;
                 buffer.clear();cadence[index]=0;
             }
         }
@@ -136,8 +153,9 @@ public:
         check(nemo_speech_diar_stream_open(model,&stream));
         require(stream!=nullptr,"diarization stream reset");
         for(auto& sample:clean)sample.clear();
-        cadence.fill(0);embedded.fill(false);pending.clear();probs.clear();
-        base=nextFrame=0;resampler=Decimator{};regions=Regions{};
+        cadence.fill(0);embedded.fill(false);texture.fill(VoiceTexture{});drift.fill(0);
+        pending.clear();probs.clear();
+        base=nextFrame=0;resampler=Decimator{};regions=Regions{rate};
     }
     std::vector<Result> push(const std::vector<int16_t>& in){
         std::vector<int16_t> mono;mono.reserve(in.size()/3+1);

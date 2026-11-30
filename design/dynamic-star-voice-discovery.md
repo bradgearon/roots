@@ -45,10 +45,17 @@ now has an optional native 48 kHz PCM16 → anti-aliased 16 kHz lane, continuous
 10 ms NeMo speaker probabilities, acoustic energy and eight-band Goertzel
 spectral-flux hints, 100 ms speaker-transition hysteresis, overlap/uncertainty
 handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after one second of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
-The CAM++ model is used on clean exclusive regions, initially after two
-seconds of accumulated speech and on subsequent acoustic-change/refresh
-events. The matching thresholds (0.72 match, 0.45 novel, 0.08 margin) are
-initial tuning values, not measured accuracy guarantees.
+Nemotron supplies the assumed active speaker channel. The native worker
+releases live evidence at least every one second of an active region.
+A small amplitude-normalized spectral texture per channel provides a
+cheap change hint. CAM++ confirms exclusive speech after two seconds
+of clean audio, on sustained texture change (with a fresh sample budget),
+or a periodic eight-second refresh. An acoustic change alone never
+enrolls a speaker or assigns a different synthetic voice. The confirmed
+channel-to-track index stays cached between turns; a confirmed return
+can move the same track to a recycled channel. The matching thresholds
+(0.72 match, 0.45 novel, 0.08 margin) and texture threshold are initial
+tuning values, not measured accuracy guarantees.
 
 Use existing, explicitly pinned x64 builds of the NeMo-Speech.cpp ASR SDK
 and sherpa-onnx C API SDK, with the actual model files and SHA-256 digests.
@@ -70,6 +77,11 @@ With Visual Studio/MSVC, the existing Roots surface build, and SIX_STARS_ROOT
 pointing to the Six Stars checkout, run:
 
     build-speech.cmd --speaker
+
+No environment variables or manual SDK paths are required. Both this build
+and the automatic first-use provisioning select CUDA device 0 by default.
+Existing CPU-only builds remain separate and are not used as a silent
+fallback.
 
 This installs only the new speaker-lane dependencies in versioned directories
 under %LOCALAPPDATA%\Roots. No global PATH changes, upgrades, or replacement

@@ -23,6 +23,10 @@ int main(){
         b.push(pcm.data()+i,n,split);i+=n;
     }
     check(whole.size()==16000&&whole==split,"streaming FIR phase is packet invariant");
+    auto texture=voiceTexture(whole);
+    auto quieter=whole;for(auto& sample:quieter)sample/=2;
+    check(texture.valid&&textureDistance(texture,voiceTexture(quieter))<.01f,"Texture independent of amplitude");
+    check(!voiceTexture(std::vector<int16_t>(rate)).valid,"Silence is not a texture profile");
     std::array<int16_t,frame> samples{};samples[0]=10000;
     AcousticChange dirty;check(dirty.changed(samples.data()),"first acoustic frame dirty");
     check(!dirty.changed(samples.data()),"unchanged frame");
@@ -48,5 +52,10 @@ int main(){
     auto u=[&](int slot,int frames){for(int i=0;i<frames;++i){uncertain.push(first,slot,samples.data(),emit);first+=frame;}};
     u(1,20);u(2,5);u(1,20);uncertain.finishAll(emit);
     check(out.size()==3&&out[1].label==-1&&out[1].pcm.size()==5*frame,"short conflicting voice must not be attributed");
+    Regions live(rate);out.clear();first=0;
+    for(int i=0;i<120;++i){live.push(first,1,samples.data(),emit);first+=frame;}
+    check(out.size()==1&&out[0].pcm.size()==rate,"Live speaker evidence emitted after one second");
+    live.finishAll(emit);
+    check(out.size()==2&&out[1].first==rate&&out[1].pcm.size()==20*frame,"Live evidence keeps source continuity");
     std::cout<<"Acoustic activity, resampling, speaker region continuity and overlap checks passed.\n";
 }

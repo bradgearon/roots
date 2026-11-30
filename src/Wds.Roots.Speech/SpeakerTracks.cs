@@ -99,20 +99,26 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         if(region.Slot<1)return null;
         slots.TryGetValue(region.Slot,out string? id);
         if(Valid(region.Embedding)){
+            // Compare against all cached profiles on confirmation, not just the
+            // current assumption. A clear returning match can correct a reused
+            // diarizer channel even when the old profile still scores moderately.
+            string? match=Match(region.Embedding,entries,out bool novel);
             if(id!=null){
                 var known=entries.First(x=>x.Id==id);
-                // If the diarizer reused a channel, stop using its old binding.
-                // Do not allow a low-confidence update to contaminate a profile.
-                if(Similarity(known.Vector,region.Embedding)<.60){
+                if((match!=null&&match!=id)||Similarity(known.Vector,region.Embedding)<.60){
                     slots.Remove(region.Slot);id=null;
                 }
             }
             if(id==null){
-                // Do not bind two simultaneously tracked channels to one ID.
-                var assigned=slots.Values.ToHashSet(StringComparer.Ordinal);
-                string? match=Match(region.Embedding,entries,out bool novel);
-                if(match!=null&&!assigned.Contains(match))id=match;
-                else if(novel&&entries.Count<MaxEntries){
+                // Only exclusive diarized speech reaches embedding matching.
+                // If a returning speaker is confirmed on a recycled channel,
+                // move the cached binding instead of rejecting the known voice.
+                if(match!=null){
+                    id=match;
+                    foreach(int stale in slots.Where(x=>x.Key!=region.Slot&&x.Value==id).Select(x=>x.Key).ToArray())
+                        slots.Remove(stale);
+                    Console.WriteLine($"Voice discovery: confirmed returning track {Short(id)} on channel {region.Slot}.");
+                }else if(novel&&entries.Count<MaxEntries){
                     id=Guid.NewGuid().ToString("N");
                     entries.Add(new(id,(float[])region.Embedding.Clone()));Save();
                     Console.WriteLine($"Voice discovery: new anonymous track {Short(id)}; collecting a clean voice sample.");

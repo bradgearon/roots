@@ -58,16 +58,9 @@ internal sealed class SpeakerWorker : IAsyncDisposable
             throw new SpeechSetupException(name+" checksum mismatch; verify the pinned model. No automatic overwrite.");
         return path;
     }
-    private static (string Backend,int Gpu) Backend(){
-        string? configured=Environment.GetEnvironmentVariable("ROOTS_SPEAKER_BACKEND");
-        string? index=Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU");
-        string backend=string.IsNullOrWhiteSpace(configured)?(index=="-1"?"cpu":"cuda"):configured.Trim().ToLowerInvariant();
-        if(backend is not ("cpu" or "cuda")||
-           !int.TryParse(index??(backend=="cpu"?"-1":"0"),out int gpu)||gpu< -1||
-           (backend=="cpu"&&gpu!=-1)||(backend=="cuda"&&gpu<0))
-            throw new SpeechSetupException("Configure ROOTS_SPEAKER_BACKEND=cuda or cpu and a matching ROOTS_DIAR_GPU index.");
-        return (backend,gpu);
-    }
+    private static (string Backend,int Gpu) Backend()=>SpeechSetup.SpeakerBackend(
+        Environment.GetEnvironmentVariable("ROOTS_SPEAKER_BACKEND"),
+        Environment.GetEnvironmentVariable("ROOTS_DIAR_GPU"));
     private static string DefaultWorkerPath(string root)=>
         Path.Combine(root,"build","desktop-surface","speaker-"+Backend().Backend,"Release","roots-speaker-worker.exe");
     private static string WorkerCandidate(string root){

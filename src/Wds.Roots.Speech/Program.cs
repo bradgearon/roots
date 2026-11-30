@@ -91,6 +91,7 @@ namespace Wds.Roots.Speech
         private readonly AudioFrameQueue isolated=new(12,"Whisper input");
         private readonly AudioFrameQueue speakerAudio=new(8,"Speaker discovery");
         private readonly SpeakerTimeline speakerTimeline=new();
+        private long speakerProcessedThrough;
         private readonly Channel<TranscriptJob> transcripts=Channel.CreateBounded<TranscriptJob>(new BoundedChannelOptions(8){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly Channel<VoiceJob> voices=Channel.CreateBounded<VoiceJob>(new BoundedChannelOptions(4){SingleWriter=true,SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
         private readonly string local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Roots");
@@ -388,61 +389,99 @@ namespace Wds.Roots.Speech
                 isolated.Complete();speakerAudio.Complete();
             }
         }
+        // Reuse Six Stars VAD and segmentation, but intercept its completed
+        // PCM before transcription so speaker changes become real utterance
+        // boundaries rather than guesses over already translated text.
+        private sealed class SegmentCollector : IWhisperSpeechStreamer {
+            public Task BeginSegmentAsync(string id,PcmAudioFormat format,WhisperTranscriptionOptions options,CancellationToken ct)=>Task.CompletedTask;
+            public Task PushAudioAsync(string id,byte[] pcm,int offset,int count,CancellationToken ct)=>Task.CompletedTask;
+            public Task<SpeechTranscript> EndSegmentAsync(string id,CancellationToken ct)=>
+                Task.FromResult(new SpeechTranscript{SegmentId=id,Text=string.Empty});
+            public Task CancelSegmentAsync(string id,CancellationToken ct)=>Task.CompletedTask;
+        }
         private async Task RecognizeAsync(IWhisperSpeechStreamer asr){
             var format=new PcmAudioFormat{SampleRateHz=SurfaceWire.AudioRate,Channels=1,BitsPerSample=16,Encoding="pcm_s16le"};
-            var pipeline=new WhisperSpeechInputPipeline(asr,new RmsSpeechActivityDetector(),new VoiceCaptureSettings{
+            var settings=new WhisperTranscriptionOptions{Language="auto",Prompt="",TranslateToEnglish=false};
+            var pipeline=new WhisperSpeechInputPipeline(new SegmentCollector(),new RmsSpeechActivityDetector(),new VoiceCaptureSettings{
                 RequireHotwordWhenIdle=false,MuteInputWhileStarSpeaking=false,MinSoundMs=100,PreRollMs=300,
                 SilenceEndMs=SpeechSetup.SpeechSilenceEndMs,MaxSegmentMs=SpeechSetup.SpeechMaxSegmentMs,RmsSpeechThreshold=SpeechSetup.SpeechRmsThreshold
-            },new WhisperTranscriptionOptions{Language="auto",Prompt="",TranslateToEnglish=false});
-            DateTimeOffset audioEnd=default;
-            DateTimeOffset begin=default,end=default;
-            string segmentId="";
+            },settings);
+            long audioEnd=0;
             ulong next=0;
-            pipeline.SpeechSegmentCompleted+=(_,e)=>{
-                segmentId=e.Segment.SegmentId;end=audioEnd;
-                begin=end.AddMilliseconds(-e.Segment.DurationMs);
-                if(begin<sourceStart)begin=sourceStart;
-            };
-            pipeline.TranscriptReady+=(_,e)=>{
-                Token.ThrowIfCancellationRequested();
-                if(e.Transcript.SegmentId!=segmentId||end<begin)throw new InvalidDataException("ASR timing correlation.");
-                string text=e.Transcript.Text.Trim();
-                if(text.Length==0)return;
-                if(text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>SurfaceWire.MaxText)
-                    throw new InvalidDataException("Invalid transcript length.");
-                var job=new TranscriptJob(++next,begin,end,text);
-                ReportTranscript(job);
-                // Persist recognized source independently of translation or TTS
-                // queue pressure. FastText language evidence is attached later.
-                CommitOriginal(job,"und");Interlocked.Increment(ref completed);
-                if(!transcripts.Writer.TryWrite(job)){
-                    Interlocked.Increment(ref translationDropped);
-                    Console.Error.WriteLine($"Speech segment {job.Number}: translation queue full; segment not submitted.");
-                }
-            };
-            await pipeline.StartListeningAsync(Token);
-            async Task Feed(byte[] mono,uint offset,uint count){
-                if(mono.Length!=(int)count*2)throw new InvalidDataException("Separator frame geometry.");
-                audioEnd=sourceStart.AddSeconds((offset+(double)count)/SurfaceWire.AudioRate);
-                await pipeline.PushAudioAsync(new PcmAudioChunk{Buffer=mono,BytesRecorded=mono.Length,Format=format,
-                    CapturedAt=sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),Source="roots-wasapi"},Token);
+            SpeechSegment? captured=null;
+            pipeline.SpeechSegmentCompleted+=(_,e)=>captured=e.Segment;
+            async Task TranscribeAsync(SpeechSegment segment,long end){
+                byte[] pcm=segment.Pcm16Audio;
+                long first=Math.Max(0,end-pcm.Length/2);
+                try{
+                    if(pcm.Length==0||end<=first)return;
+                    if(options.Discover&&Volatile.Read(ref speakerDisabled)==0){
+                        // Only wait briefly for *existing* inference. The
+                        // speaker lane never blocks capture or runs on ASR's thread.
+                        long until=Environment.TickCount64+700;
+                        while(Interlocked.Read(ref speakerProcessedThrough)<end&&
+                              Volatile.Read(ref speakerDisabled)==0&&Environment.TickCount64<until)
+                            await Task.Delay(25,Token);
+                    }
+                    IReadOnlyList<SpeakerSlice> slices=options.Discover?
+                        speakerTimeline.Partition(first,end):[new(first,end,null)];
+                    if(options.TraceSpeech&&options.Discover)
+                        Console.WriteLine($"Speech turn segmentation: {slices.Count} slice(s), {(end-first)*1000.0/SurfaceWire.AudioRate:0} ms source.");
+                    foreach(var slice in slices){
+                        Token.ThrowIfCancellationRequested();
+                        int offset=checked((int)((slice.First-first)*2));
+                        int count=checked((int)((slice.End-slice.First)*2));
+                        // Retain short speech turns; skip only digitally quiet
+                        // or unusably tiny slices rather than invent words.
+                        if(count<SurfaceWire.AudioRate/10*2||!SpeakerActivity.HasSignal(pcm.AsSpan(offset,count)))continue;
+                        string id=Guid.NewGuid().ToString("N");
+                        try{
+                            await asr.BeginSegmentAsync(id,format,settings,Token);
+                            await asr.PushAudioAsync(id,pcm,offset,count,Token);
+                            var transcript=await asr.EndSegmentAsync(id,Token);
+                            Token.ThrowIfCancellationRequested();
+                            if(!string.IsNullOrEmpty(transcript.SegmentId)&&transcript.SegmentId!=id)
+                                throw new InvalidDataException("ASR timing correlation.");
+                            string text=transcript.Text.Trim();
+                            if(text.Length==0)continue;
+                            if(text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>SurfaceWire.MaxText)
+                                throw new InvalidDataException("Invalid transcript length.");
+                            var job=new TranscriptJob(++next,
+                                sourceStart.AddSeconds(slice.First/(double)SurfaceWire.AudioRate),
+                                sourceStart.AddSeconds(slice.End/(double)SurfaceWire.AudioRate),text,slice.Track);
+                            ReportTranscript(job);
+                            CommitOriginal(job,"und");Interlocked.Increment(ref completed);
+                            if(!transcripts.Writer.TryWrite(job)){
+                                Interlocked.Increment(ref translationDropped);
+                                Console.Error.WriteLine($"Speech segment {job.Number}: translation queue full; segment not submitted.");
+                            }
+                        }catch(Exception ex) when(!Token.IsCancellationRequested&&
+                            (ex is HttpRequestException or OperationCanceledException or IOException)){
+                            Console.Error.WriteLine("Whisper turn failed ("+ex.GetType().Name+"); continuing with the next turn.");
+                            RecordGap("whisper_provider_failure");
+                            try{await asr.CancelSegmentAsync(id,CancellationToken.None);}catch{}
+                        }
+                    }
+                }finally{Array.Clear(pcm);}
             }
+            await pipeline.StartListeningAsync(Token);
             try{
                 uint expected=0;
                 await foreach(var f in isolated.ReadAllAsync(Token)){
                     if(f.Offset!=expected){
                         await pipeline.CancelListeningAsync(Token);
                         await pipeline.StartListeningAsync(Token);
+                        captured=null;
                         Console.Error.WriteLine("Whisper resumed after a PCM coverage gap; partial utterance reset.");
                     }
                     expected=checked(f.Offset+f.Frames);
-                    try{await Feed(f.Pcm,f.Offset,f.Frames);}
-                    catch(Exception ex) when(!Token.IsCancellationRequested&&(ex is HttpRequestException or OperationCanceledException or IOException)){
-                        Console.Error.WriteLine("Whisper segment failed or timed out ("+ex.GetType().Name+"); continuing with the next utterance.");
-                        RecordGap("whisper_provider_failure");
-                        if(segmentId.Length!=0)try{await asr.CancelSegmentAsync(segmentId,CancellationToken.None);}catch{}
-                        await pipeline.CancelListeningAsync(Token);
-                        await pipeline.StartListeningAsync(Token);
+                    if(f.Pcm.Length!=(int)f.Frames*2)throw new InvalidDataException("Separator frame geometry.");
+                    audioEnd=expected;
+                    await pipeline.PushAudioAsync(new PcmAudioChunk{Buffer=f.Pcm,BytesRecorded=f.Pcm.Length,Format=format,
+                        CapturedAt=sourceStart.AddSeconds(f.Offset/(double)SurfaceWire.AudioRate),Source="roots-wasapi"},Token);
+                    if(captured is { } segment){
+                        captured=null;
+                        await TranscribeAsync(segment,audioEnd);
                     }
                 }
             }finally{await pipeline.CancelListeningAsync(CancellationToken.None);}
@@ -456,7 +495,9 @@ namespace Wds.Roots.Speech
             var batch=new byte[(batchFrames+SurfaceWire.MaxAudioFrames)*2];
             int used=0,quietFrames=0;
             uint expected=0,first=0,baseOffset=0,preRollFirst=0;
-            long lastReport=0;
+            long lastReport=0,streamGeneration=0;
+            int assumedSlot=0;
+            string? assumedTrack=null;
             bool active=false,needsReset=false;
             byte[]? preRoll=null;
             void ClearPreRoll(){
@@ -467,7 +508,12 @@ namespace Wds.Roots.Speech
                 foreach(var region in results){
                     try{
                         string? track=tracks.Observe(region);
-                        speakerTimeline.Add(baseOffset+region.First*3,baseOffset+region.End*3,track);
+                        long channel=region.Slot>0?streamGeneration*16+region.Slot:0;
+                        speakerTimeline.Add(baseOffset+region.First*3,baseOffset+region.End*3,track,channel);
+                        if(region.Slot!=assumedSlot||track!=assumedTrack){
+                            assumedSlot=region.Slot;assumedTrack=track;
+                            if(options.TraceSpeech)Console.WriteLine($"Speaker turn: channel {assumedSlot}; track {TrackLabel(track)}; {(track==null?"unconfirmed":"matched")}; acoustic changes {region.DirtyFrames}.");
+                        }
                         Interlocked.Increment(ref speakerRegions);
                     }finally{Array.Clear(region.Pcm);Array.Clear(region.Embedding);}
                 }
@@ -478,6 +524,9 @@ namespace Wds.Roots.Speech
                 Interlocked.Add(ref speakerInferenceMs,clock.ElapsedMilliseconds);
                 Interlocked.Add(ref speakerFrames,pcm.Length/2);
                 Observe(regions);
+                // Native output is bounded by its region flush cadence;
+                // this watermark tracks processed input, not asserted identity.
+                Interlocked.Exchange(ref speakerProcessedThrough,offset+pcm.Length/2L);
                 if(options.TraceSpeech&&speakerFrames-lastReport>=5L*SurfaceWire.AudioRate){
                     lastReport=speakerFrames;
                     Console.WriteLine($"Speaker discovery: analyzed {speakerFrames/(double)SurfaceWire.AudioRate:0.00}s; pending {speakerAudio.BufferedFrames/(double)SurfaceWire.AudioRate:0.00}s; inference {speakerInferenceMs} ms; regions {speakerRegions}.");
@@ -494,11 +543,13 @@ namespace Wds.Roots.Speech
                         // Keep only the most recent quiet batch, not a growing
                         // history. No neural calls while the source is idle.
                         ClearPreRoll();preRoll=pcm;preRollFirst=first;
+                        Interlocked.Exchange(ref speakerProcessedThrough,first+frames);
                         return;
                     }
                     if(!active){
                         if(needsReset){await worker.ResetAsync(Token);tracks.ResetStream(discardSamples:false);}
                         baseOffset=preRoll!=null?preRollFirst:first;
+                        streamGeneration++;assumedSlot=0;assumedTrack=null;
                         // The initial stream is also reset when starting at a
                         // nonzero source offset; native sample zero is relative.
                         active=true;needsReset=false;quietFrames=0;
@@ -552,8 +603,10 @@ namespace Wds.Roots.Speech
             }
         }
 
+        private static string TrackLabel(string? track)=>track==null?"unknown":track[..Math.Min(track.Length,8)];
         private void ReportTranscript(TranscriptJob job){
             Console.WriteLine($"Speech segment {job.Number}: ASR {(job.End-job.Start).TotalMilliseconds:0} ms; {job.Text.Length} chars.");
+            if(options.TraceSpeech&&options.Discover)Console.WriteLine($"Speech segment {job.Number}: source speaker {TrackLabel(job.TrackId)}.");
             if(options.TraceSpeech)Console.WriteLine($"Speech trace {job.Number} source: {JsonSerializer.Serialize(job.Text)}");
         }
         private string Id(TranscriptJob j)=>$"local:experience:speech:{run}:segment:{j.Number}";
@@ -616,15 +669,18 @@ namespace Wds.Roots.Speech
                     deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
                     // Snapshot the selection once at the phrase boundary.
                     // A pending Forge never delays already translated text.
-                    string? track=null;
-                    if(tracks!=null&&Volatile.Read(ref speakerDisabled)==0){
+                    string? track=job.Source.TrackId;
+                    string reason=track!=null?"speaker turn binding":"no matched speaker evidence";
+                    if(tracks!=null&&track==null){
                         long firstSourceFrame=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
                         long endSourceFrame=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
-                        track=speakerTimeline.Match(firstSourceFrame,endSourceFrame);
+                        var match=speakerTimeline.Explain(firstSourceFrame,endSourceFrame);
+                        track=match.Track;reason=match.Reason;
                     }
-                    VoicePreset preset=tracks?.GetReady(track)??options.Voice!;
+                    var discovered=tracks?.GetReady(track);
+                    VoicePreset preset=discovered??options.Voice!;
                     if(options.TraceSpeech&&tracks!=null)
-                        Console.WriteLine($"Speech segment {job.Source.Number}: voice {(preset==options.Voice?"fallback preset":"discovered synthetic Star")}.");
+                        Console.WriteLine($"Speech segment {job.Source.Number}: voice {(discovered==null?$"fallback preset ({(track==null?reason:"track "+TrackLabel(track)+" not ready")})":$"discovered synthetic Star {TrackLabel(track)} ({preset.VoiceId})")}.");
                     var req=new ForgeServiceRequest{
                         Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(preset.Actor),
                         Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
