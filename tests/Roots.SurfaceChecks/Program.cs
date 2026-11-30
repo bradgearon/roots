@@ -100,3 +100,17 @@ Check(reader.BufferedSpeechFrames==0&&reader.ReadInterpretation(output)==0,"Idle
 Console.WriteLine("Independent continuous interpretation checks passed.");
 
 Wds.Roots.Speech.SpeechChecks.Run();
+
+ // Synthetic signals only: exercise deterministic pitch bands and silence rejection.
+static byte[] AcousticTone(double hz){
+    var pcm=new byte[160000];
+    for(int i=0;i<pcm.Length/2;i++)
+        BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i*2),(short)(6000*Math.Sin(2*Math.PI*hz*i/16000)));
+    return pcm;
+}
+var low=Wds.Roots.Host.AcousticVoiceDescription.Describe(AcousticTone(100),CancellationToken.None);
+var high=Wds.Roots.Host.AcousticVoiceDescription.Describe(AcousticTone(250),CancellationToken.None);
+Check(low.StartsWith("low pitch")&&high.StartsWith("high pitch"),"Measured acoustic pitch bands");
+Reject(()=>Wds.Roots.Host.AcousticVoiceDescription.Describe(new byte[160000],CancellationToken.None));
+Check(Wds.Roots.Host.AcousticVoiceDescription.Revision.Length==40,"Acoustic algorithm revision contract");
+Console.WriteLine("Native acoustic description checks passed.");
