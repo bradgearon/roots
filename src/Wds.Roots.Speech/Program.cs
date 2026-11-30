@@ -577,9 +577,9 @@ namespace Wds.Roots.Speech
                     // A pending Forge never delays already translated text.
                     string? track=null;
                     if(tracks!=null&&Volatile.Read(ref speakerDisabled)==0){
-                        long first=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
-                        long end=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
-                        track=speakerTimeline.Match(first,end);
+                        long firstSourceFrame=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
+                        long endSourceFrame=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
+                        track=speakerTimeline.Match(firstSourceFrame,endSourceFrame);
                     }
                     VoicePreset preset=tracks?.GetReady(track)??options.Voice!;
                     if(options.TraceSpeech&&tracks!=null)
