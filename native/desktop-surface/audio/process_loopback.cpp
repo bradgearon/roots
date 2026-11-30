@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
-// Explicit process-tree WASAPI capture, never a microphone or global loopback.
+// WASAPI playback capture: whole mix excluding Roots, or explicit legacy process mode.
+// Never opens a microphone.
 // Binary stdout is a private parent pipe, not an audio file.
 #include <windows.h>
 #include <audioclient.h>
@@ -50,16 +51,21 @@ bool write_bytes(const void* data,DWORD bytes) {
     }
     return true;
 }
-bool foreground_safe(DWORD pid,HANDLE target) {
-    if(WaitForSingleObject(target,0)!=WAIT_TIMEOUT) return false;
-    // Do not collect on the lock/secure desktop or after source switches.
+bool desktop_safe() {
+    // Do not collect on the lock/secure desktop, in either capture mode.
     HDESK desk=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
     if(!desk) return false;
     wchar_t name[64]{}; DWORD used=0;
     bool ok=GetUserObjectInformationW(desk,UOI_NAME,name,sizeof(name),&used)!=FALSE &&
         lstrcmpiW(name,L"Default")==0;
     CloseDesktop(desk);
-    if(!ok) return false;
+    return ok;
+}
+bool capture_safe(DWORD pid,HANDLE target,bool exclude) {
+    if(WaitForSingleObject(target,0)!=WAIT_TIMEOUT||!desktop_safe())return false;
+    // In mix mode the anchor is our parent renderer, not an audio source.
+    // Do not require it (or any particular application) to be foreground.
+    if(exclude)return true;
     HWND hwnd=GetForegroundWindow();DWORD owner=0;
     if(!hwnd||!GetWindowThreadProcessId(hwnd,&owner)||owner!=pid||!IsWindowVisible(hwnd)) return false;
     DWORD affinity=0;
@@ -69,7 +75,7 @@ bool foreground_safe(DWORD pid,HANDLE target) {
 }
 struct Header { uint32_t frames, flags; uint64_t qpc100ns; };
 static_assert(sizeof(Header)==16);
-int capture(DWORD pid,uint64_t creation) {
+int capture(DWORD pid,uint64_t creation,bool exclude) {
     DWORD session=0, own=0;
     if(!pid||pid==GetCurrentProcessId()||!ProcessIdToSessionId(pid,&session)||
         !ProcessIdToSessionId(GetCurrentProcessId(),&own)||session!=own||session==0) return 2;
@@ -78,8 +84,13 @@ int capture(DWORD pid,uint64_t creation) {
     if(!target.value||!GetProcessTimes(target.value,&created,&exited,&kernel,&user)) return 2;
     ULARGE_INTEGER actual{};actual.LowPart=created.dwLowDateTime;actual.HighPart=created.dwHighDateTime;
     if(actual.QuadPart!=creation) return 2;
+    // A second Roots speech renderer could otherwise be heard by the first.
+    HANDLE lease=CreateMutexW(nullptr,FALSE,L"Local\\RootsSpeechCapture-v1");
+    const DWORD leaseError=GetLastError();Handle singleCapture{lease};
+    if(!lease||leaseError==ERROR_ALREADY_EXISTS)return 9;
+    if(exclude&&!capture_safe(pid,target.value,true))return 3;
     const auto until=GetTickCount64()+15000;
-    while(!foreground_safe(pid,target.value)) {
+    while(!capture_safe(pid,target.value,exclude)) {
         if(GetTickCount64()>=until||WaitForSingleObject(target.value,50)!=WAIT_TIMEOUT) return 3;
     }
     auto callback=Microsoft::WRL::Make<Activation>();
@@ -87,7 +98,8 @@ int capture(DWORD pid,uint64_t creation) {
     AUDIOCLIENT_ACTIVATION_PARAMS config{};
     config.ActivationType=AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     config.ProcessLoopbackParams.TargetProcessId=pid;
-    config.ProcessLoopbackParams.ProcessLoopbackMode=PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    config.ProcessLoopbackParams.ProcessLoopbackMode=exclude?
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE:PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
     PROPVARIANT parameters{};
     parameters.vt=VT_BLOB;parameters.blob.cbSize=sizeof(config);
     parameters.blob.pBlobData=reinterpret_cast<BYTE*>(&config);
@@ -108,18 +120,18 @@ int capture(DWORD pid,uint64_t creation) {
     ComPtr<IAudioCaptureClient> source;
     if(!ready.value||FAILED(client->SetEventHandle(ready.value))||
        FAILED(client->GetService(IID_PPV_ARGS(source.GetAddressOf())))) return 5;
-    if(!foreground_safe(pid,target.value)||FAILED(client->Start())) return 5;
+    if(!capture_safe(pid,target.value,exclude)||FAILED(client->Start())) return 5;
     const char magic[4]={'R','A','C','1'};
     int rc=0;
     bool first=true;
     std::vector<BYTE> silence(4800*4);
     if(!write_bytes(magic,4)) rc=6;
-    while(!rc&&foreground_safe(pid,target.value)) {
+    while(!rc&&capture_safe(pid,target.value,exclude)) {
         DWORD wait=WaitForSingleObject(ready.value,100);
-        if(wait==WAIT_TIMEOUT) continue; // foreground/lock safety watchdog only
+        if(wait==WAIT_TIMEOUT) continue; // lifetime/lock safety watchdog only
         if(wait!=WAIT_OBJECT_0){rc=7;break;}
         UINT32 available=0;
-        while(!rc&&foreground_safe(pid,target.value)) {
+        while(!rc&&capture_safe(pid,target.value,exclude)) {
             if(FAILED(source->GetNextPacketSize(&available))){rc=7;break;}
             if(!available)break;
             BYTE* data=nullptr;UINT32 frames=0;DWORD flags=0;UINT64 pos=0,qpc=0;
@@ -127,12 +139,12 @@ int capture(DWORD pid,uint64_t creation) {
             // Never bridge a real device discontinuity as if the audio were contiguous.
             if((flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)||
                 (!first&&(flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))||frames>48000) rc=8;
-            if(!rc&&foreground_safe(pid,target.value)) {
+            if(!rc&&capture_safe(pid,target.value,exclude)) {
                 for(UINT32 offset=0;offset<frames;) {
                     UINT32 count=(frames-offset<4800)?frames-offset:4800;
                     Header h{count,0,qpc+static_cast<uint64_t>(offset)*10000000/48000};
                     const BYTE* bytes=(flags&AUDCLNT_BUFFERFLAGS_SILENT)?silence.data():data+offset*4;
-                    if(!foreground_safe(pid,target.value)||!write_bytes(&h,sizeof(h))||
+                    if(!capture_safe(pid,target.value,exclude)||!write_bytes(&h,sizeof(h))||
                         !write_bytes(bytes,count*4)){rc=6;break;}
                     offset+=count;
                 }
@@ -146,14 +158,16 @@ int capture(DWORD pid,uint64_t creation) {
 }
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=3) return 2;
+    // Legacy two-argument invocation still includes a selected process tree.
+    const bool exclude=argc==4&&lstrcmpW(argv[3],L"--exclude-tree")==0;
+    if(argc!=3&&!exclude) return 2;
     wchar_t *end=nullptr;
     unsigned long pid=wcstoul(argv[1],&end,10);
     if(!end||*end||!pid) return 2;
     unsigned long long creation=_wcstoui64(argv[2],&end,10);
     if(!end||*end||!creation) return 2;
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 4;
-    int rc=capture(static_cast<DWORD>(pid),creation);
+    int rc=capture(static_cast<DWORD>(pid),creation,exclude);
     CoUninitialize();
     if(rc)std::fprintf(stderr,"Roots audio capture stopped (%d).\n",rc);
     return rc;
