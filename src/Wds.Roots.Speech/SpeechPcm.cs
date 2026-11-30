@@ -89,33 +89,123 @@ internal sealed class AudioFrameQueue(int seconds,string label){
 
 // Metadata only: match a phrase to the interval actually analyzed by
 // the optional speaker worker. Unknown or conflicting voices use the preset.
+internal sealed record SpeakerSlice(long First,long End,string? Track);
+internal sealed record SpeakerMatch(string? Track,string Reason,long KnownFrames,long UncertainFrames);
+
 internal sealed class SpeakerTimeline
 {
-    private sealed record Span(long First,long End,string? Track);
+    private sealed record Span(long First,long End,string? Track,long Channel);
+    private sealed record Turn(long First,long End,string? Track,long Channel);
     private readonly object gate=new();
-    private readonly Queue<Span> spans=new();
-    private const long Horizon=60L*SurfaceWire.AudioRate;
-    public void Add(long first,long end,string? track){
+    private readonly List<Span> spans=[];
+    private const long Rate=SurfaceWire.AudioRate,Horizon=60L*Rate;
+    private long evidenceThrough;
+    public long EvidenceThrough{get{lock(gate)return evidenceThrough;}}
+    public void Add(long first,long end,string? track,long channel=0){
         if(first<0||end<=first)return;
         lock(gate){
-            while(spans.Count>0&&(spans.Peek().End<end-Horizon||spans.Count>=1024))spans.Dequeue();
-            spans.Enqueue(new(first,end,track));
+            // Native channels are scoped to a streaming epoch. Once a slot is
+            // confidently matched, resolve only its recent, previously unbound
+            // evidence, stopping at an earlier confirmed identity.
+            if(track!=null&&channel!=0){
+                for(int i=spans.Count-1;i>=0&&spans[i].End>=first-2*Rate;i--){
+                    var prior=spans[i];
+                    if(prior.Channel!=channel)continue;
+                    if(prior.Track!=null)break;
+                    spans[i]=prior with{Track=track};
+                }
+            }
+            spans.RemoveAll(x=>x.End<end-Horizon);
+            if(spans.Count>=1024)spans.RemoveAt(0);
+            spans.Add(new(first,end,track,channel));
+            evidenceThrough=Math.Max(evidenceThrough,end);
         }
     }
-    public string? Match(long first,long end){
-        if(first<0||end<=first)return null;
-        lock(gate){
-            string? candidate=null;
-            long known=0,unknown=0;
-            foreach(var span in spans){
-                long overlap=Math.Min(end,span.End)-Math.Max(first,span.First);
-                if(overlap<=0)continue;
-                if(span.Track==null){unknown+=overlap;continue;}
-                if(candidate!=null&&candidate!=span.Track)return null;
-                candidate=span.Track;known+=overlap;
-            }
-            return candidate!=null&&known>=(end-first)*.65&&unknown<=SurfaceWire.AudioRate/10?candidate:null;
+    private Span[] Snapshot(long first,long end){
+        lock(gate)return spans.Where(x=>x.First<end&&x.End>first).ToArray();
+    }
+    private static SpeakerMatch Assess(long first,long end,Span[] evidence){
+        if(first<0||end<=first)return new(null,"invalid interval",0,0);
+        var known=new Dictionary<string,long>(StringComparer.Ordinal);
+        var channels=new HashSet<long>();
+        long uncertain=0;
+        foreach(var span in evidence){
+            long overlap=Math.Min(end,span.End)-Math.Max(first,span.First);
+            if(overlap<=0)continue;
+            if(span.Track==null){uncertain+=overlap;continue;}
+            known[span.Track]=known.GetValueOrDefault(span.Track)+overlap;
+            if(span.Channel!=0)channels.Add(span.Channel);
         }
+        if(known.Count==0)return new(null,"no matched speaker evidence",0,uncertain);
+        if(known.Count>1)return new(null,"multiple matched speakers",known.Values.Sum(),uncertain);
+        var candidate=known.Single();
+        // A different exclusive but unresolved channel is still evidence of
+        // a possible speaker change. Do not dub it as the known speaker.
+        if(evidence.Any(x=>x.Track==null&&x.Channel!=0&&!channels.Contains(x.Channel)&&
+            Math.Min(end,x.End)-Math.Max(first,x.First)>=Rate/10))
+            return new(null,"unresolved different speaker",candidate.Value,uncertain);
+        long duration=end-first;
+        // ASR includes pre-roll and trailing silence; absence of a speech
+        // label is not a conflicting speaker. Require meaningful coverage
+        // and a majority of labeled audio, not 65% of the entire VAD window.
+        if(candidate.Value<Math.Min(Rate/4,duration/2)||candidate.Value<duration*.40||
+            uncertain>candidate.Value*.60)
+            return new(null,"insufficient or ambiguous speaker coverage",candidate.Value,uncertain);
+        return new(candidate.Key,"matched",candidate.Value,uncertain);
+    }
+    public SpeakerMatch Explain(long first,long end)=>Assess(first,end,Snapshot(first,end));
+    public string? Match(long first,long end)=>Explain(first,end).Track;
+
+    // Partition at exclusive diarizer turn changes, BEFORE transcription.
+    // Preserve every source frame once, including unidentified/overlap audio.
+    // Short gaps are divided at their midpoint; long uncertain intervals get
+    // their own fallback slice. No speaker selection depends on recent voice
+    // activity outside this exact source interval.
+    public IReadOnlyList<SpeakerSlice> Partition(long first,long end){
+        if(first<0||end<=first)throw new ArgumentException("Invalid speech interval.");
+        var evidence=Snapshot(first,end);
+        var turns=new List<Turn>();
+        foreach(var span in evidence){
+            if(span.Track==null&&span.Channel==0)continue;
+            long start=Math.Max(first,span.First),stop=Math.Min(end,span.End);
+            if(stop<=start)continue;
+            if(turns.Count>0){
+                var previous=turns[^1];
+                bool sameTrack=span.Track!=null&&span.Track==previous.Track;
+                bool sameChannel=span.Channel!=0&&span.Channel==previous.Channel&&
+                    (span.Track==null||previous.Track==null||span.Track==previous.Track);
+                if(sameTrack||sameChannel){
+                    turns[^1]=previous with{End=Math.Max(previous.End,stop),Track=previous.Track??span.Track};
+                    continue;
+                }
+            }
+            turns.Add(new(start,stop,span.Track,span.Channel));
+        }
+        // Do not create a separate ASR request for a tiny disputed blip.
+        // Its evidence is still included in the per-slice confidence check.
+        turns.RemoveAll(t=>t.End-t.First<Rate/5);
+        if(turns.Count<=1)return [new(first,end,Assess(first,end,evidence).Track)];
+        var slices=new List<SpeakerSlice>();
+        long cursor=first;
+        void Append(long boundary){
+            if(boundary<=cursor)return;
+            slices.Add(new(cursor,boundary,Assess(cursor,boundary,evidence).Track));
+            cursor=boundary;
+        }
+        const long edge=Rate*6/10;
+        if(turns[0].First-first>2*edge)Append(turns[0].First-edge);
+        for(int i=1;i<turns.Count;i++){
+            var previous=turns[i-1];var next=turns[i];
+            // Removing a short uncertain turn may expose two pieces of the
+            // same confirmed speaker. Do not split at that artificial join.
+            if(previous.Track!=null&&previous.Track==next.Track)continue;
+            long gap=next.First-previous.End;
+            if(gap>2*edge){Append(previous.End+edge);Append(next.First-edge);}
+            else Append(previous.End+gap/2);
+        }
+        if(end-turns[^1].End>2*edge)Append(turns[^1].End+edge);
+        Append(end);
+        return slices;
     }
 }
 
