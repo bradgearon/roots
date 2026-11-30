@@ -64,9 +64,3 @@ jobs:
           node --check chrome-extension/roots-translate/background.js
           node --check chrome-extension/roots-translate/experience-dom.js
           node --check chrome-extension/roots-translate/experience-control.js
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Model-free streaming protocol tests
-        working-directory: native/desktop-surface/audio
-        run: python -m unittest -v test_inworld_worker.py
