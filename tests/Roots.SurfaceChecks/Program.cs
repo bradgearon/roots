@@ -69,3 +69,17 @@ reader.Begin(2);Check(!reader.Accept(Audio(SurfaceWire.Reset,1,0,0,0),0),"Stale 
 Check(reader.Accept(Audio(SurfaceWire.Reset,2,0,0,0),0),"New epoch not accepted");
 Check(!reader.Accept(Audio(SurfaceWire.Pcm,2,1,1,20),0)&&!reader.ReplacementReady,"Out-of-order speech did not fail closed");
 Console.WriteLine("Surface binary and audio reader checks passed.");
+
+ // Interpretation is independent of original/background routing and leaves the
+ // original application untouched. Short complete phrases must still drain.
+reader.Begin(3);
+Check(reader.Accept(Audio(SurfaceWire.Reset,3,0,0,0),0),"Interpretation ready");
+Check(reader.Accept(Audio(SurfaceWire.Pcm,3,1,0,960,l:800,r:600),1),"Interpretation PCM");
+output=new short[960*2];reader.ReadInterpretation(output);
+Check(output.All(x=>x==0),"No early start before reservoir or producer end");
+Check(reader.Accept(Audio(SurfaceWire.End,3,1,1,0),2),"Interpretation end");
+reader.ReadInterpretation(output);
+Check(output[400*2]==800&&output[400*2+1]==600,"Interpretation drains without source PCM");
+reader.Disconnect();reader.ReadInterpretation(output);
+Check(output.All(x=>x==0),"Failed interpretation must be silent");
+Console.WriteLine("Independent continuous interpretation checks passed.");
