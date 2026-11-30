@@ -86,6 +86,10 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         return true;
     }
     private static bool SameText(SurfaceTextPacket a,SurfaceTextPacket b)=>a.Text==b.Text&&a.Language==b.Language;
+    private static bool HasLetter(string text){
+        foreach(var rune in text.EnumerateRunes())if(Rune.IsLetter(rune))return true;
+        return false;
+    }
     private void WakeClassification(){try{classifySignal.Release();}catch(SemaphoreFullException){}}
     private void WakeTranslations(){for(int i=0;i<ParallelTranslations;++i)try{translateSignal.Release();}catch(SemaphoreFullException){break;}}
     private void WakeDelivery(){try{deliverySignal.Release();}catch(SemaphoreFullException){}}
@@ -117,7 +121,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                     // FastText is the only language decision for text. No
                     // extra script/length heuristics; uncertain labels still
                     // reach PLaMo with automatic source language selection.
-                    if(!text.EnumerateRunes().Any(Rune.IsLetter))classification=new(true,null,2);
+                    if(!HasLetter(text))classification=new(true,null,2);
                     else{
                         var detected=languageDetector.DetectSurface(text,ct);
                         bool reliable=detected.Reliable&&detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language);
@@ -130,7 +134,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 }catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
                 catch(Exception){
                     if(!warned){warned=true;Console.Error.WriteLine("Surface: language scoring failed; using automatic source fallback");}
-                    classification=new(!text.EnumerateRunes().Any(Rune.IsLetter),null,0);
+                    classification=new(!HasLetter(text),null,0);
                 }
                 lock(gate){
                     RememberLabel(text,classification);++classified;
