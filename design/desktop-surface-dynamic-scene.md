@@ -152,3 +152,42 @@ optional Windows model smoke test also exercises varying input shapes.
 Actual DirectML inference and capture-to-overlay performance require
 Windows qualification.
 
+### Regional title and dialogue responsiveness
+
+Surface now uses the FastText model directly on its already-resident
+classification worker. No per-label Task.Run, native script/length/repetition
+gates, kana override, or minimum-letter rule for confidence. The Surface-only
+reliability policy uses FastText confidence and margin, independent of length.
+Uncertain language is sent with automatic PLaMo source selection; non-letter
+content is resolved original without a PLaMo request. The other clients retain
+their existing FastText policy. OCR still requires valid geometry, nonblank
+content and a uniform minimum recognition confidence of 20 when available;
+no mask, protected-window, foreground or epoch rule has been relaxed.
+
+Each tile now has a source-local revision stamp. Unchanged text tracks avoid
+unnecessary shape matching, and a delayed OCR result remains eligible when
+its own region has not changed despite unrelated motion. Dirty portions of a
+known title expand discovery to include the complete text bounds. Model boxes
+at artificial crop edges may extend into the retained native-resolution
+snapshot, subject to the existing masks; a smaller known track does not
+suppress a wider proposal. OCR serials prevent old completions from replacing
+newer text. Updated local text need not exceed the old reading's confidence
+merely because some other part of the screen changed.
+
+Regional scheduling now uses 25 ms settling, a 120 ms motion deadline and a
+75 ms per-tile minimum interval. Ready local changes take precedence over
+periodic recovery; recovery still runs by its separate 8-second hard
+scheduling deadline. Regional and new-scene OCR work is prioritized above
+recovery work; completion wakes the existing coalesced owner immediately
+rather than sharing the WGC 30 Hz wake throttle. The four existing socket
+workers give newly visible text priority and age waiting work. Translation
+diagnostics include mean classification, visibility-to-reservation and
+request time (aggregate counters, no text). The detector, language model,
+translation model and WebSocket protocol remain pinned and unchanged.
+
+The reported timings are scheduling parameters, not measured end-to-end
+performance. Regression fixtures cover short labels, independent region
+revisions, title context and clipped/wider proposals. Rebuild and validate
+on Windows with the actual game; no privacy-mask relaxation or GPU inference
+claim follows from model-free fixtures.
+
