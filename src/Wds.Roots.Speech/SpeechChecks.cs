@@ -50,6 +50,12 @@ internal static class SpeechChecks
         Check(timeline.Match(0,48000)=="a"&&timeline.Match(48000,96000)==null,"Speaker selection is timestamp aligned");
         timeline.Add(48000,96000,"b");
         Check(timeline.Match(0,96000)==null,"Mixed speakers retain fallback voice");
+        var quiet=new byte[SurfaceWire.AudioRate/2];
+        Check(!SpeakerActivity.HasSignal(quiet),"Silent audio must not wake speaker inference");
+        for(int i=0;i<SurfaceWire.AudioRate/50;i++)
+            BinaryPrimitives.WriteInt16LittleEndian(quiet.AsSpan((i+1000)*2),(short)(i%2==0?1000:-1000));
+        Check(SpeakerActivity.HasSignal(quiet),"Brief speech activity must wake speaker inference");
+        Check(SpeakerActivity.QuietHoldFrames==SurfaceWire.AudioRate,"Speaker quiet tail budget");
         Check(SpeechSetup.OutputBackend(null)=="wasapi"&&SpeechSetup.OutputBackend("directsound")=="directsound"&&SpeechSetup.OutputBackend("wasapi")=="wasapi","Playback backend selection");
         try{SpeechSetup.OutputBackend("invalid");throw new Exception("Invalid backend accepted");}catch(SpeechSetupException){}
         Check(!SpeechSetup.ShouldStartPlayback(0,24000,true)&&!SpeechSetup.ShouldStartPlayback(4800,24000,false),
