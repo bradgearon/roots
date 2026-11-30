@@ -163,8 +163,9 @@ namespace Wds.Roots.Speech
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));await generator.ConnectAsync(deadline.Token);}
             // Native worker owns one warm model; no Python or silent raw fallback.
             if(!options.Raw)Console.WriteLine("Roots speech: opening native Inworld separator ("+separatorBackend+").");
-            await using var separator=options.Raw?null:await InworldStereoSeparator.OpenAsync(
+            Task<InworldStereoSeparator> OpenSeparatorAsync()=>InworldStereoSeparator.OpenAsync(
                 separatorWorker!,checkpoint!,separatorBackend!,epoch,Token,children.Attach);
+            await using var separator=options.Raw?null:await OpenSeparatorAsync();
             if(options.Discover)Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
             await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
@@ -196,7 +197,7 @@ namespace Wds.Roots.Speech
                 Stage("capture watchdog",()=>WatchAsync(output))
             };
             // Discovery annotates the same PCM independently of ordinary ASR.
-            tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator,speakerWorker!=null)));
+            tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator,options.Raw?null:OpenSeparatorAsync,speakerWorker!=null)));
             tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
             Task? discovery=speakerWorker!=null&&speakerTracks!=null?
                 DiscoverAsync(speakerWorker,speakerTracks):null;
@@ -346,28 +347,46 @@ namespace Wds.Roots.Speech
                 if(skipped>0)Console.Error.WriteLine($"Speaker discovery overload: skipped {skipped/(double)SurfaceWire.AudioRate:0.00}s stale audio; translation continues.");
             }
         }
-        private async Task SeparateAsync(InworldStereoSeparator? separator,bool discover){
+        private async Task SeparateAsync(InworldStereoSeparator? separator,Func<Task<InworldStereoSeparator>>? reopen,bool discover){
+            var current=separator;
             uint expected=0,baseOffset=0;
             try{
                 await foreach(var f in capture.ReadAllAsync(Token)){
-                    if(f.Offset!=expected){
-                        // Retain the model; reset its streaming context across a gap.
-                        if(separator!=null)await separator.ResetStreamAsync(Token);
-                        baseOffset=f.Offset;
-                        Console.Error.WriteLine("Audio isolation resumed at the next retained capture interval.");
-                    }
-                    expected=checked(f.Offset+f.Frames);
-                    if(separator==null)QueueIsolated(f with{Pcm=SpeechPcm.Mono(f.Pcm)},false);
-                    else{
-                        var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset-baseOffset,f.Frames,0,0,f.Pcm);
-                        foreach(var separated in await separator.PushSeparatedAsync(input,Token)){
-                            var p=separated.Background;
-                            uint offset=checked(baseOffset+p.Ordinal);
-                            QueueIsolated(new(offset,p.Frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),separated.VoiceMonoPcm),discover);
+                    try{
+                        if(current==null&&reopen!=null){
+                            await Task.Delay(2000,Token);
+                            current=await reopen();
+                            baseOffset=expected=f.Offset;
+                            Console.WriteLine("Native Inworld recovered; speech isolation resumed.");
                         }
+                        if(f.Offset!=expected){
+                            // Retain the model; reset its streaming context across a gap.
+                            if(current!=null)await current.ResetStreamAsync(Token);
+                            baseOffset=f.Offset;
+                            Console.Error.WriteLine("Audio isolation resumed at the next retained capture interval.");
+                        }
+                        expected=checked(f.Offset+f.Frames);
+                        if(current==null)QueueIsolated(f with{Pcm=SpeechPcm.Mono(f.Pcm)},false);
+                        else{
+                            var input=new SurfaceAudioPacket(SurfaceWire.OriginalPcm,epoch,0,f.Offset-baseOffset,f.Frames,0,0,f.Pcm);
+                            foreach(var separated in await current.PushSeparatedAsync(input,Token)){
+                                var p=separated.Background;
+                                uint offset=checked(baseOffset+p.Ordinal);
+                                QueueIsolated(new(offset,p.Frames,sourceStart.AddSeconds(offset/(double)SurfaceWire.AudioRate),separated.VoiceMonoPcm),discover);
+                            }
+                        }
+                    }catch(Exception ex) when(reopen!=null&&!Token.IsCancellationRequested&&
+                        (ex is IOException or OperationCanceledException or TimeoutException or InvalidDataException or System.ComponentModel.Win32Exception)){
+                        if(current!=null)await current.DisposeAsync();
+                        current=null;
+                        Console.Error.WriteLine("Native Inworld stalled or failed ("+ex.GetType().Name+"); restarting isolation without stopping capture.");
+                        RecordGap("inworld_provider_recovery");
                     }
                 }
-            }finally{isolated.Complete();speakerAudio.Complete();}
+            }finally{
+                if(current!=null)await current.DisposeAsync();
+                isolated.Complete();speakerAudio.Complete();
+            }
         }
         private async Task RecognizeAsync(IWhisperSpeechStreamer asr){
             var format=new PcmAudioFormat{SampleRateHz=SurfaceWire.AudioRate,Channels=1,BitsPerSample=16,Encoding="pcm_s16le"};
@@ -570,14 +589,33 @@ namespace Wds.Roots.Speech
                         Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}
                     };
                     var timer=Stopwatch.StartNew();long frames=0,first=-1,deviceWaitMs=0;
-                    await renderer.WithPreset(preset).RenderAsync(req,epoch,job.Source.Number,p=>{
-                        deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
-                        if(p.Kind==SurfaceWire.Pcm){if(first<0)first=timer.ElapsedMilliseconds;frames+=p.Frames;}
-                        long before=timer.ElapsedMilliseconds;
-                        output.Submit(p,deadline.Token);
-                        deviceWaitMs+=timer.ElapsedMilliseconds-before;
-                        deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
-                    },deadline.Token);
+                    uint nextOrdinal=0;
+                    bool ended=false;
+                    Exception? outputFailure=null;
+                    try{
+                        await renderer.WithPreset(preset).RenderAsync(req,epoch,job.Source.Number,p=>{
+                            deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
+                            if(p.Kind==SurfaceWire.Pcm&&first<0)first=timer.ElapsedMilliseconds;
+                            long before=timer.ElapsedMilliseconds;
+                            try{output.Submit(p,deadline.Token);}
+                            catch(Exception ex){outputFailure=ex;throw;}
+                            deviceWaitMs+=timer.ElapsedMilliseconds-before;
+                            if(p.Kind==SurfaceWire.Pcm){frames+=p.Frames;nextOrdinal=p.Ordinal+1;}
+                            else if(p.Kind==SurfaceWire.End)ended=true;
+                            deadline.CancelAfter(SpeechSetup.SpeechProviderStallMs);
+                        },deadline.Token);
+                    }catch(Exception ex) when(!voiceToken.IsCancellationRequested&&output.Failure==null&&
+                        (outputFailure==null||outputFailure is OperationCanceledException)&&
+                        (ex is IOException or HttpRequestException or OperationCanceledException or TimeoutException)){
+                        // Close only the incomplete phrase. The output queue
+                        // keeps every accepted PCM frame and later phrases.
+                        if(nextOrdinal>0&&!ended)
+                            output.Submit(new(SurfaceWire.End,epoch,job.Source.Number,nextOrdinal,0,0,0,[]),voiceToken);
+                        Interlocked.Increment(ref dropped);
+                        Interlocked.Exchange(ref lastRenderBoundary,output.SubmittedFrames);
+                        Console.Error.WriteLine($"Speech segment {job.Source.Number}: TTS stalled or failed ({ex.GetType().Name}); preserving accepted audio and continuing.");
+                        continue;
+                    }
                     Interlocked.Exchange(ref lastRenderBoundary,output.SubmittedFrames);
                     Interlocked.Increment(ref rendered);
                     double durationMs=frames*1000.0/SurfaceWire.AudioRate;
