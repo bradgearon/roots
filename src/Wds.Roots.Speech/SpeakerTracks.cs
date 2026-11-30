@@ -80,8 +80,18 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         }finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
 
-    // Called only on the single diarization producer. PCM ownership remains
-    // with the ASR queue; copy at most five seconds for the optional Forge.
+    // After a gap, channel assignments and partially accumulated
+    // samples are no longer trustworthy. Keep established embeddings
+    // and ready synthetic voices, but re-evaluate the anonymous channels.
+    public void ResetStream(){
+        slots.Clear();
+        foreach(var track in tracks.Values){
+            for(int i=0;i<track.Sample.Count;i++)track.Sample[i]=0;
+            track.Sample.Clear();track.ReportedSeconds=-1;
+        }
+    }
+    // Called only on the independent speaker lane. Copy at most five
+    // seconds for asynchronous local Forge generation.
     public string? Observe(SpeakerRegion region){
         if(region.Slot<1)return null;
         slots.TryGetValue(region.Slot,out string? id);
