@@ -54,6 +54,41 @@ public:
     }
 };
 
+// Cheap, amplitude-normalized spectral texture for deciding when a
+// diarizer slot needs another embedding. This is not a voiceprint and
+// cannot establish a speaker identity by itself.
+struct VoiceTexture {
+    std::array<float,4> correlation{};
+    bool valid=false;
+};
+inline VoiceTexture voiceTexture(const std::vector<int16_t>& pcm){
+    VoiceTexture out;
+    if(pcm.size()<size_t(rate/5))return out;
+    constexpr std::array<size_t,4> lags{1,4,12,32};
+    std::array<double,4> xy{},xx{},yy{};
+    double energy=0;
+    size_t n=0;
+    // One observation per four samples is enough for this coarse check.
+    for(size_t i=lags.back();i<pcm.size();i+=4){
+        double x=pcm[i]/32768.0;energy+=x*x;++n;
+        for(size_t k=0;k<lags.size();++k){
+            double y=pcm[i-lags[k]]/32768.0;
+            xy[k]+=x*y;xx[k]+=x*x;yy[k]+=y*y;
+        }
+    }
+    if(n==0||energy/n<.000009)return out;
+    for(size_t k=0;k<lags.size();++k)
+        out.correlation[k]=float(std::clamp(xy[k]/std::sqrt(std::max(1e-12,xx[k]*yy[k])),-1.0,1.0));
+    out.valid=true;
+    return out;
+}
+inline float textureDistance(const VoiceTexture& a,const VoiceTexture& b){
+    if(!a.valid||!b.valid)return 0.f;
+    float d=0;
+    for(size_t k=0;k<a.correlation.size();++k)d+=std::abs(a.correlation[k]-b.correlation[k]);
+    return d/float(a.correlation.size());
+}
+
 // Stateful anti-aliasing decimator from 48 kHz to 16 kHz. Fixed FIR;
 // no device transfers or per-frame allocations. Keeps phase across packets.
 class Decimator {
@@ -90,12 +125,14 @@ struct Region {
 
 // Commit only after 100ms of a changed label. A short disputed region
 // becomes unknown rather than being silently attributed to its neighbor.
-// Long regions are released every 6 seconds; no unbounded utterance buffer.
+// Long regions have a configurable bounded release cadence. The live
+// speaker worker uses one second so voice evidence reaches ASR in time.
 class Regions {
     Region active,pending;
     bool has=false;
     AcousticChange acoustic;
-    static constexpr size_t stable=10*frame, limit=6*rate;
+    static constexpr size_t stable=10*frame;
+    size_t limit;
     template<class Emit> void finish(Region& r,Emit& emit){
         if(r.label!=0&&!r.pcm.empty())emit(r);
         r=Region{};
@@ -110,6 +147,7 @@ class Regions {
         r.dirty+=dirty;r.pcm.insert(r.pcm.end(),pcm,pcm+frame);
     }
 public:
+    explicit Regions(size_t maxSamples=6*rate):limit(std::max(size_t(stable),maxSamples)){}
     template<class Emit> void push(uint64_t first,int label,const int16_t* pcm,Emit emit){
         bool dirty=acoustic.changed(pcm);
         if(!has){active.label=label;has=true;}
