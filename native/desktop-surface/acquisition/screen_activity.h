@@ -47,24 +47,25 @@ inline ScreenDelta compareScreen(ScreenStructure const& a,ScreenStructure const&
     }
     return d;
 }
-enum class DiscoveryReason {none,initial,settled,deadline,recovery,trackLoss};
+enum class DiscoveryReason {none,initial,settled,deadline,recovery,trackLoss,localized};
 inline const char* discoveryReason(DiscoveryReason r){
     switch(r){case DiscoveryReason::initial:return "initial";case DiscoveryReason::settled:return "settled";case DiscoveryReason::deadline:return "motion-deadline";
-        case DiscoveryReason::recovery:return "periodic-recovery";case DiscoveryReason::trackLoss:return "track-loss";default:return "none";}
+        case DiscoveryReason::recovery:return "periodic-recovery";case DiscoveryReason::trackLoss:return "track-loss";
+        case DiscoveryReason::localized:return "localized-change";default:return "none";}
 }
 // Debounced activity: compare against both the previous sample and the last
 // submitted scene. Start a pending change once, never reset its deadline.
 class SceneActivity {
     ScreenStructure previous{},submitted{};
     uint64_t since{},stableSince{},lastSubmit{},lastRecovery{};
-    bool initialized=false,waiting=false,submittedOnce=false,urgent=false;
+    bool initialized=false,waiting=false,submittedOnce=false,urgent=false,localPending=false;
     unsigned motionCells{};
 public:
-    static constexpr uint64_t settleMs=80,deadlineMs=400,recoveryMs=4000,minIntervalMs=150;
+    static constexpr uint64_t settleMs=45,deadlineMs=220,recoveryMs=4000,minIntervalMs=150;
     bool isSettling()const noexcept{return waiting;}
     unsigned changedCells()const noexcept{return motionCells;}
     unsigned settledFor(uint64_t now)const noexcept{return waiting?unsigned(std::min(settleMs,now-stableSince)):0;}
-    DiscoveryReason observe(ScreenStructure const& s,uint64_t now,bool lost=false){
+    DiscoveryReason observe(ScreenStructure const& s,uint64_t now,bool lost=false,bool localPixels=false){
         if(!s.width)return DiscoveryReason::none;
         if(!initialized){
             initialized=true;waiting=true;since=stableSince=now;previous=s;return DiscoveryReason::initial;
@@ -72,9 +73,13 @@ public:
         auto motion=compareScreen(previous,s);previous=s;motionCells=motion.changed;
         auto change=compareScreen(submitted,s);
         bool moving=motion.changed>=4||motion.strong>=1||motion.structural>=2;
-        bool significant=!submittedOnce||lost||change.changed>=4||change.strong>=1||change.structural>=2;
+        // A small nameplate can alter just one tile, below the global motion threshold.
+        // Exact dirty-pixel evidence also catches changes between sparse structure samples.
+        const bool localized=localPixels||(change.structural>=1&&change.changed<=6);
+        bool significant=!submittedOnce||lost||localized||change.changed>=4||change.strong>=1||change.structural>=2;
         if(!waiting&&significant){waiting=true;since=stableSince=now;}
         urgent|=lost; // retain the request if the minimum interval has not elapsed
+        localPending|=localized;
         if(waiting&&moving)stableSince=now;
         const bool allowed=!submittedOnce||now-lastSubmit>=minIntervalMs;
         // Recovery has its own clock: continuous motion may keep submitting
@@ -82,6 +87,7 @@ public:
         if(submittedOnce&&allowed&&now-lastRecovery>=recoveryMs)return DiscoveryReason::recovery;
         if(waiting&&allowed){
             if(urgent)return DiscoveryReason::trackLoss;
+            if(localPending)return DiscoveryReason::localized;
             if(now-stableSince>=settleMs)return DiscoveryReason::settled;
             if(now-since>=deadlineMs)return DiscoveryReason::deadline;
         }
@@ -89,7 +95,7 @@ public:
     }
     void markSubmitted(ScreenStructure const& s,uint64_t now,DiscoveryReason reason){
         if(!submittedOnce||reason==DiscoveryReason::recovery)lastRecovery=now;
-        submitted=s;submittedOnce=true;waiting=false;urgent=false;lastSubmit=now;
+        submitted=s;submittedOnce=true;waiting=false;urgent=false;localPending=false;lastSubmit=now;
     }
 };
 }

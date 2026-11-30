@@ -102,3 +102,53 @@ This path is opportunistic and only runs on fully visible, mask-free source wind
 ### Native Windows dirty-region priority
 
 On Windows 11 build 26100 and newer, where both the SDK projection and runtime expose the dirty-region properties, the live capture session explicitly selects ReportOnly. The full capture texture remains valid. Native rectangles are accumulated across the drained frames and mapped onto the existing bounded tile/partial-readback planner. If the source is safe, has a valid retained reference, notifications and acquired frames agree, and the report is small or empty, no change-comparison shader is dispatched. Large/invalid reports, possible dropped frames and an exact verification at least once per second of incoming frames fall through to the full GPU comparison. Native partial commits update only the corresponding rectangles in the GPU reference, so an omitted change remains detectable on a later exact comparison. Changed patches must be opaque. The existing full readback is the final fallback. Old SDK projections compile out native support, and unsupported runtime calls fail safely. No new options, no capture of additional windows, no change to OCR admission or translation. Counters distinguish native unchanged, native partial, native fallback, GPU unchanged, GPU partial and full reads. Source masking and visible-window checks still apply to every path.
+
+## Regional neural text discovery
+
+The regional detection branch replaces the global live discovery gate. Native
+WGC dirty reports and hardware exact texture comparison feed their existing
+32×18 tile map into the discovery scheduler, including exact GPU maps from
+frames that exceed the partial-readback budget. If those paths are unavailable,
+compare tiles of consecutive redacted grayscale frames on the CPU. No
+second structural-summary shader is required on this live path. CPU fallback
+cannot distinguish equal-luminance color-only changes; periodic recovery remains
+necessary.
+
+Each dirty tile has independent pending, last-change, and last-submit timing.
+Localized changes (up to six dirty tiles) and verified track loss become ready
+without waiting for the rest of the scene, subject to a 150 ms per-tile
+minimum interval. Other changes settle after 45 ms or reach a 220 ms
+motion deadline. These are scheduling thresholds, not guaranteed display
+latency; the capture owner's existing event/quiet watchdog and worker
+availability still determine actual execution.
+
+Ready tiles form bounded rectangles with horizontal and vertical context
+(at least 96 and 48 physical pixels respectively). Nearby rectangles merge
+when economical; distant dirty areas remain separate. More than twelve
+rectangles or a summed padded area exceeding 60% of the source triggers
+a full-scene pass. Initial discovery and recovery every four seconds also
+use the full scene. Crop context and recovery mitigate text cut off at an
+artificial region boundary.
+
+The latest-only detector mailbox unions outstanding dirty tiles when replacing
+a pending job, rebuilding its inputs from the newest verified redacted
+snapshot. It does not drop an unrelated pending region. The same resident
+PP-OCRv6 detector handles variable input sizes, with the existing DirectML/CPU
+execution policy. Each completed region immediately releases eligible
+recognition crops to the existing four OCR workers. Model boxes map from
+crop-local pixels back to source pixels before masks, tracking, and OCR
+admission. Successful detection invalidates older pending crops only when
+their bounds were covered by that pass. An empty successful region is not a
+fallback signal; failed/unavailable inference runs OCR only within the
+affected scope. The existing cache, parallel translation socket, retained
+renderer, privacy masks and source epochs are unchanged.
+
+Diagnostics include full versus regional jobs, prepared detector input
+count and pixel count (including jobs superseded before execution). These
+counters are not throughput benchmarks. The CTest suite includes
+roots-surface-regional-check for independent settling/cooldowns, exact
+CPU changes, coverage, context padding and coordinate remapping. The
+optional Windows model smoke test also exercises varying input shapes.
+Actual DirectML inference and capture-to-overlay performance require
+Windows qualification.
+
