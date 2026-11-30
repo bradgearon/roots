@@ -27,10 +27,21 @@ internal static class Program
                 using (owner) using (var tray = new TrayContext()) Application.Run(tray);
                 return 0;
             }
+            if (args is ["--self-test"]) { LauncherChecks.RunAsync().GetAwaiter().GetResult(); return 0; }
             if (args is ["--ui"])
             {
+                using var uiLease = new Mutex(false, @"Local\Wds.Roots.Ui." + LauncherProtocol.Identity);
+                bool owned;
+                try { owned = uiLease.WaitOne(0); } catch (AbandonedMutexException) { owned = true; }
+                if (!owned) return 0;
+                // The tray launches this role normally; direct execution also
+                // starts the service without recursively opening another UI.
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                try { LauncherProtocol.SendOrStartAsync(new("start"), deadline.Token).GetAwaiter().GetResult(); }
+                catch (Exception e) { RootsDailyLog.Write("Launcher", e.Message); }
                 using var window = new RootsWindow();
-                Application.Run(window);
+                try { Application.Run(window); }
+                finally { uiLease.ReleaseMutex(); }
                 return 0;
             }
             Command command = args.Length == 0 ? new("open") : args[0] switch
@@ -46,14 +57,20 @@ internal static class Program
                 _ => throw new ArgumentException("Unsupported Roots launch option.")
             };
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(30));
-            Reply reply = LauncherProtocol.SendOrStartAsync(command, deadline.Token).GetAwaiter().GetResult();
+            Reply reply;
+            if (command.Name == "quit")
+            {
+                try { reply = LauncherProtocol.SendAsync(command, deadline.Token).GetAwaiter().GetResult(); }
+                catch (TimeoutException) { return 0; }
+            }
+            else reply = LauncherProtocol.SendOrStartAsync(command, deadline.Token).GetAwaiter().GetResult();
             if (!reply.Ok) throw new InvalidOperationException(reply.Message);
             return 0;
         }
         catch (Exception e)
         {
             RootsDailyLog.Write("Launcher", e.Message);
-            if (args.Length == 0 || args[0] != "--ensure") MessageBox.Show(e.Message, "Roots", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (args.Length == 0 || args[0] is not ("--ensure" or "--self-test")) MessageBox.Show(e.Message, "Roots", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }

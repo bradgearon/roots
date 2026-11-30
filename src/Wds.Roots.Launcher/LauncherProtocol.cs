@@ -16,8 +16,13 @@ internal static class LauncherProtocol
 {
     // One per user and interactive session; the pipe itself also enforces the
     // current Windows user's SID. No listener on a TCP port, no payload relay.
-    internal static string Identity => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-        WindowsIdentity.GetCurrent().User!.Value + ":" + System.Diagnostics.Process.GetCurrentProcess().SessionId)))[..24];
+    internal static string Identity { get; } = MakeIdentity();
+    private static string MakeIdentity()
+    {
+        using var user = WindowsIdentity.GetCurrent();
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(user.User!.Value + ":" + process.SessionId)))[..24];
+    }
     internal static string Name => "Wds.Roots.Desktop." + Identity;
     internal static string Home => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roots", "Desktop");
     internal static string Executable => Environment.ProcessPath ?? throw new InvalidOperationException("Roots executable not found.");

@@ -113,12 +113,12 @@ namespace Wds.Roots.Speech
         public SpeechRun(SpeechOptions options){
             this.options=options;
             control=new ExperienceCaptureControl(Path.Combine(local,"Experience"));
-            Console.CancelKeyPress+=OnCancel;
+            if(!ManagedShutdown.Active)Console.CancelKeyPress+=OnCancel;
             ManagedShutdown.Watch(stop);
         }
         private void OnCancel(object? sender,ConsoleCancelEventArgs e){e.Cancel=true;stop.Cancel();}
         public void Dispose(){
-            Console.CancelKeyPress-=OnCancel;
+            if(!ManagedShutdown.Active)Console.CancelKeyPress-=OnCancel;
             stop.Cancel();children.Dispose();tree?.Dispose();native?.Dispose();stop.Dispose();
         }
         private static HttpClient LocalClient()=>new(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false});

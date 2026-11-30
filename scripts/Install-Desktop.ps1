@@ -39,7 +39,7 @@ try {
     # First installation opts into sign-in startup; reinstall does not undo a
     # user's toggle. Update a previously enabled path if the checkout moved.
     $run='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    New-Item -Path $run -Force | Out-Null
+    if(-not (Test-Path $run)){New-Item -Path $run | Out-Null}
     $marker=Join-Path $desktop 'installed.flag'
     $existing=Get-ItemProperty -Path $run -Name 'Wds.Roots' -ErrorAction SilentlyContinue
     if(-not (Test-Path $marker) -or $null -ne $existing){

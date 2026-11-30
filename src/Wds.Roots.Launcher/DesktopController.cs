@@ -7,7 +7,7 @@ namespace Wds.Roots.Launcher;
 
 internal sealed class DesktopController : IAsyncDisposable
 {
-    internal sealed record Preferences(bool Surface = false, bool Speech = false);
+    internal sealed record Preferences(bool Surface = false, bool Speech = false, string[]? SurfaceArguments = null, string[]? SpeechArguments = null);
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly string root = LauncherProtocol.Root;
     private readonly string preferencePath = Path.Combine(LauncherProtocol.Home, "preferences.json");
@@ -27,6 +27,11 @@ internal sealed class DesktopController : IAsyncDisposable
         Directory.CreateDirectory(LauncherProtocol.Home);
         try { prefs = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(preferencePath)) ?? new(); }
         catch (Exception e) when (e is IOException or JsonException) { prefs = new(); }
+        // Revalidate saved settings rather than accepting arbitrary arguments from disk.
+        try { if (prefs.SurfaceArguments is { Length: > 0 }) surfaceArgs = ValidateModule("surface", prefs.SurfaceArguments); }
+        catch (ArgumentException) { prefs = prefs with { Surface = false, SurfaceArguments = null }; }
+        try { if (prefs.SpeechArguments is { Length: > 0 }) speechArgs = ValidateModule("speech", prefs.SpeechArguments); }
+        catch (ArgumentException) { prefs = prefs with { Speech = false, SpeechArguments = null }; }
         experienceWasEnabled = experience.Read().Enabled;
     }
     private void Save(Preferences value)
@@ -132,7 +137,7 @@ internal sealed class DesktopController : IAsyncDisposable
         if (!prefs.Speech && speech != null) await StopSpeech();
         if (prefs.Speech && speech == null && !speechFailed)
         {
-            try { speech = new ManagedWorker("Speech", WorkerStart("Wds.Roots.Speech", "net9.0-windows", speechArgs), false); }
+            try { speech = new ManagedWorker("Speech", WorkerStart("Wds.Roots.Speech", "net9.0-windows", speechArgs), true); }
             catch (Exception e) { speechFailed = true; Report("Speech: " + e.Message); }
         }
     }
@@ -141,15 +146,15 @@ internal sealed class DesktopController : IAsyncDisposable
         var state = experience.Status();
         return new(host?.IsReady == true ? "Ready (Forge)" : host?.Alive == true ? "Starting" : hostFailures >= 3 ? "Stopped — retry required" : "Stopped",
             LauncherProtocol.StartupEnabled(), prefs.Surface, prefs.Speech, state.Enabled,
-            surfaceMode == "translation" && surface?.Alive == true ? "Running" : prefs.Surface ? surfaceFailed ? "Failed" : "Waiting" : "Off",
-            speech?.Alive == true ? "Running" : prefs.Speech ? speechFailed ? "Failed" : "Waiting" : "Off",
+            surfaceMode == "translation" && surface?.Alive == true ? state.TranslationActive ? "Running" : "Starting" : prefs.Surface ? surfaceFailed ? "Failed" : "Waiting" : "Off",
+            speech?.Alive == true ? speech.IsReady ? "Running" : "Starting" : prefs.Speech ? speechFailed ? "Failed" : "Waiting" : "Off",
             state.CaptureActive ? "Recording" : state.Enabled ? "Enabled — waiting for watcher" : "Off", detail);
     }
     // Accept only the existing module's safe switch/value vocabulary. Never
     // persist transient PIDs, enrollment, arbitrary paths, or trace data.
-    private static string[] ValidateModule(string module, string[] args)
+    internal static string[] ValidateModule(string module, string[] args)
     {
-        if (args.Length > 24 || args.Any(a => a.Length > 128 || a.Any(char.IsControl))) throw new ArgumentException("Invalid module arguments.");
+        if (args.Length > 24 || args.Any(a => a == null || a.Length > 128 || a.Any(char.IsControl))) throw new ArgumentException("Invalid module arguments.");
         var result = new List<string>();
         bool target = false;
         for (int i = 0; i < args.Length; i++)
@@ -162,7 +167,13 @@ internal sealed class DesktopController : IAsyncDisposable
                 (module == "speech" && a is "--target" or "--voice" or "--voice-id"))
             {
                 if (++i >= args.Length || args[i].StartsWith("--")) throw new ArgumentException("Missing module option value.");
-                if (a is "--translate" or "--target") target = true;
+                if (a is "--translate" or "--target")
+                {
+                    if (args[i].Length is < 2 or > 3 || !args[i].All(c => c is >= 'a' and <= 'z') || args[i] == "und")
+                        throw new ArgumentException("Use a two/three-letter lowercase translation target.");
+                    target = true;
+                }
+                if (a == "--ocr-lang" && args[i] is not ("ja" or "en")) throw new ArgumentException("OCR source must be ja or en.");
                 result.Add(a); result.Add(args[i]); continue;
             }
             throw new ArgumentException("Use the foreground module console script for advanced or recording arguments.");
@@ -183,6 +194,7 @@ internal sealed class DesktopController : IAsyncDisposable
                 case "status": return new(true, Status: Snapshot());
                 case "ensure":
                 case "start":
+                    if (host is { Alive: false }) { await StopModules(); await host.DisposeAsync(); host = null; }
                     if (host == null) { hostFailures = 0; retryAt = default; StartHost(); }
                     if (host == null) return new(false, detail, Snapshot());
                     if (command.Name == "ensure") readiness = host.Ready;
@@ -191,11 +203,11 @@ internal sealed class DesktopController : IAsyncDisposable
                 case "startup-off": LauncherProtocol.SetStartup(false); break;
                 case "surface-on":
                     if (command.Args is { Length: > 0 }) { surfaceArgs = ValidateModule("surface", command.Args); await StopSurface(); }
-                    Save(prefs with { Surface = true }); surfaceFailed = false; break;
+                    Save(prefs with { Surface = true, SurfaceArguments = surfaceArgs }); surfaceFailed = false; break;
                 case "surface-off": Save(prefs with { Surface = false }); await StopSurface(); surfaceFailed = false; break;
                 case "speech-on":
                     if (command.Args is { Length: > 0 }) { speechArgs = ValidateModule("speech", command.Args); await StopSpeech(); }
-                    Save(prefs with { Speech = true }); speechFailed = false; break;
+                    Save(prefs with { Speech = true, SpeechArguments = speechArgs }); speechFailed = false; break;
                 case "speech-off": Save(prefs with { Speech = false }); await StopSpeech(); speechFailed = false; break;
                 case "experience-on": experience.SetEnabled(true); surfaceFailed = false; break;
                 case "experience-off": experience.SetEnabled(false); break;

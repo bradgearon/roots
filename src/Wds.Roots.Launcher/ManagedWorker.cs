@@ -26,7 +26,8 @@ internal sealed class ManagedWorker : IAsyncDisposable
         process.Exited += (_, _) => ready.TrySetException(new InvalidOperationException(role + " exited before readiness."));
         process.OutputDataReceived += (_, e) =>
         {
-            if (e.Data == "ROOTS_LAUNCHER_READY") ready.TrySetResult();
+            if ((role == "Host" && e.Data == "ROOTS_LAUNCHER_READY") ||
+                (role == "Speech" && e.Data == "Roots speech capture active.")) ready.TrySetResult();
             // Never persist speech/screen content or trace output in launcher logs.
         };
         process.ErrorDataReceived += (_, _) => { };

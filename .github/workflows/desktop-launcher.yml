@@ -25,4 +25,8 @@ jobs:
       - run: dotnet build src/Wds.Roots.Launcher -c Release
       - run: dotnet build src/Wds.Roots.Host -c Release
       - run: dotnet build src/Wds.Roots.Experience -c Release
-      - run: dotnet run --project tests/Roots.TreeBindingChecks -c Release
+      - name: Launcher policy, protocol and icon checks
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "src/Wds.Roots.Launcher/bin/Release/net9.0-windows/Roots.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Roots launcher checks failed: $($p.ExitCode)" }

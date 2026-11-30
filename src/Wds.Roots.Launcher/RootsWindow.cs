@@ -15,7 +15,8 @@ internal sealed class RootsWindow : Form
     private readonly CheckBox speech = new() { AutoSize = true, Text = "Speech interpretation" };
     private readonly CheckBox experience = new() { AutoSize = true, Text = "Experience recording" };
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1500 };
-    private bool updating, busy;
+    private bool updating;
+    private readonly SemaphoreSlim requests = new(1, 1);
     internal RootsWindow()
     {
         Text = "Roots Desktop"; Icon = brand; StartPosition = FormStartPosition.CenterScreen;
@@ -46,8 +47,10 @@ internal sealed class RootsWindow : Form
     }
     private async Task Send(Command command, bool start = false)
     {
-        if (busy || IsDisposed) return;
-        busy = true;
+        if (IsDisposed) return;
+        if (command.Name == "status") { if (!requests.Wait(0)) return; }
+        else await requests.WaitAsync();
+        if (IsDisposed) { requests.Release(); return; }
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
@@ -68,6 +71,6 @@ internal sealed class RootsWindow : Form
             if (!r.Ok) details.Text = r.Message;
         }
         catch (Exception e) { if (!IsDisposed) { host.Text = "Roots service unavailable"; details.Text = e.Message; } }
-        finally { busy = false; }
+        finally { requests.Release(); }
     }
 }

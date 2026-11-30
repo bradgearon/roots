@@ -28,4 +28,14 @@ if($LASTEXITCODE -ne 0){throw 'Surface build failed.'}
 if($LASTEXITCODE -ne 0){throw 'Private Tree library build failed.'}
 & dotnet build (Join-Path $root 'src\Wds.Roots.Experience') -c Release
 if($LASTEXITCODE -ne 0){throw 'Experience receiver build failed.'}
+# Prepare the existing OCR profile while the user explicitly builds Surface,
+# rather than launch a provisioning process during sign-in.
+if(-not $NoOcr){
+    $oldProfile=$env:ROOTS_OCR_LANG
+    try{
+        if(-not $env:ROOTS_OCR_LANG){$env:ROOTS_OCR_LANG='jpn+eng'}
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Ensure-DesktopOcr.ps1')
+        if($LASTEXITCODE -ne 0){Write-Warning 'OCR provisioning unavailable; Surface can still use its existing OCR fallback.'}
+    }finally{$env:ROOTS_OCR_LANG=$oldProfile}
+}
 Write-Host 'Surface build complete. Use launch-surface.cmd to watch the foreground desktop.'

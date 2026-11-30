@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Roots</AssemblyName>
+    <RootNamespace>Wds.Roots.Launcher</RootNamespace>
     <ApplicationIcon>Roots.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

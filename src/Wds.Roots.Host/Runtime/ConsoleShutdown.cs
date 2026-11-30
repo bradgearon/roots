@@ -20,7 +20,7 @@ internal sealed class ConsoleShutdown : IDisposable
         _quit = quit;
         _role = role;
         _deadline = deadline;
-        Console.CancelKeyPress += Cancel;
+        if (!ManagedShutdown.Active) Console.CancelKeyPress += Cancel;
     }
 
     /// <summary>Arm the same process-exit deadline for every terminal
@@ -76,5 +76,5 @@ internal sealed class ConsoleShutdown : IDisposable
         }
     }
 
-    public void Dispose() => Console.CancelKeyPress -= Cancel;
+    public void Dispose() { if (!ManagedShutdown.Active) Console.CancelKeyPress -= Cancel; }
 }
