@@ -65,7 +65,10 @@ are initial tuning values, not measured accuracy guarantees.
 The stable identifier is an anonymous GUID, not a hash of a changing
 embedding. The local Forge binding is a keyed hash of the application
 namespace and track ID, independent of sample changes or dates. The
-profile records first/last observation UTC dates and bounded examples.
+profile records first/last observation UTC dates, bounded examples and
+the returned synthetic Forge voice ID. The ready diagnostic includes the
+full generated ID and registration/lookup UTC time. Stored IDs are
+metadata, not a substitute for authenticated registry lookup.
 Only authorized fictional-character catalogs retain these acoustic
 profiles across launches. System-mix discovery keeps the profile index
 in memory for the current session. A generated voice-only Star has its
