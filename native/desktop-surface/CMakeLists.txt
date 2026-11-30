@@ -56,6 +56,10 @@ if(BUILD_TESTING)
   target_include_directories(roots-surface-activity-check PRIVATE acquisition)
   target_compile_features(roots-surface-activity-check PRIVATE cxx_std_20)
   add_test(NAME roots-surface-activity-check COMMAND roots-surface-activity-check)
+  add_executable(roots-surface-regional-check tests/regional_discovery_checks.cpp)
+  target_include_directories(roots-surface-regional-check PRIVATE acquisition)
+  target_compile_features(roots-surface-regional-check PRIVATE cxx_std_20)
+  add_test(NAME roots-surface-regional-check COMMAND roots-surface-regional-check)
   if(ROOTS_SURFACE_OCR)
     # WARP validates shader execution in headless CI. The production target
     # does not define the test-only override and always rejects software GPUs.
