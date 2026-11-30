@@ -12,15 +12,18 @@ namespace Wds.Roots.Speech;
 // The model fingerprint partitions the embedding space across model revisions.
 internal sealed class SpeakerTracks : IAsyncDisposable
 {
-    internal sealed record Entry(string Id,float[] Vector);
     private sealed class Track
     {
         public readonly List<byte> Sample=new(160000);
         public long LastAttempt;
         public int ReportedSeconds=-1;
     }
-    private readonly List<Entry> entries=[];
+    private readonly List<SpeakerProfile> entries=[];
     private readonly Dictionary<int,string> slots=[];
+    private readonly Dictionary<int,int> novelChecks=[];
+    private readonly HashSet<int> uncertainSlots=[];
+    private long lastCatalogSave;
+    private bool catalogDirty;
     private readonly Dictionary<string,Track> tracks=new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string,VoicePreset> ready=new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string,Task> pending=new(StringComparer.Ordinal);
@@ -46,37 +49,24 @@ internal sealed class SpeakerTracks : IAsyncDisposable
                 catalog=Path.Combine(dir,"tracks.json");
                 catalogLock=new FileStream(Path.Combine(dir,"session.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
                 if(File.Exists(catalog)){
-                    if(new FileInfo(catalog).Length>2*1024*1024)throw new InvalidDataException("Speaker catalog too large.");
-                    var saved=JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(catalog))??throw new InvalidDataException();
+                    if(new FileInfo(catalog).Length>32*1024*1024)throw new InvalidDataException("Speaker catalog too large.");
+                    var saved=JsonSerializer.Deserialize<List<SpeakerProfile>>(File.ReadAllText(catalog))??throw new InvalidDataException();
                     if(saved.Count>MaxEntries||saved.Select(x=>x.Id).Distinct(StringComparer.Ordinal).Count()!=saved.Count||
-                        saved.Any(x=>!Guid.TryParseExact(x.Id,"N",out _)||!Valid(x.Vector)))
+                        saved.Any(x=>!Guid.TryParseExact(x.Id,"N",out _)||!SpeakerProfileIndex.Valid(x.Vector)||
+                            x.Examples==null||x.Examples.Count>SpeakerProfileIndex.MaxExamples||
+                            x.Examples.Any(v=>!SpeakerProfileIndex.Valid(v)||v.Length!=x.Vector.Length)))
                         throw new InvalidDataException("Invalid local speaker catalog.");
                     entries.AddRange(saved);
                 }
             }
         }catch{catalogLock?.Dispose();client.Dispose();stop.Dispose();throw;}
     }
-    internal static bool Valid(float[]? v)=>v!=null&&v.Length is >0 and <=4096&&
-        v.All(float.IsFinite)&&Math.Abs(v.Sum(x=>(double)x*x)-1)<.03;
-    internal static double Similarity(float[] a,float[] b){
-        if(a.Length!=b.Length)return -1;
-        double n=0;for(int i=0;i<a.Length;i++)n+=(double)a[i]*b[i];return n;
-    }
-    // Two thresholds and a runner-up margin. Ambiguity never creates a Star
-    // or overwrites an enrolled identity. Defaults require real corpus tuning.
-    internal static string? Match(float[] vector,IEnumerable<Entry> candidates,out bool novel){
-        var ranked=candidates.Select(x=>(x.Id,Score:Similarity(x.Vector,vector))).OrderByDescending(x=>x.Score).ToArray();
-        novel=ranked.Length==0||ranked[0].Score<.45;
-        if(novel)return null;
-        if(ranked[0].Score>=.72&&(ranked.Length==1||ranked[0].Score-ranked[1].Score>=.08))return ranked[0].Id;
-        return null;
-    }
     private void Save(){
         if(catalog==null)return;
         string tmp=catalog+".tmp-"+Guid.NewGuid().ToString("N");
         try{
             File.WriteAllText(tmp,JsonSerializer.Serialize(entries));
-            File.Move(tmp,catalog,true);
+            File.Move(tmp,catalog,true);catalogDirty=false;lastCatalogSave=Environment.TickCount64;
         }finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
 
@@ -84,7 +74,7 @@ internal sealed class SpeakerTracks : IAsyncDisposable
     // samples are no longer trustworthy. Keep established embeddings
     // and ready synthetic voices, but re-evaluate the anonymous channels.
     public void ResetStream(bool discardSamples=true){
-        slots.Clear();
+        slots.Clear();novelChecks.Clear();uncertainSlots.Clear();
         // A normal quiet boundary preserves samples for a subsequently
         // re-matched track; an overload gap discards partial enrollment.
         if(!discardSamples)return;
@@ -95,38 +85,43 @@ internal sealed class SpeakerTracks : IAsyncDisposable
     }
     // Called only on the independent speaker lane. Copy at most five
     // seconds for asynchronous local Forge generation.
-    public string? Observe(SpeakerRegion region){
+    public string? Observe(SpeakerRegion region,DateTimeOffset seenAt){
         if(region.Slot<1)return null;
         slots.TryGetValue(region.Slot,out string? id);
-        if(Valid(region.Embedding)){
-            // Compare against all cached profiles on confirmation, not just the
-            // current assumption. A clear returning match can correct a reused
-            // diarizer channel even when the old profile still scores moderately.
-            string? match=Match(region.Embedding,entries,out bool novel);
+        if(SpeakerProfileIndex.Valid(region.Embedding)){
+            string? previous=id;
+            var decision=SpeakerProfileIndex.Decide(region.Embedding,entries,id,novelChecks.GetValueOrDefault(region.Slot));
+            novelChecks[region.Slot]=decision.NovelChecks;
+            id=decision.Id;
+            if(decision.Create&&entries.Count<MaxEntries){
+                id=Guid.NewGuid().ToString("N");
+                var profile=new SpeakerProfile(id,(float[])region.Embedding.Clone());
+                SpeakerProfileIndex.Observe(profile,seenAt);
+                entries.Add(profile);catalogDirty=true;Save();
+                Console.WriteLine($"Voice discovery: new anonymous track {Short(id)}; collecting a clean voice sample.");
+            }else if(decision.Create)id=previous;
             if(id!=null){
-                var known=entries.First(x=>x.Id==id);
-                if((match!=null&&match!=id)||Similarity(known.Vector,region.Embedding)<.60){
-                    slots.Remove(region.Slot);id=null;
+                // Exclusive speech only. Move the cached binding when the
+                // diarizer reuses a channel; do not create a second Star.
+                foreach(int stale in slots.Where(x=>x.Key!=region.Slot&&x.Value==id).Select(x=>x.Key).ToArray()){
+                    slots.Remove(stale);novelChecks.Remove(stale);uncertainSlots.Remove(stale);
                 }
-            }
-            if(id==null){
-                // Only exclusive diarized speech reaches embedding matching.
-                // If a returning speaker is confirmed on a recycled channel,
-                // move the cached binding instead of rejecting the known voice.
-                if(match!=null){
-                    id=match;
-                    foreach(int stale in slots.Where(x=>x.Key!=region.Slot&&x.Value==id).Select(x=>x.Key).ToArray())
-                        slots.Remove(stale);
-                    Console.WriteLine($"Voice discovery: confirmed returning track {Short(id)} on channel {region.Slot}.");
-                }else if(novel&&entries.Count<MaxEntries){
-                    id=Guid.NewGuid().ToString("N");
-                    entries.Add(new(id,(float[])region.Embedding.Clone()));Save();
-                    Console.WriteLine($"Voice discovery: new anonymous track {Short(id)}; collecting a clean voice sample.");
+                slots[region.Slot]=id;
+                if(decision.Collect)uncertainSlots.Remove(region.Slot);
+                else uncertainSlots.Add(region.Slot);
+                if(decision.Learn){
+                    SpeakerProfileIndex.Learn(entries.First(x=>x.Id==id),region.Embedding);catalogDirty=true;
                 }
-                if(id!=null)slots[region.Slot]=id;
-            }
+                if(id!=previous&&!decision.Create)
+                    Console.WriteLine($"Voice discovery: {decision.Reason}; track {Short(id)} on channel {region.Slot}.");
+                else if(previous!=null&&!decision.Collect)
+                    Console.WriteLine($"Voice discovery: {decision.Reason}; track {Short(id)} on channel {region.Slot}.");
+            }else slots.Remove(region.Slot);
         }
         if(id==null)return null;
+        SpeakerProfileIndex.Observe(entries.First(x=>x.Id==id),seenAt);
+        catalogDirty=true;
+        if(catalog!=null&&Environment.TickCount64-lastCatalogSave>=10000)Save();
         if(!tracks.TryGetValue(id,out var track))tracks.Add(id,track=new Track());
         if(ready.ContainsKey(id)){
             for(int i=0;i<track.Sample.Count;i++)track.Sample[i]=0;
@@ -134,7 +129,9 @@ internal sealed class SpeakerTracks : IAsyncDisposable
             return id;
         }
         int remaining=SampleBytes-track.Sample.Count;
-        if(remaining>0)track.Sample.AddRange(region.Pcm.AsSpan(0,Math.Min(remaining,region.Pcm.Length)).ToArray());
+        // A playback assumption can keep an existing voice but must not
+        // contaminate enrollment samples when the last check was uncertain.
+        if(remaining>0&&!uncertainSlots.Contains(region.Slot))track.Sample.AddRange(region.Pcm.AsSpan(0,Math.Min(remaining,region.Pcm.Length)).ToArray());
         int seconds=track.Sample.Count/(SpeakerRegion.Rate*2);
         if(seconds!=track.ReportedSeconds){
             track.ReportedSeconds=seconds;
@@ -198,7 +195,8 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         stop.Cancel();
         try{await Task.WhenAll(pending.Values);}catch{}
         foreach(var t in tracks.Values){for(int i=0;i<t.Sample.Count;i++)t.Sample[i]=0;t.Sample.Clear();}
-        foreach(var e in entries)Array.Clear(e.Vector);
+        try{if(catalogDirty)Save();}catch(Exception ex){Console.Error.WriteLine("Voice discovery: profile catalog save failed ("+ex.GetType().Name+").");}
+        foreach(var e in entries){Array.Clear(e.Vector);foreach(var example in e.Examples)Array.Clear(example);}
         client.Dispose();catalogLock?.Dispose();stop.Dispose();
     }
 }
