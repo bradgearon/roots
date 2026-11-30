@@ -71,6 +71,11 @@ pointing to the Six Stars checkout, run:
 
     build-speech.cmd --speaker
 
+No environment variables or manual SDK paths are required. Both this build
+and the automatic first-use provisioning select CUDA device 0 by default.
+Existing CPU-only builds remain separate and are not used as a silent
+fallback.
+
 This installs only the new speaker-lane dependencies in versioned directories
 under %LOCALAPPDATA%\Roots. No global PATH changes, upgrades, or replacement
 of existing models. The script downloads the NeMo-Speech.cpp 0.3.0 x64 CUDA SDK by default (the upstream Windows CUDA 13.0 package)
