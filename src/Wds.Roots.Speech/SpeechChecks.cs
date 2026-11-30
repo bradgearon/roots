@@ -34,11 +34,22 @@ internal static class SpeechChecks
         catch(SpeechSetupException ex){Check(ex.Message.Contains("test model")&&ex.Message.Contains(absent),"Named setup diagnostic");}
         var queue=new AudioFrameQueue(1,"test");
         var audio=new CaptureFrame(0,4800,DateTimeOffset.UtcNow,new byte[19200]);
-        for(int i=0;i<10;i++)queue.Add(audio);
+        for(uint i=0;i<10;i++)queue.Add(audio with{Offset=i*4800});
         Check(queue.BufferedFrames==48000,"Audio queue uses sample duration");
-        try{queue.Add(audio);throw new Exception("Audio backlog accepted");}catch(SpeechRuntimeException){}
-        Check(queue.BufferedFrames==48000,"Rejected frame does not leak budget");
+        Check(queue.Add(audio with{Offset=48000})==24000,"Overload trims stale PCM without throwing");
+        Check(queue.BufferedFrames==28800&&queue.DroppedFrames==24000,"Bounded queue accounts for discarded frames");
         queue.Complete();
+        var enumerator=queue.ReadAllAsync(CancellationToken.None).GetAsyncEnumerator();
+        Check(enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult()&&enumerator.Current.Offset==24000,
+            "Overload preserves actual recent sample offsets");
+        enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        queue.DiscardPending();
+        Check(queue.BufferedFrames==0,"Queue release accounting");
+        var timeline=new SpeakerTimeline();
+        timeline.Add(0,48000,"a");
+        Check(timeline.Match(0,48000)=="a"&&timeline.Match(48000,96000)==null,"Speaker selection is timestamp aligned");
+        timeline.Add(48000,96000,"b");
+        Check(timeline.Match(0,96000)==null,"Mixed speakers retain fallback voice");
         Check(SpeechSetup.OutputBackend(null)=="wasapi"&&SpeechSetup.OutputBackend("directsound")=="directsound"&&SpeechSetup.OutputBackend("wasapi")=="wasapi","Playback backend selection");
         try{SpeechSetup.OutputBackend("invalid");throw new Exception("Invalid backend accepted");}catch(SpeechSetupException){}
         Check(!SpeechSetup.ShouldStartPlayback(0,24000,true)&&!SpeechSetup.ShouldStartPlayback(4800,24000,false),
