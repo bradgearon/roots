@@ -51,7 +51,7 @@ static void requestTick() noexcept {
 static void requestFastTick() noexcept {
     const auto now=GetTickCount64();
     auto prior=lastFastWake.load(std::memory_order_relaxed);
-    // Bound WGC + crop-completion wakeups to roughly 30 Hz; the owner can
+    // Bound WGC frame wakeups to roughly 30 Hz; the owner can
     // run slower if UIA or GPU readback is expensive. Never queue old frames.
     if(now-prior>=33&&lastFastWake.compare_exchange_strong(prior,now,std::memory_order_relaxed))
         requestTick();
@@ -584,7 +584,7 @@ int wmain(int argc,wchar_t** argv) {
     if(SUCCEEDED(automation.As(&automation2))){automation2->put_ConnectionTimeout(1500);automation2->put_TransactionTimeout(1500);}
 #ifdef ROOTS_SURFACE_OCR
     std::unique_ptr<OcrLane> ocr;
-    if(useOcr){try{ocr=std::make_unique<OcrLane>(present,overlayDebug,present?requestFastTick:nullptr);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
+    if(useOcr){try{ocr=std::make_unique<OcrLane>(present,overlayDebug,present?requestFastTick:nullptr,present?requestTick:nullptr);}catch(...){useOcr=false;std::cerr<<"Surface: OCR initialization failed; using UI Automation.\n";}}
 #else
     if(useOcr)return 4;
 #endif
