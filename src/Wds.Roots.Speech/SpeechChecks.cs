@@ -50,6 +50,24 @@ internal static class SpeechChecks
         Check(timeline.Match(0,48000)=="a"&&timeline.Match(48000,96000)==null,"Speaker selection is timestamp aligned");
         timeline.Add(48000,96000,"b");
         Check(timeline.Match(0,96000)==null,"Mixed speakers retain fallback voice");
+        var turns=timeline.Partition(0,96000);
+        Check(turns.Count==2&&turns[0]==new SpeakerSlice(0,48000,"a")&&
+            turns[1]==new SpeakerSlice(48000,96000,"b"),"Mixed utterance splits into ordered speaker turns");
+        var early=new SpeakerTimeline();
+        early.Add(0,48000,null,17);early.Add(48000,96000,"a",17);
+        Check(early.Match(0,96000)=="a","Confirmation resolves recent unbound slot evidence");
+        early.Add(96000,144000,null,33);
+        Check(early.Match(0,144000)==null,"Different unresolved stream channel cannot inherit a voice");
+        var shortReply=new SpeakerTimeline();
+        shortReply.Add(14400,48000,"a",17);
+        Check(shortReply.Match(0,72000)=="a","ASR pre-roll and trailing silence do not prevent confirmed voice");
+        var alternating=new SpeakerTimeline();
+        alternating.Add(0,48000,"a",17);alternating.Add(48000,96000,"b",18);
+        alternating.Add(96000,144000,"a",17);
+        var alternatingTurns=alternating.Partition(0,144000);
+        Check(alternatingTurns.Select(x=>x.Track).SequenceEqual(new[]{"a","b","a"}),"Reuse the returning confirmed voice");
+        Check(alternatingTurns[0].First==0&&alternatingTurns[^1].End==144000&&
+            alternatingTurns.Zip(alternatingTurns.Skip(1)).All(x=>x.First.End==x.Second.First),"Turn boundaries account for all PCM");
         var quiet=new byte[SurfaceWire.AudioRate/2];
         Check(!SpeakerActivity.HasSignal(quiet),"Silent audio must not wake speaker inference");
         for(int i=0;i<SurfaceWire.AudioRate/50;i++)
