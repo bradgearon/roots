@@ -130,6 +130,15 @@ public:
         }catch(...){close();throw;}
     }
     ~Worker(){close();}
+    void reset(){
+        if(stream)nemo_speech_diar_stream_close(stream);
+        stream=nullptr;
+        check(nemo_speech_diar_stream_open(model,&stream));
+        require(stream!=nullptr,"diarization stream reset");
+        for(auto& sample:clean)sample.clear();
+        cadence.fill(0);embedded.fill(false);pending.clear();probs.clear();
+        base=nextFrame=0;resampler=Decimator{};regions=Regions{};
+    }
     std::vector<Result> push(const std::vector<int16_t>& in){
         std::vector<int16_t> mono;mono.reserve(in.size()/3+1);
         resampler.push(in.data(),in.size(),mono);
@@ -178,6 +187,11 @@ int main(int argc,char** argv){
         const char magic[]={'R','S','V','1'};write(magic,4);std::fflush(wire);
         uint32_t n=0;
         while(read(&n)){
+            if(n==UINT32_MAX){
+                worker.reset();
+                const char ack[4]={'R','S','R','1'};write(ack,4);std::fflush(wire);
+                continue;
+            }
             require(n<=maxInput,"invalid input count");
             if(n==0){send(worker.finish());return 0;}
             std::vector<int16_t> in(n);require(read(in.data(),n),"truncated PCM");
