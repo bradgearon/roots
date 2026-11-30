@@ -82,6 +82,21 @@ reader.ReadInterpretation(output);
 Check(output[400*2]==800&&output[400*2+1]==600,"Interpretation drains without source PCM");
 reader.Disconnect();reader.ReadInterpretation(output);
 Check(output.All(x=>x==0),"Failed interpretation must be silent");
+// The next unfinished phrase may already have a packet queued when the
+// previous short, completed phrase drains. Do not consume that next packet
+// until the adaptive reservoir fills or the provider marks it complete.
+reader.Begin(4);
+Check(reader.Accept(Audio(SurfaceWire.Reset,4,0,0,0),0),"Next phrase reset");
+Check(reader.Accept(Audio(SurfaceWire.Pcm,4,1,0,960,l:800,r:600),1),"First phrase PCM");
+Check(reader.Accept(Audio(SurfaceWire.End,4,1,1,0),2),"First phrase end");
+Check(reader.Accept(Audio(SurfaceWire.Pcm,4,2,0,960,l:1600,r:1200),3),"Second phrase partial PCM");
+output=new short[1920*2];
+Check(reader.ReadInterpretation(output)==960,"First phrase delivered without consuming second phrase reserve");
+Check(output[1919*2]==0&&reader.BufferedSpeechFrames==960,"Second phrase PCM retained");
+Check(reader.Accept(Audio(SurfaceWire.End,4,2,1,0),4),"Second phrase end");
+output=new short[960*2];
+Check(reader.ReadInterpretation(output)==960&&output[400*2]==1600&&output[^2]==1600,"Second phrase tail delivered");
+Check(reader.BufferedSpeechFrames==0&&reader.ReadInterpretation(output)==0,"Idle callback does not count as speech delivery");
 Console.WriteLine("Independent continuous interpretation checks passed.");
 
 Wds.Roots.Speech.SpeechChecks.Run();
