@@ -113,6 +113,37 @@ internal static class SpeechChecks
             "Start on adaptive lead or a short complete phrase");
         Check(SpeechSetup.SpeechMaxSegmentMs==12000&&SpeechSetup.SpeechSilenceEndMs==800&&SpeechSetup.SpeechProviderStallMs==30000,
             "Longer natural speech boundaries and independent provider inactivity limit");
+        var reading=new VoiceReading(VoicePresentation.Male,.9f);
+        var readingPcm=new byte[SurfaceVoiceReadingWire.MinBytes];
+        var readingRequest=SurfaceVoiceReadingWire.ReadRequest(SurfaceVoiceReadingWire.Request(7,readingPcm));
+        Check(readingRequest.Id==7&&readingRequest.Pcm.SequenceEqual(readingPcm),"Bounded neural request correlation");
+        Check(SurfaceVoiceReadingWire.ReadReply(SurfaceVoiceReadingWire.Reply(7,reading))==(7ul,reading),"Neural reply correlation");
+        try{SurfaceVoiceReadingWire.Request(7,new byte[2]);throw new Exception("Tiny neural request accepted");}catch(InvalidDataException){}
+        var m=new VoicePreset("astral-stream","male","","");
+        var f=new VoicePreset("Elusiaa","female","","");
+        var forged=new VoicePreset("forged-x","forged-x","","");
+        Check(VoicePreset.Select(null,reading,m,f,f)==m,"Male-class provisional fallback");
+        Check(VoicePreset.Select(null,new VoiceReading(VoicePresentation.Female,.9f),m,f,m)==f,"Female-class provisional fallback");
+        Check(VoicePreset.Select(forged,reading,m,f,f)==forged,"Ready synthetic voice always wins");
+        Check(VoicePreset.Select(null,reading,null,f,f)==f,"Missing preset retains configured fallback");
+        CheckNeuralTurnsAsync().GetAwaiter().GetResult();
         Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering, output startup and local service boundary checks passed.");
+    }
+    private static async Task CheckNeuralTurnsAsync(){
+        var answer=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int requests=0;
+        await using var readings=new SpeakerNeuralReadings((_,ct)=>
+            (Interlocked.Increment(ref requests)==1?answer.Task:second.Task).WaitAsync(ct),CancellationToken.None);
+        var pcm=new byte[SurfaceVoiceReadingWire.MaxBytes];
+        readings.Observe(0,48000,17,null,pcm,false); // before CAM++ identity exists
+        readings.Observe(48000,96000,18,"known",pcm,true);
+        answer.SetResult(new(VoicePresentation.Male,.9f));
+        for(int i=0;i<100&&readings.Get(null,0,48000)==null;i++)await Task.Delay(10);
+        Check(readings.Get(null,0,48000)?.Presentation==VoicePresentation.Male,"Unknown turn resolves asynchronously");
+        Check(readings.Get("known",48000,96000)==null,"Late result cannot cross channel/turn");
+        Check(readings.Get(null,0,96000)==null,"Mixed turns do not borrow a reading");
+        readings.Observe(96000,144000,33,null,pcm,false);
+        Check(readings.Get(null,96000,144000)==null,"New generation never inherits old provisional result");
     }
 }

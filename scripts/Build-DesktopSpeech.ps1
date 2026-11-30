@@ -29,6 +29,8 @@ if($env:ROOTS_INWORLD_SKIP_BUILD -ne '1'){
 }
 if($env:ROOTS_SPEAKER_BUILD -eq '1'){
     & (Join-Path $PSScriptRoot 'Ensure-NativeSpeaker.ps1')
+    try{ & (Join-Path $PSScriptRoot 'Ensure-VoiceReadingModel.ps1') }
+    catch{Write-Warning "Optional voice neural reading setup failed: $($_.Exception.Message)"}
 }
 & dotnet build (Join-Path $root 'src\Wds.Roots.Speech') -c Release
 if($LASTEXITCODE -ne 0){throw 'Speech managed build failed.'}
@@ -38,12 +40,13 @@ $speechDir=Join-Path $root 'src\Wds.Roots.Speech'
 $targetDir=(& dotnet msbuild (Join-Path $speechDir 'Wds.Roots.Speech.csproj') -nologo -p:Configuration=Release -getProperty:TargetDir | Out-String).Trim()
 if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $targetDir 'Wds.Roots.Speech.dll') -PathType Leaf)){throw 'Cannot locate built speech output.'}
 $content=Join-Path $env:SIX_STARS_ROOT 'src\Wds.SixStars.Api\Content'
-$profile=Join-Path $content 'Stars\elusiaa.json'
+foreach($name in @('elusiaa','benaveil')){
+$profile=Join-Path $content "Stars\$name.json"
 if(Test-Path -LiteralPath $profile -PathType Leaf){
     $p=Get-Content -LiteralPath $profile -Raw | ConvertFrom-Json
     $stars=Join-Path $targetDir 'Content\Stars'
     New-Item -ItemType Directory -Force -Path $stars | Out-Null
-    Copy-Item -LiteralPath $profile -Destination (Join-Path $stars 'elusiaa.json') -Force
+    Copy-Item -LiteralPath $profile -Destination (Join-Path $stars "$name.json") -Force
     $clone=[string]$p.voiceCloneAudioFile
     if($clone -and -not [IO.Path]::IsPathRooted($clone) -and $clone -eq [IO.Path]::GetFileName($clone)){
         $source=Join-Path (Join-Path $content 'VoiceClones') $clone
@@ -51,9 +54,10 @@ if(Test-Path -LiteralPath $profile -PathType Leaf){
             $voices=Join-Path $targetDir 'Content\VoiceClones'
             New-Item -ItemType Directory -Force -Path $voices | Out-Null
             Copy-Item -LiteralPath $source -Destination (Join-Path $voices $clone) -Force
-        }else{Write-Warning "Elusiaa reference is missing: $source. Use a registered voice ID or configure the local WAV."}
+        }else{Write-Warning "$name reference is missing: $source. Use a registered voice ID or configure the local WAV."}
     }
-}else{Write-Warning "Elusiaa profile not found: $profile. Select a registered voice explicitly."}
+}else{Write-Warning "$name profile not found: $profile. Select a registered voice explicitly."}
+}
 # Use the same backend resolution as the standalone first-use installer.
 . (Join-Path $PSScriptRoot 'Ensure-SpeakerDependencies.ps1')
 $speakerBackend=Get-RootsSpeakerBackend

@@ -173,6 +173,9 @@ namespace Wds.Roots.Speech
                 options.RememberFictional?(target?.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
                 speakerWorker.ModelFingerprint,options.RememberFictional,local,
                 File.ReadAllText(tokenPath).Trim(),Token);
+            await using var neuralSocket=speakerWorker==null?null:new SurfaceVoiceReadingSocket(File.ReadAllText(tokenPath).Trim(),Token);
+            if(neuralSocket!=null)await neuralSocket.WarmAsync(Token);
+            await using var neuralReadings=neuralSocket==null?null:new SpeakerNeuralReadings(neuralSocket.RequestAsync,Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
             if(output!=null)Console.WriteLine("Roots speech: "+output.Backend+" playback configured; waiting for translated PCM.");
@@ -201,8 +204,8 @@ namespace Wds.Roots.Speech
             tasks.Add(Stage("Inworld isolation / PCM input",()=>SeparateAsync(separator,options.Raw?null:OpenSeparatorAsync,speakerWorker!=null)));
             tasks.Add(Stage("Whisper recognition",()=>RecognizeAsync(asr)));
             Task? discovery=speakerWorker!=null&&speakerTracks!=null?
-                DiscoverAsync(speakerWorker,speakerTracks):null;
-            if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / "+output.Backend+" playback",()=>SpeakAsync(renderer,output,speakerTracks,speechStop.Token)));
+                DiscoverAsync(speakerWorker,speakerTracks,neuralReadings):null;
+            if(renderer!=null&&output!=null)tasks.Add(Stage("Qwen / "+output.Backend+" playback",()=>SpeakAsync(renderer,output,speakerTracks,neuralReadings,speechStop.Token)));
             try{
                 Task first=await Task.WhenAny(tasks);
                 await first; // surface a real worker failure rather than silently stopping
@@ -490,7 +493,7 @@ namespace Wds.Roots.Speech
 
         // Optional speaker inference runs on its own queue and cannot
         // interrupt ordinary translation. Batch 250 ms to reduce pipe overhead.
-        private async Task DiscoverAsync(SpeakerWorker worker,SpeakerTracks tracks){
+        private async Task DiscoverAsync(SpeakerWorker worker,SpeakerTracks tracks,SpeakerNeuralReadings? neural){
             const int batchFrames=SurfaceWire.AudioRate/4;
             var batch=new byte[(batchFrames+SurfaceWire.MaxAudioFrames)*2];
             int used=0,quietFrames=0;
@@ -509,7 +512,10 @@ namespace Wds.Roots.Speech
                     try{
                         string? track=tracks.Observe(region,sourceStart.AddSeconds((baseOffset+region.First*3)/(double)SurfaceWire.AudioRate));
                         long channel=region.Slot>0?streamGeneration*16+region.Slot:0;
-                        speakerTimeline.Add(baseOffset+region.First*3,baseOffset+region.End*3,track,channel);
+                        long regionFirst=baseOffset+region.First*3,regionEnd=baseOffset+region.End*3;
+                        speakerTimeline.Add(regionFirst,regionEnd,track,channel);
+                        neural?.Observe(regionFirst,regionEnd,channel,tracks.IsConfirmed(region.Slot,track)?track:null,
+                            region.Pcm,tracks.GetReady(track)!=null);
                         if(region.Slot!=assumedSlot||track!=assumedTrack){
                             assumedSlot=region.Slot;assumedTrack=track;
                             if(options.TraceSpeech)Console.WriteLine($"Speaker turn: channel {assumedSlot}; track {TrackLabel(track)}; {(track==null?"unconfirmed":"matched")}; acoustic changes {region.DirtyFrames}.");
@@ -659,7 +665,9 @@ namespace Wds.Roots.Speech
                 }
             }
         }
-        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output,SpeakerTracks? tracks,CancellationToken voiceToken){
+        private async Task SpeakAsync(ForgeVoiceRenderer renderer,InterpretationOutput output,SpeakerTracks? tracks,SpeakerNeuralReadings? neural,CancellationToken voiceToken){
+            VoicePreset? astral=neural==null?null:VoicePreset.TryNeuralPreset("astral");
+            VoicePreset? elusiaa=neural==null?null:VoicePreset.TryNeuralPreset("elusiaa");
             try{
                 await foreach(var job in voices.Reader.ReadAllAsync(voiceToken)){
                     // Accepted phrases remain ordered and are never cancelled merely
@@ -678,9 +686,16 @@ namespace Wds.Roots.Speech
                         track=match.Track;reason=match.Reason;
                     }
                     var discovered=tracks?.GetReady(track);
-                    VoicePreset preset=discovered??options.Voice!;
-                    if(options.TraceSpeech&&tracks!=null)
-                        Console.WriteLine($"Speech segment {job.Source.Number}: voice {(discovered==null?$"fallback preset ({(track==null?reason:"track "+TrackLabel(track)+" not ready")})":$"discovered synthetic Star {TrackLabel(track)} ({preset.VoiceId})")}.");
+                    long readingFirst=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
+                    long readingEnd=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
+                    VoiceReading? reading=discovered==null?neural?.Get(track,readingFirst,readingEnd):null;
+                    VoicePreset preset=VoicePreset.Select(discovered,reading,astral,elusiaa,options.Voice!);
+                    if(options.TraceSpeech&&tracks!=null){
+                        string selection=discovered!=null?$"discovered synthetic Star {TrackLabel(track)}":
+                            reading is { } r?$"neural fallback {r.Presentation} ({r.Score:0.00})":
+                            $"fallback preset ({(track==null?reason:"track "+TrackLabel(track)+" not ready")})";
+                        Console.WriteLine($"Speech segment {job.Source.Number}: voice {selection} ({preset.Actor}/{preset.VoiceId}).");
+                    }
                     var req=new ForgeServiceRequest{
                         Operation=ForgeOperations.VoiceRender,Actor=ForgeActorReference.ForStar(preset.Actor),
                         Input=new Dictionary<string,string>{{"text",job.Text},{"language",options.Target}}

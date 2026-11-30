@@ -26,6 +26,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
     private SurfaceVoiceForge? _voiceForge;
+    private readonly SurfaceVoiceNeural _voiceNeural=new();
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
     public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
@@ -87,6 +88,12 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) &&
             !ctx.Request.Headers.ContainsKey("Origin") &&
             IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(), secret);
+
+        app.MapGet("/api/surface/v1/neural", async (HttpContext ctx) =>
+        {
+            if(!AuthorizeVoice(ctx)||!ctx.WebSockets.IsWebSocketRequest){ctx.Response.StatusCode=403;return;}
+            await _voiceNeural.RunAsync(ctx);
+        });
 
         app.MapPost("/api/surface/v1/voice/observe", async (HttpContext ctx) =>
         {
@@ -278,6 +285,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         finally
         {
             if (_voiceForge != null) await _voiceForge.DisposeAsync();
+            await _voiceNeural.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();
             _stopping.Dispose();

@@ -195,6 +195,8 @@ internal sealed class SpeakerTracks : IAsyncDisposable
         }
         finally{if(pcm!=null)Array.Clear(pcm);}
     }
+    // Discovery lane only: a retained but disputed identity is not classification evidence.
+    public bool IsConfirmed(int slot,string? id)=>id!=null&&slots.GetValueOrDefault(slot)==id&&!uncertainSlots.Contains(slot);
     public VoicePreset? GetReady(string? id)=>id!=null&&ready.TryGetValue(id,out var v)?v:null;
     public async ValueTask DisposeAsync(){
         stop.Cancel();
