@@ -158,8 +158,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
             if(device!=null)return;
             try{
                 // Same backend choices as the Six Stars desktop PCM player.
-                // Shared WASAPI avoids DirectSound's legacy cooperative-level/
-                // notification thread initialization in headless console hosts.
+                // Keep the Six Stars DirectSound default and its 260 ms device
+                // buffer. Shared WASAPI is an explicit experimental alternative.
                 IWavePlayer output=backend=="directsound"?new DirectSoundOut(260):
                     new WasapiOut(AudioClientShareMode.Shared,true,100);
                 Volatile.Write(ref device,output);
