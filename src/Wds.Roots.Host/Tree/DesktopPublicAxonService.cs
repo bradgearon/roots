@@ -88,13 +88,14 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         _worker=Task.Run(()=>RunAsync(_lifetime.Token));
     }
     ECDsa Key(){var key=ECDsa.Create();key.ImportPkcs8PrivateKey(_privateKey,out _);return key;}
-    static void Atomic(string path,string text)
+    static void Atomic(string path,string text)=>Atomic(path,Encoding.UTF8.GetBytes(text));
+    static void Atomic(string path,byte[] bytes)
     {
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try
         {
             using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-            {byte[] bytes=Encoding.UTF8.GetBytes(text);stream.Write(bytes);stream.Flush(true);}
+            {stream.Write(bytes);stream.Flush(true);}
             if(!OperatingSystem.IsWindows())File.SetUnixFileMode(temp,UnixFileMode.UserRead|UnixFileMode.UserWrite);
             File.Move(temp,path,true);
         }

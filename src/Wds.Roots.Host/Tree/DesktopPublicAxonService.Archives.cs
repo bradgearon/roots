@@ -13,6 +13,7 @@ internal sealed partial class DesktopPublicAxonService
     const int ArchiveSessionItems=65536,ArchiveSessionIds=262144,ArchivePage=512;
     string ArchiveDirectory=>Path.Combine(_receiptDirectory,"archives");
     string ManifestFile(string peer)=>Path.Combine(_peerDirectory,peer+".inventory.json");
+    string BinaryManifestFile(string peer)=>Path.Combine(_peerDirectory,peer+".inventory.rbin");
     string ProfileFile(string peer)=>Path.Combine(_peerDirectory,peer+".transfer.json");
     sealed record ArchiveScan(int Bucket,DesktopKnowledgeManifest.Part Remote,List<string> Ids,bool Last);
 
@@ -137,6 +138,15 @@ internal sealed partial class DesktopPublicAxonService
         }
         catch{return fallback;}
     }
+    Dictionary<int,DesktopKnowledgeManifest.Checkpoint> ReadCheckpoints(string peer)
+    {
+        string path=BinaryManifestFile(peer);
+        if(!File.Exists(path))return ReadProfile(ManifestFile(peer),new Dictionary<int,DesktopKnowledgeManifest.Checkpoint>());
+        try{
+            if(new FileInfo(path).Length>8192)throw new InvalidDataException("Checkpoint too large.");
+            return DesktopBinaryKnowledge.ReadCheckpoints(File.ReadAllBytes(path));
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException){return new();}
+    }
     async Task<(ulong Inserted,bool Pending)> ExchangeArchivesAsync(DesktopRepChannel channel,string peer,CancellationToken ct)
     {
         var catalog=new SortedDictionary<string,Receipt>(_receipts,StringComparer.Ordinal);
@@ -144,11 +154,13 @@ internal sealed partial class DesktopPublicAxonService
         foreach(string id in catalog.Where(x=>!x.Value.Promoted).Select(x=>x.Key).ToArray())catalog.Remove(id);
         var offeredManifest=new DesktopKnowledgeManifest(catalog.Keys);
         var held=new DesktopKnowledgeManifest(catalog.Keys);
-        var saved=ReadProfile(ManifestFile(peer),new Dictionary<int,DesktopKnowledgeManifest.Checkpoint>());
+        var saved=ReadCheckpoints(peer);
         var profile=ReadProfile(ProfileFile(peer),new DesktopArchiveProfile()).Recover();
-        await channel.SendAsync(Message("manifest"),ct);
+        await channel.SendAsync(new JsonObject{["op"]="manifest",["binary_manifest_v1"]=true},ct);
         var manifestReply=await channel.ReadAsync(ct);Expect(manifestReply,"manifest");
-        var remote=DesktopKnowledgeManifest.Parse(manifestReply["parts"] as JsonArray??throw new InvalidDataException("Missing manifest."));
+        var remote=B(manifestReply,"binary_manifest_v1")?
+            DesktopBinaryKnowledge.ReadManifest(await channel.ReadPublicBytesAsync(DesktopBinaryKnowledge.ManifestBytes,DesktopBinaryKnowledge.ManifestBytes,ct)):
+            DesktopKnowledgeManifest.Parse(manifestReply["parts"] as JsonArray??throw new InvalidDataException("Missing manifest."));
         var scans=new List<ArchiveScan>();var wanted=new List<string>();
         int inspected=0,transferred=0,windowIds=0,skipped=0;ulong inserted=0;
         bool complete=true;
@@ -162,7 +174,7 @@ internal sealed partial class DesktopPublicAxonService
                 if(n>0||done)saved[scan.Bucket]=new(scan.Remote.Root,held.Get(scan.Bucket).Root,done?"":after,done);
                 if(n!=scan.Ids.Count)break;
             }
-            Atomic(ManifestFile(peer),JsonSerializer.Serialize(saved));
+            Atomic(BinaryManifestFile(peer),DesktopBinaryKnowledge.Checkpoints(saved));
         }
         async Task Flush()
         {
@@ -174,13 +186,13 @@ internal sealed partial class DesktopPublicAxonService
                 var ids=wanted.Skip(offset).Take(budget.Records).ToArray();
                 Atomic(ProfileFile(peer),JsonSerializer.Serialize(profile with{InFlight=ids.Length}));
                 var watch=Stopwatch.StartNew();
-                await channel.SendAsync(new JsonObject{["op"]="want_archive",["count"]=ids.Length,["raw_limit"]=budget.Raw,["wire_limit"]=budget.Wire},ct);
+                await channel.SendAsync(new JsonObject{["op"]="want_archive",["count"]=ids.Length,["raw_limit"]=budget.Raw,["wire_limit"]=budget.Wire,["binary_archive_v1"]=true},ct);
                 await DesktopKnowledgeArchive.SendBytes(channel,DesktopKnowledgeArchive.EncodeIds(ids),ct);
                 var header=await channel.ReadAsync(ct);Expect(header,"archive");
                 int raw=header["raw_size"]!.GetValue<int>(),wireSize=header["wire_size"]!.GetValue<int>(),count=header["count"]!.GetValue<int>();
                 if(raw<2||raw>budget.Raw||count<1||count>ids.Length)throw new InvalidDataException("Invalid archive header.");
                 byte[] wire=await DesktopKnowledgeArchive.ReadBytes(channel,wireSize,budget.Wire,ct);
-                var items=DesktopKnowledgeArchive.Unpack(wire,S(header,"codec"),S(header,"sha256"),raw,ids,count,budget.Raw,budget.Wire);
+                var items=DesktopKnowledgeArchive.Unpack(wire,S(header,"codec"),S(header,"sha256"),raw,ids,count,budget.Raw,budget.Wire,B(header,"binary_archive_v1"));
                 Require(peer,ct);
                 inserted+=RetainArchive(items,peer);
                 foreach(var item in items)held.Add(item.Id);
@@ -236,7 +248,12 @@ internal sealed partial class DesktopPublicAxonService
             if(op=="manifest")
             {
                 if(++pages>ArchiveSessionIds+65)throw new InvalidDataException("Manifest budget exceeded.");
-                await channel.SendAsync(new JsonObject{["op"]="manifest",["parts"]=offeredManifest.Json()},ct);
+                if(B(request,"binary_manifest_v1"))
+                {
+                    await channel.SendAsync(new JsonObject{["op"]="manifest",["binary_manifest_v1"]=true},ct);
+                    await channel.SendPublicBytesAsync(DesktopBinaryKnowledge.Manifest(offeredManifest),DesktopBinaryKnowledge.ManifestBytes,ct);
+                }
+                else await channel.SendAsync(new JsonObject{["op"]="manifest",["parts"]=offeredManifest.Json()},ct);
             }
             else if(op=="inventory")
             {
@@ -255,8 +272,17 @@ internal sealed partial class DesktopPublicAxonService
                 DesktopKnowledgeArchive.Limits(raw,wire);
                 var ids=DesktopKnowledgeArchive.DecodeIds(await DesktopKnowledgeArchive.ReadBytes(channel,count*32,DesktopKnowledgeArchive.MaxItems*32,ct),count);
                 var items=ids.Select(id=>catalog.TryGetValue(id,out var receipt)?DesktopPublicItem.Parse(receipt.Item):throw new InvalidDataException("Record not offered.")).ToList();
-                var archive=DesktopKnowledgeArchive.Pack(items,raw,wire);
-                await channel.SendAsync(new JsonObject{["op"]="archive",["codec"]=archive.Codec,["sha256"]=archive.Sha,["raw_size"]=archive.RawSize,["wire_size"]=archive.Bytes.Length,["count"]=archive.Count},ct);
+                bool binary=B(request,"binary_archive_v1");
+                DesktopKnowledgeArchive.Packed archive;
+                if(binary)
+                {
+                    try{archive=DesktopKnowledgeArchive.PackBinary(items,raw,wire);}
+                    catch(InvalidDataException){binary=false;archive=DesktopKnowledgeArchive.Pack(items,raw,wire);}
+                }
+                else archive=DesktopKnowledgeArchive.Pack(items,raw,wire);
+                var header=new JsonObject{["op"]="archive",["codec"]=archive.Codec,["sha256"]=archive.Sha,["raw_size"]=archive.RawSize,["wire_size"]=archive.Bytes.Length,["count"]=archive.Count};
+                if(binary)header["binary_archive_v1"]=true;
+                await channel.SendAsync(header,ct);
                 await DesktopKnowledgeArchive.SendBytes(channel,archive.Bytes,ct);
                 var ack=await channel.ReadAsync(ct);Expect(ack,"archive_ack");
                 if(S(ack,"sha256")!=archive.Sha||ack["count"]?.GetValue<int>()!=archive.Count)throw new InvalidDataException("Invalid archive receipt.");

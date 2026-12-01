@@ -71,3 +71,24 @@ Console.WriteLine("Public Axon protocol and Tree projection checks passed.");
 
 Check(new DesktopArchiveProfile().Budget().Records==4096,"Initial 4096 record target");
 Check(new DesktopArchiveProfile(InFlight:4096).Recover().Budget().Records==2048,"Interrupted archive reduces target");
+
+var japanese=MeshGraphItem.Create("fragment","record.x.body","local:x:abc","ja",1000,"こんにちは。");
+var binaryItem=DesktopPublicItem.Parse(JsonSerializer.SerializeToElement(japanese.Wire()));
+var fixture=Convert.FromHexString("5242494e01000303010000008800000088000000010000008000000001000d000b00020012000000951967e11436834e2203eb075ca90513a6eecde0e1fe9a60b669e6610f557a899bfb5dba3ba59e02fe4731fd246e4edacc526721def7b24f7274fce66c28808de8030000000000007265636f72642e782e626f64796c6f63616c3a783a6162636a61e38193e38293e381abe381a1e381afe38082");
+Check(DesktopBinaryKnowledge.Archive([DesktopBinaryKnowledge.Row(binaryItem)],1).SequenceEqual(fixture),"Independent UTF8 binary archive fixture");
+var decoded=DesktopBinaryKnowledge.ReadArchive(fixture,[japanese.Id],1).Single();
+Check(decoded.Graph==japanese,"Binary graph identity and provenance preserved");
+var packed=DesktopKnowledgeArchive.PackBinary([binaryItem],65536,65536);
+Check(DesktopKnowledgeArchive.Unpack(packed.Bytes,packed.Codec,packed.Sha,packed.RawSize,[japanese.Id],1,65536,65536,true)[0].Graph==japanese,
+    "Production binary archive compression/digest round trip");
+var manifest=new DesktopKnowledgeManifest([japanese.Id]);
+Check(DesktopBinaryKnowledge.ReadManifest(DesktopBinaryKnowledge.Manifest(manifest)).SequenceEqual(Enumerable.Range(0,64).Select(manifest.Get)),
+    "Binary partition roots unchanged");
+var bucket=DesktopKnowledgeManifest.Bucket(japanese.Id);
+var checkpoint=new DesktopKnowledgeManifest.Checkpoint(manifest.Get(bucket).Root,manifest.Get(bucket).Root,japanese.Id,false);
+Check(DesktopBinaryKnowledge.ReadCheckpoints(DesktopBinaryKnowledge.Checkpoints(new Dictionary<int,DesktopKnowledgeManifest.Checkpoint>{{bucket,checkpoint}}))[bucket]==checkpoint,
+    "Checkpoint resume cursor unchanged");
+var bad=fixture.ToArray();bad[^1]^=1;
+try{DesktopBinaryKnowledge.ReadArchive(bad,[japanese.Id],1);throw new Exception("Corrupt payload accepted");}
+catch(Exception ex) when(ex is InvalidDataException or ArgumentException){}
+Console.WriteLine("Binary archive, manifest and checkpoint checks passed.");

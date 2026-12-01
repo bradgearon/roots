@@ -68,7 +68,10 @@
     "257": "Mesh dictionary snapshot",
     "258": "Mesh peer set",
     "513": "Astro private status",
-    "769": "Knowledge inventory page"
+    "769": "Knowledge inventory page",
+    "770": "Knowledge manifest (64 partitions)",
+    "771": "Knowledge archive",
+    "772": "Knowledge transfer checkpoints"
   },
   "reservedRanges": {
     "0x0100-0x01ff": "Mesh identities, relationships, peer presence, movement and Axons",
