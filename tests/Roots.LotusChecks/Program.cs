@@ -94,6 +94,7 @@ using(var json=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":20,
     Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,key,now+2000)==null,"Expired report.");
 }
 BinaryChecks.Run();
+WorkRecordChecks.Run();
 var gpu=Wds.Roots.Host.AstroLocalMonitor.ParseNvidia("0, 24576, 15000, 7\n1, 8192, 9000, 10\n0, 24576, 1, 4\n2, 4096, 1024, 90\n");
 Check(gpu.Length==2&&gpu[0].FreeMiB==15000&&gpu[1].Index==2,"GPU inventory bounds and duplicate validation.");
 Console.WriteLine("Lotus local concurrency, signed records, movement cursor and chunk fencing checks passed.");

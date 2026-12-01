@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Wds.Roots.Api/Surface/SurfaceWire.cs" Link="SurfaceWire.cs" />
     <Compile Include="../../src/Wds.Roots.Api/Binary/*.cs" Link="Binary/%(Filename)%(Extension)" />
     <Compile Include="../../src/Wds.Roots.Api/Lotus/*.cs" Link="Lotus/%(Filename)%(Extension)" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/AstroLocalMonitor.cs" Link="AstroLocalMonitor.cs" />

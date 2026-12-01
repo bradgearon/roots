@@ -69,11 +69,17 @@
     "258": "Mesh peer set",
     "259": "Public directory descriptor (libp2p identity)",
     "260": "Signed public directory descriptor envelope",
+    "261": "Signed dictionary-pinned Mesh Axon/presence/movement delta",
     "513": "Astro private status",
     "769": "Knowledge inventory page",
     "770": "Knowledge manifest (64 partitions)",
     "771": "Knowledge archive",
-    "772": "Knowledge transfer checkpoints"
+    "772": "Knowledge transfer checkpoints",
+    "1025": "Lotus request",
+    "1026": "Lotus chunk",
+    "1027": "Astro signed lease for Lotus work",
+    "1028": "Lotus signed accepted contribution receipt",
+    "1281": "Surface text observation retention record"
   },
   "reservedRanges": {
     "0x0100-0x01ff": "Mesh identities, relationships, peer presence, movement and Axons",

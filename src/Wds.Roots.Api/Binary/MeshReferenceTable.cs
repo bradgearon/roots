@@ -41,11 +41,12 @@ public sealed class MeshReferenceTable
     const int PrefixSize=28;
     readonly ReadOnlyMemory<byte> frame;
     readonly int[] offsets;
+    public ReadOnlyMemory<byte> Digest {get;}
     public Guid DictionaryId {get;}
     public ulong Revision {get;}
     public int Count=>offsets.Length;
     MeshReferenceTable(ReadOnlyMemory<byte> frame,int[] offsets,Guid id,ulong revision)
-    {this.frame=frame;this.offsets=offsets;DictionaryId=id;Revision=revision;}
+    {this.frame=frame;this.offsets=offsets;DictionaryId=id;Revision=revision;Digest=System.Security.Cryptography.SHA256.HashData(frame.Span);}
     static int Compare(ushort a,ReadOnlySpan<byte> x,ushort b,ReadOnlySpan<byte> y)=>
         a!=b?a.CompareTo(b):x.SequenceCompareTo(y);
     public static byte[] Encode(Guid id,ulong revision,IReadOnlyList<MeshIdentity> sorted)
