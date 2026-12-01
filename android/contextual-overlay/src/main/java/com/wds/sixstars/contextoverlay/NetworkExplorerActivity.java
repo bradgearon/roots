@@ -45,7 +45,8 @@ public final class NetworkExplorerActivity extends Activity {
         policy.setText(EncounterSettings.enabled(this) ? getString(R.string.roots_ui_nearby_automatic_binding_enabled) : getString(R.string.roots_ui_nearby_automatic_binding_off));
         if(!work.isShutdown())work.execute(()->{
             var snapshot=EncounterBindings.get(this).snapshot();
-            runOnUiThread(()->{if(!closed)renderNearby(snapshot);});
+            var footprints=BinaryFootprintStore.get(this).snapshot();
+            runOnUiThread(()->{if(!closed)renderNearby(snapshot,footprints);});
         });
         if(initialBrowse){initialBrowse=false;search();}
     }
@@ -59,7 +60,7 @@ public final class NetworkExplorerActivity extends Activity {
             catch(IllegalArgumentException failure){field.setError(failure.getMessage());}
         }));dialog.show();
     }
-    private void renderNearby(EncounterBindings.Snapshot snapshot){
+    private void renderNearby(EncounterBindings.Snapshot snapshot,List<BinaryPublicFootprint.Card> footprints){
         nearby.removeAllViews();
         if(snapshot.peers().isEmpty())nearby.addView(RootsUi.text(this,getString(R.string.roots_ui_no_saved_nearby_bindings_yet),13,RootsUi.MUTED,false));
         for(var peer:snapshot.peers()){
@@ -67,6 +68,12 @@ public final class NetworkExplorerActivity extends Activity {
             LinearLayout row=RootsUi.card(this,nearby);
             row.addView(RootsUi.text(this,peer.label().isEmpty() ? getString(R.string.roots_ui_axon_1_s, id.substring(0,12)) : peer.label(),15,RootsUi.TEXT,true));
             row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, (peer.blocked()?getString(R.string.roots_ui_blocked):id.equals(EncounterService.activePeer())?getString(R.string.roots_ui_connected_label):getString(R.string.roots_ui_bound_offline)), peer.received()),13,RootsUi.MUTED,false));
+            if(!peer.blocked())for(var card:footprints)if(card.owner().equals(id)){
+                row.addView(RootsUi.text(this,"Signed public Axon sample (not online status)",13,RootsUi.MUTED,false));
+                for(String link:card.links())if(!EncounterBindings.get(this).blocked(link)){
+                    TextView ref=RootsUi.text(this,link,12,RootsUi.MUTED,false);ref.setTextIsSelectable(true);row.addView(ref);
+                }
+            }
         }
     }
     private void search(){

@@ -4,6 +4,11 @@ import java.util.Properties
 plugins {
     id("com.android.library")
 }
+// Explicit model-free CI profile; the normal build keeps all native components.
+val protocolChecksOnly = providers.gradleProperty("rootsProtocolChecksOnly").orElse("false").get().toBoolean()
+if (protocolChecksOnly) require(gradle.startParameter.taskNames.all { it.contains("UnitTest") || it.contains("JavaWithJavac") }) {
+    "rootsProtocolChecksOnly is reserved for Java compile/unit-test tasks, not APK builds."
+}
 val rootsTreeEnabled = providers.gradleProperty("rootsEnableTree").orElse("true")
 val rootsSqliteDir = providers.gradleProperty("rootsSqliteAmalgamationDir")
     .orElse(providers.environmentVariable("ROOTS_SQLITE_DIR"))
@@ -58,7 +63,7 @@ android {
     defaultConfig {
         minSdk = nativeMinSdk
         ndk { abiFilters += listOf("arm64-v8a") }
-        if (!usePrebuiltBrain || rootsTreeEnabled.get().toBoolean()) externalNativeBuild {
+        if (!protocolChecksOnly && (!usePrebuiltBrain || rootsTreeEnabled.get().toBoolean())) externalNativeBuild {
             cmake {
                 arguments += "-DROOTS_ENABLE_KLEIDIAI=${if (rootsKleidiAI.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_ENABLE_VULKAN=${if (rootsVulkan.get().toBoolean()) "ON" else "OFF"}"
@@ -77,7 +82,7 @@ android {
     }
     // Optional independently built Rust transport; does not invalidate the brain cache.
     sourceSets { named("main").configure { jniLibs.srcDir(rootProject.file(".roots-whirlwind/jniLibs")) } }
-    if (usePrebuiltBrain) {
+    if (!protocolChecksOnly && usePrebuiltBrain) {
         // AGP 9.2+ getter exposes a legacy source-set type (Google issue 550220873).
         sourceSets {
             named("main").configure {
@@ -87,7 +92,7 @@ android {
         if (rootsTreeEnabled.get().toBoolean()) {
             externalNativeBuild { cmake { path = file("../../native/tree-core/CMakeLists.txt"); version = "3.22.1" } }
         }
-    } else {
+    } else if (!protocolChecksOnly) {
         externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     }
     lint {

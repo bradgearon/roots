@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Wds.Roots.Host;
+using Wds.Roots.Api.Binary;
 using Wds.Roots.Tree;
 
 static void Check(bool condition,string message){if(!condition)throw new Exception(message);}
@@ -37,7 +38,10 @@ try
         Check(channel.PeerId==aid,"Authenticated client");
         var request=await channel.ReadAsync(ct);
         Check(request["op"]?.GetValue<string>()=="bind","Encrypted request");
-        await channel.SendAsync(new JsonObject{["op"]="bound",["root_graph"]=true},ct);
+        Check(request["binary_footprint_v1"]?.GetValue<bool>()==true,"Peer footprint opt in");
+        await channel.SendAsync(new JsonObject{["op"]="bound",["root_graph"]=true,["binary_footprint_v1"]=true},ct);
+        var card=await DesktopPublicFootprintExchange.ExchangeAsync(channel,b,[new string('1',64)],false,()=>{},ct);
+        Check(card.Owner==aid&&card.Count==1&&Convert.ToHexString(card.Link(0)).ToLowerInvariant()==new string('2',64),"Production server received binary peer list");
         Check((await channel.ReadPublicBytesAsync(publicArchive.Length,DesktopKnowledgeArchive.MaxWire,ct)).SequenceEqual(publicArchive),"Large archive through TLS without additional payload encryption");
         await channel.SendAsync(new JsonObject{["op"]="archive_ack"},ct);
     },ct);
@@ -49,8 +53,14 @@ try
         CertificateRevocationCheckMode=X509RevocationMode.NoCheck},ct);
     using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,a,true,bid,ct);
     Check(channel.PeerId==bid,"Authenticated server");
-    await channel.SendAsync(new JsonObject{["op"]="bind"},ct);
-    Check((await channel.ReadAsync(ct))["op"]?.GetValue<string>()=="bound","Encrypted reply");
+    await channel.SendAsync(new JsonObject{["op"]="bind",["binary_footprint_v1"]=true},ct);
+    var bound=await channel.ReadAsync(ct);
+    Check(bound["op"]?.GetValue<string>()=="bound"&&bound["binary_footprint_v1"]?.GetValue<bool>()==true,"Encrypted reply");
+    var card=await DesktopPublicFootprintExchange.ExchangeAsync(channel,a,[new string('2',64)],true,()=>{},ct);
+    Check(card.Owner==bid&&card.Count==1&&Convert.ToHexString(card.Link(0)).ToLowerInvariant()==new string('1',64),"Production client received binary peer list");
+    byte[] damaged=card.Bytes.ToArray();damaged[^1]^=1;
+    try{PublicMeshFootprint.Verify(damaged,bid,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());throw new Exception("Tampered footprint accepted");}
+    catch(CryptographicException){}
     await channel.SendPublicBytesAsync(publicArchive,DesktopKnowledgeArchive.MaxWire,ct);
     Check((await channel.ReadAsync(ct))["op"]?.GetValue<string>()=="archive_ack","TLS archive receipt");
     await server;
@@ -92,3 +102,7 @@ var bad=fixture.ToArray();bad[^1]^=1;
 try{DesktopBinaryKnowledge.ReadArchive(bad,[japanese.Id],1);throw new Exception("Corrupt payload accepted");}
 catch(Exception ex) when(ex is InvalidDataException or ArgumentException){}
 Console.WriteLine("Binary archive, manifest and checkpoint checks passed.");
+
+var footprintFixture=Convert.FromHexString("5242494e010006010100010013010000d30000000200020040420f0000000000e0fd1c000000000011086649cd3e5d1892200a4200b165bbea5c9f9b47ca83792d4f9a1ef0dc89215b000000111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222223059301306072a8648ce3d020106082a8648ce3d030107034200048e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a373eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b448a3ac70983d4751f8d89fe277dd48e51c2c68b89a8bd4856c7d80e8f846b34960fdf7035c4d9a9bca6241e6a4c13f08ca517326acee42c08f1459222b46b6dd");
+var fixtureCard=PublicMeshFootprint.Verify(footprintFixture,"11086649cd3e5d1892200a4200b165bbea5c9f9b47ca83792d4f9a1ef0dc8921",1000000);
+Check(fixtureCard.Count==2&&fixtureCard.Link(0).SequenceEqual(Enumerable.Repeat((byte)0x11,32).ToArray())&&fixtureCard.Bytes.Span.SequenceEqual(footprintFixture),"Independent signed portable Java/.NET fixture");

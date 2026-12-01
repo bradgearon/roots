@@ -1,0 +1,53 @@
+name: Roots Network Contract Checks
+on:
+  pull_request:
+    paths:
+      - 'protocol/**'
+      - 'native/binary-contract/**'
+      - 'native/whirlwind/**'
+      - 'android/**'
+      - 'src/Wds.Roots.Api/Binary/**'
+      - 'src/Wds.Roots.Host/Tree/**'
+      - '.github/workflows/roots-network-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  java-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify portable signed frame against production Java codec
+        run: |
+          mkdir -p build/java-contract
+          javac -encoding UTF-8 -d build/java-contract android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/BinaryPublicFootprint.java native/binary-contract/JavaFootprintChecks.java
+          java -cp build/java-contract com.wds.sixstars.contextoverlay.JavaFootprintChecks protocol/fixtures/public-rep-footprint.hex
+  android-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - name: Install the existing project SDK platform
+        run: sdkmanager "platforms;android-36"
+      - name: Compile actual Android encounter and archive code and run protocol tests
+        working-directory: android
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*KnowledgeArchiveTest' --tests '*EncounterChannelTest' --tests '*BinaryPublicFootprintTest' --no-daemon
+  rust-directory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the actual signed directory implementation
+        run: cargo test --manifest-path native/whirlwind/Cargo.toml --lib directory::tests

@@ -117,6 +117,16 @@
       }
       line("Remote compute / public listings", "Not enabled");
       await showPeers(token);
+      try {
+        const directory=await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/public-footprints",{
+          headers:{"X-SixStars-Token":token},cache:"no-store",credentials:"omit",redirect:"error",signal:AbortSignal.timeout(5000)
+        });
+        if(directory.ok){
+          const cards=(await directory.json()).items||[];
+          line("Fresh signed public Axon samples",cards.length);
+          for(const card of cards)line("Public "+card.owner.slice(0,12),card.links.map(id=>id.slice(0,12)).join(", ")||"No links in sample");
+        }
+      }catch{/* local-only view remains available */}
     } catch (e) {
       message.textContent = "Local Lotus unavailable. Restart the updated desktop host and refresh.";
     } finally { button.disabled = false; }

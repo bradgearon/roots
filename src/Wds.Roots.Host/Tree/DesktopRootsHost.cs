@@ -226,6 +226,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         group.MapPost("/mesh/public-block",(PublicBlockRequest request)=>{
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
         });
+        group.MapGet("/mesh/public-footprints",()=>Results.Json(new {ok=true,items=host!.Mesh().PublicFootprints()}));
         group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));
         group.MapPost("/mesh/astro/grant",(AstroGrantRequest request)=>{
             host!.Mesh().SetAstroGrant(request.Pin,request.Enabled);

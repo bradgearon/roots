@@ -4,6 +4,7 @@
     <ProjectReference Include="../../src/Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
     <ProjectReference Include="../../src/Wds.Roots.Api/Wds.Roots.Api.csproj" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopBinaryKnowledge.cs" Link="DesktopBinaryKnowledge.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicFootprintExchange.cs" Link="DesktopPublicFootprintExchange.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopRepChannel.cs" Link="DesktopRepChannel.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicItem.cs" Link="DesktopPublicItem.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopKnowledgeArchive.cs" Link="DesktopKnowledgeArchive.cs" />

@@ -91,6 +91,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             publicReceiving=_public?.Receiving??false,
             receiving=_receiveJob is {IsCompleted:false},receiveStatus=_receiveStatus,receiveResult=_receiveResult };
     }
+    public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
         lock(_gate)return _listener==null?[]:DesktopMeshNetwork.Hosts().Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
