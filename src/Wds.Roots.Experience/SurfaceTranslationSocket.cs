@@ -41,9 +41,9 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
         {
             try{
                 while(!token.IsCancellationRequested){
-                    var bytes=await SurfaceWire.ReceiveAsync(socket,token);
+                    using var bytes=await SurfaceWire.ReceiveOwnedAsync(socket,token);
                     if(bytes==null)break;
-                    var p=SurfaceWire.DecodeText(bytes);
+                    var p=SurfaceWire.DecodeText(bytes.Memory.Span);
                     if(p.Kind is not (SurfaceWire.Translated or SurfaceWire.Original or SurfaceWire.Retry))
                         throw new InvalidDataException("Unexpected translation reply.");
                     promises.Complete(p);

@@ -74,9 +74,9 @@ public sealed class SurfaceAudioSession : IAsyncDisposable
     }
     private async Task ReceiveAsync(CancellationToken ct){
         while(!ct.IsCancellationRequested){
-            var bytes=await SurfaceWire.ReceiveAsync(socket,ct);
+            using var bytes=await SurfaceWire.ReceiveOwnedAsync(socket,ct);
             if(bytes==null)break;
-            var p=SurfaceWire.DecodeAudio(bytes);
+            var p=SurfaceWire.DecodeAudio(bytes.Memory.Span);
             if(p.Epoch!=Epoch)continue;
             if(!Reader.Accept(p,Environment.TickCount64))
                 throw new InvalidDataException("Audio provider sequence or backlog failed.");

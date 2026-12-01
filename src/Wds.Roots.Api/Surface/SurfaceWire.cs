@@ -1,4 +1,5 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net.WebSockets;
@@ -13,6 +14,8 @@ public sealed record SurfaceTextPacket(byte Kind, ulong Element, int X, int Y, i
 
 public sealed record SurfaceAudioPacket(byte Kind, ulong Epoch, ulong Element, uint Ordinal,
     uint Frames, ushort Head, ushort Tail, byte[] Pcm);
+
+public readonly record struct SurfaceAudioHeader(byte Kind,ulong Epoch,ulong Element,uint Ordinal,uint Frames,ushort Head,ushort Tail);
 
 public static class SurfaceWire
 {
@@ -55,12 +58,14 @@ public static class SurfaceWire
             throw new InvalidDataException("Invalid text header.");
         int size=BinaryPrimitives.ReadUInt16LittleEndian(b[42..]);
         if(size>MaxText)throw new InvalidDataException("Text limit.");
-        var data=b[(TextHeader+b[6])..];byte[] decoded=new byte[size];
-        if(b[5]==0){if(data.Length!=size)throw new InvalidDataException("Text length.");data.CopyTo(decoded);}
+        var data=b[(TextHeader+b[6])..];ReadOnlySpan<byte> decoded=data;
+        if(b[5]==0){if(data.Length!=size)throw new InvalidDataException("Text length.");}
         else{
+            byte[] uncompressed=new byte[size];
             using var decoder=new BrotliDecoder();
-            if(decoder.Decompress(data,decoded,out int consumed,out int written)!=System.Buffers.OperationStatus.Done||
+            if(decoder.Decompress(data,uncompressed,out int consumed,out int written)!=System.Buffers.OperationStatus.Done||
                consumed!=data.Length||written!=size)throw new InvalidDataException("Invalid compressed text.");
+            decoded=uncompressed;
         }
         string language=Encoding.ASCII.GetString(b.Slice(TextHeader,b[6]));
         var p=new SurfaceTextPacket(b[4],BinaryPrimitives.ReadUInt64LittleEndian(b[8..]),
@@ -94,24 +99,31 @@ public static class SurfaceWire
         BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(34),p.Tail);
         p.Pcm.CopyTo(b,AudioHeader);return b;
     }
-    public static SurfaceAudioPacket DecodeAudio(ReadOnlySpan<byte> b)
+    public static SurfaceAudioHeader ReadAudioHeader(ReadOnlySpan<byte> b)
     {
         if(b.Length<AudioHeader||b.Length>AudioHeader+MaxAudioFrames*4||
             !b[..4].SequenceEqual("RSA1"u8)||b[5]!=0||b[6]!=0||b[7]!=0)
             throw new InvalidDataException("Invalid audio header.");
-        var p=new SurfaceAudioPacket(b[4],BinaryPrimitives.ReadUInt64LittleEndian(b[8..]),
+        var h=new SurfaceAudioHeader(b[4],BinaryPrimitives.ReadUInt64LittleEndian(b[8..]),
             BinaryPrimitives.ReadUInt64LittleEndian(b[16..]),BinaryPrimitives.ReadUInt32LittleEndian(b[24..]),
             BinaryPrimitives.ReadUInt32LittleEndian(b[28..]),BinaryPrimitives.ReadUInt16LittleEndian(b[32..]),
-            BinaryPrimitives.ReadUInt16LittleEndian(b[34..]),b[AudioHeader..].ToArray());
-        ValidateAudio(p);return p;
+            BinaryPrimitives.ReadUInt16LittleEndian(b[34..]));
+        ValidateAudio(h,b.Length-AudioHeader);return h;
     }
-    private static void ValidateAudio(SurfaceAudioPacket p)
+    public static SurfaceAudioPacket DecodeAudio(ReadOnlySpan<byte> b)
+    {
+        var h=ReadAudioHeader(b);
+        return new(h.Kind,h.Epoch,h.Element,h.Ordinal,h.Frames,h.Head,h.Tail,b[AudioHeader..].ToArray());
+    }
+    private static void ValidateAudio(SurfaceAudioPacket p)=>
+        ValidateAudio(new(p.Kind,p.Epoch,p.Element,p.Ordinal,p.Frames,p.Head,p.Tail),p.Pcm.Length);
+    private static void ValidateAudio(SurfaceAudioHeader p,int payloadLength)
     {
         if(p.Epoch==0||p.Kind is <Pcm or >BackgroundPcm||p.Frames>MaxAudioFrames||
             p.Head>MaxAudioFrames||p.Tail>MaxAudioFrames)
             throw new InvalidDataException("Invalid audio timing.");
         bool raw=p.Kind is Pcm or OriginalPcm or BackgroundPcm;
-        if(p.Pcm.Length!=(raw?(int)p.Frames*4:0)||
+        if(payloadLength!=(raw?(int)p.Frames*4:0)||
             ((raw||p.Kind==Silence)!=(p.Frames>0))||
             (p.Kind!=Pcm&&(p.Head!=0||p.Tail!=0))||
             (p.Kind is Pcm or Silence or End && p.Element==0)||
@@ -119,19 +131,57 @@ public static class SurfaceWire
             (p.Kind is OriginalPcm or BackgroundPcm && p.Element!=0))
             throw new InvalidDataException("Invalid audio payload.");
     }
+    // One borrowed, bounded pooled message. No packet data survives disposal.
+    // A caller retaining a decoded string/PCM must own that value separately.
+    public static async Task<SurfaceMessage?> ReceiveOwnedAsync(WebSocket socket,CancellationToken ct)
+    {
+        byte[]? bytes=ArrayPool<byte>.Shared.Rent(8192);
+        int used=0;
+        try
+        {
+            while(true)
+            {
+                if(used==MaxMessage)throw new InvalidDataException("Binary message exceeds size limit.");
+                if(used==bytes.Length)
+                {
+                    byte[] larger=ArrayPool<byte>.Shared.Rent(Math.Min(MaxMessage,checked(bytes.Length*2)));
+                    bytes.AsSpan(0,used).CopyTo(larger);
+                    ArrayPool<byte>.Shared.Return(bytes,clearArray:true);
+                    bytes=larger;
+                }
+                int available=Math.Min(bytes.Length-used,MaxMessage-used);
+                var r=await socket.ReceiveAsync(bytes.AsMemory(used,available),ct);
+                if(r.MessageType==WebSocketMessageType.Close)return null;
+                if(r.MessageType!=WebSocketMessageType.Binary||r.Count>available)
+                    throw new InvalidDataException("Binary message required or size exceeded.");
+                used+=r.Count;
+                if(r.EndOfMessage)
+                {
+                    var message=new SurfaceMessage(bytes,used);
+                    bytes=null;return message;
+                }
+            }
+        }
+        finally{if(bytes!=null)ArrayPool<byte>.Shared.Return(bytes,clearArray:true);}
+    }
     public static async Task<byte[]?> ReceiveAsync(WebSocket socket,CancellationToken ct)
     {
-        using var buffer=new MemoryStream();
-        byte[] chunk=new byte[8192];
-        while(true){
-            var r=await socket.ReceiveAsync(chunk.AsMemory(),ct);
-            if(r.MessageType==WebSocketMessageType.Close)return null;
-            if(r.MessageType!=WebSocketMessageType.Binary||buffer.Length+r.Count>MaxMessage)
-                throw new InvalidDataException("Binary message required or size exceeded.");
-            buffer.Write(chunk,0,r.Count);
-            if(r.EndOfMessage)return buffer.ToArray();
-        }
+        using var message=await ReceiveOwnedAsync(socket,ct);
+        return message?.Memory.ToArray();
     }
-    public static ValueTask SendAsync(WebSocket socket,byte[] bytes,CancellationToken ct)=>
-        socket.SendAsync(bytes.AsMemory(),WebSocketMessageType.Binary,true,ct);
+    public static ValueTask SendAsync(WebSocket socket,ReadOnlyMemory<byte> bytes,CancellationToken ct)=>
+        socket.SendAsync(bytes,WebSocketMessageType.Binary,true,ct);
+}
+public sealed class SurfaceMessage:IDisposable
+{
+    byte[]? bytes;
+    readonly int length;
+    internal SurfaceMessage(byte[] bytes,int length){this.bytes=bytes;this.length=length;}
+    public ReadOnlyMemory<byte> Memory=>
+        (bytes??throw new ObjectDisposedException(nameof(SurfaceMessage))).AsMemory(0,length);
+    public void Dispose()
+    {
+        var owned=Interlocked.Exchange(ref bytes,null);
+        if(owned!=null)ArrayPool<byte>.Shared.Return(owned,clearArray:true);
+    }
 }
