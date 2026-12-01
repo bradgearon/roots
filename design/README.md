@@ -57,3 +57,5 @@ Working names (Doxa, Gardens, Resonance, Poetic Field, Kairos and Tendrils) are 
 ## Persistent Lotus intelligence network
 
 - [Lotus — persistent distributed intelligence](lotus-intelligence-network.md): signed portable needs/rules/agreements, persistent service endpoints, purpose-qualified Wind, Axon bindings, Astro capacity and performance, mobility and swarm response streams, source identity, real-time Surface, participation index, model Explorer, reciprocal credit and device-first inference. Proposed additive architecture; no implemented or benchmarked claim.
+
+- [Local Lotus runtime increment](lotus-runtime-increment.md): implementation scope, checks, and remaining gates.

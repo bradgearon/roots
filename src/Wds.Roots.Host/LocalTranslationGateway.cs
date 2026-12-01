@@ -78,11 +78,22 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(20)
         });
 
+        // Persistent local Lotus; keep the current v2 wire and PLaMo provider.
+        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator);
+        app.MapGet("/api/lotus/v1/local", (HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (context.Connection.LocalPort != _port + 1 ||
+                !System.Net.IPAddress.IsLoopback(context.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) ||
+                !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
+                return Results.Unauthorized();
+            return Results.Json(new { ok = true, lotus = translationLotus.Status(), remoteEnabled = false });
+        });
         var surfaceSockets=new SurfaceSockets();
         app.MapGet("/api/surface/v1/text", (HttpContext context) =>
             surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
         app.MapGet("/api/surface/v2/text", (HttpContext context) =>
-            surfaceSockets.TextParallelAsync(context,secret,_translator));
+            surfaceSockets.TextParallelAsync(context,secret,translationLotus));
         app.MapGet("/api/surface/v1/audio", (HttpContext context) =>
             surfaceSockets.AudioAsync(context,secret));
 

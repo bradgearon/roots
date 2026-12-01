@@ -9,6 +9,7 @@ on:
       - 'src/Wds.Roots.BleDiscovery/**'
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
+      - 'tests/Roots.LotusChecks/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -26,6 +27,7 @@ on:
       - 'src/Wds.Roots.BleDiscovery/**'
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
+      - 'tests/Roots.LotusChecks/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -56,3 +58,4 @@ jobs:
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release
       - run: dotnet run --project tests/Roots.IntelligenceChecks -c Release
+      - run: dotnet run --project tests/Roots.LotusChecks -c Release

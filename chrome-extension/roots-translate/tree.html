@@ -67,6 +67,10 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <form id="bind" class="row"><input id="invitation" type="password" placeholder="Paste Roots Mesh invitation" aria-label="Mesh invitation" autocomplete="off" maxlength="1024" required><button>Bind Axon</button></form>
 <div id="peers"></div>
 </section>
+<section><h2>Intelligence Explorer</h2>
+<p class="muted" id="lotusStatus" role="status">Reading local Lotus…</p>
+<div id="lotusDetails"></div><button id="lotusRefresh" type="button">Refresh intelligence</button>
+</section>
 <section><h2>Knowledge source</h2>
 <div class="row"><select id="knowledgeSource" aria-label="Knowledge source"><option value="knowledge">Knowledge · social / received</option><option value="experience">Experience · desktop</option></select>
 <label><input id="liveKnowledge" type="checkbox" checked> Live updates</label>
@@ -80,4 +84,4 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <section><h2>Knowledge timeline</h2><p class="muted" id="timelineOrder">Newest first · by observation time</p>
 <form id="search" class="row"><input id="term" placeholder="Search the Tree" aria-label="Search" maxlength="512"><button>Search</button><select id="view" aria-label="Knowledge view"><option value="screens" hidden disabled>Screen groups</option><option value="records" selected>Grouped records</option><option value="feed">All fragments</option></select><select id="branchFilter" aria-label="Filter by branch"><option value="0">All branches</option></select></form>
 <div id="items"></div><button id="more" hidden>Load more</button></section>
-</main><script src="tree.js"></script><script src="experience-control.js"></script></body></html>
+</main><script src="tree.js"></script><script src="experience-control.js"></script><script src="lotus-explorer.js"></script></body></html>
