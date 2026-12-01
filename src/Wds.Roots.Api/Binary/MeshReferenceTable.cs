@@ -151,8 +151,10 @@ public sealed class MeshReferenceTable
         return new(core[PrefixSize..]);
     }
 }
-public readonly ref struct MeshPeerSetView(ReadOnlySpan<byte> data)
+public readonly ref struct MeshPeerSetView
 {
+    readonly ReadOnlySpan<byte> data;
+    public MeshPeerSetView(ReadOnlySpan<byte> data){this.data=data;}
     public int Count=>data.Length/4;
     public uint this[int index]=>index>=0&&index<Count?BinaryPrimitives.ReadUInt32LittleEndian(data[(4*index)..]):
         throw new ArgumentOutOfRangeException(nameof(index));
