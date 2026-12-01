@@ -27,3 +27,7 @@ Candidate Forge capabilities: whirlwind.peer.discover, whirlwind.inventory.descr
 ## Qualification
 
 Demonstrate interrupted multi-peer transfer, duplicate/missing/corrupt pieces, independent offline edits, signed delta reconciliation, revoked permissions, malicious peers, incompatible models and private metadata isolation. Compare centralized retrieval and peer exchange under bandwidth, latency and energy constraints. Simulate fake work receipts, collusion and repeated contributions before enabling any paid settlement. No claims of BitTorrent wire compatibility or production decentralized network yet.
+
+## Persistent Lotus swarms (proposed profile)
+
+[Lotus intelligence network](lotus-intelligence-network.md) uses this existing Whirlwind transfer plane for signed reusable .lotus manifests, bounded discovery, scoped Axon binding and direct multiplexed response streams. The initial announcement includes a stable requester identity and authorized return route; later requests reuse the active endpoint. Participants may contribute verified knowledge or independent intelligence chunks, leave, resume or move networks without changing Lotus identity. Incremental signed peer updates, expiring claims and accepted-result fencing are required. Do not create a separate torrent protocol or equate a transfer with cognitive development; live availability, historical participation, evaluation and credit are distinct.
