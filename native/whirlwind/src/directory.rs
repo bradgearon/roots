@@ -72,6 +72,89 @@ fn verify(data:&[u8],expected:PeerId,at:u64)->Result<NodeCard>{
     if card.peer_id!=expected.to_string()||serde_json::to_vec(&card)?!=bytes{bail!("Node card identity or encoding mismatch")}
     validate(&card,at)?;Ok(card)
 }
+// Binary public directory profile. DHT key /2 is separate from JSON /1.
+// Same public content only; no private peer relationships or route locators.
+const CARD_TYPE:u16=0x0103;
+const SIGNED_CARD_TYPE:u16=0x0104;
+fn frame(kind:u16,core:&[u8])->Result<Vec<u8>>{
+    if core.len()>MAX_RECORD-20{bail!("Binary directory frame too large")}
+    let mut out=Vec::with_capacity(20+core.len());
+    out.extend(b"RBIN");out.extend(1u16.to_le_bytes());out.extend(kind.to_le_bytes());
+    out.extend(1u16.to_le_bytes());out.extend(0u16.to_le_bytes());
+    let n=(core.len() as u32).to_le_bytes();out.extend(n);out.extend(n);out.extend(core);
+    Ok(out)
+}
+fn take<'a>(data:&mut &'a[u8],n:usize)->Result<&'a[u8]>{
+    if n>data.len(){bail!("Truncated binary directory field")}
+    let (value,rest)=data.split_at(n);*data=rest;Ok(value)
+}
+fn u16le(data:&mut &[u8])->Result<u16>{Ok(u16::from_le_bytes(take(data,2)?.try_into()?))}
+fn u32le(data:&mut &[u8])->Result<u32>{Ok(u32::from_le_bytes(take(data,4)?.try_into()?))}
+fn u64le(data:&mut &[u8])->Result<u64>{Ok(u64::from_le_bytes(take(data,8)?.try_into()?))}
+fn core(mut data:&[u8],kind:u16)->Result<&[u8]>{
+    if data.len()>MAX_RECORD||take(&mut data,4)?!=b"RBIN"||u16le(&mut data)?!=1||
+        u16le(&mut data)?!=kind||u16le(&mut data)?!=1||u16le(&mut data)?!=0{bail!("Binary directory profile")}
+    let body=u32le(&mut data)? as usize;let len=u32le(&mut data)? as usize;
+    // First profile supports only its exact core. New optional extensions
+    // require the common extension parser before they are accepted here.
+    if body!=data.len()||len!=body{bail!("Binary directory frame bounds")}
+    Ok(data)
+}
+fn sign_binary(key:&identity::Keypair,card:&NodeCard,at:u64)->Result<Vec<u8>>{
+    validate(card,at)?;
+    let peer=key.public().to_peer_id();
+    if card.peer_id!=peer.to_string(){bail!("Directory owner mismatch")}
+    let id=peer.to_bytes();
+    if id.is_empty()||id.len()>128{bail!("Peer ID size")}
+    let mut c=Vec::new();
+    c.extend(3u16.to_le_bytes());c.extend((id.len() as u16).to_le_bytes());
+    c.extend(card.revision.checked_mul(1000).ok_or_else(||anyhow!("Invalid revision"))?.to_le_bytes());
+    c.extend(card.expires.checked_mul(1000).ok_or_else(||anyhow!("Invalid expiry"))?.to_le_bytes());
+    c.extend(1u32.to_le_bytes()); // directory-only capability bit
+    c.extend((card.display_name.len() as u16).to_le_bytes());c.push(card.topics.len() as u8);c.push(0);
+    c.extend(id);c.extend(card.display_name.as_bytes());
+    for tag in &card.topics{c.push(tag.len() as u8);c.extend(tag.as_bytes());}
+    let body=frame(CARD_TYPE,&c)?;
+    let public=key.public().encode_protobuf();
+    let signature=key.sign(&body)?;
+    if public.is_empty()||public.len()>1024||signature.is_empty()||signature.len()>1024{bail!("Directory signature bounds")}
+    let mut envelope=Vec::new();
+    envelope.extend((public.len() as u16).to_le_bytes());
+    envelope.extend((signature.len() as u16).to_le_bytes());
+    envelope.extend((body.len() as u32).to_le_bytes());
+    envelope.extend(body);envelope.extend(public);envelope.extend(signature);
+    frame(SIGNED_CARD_TYPE,&envelope)
+}
+fn verify_binary(data:&[u8],expected:PeerId,at:u64)->Result<NodeCard>{
+    let mut e=core(data,SIGNED_CARD_TYPE)?;
+    let key_len=u16le(&mut e)? as usize;let sig_len=u16le(&mut e)? as usize;let body_len=u32le(&mut e)? as usize;
+    if key_len==0||key_len>1024||sig_len==0||sig_len>1024||body_len>MAX_RECORD{bail!("Binary directory signature bounds")}
+    let body=take(&mut e,body_len)?;let public=take(&mut e,key_len)?;let sig=take(&mut e,sig_len)?;
+    if !e.is_empty(){bail!("Trailing signed directory data")}
+    let key=identity::PublicKey::try_decode_protobuf(public)?;
+    if key.to_peer_id()!=expected||key.encode_protobuf()!=public||!key.verify(body,sig){bail!("Binary directory identity or signature")}
+    let mut c=core(body,CARD_TYPE)?;
+    if u16le(&mut c)?!=3{bail!("Directory identity scheme")}
+    let id_len=u16le(&mut c)? as usize;
+    let revision=u64le(&mut c)?;let expires=u64le(&mut c)?;
+    if revision%1000!=0||expires%1000!=0||revision>i64::MAX as u64||expires>i64::MAX as u64||u32le(&mut c)?!=1{bail!("Directory time or capability")}
+    let name_len=u16le(&mut c)? as usize;
+    let count=take(&mut c,1)?[0] as usize;
+    if take(&mut c,1)?[0]!=0||id_len==0||id_len>128||name_len==0||name_len>120||count>MAX_TOPICS{bail!("Directory field bounds")}
+    if take(&mut c,id_len)?!=expected.to_bytes(){bail!("Directory peer mismatch")}
+    let display_name=std::str::from_utf8(take(&mut c,name_len)?)?.to_owned();
+    let mut topics=Vec::with_capacity(count);
+    for _ in 0..count{
+        let len=take(&mut c,1)?[0] as usize;
+        if len==0||len>48{bail!("Directory topic length")}
+        topics.push(std::str::from_utf8(take(&mut c,len)?)?.to_owned());
+    }
+    if !c.is_empty(){bail!("Trailing directory fields")}
+    let card=NodeCard{version:VERSION,peer_id:expected.to_string(),display_name,topics,
+        revision:revision/1000,expires:expires/1000,capabilities:vec!["directory".to_owned()]};
+    validate(&card,at)?;Ok(card)
+}
+fn binary_node_key(peer:&PeerId)->RecordKey{RecordKey::new(&format!("roots/external/node/2/{peer}"))}
 fn node_key(peer:&PeerId)->RecordKey{RecordKey::new(&format!("roots/external/node/1/{peer}"))}
 fn topic_key(topic:&str)->RecordKey{RecordKey::new(&format!("roots/external/topic/1/{topic}"))}
 fn shard_key(n:u8)->RecordKey{RecordKey::new(&format!("roots/external/browse/1/{n}"))}
@@ -119,8 +202,13 @@ fn observe(swarm:&mut Swarm<DirectoryBehaviour>,event:&SwarmEvent<DirectoryBehav
     }
 }
 fn announce(swarm:&mut Swarm<DirectoryBehaviour>,key:&identity::Keypair,p:&Publication)->Result<()>{
-    let (card,record)=sign(key,p,now()?)?;
+    let at=now()?;
+    let (card,record)=sign(key,p,at)?;
+    let binary=sign_binary(key,&card,at)?;
     let peer=*swarm.local_peer_id();
+    swarm.behaviour_mut().kad.put_record(Record::new(binary_node_key(&peer),binary),Quorum::One)?;
+    // Dual publish until legacy readers are retired. The bytes/signatures of
+    // existing v1 records are not rewritten or interpreted as v2.
     swarm.behaviour_mut().kad.put_record(Record::new(node_key(&peer),record),Quorum::One)?;
     swarm.behaviour_mut().kad.start_providing(shard_key(shard(&peer)))?;
     for tag in &card.topics{swarm.behaviour_mut().kad.start_providing(topic_key(tag))?;}
@@ -187,29 +275,34 @@ pub async fn search(seed:&[u8;32],seeds:Vec<Multiaddr>,query:&str)->Result<Searc
     let until=Instant::now()+Duration::from_secs(16);
     let candidates:Vec<_>=peers.into_iter().collect();
     for batch in candidates.chunks(8){
-        let mut pending:HashMap<QueryId,PeerId>=HashMap::new();
+        let mut pending:HashMap<QueryId,(PeerId,bool)>=HashMap::new();
         for peer in batch{
-            let id=swarm.behaviour_mut().kad.get_record(node_key(peer));
-            pending.insert(id,*peer);
+            let binary=swarm.behaviour_mut().kad.get_record(binary_node_key(peer));
+            pending.insert(binary,(*peer,true));
+            let legacy=swarm.behaviour_mut().kad.get_record(node_key(peer));
+            pending.insert(legacy,(*peer,false));
         }
         while !pending.is_empty(){
             let Ok(event)=timeout_at(until,swarm.select_next_some()).await else{partial=true;break};
             observe(&mut swarm,&event);
             if let SwarmEvent::Behaviour(DirectoryBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id,result,step,..}))=event{
-                let Some(peer)=pending.get(&id).copied() else{continue};
+                let Some((peer,binary))=pending.get(&id).copied() else{continue};
                 if let QueryResult::GetRecord(value)=result{
                     match value{
                         Ok(GetRecordOk::FoundRecord(found))=>{
-                            if found.record.key==node_key(&peer){
-                                if let Ok(card)=verify(&found.record.value,peer,now()?){
+                            let wanted=if binary{binary_node_key(&peer)}else{node_key(&peer)};
+                            if found.record.key==wanted{
+                                let at=now()?;
+                                let decoded=if binary{verify_binary(&found.record.value,peer,at)}else{verify(&found.record.value,peer,at)};
+                                if let Ok(card)=decoded{
                                     if term.as_ref().map_or(true,|t|card.topics.contains(t)){
-                                        let replace=verified.get(&card.peer_id).map_or(true,|old|card.revision>old.revision);
+                                        let replace=verified.get(&card.peer_id).map_or(true,|old|card.revision>old.revision||(binary&&card.revision==old.revision));
                                         if replace{verified.insert(card.peer_id.clone(),card);}
                                     }
                                 }
                             }
                         },
-                        Err(_)=>partial=true,
+                        Err(_)=>{}, // absence of one version is normal for mixed peers
                         _=>{}
                     }
                     if step.last{pending.remove(&id);}
@@ -218,6 +311,8 @@ pub async fn search(seed:&[u8;32],seeds:Vec<Multiaddr>,query:&str)->Result<Searc
         }
         if Instant::now()>=until{partial=true;break}
     }
+    // Candidate hints may be stale or the tag may no longer match; do not
+    // treat their presence as verified records or connected peers.
     let mut nodes:Vec<_>=verified.into_values().collect();
     nodes.sort_by(|a,b|a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()).then(a.peer_id.cmp(&b.peer_id)));
     Ok(SearchResults{nodes,partial})
@@ -237,6 +332,18 @@ mod tests{
         let first=if envelope.signature.starts_with("00"){"01"}else{"00"};envelope.signature.replace_range(..2,first);
         let changed=serde_json::to_vec(&envelope).unwrap();
         assert_ne!(changed,data);assert!(verify(&changed,key.public().to_peer_id(),1001).is_err());
+    }
+    #[test]fn binary_card_keeps_owner_and_expiry(){
+        let key=p2p_key(&[2;32],true).unwrap();
+        let (card,legacy)=sign(&key,&Publication{name:"Music".into(),topics:vec!["music".into()]},1000).unwrap();
+        let data=sign_binary(&key,&card,1000).unwrap();
+        assert!(data.len()<legacy.len());
+        assert_eq!(verify_binary(&data,key.public().to_peer_id(),1001).unwrap(),card);
+        assert!(verify_binary(&data,key.public().to_peer_id(),1000+TTL).is_err());
+        assert!(verify_binary(&data,p2p_key(&[3;32],true).unwrap().public().to_peer_id(),1001).is_err());
+        let mut changed=data.clone();let end=changed.len()-1;changed[end]^=1;
+        assert!(verify_binary(&changed,key.public().to_peer_id(),1001).is_err());
+        assert!(verify_binary(&data[..data.len()-1],key.public().to_peer_id(),1001).is_err());
     }
     #[test]fn index_tags_are_bounded(){assert!(topic("Private prompt text").is_err());assert_eq!(topic("MUSIC").unwrap(),"music");}
 }
