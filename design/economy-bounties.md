@@ -41,3 +41,7 @@ Candidate operations: bounty.create, bounty.publish, bounty.search, bounty.claim
 ## Acceptance and extensibility
 
 Start with mock providers and signed records; test open/invited/milestone bounties, stale terms, duplicate submissions and settlement, multi-party split, unverified funding, refunds/disputes, provider timeout, replay, private ledger isolation, revocation, missing network, fraud and malicious links. Then use provider sandbox and independent legal/security review. Keep award rules, evidence validators and provider types extensible; later refinements can add specialized bounty categories and work workflows without coupling core knowledge runtime to money.
+
+## Lotus intelligence contribution receipts (proposed)
+
+See [Lotus intelligence network](lotus-intelligence-network.md) for bilateral or Lotus-scoped signed acknowledgments of useful knowledge, computation and verification, nontransferable reciprocal credit, deduplication, independent evaluation and revocation/dispute gates. Credit is not Doxa, capacity, reputation, a global token, money or automatic liability. Free/reciprocal sharing works without settlement. Any optional metered cost recovery or paid capacity must use explicitly authorized, capped agreements and the independent financial validation gates above; no automatic purchase when viewing or joining a Lotus.

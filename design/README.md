@@ -53,3 +53,7 @@ Working names (Doxa, Gardens, Resonance, Poetic Field, Kairos and Tendrils) are 
 - [Whirlwind exchange](whirlwind-exchange.md): the BitTorrent-inspired distribution and reciprocal development network; not a separate Torrent concept.
 - [Developing neural intelligence](developing-neural-intelligence.md): selective Engram AI reuse, teacher/student learning, micro-fragment research and poetic styles.
 - [Economy and bounties](economy-bounties.md): creator/friend payments, shared income, work contracts, optional attestations and settlement. Financial participation is independent from knowledge, Doxa and fellowship.
+
+## Persistent Lotus intelligence network
+
+- [Lotus — persistent distributed intelligence](lotus-intelligence-network.md): signed portable needs/rules/agreements, persistent service endpoints, purpose-qualified Wind, Axon bindings, Astro capacity and performance, mobility and swarm response streams, source identity, real-time Surface, participation index, model Explorer, reciprocal credit and device-first inference. Proposed additive architecture; no implemented or benchmarked claim.

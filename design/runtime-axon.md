@@ -104,3 +104,7 @@ then repeat without A, with an unmatched topic, with revoked access, and with
 a Tree clear. Check that raw prompt never appears in wire messages or logs
 and received references are not persisted. Full Android build and two-phone
 TLS tests are still required.
+
+## Forward design: Axons bound to a persistent Lotus
+
+[Lotus intelligence network](lotus-intelligence-network.md) extends the temporary request model with reusable purpose/rules/response agreements, eligible Axon bindings and scoped unmet intelligence demand. A node can bind to multiple dormant Lotuses without reserving compute; its Astro admits independent chunks and leases within owner policy. Preserve the current topic-confirmation, privacy and runtime retrieval controls. A Lotus binding does not by itself permit raw prompt, Experience, arbitrary execution, or private inference. The existing v1 path is unchanged until the new profile is qualified.
