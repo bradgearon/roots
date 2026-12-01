@@ -19,7 +19,11 @@ Check(aid!=bid,"Separate identities");
 byte[] publicArchive=new byte[2*1024*1024];new Random(42).NextBytes(publicArchive);
 using var tlsKey=ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var certificateRequest=new CertificateRequest("CN=Roots Axon test",tlsKey,HashAlgorithmName.SHA256);
-using var cert=certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(1));
+using var generated=certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(1));
+// Schannel may reject ephemeral CNG certificate keys. Match the existing
+// Windows DesktopMeshIdentity PFX import; do not weaken TLS or identity checks.
+using var cert=X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx),null,
+    OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet);
 var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
 try
 {
@@ -37,6 +41,7 @@ try
         Check((await channel.ReadPublicBytesAsync(publicArchive.Length,DesktopKnowledgeArchive.MaxWire,ct)).SequenceEqual(publicArchive),"Large archive through TLS without additional payload encryption");
         await channel.SendAsync(new JsonObject{["op"]="archive_ack"},ct);
     },ct);
+    try {
     using var client=new TcpClient();await client.ConnectAsync(IPAddress.Loopback,port,ct);
     using var tls=new SslStream(client.GetStream(),false,(_,presented,_,_)=>presented!=null&&presented.GetRawCertData().SequenceEqual(cert.RawData));
     await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions{
@@ -49,6 +54,7 @@ try
     await channel.SendPublicBytesAsync(publicArchive,DesktopKnowledgeArchive.MaxWire,ct);
     Check((await channel.ReadAsync(ct))["op"]?.GetValue<string>()=="archive_ack","TLS archive receipt");
     await server;
+    } catch { if(server.IsCompleted)await server; throw; }
 }
 finally{listener.Stop();}
 var graph=MeshGraphItem.Create("fragment","record.x.body","local:x:abc","en",1000,"Unlinked original");

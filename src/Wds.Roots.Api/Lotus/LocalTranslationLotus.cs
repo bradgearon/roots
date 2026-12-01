@@ -12,17 +12,19 @@ public sealed class LocalTranslationLotus : ITranslationService
     public const string Capability = "language.translate";
     readonly ITranslationService provider;
     readonly int capacity;
+    readonly AstroPerformanceIndex performance;
     readonly long[] latency = new long[10];
     static readonly int[] UpperMs = [1, 5, 10, 25, 50, 100, 250, 1000, 5000];
     int active;
     long completed, failed, cancelled, rejected, lastCompletedUnixMs;
 
-    public LocalTranslationLotus(ITranslationService provider, int capacity = 16)
+    public LocalTranslationLotus(ITranslationService provider, int capacity = 16, AstroPerformanceIndex? performance = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         if (capacity is < 4 or > 64) throw new ArgumentOutOfRangeException(nameof(capacity));
         this.provider = provider;
         this.capacity = capacity;
+        this.performance = performance ?? new();
     }
 
     // No queue, disk, discovery, new transport or global lock on the Surface path.
@@ -56,6 +58,7 @@ public sealed class LocalTranslationLotus : ITranslationService
             while (bucket < UpperMs.Length && ms > UpperMs[bucket]) bucket++;
             Interlocked.Increment(ref latency[bucket]);
             Interlocked.Exchange(ref lastCompletedUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            performance.Observe(result.BackendTiming, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             Interlocked.Increment(ref completed);
             return result;
         }
@@ -74,6 +77,7 @@ public sealed class LocalTranslationLotus : ITranslationService
 
     // Approximate concurrent snapshot, cumulative for this process only.
     // No prompt, translation, identity, input size, or token inference is retained.
+    public AstroPerformance Performance => performance.Snapshot;
     public LocalLotusStatus Status()
     {
         var buckets = new long[latency.Length];

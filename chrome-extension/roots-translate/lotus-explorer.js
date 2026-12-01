@@ -5,6 +5,58 @@
   const details = document.getElementById("lotusDetails");
   const message = document.getElementById("lotusStatus");
   if (!button || !details || !message) return;
+  const peers = document.getElementById("astroPeers");
+  async function treeRequest(path, token, body) {
+    const response = await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/astro" + path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: {"X-SixStars-Token":token,"Content-Type":"application/json"},
+      cache:"no-store",credentials:"omit",redirect:"error",
+      body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)
+    });
+    if (!response.ok) throw new Error("Peer unavailable or grant denied");
+    return await response.json();
+  }
+  async function showPeers(token) {
+    if (!peers) return;
+    peers.textContent="";
+    try {
+      const data=await treeRequest("",token);
+      for (const peer of data.items || []) {
+        if(typeof peer.pin!=="string" || !/^[a-f0-9]{64}$/i.test(peer.pin))continue;
+        const row=document.createElement("div");
+        row.className="screen-card";
+        const title=document.createElement("div");
+        title.textContent="Private Axon "+peer.pin.slice(0,12);
+        row.append(title);
+        const label=document.createElement("label"), checkbox=document.createElement("input");
+        checkbox.type="checkbox";checkbox.checked=peer.shareStatus===true;
+        label.append(checkbox," Share local Astro model and performance status (not compute)");
+        checkbox.addEventListener("change",async()=>{
+          checkbox.disabled=true;
+          try{await treeRequest("/grant",token,{pin:peer.pin,enabled:checkbox.checked});}
+          catch{checkbox.checked=!checkbox.checked;message.textContent="Unable to change Astro grant.";}
+          finally{checkbox.disabled=false;}
+        });
+        row.append(label,document.createElement("br"));
+        const probe=document.createElement("button");probe.type="button";probe.textContent="Refresh peer status";
+        probe.addEventListener("click",async()=>{
+          probe.disabled=true;
+          try{await treeRequest("/probe",token,{invitation:peer.pin});await showPeers(token);}
+          catch{message.textContent="Peer unavailable, unsupported, or status grant denied.";probe.disabled=false;}
+        });
+        row.append(probe);
+        const report=document.createElement("div"), r=peer.report;
+        if(r){
+          const fmt=n=>Number.isFinite(n)?n.toFixed(1):"unknown";
+          report.textContent="Peer-reported (signed) · "+r.model+" · slots "+(r.backendSlots??"unknown")+
+            " · prefill "+fmt(r.performance?.promptTokensPerSecond)+" tok/s · decode "+fmt(r.performance?.outputTokensPerSecond)+
+            " tok/s · exchange "+peer.exchangeMs+" ms · expires "+new Date(r.expiresUnixMs).toLocaleTimeString()+" · compute disabled";
+        }else report.textContent="No fresh peer report.";
+        row.append(report);peers.append(row);
+      }
+      if(!peers.children.length)peers.textContent="No private Axons bound.";
+    }catch{peers.textContent="Private Mesh unavailable.";}
+  }
   async function refresh() {
     if (location.href.split(/[?#]/)[0] !== chrome.runtime.getURL("tree.html")) return;
     button.disabled = true;
@@ -45,7 +97,26 @@
           line("Approximate p95 provider duration", i >= s.latencyUpperMs.length ? "> 5000 ms" : "≤ " + s.latencyUpperMs[i] + " ms (bucket)");
         }
       }
+      const astro=data.astro;
+      if(astro){
+        const p=astro.profile, perf=astro.performance, hw=astro.hardware;
+        const fmt=n=>Number.isFinite(n)?n.toFixed(1):"unknown";
+        line("Model profile",p.model+" · "+p.backend+" · "+p.runtime);
+        line("Reported backend slots",p.backendSlots??"unknown");
+        line("Prefill / decode",fmt(perf.promptTokensPerSecond)+" / "+fmt(perf.outputTokensPerSecond)+" tok/s");
+        line("Timing sample weight",perf.samples+" (bounded rolling aggregate)");
+        line("Timing last observed",perf.observedUnixMs?new Date(perf.observedUnixMs).toLocaleString():"not reported");
+        line("Retained exact-profile history",astro.retained?"Enabled":"Unavailable for unverified profile");
+        const fresh=hw&&Date.now()-hw.observedUnixMs>=-5000&&Date.now()-hw.observedUnixMs<30000;
+        if(fresh){
+          line("CPU logical processors",hw.logicalCpuCount);
+          line("Available physical RAM",Number.isFinite(hw.availableRamBytes)?fmt(hw.availableRamBytes/1073741824)+" GiB":"unknown");
+          for(const g of hw.gpus||[])line("GPU "+g.index,g.freeMiB+" / "+g.totalMiB+" MiB free · "+g.utilizationPercent+"% utilization");
+          if(!hw.gpus?.length)line("GPU memory / utilization","unknown");
+        }else line("Hardware sample","unavailable or stale");
+      }
       line("Remote compute / public listings", "Not enabled");
+      await showPeers(token);
     } catch (e) {
       message.textContent = "Local Lotus unavailable. Restart the updated desktop host and refresh.";
     } finally { button.disabled = false; }

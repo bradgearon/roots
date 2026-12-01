@@ -25,13 +25,16 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private CancellationTokenRegistration _stopRegistration;
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
+    private readonly AstroProfile _astroProfile;
+    private AstroLocalMonitor? _astro;
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
-    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
+    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null, AstroProfile? astroProfile = null)
     {
         _port = port;
         _lan = lan;
         _roots = roots;
+        _astroProfile=astroProfile??new("plamo-3-translate",null,"unknown","unknown",null,null,false);
         _translator = new PLaMoLocalTranslationService(llamaChatEndpoint);
     }
 
@@ -79,7 +82,9 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         });
 
         // Persistent local Lotus; keep the current v2 wire and PLaMo provider.
-        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator);
+        _astro=new AstroLocalMonitor(_astroProfile,Path.Combine(Path.GetDirectoryName(TokenPath())!,"Astro"));
+        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,performance:_astro.Index);
+        _roots?.AttachAstro(_astro);
         app.MapGet("/api/lotus/v1/local", (HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -87,7 +92,8 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 !System.Net.IPAddress.IsLoopback(context.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) ||
                 !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
                 return Results.Unauthorized();
-            return Results.Json(new { ok = true, lotus = translationLotus.Status(), remoteEnabled = false });
+            return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
+                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled }, remoteEnabled = false });
         });
         var surfaceSockets=new SurfaceSockets();
         app.MapGet("/api/surface/v1/text", (HttpContext context) =>
@@ -247,6 +253,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         }
         finally
         {
+            if(_astro!=null)await _astro.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();
             _stopping.Dispose();

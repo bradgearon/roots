@@ -54,8 +54,8 @@ jobs:
       - run: dotnet build src/Wds.Roots.Host -c Release
       - if: runner.os == 'Windows'
         run: dotnet build src/Wds.Roots.BleDiscovery -c Release
+      - run: dotnet run --project tests/Roots.LotusChecks -c Release
       - run: dotnet run --project tests/Roots.PublicAxonChecks -c Release
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release
       - run: dotnet run --project tests/Roots.IntelligenceChecks -c Release
-      - run: dotnet run --project tests/Roots.LotusChecks -c Release

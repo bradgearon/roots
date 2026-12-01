@@ -48,8 +48,10 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
             return null;
         }
     }
+    internal void AttachAstro(AstroLocalMonitor monitor)=>_mesh?.AttachAstro(monitor);
     DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
+    record AstroGrantRequest(string Pin,bool Enabled);
     record BindRequest(string Invitation);
     record UnbindRequest(string Pin);
     record PublicBlockRequest(string Pin,bool Blocked);
@@ -223,6 +225,15 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         });
         group.MapPost("/mesh/public-block",(PublicBlockRequest request)=>{
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
+        });
+        group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));
+        group.MapPost("/mesh/astro/grant",(AstroGrantRequest request)=>{
+            host!.Mesh().SetAstroGrant(request.Pin,request.Enabled);
+            return Results.Json(new {ok=true});
+        });
+        group.MapPost("/mesh/astro/probe",async (BindRequest request,HttpContext ctx)=>{
+            await host!.Mesh().ProbeAstroAsync(request.Invitation,ctx.RequestAborted);
+            return Results.Json(new {ok=true});
         });
         group.MapPost("/mesh/receive",()=>Results.Json(host!.Mesh().StartReceive()));
     }

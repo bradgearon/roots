@@ -14,7 +14,7 @@ namespace Wds.Roots.Host;
 
 /// <summary>Roots Mesh v1 on TCP 8233. No HTTP, plaintext, or model endpoint.
 /// Authenticated sessions exchange the same graph fragments as Android.</summary>
-internal sealed class DesktopMeshService : IAsyncDisposable
+internal sealed partial class DesktopMeshService : IAsyncDisposable
 {
     const int Port=8233, FrameLimit=256*1024, PageSize=256, BatchSize=32;
     static readonly JsonSerializerOptions WireOptions=new(JsonSerializerDefaults.Web){Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
@@ -72,6 +72,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         _peers=File.Exists(file)?JsonSerializer.Deserialize<List<MeshInvitation>>(_identity.ReadProtected(file))??[]:[];
         if(_peers.Count>8||_peers.Any(p=>!MeshGraphItem.IsHash(p.Pin)||!MeshGraphItem.IsHash(p.Token)))
             throw new InvalidDataException("Invalid saved Axon peers.");
+        LoadAstroGrants();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
         if(_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
@@ -147,6 +148,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=pin).ToList();
             SavePeers(updated);_peers=updated;
+            RemoveAstroGrant(pin);
         }
     }
     void SavePeers(List<MeshInvitation> peers)
@@ -261,7 +263,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                         !DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))return;
                     using(var work=Deadline(ct))
                     {
-                        var response=Respond(request);
+                        var response=S(request,"op")=="lotus.astro.status"?RespondAstro(request,member):Respond(request);
                         if(first&&enroll&&!response.ContainsKey("error"))response["member_token"]=grant;
                         if(first&&persistent&&!response.ContainsKey("error"))response["session"]=true;
                         await WriteAsync(tls,response,work.Token);
@@ -495,6 +497,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         await Task.WhenAll(_handlers.Values.ToArray());
         if(_receiveJob!=null)await _receiveJob;
         await _receive.WaitAsync();
-        _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();
+        await astroProbe.WaitAsync();
+        _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();astroProbe.Dispose();
     }
 }

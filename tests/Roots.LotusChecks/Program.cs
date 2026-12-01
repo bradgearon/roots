@@ -73,6 +73,28 @@ var stop = new LotusChunkLedger(1, now + 1000);
 var pending = stop.Claim(0, "a", now, now + 100)!;
 stop.Cancel();
 Check(stop.Accept(pending, "late"u8, now + 1) == null && stop.Claim(0, "b", now, now + 100) == null, "Cancellation fence.");
+using(var json=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":20,"prompt_ms":100,"predicted_n":10,"predicted_ms":200}}"""))
+{
+    var perf=new AstroPerformanceIndex();
+    perf.Observe(AstroTiming.Read(json.RootElement),now);
+    Check(perf.Snapshot.PromptTokensPerSecond==200&&perf.Snapshot.OutputTokensPerSecond==50,"Actual backend rate, not end-to-end rate.");
+    for(int i=0;i<1000;i++)perf.Observe(AstroTiming.Read(json.RootElement),now+i);
+    Check(perf.Snapshot.Samples==256&&perf.Snapshot.Valid,"Bounded rolling aggregate.");
+    using var invalid=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":"20","prompt_ms":0,"predicted_n":-1,"predicted_ms":100}}""");
+    Check(AstroTiming.Read(invalid.RootElement)==null,"Invalid timings must be absent.");
+    var response=new TranslationResponse {Translation="hello",BackendTiming=AstroTiming.Read(json.RootElement)};
+    Check(!System.Text.Json.JsonSerializer.Serialize(response).Contains("BackendTiming"),"No change to translation response wire.");
+    string sender=new('a',64),receiver=new('b',64),nonce=new('c',64);
+    var status=new AstroPeerStatus(1,sender,receiver,nonce,now+1000,now+2000,LocalTranslationLotus.Capability,
+        "model",null,4,perf.Snapshot,false);
+    var signed=AstroPeerReports.Sign(status,key);
+    Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,key,now+1001)!=null,"Signed Astro status.");
+    Check(AstroPeerReports.Verify(signed,sender,receiver,new string('d',64),key,now+1001)==null,"Wrong nonce.");
+    Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,other,now+1001)==null,"Wrong key.");
+    Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,key,now+2000)==null,"Expired report.");
+}
+var gpu=Wds.Roots.Host.AstroLocalMonitor.ParseNvidia("0, 24576, 15000, 7\n1, 8192, 9000, 10\n0, 24576, 1, 4\n2, 4096, 1024, 90\n");
+Check(gpu.Length==2&&gpu[0].FreeMiB==15000&&gpu[1].Index==2,"GPU inventory bounds and duplicate validation.");
 Console.WriteLine("Lotus local concurrency, signed records, movement cursor and chunk fencing checks passed.");
 
 sealed class ControlledTranslation : ITranslationService

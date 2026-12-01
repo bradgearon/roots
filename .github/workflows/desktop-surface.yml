@@ -60,6 +60,7 @@ jobs:
         run: dotnet run --project tests/Roots.SurfaceChecks -c Release
       - name: Validate extension JavaScript
         run: |
+          node --check chrome-extension/roots-translate/lotus-explorer.js
           node --check chrome-extension/roots-translate/tree.js
           node --check chrome-extension/roots-translate/background.js
           node --check chrome-extension/roots-translate/experience-dom.js
