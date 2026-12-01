@@ -4,7 +4,7 @@ using Wds.Roots.Api.Surface;
 
 // One reader resolves request promises. Serialize only the transmission of
 // frames, not the time between request and reply.
-internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToken stopping) : IAsyncDisposable
+internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToken stopping,Uri? endpoint=null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim connectGate=new(1,1);
     private Connection? current;
@@ -111,10 +111,11 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
             try{
                 using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 limit.CancelAfter(TimeSpan.FromSeconds(3));
+                if(endpoint!=null&&(endpoint.Scheme!="ws"||!endpoint.IsLoopback||endpoint.AbsolutePath!="/api/surface/v2/text"))throw new ArgumentException("Translation endpoint must be the local Surface route.");
                 string secret=await ReadToken(limit.Token);
                 socket.Options.Proxy=null;socket.Options.SetRequestHeader("X-SixStars-Token",secret);
                 socket.Options.CollectHttpResponseDetails=true;
-                await socket.ConnectAsync(new Uri("ws://127.0.0.1:8224/api/surface/v2/text"),limit.Token);
+                await socket.ConnectAsync(endpoint??new Uri("ws://127.0.0.1:8224/api/surface/v2/text"),limit.Token);
                 reconnectAfter=0;
                 Console.Error.WriteLine("Surface: translation socket v2 connected; correlated parallel requests enabled.");
                 return current=new Connection(socket,stopping);

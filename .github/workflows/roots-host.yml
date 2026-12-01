@@ -10,6 +10,8 @@ on:
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.TransportChecks/**'
+      - 'src/Wds.Roots.Experience/**'
       - 'protocol/**'
       - 'native/binary-contract/**'
       - 'config/runtime.json'
@@ -30,6 +32,8 @@ on:
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.TransportChecks/**'
+      - 'src/Wds.Roots.Experience/**'
       - 'protocol/**'
       - 'native/binary-contract/**'
       - 'config/runtime.json'
@@ -59,6 +63,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: dotnet build src/Wds.Roots.BleDiscovery -c Release
       - run: dotnet run --project tests/Roots.LotusChecks -c Release
+      - run: dotnet run --project tests/Roots.TransportChecks -c Release
       - run: dotnet run --project tests/Roots.PublicAxonChecks -c Release
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release

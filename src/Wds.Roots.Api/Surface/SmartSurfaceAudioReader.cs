@@ -34,6 +34,7 @@ public sealed class SmartSurfaceAudioReader
     public bool ReplacementReady {get{lock(gate)return ready;}}
     public int BufferedSpeechFrames {get{lock(gate)return (int)(speechEnd-speechAt);}}
     public int StartupFrames {get{lock(gate)return startup;}}
+    public ulong LastCompletedElement {get{lock(gate)return lastElement;}}
     public long Underflows {get;private set;}
     public void Begin(ulong value)
     {

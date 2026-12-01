@@ -13,6 +13,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly SurfaceCommandWriter native;
     private readonly string target;
     private readonly SurfaceTranslationSocket socket;
+    private readonly ILanguageDetectionService detector;
     private readonly Task classifier,delivery;
     private readonly Task[] workers;
     private record Classification(bool Original,string? Source,double Priority);
@@ -30,12 +31,13 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly Dictionary<string,(byte Kind,string Text)> cache=new(StringComparer.Ordinal);
     private readonly Queue<string> cacheOrder=new();
 
-    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct)
+    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct,Uri? endpoint=null,ILanguageDetectionService? detector=null)
     {
         if(!SurfaceWire.LanguageValid(target))throw new ArgumentException("Invalid target language.");
         this.native=native;this.target=target;
         stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        socket=new SurfaceTranslationSocket(tokenPath,stop.Token);
+        socket=new SurfaceTranslationSocket(tokenPath,stop.Token,endpoint);
+        this.detector=detector??FastTextLanguageDetectionService.Shared;
         classifier=Task.Run(ClassifyAsync);delivery=Task.Run(DeliveryAsync);
         workers=Enumerable.Range(0,ParallelTranslations).Select(_=>Task.Run(TranslateAsync)).ToArray();
     }
@@ -104,7 +106,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         bool warned=false;
         try{
             // Load the existing pinned model without waiting for a game crop.
-            try{await FastTextLanguageDetectionService.Shared.DetectAsync("Language detector initialization.",ct);}
+            try{await detector.DetectAsync("Language detector initialization.",ct);}
             catch(OperationCanceledException) when(ct.IsCancellationRequested){return;}
             catch(Exception){warned=true;Console.Error.WriteLine("Surface: language detector unavailable; using script and automatic source fallback");}
             while(!ct.IsCancellationRequested){
@@ -118,7 +120,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 try{
                     if(!text.Any(char.IsLetter))classification=new(true,null,2);
                     else{
-                        var detected=await FastTextLanguageDetectionService.Shared.DetectAsync(text,ct);
+                        var detected=await detector.DetectAsync(text,ct);
                         bool reliable=detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language)&&
                             (detected.Reliable||(text.Count(char.IsLetter)>=3&&detected.Confidence>=.85));
                         if((kana&&target=="ja")||(!kana&&reliable&&detected.Language==target))
