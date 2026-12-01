@@ -129,7 +129,42 @@ internal static class SpeechChecks
         CheckNeuralTurnsAsync().GetAwaiter().GetResult();
         CheckNeuralPromotionAsync().GetAwaiter().GetResult();
         CheckNeuralAlternationAsync().GetAwaiter().GetResult();
+        CheckInterpretationOutput();
         Console.WriteLine("Speech framing, PCM, capture scope, setup, buffering, output startup and local service boundary checks passed.");
+    }
+    // Drive the actual renderer callback without opening a physical device.
+    // Exact production conversion, packets, FIFO, startup/end and accounting.
+    private static void CheckInterpretationOutput(){
+        using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const ulong epoch=97;
+        using var output=new InterpretationOutput(epoch,stop,startDevice:false);
+        byte[] Mono(short sample){
+            byte[] bytes=new byte[480*2];
+            for(int i=0;i<480;i++)BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i*2),sample);
+            return bytes;
+        }
+        var resampler=new Pcm24ToStereo48();
+        byte[] pcm=resampler.Convert(Mono(1000));
+        output.Submit(new(SurfaceWire.Pcm,epoch,1,0,(uint)(pcm.Length/4),0,0,pcm),stop.Token);
+        byte[] buffer=new byte[960*4];
+        Check(output.Read(buffer,0,buffer.Length)==buffer.Length&&buffer.All(x=>x==0)&&output.DeliveredFrames==0,
+            "Underfilled phrase must not be consumed by real renderer callback.");
+        output.Submit(new(SurfaceWire.End,epoch,1,1,0,0,0,[]),stop.Token);
+        Array.Clear(buffer);output.Read(buffer,0,buffer.Length);
+        Check(BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(400*4))==1000&&
+            BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(400*4+2))==1000&&output.DeliveredFrames==960,
+            "Real callback drains exact resampled stereo speech.");
+        byte[] second=new Pcm24ToStereo48().Convert(Mono(-2000));
+        output.Submit(new(SurfaceWire.Pcm,epoch,2,0,(uint)(second.Length/4),0,0,second),stop.Token);
+        output.Submit(new(SurfaceWire.End,epoch,2,1,0,0,0,[]),stop.Token);
+        output.Read(buffer,0,buffer.Length);
+        Check(BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(400*4))==-2000&&
+            output.DeliveredFrames==1920&&output.SubmittedFrames==1920&&output.QueuedFrames==0,
+            "Next phrase arrives in order through the same callback.");
+        output.Read(buffer,0,buffer.Length);
+        Check(buffer.All(x=>x==0)&&output.DeliveredFrames==1920,"Idle callback produces silence, not stale PCM.");
+        try{output.Submit(new(SurfaceWire.Pcm,epoch-1,3,0,960,0,0,pcm),stop.Token);throw new Exception("Stale epoch accepted");}
+        catch(InvalidDataException){}
     }
     private static async Task CheckNeuralTurnsAsync(){
         var answer=new TaskCompletionSource<VoiceReading>(TaskCreationOptions.RunContinuationsAsynchronously);

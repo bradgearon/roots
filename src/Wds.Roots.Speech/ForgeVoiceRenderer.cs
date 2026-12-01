@@ -137,6 +137,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     private readonly CancellationTokenSource stop;
     private readonly ulong epoch;
     private readonly string backend;
+    private readonly bool startDevice;
     private int disabled,firstRead;
     private long submittedFrames,deliveredFrames;
     public WaveFormat WaveFormat {get;}=new(SurfaceWire.AudioRate,16,2);
@@ -148,8 +149,8 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
     public bool CallbackActive=>Volatile.Read(ref firstRead)!=0;
     public long SubmittedFrames=>Interlocked.Read(ref submittedFrames);
     public long DeliveredFrames=>Interlocked.Read(ref deliveredFrames);
-    public InterpretationOutput(ulong epoch,CancellationTokenSource stop){
-        this.epoch=epoch;this.stop=stop;
+    public InterpretationOutput(ulong epoch,CancellationTokenSource stop,bool startDevice=true){
+        this.epoch=epoch;this.stop=stop;this.startDevice=startDevice;
         backend=SpeechSetup.OutputBackend(Environment.GetEnvironmentVariable("ROOTS_SPEECH_OUTPUT"));
         reader.Begin(epoch);
         if(!reader.Accept(new(SurfaceWire.Reset,epoch,0,0,0,0,0,[]),Environment.TickCount64))
@@ -172,6 +173,7 @@ internal sealed class InterpretationOutput : IWaveProvider,IDisposable
         }
     }
     private void EnsureStarted(){
+        if(!startDevice)return; // internal self-test drives the actual output callback
         lock(deviceGate){
             if(Failure is { } error)throw error;
             if(Volatile.Read(ref disabled)!=0)throw new SpeechRuntimeException("Speech output disabled.");
