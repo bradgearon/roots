@@ -38,7 +38,7 @@ public static class AstroPeerReports
         }
         catch(Exception e) when(e is JsonException or FormatException or ArgumentException or CryptographicException){return null;}
     }
-    static bool Valid(AstroPeerStatus s,string sender,string recipient,string nonce,long now)=>
+    internal static bool Valid(AstroPeerStatus s,string sender,string recipient,string nonce,long now)=>
         s.Version==1 && Hash(sender)&&Hash(recipient)&&Hash(nonce) && s.Sender==sender &&
         s.Recipient==recipient&&s.Nonce==nonce && s.IssuedUnixMs>=0 &&
         s.IssuedUnixMs<=now+5000 && s.IssuedUnixMs>=now-30_000 && s.ExpiresUnixMs>now &&

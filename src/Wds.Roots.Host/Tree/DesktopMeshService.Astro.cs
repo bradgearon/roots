@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Wds.Roots.Api.Lotus;
+using Wds.Roots.Api.Binary;
 using Wds.Roots.Tree;
 
 namespace Wds.Roots.Host;
@@ -12,7 +13,7 @@ internal sealed partial class DesktopMeshService
 {
     AstroLocalMonitor? astro;
     HashSet<string> astroGrants = new(StringComparer.Ordinal);
-    readonly Dictionary<string,(AstroPeerStatus Report,long RttMs)> astroReports = new(StringComparer.Ordinal);
+    readonly Dictionary<string,(AstroPeerStatus Report,long RttMs,ReadOnlyMemory<byte> SignedBytes)> astroReports = new(StringComparer.Ordinal);
     readonly SemaphoreSlim astroProbe = new(1,1);
 
     string AstroGrantPath => Path.Combine(_directory,"astro-status-grants.protected");
@@ -71,8 +72,9 @@ internal sealed partial class DesktopMeshService
         }
     }
 
-    JsonObject RespondAstro(JsonObject request,string member)
+    JsonObject RespondAstro(JsonObject request,string member,out byte[]? binary)
     {
+        binary=null;
         // This function is called only after pinned TLS and existing member proof.
         // A successful knowledge exchange, public receipt, or enrollment token
         // alone does not confer status access. Both directions are independent.
@@ -89,9 +91,17 @@ internal sealed partial class DesktopMeshService
                 monitor.Index.Snapshot,false);
             using var key=_identity.Certificate.GetECDsaPrivateKey();
             if(key==null)return Error("astro_identity_unavailable");
-            var signed=AstroPeerReports.Sign(status,key);
             var response=Message("lotus.astro.status");
-            response["payload"]=signed.Payload;response["signature"]=signed.Signature;
+            if(B(request,"binary_status_v1"))
+            {
+                binary=AstroBinaryStatus.Encode(status,key);
+                response["binary_status_v1"]=true;
+            }
+            else
+            {
+                var signed=AstroPeerReports.Sign(status,key);
+                response["payload"]=signed.Payload;response["signature"]=signed.Signature;
+            }
             return response;
         }
     }
@@ -105,7 +115,7 @@ internal sealed partial class DesktopMeshService
         {
             var peer=Current(pin);
             var request=Message("lotus.astro.status");string nonce=DesktopMeshIdentity.Nonce();
-            request["nonce"]=nonce;
+            request["nonce"]=nonce;request["binary_status_v1"]=true;
             long start=Stopwatch.GetTimestamp();
             var connected=await ConnectAsync(peer,request,ct);
             using var session=connected.Item1;
@@ -116,13 +126,28 @@ internal sealed partial class DesktopMeshService
             using var key=cert.GetECDsaPublicKey();
             if(key==null||!DesktopMeshIdentity.Equal(pin,DesktopMeshIdentity.Fingerprint(cert)))
                 throw new IOException("Astro peer identity mismatch.");
-            var report=AstroPeerReports.Verify(new(S(reply,"payload"),S(reply,"signature")),pin,_identity.Pin,nonce,
-                key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())??throw new IOException("Invalid Astro status.");
+            AstroPeerStatus? report;
+            byte[]? signedBytes=null;
+            if(B(reply,"binary_status_v1"))
+            {
+                if(reply.ContainsKey("payload")||reply.ContainsKey("signature"))throw new IOException("Ambiguous Astro encoding.");
+                using var deadline=Deadline(ct);
+                signedBytes=await ReadBinaryAsync(session.Tls,AstroBinaryStatus.MaxSize,deadline.Token);
+                report=AstroBinaryStatus.Verify(signedBytes,pin,_identity.Pin,nonce,key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            }
+            else
+            {
+                report=AstroPeerReports.Verify(new(S(reply,"payload"),S(reply,"signature")),pin,_identity.Pin,nonce,
+                    key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            }
+            if(report==null)throw new IOException("Invalid Astro status.");
+            // Keep the verified canonical bytes in memory until expiry. Do not
+            // reconstruct or persist signed records merely to show a projection.
             ct.ThrowIfCancellationRequested();
             lock(_gate)
             {
                 if(!_peers.Any(p=>p.Pin==pin&&p.Host==peer.Host))throw new IOException("Axon binding changed.");
-                astroReports[pin]=(report,(long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                astroReports[pin]=(report,(long)Stopwatch.GetElapsedTime(start).TotalMilliseconds,signedBytes??Array.Empty<byte>());
             }
         }
         catch

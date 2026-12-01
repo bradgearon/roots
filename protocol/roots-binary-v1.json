@@ -1,0 +1,83 @@
+{
+  "status": "experimental; qualification before stable release",
+  "envelope": {
+    "magic": "RBIN",
+    "version": 1,
+    "byteOrder": "little",
+    "headerBytes": 20,
+    "maxFrameBytes": 16777216,
+    "fields": [
+      [
+        "magic",
+        0,
+        "bytes[4]"
+      ],
+      [
+        "envelopeVersion",
+        4,
+        "u16"
+      ],
+      [
+        "recordType",
+        6,
+        "u16"
+      ],
+      [
+        "schemaVersion",
+        8,
+        "u16"
+      ],
+      [
+        "flags",
+        10,
+        "u16"
+      ],
+      [
+        "bodyLength",
+        12,
+        "u32"
+      ],
+      [
+        "coreLength",
+        16,
+        "u32"
+      ]
+    ],
+    "flags": {
+      "0": "unsigned",
+      "1": "P-256 SHA-256 P1363 signature trailer 64 bytes"
+    },
+    "extension": {
+      "headerBytes": 8,
+      "fields": [
+        "tag:u16",
+        "flags:u16",
+        "length:u32"
+      ],
+      "rules": "ascending unique nonzero tags; flags=0 optional; unknown critical/flags rejected"
+    }
+  },
+  "identitySchemes": {
+    "1": "TLS certificate SHA256 (32 raw bytes)",
+    "2": "REP SPKI SHA256 (32 raw bytes)",
+    "3": "libp2p binary PeerId (1..128 bytes)",
+    "4": "opaque DID UTF-8 (5..512 bytes)",
+    "5": "Iroh public key (32 raw bytes)"
+  },
+  "recordTypes": {
+    "257": "Mesh dictionary snapshot",
+    "258": "Mesh peer set",
+    "513": "Astro private status",
+    "769": "Knowledge inventory page"
+  },
+  "reservedRanges": {
+    "0x0100-0x01ff": "Mesh identities, relationships, peer presence, movement and Axons",
+    "0x0200-0x02ff": "Astro capabilities, performance, resource leases",
+    "0x0300-0x03ff": "knowledge descriptors, inventories, manifests, archives and transfer state",
+    "0x0400-0x04ff": "Lotus manifests, participation, requests, chunks, receipts",
+    "0x0500-0x05ff": "capture, observation and payload references"
+  },
+  "capabilities": {
+    "1": "language.translate"
+  }
+}

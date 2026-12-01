@@ -9,6 +9,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Wds.Roots.Tree;
+using Wds.Roots.Api.Binary;
 
 namespace Wds.Roots.Host;
 
@@ -263,10 +264,14 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                         !DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))return;
                     using(var work=Deadline(ct))
                     {
-                        var response=S(request,"op")=="lotus.astro.status"?RespondAstro(request,member):Respond(request);
+                        byte[]? binary=null;
+                        string op=S(request,"op");
+                        var response=op=="lotus.astro.status"?RespondAstro(request,member,out binary):
+                            op=="inventory"&&B(request,"binary_inventory_v1")?RespondBinaryInventory(request,out binary):Respond(request);
                         if(first&&enroll&&!response.ContainsKey("error"))response["member_token"]=grant;
                         if(first&&persistent&&!response.ContainsKey("error"))response["session"]=true;
                         await WriteAsync(tls,response,work.Token);
+                        if(binary!=null)await WriteBinaryAsync(tls,binary,work.Token);
                         if(!persistent||response.ContainsKey("error"))return;
                     }
                     first=false;
@@ -382,7 +387,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     {
         lock(_gate)return _peers.FirstOrDefault(p=>p.Pin==pin)??throw new IOException("Axon binding removed.");
     }
-    async Task<JsonObject> ExchangeAsync(string pin,Dictionary<string,Session> sessions,JsonObject request,CancellationToken ct)
+    async Task<(JsonObject Header,KnowledgeInventory? Binary)> ExchangeAsync(string pin,Dictionary<string,Session> sessions,JsonObject request,CancellationToken ct)
     {
         request["graph"]=true;var peer=Current(pin);
         if(!_lan||!DesktopMeshNetwork.SameSubnet(IPAddress.Parse(peer.Host)))throw new IOException("Peer no longer on local subnet.");
@@ -393,13 +398,23 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                 using var deadline=Deadline(ct);
                 await WriteAsync(session.Tls,request,deadline.Token);
                 var reply=await ReadAsync(session.Tls,deadline.Token);Check(reply);
+                var payload=await ReadInventoryPayloadAsync(session,request,reply,deadline.Token);
                 if(Current(pin).Host!=peer.Host)throw new IOException("Axon binding changed.");
-                return reply;
+                return (reply,payload);
             }
             catch(Exception e) when(!ct.IsCancellationRequested&&(e is IOException or SocketException or OperationCanceledException or AuthenticationException))
             {sessions.Remove(pin);session.Dispose();}
         }
-        var connected=await ConnectAsync(Current(pin),request,ct);sessions[pin]=connected.Item1;return connected.Item2;
+        var connected=await ConnectAsync(Current(pin),request,ct);
+        try
+        {
+            using var deadline=Deadline(ct);
+            var payload=await ReadInventoryPayloadAsync(connected.Item1,request,connected.Item2,deadline.Token);
+            if(Current(pin).Host!=peer.Host)throw new IOException("Axon binding changed.");
+            sessions[pin]=connected.Item1;
+            return (connected.Item2,payload);
+        }
+        catch{connected.Item1.Dispose();throw;}
     }
     public async Task<MeshReceiveResult> ReceiveAsync(CancellationToken cancellationToken)
     {
@@ -424,26 +439,48 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                     do
                     {
                         ct.ThrowIfCancellationRequested();
-                        var request=Message("inventory");request["after"]=after;
-                        var reply=await ExchangeAsync(pin,sessions,request,ct);
-                        if(!B(reply,"graph")||reply["items"] is not JsonArray rows||rows.Count>PageSize||N(reply,"total")<rows.Count)
-                            throw new InvalidDataException("Invalid inventory.");
+                        var request=Message("inventory");request["after"]=after;request["binary_inventory_v1"]=true;
+                        var (reply,payload)=await ExchangeAsync(pin,sessions,request,ct);
+                        if(!B(reply,"graph"))throw new InvalidDataException("Invalid inventory.");
                         string last=after;
-                        foreach(var row in rows.OfType<JsonObject>())
+                        void Offer(string id,string topic,int requested)
                         {
-                            string id=S(row,"id"),topic=S(row,"topic"),language=S(row,"language");
-                            if(!MeshGraphItem.IsHash(id)||string.CompareOrdinal(id,last)<=0||topic.Length is <1 or >120||
-                                !System.Text.RegularExpressions.Regex.IsMatch(language,"^[a-z]{2,3}$"))throw new InvalidDataException("Invalid inventory.");
-                            last=id;
-                            if(known.Contains(id))continue;
                             if(!offers.TryGetValue(id,out var sources))offers[id]=sources=[];
                             if(!sources.Contains(pin))sources.Add(pin);
-                            demand[id]=Math.Max(demand.GetValueOrDefault(id),Math.Clamp(N(row,"demand"),0,1000));
+                            demand[id]=Math.Max(demand.GetValueOrDefault(id),Math.Clamp(requested,0,1000));
                             topics[id]=topic;
                         }
-                        string next=S(reply,"next");
-                        if(next!=""&&(next!=last||next==after))throw new InvalidDataException("Invalid inventory cursor.");
-                        after=next;
+                        if(payload!=null)
+                        {
+                            var page=payload;
+                            for(int i=0;i<page.Count;i++)
+                            {
+                                string id=Convert.ToHexString(page.Id(i)).ToLowerInvariant();
+                                if(string.CompareOrdinal(id,last)<=0)throw new InvalidDataException("Invalid binary cursor.");
+                                last=id;
+                                if(!known.Contains(id))Offer(id,page.Topic(i),page.Demand(i));
+                            }
+                            after=page.More?last:"";
+                        }
+                        else
+                        {
+                            // Old Android/desktop peers can ignore the offered format.
+                            if(reply["items"] is not JsonArray rows||rows.Count>PageSize||N(reply,"total")<rows.Count)
+                                throw new InvalidDataException("Invalid inventory.");
+                            foreach(var node in rows)
+                            {
+                                if(node is not JsonObject row)throw new InvalidDataException("Invalid inventory row.");
+                                string id=S(row,"id"),topic=S(row,"topic"),language=S(row,"language");
+                                if(!MeshGraphItem.IsHash(id)||string.CompareOrdinal(id,last)<=0||topic.Length is <1 or >120||
+                                    !System.Text.RegularExpressions.Regex.IsMatch(language,"^[a-z]{2,3}$"))
+                                    throw new InvalidDataException("Invalid inventory.");
+                                last=id;
+                                if(!known.Contains(id))Offer(id,topic,N(row,"demand"));
+                            }
+                            string next=S(reply,"next");
+                            if(next!=""&&(next!=last||next==after))throw new InvalidDataException("Invalid inventory cursor.");
+                            after=next;
+                        }
                     }while(after!="");
                     peers++;
                 }
@@ -465,7 +502,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                     {
                         var batch=ordered.Where(x=>pending.Contains(x)&&offers[x].Contains(pin)).Take(BatchSize).ToArray();
                         var request=Message("want_batch");request["ids"]=new JsonArray(batch.Select(x=>(JsonNode?)JsonValue.Create(x)).ToArray());
-                        var reply=await ExchangeAsync(pin,sessions,request,ct);
+                        var (reply,_)=await ExchangeAsync(pin,sessions,request,ct);
                         int processed=N(reply,"processed");
                         if(processed<1||processed>batch.Length||reply["items"] is not JsonArray rows||rows.Count>processed)
                             throw new InvalidDataException("Invalid batch.");

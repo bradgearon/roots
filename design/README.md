@@ -61,3 +61,7 @@ Working names (Doxa, Gardens, Resonance, Poetic Field, Kairos and Tendrils) are 
 - [Local Lotus runtime increment](lotus-runtime-increment.md): implementation scope, checks, and remaining gates.
 
 - [Astro performance and private Mesh status](astro-performance-increment.md): measured timings, hardware observations, retained local profile and scoped peer reports.
+
+## Binary-first data architecture
+
+- [Roots binary record profile](binary-records.md): shared versioned envelope, typed Mesh references, peer dictionaries, Astro reports, packed inventory, compatibility, retention and migration gates.

@@ -10,6 +10,8 @@ on:
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'protocol/**'
+      - 'native/binary-contract/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -28,6 +30,8 @@ on:
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'protocol/**'
+      - 'native/binary-contract/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -59,3 +63,15 @@ jobs:
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release
       - run: dotnet run --project tests/Roots.IntelligenceChecks -c Release
+  binary-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/binary-contract -B build/binary-contract -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/binary-contract --config Release
+      - run: ctest --test-dir build/binary-contract -C Release --output-on-failure
