@@ -6,16 +6,18 @@
   const message = document.getElementById("lotusStatus");
   if (!button || !details || !message) return;
   const peers = document.getElementById("astroPeers");
-  async function treeRequest(path, token, body) {
-    const response = await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/astro" + path, {
-      method: body === undefined ? "GET" : "POST",
-      headers: {"X-SixStars-Token":token,"Content-Type":"application/json"},
-      cache:"no-store",credentials:"omit",redirect:"error",
-      body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)
-    });
-    if (!response.ok) throw new Error("Peer unavailable or grant denied");
-    return await response.json();
+  async function routed(path,body,signal){
+    if(signal?.aborted)throw new Error("cancelled");
+    const requestId=crypto.randomUUID();
+    const cancel=()=>{void chrome.runtime.sendMessage({type:"rootsTreeCommand",operation:"lotusCancel",requestId}).catch(()=>{});};
+    signal?.addEventListener("abort",cancel,{once:true});
+    try{
+      const result=await chrome.runtime.sendMessage({type:"rootsTreeCommand",operation:"lotusRequest",path,body,requestId});
+      if(signal?.aborted||!result?.ok)throw new Error(result?.error||"Host unavailable");
+      return result;
+    }finally{signal?.removeEventListener("abort",cancel);}
   }
+  async function treeRequest(path,token,body){return routed("/mesh/astro"+path,body);}
   async function showPeers(token) {
     if (!peers) return;
     peers.textContent="";
@@ -59,15 +61,7 @@
   }
   const byId=id=>document.getElementById(id);
   let computeToken, computePolicy, computeAbort;
-  async function computeRequest(path,body,signal){
-    const response=await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/"+path,{
-      method:body===undefined?"GET":"POST",headers:{"X-SixStars-Token":computeToken,"Content-Type":"application/json"},
-      cache:"no-store",credentials:"omit",redirect:"error",
-      body:body===undefined?undefined:JSON.stringify(body),signal:signal||AbortSignal.timeout(5000)
-    });
-    if(!response.ok)throw new Error("Request unavailable ("+response.status+")");
-    return await response.json();
-  }
+  async function computeRequest(path,body,signal){return routed("/mesh/"+path,body,signal);}
   async function showCompute(token){
     computeToken=token;
     try{
@@ -199,19 +193,14 @@
     message.textContent = "Reading local Lotus…";
     try {
       const {token} = await chrome.storage.local.get(["token"]);
-      if (typeof token !== "string" || !/^[0-9a-f]{64}$/i.test(token)) {
+      if (typeof token !== "string" || !/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/i.test(token)) {
         message.textContent = "Configure the desktop key in Roots first.";
         return;
       }
-      const response = await fetch("http://127.0.0.1:8224/api/lotus/v1/local", {
-        headers: {"X-SixStars-Token": token}, cache: "no-store", credentials: "omit",
-        redirect: "error", signal: AbortSignal.timeout(5000)
-      });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      const data = await response.json();
+      const data=await routed("/lotus/local");
       const s = data.lotus;
       if (!s || s.scope !== "local") throw new Error("Unexpected Lotus status");
-      message.textContent = "Local Surface translation · runtime observations since host start";
+      message.textContent = "Selected Roots host · runtime observations since host start";
       const line = (label, value) => {
         const row = document.createElement("div");
         row.textContent = label + ": " + value;
@@ -260,11 +249,8 @@
       await showPeers(token);
       await showCompute(token);
       try {
-        const directory=await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/public-footprints",{
-          headers:{"X-SixStars-Token":token},cache:"no-store",credentials:"omit",redirect:"error",signal:AbortSignal.timeout(5000)
-        });
-        if(directory.ok){
-          const publicDirectory=await directory.json();
+        const publicDirectory=await routed("/mesh/public-footprints");
+        {
           const cards=publicDirectory.items||[];byId("directoryRelay").checked=publicDirectory.relayEnabled===true;
           line("Fresh signed public Axon samples",cards.length);
           for(const card of cards)line((card.relayed?"Relayed public ":"Direct public ")+card.owner.slice(0,12),card.links.map(id=>id.slice(0,12)).join(", ")||"No links in sample");

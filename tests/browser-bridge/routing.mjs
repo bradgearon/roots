@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { webcrypto, createHmac } from "node:crypto";
 import vm from "node:vm";
 const key="a".repeat(64),pin="b".repeat(64),tls="c".repeat(64);
-const state={token:key},connections=[],locals=[];
+const state={token:key},connections=[],locals=[],sent=[];
 let localEnabled=false,lanEnabled=true,fetchUrl="";
 const event=()=>({addListener(fn){this.listener=fn;}});
 class WS {
@@ -26,9 +26,9 @@ class WT {
     const readable=new ReadableStream({start(c){controller=c;}});
     this.controller=controller;
     const writable=new WritableStream({write(frame){
-      const message=JSON.parse(new TextDecoder().decode(frame.subarray(4)));
+      const message=JSON.parse(new TextDecoder().decode(frame.subarray(4)));sent.push(message);
       const reply=message.type==="auth"?{type:"auth",ok:true,pin,host:"DESKTOP",treeAvailable:true}:
-        message.type==="tree"?{type:"treeResult",id:message.id,httpOk:true,result:{ok:true,count:42}}:null;
+        message.type==="tree"&&message.path!=="/mesh/lotus/translate"?{type:"treeResult",id:message.id,httpOk:true,result:{ok:true,count:42}}:null;
       if(!reply)return;
       const data=new TextEncoder().encode(JSON.stringify(reply)),bytes=new Uint8Array(data.length+4);
       new DataView(bytes.buffer).setUint32(0,data.length,true);bytes.set(data,4);
@@ -41,7 +41,7 @@ class WT {
 const chrome={
   storage:{local:{setAccessLevel:async()=>{},get:async keys=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,state[k]])),set:async values=>Object.assign(state,values)},onChanged:event()},
   tabs:{onActivated:event()},windows:{onFocusChanged:event()},permissions:{onRemoved:event()},
-  runtime:{onMessage:event()}
+  runtime:{id:"test-extension",getURL:path=>"chrome-extension://test-extension/"+path,onMessage:event()}
 };
 const context=vm.createContext({chrome,WebSocket:WS,WebTransport:WT,crypto:webcrypto,TextEncoder,TextDecoder,
   ReadableStream,WritableStream,atob,console,queueMicrotask,setTimeout,clearTimeout,setInterval,clearInterval,AbortController,AbortSignal,DOMException,
@@ -66,6 +66,23 @@ try {
   assert.equal(state.hostBinding.pin,pin);
   assert.equal(connections[0].options.serverCertificateHashes[0].value.length,32);
   assert.equal((await run('treeCall("/status")')).count,42);
+  const sender={id:"test-extension",url:"chrome-extension://test-extension/tree.html"};
+  context.sender=sender;
+  const id="12345678-1234-1234-1234-123456789abc";
+  const request={operation:"lotusRequest",requestId:id,path:"/lotus/local"};
+  context.lotusRequest=request;
+  assert.equal((await run("lotusCommand(lotusRequest,sender)")).count,42);
+  assert.ok(sent.some(m=>m.type==="tree"&&m.path==="/lotus/local"));
+  context.lotusRequest={...request,path:"/not-authorized"};
+  assert.equal((await run("lotusCommand(lotusRequest,sender)")).ok,false);
+  context.lotusRequest={...request,path:"/mesh/lotus/translate",body:{texts:["test"]}};
+  const pending=run("lotusCommand(lotusRequest,sender)");
+  while(!sent.some(m=>m.type==="tree"&&m.path==="/mesh/lotus/translate"))await new Promise(r=>setTimeout(r,1));
+  context.cancelRequest={operation:"lotusCancel",requestId:id};
+  assert.equal((await run("lotusCommand(cancelRequest,sender)")).cancelled,true);
+  assert.equal((await pending).error,"cancelled");
+  await new Promise(r=>setTimeout(r,1));
+  assert.ok(sent.some(m=>m.type==="treeCancel"),"Remote cancel routed to same authenticated stream.");
   run("resetRoute()");localEnabled=true;
   await run("getSocket('"+key+"')");
   assert.equal(connections.length,2);assert.equal(locals.length,1);
@@ -75,5 +92,8 @@ try {
   run("resetRoute()");delete state.hostBinding;
   assert.equal((await run("getSocket('"+key+"')")).browserLan,undefined);
   assert.equal(locals.length,2);
+  run("resetRoute()");delete state.hostBinding;state.token=key+":"+pin;
+  await assert.rejects(run("getSocket(\'"+state.token+"\')"),/roots_host_not_found/);
+  assert.equal(locals.length,2,"Explicit host pin never silently routes to localhost.");
   console.log("Browser-only LAN routing checks passed.");
 } finally {run("resetRoute()");}

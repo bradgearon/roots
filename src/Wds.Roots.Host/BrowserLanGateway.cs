@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Quic;
 using System.Net.WebSockets;
@@ -212,6 +213,7 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         await Write(output,gate,new{type="auth",ok=true,transport="lan-webtransport",host=Environment.MachineName,pin=_stablePin,treeAvailable=_tree},authCt);
         using var slots=new SemaphoreSlim(8);
         var treeTasks=new List<Task>();
+        var treeRequests=new ConcurrentDictionary<string,CancellationTokenSource>(StringComparer.Ordinal);
         async Task FromBrowser()
         {
             while(!life.IsCancellationRequested)
@@ -222,13 +224,24 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
                 if(type=="tree")
                 {
                     treeTasks.RemoveAll(t=>t.IsCompleted);
+                    string id=Str(frame,"id")??"";
+                    if(id.Length is 0 or >80||treeRequests.ContainsKey(id))throw new InvalidDataException("duplicate_tree_id");
                     if(!slots.Wait(0))
-                    {await Write(output,gate,new{type="treeResult",id=Str(frame,"id"),result=new{ok=false,error="tree_busy"}},life.Token);continue;}
+                    {await Write(output,gate,new{type="treeResult",id,result=new{ok=false,error="tree_busy"}},life.Token);continue;}
+                    var requestStop=CancellationTokenSource.CreateLinkedTokenSource(life.Token);
+                    if(!treeRequests.TryAdd(id,requestStop)){requestStop.Dispose();slots.Release();throw new InvalidDataException("duplicate_tree_id");}
                     var clone=frame.Clone();
                     treeTasks.Add(Task.Run(async()=>{
-                        try{await Tree(output,gate,clone,life.Token);}
-                        finally{slots.Release();}
+                        try{await Tree(output,gate,clone,requestStop.Token);}
+                        catch(OperationCanceledException) when(requestStop.IsCancellationRequested){}
+                        finally{treeRequests.TryRemove(id,out _);requestStop.Dispose();slots.Release();}
                     }));
+                }
+                else if(type=="treeCancel")
+                {
+                    string id=Str(frame,"id")??"";
+                    if(treeRequests.TryGetValue(id,out var requestStop))
+                        try{requestStop.Cancel();}catch(ObjectDisposedException){}
                 }
                 else if(type is "translate" or "detect" or "cancel" or "ping")
                 {

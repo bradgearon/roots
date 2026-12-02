@@ -94,7 +94,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         var standard=translationLotus.Standard;
         var computeRuntime=new AstroComputeRuntime(translationLotus,_astro,_stopping.Token);
         _roots?.AttachAstro(_astro,computeRuntime);
-        app.MapGet("/api/lotus/v1/local", (HttpContext context) =>
+        IResult LotusStatus(HttpContext context)
         {
             context.Response.Headers.CacheControl = "no-store";
             if (context.Connection.LocalPort != _port + 1 ||
@@ -103,7 +103,11 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 return Results.Unauthorized();
             return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
                 performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = computeRuntime.Capacity().Policy.Enabled });
-        });
+        }
+        app.MapGet("/api/lotus/v1/local",LotusStatus);
+        // Same loopback/token guard. The authenticated browser bridge can
+        // route this alias alongside existing Tree commands.
+        app.MapGet("/api/tree/v1/lotus/local",LotusStatus);
         var liveTranslation=_roots?.LiveTranslation(computeRuntime)??translationLotus;
         SurfaceRoutes.Map(app,secret,liveTranslation,liveTranslation,FastTextLanguageDetectionService.Shared);
 

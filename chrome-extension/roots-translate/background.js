@@ -157,9 +157,8 @@ class BrowserRootsSocket {
         if(message?.type==="treeResult"){
           const pending=this.treeCalls.get(message.id);
           if(pending){
-            this.treeCalls.delete(message.id);clearTimeout(pending.timer);
             const result=message.result||{};
-            pending.resolve({...result,ok:message.httpOk!==false&&result.ok!==false,
+            pending.finish({...result,ok:message.httpOk!==false&&result.ok!==false,
               error:result.error||(message.httpOk===false?"tree_request_failed":undefined)});
           }
         }else{
@@ -186,7 +185,7 @@ class BrowserRootsSocket {
     if(this.readyState===WebSocket.CLOSED)return;
     this.readyState=WebSocket.CLOSED;this.abort.abort();
     for(const pending of this.treeCalls.values()){
-      clearTimeout(pending.timer);pending.resolve({ok:false,error:"tree_service_unavailable"});
+      pending.finish({ok:false,error:"tree_service_unavailable"});
     }
     this.treeCalls.clear();this.onclose?.();
   }
@@ -196,15 +195,28 @@ class BrowserRootsSocket {
     this.reader?.cancel().catch(()=>{});
     this.writer?.abort().catch(()=>{});
   }
-  callTree(path,method,body,timeout){
+  callTree(path,method,body,timeout,signal){
+    if(signal?.aborted)return Promise.resolve({ok:false,error:"cancelled"});
     if(this.readyState!==WebSocket.OPEN)return Promise.resolve({ok:false,error:"tree_service_unavailable"});
     return new Promise(resolve=>{
-      const id="tree-"+(++this.sequence),timer=setTimeout(()=>{
-        this.treeCalls.delete(id);resolve({ok:false,error:"tree_query_timeout"});
+      const id="tree-"+(++this.sequence);
+      const finish=result=>{
+        if(!this.treeCalls.delete(id))return;
+        clearTimeout(timer);signal?.removeEventListener("abort",cancel);resolve(result);
+      };
+      const cancel=()=>{
+        if(!this.treeCalls.has(id))return;
+        try{this.send(JSON.stringify({type:"treeCancel",id}));}catch{}
+        finish({ok:false,error:"cancelled"});
+      };
+      const timer=setTimeout(()=>{
+        try{this.send(JSON.stringify({type:"treeCancel",id}));}catch{}
+        finish({ok:false,error:"tree_query_timeout"});
       },timeout+500);
-      this.treeCalls.set(id,{resolve,timer});
+      this.treeCalls.set(id,{finish});
+      signal?.addEventListener("abort",cancel,{once:true});
       try{this.send(JSON.stringify({type:"tree",id,path,method,body,timeout}));}
-      catch{clearTimeout(timer);this.treeCalls.delete(id);resolve({ok:false,error:"tree_service_unavailable"});}
+      catch{finish({ok:false,error:"tree_service_unavailable"});}
     });
   }
 }
@@ -229,7 +241,7 @@ async function getSocket(key,force=false) {
   const promise=(async()=>{
     const bound=await bindingFor(key);
     current();
-    if(!bound) {
+    if(!bound&&!parts.pin) {
       try {const ws=await openSocket(parts.token);current();return ws;}
       catch {current();}
     }
@@ -434,22 +446,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // The browser worker owns the existing local token. Capturing DOM data
 // must never grant a page access to Tree queries, peer credentials or controls.
 const TREE_BASE = "http://127.0.0.1:8224/api/tree/v1";
-async function treeCall(path, method="GET", body, timeout=10000) {
+async function treeCall(path, method="GET", body, timeout=10000, cancellation) {
   const settings=await chrome.storage.local.get(["token"]);
   if(!validToken(settings.token))return {ok:false,error:"configure_token"};
   try{
     let ws;
     try{ws=await getSocket(settings.token);}
-    catch(e){if(await bindingFor(settings.token))return {ok:false,error:e.message};}
-    if(ws?.browserLan)return ws.callTree(path,method,body,timeout);
-    const signal=AbortSignal.timeout(timeout);
+    catch(e){if(keyParts(settings.token).pin||await bindingFor(settings.token))return {ok:false,error:e.message};}
+    if(cancellation?.aborted)return {ok:false,error:"cancelled"};
+    if(ws?.browserLan)return ws.callTree(path,method,body,timeout,cancellation);
+    const limit=AbortSignal.timeout(timeout);
+    const signal=cancellation?AbortSignal.any([limit,cancellation]):limit;
     const response=await fetch(TREE_BASE+path,{
       method,headers:{"Content-Type":"application/json","X-SixStars-Token":keyParts(settings.token).token},
-      body:body===undefined?undefined:JSON.stringify(body),signal
+      body:body===undefined?undefined:JSON.stringify(body),signal,cache:"no-store",credentials:"omit",redirect:"error"
     });
     const result=await response.json().catch(()=>({}));
     return {...result,ok:response.ok&&result.ok!==false,error:response.ok?result.error:(result.error||"HTTP "+response.status)};
-  }catch(e){return {ok:false,error:e?.name==="TimeoutError"?"tree_query_timeout":"tree_service_unavailable"};}
+  }catch(e){return {ok:false,error:cancellation?.aborted?"cancelled":e?.name==="TimeoutError"?"tree_query_timeout":"tree_service_unavailable"};}
 }
 function allowedTreePage(sender) {
   return sender.id===chrome.runtime.id&&
@@ -558,6 +572,31 @@ chrome.permissions.onRemoved.addListener(()=>{
   void (async()=>{if(!await chrome.permissions.contains({origins:experienceDomOrigins}))await configureExperienceDom(false);})().catch(()=>{});
 });
 
+// Explicit allowlist; only the trusted extension Tree page can use
+// these controls. No arbitrary proxy path from content scripts.
+const lotusRoutes=new Map([
+  ["GET /lotus/local",5000],["GET /mesh/astro",5000],
+  ["POST /mesh/astro/grant",5000],["POST /mesh/astro/probe",20000],
+  ["GET /mesh/compute",5000],["POST /mesh/compute/grant",5000],
+  ["POST /mesh/compute/policy",5000],["POST /mesh/compute/offers",12000],
+  ["GET /mesh/presence",5000],["GET /mesh/lotus/live",5000],
+  ["POST /mesh/lotus/live",5000],["POST /mesh/lotus/translate",65000],
+  ["GET /mesh/public-footprints",5000],["POST /mesh/public-footprints/relay",5000]
+]);
+const lotusRequests=new Map();
+async function lotusCommand(request,sender){
+  if(sender.url!==chrome.runtime.getURL("tree.html")||typeof request.requestId!=="string"||
+    !/^[a-f0-9-]{36}$/i.test(request.requestId))return {ok:false,error:"invalid_lotus_request"};
+  const id=requestKey(sender,request.requestId);
+  if(request.operation==="lotusCancel"){
+    const active=lotusRequests.get(id);active?.abort();return {ok:true,cancelled:!!active};
+  }
+  const method=request.body===undefined?"GET":"POST",timeout=lotusRoutes.get(method+" "+request.path);
+  if(!timeout||lotusRequests.size>=16||lotusRequests.has(id))return {ok:false,error:"invalid_lotus_request"};
+  const controller=new AbortController();lotusRequests.set(id,controller);
+  try{return await treeCall(request.path,method,request.body,timeout,controller.signal);}
+  finally{lotusRequests.delete(id);}
+}
 async function treeCommand(request){
   switch(request.operation){
     case "experienceCaptureStatus":return treeCall("/experience/capture","GET",undefined,2500);
@@ -649,7 +688,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
   if(request?.type==="rootsTreeCommand"){
     if(!allowedTreePage(sender)){sendResponse({ok:false,error:"untrusted_sender"});return false;}
-    treeCommand(request).then(sendResponse,()=>sendResponse({ok:false,error:"tree_service_unavailable"}));
+    const work=request.operation==="lotusRequest"||request.operation==="lotusCancel"?lotusCommand(request,sender):treeCommand(request);
+    work.then(sendResponse,()=>sendResponse({ok:false,error:"tree_service_unavailable"}));
     return true;
   }
 
