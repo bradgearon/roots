@@ -29,6 +29,7 @@ jobs:
           git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git /tmp/roots-llama
           pwsh -NoProfile -File scripts/Apply-PoeticQuest.ps1 -Source /tmp/roots-llama
           pwsh -NoProfile -File scripts/Apply-PoeticKvPages.ps1 -Source /tmp/roots-llama
+          pwsh -NoProfile -File scripts/Apply-PoeticGpuPages.ps1 -Source /tmp/roots-llama
           cmake -S /tmp/roots-llama -B /tmp/roots-llama-build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
           cmake --build /tmp/roots-llama-build --target llama-server --parallel 2
       - name: Actual native demand-paged continuation (tiny GGUF)
@@ -36,3 +37,38 @@ jobs:
           curl --fail --location --retry 3 'https://huggingface.co/ggml-org/models-moved/resolve/96f460f/tinyllamas/stories260K.gguf' -o /tmp/roots-stories.gguf
           echo '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  /tmp/roots-stories.gguf' | sha256sum -c -
           bash tests/native/poetic-value-pages-smoke.sh /tmp/roots-llama-build/bin/llama-server /tmp/roots-stories.gguf
+  cuda-native:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    timeout-minutes: 60
+    steps:
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git cmake ninja-build g++ curl ca-certificates jq wget
+          wget -q https://packages.microsoft.com/config/ubuntu/22.04/packages-microsoft-prod.deb -O /tmp/ms.deb
+          dpkg -i /tmp/ms.deb
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y powershell
+      - uses: actions/checkout@v4
+      - name: Compile pinned actual CUDA operator and native server
+        shell: bash
+        run: |
+          git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git /tmp/roots-llama
+          pwsh -NoProfile -File scripts/Apply-PoeticQuest.ps1 -Source /tmp/roots-llama
+          pwsh -NoProfile -File scripts/Apply-PoeticKvPages.ps1 -Source /tmp/roots-llama
+          pwsh -NoProfile -File scripts/Apply-PoeticGpuPages.ps1 -Source /tmp/roots-llama
+          cmake -S /tmp/roots-llama -B /tmp/roots-cuda-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
+          cmake --build /tmp/roots-cuda-build --target llama-server --parallel 2
+      - name: Qualify GPU execution when an actual CUDA device is available
+        shell: bash
+        run: |
+          if ! nvidia-smi >/dev/null 2>&1; then
+            echo 'CUDA compilation completed; no physical GPU on hosted runner. Runtime qualification not performed.'
+            exit 0
+          fi
+          curl --fail --location --retry 3 'https://huggingface.co/ggml-org/models-moved/resolve/96f460f/tinyllamas/stories260K.gguf' -o /tmp/roots-stories.gguf
+          echo '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  /tmp/roots-stories.gguf' | sha256sum -c -
+          bash tests/native/poetic-value-pages-smoke.sh /tmp/roots-cuda-build/bin/llama-server /tmp/roots-stories.gguf --gpu
