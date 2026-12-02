@@ -1,5 +1,7 @@
 # Poetic Lotus — query-aware context and native shared cognitive checkpoints
 
+**New optional v3 mode:** see [native demand-paged value cache](poetic-lotus-value-pages.md). It separates resident keys from independently addressable, query-faulted V pages. The opaque exact mode described below remains available. Both hosts must run the current branch.
+
 Status: experimental implementation, not a measured two-device result. The
 runtime uses the existing pinned llama.cpp b11960 native C++ slot
 save/restore API through a dedicated host-owned local process. C# orchestrates
