@@ -15,7 +15,7 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
             !Path.IsPathFullyQualified(EnginePath)||!Path.IsPathFullyQualified(ModelPath)||
             !string.Equals(Path.GetFileName(EnginePath),OperatingSystem.IsWindows()?"llama-server.exe":"llama-server",StringComparison.OrdinalIgnoreCase)||
             !string.Equals(Path.GetExtension(ModelPath),".gguf",StringComparison.OrdinalIgnoreCase)||
-            GpuLayers is not (0 or 99)||(QuestPages!=0&&QuestPages is <2 or >256)||!File.Exists(EnginePath)||!File.Exists(ModelPath))
+            GpuLayers is not (0 or 99)||(QuestPages!=0&&(QuestPages is <2 or >256))||!File.Exists(EnginePath)||!File.Exists(ModelPath))
             throw new ArgumentException("Select a trusted local llama-server and GGUF, and CPU or GPU execution.");
     }
     public static void EnsurePrivate(string directory)
