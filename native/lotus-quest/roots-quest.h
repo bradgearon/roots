@@ -4,10 +4,20 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <span>
 #include <vector>
 
 namespace roots_quest {
+// llama.cpp pins its library target to C++17; avoid changing upstream's
+// language requirement just for this isolated native experiment.
+template<class T> struct view {
+    T *ptr; std::size_t n;
+    view(T *p,std::size_t size):ptr(p),n(size){}
+    template<class U> view(std::vector<U> &v):ptr(v.data()),n(v.size()){}
+    std::size_t size() const{return n;}
+    T *begin() const{return ptr;}
+    T *end() const{return ptr+n;}
+    T &operator[](std::size_t i) const{return ptr[i];}
+};
 struct selection { std::size_t eligible=0, selected=0; };
 struct page { std::size_t begin, end; double score; bool keep=false; };
 
@@ -17,8 +27,8 @@ struct page { std::size_t begin, end; double score; bool keep=false; };
 // Keys are row-major [tokens][head dimension], one KV head at a time.
 // This implementation deliberately scans dense keys; no bandwidth speedup
 // is asserted. The future CUDA kernel can cache the page extrema.
-inline selection apply(std::span<const float> query,std::span<const float> keys,
-        std::span<const float> mask,std::span<float> out,
+inline selection apply(view<const float> query,view<const float> keys,
+        view<const float> mask,view<float> out,
         std::size_t page_tokens,std::size_t budget) {
     const auto d=query.size(), n=mask.size();
     if(out.size()!=n)return {};
