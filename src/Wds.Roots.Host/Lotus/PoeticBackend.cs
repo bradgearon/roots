@@ -95,7 +95,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         long events;int selected,eligible;
         internal void Observe(string line)
         {
-            var m=Regex.Match(line,@"roots-quest-v1 active pages=(\d+)/(\d+) event=(\d+)");
+            var m=Regex.Match(line,@"^\[stderr\] roots-quest-v1 active pages=(\d+)/(\d+) event=(\d+)$");
             if(!m.Success||!int.TryParse(m.Groups[1].Value,out int s)||!int.TryParse(m.Groups[2].Value,out int e)||
                 !long.TryParse(m.Groups[3].Value,out long n)||s<1||e<=s||n<1)return;
             lock(gate)if(n>events){events=n;selected=s;eligible=e;}
