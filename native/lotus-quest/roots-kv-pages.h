@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -166,6 +167,7 @@ inline void value_node(ggml_tensor *dst,int ith,int,void *userdata) {
         auto *out=static_cast<uint16_t *>(dst->data);
         const auto *weights=static_cast<const float *>(w->data);
         std::memcpy(out,v->data,ggml_nbytes(v));
+        if(!has(layer))return;
         const auto &pages=deferred.at(layer);
         std::vector<bool> needed(pages.size(),false);
         for(size_t p=0;p<pages.size();++p){
