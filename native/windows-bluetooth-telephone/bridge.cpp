@@ -100,33 +100,67 @@ static ULONGLONG parseAddress(const wchar_t* text) {
     if(!address)throw std::runtime_error("Zero Bluetooth address.");
     return address;
 }
-static bool phones(ULONGLONG wanted,bool list) {
+static bool phones(ULONGLONG wanted,bool list,bool discover=false) {
+    // Cached diagnostics include remembered and connected devices even if
+    // they have not completed bonding. Discovery is explicitly requested,
+    // never implicit when checking whether a selected phone may be used.
     BLUETOOTH_DEVICE_SEARCH_PARAMS search{};
     search.dwSize=sizeof(search);
     search.fReturnAuthenticated=TRUE;
     search.fReturnRemembered=TRUE;
     search.fReturnConnected=TRUE;
-    search.fIssueInquiry=FALSE;
+    search.fReturnUnknown=list?TRUE:FALSE;
+    search.fIssueInquiry=discover?TRUE:FALSE;
+    search.cTimeoutMultiplier=discover?8:0; // ~10.24 seconds
+    search.hRadio=nullptr; // all local radios
+    if(list) {
+        std::wprintf(L"%ls Bluetooth Classic devices (not restricted to phones).\n",
+            discover?L"Searching for nearby and cached":L"Cached");
+        if(discover) std::wprintf(L"Keep the phone unlocked with its Bluetooth settings open.\n");
+        std::fflush(stdout);
+    }
     BLUETOOTH_DEVICE_INFO info{}; info.dwSize=sizeof(info);
     HBLUETOOTH_DEVICE_FIND find=BluetoothFindFirstDevice(&search,&info);
     if(!find){
         DWORD e=GetLastError();
-        if(e==ERROR_NO_MORE_ITEMS)return false;
-        throw err("Enumerate paired Bluetooth devices",e);
+        if(e==ERROR_NO_MORE_ITEMS){
+            if(list)std::wprintf(L"No Bluetooth Classic devices found.\n");
+            return false;
+        }
+        throw err("Enumerate Bluetooth Classic devices",e);
     }
     bool matched=false;
+    unsigned count=0,paired=0;
     DWORD end=ERROR_SUCCESS;
     do {
+        // Discovery does not grant permission to start an audio session.
+        // Always require a completed pairing when opening the bridge.
         if(info.fAuthenticated){
+            ++paired;
             if(info.Address.ullLong==wanted)matched=true;
-            if(list)std::wprintf(L"%012llX  %ls\n",
-                static_cast<unsigned long long>(info.Address.ullLong),info.szName);
+        }
+        ++count;
+        if(list){
+            const ULONG major=(info.ulClassofDevice>>8)&0x1f;
+            std::wprintf(L"%012llX  %ls  [paired=%ls remembered=%ls connected=%ls class=0x%06lX%ls]\n",
+                static_cast<unsigned long long>(info.Address.ullLong),
+                info.szName[0]?info.szName:L"(unnamed)",
+                info.fAuthenticated?L"yes":L"no",
+                info.fRemembered?L"yes":L"no",
+                info.fConnected?L"yes":L"no",
+                info.ulClassofDevice,
+                major==0x02?L" phone-class":L"");
         }
         info.dwSize=sizeof(info);
         if(!BluetoothFindNextDevice(find,&info)){end=GetLastError();break;}
     }while(true);
     BluetoothFindDeviceClose(find);
     if(end!=ERROR_NO_MORE_ITEMS)throw err("Enumerate next Bluetooth device",end);
+    if(list){
+        std::wprintf(L"%u device(s), %u paired. A phone must be paired before opening HFP.\n",count,paired);
+        std::wprintf(L"Phone-class is a hint, not proof of HFP Audio Gateway support.\n");
+        if(!discover)std::wprintf(L"If your phone is missing, run --discover-phones.\n");
+    }
     return matched;
 }
 static ComPtr<IMMDeviceEnumerator> enumerator(){
@@ -524,7 +558,7 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
 }
 
 static int bridge(const Options& o){
-    if(!phones(o.phone,false))throw std::runtime_error("Phone is not an already authenticated Bluetooth device.");
+    if(!phones(o.phone,false))throw std::runtime_error("Phone is not an authenticated Bluetooth Classic device. Run --discover-phones, then pair it in Windows Bluetooth settings.");
     Driver driver;
     HfpLink hfp(o.phone);
     auto deadline=std::chrono::steady_clock::now()+120s;
@@ -571,12 +605,13 @@ static int bridge(const Options& o){
 int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
-            std::wprintf(L"roots-bt-telephone --list-phones | --list-audio\n"
+            std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
                 L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n");
             return 0;
         }
         if(argc==2&&!wcscmp(argv[1],L"--list-phones")){phones(0,true);return 0;}
+        if(argc==2&&!wcscmp(argv[1],L"--discover-phones")){phones(0,true,true);return 0;}
         if(argc==2&&!wcscmp(argv[1],L"--list-audio")){listAudio();return 0;}
         ControlEvent control;return bridge(options(argc,argv));
     }catch(const std::exception& e){

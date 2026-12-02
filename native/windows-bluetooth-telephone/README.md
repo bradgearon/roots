@@ -122,10 +122,21 @@ Output: build/windows-bluetooth-telephone.
    If multiple radios exist, provisioning/bridge refuse ambiguity.
 3. Pair the phone using Windows Bluetooth settings. Disconnect Phone Link's
    calling function for this phone. Do not disable the Bluetooth stack.
-4. Enumerate authenticated devices and audio endpoints:
+4. Enumerate cached Bluetooth Classic devices and audio endpoints:
 
        launch-bluetooth-telephone.cmd --list-phones
        launch-bluetooth-telephone.cmd --list-audio
+
+   The device list includes pairing, remembered and connection flags, plus
+   Bluetooth class of device. If the phone is missing, open its Bluetooth
+   settings and run an explicit Classic inquiry:
+
+       launch-bluetooth-telephone.cmd --discover-phones
+
+   The inquiry runs for about ten seconds (plus enumeration overhead).
+   Discovery does not pair devices or open audio. Pair the selected phone
+   using Windows Bluetooth settings and confirm paired=yes before starting
+   the bridge. A BLE-only association does not establish an HFP connection.
 
 5. Run the worker in an elevated shell, using the actual phone address:
 
