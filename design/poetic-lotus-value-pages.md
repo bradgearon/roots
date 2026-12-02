@@ -1,5 +1,7 @@
 # Lotus — native demand-paged value cache (v3)
 
+**CUDA-first v4 supersedes the CPU-first default.** See [paired GPU K/V paging](poetic-lotus-cuda-pages.md). This document describes the retained CPU V-only fallback.
+
 Status: experimental reference, not a production distributed inference system.
 The previous exact checkpoint and Quest reference modes remain available.
 This increment implements live query-driven remote value-page access, not
