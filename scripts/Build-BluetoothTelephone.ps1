@@ -277,6 +277,8 @@ try {
     Run-Native $cl ($flags + @("/Fo$out\bridge.obj","/Fe$out\roots-bt-telephone.exe",(Join-Path $module 'bridge.cpp'),'/link','Bthprops.lib','Setupapi.lib','Ws2_32.lib','Ole32.lib','Propsys.lib','Uuid.lib'))
     Run-Native $cl ($flags + @("/Fo$out\pcm_queue_test.obj","/Fe$out\pcm_queue_test.exe",(Join-Path $module 'tests\pcm_queue_test.cpp')))
     Run-Native (Join-Path $out 'pcm_queue_test.exe') @()
+    Run-Native $cl ($flags + @("/Fo$out\hfp_sdp_test.obj","/Fe$out\hfp_sdp_test.exe",(Join-Path $module 'tests\hfp_sdp_test.cpp')))
+    Run-Native (Join-Path $out 'hfp_sdp_test.exe') @()
     if ($TestSign) {
         Write-Host 'WDK test-sign build completed. Inspect the generated SYS, CAT, INF and test certificate before installing on a test machine.'
     }

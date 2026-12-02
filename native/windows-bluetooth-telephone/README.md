@@ -35,8 +35,8 @@ indicator snapshot, then listen for unsolicited +CIEV changes using a
 nonblocking RFCOMM socket and select. No periodic AT+CIND? polling.
 The user makes/answers the call manually. No AT dialing or answering is
 implemented. Phone Link calling should be disconnected for the test.
-There is no HF SDP advertisement, incoming RFCOMM server, or incoming SCO
-server registration/OPEN_CHANNEL_RESPONSE implementation in this increment.
+An explicit temporary HF SDP/RFCOMM listener is available for diagnostics.
+Incoming SCO server registration/OPEN_CHANNEL_RESPONSE is not implemented.
 Some phones initiate SCO themselves or refuse this host-initiated path.
 No claim is made that the Android call-audio chooser will expose Roots.
 
@@ -127,7 +127,32 @@ WSA 10053 indicates a connection abort reported by the local socket stack;
 it does not establish the underlying cause. A failure after CMER but before
 SCO OPEN should be investigated as signaling/profile ownership, not a PCM
 transfer failure. Disconnect competing phone-call profiles for the test.
-Incoming HF SDP/RFCOMM and phone-initiated SCO acceptance remain unimplemented.
+If the outbound SLC closes after a few seconds, compare these two modes:
+
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp --advertise-hfp
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp --listen-hfp
+
+The former advertises a temporary standard HF SDP record (0x111E, HFP 1.5,
+CVSD-only features) before making an outbound RFCOMM connection. The latter
+waits up to 120 seconds for the selected paired phone to initiate RFCOMM.
+On the phone, open the PC's Bluetooth device details and connect/enable phone
+calls if that option is offered. SDP registration can fail or coexist with
+a conflicting built-in Windows HFP record; successful registration does not
+prove that Android chose our record. The listener requests authentication
+and encryption, rejects every non-selected/unpaired peer, and unregisters
+only its own record when the worker exits. No Windows service or global
+Bluetooth policy is changed. In either mode the worker rejects duplicate
+incoming sessions rather than taking over a live connection. Use
+--signal-only first; phone-initiated SCO acceptance is still not implemented.
+
+For a repeatable early EOF, capture Android's local Bluetooth logcat around
+the failed attempt (with USB debugging explicitly enabled):
+
+    adb logcat -v threadtime
+
+Filter locally for HeadsetService, HeadsetStateMachine, bta_ag, btif_hf,
+RFCOMM and SDP. Remove personal call details or addresses before sharing.
+The EOF itself does not identify the initiating side or the cause.
 
 ## Qualification and manual call
 

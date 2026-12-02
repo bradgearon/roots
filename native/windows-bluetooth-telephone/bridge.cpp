@@ -30,8 +30,11 @@
 #include <algorithm>
 #include <charconv>
 #include <optional>
+#include <memory>
+#include <cstddef>
 #include "protocol.h"
 #include "pcm_queue.h"
+#include "hfp_sdp.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -324,10 +327,117 @@ public:
 // Phone is the HFP Audio Gateway. We are the Hands-Free role. This is a
 // client-initiated RFCOMM service-level connection, not a custom SDP server.
 // Deliberately advertise zero optional features: mandatory basic CVSD only.
+// Standard HF SDP service, distinct from the private kernel profile GUID.
+// Only published on explicit request; no changes to the system HFP driver.
+// The authenticated/encrypted listener accepts only the selected paired AG.
+class HfpAdvertisement {
+    Socket listener_;
+    ULONG version_=BTH_SDP_VERSION;
+    HANDLE recordHandle_=nullptr;
+    bool published_=false;
+    ULONG channel_=0;
+    static void requireSecurity(SOCKET socket){
+        ULONG yes=1;
+        if(setsockopt(socket,SOL_RFCOMM,SO_BTH_AUTHENTICATE,reinterpret_cast<const char*>(&yes),sizeof(yes))||
+           setsockopt(socket,SOL_RFCOMM,SO_BTH_ENCRYPT,reinterpret_cast<const char*>(&yes),sizeof(yes)))
+            throw err("Require authenticated encrypted HF listener",WSAGetLastError());
+    }
+    int service(BTH_SET_SERVICE* record,ULONG size,WSAESETSERVICEOP operation){
+        BLOB blob{};blob.cbSize=size;blob.pBlobData=reinterpret_cast<BYTE*>(record);
+        WSAQUERYSETW query{};query.dwSize=sizeof(query);query.dwNameSpace=NS_BTH;query.lpBlob=&blob;
+        return WSASetServiceW(&query,operation,0);
+    }
+public:
+    HfpAdvertisement()=default;
+    HfpAdvertisement(const HfpAdvertisement&)=delete;
+    HfpAdvertisement& operator=(const HfpAdvertisement&)=delete;
+    ~HfpAdvertisement(){
+        if(published_){
+            BTH_SET_SERVICE record{};
+            record.pSdpVersion=&version_;record.pRecordHandle=&recordHandle_;
+            if(service(&record,sizeof(record),RNRSERVICE_DELETE)==SOCKET_ERROR)
+                std::fprintf(stderr,"[HF SDP] deregistration failed: %d (record expires with process)\n",WSAGetLastError());
+            else std::fprintf(stderr,"[HF SDP] local service removed\n");
+        }
+    }
+    void publish(){
+        listener_.s=socket(AF_BTH,SOCK_STREAM,BTHPROTO_RFCOMM);
+        if(listener_.s==INVALID_SOCKET)throw err("Create HF listener",WSAGetLastError());
+        requireSecurity(listener_.s);
+        u_long nonblock=1;
+        if(ioctlsocket(listener_.s,FIONBIO,&nonblock))throw err("Set HF listener nonblocking",WSAGetLastError());
+        SOCKADDR_BTH local{};local.addressFamily=AF_BTH;local.port=BT_PORT_ANY;
+        if(bind(listener_.s,reinterpret_cast<sockaddr*>(&local),sizeof(local))==SOCKET_ERROR)
+            throw err("Bind HF RFCOMM listener",WSAGetLastError());
+        int length=sizeof(local);
+        if(getsockname(listener_.s,reinterpret_cast<sockaddr*>(&local),&length)==SOCKET_ERROR)
+            throw err("Get HF listener RFCOMM channel",WSAGetLastError());
+        if(local.port<1||local.port>30)throw std::runtime_error("Invalid local RFCOMM server channel.");
+        channel_=local.port;
+        if(listen(listener_.s,2)==SOCKET_ERROR)throw err("Listen on HF RFCOMM channel",WSAGetLastError());
+        auto bytes=roots::hfp::serviceRecord(static_cast<std::uint8_t>(channel_));
+        // Windows expects the inline SDP payload and pointers to caller-owned
+        // version and record handle. No global service/class policy is changed.
+        std::vector<BYTE> buffer(sizeof(BTH_SET_SERVICE)+bytes.size()-1,0);
+        auto* record=reinterpret_cast<BTH_SET_SERVICE*>(buffer.data());
+        record->pSdpVersion=&version_;record->pRecordHandle=&recordHandle_;
+        record->ulRecordLength=static_cast<ULONG>(bytes.size());
+        std::memcpy(record->pRecord,bytes.data(),bytes.size());
+        if(service(record,static_cast<ULONG>(buffer.size()),RNRSERVICE_REGISTER)==SOCKET_ERROR)
+            throw err("Register standard HF SDP UUID 0x111E via WSASetService",WSAGetLastError());
+        published_=true;
+        std::fprintf(stderr,"[HF SDP] registered UUID=0x111E profile=1.5 features=0x0000 RFCOMM=%lu\n",channel_);
+        std::fflush(stderr);
+    }
+    SOCKET listener() const{return listener_.s;}
+    // Returns a live socket only for the explicitly selected, still bonded
+    // peer. All rejected sockets are closed without processing AT commands.
+    SOCKET acceptSelected(ULONGLONG selected){
+        SOCKADDR_BTH peer{};int length=sizeof(peer);
+        Socket accepted;
+        accepted.s=accept(listener_.s,reinterpret_cast<sockaddr*>(&peer),&length);
+        if(accepted.s==INVALID_SOCKET){
+            const int e=WSAGetLastError();
+            if(e==WSAEWOULDBLOCK)return INVALID_SOCKET;
+            throw err("Accept HF RFCOMM connection",e);
+        }
+        if(length<static_cast<int>(sizeof(peer))||peer.addressFamily!=AF_BTH||
+            peer.btAddr!=selected||!phones(selected,false)){
+            std::fprintf(stderr,"[HF SDP] rejected RFCOMM from non-selected/unpaired peer\n");
+            return INVALID_SOCKET;
+        }
+        u_long nonblock=1;
+        if(ioctlsocket(accepted.s,FIONBIO,&nonblock))throw err("Set accepted HF socket nonblocking",WSAGetLastError());
+        SOCKET result=accepted.s;accepted.s=INVALID_SOCKET;
+        std::fprintf(stderr,"[HF SDP] accepted encrypted/authenticated connection from selected phone\n");
+        std::fflush(stderr);
+        return result;
+    }
+    SOCKET waitForPhone(ULONGLONG selected){
+        const auto deadline=std::chrono::steady_clock::now()+120s;
+        std::fprintf(stderr,"[HF SDP] waiting up to 120 seconds for phone-initiated RFCOMM; select the PC on the phone\n");
+        std::fflush(stderr);
+        while(!stopped()&&std::chrono::steady_clock::now()<deadline){
+            fd_set read;FD_ZERO(&read);FD_SET(listener_.s,&read);timeval t{0,250000};
+            const int n=select(0,&read,nullptr,nullptr,&t);
+            if(n==SOCKET_ERROR)throw err("Wait for phone-initiated HF RFCOMM",WSAGetLastError());
+            if(n>0){
+                auto accepted=acceptSelected(selected);
+                if(accepted!=INVALID_SOCKET)return accepted;
+            }
+        }
+        throw std::runtime_error("Phone-initiated RFCOMM stopped or timed out.");
+    }
+};
+
+enum class HfpDirection { Client, AdvertiseClient, Listen };
+
 class HfpLink {
     using Clock=std::chrono::steady_clock;
     Winsock ws_;
+    std::unique_ptr<HfpAdvertisement> advertisement_;
     Socket socket_;
+    ULONGLONG selected_=0;
     std::string pending_;
     std::vector<std::string> indicatorNames_;
     std::size_t callIndex_=0; // zero based; wire CIEV indices are one based
@@ -391,11 +501,21 @@ class HfpLink {
             auto remaining=std::chrono::duration_cast<std::chrono::microseconds>(deadline-Clock::now()).count();
             if(remaining<=0)return false;
             const auto slice=std::min<long long>(remaining,250000);
-            fd_set f;FD_ZERO(&f);FD_SET(socket_.s,&f);
+            fd_set reads,writes;FD_ZERO(&reads);FD_ZERO(&writes);
+            if(write)FD_SET(socket_.s,&writes);else FD_SET(socket_.s,&reads);
+            if(advertisement_)FD_SET(advertisement_->listener(),&reads);
             timeval t{static_cast<long>(slice/1000000),static_cast<long>(slice%1000000)};
-            int n=select(0,write?nullptr:&f,write?&f:nullptr,nullptr,&t);
+            int n=select(0,&reads,write?&writes:nullptr,nullptr,&t);
             if(n==SOCKET_ERROR)socketFailure(write?"HFP select write":"HFP select read",WSAGetLastError());
-            if(n>0)return true;
+            if(n>0){
+                if(advertisement_&&FD_ISSET(advertisement_->listener(),&reads)){
+                    Socket duplicate;
+                    duplicate.s=advertisement_->acceptSelected(selected_);
+                    if(duplicate.s!=INVALID_SOCKET)
+                        log("collision","additional inbound RFCOMM closed; use --listen-hfp to test phone-initiated mode");
+                }
+                if(FD_ISSET(socket_.s,write?&writes:&reads))return true;
+            }
         }
         return false;
     }
@@ -504,36 +624,48 @@ class HfpLink {
         throw std::runtime_error("Missing HFP call indicator value.");
     }
 public:
-    explicit HfpLink(ULONGLONG address,bool trace=false):trace_(trace){
-        log("stage","connect to paired phone Audio Gateway (RFCOMM UUID 0x111F)");
-        socket_.s=socket(AF_BTH,SOCK_STREAM,BTHPROTO_RFCOMM);
-        if(socket_.s==INVALID_SOCKET)throw err("Create HFP RFCOMM socket",WSAGetLastError());
-        ULONG yes=1;
-        if(setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_AUTHENTICATE,reinterpret_cast<const char*>(&yes),sizeof(yes))||
-           setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_ENCRYPT,reinterpret_cast<const char*>(&yes),sizeof(yes)))
-            socketFailure("Require authenticated encrypted RFCOMM",WSAGetLastError());
-        u_long nonblock=1;
-        if(ioctlsocket(socket_.s,FIONBIO,&nonblock))socketFailure("RFCOMM nonblocking",WSAGetLastError());
-        SOCKADDR_BTH remote{};remote.addressFamily=AF_BTH;remote.btAddr=address;remote.serviceClassId=AG;remote.port=0;
-        if(connect(socket_.s,reinterpret_cast<sockaddr*>(&remote),sizeof(remote))==SOCKET_ERROR){
-            int e=WSAGetLastError();
-            if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)socketFailure("Connect phone HFP AG",e);
-            auto deadline=Clock::now()+15s;
-            bool connected=false;
-            while(!stopped()&&Clock::now()<deadline){
-                fd_set write,except;FD_ZERO(&write);FD_ZERO(&except);FD_SET(socket_.s,&write);FD_SET(socket_.s,&except);
-                timeval t{0,250000};int n=select(0,nullptr,&write,&except,&t);
-                if(n==SOCKET_ERROR)socketFailure("Wait HFP connection",WSAGetLastError());
-                if(n>0){
-                    int result=0,size=sizeof(result);
-                    if(getsockopt(socket_.s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&result),&size))
-                        socketFailure("Get HFP connection result",WSAGetLastError());
-                    if(result)socketFailure("Connect phone HFP AG",result);
-                    if(!FD_ISSET(socket_.s,&write))throw std::runtime_error("HFP connection rejected.");
-                    connected=true;break;
+    explicit HfpLink(ULONGLONG address,bool trace=false,HfpDirection direction=HfpDirection::Client)
+        :selected_(address),trace_(trace){
+        if(direction!=HfpDirection::Client){
+            phase_="HF SDP registration";
+            advertisement_=std::make_unique<HfpAdvertisement>();
+            advertisement_->publish();
+        }
+        if(direction==HfpDirection::Listen){
+            phase_="waiting for incoming RFCOMM";
+            socket_.s=advertisement_->waitForPhone(address);
+        }else{
+            phase_="outbound RFCOMM";
+            log("stage","connect to paired phone Audio Gateway (RFCOMM UUID 0x111F)");
+            socket_.s=socket(AF_BTH,SOCK_STREAM,BTHPROTO_RFCOMM);
+            if(socket_.s==INVALID_SOCKET)throw err("Create HFP RFCOMM socket",WSAGetLastError());
+            ULONG yes=1;
+            if(setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_AUTHENTICATE,reinterpret_cast<const char*>(&yes),sizeof(yes))||
+               setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_ENCRYPT,reinterpret_cast<const char*>(&yes),sizeof(yes)))
+                socketFailure("Require authenticated encrypted RFCOMM",WSAGetLastError());
+            u_long nonblock=1;
+            if(ioctlsocket(socket_.s,FIONBIO,&nonblock))socketFailure("RFCOMM nonblocking",WSAGetLastError());
+            SOCKADDR_BTH remote{};remote.addressFamily=AF_BTH;remote.btAddr=address;remote.serviceClassId=AG;remote.port=0;
+            if(connect(socket_.s,reinterpret_cast<sockaddr*>(&remote),sizeof(remote))==SOCKET_ERROR){
+                int e=WSAGetLastError();
+                if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)socketFailure("Connect phone HFP AG",e);
+                auto deadline=Clock::now()+15s;
+                bool connected=false;
+                while(!stopped()&&Clock::now()<deadline){
+                    fd_set write,except;FD_ZERO(&write);FD_ZERO(&except);FD_SET(socket_.s,&write);FD_SET(socket_.s,&except);
+                    timeval t{0,250000};int n=select(0,nullptr,&write,&except,&t);
+                    if(n==SOCKET_ERROR)socketFailure("Wait HFP connection",WSAGetLastError());
+                    if(n>0){
+                        int result=0,size=sizeof(result);
+                        if(getsockopt(socket_.s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&result),&size))
+                            socketFailure("Get HFP connection result",WSAGetLastError());
+                        if(result)socketFailure("Connect phone HFP AG",result);
+                        if(!FD_ISSET(socket_.s,&write))throw std::runtime_error("HFP connection rejected.");
+                        connected=true;break;
+                    }
                 }
+                if(!connected)throw std::runtime_error("HFP connection stopped or timed out.");
             }
-            if(!connected)throw std::runtime_error("HFP connection stopped or timed out.");
         }
         log("stage","RFCOMM connected; nonblocking socket, authenticated/encrypted link requested");
         phase_="service-level negotiation";
@@ -579,6 +711,7 @@ struct Options {
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
     bool traceHfp=false,signalOnly=false;
+    HfpDirection hfpDirection=HfpDirection::Client;
     std::wstring mic,speaker;
 };
 static Options options(int argc,wchar_t** argv){
@@ -587,6 +720,11 @@ static Options options(int argc,wchar_t** argv){
         std::wstring_view k=argv[i];
         if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
         if(k==L"--signal-only"){o.signalOnly=true;continue;}
+        if(k==L"--advertise-hfp"||k==L"--listen-hfp"){
+            if(o.hfpDirection!=HfpDirection::Client)throw std::runtime_error("Choose only one HFP connection mode.");
+            o.hfpDirection=k==L"--listen-hfp"?HfpDirection::Listen:HfpDirection::AdvertiseClient;
+            continue;
+        }
         if(i+1>=argc)throw std::runtime_error("Missing argument value.");
         const wchar_t* v=argv[++i];
         if(k==L"--phone")o.phone=parseAddress(v);
@@ -697,13 +835,13 @@ static int bridge(const Options& o){
     if(!phones(o.phone,false))throw std::runtime_error("Phone is not an authenticated Bluetooth Classic device. Run --discover-phones, then pair it in Windows Bluetooth settings.");
     if(o.signalOnly){
         std::wprintf(L"Signaling-only test: no kernel driver, microphone or speaker. Ctrl+C stops.\n");
-        HfpLink hfp(o.phone,o.traceHfp);
+        HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection);
         while(!stopped())hfp.pump(500ms);
         return 0;
     }
     Driver driver;
     std::wprintf(L"Roots driver interface opened. Establishing RFCOMM signaling.\n");
-    HfpLink hfp(o.phone,o.traceHfp);
+    HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection);
     auto deadline=std::chrono::steady_clock::now()+120s;
     // Drain unsolicited events instead of sending repeated AT+CIND?
     while(!stopped()&&!hfp.activeCall()){
@@ -759,9 +897,11 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only]\n"
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--advertise-hfp | --listen-hfp]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
-                L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n");
+                L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n"
+                L"--advertise-hfp publishes a temporary standard HF SDP record before outbound RFCOMM.\n"
+                L"--listen-hfp publishes that record and waits for phone-initiated RFCOMM.\n");
             return 0;
         }
         if(argc==2&&!wcscmp(argv[1],L"--list-phones")){phones(0,true);return 0;}
