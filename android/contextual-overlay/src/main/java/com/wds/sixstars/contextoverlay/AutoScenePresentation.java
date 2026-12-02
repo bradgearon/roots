@@ -48,7 +48,7 @@ interface AutoScenePresentation {
                 background.setColor(item.fillColor);
                 canvas.drawRect(item.x, item.y, item.x + item.width,
                         item.y + item.height, background);
-                canvas.translate(item.x, item.y);
+                canvas.translate(item.x, item.y+(item.centered?Math.max(0,(item.height-item.layout.getHeight())/2f):0));
                 item.layout.draw(canvas);
                 canvas.restoreToCount(saved);
             }
