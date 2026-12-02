@@ -231,6 +231,7 @@ finally
 await NativePipeChecks.RunAsync();
 await PrivateMeshChecks.RunAsync();
 await DistributedLotusChecks.RunAsync();
+await LiveLotusChecks.RunAsync();
 ContributionChecks.Run();
 
 sealed class ControlledProvider:ITranslationService

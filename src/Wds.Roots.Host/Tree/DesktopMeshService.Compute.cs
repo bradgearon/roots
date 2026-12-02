@@ -22,7 +22,7 @@ internal sealed partial class DesktopMeshService
     // Separate from Astro status and knowledge. Session-local consent is
     // deliberately off again at host restart; no automatic compute grant.
     readonly Dictionary<string,long> computeGrants=new(StringComparer.Ordinal);
-    readonly HashSet<string> activeComputePeers=new(StringComparer.Ordinal);
+    readonly Dictionary<string,int> activeComputePeers=new(StringComparer.Ordinal);
     long grantEpoch;
     ContributionLedger? contributionLedger;
     string contributionError="";
@@ -39,10 +39,10 @@ internal sealed partial class DesktopMeshService
     {
         if(contributionLedger is not {Writable:true})return false;
         var balance=contributionLedger.For(peer);
-        return !policy.ReciprocalOnly||balance.Provided<balance.Received+policy.StarterOperations;
+        return !policy.ReciprocalOnly||balance.Provided+activeComputePeers.GetValueOrDefault(peer)<balance.Received+policy.StarterOperations;
     }
     readonly SemaphoreSlim batchGate=new(1,1);
-    internal void AttachCompute(AstroComputeRuntime runtime)=>Volatile.Write(ref compute,runtime);
+    internal void AttachCompute(AstroComputeRuntime runtime){Volatile.Write(ref compute,runtime);StartLive(runtime);}
     internal void SetComputePolicy(AstroSharePolicy policy)
     {
         var runtime=Volatile.Read(ref compute)??throw new InvalidOperationException("Compute provider unavailable.");
@@ -62,7 +62,7 @@ internal sealed partial class DesktopMeshService
         var runtime=Volatile.Read(ref compute);
         var capacity=runtime?.Capacity();
         lock(_gate)return new {available=runtime?.Profile.Length==32,capacity,
-            peers=_peers.Select(p=>new {pin=p.Pin,grant=computeGrants.ContainsKey(p.Pin),active=activeComputePeers.Contains(p.Pin),
+            peers=_peers.Select(p=>new {pin=p.Pin,grant=computeGrants.ContainsKey(p.Pin),active=activeComputePeers.ContainsKey(p.Pin),
                 contribution=ContributionFor(p.Pin),reciprocalEligible=runtime!=null&&ReciprocityAllows(p.Pin,runtime.Budget.Policy)}).ToArray(),
             retainedReceipts=contributionLedger?.Count??0,ledgerWritable=contributionLedger?.Writable??false,ledgerError=contributionError,remoteExecution="explicit_private_translation_batch"};
     }
@@ -105,27 +105,37 @@ internal sealed partial class DesktopMeshService
         byte[] bytes=AstroComputeOffer.Sign(runtime.Offer(_identity.Pin,member),challenge,key);
         await WriteBinaryAsync(tls,bytes,ct);
     }
-    async Task ServeComputeAsync(SslStream tls,string member,string challenge,byte[] memberCertificate,
-        AstroComputeRuntime runtime,long epoch,CancellationToken ct)
+    Task ServeComputeAsync(SslStream tls,string member,string challenge,byte[] memberCertificate,
+        AstroComputeRuntime runtime,long epoch,CancellationToken ct)=>
+        ServeWorkAsync(DirectWire(tls),member,challenge,memberCertificate,runtime,epoch,null,null,ct);
+    async Task ServeWorkAsync(WorkWire wire,string member,string challenge,byte[] memberCertificate,
+        AstroComputeRuntime runtime,long epoch,byte[]? dispatch,LotusAnnouncement? announcement,CancellationToken ct)
     {
         lock(_gate)
         {
-            if(!ComputeAllowed(member,runtime,epoch)||!ReciprocityAllows(member,runtime.Budget.Policy)||!activeComputePeers.Add(member))throw new IOException("Peer compute already active or revoked.");
+            if(!ComputeAllowed(member,runtime,epoch)||!ReciprocityAllows(member,runtime.Budget.Policy)||activeComputePeers.GetValueOrDefault(member)>=2)throw new IOException("Peer compute already active or revoked.");
+            activeComputePeers[member]=activeComputePeers.GetValueOrDefault(member)+1;
         }
-        byte[]? acceptedReceipt=null;
+        byte[]? acceptedReceipt=null;string? workId=null;
         try
         {
-            var (request,chunk,fence)=LotusTranslationProtocol.ReadDispatch(await ReadBinaryAsync(tls,2048,ct));
+            var (request,chunk,fence)=LotusTranslationProtocol.ReadDispatch(dispatch??await wire.Read(2048,ct));
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if(request.Session!=LotusTranslationProtocol.Session(challenge)||request.Idempotency!=request.Key.Request||
+            if(announcement!=null&&(request.Key.Instance!=announcement.Instance||announcement.Expires<=now||!request.Profile.Span.SequenceEqual(announcement.Profile.Span))||
+                request.Session!=LotusTranslationProtocol.Session(challenge)||request.Idempotency!=request.Key.Request||
                 request.Capability!=1||request.MaxUnits is <1 or >LotusTranslationProtocol.MaxTokens||
                 request.DeadlineUnixMs<=now||request.DeadlineUnixMs-now>30_000||
                 !request.Key.Scope.Span.SequenceEqual(LotusTranslationProtocol.Scope(member))||
                 !request.Profile.Span.SequenceEqual(runtime.Profile.Span)||
                 !request.Key.Manifest.Span.SequenceEqual(LotusTranslationProtocol.Manifest(runtime.Profile.Span)))
                 throw new InvalidDataException("Lotus dispatch scope/profile/deadline.");
-            if(contributionLedger?.Contains(request.Key,chunk)==true)throw new InvalidDataException("Already accepted contribution.");
-            byte[] input=await ReadBinaryAsync(tls,LotusTranslationProtocol.MaxInputBytes+44,ct);
+            lock(_gate){
+                string id=ContributionLedger.Id(request.Key,chunk);
+                if(contributionLedger?.Contains(request.Key,chunk)==true||!activeWorkKeys.Add(id))
+                    throw new InvalidDataException("Already accepted or active contribution.");
+                workId=id;
+            }
+            byte[] input=await wire.Read(LotusTranslationProtocol.MaxInputBytes+44,ct);
             if(input.Length!=request.InputBytes||!CryptographicOperations.FixedTimeEquals(SHA256.HashData(input),request.Input.Span))
                 throw new InvalidDataException("Lotus input digest.");
             var translation=LotusTranslationProtocol.ReadInput(input,(int)request.MaxUnits);
@@ -144,7 +154,7 @@ internal sealed partial class DesktopMeshService
             byte[] leaseBytes=LotusWorkRecords.Encode(lease,providerKey);
             // A disconnected requester or premature receipt cancels the
             // actual provider call; exactly one bounded read runs alongside it.
-            Task<byte[]> acknowledgement=ReadBinaryAsync(tls,2048,job.Token);
+            Task<byte[]> acknowledgement=wire.Read(2048,job.Token);
             async Task Watch()
             {
                 try{
@@ -162,7 +172,7 @@ internal sealed partial class DesktopMeshService
                 inference=runtime.Local.TranslateRemoteAsync(translation,async token=>{
                     RequireCompute(member,runtime,epoch,token);
                     // The provider operation slot is now reserved atomically.
-                    await WriteBinaryAsync(tls,leaseBytes,token);
+                    await wire.Write(leaseBytes,token);
                 },job.Token);
                 if(await Task.WhenAny(inference,acknowledgement)!=inference)
                 {
@@ -174,8 +184,8 @@ internal sealed partial class DesktopMeshService
                 byte[] payload=LotusTranslationProtocol.EncodeOutput(result.Translation);
                 var completed=new LotusChunkRecord(request.Key,lease.Lease,chunk,0,fence,SHA256.HashData(payload),
                     (uint)payload.Length,runtime.Profile,true);
-                await WriteBinaryAsync(tls,LotusWorkRecords.Encode(completed),job.Token);
-                await WriteBinaryAsync(tls,payload,job.Token);
+                await wire.Write(LotusWorkRecords.Encode(completed),job.Token);
+                await wire.Write(payload,job.Token);
                 byte[] receiptBytes=await acknowledgement;
                 using var certificate=X509CertificateLoader.LoadCertificate(memberCertificate);
                 using var memberKey=certificate.GetECDsaPublicKey()??throw new CryptographicException("Missing requester key.");
@@ -198,9 +208,9 @@ internal sealed partial class DesktopMeshService
                 await watch;
             }
         }
-        finally{lock(_gate)activeComputePeers.Remove(member);}
+        finally{lock(_gate){if(workId!=null)activeWorkKeys.Remove(workId);int remaining=activeComputePeers.GetValueOrDefault(member)-1;if(remaining<=0)activeComputePeers.Remove(member);else activeComputePeers[member]=remaining;}}
         // Acknowledgment follows release of provider and peer reservations.
-        if(acceptedReceipt!=null)await WriteBinaryAsync(tls,LotusTranslationProtocol.EncodeReceiptAck(acceptedReceipt),ct);
+        if(acceptedReceipt!=null)await wire.Write(LotusTranslationProtocol.EncodeReceiptAck(acceptedReceipt),ct);
     }
 
     sealed class ComputeRoute(string pin,AstroComputeOffer offer,double exchangeMs)
@@ -247,6 +257,7 @@ internal sealed partial class DesktopMeshService
             using var cert=X509CertificateLoader.LoadCertificate(session.Tls.RemoteCertificate!.GetRawCertData());
             using var key=cert.GetECDsaPublicKey()??throw new CryptographicException("Missing provider key.");
             var offer=AstroComputeOffer.Verify(frame,pin,_identity.Pin,session.Challenge,key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            routeHistory?.Offer(offer);
             if(!offer.Profile.Span.SequenceEqual(runtime.Profile.Span)||offer.Available==0||!PrivateAllowed(pin))return null;
             return new(pin,offer,Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
@@ -261,34 +272,47 @@ internal sealed partial class DesktopMeshService
         var connected=await ConnectAsync(Current(route.Pin),Message("lotus.translate.v1"),ct);
         using var session=connected.Item1;
         if(S(connected.Item2,"op")!="lotus.translate.v1"||!B(connected.Item2,"binary_compute_v1"))throw new IOException("Peer compute unsupported.");
-        var table=LotusTranslationProtocol.Dictionary(_identity.Pin,route.Pin);
+        return await ExecuteWorkAsync(DirectWire(session.Tls),route.Pin,session.Challenge,session.Tls.RemoteCertificate!.GetRawCertData(),
+            runtime,key,input,maxTokens,claim,ledger,null,null,ct);
+    }
+
+    async Task<string> ExecuteWorkAsync(WorkWire wire,string peer,string challenge,byte[] peerCertificate,
+        AstroComputeRuntime runtime,LotusWorkKey key,byte[] input,int maxTokens,ChunkClaim claim,LotusChunkLedger ledger,
+        Action<string>? accepted,Action? authorize,CancellationToken ct)
+    {
+        RequirePrivate(peer,ct);authorize?.Invoke();long started=Stopwatch.GetTimestamp();
+        var table=LotusTranslationProtocol.Dictionary(_identity.Pin,peer);
         uint owner=table.Find(MeshIdentitySchemes.TlsCertificateSha256,Convert.FromHexString(_identity.Pin));
-        uint worker=table.Find(MeshIdentitySchemes.TlsCertificateSha256,Convert.FromHexString(route.Pin));
-        var request=new LotusRequestRecord(key,LotusTranslationProtocol.Session(session.Challenge),key.Request,
+        uint worker=table.Find(MeshIdentitySchemes.TlsCertificateSha256,Convert.FromHexString(peer));
+        var request=new LotusRequestRecord(key,LotusTranslationProtocol.Session(challenge),key.Request,
             SHA256.HashData(input),runtime.Profile,claim.ExpiresUnixMs,1,(uint)maxTokens,(uint)input.Length);
-        await WriteBinaryAsync(session.Tls,LotusTranslationProtocol.EncodeDispatch(request,(uint)claim.Chunk,(ulong)claim.Epoch),ct);
-        await WriteBinaryAsync(session.Tls,input,ct);
-        using var cert=X509CertificateLoader.LoadCertificate(session.Tls.RemoteCertificate!.GetRawCertData());
+        await wire.Write(LotusTranslationProtocol.EncodeDispatch(request,(uint)claim.Chunk,(ulong)claim.Epoch),ct);
+        authorize?.Invoke();ct.ThrowIfCancellationRequested();
+        await wire.Write(input,ct);
+        using var cert=X509CertificateLoader.LoadCertificate(peerCertificate);
         using var providerKey=cert.GetECDsaPublicKey()??throw new CryptographicException("Missing provider key.");
-        byte[] leaseFrame=await ReadBinaryAsync(session.Tls,2048,ct);
+        byte[] leaseFrame=await wire.Read(2048,ct);
         var lease=LotusWorkRecords.VerifyLease(leaseFrame,table,MeshIdentitySchemes.TlsCertificateSha256,
-            Convert.FromHexString(route.Pin),providerKey,key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            Convert.FromHexString(peer),providerKey,key,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if(lease.Owner!=worker||lease.Worker!=worker||lease.Fence!=(ulong)claim.Epoch||lease.Units!=1||lease.Priority!=0||
-            lease.ExpiresUnixMs!=claim.ExpiresUnixMs||!lease.Resource.Span.SequenceEqual(LotusTranslationProtocol.Resource(route.Pin)))
+            lease.ExpiresUnixMs!=claim.ExpiresUnixMs||!lease.Resource.Span.SequenceEqual(LotusTranslationProtocol.Resource(peer)))
             throw new InvalidDataException("Provider lease mismatch.");
-        var chunk=LotusWorkRecords.ReadChunk(await ReadBinaryAsync(session.Tls,2048,ct));
-        byte[] output=await ReadBinaryAsync(session.Tls,20+LotusTranslationProtocol.MaxOutputBytes,ct);
+        var chunk=LotusWorkRecords.ReadChunk(await wire.Read(2048,ct));
+        byte[] output=await wire.Read(20+LotusTranslationProtocol.MaxOutputBytes,ct);
         if(!LotusTranslationProtocol.SameKey(chunk.Key,key)||chunk.Chunk!=(uint)claim.Chunk||chunk.Lease!=lease.Lease||
             chunk.Sequence!=0||!chunk.Terminal||chunk.Fence!=lease.Fence||!chunk.Profile.Span.SequenceEqual(runtime.Profile.Span)||
             !LotusWorkRecords.VerifyPayload(chunk,output))throw new InvalidDataException("Invalid Lotus result.");
         string translated=LotusTranslationProtocol.ReadOutput(output);
-        RequirePrivate(route.Pin,ct);
+        RequirePrivate(peer,ct);authorize?.Invoke();
         long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var receipt=new LotusReceiptRecord(key,lease.Lease,table.Digest,owner,worker,chunk.Chunk,chunk.Fence,chunk.Payload,now,1,1);
         using var ownerKey=_identity.Certificate.GetECDsaPrivateKey()??throw new CryptographicException("Missing requester key.");
         byte[] receiptBytes=LotusWorkRecords.Encode(receipt,ownerKey);
         ct.ThrowIfCancellationRequested();
         if(ledger.Accept(claim,output,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())==null)throw new IOException("Stale or duplicate result.");
+        routeHistory?.Result(peer,runtime.Profile.Span,true,Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        // Release the live renderer before the durable receipt/ack boundary.
+        accepted?.Invoke(translated);
         // Acceptance is not retried if local receipt storage is unavailable.
         RetainReceipt(receiptBytes,leaseFrame,_identity.Certificate.RawData,cert.RawData);
         // Result acceptance is authoritative at the requester. Loss of the
@@ -296,8 +320,8 @@ internal sealed partial class DesktopMeshService
         try
         {
             using var ackDeadline=Deadline(ct,2000);
-            await WriteBinaryAsync(session.Tls,receiptBytes,ackDeadline.Token);
-            byte[] ack=await ReadBinaryAsync(session.Tls,128,ackDeadline.Token);
+            await wire.Write(receiptBytes,ackDeadline.Token);
+            byte[] ack=await wire.Read(128,ackDeadline.Token);
             if(!LotusTranslationProtocol.VerifyReceiptAck(ack,receiptBytes))throw new InvalidDataException("Invalid receipt acknowledgment.");
         }
         catch(Exception e) when(e is IOException or InvalidDataException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or System.Net.Sockets.SocketException){}
@@ -382,7 +406,7 @@ internal sealed partial class DesktopMeshService
                     }
                     catch(Exception e) when(e is IOException or InvalidDataException or OperationCanceledException or CryptographicException or
                         ArgumentException or InvalidOperationException or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or OverflowException)
-                    {error="remote_attempt_failed";if(claim!=null)ledger.Abandon(claim);work.ThrowIfCancellationRequested();}
+                    {error="remote_attempt_failed";if(claim!=null){ledger.Abandon(claim);if(!work.IsCancellationRequested)routeHistory?.Result(route.Pin,runtime.Profile.Span,false,0);}work.ThrowIfCancellationRequested();}
                     finally{Release(route);}
                 }
                 if(request.LocalFallback)

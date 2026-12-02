@@ -32,7 +32,7 @@ internal sealed partial class DesktopMeshService
     internal void NetworkMoved()
     {
         Volatile.Write(ref routeGeneration,RandomNumberGenerator.GetBytes(32));
-        WakePresence();
+        WakePresence();WakeLive();
     }
     void WakePresence()
     {
@@ -111,7 +111,9 @@ internal sealed partial class DesktopMeshService
                 var updated=_peers.Select(x=>x.Pin==member?x with{Host=observedAddress.ToString()}:x).ToList();
                 SavePeers(updated);_peers=updated;
             }
+            bool moved=!presence.TryGetValue(member,out var previous)||!previous.Value.RouteGeneration.Span.SequenceEqual(p.RouteGeneration.Span);
             presence[member]=(p,bytes);
+            if(moved)WakeLive();
         }
     }
     async Task ServePresenceAsync(SslStream tls,string member,string challenge,byte[] certificate,IPAddress remote,CancellationToken ct)

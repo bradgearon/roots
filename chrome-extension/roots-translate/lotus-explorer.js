@@ -72,6 +72,7 @@
     computeToken=token;
     try{
       const state=await computeRequest("compute"), presence=await computeRequest("presence");
+      await showLive(state.peers||[]);
       const capacity=state.capacity;
       computePolicy=capacity?.policy;
       byId("computeEnabled").checked=computePolicy?.enabled===true;
@@ -106,6 +107,42 @@
       }
     }catch{byId("computeStatus").textContent="Private compute controls unavailable.";}
   }
+  async function showLive(peers){
+    try{
+      const state=await computeRequest("lotus/live");
+      byId("liveEnabled").checked=state.policy.enabled;
+      byId("livePreferRemote").checked=state.policy.preferRemote;
+      byId("liveBudget").value=state.policy.remoteBudgetMs;
+      const list=byId("livePeers");list.replaceChildren();
+      for(const p of peers){
+        if(!/^[0-9a-f]{64}$/.test(p.pin))continue;
+        const row=document.createElement("label"),cb=document.createElement("input");
+        cb.type="checkbox";cb.dataset.livePeer=p.pin;cb.checked=(state.policy.peers||[]).includes(p.pin);
+        row.append(cb," Allow live text to "+p.pin.slice(0,12));list.append(row,document.createElement("br"));
+      }
+      byId("liveStatus").textContent=state.address+" · "+(state.active?"active":"dormant")+" · "+state.outstanding+" needs · "+
+        state.routes.length+" warm peers · "+state.remoteAccepted+" remote / "+state.localAccepted+" local";
+      const history=byId("liveHistory");history.replaceChildren();
+      for(const h of state.history||[]){
+        const row=document.createElement("div");
+        row.textContent=h.peer.slice(0,12)+" · observed "+h.accepted+" accepted / "+h.failed+" failed · "+
+          h.observedMs.toFixed(1)+" ms rolling result latency · advertised "+h.decode.toFixed(1)+" tok/s";
+        history.append(row);
+      }
+      for(const p of state.incoming||[]){
+        const row=document.createElement("div");row.textContent="Incoming Lotus "+p.lotus+" · "+p.demand+" outstanding needs";history.append(row);
+      }
+    }catch{byId("liveStatus").textContent="Live Lotus unavailable.";}
+  }
+  byId("liveSave")?.addEventListener("click",async()=>{
+    const button=byId("liveSave");button.disabled=true;
+    try{
+      const peers=Array.from(byId("livePeers").querySelectorAll("input[data-live-peer]:checked")).map(x=>x.dataset.livePeer);
+      await computeRequest("lotus/live",{enabled:byId("liveEnabled").checked,peers,remoteBudgetMs:Number(byId("liveBudget").value),preferRemote:byId("livePreferRemote").checked});
+      await showCompute(computeToken);
+    }catch{byId("liveStatus").textContent="Unable to apply live policy. Select bound private Axons and a valid budget.";}
+    finally{button.disabled=false;}
+  });
   byId("computePolicySave")?.addEventListener("click",async()=>{
     if(!computePolicy)return;
     const save=byId("computePolicySave");save.disabled=true;

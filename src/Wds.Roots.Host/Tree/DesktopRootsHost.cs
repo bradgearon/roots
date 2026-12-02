@@ -50,6 +50,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     }
     internal void AttachAstro(AstroLocalMonitor monitor,AstroComputeRuntime runtime)
     { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime); }
+    internal Wds.Roots.Api.Translation.ITranslationService LiveTranslation(AstroComputeRuntime runtime)=>_mesh?.LiveTranslation(runtime)??runtime.Local;
     DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
     record AstroGrantRequest(string Pin,bool Enabled);
@@ -229,6 +230,8 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
         });
         group.MapPost("/mesh/compute/offers",async (ComputeOfferRequest request,HttpContext context)=>Results.Json(new{ok=true,items=await host!.Mesh().BrowseComputeOffersAsync(request.Peers,context.RequestAborted)}));
+        group.MapGet("/mesh/lotus/live",()=>Results.Json(host!.Mesh().LiveStatus()));
+        group.MapPost("/mesh/lotus/live",(LiveLotusPolicy policy)=>{host!.Mesh().SetLivePolicy(policy);return Results.Json(new{ok=true});});
         group.MapGet("/mesh/compute",()=>Results.Json(host!.Mesh().ComputeStatus()));
         group.MapPost("/mesh/compute/policy",(Wds.Roots.Api.Lotus.AstroSharePolicy policy)=>{host!.Mesh().SetComputePolicy(policy);return Results.Json(new{ok=true});});
         group.MapPost("/mesh/compute/grant",(AstroGrantRequest request)=>{host!.Mesh().SetComputeGrant(request.Pin,request.Enabled);return Results.Json(new{ok=true});});

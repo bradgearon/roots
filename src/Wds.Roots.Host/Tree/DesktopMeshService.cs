@@ -113,7 +113,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             if(enabled)File.WriteAllText(path,"1");else File.Delete(path);
             _enabled=enabled;
             if(enabled)Start();else Stop();
-            WakePresence();
+            WakePresence();WakeLive();
         }
     }
     void Start()
@@ -145,7 +145,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=peer.Pin).Append(peer).ToList();
             if(updated.Count>8)throw new ArgumentException("At most eight bound peers.");
-            SavePeers(updated);_peers=updated;WakePresence();
+            SavePeers(updated);_peers=updated;WakePresence();WakeLive();
         }
     }
     public void BlockPublic(string pin,bool blocked)
@@ -159,7 +159,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=pin).ToList();
             SavePeers(updated);_peers=updated;
-            RemoveAstroGrant(pin);RemovePresence(pin);RemoveComputeGrant(pin);
+            RemoveAstroGrant(pin);RemovePresence(pin);RemoveComputeGrant(pin);WakeLive();
         }
     }
     void SavePeers(List<MeshInvitation> peers)
@@ -284,6 +284,19 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             if(enroll)ready["member_token"]=grant;
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
+                        }
+                        if(first&&op=="lotus.stream.v1"){
+                            var access=ComputeAccess(member);
+                            if(!persistent||access==null||!TryOpenIncomingLive(member)){
+                                await WriteAsync(tls,Error("stream_not_granted"),work.Token);return;
+                            }
+                            try{
+                                var ready=Message(op);ready["session"]=true;ready["binary_stream_v1"]=true;
+                                if(enroll)ready["member_token"]=grant;
+                                await WriteAsync(tls,ready,work.Token);
+                                await ServeLiveMuxAsync(tls,member,nonce,memberCertificate,access.Value.Runtime,access.Value.Epoch,ct);
+                            }finally{lock(_gate)incomingLive.Remove(member);}
+                            return;
                         }
                         if(first&&op is "lotus.compute.offer.v1" or "lotus.translate.v1")
                         {
@@ -563,6 +576,8 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     {
         StopPresence();_lifetime.Cancel();lock(_gate)Stop();
         if(presenceWorker!=null)await presenceWorker;
+        WakeLive();if(liveWorker!=null)await liveWorker;
+        liveWake.Dispose();
         presenceWake.Dispose();
         if(_public!=null)await _public.DisposeAsync();
         if(_accept!=null)try{await _accept;}catch{}

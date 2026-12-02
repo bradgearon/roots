@@ -101,7 +101,8 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
                 performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = computeRuntime.Capacity().Policy.Enabled });
         });
-        SurfaceRoutes.Map(app,secret,translationLotus,translationLotus,FastTextLanguageDetectionService.Shared);
+        var liveTranslation=_roots?.LiveTranslation(computeRuntime)??translationLotus;
+        SurfaceRoutes.Map(app,secret,liveTranslation,liveTranslation,FastTextLanguageDetectionService.Shared);
 
         app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
             LocalTranslationSocket.RunAsync(context, standard, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
