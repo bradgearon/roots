@@ -11,6 +11,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Wds.Roots.Api.LanguageDetection;
+using Wds.Roots.Api.Binary;
 using Wds.Roots.Api.Lotus;
 using Wds.Roots.Api.Surface;
 using Wds.Roots.Api.Translation;
@@ -162,24 +163,24 @@ try
         // StreamWriter writes serialized complete batches to this synchronized sink.
         using var sink=new LineSink();
         using var nativeWriter=new StreamWriter(sink,new UTF8Encoding(false),1024,true);
-        await using var scene=new SurfaceTextClient(new SurfaceCommandWriter(nativeWriter),"en",tokenPath,ct,textEndpoint,detector);
+        await using var scene=new SurfaceTextClient(new SurfaceCommandWriter(nativeWriter,binary:true),"en",tokenPath,ct,textEndpoint,detector);
         string[] labels=["あ","い","う","え"];
-        scene.Consume("@begin\t1\t1\t1");
+        scene.ConsumeBinary(NativePipeChecks.Begin(1,1,1));
         for(int i=0;i<labels.Length;i++)
-            scene.Consume("@item\t"+(i+1)+"\t0\t"+(i*30)+"\t120\t26\t320\t4293848814\t4280427042\t"+Convert.ToHexString(Encoding.UTF8.GetBytes(labels[i])));
-        scene.Consume("@end");
+            scene.ConsumeBinary(NativePipeChecks.Item((ulong)i+1,0,i*30,labels[i]));
+        scene.ConsumeBinary(RootsBinaryFrame.Allocate(SurfaceNativePipe.SceneEnd,0));
         await Until(()=>labels.All(provider.Entered),ct);
         provider.Reply("う","Third");
-        string pair="\t"+Convert.ToHexString(Encoding.UTF8.GetBytes("う"))+"\t"+Convert.ToHexString(Encoding.UTF8.GetBytes("Third"));
-        await Until(()=>sink.Text.Contains(pair,StringComparison.Ordinal),ct);
+
+        await Until(()=>NativePipeChecks.Pairs(sink.Bytes).Any(p=>p==("う","Third")),ct);
         Check(lotus.Status().Active>=2,"Renderer receives a finished translation while others remain active.");
         provider.Reply("あ","First");provider.Reply("い","Second");provider.Reply("え","Fourth");
-        await Until(()=>sink.Text.Contains(Convert.ToHexString(Encoding.UTF8.GetBytes("Fourth")),StringComparison.Ordinal),ct);
+        await Until(()=>NativePipeChecks.Pairs(sink.Bytes).Any(p=>p==("え","Fourth")),ct);
         int count=provider.CallCount;
-        scene.Consume("@begin\t1\t1\t1");
-        scene.Consume("@item\t9\t50\t100\t120\t26\t320\t4293848814\t4280427042\t"+Convert.ToHexString(Encoding.UTF8.GetBytes("う")));
-        scene.Consume("@end");
-        await Until(()=>sink.Text.Split(pair,StringSplitOptions.None).Length>=3,ct);
+        scene.ConsumeBinary(NativePipeChecks.Begin(1,1,1));
+        scene.ConsumeBinary(NativePipeChecks.Item(9,50,100,"う"));
+        scene.ConsumeBinary(RootsBinaryFrame.Allocate(SurfaceNativePipe.SceneEnd,0));
+        await Until(()=>NativePipeChecks.Pairs(sink.Bytes).Count(p=>p==("う","Third"))>=2,ct);
         Check(provider.CallCount==count,"Moved element reuses the actual renderer cache.");
     }
 
@@ -227,6 +228,7 @@ finally
     Directory.Delete(path,true);
 }
 
+await NativePipeChecks.RunAsync();
 await PrivateMeshChecks.RunAsync();
 await DistributedLotusChecks.RunAsync();
 
@@ -256,6 +258,7 @@ sealed class LineSink:Stream
 {
     readonly object gate=new();readonly MemoryStream bytes=new();
     public string Text{get{lock(gate)return Encoding.UTF8.GetString(bytes.ToArray());}}
+    public byte[] Bytes{get{lock(gate)return bytes.ToArray();}}
     public override bool CanRead=>false;public override bool CanSeek=>false;public override bool CanWrite=>true;
     public override long Length=>throw new NotSupportedException();
     public override long Position{get=>throw new NotSupportedException();set=>throw new NotSupportedException();}

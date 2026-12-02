@@ -75,6 +75,7 @@ public static class SurfaceWire
             BinaryPrimitives.ReadUInt32LittleEndian(b[38..]),language,Utf8.GetString(decoded));
         ValidateText(p);return p;
     }
+    public static void CheckText(SurfaceTextPacket p)=>ValidateText(p);
     private static void ValidateText(SurfaceTextPacket p)
     {
         if(p.Kind is not (Observe or Translated or Original or Retry)||p.Element==0||

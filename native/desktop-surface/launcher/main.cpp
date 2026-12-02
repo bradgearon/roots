@@ -17,6 +17,10 @@
 #include <utility>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include <io.h>
+#include <fcntl.h>
+#include "binary_pipe.h"
 #ifdef ROOTS_SURFACE_OCR
 #include <roapi.h>
 #endif
@@ -61,14 +65,20 @@ static HWND signalWindow=nullptr;
 static std::wstring lower(std::wstring s) {
     for(auto& c:s) c=static_cast<wchar_t>(towlower(c)); return s;
 }
-static std::string hex(const std::wstring& s) {
+namespace wire=roots::surface::pipe;
+static bool binaryPipe=false;
+static std::string utf8(const std::wstring& s) {
     if(s.empty())return {};
     int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
     if(n<=0 || n>8192) return {};
-    std::string utf8(n,'\0'),out; out.reserve(n*2);
-    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),utf8.data(),n,nullptr,nullptr))return {};
+    std::string bytes(n,'\0');
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),bytes.data(),n,nullptr,nullptr))return {};
+    return bytes;
+}
+static std::string hex(const std::wstring& s){
+    const auto bytes=utf8(s);std::string out;out.reserve(bytes.size()*2);
     constexpr char digits[]="0123456789abcdef";
-    for(unsigned char c:utf8){out+=digits[c>>4];out+=digits[c&15];}return out;
+    for(unsigned char c:bytes){out+=digits[c>>4];out+=digits[c&15];}return out;
 }
 static long long utc() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -449,14 +459,28 @@ static LRESULT CALLBACK signalProc(HWND hwnd,UINT message,WPARAM w,LPARAM l) {
 // start/end, process UTF8-hex, bounds (source coordinate space), text UTF8-hex.
 static void emit(const char* kind,unsigned long long session,const Target& t,long long startUtc,long long endUtc,
         Clock::time_point start,Clock::time_point end,const RECT& b,const std::wstring& content) {
-    const auto text=hex(content),process=hex(t.process);
+    const auto text=binaryPipe?utf8(content):hex(content),process=binaryPipe?utf8(t.process):hex(t.process);
     if(process.empty()||text.empty()||std::none_of(content.begin(),content.end(),[](wchar_t ch){return !iswspace(ch);}))return;
+    if(binaryPipe){
+        uint8_t code=std::strcmp(kind,"uia")==0?1:std::strcmp(kind,"ocr")==0?2:std::strcmp(kind,"focused")==0?3:4;
+        std::cout<<wire::observed(code,session,t.pid,t.created,reinterpret_cast<uintptr_t>(t.hwnd),
+            startUtc,endUtc,mono(start),mono(end),b.left,b.top,b.right,b.bottom,process,text)<<std::flush;
+        return;
+    }
     std::cout<<kind<<'\t'<<session<<'\t'<<t.pid<<'\t'<<t.created<<'\t'<<reinterpret_cast<uintptr_t>(t.hwnd)
         <<'\t'<<startUtc<<'\t'<<endUtc<<'\t'<<mono(start)<<'\t'<<mono(end)<<'\t'<<process
         <<'\t'<<b.left<<','<<b.top<<','<<b.right<<','<<b.bottom<<'\t'<<text<<'\n'<<std::flush;
 }
 // Translation results enter the render mailbox; this is not a command or
 // a window-control protocol. All placement remains owned by current capture.
+static std::wstring fromUtf8(std::string_view bytes){
+    if(bytes.empty()||bytes.size()>8192)return {};
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),nullptr,0);
+    if(n<=0)return {};
+    std::wstring text(n,L'\0');
+    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),text.data(),n))return {};
+    return text;
+}
 static std::wstring unhex(const std::string& value){
     if(value.empty()||value.size()>16384||value.size()%2)return {};
     auto digit=[](char ch)->int{if(ch>='0'&&ch<='9')return ch-'0';if(ch>='a'&&ch<='f')return ch-'a'+10;
@@ -485,6 +509,25 @@ struct ExperienceEpoch{
     void set(std::string next){std::lock_guard lock(gate);value=std::move(next);}
 };
 static void readControl(std::shared_ptr<RetainedOverlay> overlay,std::shared_ptr<ExperienceEpoch> experience){
+    if(binaryPipe){
+        try{
+            uint16_t type;std::string core;
+            while(wire::read(std::cin,type,core)){
+                if(type==wire::epoch){experience->set(wire::epochValue(core));requestTick();}
+                else if(type==wire::contentBatch&&overlay){
+                    roots::surface::ContentResults results;
+                    for(auto const& [source,replacement]:wire::pairs(core)){
+                        auto a=fromUtf8(source),b=fromUtf8(replacement);
+                        if(a.empty()||(!replacement.empty()&&b.empty()))throw std::runtime_error("Invalid native content UTF8");
+                        results.emplace_back(std::move(a),std::move(b));
+                    }
+                    overlay->rememberMany(std::move(results));
+                }else throw std::runtime_error("Unsupported native control record");
+            }
+        }catch(const std::exception&){std::cerr<<"Surface: invalid binary control pipe\n";}
+        if(overlay)overlay->clear();
+        PostThreadMessageW(ownerThread,Stop,0,0);return;
+    }
     std::string line;
     while(std::getline(std::cin,line)){
         if(line.starts_with("\xef\xbb\xbf"))line.erase(0,3);
@@ -547,6 +590,7 @@ int wmain(int argc,wchar_t** argv) {
             std::wstring arg=argv[++i];initialExperience.assign(arg.begin(),arg.end());
             if(!validEpoch(initialExperience))return 2;
         }
+        else if(a==L"--binary-pipe")binaryPipe=true;
         else if(a==L"--present")present=true;
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
         else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}
@@ -565,6 +609,7 @@ int wmain(int argc,wchar_t** argv) {
     DWORD consoleMode=0;if(GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),&consoleMode))return 2;
     if(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE))!=FILE_TYPE_PIPE ||
        GetFileType(GetStdHandle(STD_INPUT_HANDLE))!=FILE_TYPE_PIPE)return 2;
+    if(binaryPipe&&(_setmode(_fileno(stdin),_O_BINARY)==-1||_setmode(_fileno(stdout),_O_BINARY)==-1))return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 3;
 #ifdef ROOTS_SURFACE_OCR
@@ -607,7 +652,7 @@ int wmain(int argc,wchar_t** argv) {
     auto clearPresentation=[&]{
         if(!overlay)return;
         overlay->clear();
-        if(!lastElements.empty()){lastElements.clear();std::cout<<"@begin\t0\t0\t0\n@end\n"<<std::flush;}
+        if(!lastElements.empty()){lastElements.clear();if(binaryPipe)std::cout<<wire::begin(0,0,0)<<wire::frame(wire::sceneEnd,{})<<std::flush;else std::cout<<"@begin\t0\t0\t0\n@end\n"<<std::flush;}
     };
     auto publishPresentation=[&](Target const& targetWindow,RECT windowBounds,std::vector<SurfaceText> const& rows,
             RECT captureBounds={},std::vector<SurfaceText> const* optical=nullptr,const char* captureStatus=""){
@@ -637,7 +682,7 @@ int wmain(int argc,wchar_t** argv) {
             if(!IntersectRect(&box,&ink,&row.bounds)||
                !IntersectRect(&clip,&box,&windowBounds)||!EqualRect(&clip,&box))continue;
             if(box.left< -32768||box.top< -32768||box.left>32768||box.top>32768||
-               box.right-box.left>8192||box.bottom-box.top>8192||hex(row.text).empty())continue;
+               box.right-box.left>8192||box.bottom-box.top>8192||utf8(row.text).empty())continue;
             const LONG fitRight=std::clamp<LONG>(row.style.fitRight,box.right,windowBounds.right);
             OverlayElement e{0,box,row.style.font16,row.style.foreground,row.style.background,row.text,fitRight};
             auto nearColor=[](uint32_t a,uint32_t b){
@@ -687,15 +732,23 @@ int wmain(int argc,wchar_t** argv) {
         // translation client a snapshot only when content membership changes.
         // The compositor already coalesces revisions in a latest-only mailbox.
         if(changed){
-            std::ostringstream wire;wire<<"@begin\t"<<targetWindow.pid<<'\t'<<targetWindow.created<<'\t'
-                <<reinterpret_cast<uintptr_t>(targetWindow.hwnd)<<'\n';
-            for(auto const& e:scene.elements)wire<<"@item\t"<<e.id<<'\t'<<e.bounds.left<<'\t'<<e.bounds.top
-                <<'\t'<<e.bounds.right-e.bounds.left<<'\t'<<e.bounds.bottom-e.bounds.top<<'\t'<<e.font16
-                <<'\t'<<e.foreground<<'\t'<<e.background<<'\t'<<hex(e.original)<<'\n';
-            wire<<"@end\n";
+            std::ostringstream out;
+            if(binaryPipe){
+                out<<wire::begin(targetWindow.pid,targetWindow.created,reinterpret_cast<uintptr_t>(targetWindow.hwnd));
+                for(auto const& e:scene.elements)out<<wire::item(e.id,e.bounds.left,e.bounds.top,
+                    e.bounds.right-e.bounds.left,e.bounds.bottom-e.bounds.top,e.font16,e.foreground,e.background,utf8(e.original));
+                out<<wire::frame(wire::sceneEnd,{});
+            }else{
+                out<<"@begin\t"<<targetWindow.pid<<'\t'<<targetWindow.created<<'\t'
+                    <<reinterpret_cast<uintptr_t>(targetWindow.hwnd)<<'\n';
+                for(auto const& e:scene.elements)out<<"@item\t"<<e.id<<'\t'<<e.bounds.left<<'\t'<<e.bounds.top
+                    <<'\t'<<e.bounds.right-e.bounds.left<<'\t'<<e.bounds.bottom-e.bounds.top<<'\t'<<e.font16
+                    <<'\t'<<e.foreground<<'\t'<<e.background<<'\t'<<hex(e.original)<<'\n';
+                out<<"@end\n";
+            }
             // Publish native membership before a very fast cached reply can arrive.
             lastElements=scene.elements;overlay->publish(std::move(scene));
-            std::cout<<wire.str()<<std::flush;
+            std::cout<<out.str()<<std::flush;
         }else {lastElements=scene.elements;overlay->publish(std::move(scene));} // native transforms only
     };
     Target current;unsigned long long session=0;
@@ -726,7 +779,8 @@ int wmain(int argc,wchar_t** argv) {
             // translation connection merely because recording was toggled.
             seenUia.clear();seenOcr.clear();needFreshExperienceOcr=true;
             spanStart=now;startUtc=wall;
-            std::cout<<"@experience\t"<<appliedExperience<<'\n'<<std::flush;
+            if(binaryPipe)std::cout<<wire::frame(wire::epoch,wire::epochCore(appliedExperience))<<std::flush;
+            else std::cout<<"@experience\t"<<appliedExperience<<'\n'<<std::flush;
         }
         const bool recording=appliedExperience!="-";
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-previous).count();

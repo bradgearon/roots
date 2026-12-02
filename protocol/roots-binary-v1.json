@@ -85,7 +85,14 @@
     "1029": "Lotus translation input",
     "1030": "Lotus translation output",
     "1031": "Lotus receipt acknowledgment (exact receipt SHA256)",
-    "1281": "Surface text observation retention record"
+    "1281": "Surface text observation retention record",
+    "1282": "Native Surface observation",
+    "1283": "Native Surface scene begin",
+    "1284": "Native Surface scene item",
+    "1285": "Native Surface scene end",
+    "1286": "Native Experience capture epoch",
+    "1287": "Native Surface content-result batch",
+    "1288": "Private retained native observation"
   },
   "reservedRanges": {
     "0x0100-0x01ff": "Mesh identities, relationships, peer presence, movement and Axons",

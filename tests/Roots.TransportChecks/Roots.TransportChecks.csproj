@@ -7,6 +7,9 @@
     <ProjectReference Include="../../src/Wds.Roots.Host/Wds.Roots.Host.csproj" />
     <Compile Include="../../src/Wds.Roots.Experience/SurfaceTranslationSocket.cs" Link="Production/SurfaceTranslationSocket.cs" />
     <Compile Include="../../src/Wds.Roots.Experience/SurfaceTextClient.cs" Link="Production/SurfaceTextClient.cs" />
+    <Compile Include="../../src/Wds.Roots.Experience/SurfaceObservation.cs" Link="Production/SurfaceObservation.cs" />
+    <None Include="../../protocol/fixtures/native-*.hex" Link="fixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../../src/Wds.Roots.Experience/ExperienceBinaryLog.cs" Link="Production/ExperienceBinaryLog.cs" />
     <Compile Include="../../src/Wds.Roots.Experience/SurfaceCommandWriter.cs" Link="Production/SurfaceCommandWriter.cs" />
   </ItemGroup>
 </Project>
