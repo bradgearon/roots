@@ -8,7 +8,7 @@ namespace Wds.Roots.Host;
 
 internal sealed partial class DesktopMeshService
 {
-    const string PoeticOp="lotus.poetic.state.v1";
+    const string PoeticOp="lotus.poetic.state.v2";
     PoeticPrepared? poeticProvider;
     string? poeticArmed;
     DateTimeOffset poeticArmUntil;
@@ -158,7 +158,7 @@ internal sealed partial class DesktopMeshService
         var o=PoeticMessage("poetic.checkpoint.ready.v1",i.Manifest.Run);
         o["revision"]=i.Manifest.Revision;o["digest"]=i.Manifest.Digest;o["tokens"]=i.Manifest.Tokens;
         o["payload_bytes"]=t.PayloadBytes;o["state_bytes"]=t.StateBytes;o["framed_bytes"]=t.FramedBytes;
-        o["sent_blocks"]=t.SentBlocks;return o;
+        o["sent_blocks"]=t.SentBlocks;o["reused_bytes"]=t.ReusedBytes;o["compression_saved_bytes"]=t.CompressionSavedBytes;return o;
     }
     static void VerifyCheckpointAck(JsonObject ack,PoeticIndex i,PoeticTransfer t)
     {
@@ -166,7 +166,8 @@ internal sealed partial class DesktopMeshService
         if(N(ack,"revision")!=i.Manifest.Revision||S(ack,"digest")!=i.Manifest.Digest||
             N(ack,"tokens")!=i.Manifest.Tokens||ack["payload_bytes"]?.GetValue<long>()!=t.PayloadBytes||
             ack["state_bytes"]?.GetValue<long>()!=t.StateBytes||ack["framed_bytes"]?.GetValue<long>()!=t.FramedBytes||
-            N(ack,"sent_blocks")!=t.SentBlocks)throw new InvalidDataException("Peer checkpoint receipt mismatch.");
+            N(ack,"sent_blocks")!=t.SentBlocks||ack["reused_bytes"]?.GetValue<long>()!=t.ReusedBytes||
+            ack["compression_saved_bytes"]?.GetValue<long>()!=t.CompressionSavedBytes)throw new InvalidDataException("Peer checkpoint receipt mismatch.");
     }
 
     async Task AcceptPoeticAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,
@@ -307,7 +308,7 @@ internal sealed partial class DesktopMeshService
             var extended=await local.CompleteAsync(tokens,0,ct);
             var second=await local.SaveAsync(request.Run,2,tokens,first.Manifest.Digest,ct);
             await Emit(new("SharingDelta","Publishing revision 2; peer requests missing content hashes only.",Metrics:extended.Metrics));
-            var delta=await PoeticCache.SendAsync(wire,second,ct);
+            var delta=await PoeticCache.SendAsync(wire,second,ct,first);
             VerifyCheckpointAck(await ReadAsync(session.Tls,ct),second,delta);
             await Emit(new("DeltaRestored","Peer reconstructed and restored the verified revised state.",delta));
 
@@ -323,9 +324,9 @@ internal sealed partial class DesktopMeshService
             await Emit(new("ContinuationWritten","Remote writer completed the second half.",Metrics:m,Text:continuation));
             var receipt=PoeticMessage("poetic.result.accepted.v1",request.Run);receipt["digest"]=second.Manifest.Digest;
             await WriteAsync(session.Tls,receipt,ct);
-            await Emit(m.CachedTokens>0&&delta.ReusedBytes>0
-                ?new("Completed","Both halves retained; native cache reuse and changed-block savings reported. Review continuity.")
-                :new("Unqualified","Both halves retained, but native cache reuse or delta byte savings was zero."));
+            await Emit(m.CachedTokens>0&&(delta.ReusedBytes+delta.CompressionSavedBytes)>0
+                ?new("Completed","Both halves retained; native cache reuse and binary transfer savings reported. Review continuity.")
+                :new("Unqualified","Both halves retained, but native cache reuse or binary transfer savings was zero."));
         }
         catch(Exception e) when(e is not OutOfMemoryException){
             var failure=new PoeticEvent(lease.Token.IsCancellationRequested?"Interrupted":"Blocked",stage+": "+e.GetType().Name);
