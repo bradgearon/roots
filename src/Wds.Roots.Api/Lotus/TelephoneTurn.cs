@@ -34,7 +34,7 @@ public static class TelephoneTurn
             {
                 case "SAY" when f.Length==2&&say==null&&f[1].Length is >0 and <=600:say=f[1];break;
                 case "NOTE" when f.Length==2&&note==null&&f[1].Length<=3000:note=f[1];break;
-                case "STATE" when f.Length==3&&outcome==null&&f[1] is "CONTINUE" or "DONE" or "BLOCKED"&&f[2].Length<=500:
+                case "STATE" when f.Length==3&&outcome==null&&(f[1] is "CONTINUE" or "DONE" or "BLOCKED")&&f[2].Length<=500:
                     outcome=f[1];reason=f[2];break;
                 case "NEED" when f.Length==2&&needs.Count<2&&f[1].Length is >0 and <=80&&
                     f[1]!="*"&&!f[1].Any(c=>char.IsControl(c)||c is '<' or '>' or '|'):

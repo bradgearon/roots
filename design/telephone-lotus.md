@@ -65,3 +65,9 @@ end-to-end manual call qualification. Later dial support can use HFP
 ATD with explicit user confirmation and number validation; the Android
 phone remains the cellular gateway, so no separate dialer app is
 inherently required.
+
+## Desktop prototype
+
+`launch-lotus.cmd --phone <paired Bluetooth address>` (or `launch.cmd --lotus --phone ...`) opens the native Lotuses page. Create with Who and Notes, select the entry, and Start manual call. Start elevates only the speech worker if needed. The worker requires the installed SCO driver, rebuilt native bridge, local Six Stars model/ASR/TTS and existing voice assets. Start the Roots host separately for Tree/Mesh lookup. A need can be resolved locally or sent to explicitly selected bound private peers after approving the exact topic. Results are retained, including after interruption. Stop invalidates the attempt; Cancel is terminal. If a process crashes, stop the stale attempt before explicitly restarting. There is no automatic dial, hangup or retry. The resident tray launcher lives on another branch; this page is an independent entry point rather than a merge of that branch.
+
+Run the existing Roots.LotusChecks project to exercise persistence, AV1 and acoustic turn detection. Windows hardware and provider integration still require end-to-end verification. The first implementation is English, half-duplex, and uses a one-second acoustic pause rather than semantic turn-end prediction; it does not support barge-in. Local lookup is automatic, remote knowledge transmission requires topic-specific consent, and the translation compute protocol is not repurposed as a general inference service.

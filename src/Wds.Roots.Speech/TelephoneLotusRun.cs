@@ -39,7 +39,7 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
     {
         var store=new TelephoneLotusStore();TelephoneLotus? lotus=null;
         using var stop=new CancellationTokenSource();
-        Process? worker=null;TelephonePcmPipe? pcm=null;Task? reader=null,watch=null;
+        Process? worker=null;TelephonePcmPipe? pcm=null;Task? reader=null,watch=null;FileStream? lease=null;
         ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
         Console.CancelKeyPress+=cancel;
         try
@@ -49,7 +49,7 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
                 throw new ArgumentException("Use --telephone-lotus ID --phone BLUETOOTH_ADDRESS [--release-windows-hfp].");
             // One owner-controlled telephone worker at a time; never
             // automatically resume or redial after exit/crash.
-            using var lease=new FileStream(Path.Combine(TelephoneLotusStore.DefaultDirectory,"worker.lock"),
+            lease=new FileStream(Path.Combine(TelephoneLotusStore.DefaultDirectory,"worker.lock"),
                 FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
             lotus=store.Start(args[1]);
             string id=lotus.Id,attempt=lotus.Attempt;
@@ -200,6 +200,7 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
                         catch(Exception) when(!ct.IsCancellationRequested){/* keep need pending */}
                     }
                 }
+                store.Checkpoint(id,attempt,TelephoneStage.Thinking,decision.Note,"Decision prepared; awaiting speech delivery.");
                 await Speak(decision.Say);
                 if(decision.Outcome is "DONE" or "BLOCKED")
                 {
@@ -209,6 +210,22 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
                     return 0;
                 }
                 store.Checkpoint(id,attempt,TelephoneStage.Listening,decision.Note,decision.Reason,true);
+                if(decision.Needs.Length>0)
+                {
+                    // Let the same actor consume newly delivered evidence once,
+                    // without requiring the participant to repeat their question.
+                    var until=DateTime.UtcNow.AddSeconds(8);
+                    bool delivered=false;
+                    do
+                    {
+                        var updated=store.Check(id,attempt);
+                        delivered=updated.Needs.Any(n=>decision.Needs.Contains(n.Topic,StringComparer.OrdinalIgnoreCase)&&n.Status=="Delivered"&&
+                            !state.Needs.Any(old=>old.Id==n.Id&&old.Status=="Delivered"));
+                        if(delivered)break;
+                        await Task.Delay(250,ct);
+                    }while(DateTime.UtcNow<until);
+                    if(delivered){input="Requested knowledge arrived. Continue the same task using the evidence, without assuming it is true.";continue;}
+                }
                 input=await Listen();
                 if(string.IsNullOrWhiteSpace(input))input="No intelligible words; ask for clarification once, without inventing an answer.";
                 if(input.Trim().TrimEnd('.','!').ToLowerInvariant() is "stop" or "goodbye" or "please stop" or "do not call me")
@@ -242,6 +259,7 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
                 catch{Console.Error.WriteLine("Telephone transport cleanup pending. Stop its console and verify BTAGService if handoff was used.");}
                 worker.Dispose();
             }
+            lease?.Dispose();
             Console.CancelKeyPress-=cancel;
         }
     }

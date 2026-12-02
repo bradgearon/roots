@@ -129,6 +129,6 @@ public sealed class TelephoneLotusStore
     {
         if(status is not ("Delivered" or "Unavailable")||evidence.Length>12||
             !x.Needs.Any(n=>n.Id==needId))throw new ArgumentException("Invalid need delivery.");
-        return x with {Needs=x.Needs.Select(n=>n.Id==needId?n with {Status=status,Evidence=evidence}:n).ToArray()};
+        return x with {Needs=x.Needs.Select(n=>n.Id==needId?n with {Status=n.Evidence.Length>0||evidence.Length>0?"Delivered":status,Evidence=n.Evidence.Concat(evidence).DistinctBy(e=>(e.Peer,e.Id,e.Digest)).Take(12).ToArray()}:n).ToArray()};
     });
 }

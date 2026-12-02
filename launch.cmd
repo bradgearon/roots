@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if /i "%~1"=="--lotus" goto lotus
 set "ROOTS_LAN=--lan"
 for %%A in (%*) do if "%%~A"=="--local-only" set "ROOTS_LAN="
 if defined ROOTS_LAN (
@@ -41,4 +42,8 @@ if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voi
 )
 rem Run the actual host directly; do not leave dotnet run supervising it.
 dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
+exit /b %ERRORLEVEL%
+
+:lotus
+call "%~dp0launch-lotus.cmd" %*
 exit /b %ERRORLEVEL%
