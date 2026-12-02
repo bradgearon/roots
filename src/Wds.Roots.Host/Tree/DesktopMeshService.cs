@@ -82,7 +82,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         if(_enabled&&_lan)Start();
         if(networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
         {
-            try{_public=new DesktopPublicAxonService(tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
+            try{_public=new DesktopPublicAxonService(_tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
         StartPresence();

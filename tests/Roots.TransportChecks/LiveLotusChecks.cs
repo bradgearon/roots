@@ -73,7 +73,7 @@ internal static class LiveLotusChecks
                     a.SetLivePolicy(new LiveLotusPolicy(true,[bi.Pin],8000,true));
                     await Request("first",ct);
                     await Until(()=>a.WarmRouteCount==1,ct);
-                    long connections=a.LiveConnections;
+                    long connections=a.LiveConnections;Guid instance=a.LiveInstance;
                     var one=Request("hold one",ct);var two=Request("hold two",ct);
                     await Until(()=>remote.Held.ContainsKey("hold one")&&remote.Held.ContainsKey("hold two"),ct);
                     Check(br.Local.Capacity.RemoteActive==2,"Two simultaneous requests on one warm stream.");
@@ -89,7 +89,15 @@ internal static class LiveLotusChecks
                     cancelled.Cancel();try{await pending;throw new Exception("Cancellation lost.");}catch(OperationCanceledException){}
                     remote.Held["hold other"].TrySetResult();Check((await other).Text=="remote:hold other","Cancellation is lane scoped.");
                     await Until(()=>remote.Cancelled.ContainsKey("hold cancel")&&a.LiveRemoteActive==0,ct);
+                    Check((await Request("after cancel",ct)).Text=="remote:after cancel"&&a.LiveConnections==connections,
+                        "Cancelling one request leaves the warmed connection usable.");
+                    await Until(()=>a.LiveRemoteActive==0,ct);
                     Check((await Request("fail",ct)).Text=="local:fail","Provider failure falls back.");
+                    await Until(()=>a.LiveRemoteActive==0,ct);
+                    a.NetworkMoved();
+                    await Until(()=>a.LiveConnections>connections&&a.WarmRouteCount==1,ct);
+                    Check(a.LiveInstance==instance&&(await Request("after movement",ct)).Text=="remote:after movement",
+                        "Route change replaces transport, not the persistent Lotus identity.");
                     await Until(()=>a.LiveRemoteActive==0,ct);
                     a.SetLivePolicy(new LiveLotusPolicy(false,[]));
                     Check((await Request("off",ct)).Text=="local:off"&&!remote.Calls.ContainsKey("off"),"Revocation stops new disclosures.");
@@ -97,7 +105,7 @@ internal static class LiveLotusChecks
                 await app.StopAsync(ct);
             }
             var retained=new AstroRouteHistory(Path.Combine(ap,"astro-routes.rbin")).Get(pin,profile);
-            Check(retained is {Accepted:>=4,Failed:>=1},"Node/profile observations survive restart.");
+            Check(retained is {Accepted:>=6,Failed:>=1},"Node/profile observations survive restart.");
             Console.WriteLine("Continuous Lotus actual Surface socket: first need, warm multiplex, out-of-order delivery, cancellation, fallback and retained route history passed.");
         }finally{Directory.Delete(root,true);}
     }

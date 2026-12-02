@@ -69,7 +69,7 @@ internal sealed partial class DesktopMeshService
     {
         var selection=Volatile.Read(ref liveSelection);var routes=Volatile.Read(ref liveRoutes);
         long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        lock(_gate)return new {address=LiveAddress,instance=liveInstance,policy=selection.Policy,
+        lock(_gate)return new {address=LiveAddress,axon="root://id/"+_identity.Pin+"/axon/"+Convert.ToHexString(LotusTranslationProtocol.Scope(_identity.Pin)).ToLowerInvariant(),instance=liveInstance,policy=selection.Policy,
             active=Volatile.Read(ref liveOutstanding)>0||Volatile.Read(ref liveLastActivity)>0&&Environment.TickCount64-Volatile.Read(ref liveLastActivity)<LiveIdleMs,
             outstanding=Volatile.Read(ref liveOutstanding),remoteActive=Volatile.Read(ref liveRemoteActive),
             remoteAccepted=Interlocked.Read(ref liveRemoteAccepted),localAccepted=Interlocked.Read(ref liveLocalAccepted),
@@ -175,6 +175,7 @@ internal sealed partial class DesktopMeshService
     }
     internal int WarmRouteCount=>Volatile.Read(ref liveRoutes).Count(r=>r.Mux.Alive&&r.Offer is {Available:>0} o&&o.ExpiresUnixMs>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     internal long LiveConnections=>Interlocked.Read(ref liveConnected);
+    internal Guid LiveInstance=>liveInstance;
     internal int LiveRemoteActive=>Volatile.Read(ref liveRemoteActive);
     async Task LiveLoopAsync(AstroComputeRuntime runtime)
     {
@@ -223,8 +224,10 @@ internal sealed partial class DesktopMeshService
     {
         ct.ThrowIfCancellationRequested();
         long last=Interlocked.Exchange(ref liveLastActivity,Environment.TickCount64);
-        int outstanding=Interlocked.Increment(ref liveOutstanding);
-        if(last==0||Environment.TickCount64-last>=LiveIdleMs||outstanding==1&&Volatile.Read(ref liveRoutes).Length==0)WakeLive();
+        Interlocked.Increment(ref liveOutstanding);
+        // Cold failures retry in the control worker on its bounded refresh
+        // cadence; isolated frontend elements never each initiate a dial.
+        if(last==0||Environment.TickCount64-last>=LiveIdleMs)WakeLive();
         try{
             var selection=Volatile.Read(ref liveSelection);
             if(selection.Policy.Enabled&&runtime.Profile.Length==32&&!_lifetime.IsCancellationRequested){

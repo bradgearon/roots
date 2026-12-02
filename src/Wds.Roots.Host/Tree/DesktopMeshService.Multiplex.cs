@@ -38,10 +38,15 @@ internal sealed partial class DesktopMeshService
             // Never abandon a half-written frame on a shared TLS stream.
             await send.WaitAsync(ct);
             try{
+                // A cancelled lane waiting for the shared writer must not
+                // disconnect unrelated lanes. Only an interrupted actual
+                // frame write is fatal to stream framing.
                 ct.ThrowIfCancellationRequested();
+                byte[] frame=LotusStreamFrame.Encode(id,kind,bytes);
                 using var deadline=Deadline(stop.Token,3000);
-                await WriteBinaryAsync(tls,LotusStreamFrame.Encode(id,kind,bytes),deadline.Token);
-            }catch{Abort();throw;}
+                try{await WriteBinaryAsync(tls,frame,deadline.Token);}
+                catch{Abort();throw;}
+            }
             finally{send.Release();}
         }
         internal Task Control(byte[] bytes,CancellationToken ct)=>Send(Guid.Empty,LotusStreamKind.Control,bytes,ct);
