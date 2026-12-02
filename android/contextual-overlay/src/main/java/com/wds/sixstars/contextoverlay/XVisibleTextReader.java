@@ -77,6 +77,7 @@ public final class XVisibleTextReader {
         Map<Integer,List<XKnowledgeRecords.Sample>> samplesByOrder=new LinkedHashMap<>();
         List<XTimelineCardRecords.Node> cardNodes=new ArrayList<>();
         Map<Integer,Rect> cardNodeBounds=new HashMap<>();
+        java.util.Set<Integer> clickableOrders=new java.util.HashSet<>();
         Map<Rect,Rect> windowTextBounds=new HashMap<>();
         lastOverlayOrigin=null;lastOverlayWindow=-1;
         long observedAt=System.currentTimeMillis();
@@ -181,6 +182,7 @@ public final class XVisibleTextReader {
                             hasBodySpan(value==null||value.length()==0?descriptionValue:value),
                             sourceAllowed,links,reportedLanguage(node,value==null||value.length()==0?descriptionValue:value)));
                         cardNodeBounds.put(order,new Rect(observedBounds));
+                        if(node.isClickable())clickableOrders.add(order);
                         if(android.os.Build.VERSION.SDK_INT>=34&&node.getWindowId()==lastOverlayWindow&&
                                 ((value!=null&&value.length()>0)||(descriptionValue!=null&&descriptionValue.length()>0))){
                             Rect local=new Rect();node.getBoundsInWindow(local);
@@ -313,15 +315,44 @@ public final class XVisibleTextReader {
             raw.add(new TextCandidate(text,PostLanguage.hint(text,body.language()),bounds,bounds,
                 body.order(),290,true,false,true));
         }
+        List<XPostDetailContextService.Surface> surfaces=new ArrayList<>();
+        for(XTimelineCardRecords.Node node:cardNodes){
+            Rect box=cardNodeBounds.get(node.order());
+            if(box!=null)surfaces.add(new XPostDetailContextService.Surface(node,box.left,box.top,box.right,box.bottom,
+                joined.cardByOrder().getOrDefault(node.order(),""),clickableOrders.contains(node.order())));
+        }
+        int measuredHeading=XPostDetailContextService.measuredHeadingBottom(surfaces,height);
+        if(measuredHeading>0){detailScreen=true;detailHeadingBottom=Math.max(detailHeadingBottom,measuredHeading);}
+        List<XPollOptionReader.Option> options=XPollOptionReader.select(surfaces,width,height,detailScreen,detailHeadingBottom);
+        java.util.Set<Integer> pollOrders=new java.util.HashSet<>();
+        List<TextCandidate> pollCandidates=new ArrayList<>();
+        for(var option:options){
+            var label=option.label();var control=option.control();
+            for(var surface:surfaces)if(XTimelineCardRecords.under(surface.node().path(),control.node().path()))
+                pollOrders.add(surface.node().order());
+            Rect original=cardNodeBounds.get(control.node().order());
+            if(original==null||original.isEmpty())continue;
+            Rect bounds=new Rect(original);
+            // Replace the interior of a real choice row, not its outline.
+            if(control.width()>=width/3&&control.height()>=12){
+                bounds.inset(Math.max(2,control.height()/3),Math.max(2,control.height()/7));
+                if(bounds.isEmpty())continue;
+                Rect local=windowTextBounds.get(original);
+                if(local!=null&&!local.isEmpty()){
+                    Rect mapped=new Rect(local);
+                    mapped.inset(Math.max(2,control.height()/3),Math.max(2,control.height()/7));
+                    windowTextBounds.put(bounds,mapped);
+                }
+            }
+            pollCandidates.add(TextCandidate.forPollOption(option.text(),
+                PostLanguage.hint(option.text(),label.node().language()),bounds,label.node().order()));
+        }
+        raw.removeIf(candidate->pollOrders.contains(candidate.order));
         XPostDetailContextService.OpenedBody opened=null;
         if(detailScreen){
-            List<XPostDetailContextService.Surface> surfaces=new ArrayList<>();
-            for(XTimelineCardRecords.Node node:cardNodes){
-                Rect box=cardNodeBounds.get(node.order());
-                if(box!=null)surfaces.add(new XPostDetailContextService.Surface(node,box.left,box.top,box.right,box.bottom,
-                    joined.cardByOrder().getOrDefault(node.order(),"")));
-            }
-            opened=XPostDetailContextService.selectOpenedBody(surfaces,width,height,detailHeadingBottom);
+            List<XPostDetailContextService.Surface> bodySurfaces=new ArrayList<>();
+            for(var surface:surfaces)if(!pollOrders.contains(surface.node().order()))bodySurfaces.add(surface);
+            opened=XPostDetailContextService.selectOpenedBody(bodySurfaces,width,height,detailHeadingBottom);
             if(opened!=null){
                 Rect bounds=cardNodeBounds.get(opened.order());
                 if(bounds!=null){
@@ -404,6 +435,7 @@ public final class XVisibleTextReader {
         Map<String, TextCandidate> work = new LinkedHashMap<>();
         for (TextCandidate name : authorNames) work.put(name.fingerprint, name);
         for (TextCandidate body : selected) work.put(body.fingerprint, body);
+        for (TextCandidate option : pollCandidates) work.put(option.fingerprint,option);
         for(TextCandidate body:cardTranslationBodies){
             TextCandidate existing=work.get(body.fingerprint);
             if(existing==null||existing.knowledgeKey.isEmpty())work.put(body.fingerprint,body);
@@ -424,6 +456,7 @@ public final class XVisibleTextReader {
         }
         lastDiscovered = Collections.unmodifiableList(new ArrayList<>(work.values()));
         List<TextCandidate> scene = new ArrayList<>(selected);
+        scene.addAll(pollCandidates);
         scene.addAll(authorNames);
         if(android.os.Build.VERSION.SDK_INT>=34){
             XOverlayOrigin origin=new XOverlayOrigin();
