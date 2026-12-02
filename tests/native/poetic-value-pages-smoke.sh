@@ -28,10 +28,19 @@ wait_server(){
     done
     echo "Server did not become ready" >&2; return 1
 }
+gpu_mode=false
+if [[ ${3:-} == --gpu ]]; then gpu_mode=true; fi
 start(){
-    ROOTS_KV_PAGE_MODE="$1" ROOTS_QUEST_PAGES="$2" "$engine" -m "$model" --host 127.0.0.1 --port "$3" \
-      -c 512 -np 1 -ngl 0 -t 2 --cache-type-k f16 --cache-type-v f16 --flash-attn off \
-      --no-context-shift --cache-reuse 0 --cache-ram 0 --spec-type none \
+    local role="$1" flash=off layers=0
+    local -a extra=()
+    if $gpu_mode; then
+        role="$role-gpu"; flash=on; layers=all
+        extra=(--device CUDA0 --split-mode none --main-gpu 0 --fit off --no-warmup)
+    fi
+    ROOTS_KV_PAGE_MODE="$role" ROOTS_QUEST_PAGES="$2" ROOTS_KV_PAGE_DIR="$4/state-2.bin.pages" \
+      GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_GRAPH_OPT=0 "$engine" -m "$model" --host 127.0.0.1 --port "$3" \
+      -c 512 -np 1 -ngl "$layers" -t 2 --cache-type-k f16 --cache-type-v f16 --flash-attn "$flash" \
+      --no-context-shift --cache-reuse 0 --cache-ram 0 --spec-type none "${extra[@]}" \
       --slots --slot-save-path "$4/" --no-webui >"$5" 2>&1 &
     started=$!
 }
@@ -58,8 +67,8 @@ for budget in 0 2; do
     (
         shopt -s nullglob
         while kill -0 "$worker_pid" 2>/dev/null; do
-            for req in "$tmp/worker/state-2.bin.pages/"*.req; do
-                name=$(basename "$req" .req).bin
+            for req in "$tmp/worker/state-2.bin.pages/"*.req "$tmp/worker/state-2.bin.pages/"*.pre; do
+                name=$(basename "${req%.*}").bin
                 dst="$tmp/worker/state-2.bin.pages/$name"
                 cp "$tmp/owner/state-2.bin.pages/$name" "$dst.tmp"
                 mv "$dst.tmp" "$dst"
@@ -83,7 +92,8 @@ for budget in 0 2; do
         [[ "$final" -lt "$total" ]]
         grep -q 'roots-quest-v1 active pages=' "$tmp/worker-$budget.log"
     fi
-    echo "Native V paging budget=$budget: initial=$initial final=$final inventory=$total"
+    if $gpu_mode; then grep -q 'roots-kv-cuda-v1 uploads=' "$tmp/worker-$budget.log"; fi
+    echo "Native paging gpu=$gpu_mode budget=$budget: initial=$initial final=$final inventory=$total"
     kill "$worker_pid"; wait "$worker_pid" || true; worker_pid=''
     kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" || true; broker_pid=''
 done
