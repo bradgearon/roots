@@ -20,9 +20,20 @@ internal static class LocalTranslationSocket
     private const int AuthDeadlineSeconds = 5;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    // Both existing compatibility clients enter the same owner Lotus.
+    // Frontend is determined by the authenticated connection, not a field
+    // supplied in the request JSON.
+    internal static void Map(WebApplication app,ITranslationService browser,ITranslationService android,
+        string secret,ILanguageDetectionService detector,bool lan,CancellationToken stopping)
+    {
+        app.MapGet("/api/translation/v1/socket",(HttpContext context)=>
+            RunAsync(context,browser,secret,detector,lan&&context.Request.IsHttps,stopping,android));
+    }
+
     public static async Task RunAsync(
         HttpContext context, ITranslationService translator, string secret,
-        ILanguageDetectionService detector, bool lan = false, CancellationToken stopping = default)
+        ILanguageDetectionService detector, bool lan = false, CancellationToken stopping = default,
+        ITranslationService? android = null)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -137,7 +148,7 @@ internal static class LocalTranslationSocket
                     // Do not block the receive loop: it must remain available to
                     // process cancellation and further translation requests.
                     tasks.Add(TranslateAndRespondAsync(id!, request,
-                        translator, detector, type == "detect", socket, sendGate, active,
+                        mobile?android??translator:translator, detector, type == "detect", socket, sendGate, active,
                         requestCancellation, lifetime.Token));
                 }
             }

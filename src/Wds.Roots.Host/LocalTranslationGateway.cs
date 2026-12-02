@@ -158,8 +158,9 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             catch (ArgumentException) { return Results.BadRequest(); }
         });
 
-        app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
-            LocalTranslationSocket.RunAsync(context, standard, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
+        var browserTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Browser)??standard;
+        var androidTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Android)??standard;
+        LocalTranslationSocket.Map(app,browserTranslation,androidTranslation,secret,FastTextLanguageDetectionService.Shared,_lan,_stopping.Token);
 
 
         app.MapPost("/api/forge/v1/invoke", async (HttpContext context) =>
