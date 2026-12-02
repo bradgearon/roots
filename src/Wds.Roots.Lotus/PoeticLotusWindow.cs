@@ -12,6 +12,7 @@ internal sealed class PoeticLotusWindow:Form
     const string Base="http://127.0.0.1:8224/api/tree/v1/lotus/poetic/";
     readonly TextBox engine=new(){Dock=DockStyle.Fill};
     readonly TextBox model=new(){Dock=DockStyle.Fill};
+    readonly CheckBox pagedValues=new(){Text="Demand-page native V cache (CPU reference; Llama / Qwen2 / Qwen3)",AutoSize=true};
     readonly NumericUpDown questPages=new(){Minimum=0,Maximum=256,Value=0,Width=100};
     readonly CheckBox gpu=new(){Text="GPU offload (99 layers)",Checked=true,AutoSize=true};
     readonly ComboBox peers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
@@ -52,7 +53,9 @@ internal sealed class PoeticLotusWindow:Form
         Add(Caption("Trusted llama.cpp b11960 engine and identical GGUF on both devices"));
         Add(PathPicker(engine,"llama-server.exe|llama-server.exe"));
         Add(PathPicker(model,"GGUF models|*.gguf"));
-        Add(gpu);
+        Add(gpu);Add(pagedValues);
+        pagedValues.CheckedChanged+=(_,_)=>{if(pagedValues.Checked)gpu.Checked=false;};
+        gpu.CheckedChanged+=(_,_)=>{if(gpu.Checked)pagedValues.Checked=false;};
         Add(Caption("Native Quest pages per attention head (0 = exact; 2–256 = patched engine reference mode). Start with 16."));Add(questPages);
         Add(Caption("Select the other mutually bound private device. On the worker, explicitly arm for the owner's Axon."));
         Add(peers);
@@ -66,7 +69,7 @@ internal sealed class PoeticLotusWindow:Form
         Add(transcript,SizeType.Percent,58);
         Add(Caption("Stages · measured state bytes, cache reuse, and native inference timings"));
         Add(telemetry,SizeType.Percent,42);
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;}catch{}
+        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;pagedValues.Checked=p.PagedValues;}catch{}
         refresh.Click+=async(_,_)=>await Guard(RefreshAsync);
         prepare.Click+=async(_,_)=>await Guard(()=>PrepareAsync(false));
         arm.Click+=async(_,_)=>await Guard(()=>PrepareAsync(true));
@@ -109,7 +112,7 @@ internal sealed class PoeticLotusWindow:Form
     void SetBusy(bool busy)
     {
         prepare.Enabled=arm.Enabled=run.Enabled=refresh.Enabled=!busy;
-        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=questPages.Enabled=!busy;
+        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=questPages.Enabled=pagedValues.Enabled=!busy;
         title.Enabled=notes.Enabled=optionalBudget.Enabled=!busy;
     }
     async Task RefreshAsync()
@@ -133,7 +136,7 @@ internal sealed class PoeticLotusWindow:Form
         if(worker&&MessageBox.Show(this,"Allow this selected private device to transfer native inference checkpoints for one run within 15 minutes? "+
             "Only arm for a device you control and trust. Native state can contain private notes. Astro sharing must already be enabled.",
             "Authorize Poetic worker",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
-        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value).Save();
+        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value,pagedValues.Checked).Save();
         using var ct=new CancellationTokenSource(TimeSpan.FromMinutes(6));operation=ct;preparing=true;SetBusy(true);
         try{
             Append(worker?"Preparing and arming receiver…":"Preparing local engine/model fingerprint…");
@@ -165,6 +168,9 @@ internal sealed class PoeticLotusWindow:Form
                 Append(e.Stage+" — "+e.Message);
                 if(e.Transfer is {} t){
                     Append($"  Revision {t.Revision}: full {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
+                }
+                if(e.PageStats is {} p){
+                    Append($"  V pages revision {p.Revision}: {p.ResidentPages:N0}/{p.InventoryPages:N0} resident, {p.RequestedPages:N0} fetched / {p.ReusedPages:N0} reused; {p.RequestedBytes:N0} B fetched, {p.ReusedBytes:N0} B reused, {p.InventoryBytes-p.ResidentBytes:N0} B never hydrated so far; V wire {p.WireBytes:N0} B");
                 }
                 if(e.Context is {} c){
                     Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
