@@ -98,6 +98,19 @@ internal static class DistributedLotusChecks
             Check(serial.RemoteAccepted==5&&serial.Items.All(i=>i.Provider==bi.Pin&&i.Attempt==1),
                 "A busy eligible peer receives all waiting independent chunks; receipt completion releases its slot.");
             Check(a.RetainedReceiptCount==8&&b.RetainedReceiptCount==6,"Ordered receipt acknowledgment and one receipt per queued result.");
+            // The provider has given six operations, received none. A
+            // reciprocal allowance of six is now exhausted. A contributes
+            // one operation in the opposite direction to reopen one slot.
+            b.SetComputePolicy(new AstroSharePolicy(Enabled:true,ReciprocalOnly:true,StarterOperations:6));
+            var blocked=await a.TranslateBatchAsync(Request(["credit exhausted"],[bi.Pin]),ct);
+            Check(blocked.RemoteAccepted==0&&!pb.Calls.ContainsKey("credit exhausted"),"Exhausted reciprocal allowance prevents dispatch.");
+            a.SetComputePolicy(new AstroSharePolicy(Enabled:true));a.SetComputeGrant(bi.Pin,true);
+            var give=await b.TranslateBatchAsync(Request(["reciprocal contribution"],[ai.Pin]),ct);
+            Check(give.RemoteAccepted==1&&b.ContributionFor(ai.Pin).Received==1&&a.ContributionFor(bi.Pin).Provided==1,"Reciprocal contribution recorded on both sides.");
+            var reopen=await a.TranslateBatchAsync(Request(["credit reopened"],[bi.Pin]),ct);
+            Check(reopen.RemoteAccepted==1&&b.ContributionFor(ai.Pin).Provided==7&&b.ContributionFor(ai.Pin).Balance==-6,"One observed contribution reopens exactly one operation.");
+            var denyAgain=await a.TranslateBatchAsync(Request(["credit exhausted again"],[bi.Pin]),ct);
+            Check(denyAgain.RemoteAccepted==0&&!pb.Calls.ContainsKey("credit exhausted again"),"No overspending starter allowance.");
             Console.WriteLine("Three actual private TLS Mesh hosts: denied grants, independent distributed translation, binary leases, retry fences, receipts, revoke and foreground cancellation passed.");
         }
         finally{if(Directory.Exists(scratch))Directory.Delete(scratch,true);}

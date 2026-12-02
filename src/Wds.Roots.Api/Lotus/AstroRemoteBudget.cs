@@ -4,11 +4,12 @@ namespace Wds.Roots.Api.Lotus;
 public enum AstroForeground { Unknown=0, Clear=1, Busy=2 }
 // Admission estimates, not an allocation of physical VRAM or a preemption promise.
 public sealed record AstroSharePolicy(bool Enabled=false,bool AllowHeadless=false,int MaxOperations=2,
-    int RamFloorMiB=2048,int VramFloorMiB=512,int MaxCpuPercent=75,int MaxGpuPercent=70)
+    int RamFloorMiB=2048,int VramFloorMiB=512,int MaxCpuPercent=75,int MaxGpuPercent=70,
+    bool ReciprocalOnly=false,int StarterOperations=4)
 {
     public void Validate()
     {
-        if(MaxOperations is <1 or >2||RamFloorMiB is <1024 or >65536||VramFloorMiB is <256 or >65536||
+        if(StarterOperations is <0 or >64||MaxOperations is <1 or >2||RamFloorMiB is <1024 or >65536||VramFloorMiB is <256 or >65536||
             MaxCpuPercent is <10 or >90||MaxGpuPercent is <10 or >90)throw new ArgumentException("Invalid remote resource policy.");
     }
 }

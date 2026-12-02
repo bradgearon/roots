@@ -76,9 +76,11 @@
       computePolicy=capacity?.policy;
       byId("computeEnabled").checked=computePolicy?.enabled===true;
       byId("computeHeadless").checked=computePolicy?.allowHeadless===true;
+      byId("computeReciprocal").checked=computePolicy?.reciprocalOnly===true;
+      byId("computeStarter").value=computePolicy?.starterOperations??4;
       byId("computePolicySave").disabled=!computePolicy;
       byId("computeStatus").textContent=(state.available?"Verified translation profile":"No verified remote profile")+
-        " · "+(capacity?.reason||"capacity available")+" · incoming "+(capacity?.active??0)+" · accepted receipt cache "+state.retainedReceipts;
+        " · "+(capacity?.reason||"capacity available")+" · incoming "+(capacity?.active??0)+" · durable accepted receipts "+state.retainedReceipts+(state.ledgerWritable?"":" · ledger not writable");
       const list=byId("computePeers");
       const selected=new Set(Array.from(list.querySelectorAll("input[data-recipient]:checked")).map(x=>x.dataset.recipient));
       list.replaceChildren();
@@ -98,7 +100,9 @@
         });
         const recipient=document.createElement("input");recipient.type="checkbox";recipient.dataset.recipient=peer.pin;recipient.checked=selected.has(peer.pin);
         const send=document.createElement("label");send.append(recipient," Allow this explicit batch to send text to this Axon");
-        row.append(title,label,document.createElement("br"),send);list.append(row);
+        const credit=document.createElement("div");const counts=peer.contribution||{};
+        credit.textContent="Provided "+(counts.provided??0)+" · received "+(counts.received??0)+" · local reciprocal balance "+(counts.balance??0)+(peer.reciprocalEligible?"":" · incoming reciprocity unavailable");
+        row.append(title,credit,label,document.createElement("br"),send);list.append(row);
       }
     }catch{byId("computeStatus").textContent="Private compute controls unavailable.";}
   }
@@ -106,7 +110,7 @@
     if(!computePolicy)return;
     const save=byId("computePolicySave");save.disabled=true;
     try{
-      await computeRequest("compute/policy",{...computePolicy,enabled:byId("computeEnabled").checked,allowHeadless:byId("computeHeadless").checked});
+      await computeRequest("compute/policy",{...computePolicy,enabled:byId("computeEnabled").checked,allowHeadless:byId("computeHeadless").checked,reciprocalOnly:byId("computeReciprocal").checked,starterOperations:Number(byId("computeStarter").value)});
       await showCompute(computeToken);
     }catch{byId("computeStatus").textContent="Unable to apply policy.";save.disabled=false;}
   });

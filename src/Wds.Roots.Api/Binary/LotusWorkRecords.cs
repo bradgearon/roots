@@ -121,6 +121,13 @@ public static class LotusWorkRecords
         r.Result.Span.CopyTo(b[164..]);I64(b,196,r.AcceptedUnixMs);U32(b,204,r.MeterUnit);U64(b,208,r.Metered);
         RootsBinaryFrame.Sign(frame,ReceiptType,key);return frame;
     }
+    // Untrusted identity extraction used solely to verify a retained record.
+    public static LotusWorkKey ReadReceiptKey(ReadOnlyMemory<byte> frame)
+    {
+        var key=Get(Core(frame,ReceiptType,ReceiptSize,RootsBinaryFrame.SignedP256));
+        if(!Key(key))throw new InvalidDataException("Receipt key.");
+        return key;
+    }
     public static LotusReceiptRecord VerifyReceipt(ReadOnlyMemory<byte> frame,MeshReferenceTable table,ushort scheme,
         ReadOnlySpan<byte> ownerIdentity,ECDsa key,LotusWorkKey expected)
     {

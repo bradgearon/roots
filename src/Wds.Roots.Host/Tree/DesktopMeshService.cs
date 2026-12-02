@@ -77,6 +77,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         if(_peers.Count>8||_peers.Any(p=>!MeshGraphItem.IsHash(p.Pin)||!MeshGraphItem.IsHash(p.Token)))
             throw new InvalidDataException("Invalid saved Axon peers.");
         LoadAstroGrants();
+        OpenContributionLedger();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
         if(networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
@@ -571,6 +572,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         await astroProbe.WaitAsync();
         await batchGate.WaitAsync();batchGate.Dispose();
         await offerBrowse.WaitAsync();offerBrowse.Dispose();
+        contributionLedger?.Dispose();
         _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();astroProbe.Dispose();
     }
 }

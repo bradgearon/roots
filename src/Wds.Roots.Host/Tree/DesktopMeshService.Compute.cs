@@ -24,8 +24,23 @@ internal sealed partial class DesktopMeshService
     readonly Dictionary<string,long> computeGrants=new(StringComparer.Ordinal);
     readonly HashSet<string> activeComputePeers=new(StringComparer.Ordinal);
     long grantEpoch;
-    readonly Queue<(string Id,byte[] Bytes)> contributionReceipts=new();
-    readonly HashSet<string> receiptKeys=new(StringComparer.Ordinal);
+    ContributionLedger? contributionLedger;
+    string contributionError="";
+    void OpenContributionLedger()
+    {
+        try{contributionLedger=new ContributionLedger(Path.Combine(_directory,"lotus-contributions.rbin"),_identity.Pin);}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or CryptographicException or InvalidDataException){
+            contributionError=e.GetType().Name;
+            Console.Error.WriteLine("Local contribution ledger unavailable: "+e.GetType().Name);
+        }
+    }
+    internal BilateralContribution ContributionFor(string pin)=>contributionLedger?.For(pin)??new(0,0);
+    bool ReciprocityAllows(string peer,AstroSharePolicy policy)
+    {
+        if(contributionLedger is not {Writable:true})return false;
+        var balance=contributionLedger.For(peer);
+        return !policy.ReciprocalOnly||balance.Provided<balance.Received+policy.StarterOperations;
+    }
     readonly SemaphoreSlim batchGate=new(1,1);
     internal void AttachCompute(AstroComputeRuntime runtime)=>Volatile.Write(ref compute,runtime);
     internal void SetComputePolicy(AstroSharePolicy policy)
@@ -47,10 +62,11 @@ internal sealed partial class DesktopMeshService
         var runtime=Volatile.Read(ref compute);
         var capacity=runtime?.Capacity();
         lock(_gate)return new {available=runtime?.Profile.Length==32,capacity,
-            peers=_peers.Select(p=>new {pin=p.Pin,grant=computeGrants.ContainsKey(p.Pin),active=activeComputePeers.Contains(p.Pin)}).ToArray(),
-            retainedReceipts=contributionReceipts.Count,remoteExecution="explicit_private_translation_batch"};
+            peers=_peers.Select(p=>new {pin=p.Pin,grant=computeGrants.ContainsKey(p.Pin),active=activeComputePeers.Contains(p.Pin),
+                contribution=ContributionFor(p.Pin),reciprocalEligible=runtime!=null&&ReciprocityAllows(p.Pin,runtime.Budget.Policy)}).ToArray(),
+            retainedReceipts=contributionLedger?.Count??0,ledgerWritable=contributionLedger?.Writable??false,ledgerError=contributionError,remoteExecution="explicit_private_translation_batch"};
     }
-    internal int RetainedReceiptCount {get{lock(_gate)return contributionReceipts.Count;}}
+    internal int RetainedReceiptCount=>contributionLedger?.Count??0;
     bool ComputeAllowed(string member,AstroComputeRuntime runtime,long epoch)
     {
         lock(_gate)return _enabled&&_lan&&ReferenceEquals(compute,runtime)&&!runtime.Stopping.IsCancellationRequested&&
@@ -63,7 +79,7 @@ internal sealed partial class DesktopMeshService
             var runtime=compute;
             if(runtime==null||runtime.Profile.Length!=32||!_enabled||!_lan||!_peers.Any(p=>p.Pin==member)||
                 !computeGrants.TryGetValue(member,out long epoch)||runtime.Stopping.IsCancellationRequested||
-                !runtime.Budget.Policy.Enabled)return null;
+                !runtime.Budget.Policy.Enabled||!ReciprocityAllows(member,runtime.Budget.Policy))return null;
             return (runtime,epoch);
         }
     }
@@ -72,14 +88,14 @@ internal sealed partial class DesktopMeshService
         ct.ThrowIfCancellationRequested();
         if(!ComputeAllowed(member,runtime,epoch)||!runtime.MayContinue())throw new IOException("Compute grant or resource budget withdrawn.");
     }
-    void RetainReceipt(LotusReceiptRecord receipt,byte[] bytes)
+    bool RetainReceipt(byte[] receipt,byte[] lease,byte[] ownerCertificate,byte[] workerCertificate)
     {
-        string id=Convert.ToHexString(receipt.Key.Scope.Span)+"/"+receipt.Key.Instance.ToString("N")+"/"+receipt.Key.Request.ToString("N")+"/"+receipt.Chunk;
-        lock(_gate)
-        {
-            if(!receiptKeys.Add(id))return;
-            if(contributionReceipts.Count>=256)receiptKeys.Remove(contributionReceipts.Dequeue().Id);
-            contributionReceipts.Enqueue((id,bytes));
+        try{
+            bool recorded=contributionLedger?.Record(lease,receipt,ownerCertificate,workerCertificate)==true;
+            if(!recorded)Volatile.Write(ref contributionError,"storage_unavailable_or_quota");
+            return recorded;
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or ArgumentException){
+            Volatile.Write(ref contributionError,e.GetType().Name);return false;
         }
     }
     async Task ServeComputeOfferAsync(SslStream tls,string member,string challenge,AstroComputeRuntime runtime,long epoch,CancellationToken ct)
@@ -94,7 +110,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate)
         {
-            if(!ComputeAllowed(member,runtime,epoch)||!activeComputePeers.Add(member))throw new IOException("Peer compute already active or revoked.");
+            if(!ComputeAllowed(member,runtime,epoch)||!ReciprocityAllows(member,runtime.Budget.Policy)||!activeComputePeers.Add(member))throw new IOException("Peer compute already active or revoked.");
         }
         byte[]? acceptedReceipt=null;
         try
@@ -108,6 +124,7 @@ internal sealed partial class DesktopMeshService
                 !request.Profile.Span.SequenceEqual(runtime.Profile.Span)||
                 !request.Key.Manifest.Span.SequenceEqual(LotusTranslationProtocol.Manifest(runtime.Profile.Span)))
                 throw new InvalidDataException("Lotus dispatch scope/profile/deadline.");
+            if(contributionLedger?.Contains(request.Key,chunk)==true)throw new InvalidDataException("Already accepted contribution.");
             byte[] input=await ReadBinaryAsync(tls,LotusTranslationProtocol.MaxInputBytes+44,ct);
             if(input.Length!=request.InputBytes||!CryptographicOperations.FixedTimeEquals(SHA256.HashData(input),request.Input.Span))
                 throw new InvalidDataException("Lotus input digest.");
@@ -169,7 +186,7 @@ internal sealed partial class DesktopMeshService
                     receipt.MeterUnit!=1||receipt.Metered!=1||receipt.AcceptedUnixMs>lease.ExpiresUnixMs)
                     throw new InvalidDataException("Contribution receipt mismatch.");
                 // Acceptance does not prove truth or create money/credit.
-                RetainReceipt(receipt,receiptBytes);acceptedReceipt=receiptBytes;
+                if(RetainReceipt(receiptBytes,leaseBytes,memberCertificate,_identity.Certificate.RawData))acceptedReceipt=receiptBytes;
             }
             finally
             {
@@ -272,7 +289,8 @@ internal sealed partial class DesktopMeshService
         byte[] receiptBytes=LotusWorkRecords.Encode(receipt,ownerKey);
         ct.ThrowIfCancellationRequested();
         if(ledger.Accept(claim,output,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())==null)throw new IOException("Stale or duplicate result.");
-        RetainReceipt(receipt,receiptBytes);
+        // Acceptance is not retried if local receipt storage is unavailable.
+        RetainReceipt(receiptBytes,leaseFrame,_identity.Certificate.RawData,cert.RawData);
         // Result acceptance is authoritative at the requester. Loss of the
         // receipt acknowledgement does not execute this accepted chunk again.
         try

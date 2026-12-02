@@ -87,6 +87,7 @@
     "1029": "Lotus translation input",
     "1030": "Lotus translation output",
     "1031": "Lotus receipt acknowledgment (exact receipt SHA256)",
+    "1032": "Local durable bilateral signed lease and contribution receipt record",
     "1281": "Surface text observation retention record",
     "1282": "Native Surface observation",
     "1283": "Native Surface scene begin",

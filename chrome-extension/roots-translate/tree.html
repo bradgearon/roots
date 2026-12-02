@@ -75,6 +75,8 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <p class="muted">Remote serving is off on startup. Grant specific private Axons access to this device separately from selecting recipients for an explicit text batch. No automatic screen or audio offloading.</p>
 <div id="computeStatus" role="status"></div>
 <label><input id="computeEnabled" type="checkbox"> Serve authorized private Axons</label><br>
+<label><input id="computeReciprocal" type="checkbox"> Require reciprocal contributions (starter allowance below)</label><br>
+<label>Starter operations per private Axon <input id="computeStarter" type="number" min="0" max="64" value="4"></label><br>
 <label><input id="computeHeadless" type="checkbox"> Allow remote work when interactive foreground state is unknown</label><br>
 <button id="computePolicySave" type="button">Apply serving policy</button>
 <div id="computePeers"></div>
