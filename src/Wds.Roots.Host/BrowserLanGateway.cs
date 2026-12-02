@@ -99,6 +99,9 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
                     certificate=Convert.ToBase64String(_stable.RawData),signature,proof=BrowserLanProtocol.HostProof(_secret,transcript)},ctx.RequestAborted);
                 return;
             }
+            // Deliberate, isolated opt-in to Kestrel's experimental WebTransport API.
+            // Keep the rest of Roots under the normal preview-feature analyzer.
+#pragma warning disable CA2252
             var feature=ctx.Features.Get<IHttpWebTransportFeature>();
             if(ctx.Connection.LocalPort!=BrowserLanProtocol.TransportPort||ctx.Request.Path!="/roots/browser/v2/socket"||
                 !ExtensionOrigin(origin)||feature?.IsWebTransportRequest!=true)
@@ -127,6 +130,7 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
             }
             catch(Exception e) when(e is OperationCanceledException or IOException or WebSocketException or JsonException or InvalidDataException or InvalidOperationException){}
             finally{_sessions.Release();}
+#pragma warning restore CA2252
         });
         await _app.StartAsync(ct);
     }
