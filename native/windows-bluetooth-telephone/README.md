@@ -40,15 +40,42 @@ No claim is made that the Android call-audio chooser will expose Roots.
 
 ## Build (on Windows x64)
 
-Use an x64 Visual Studio Developer Command Prompt with matching Windows SDK
-and WDK installed (no Python). Run:
+Use Visual Studio 2022 with Desktop development with C++. A full machine-wide
+WDK install is not needed for the NuGet path. The scripts locate VS2022 via
+vswhere and initialize its x64 build environment. The official VS WDK
+integration component must be installed to provide the driver toolset.
 
+    setup-bluetooth-wdk.cmd
     build-bluetooth-telephone.cmd
 
-This builds the unsigned driver, roots-bt-probe.exe, roots-bt-telephone.exe,
-and the portable bounded-PCM queue test, then runs that queue test.
-No installation, signing-policy changes or system-default audio changes
-are performed by the build.
+The build restores dependencies automatically. Standalone setup is optional.
+If the VS component is absent, explicitly allow the VS Installer to add it
+(elevation may be requested):
+
+    build-bluetooth-telephone.cmd -InstallVsComponent
+
+Or run setup-bluetooth-wdk.cmd -InstallVsComponent first. Close VS normally
+if requested. The script does not force-close applications or restart Windows.
+If the installer requires a restart, rerun the build afterward.
+
+Pinned NuGet packages: Microsoft.Windows.WDK.x64, Microsoft.Windows.SDK.CPP
+and Microsoft.Windows.SDK.CPP.x64, all 10.0.26100.6584 (VS2022 supported kit).
+They are restored from nuget.org into the ignored
+build/windows-bluetooth-telephone/packages directory and reused. The pinned
+NuGet CLI is downloaded from Microsoft's distribution server and its
+Authenticode signature checked; restore requires signed packages.
+The driver imports the NuGet build properties/targets and the user-mode
+worker uses matching SDK headers and libraries. No automatic kit upgrades.
+
+Optional: -VsInstallPath "C:\...\2022\..." selects a VS instance. If you
+already have a compatible installed WDK, use
+build-bluetooth-telephone.cmd -InstalledWdk. No silent fallback.
+
+The build produces the unsigned driver, roots-bt-probe.exe,
+roots-bt-telephone.exe, and runs the bounded-PCM queue test. A driver
+MSBuild binary log is saved as driver-build.binlog. No driver installation
+or machine signing-policy changes. NuGet bootstrap and the Windows build
+still require local qualification.
 
 Output: build/windows-bluetooth-telephone.
 
