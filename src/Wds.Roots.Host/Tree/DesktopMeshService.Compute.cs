@@ -96,6 +96,7 @@ internal sealed partial class DesktopMeshService
         {
             if(!ComputeAllowed(member,runtime,epoch)||!activeComputePeers.Add(member))throw new IOException("Peer compute already active or revoked.");
         }
+        byte[]? acceptedReceipt=null;
         try
         {
             var (request,chunk,fence)=LotusTranslationProtocol.ReadDispatch(await ReadBinaryAsync(tls,2048,ct));
@@ -168,7 +169,7 @@ internal sealed partial class DesktopMeshService
                     receipt.MeterUnit!=1||receipt.Metered!=1||receipt.AcceptedUnixMs>lease.ExpiresUnixMs)
                     throw new InvalidDataException("Contribution receipt mismatch.");
                 // Acceptance does not prove truth or create money/credit.
-                RetainReceipt(receipt,receiptBytes);
+                RetainReceipt(receipt,receiptBytes);acceptedReceipt=receiptBytes;
             }
             finally
             {
@@ -181,6 +182,8 @@ internal sealed partial class DesktopMeshService
             }
         }
         finally{lock(_gate)activeComputePeers.Remove(member);}
+        // Acknowledgment follows release of provider and peer reservations.
+        if(acceptedReceipt!=null)await WriteBinaryAsync(tls,LotusTranslationProtocol.EncodeReceiptAck(acceptedReceipt),ct);
     }
 
     sealed class ComputeRoute(string pin,AstroComputeOffer offer,double exchangeMs)
@@ -249,8 +252,14 @@ internal sealed partial class DesktopMeshService
         RetainReceipt(receipt,receiptBytes);
         // Result acceptance is authoritative at the requester. Loss of the
         // receipt acknowledgement does not execute this accepted chunk again.
-        try{await WriteBinaryAsync(session.Tls,receiptBytes,ct);}
-        catch(Exception e) when(e is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or System.Net.Sockets.SocketException){}
+        try
+        {
+            using var ackDeadline=Deadline(ct,2000);
+            await WriteBinaryAsync(session.Tls,receiptBytes,ackDeadline.Token);
+            byte[] ack=await ReadBinaryAsync(session.Tls,128,ackDeadline.Token);
+            if(!LotusTranslationProtocol.VerifyReceiptAck(ack,receiptBytes))throw new InvalidDataException("Invalid receipt acknowledgment.");
+        }
+        catch(Exception e) when(e is IOException or InvalidDataException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or System.Net.Sockets.SocketException){}
         return translated;
     }
 
@@ -279,18 +288,45 @@ internal sealed partial class DesktopMeshService
                 (await Task.WhenAll(request.Peers.Select(pin=>ProbeComputeAsync(pin,runtime,ct)))).OfType<ComputeRoute>().ToArray():[];
             var scope=LotusTranslationProtocol.Scope(_identity.Pin);
             var manifest=runtime.Profile.Length==32?LotusTranslationProtocol.Manifest(runtime.Profile.Span):new byte[32];
+            // Local batch arbitration only. Notify waiters when a provider
+            // finishes; never add a polling queue to the live renderer path.
+            var routeGate=new object();
+            var routeChanged=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Release(ComputeRoute route)
+            {
+                lock(routeGate)
+                {
+                    route.Busy=0;var previous=routeChanged;
+                    routeChanged=new(TaskCreationOptions.RunContinuationsAsynchronously);previous.TrySetResult();
+                }
+            }
             async ValueTask Run(int index,CancellationToken work)
             {
                 var id=Guid.NewGuid();var key=new LotusWorkKey(scope,instance,id,manifest);
                 long attempt=0;string error="no_eligible_provider";
                 var ordered=routes.OrderBy(route=>route.Offer.EstimateMilliseconds(inputs[index].Length,request.MaxTokens,route.ExchangeMs)).ToArray();
-                foreach(var route in ordered)
+                var attempted=new HashSet<string>(StringComparer.Ordinal);
+                while(true)
                 {
                     work.ThrowIfCancellationRequested();
                     long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    double estimate=route.Offer.EstimateMilliseconds(inputs[index].Length,request.MaxTokens,route.ExchangeMs);
-                    if(route.Offer.ExpiresUnixMs<=now||!double.IsFinite(estimate)||estimate+500>Math.Min(until-now,14_000))continue;
-                    if(Interlocked.CompareExchange(ref route.Busy,1,0)!=0)continue;
+                    ComputeRoute? route=null;double estimate=0;Task? wait=null;
+                    lock(routeGate)
+                    {
+                        foreach(var candidate in ordered)
+                        {
+                            double ms=candidate.Offer.EstimateMilliseconds(inputs[index].Length,request.MaxTokens,candidate.ExchangeMs);
+                            if(attempted.Contains(candidate.Pin)||candidate.Offer.ExpiresUnixMs<=now||!double.IsFinite(ms)||
+                                ms+500>Math.Min(until-now,14_000))continue;
+                            if(candidate.Busy!=0){wait=routeChanged.Task;continue;}
+                            candidate.Busy=1;attempted.Add(candidate.Pin);route=candidate;estimate=ms;break;
+                        }
+                    }
+                    if(route==null)
+                    {
+                        if(wait==null||request.LocalFallback)break;
+                        await wait.WaitAsync(work);continue;
+                    }
                     ChunkClaim? claim=null;
                     try
                     {
@@ -306,7 +342,7 @@ internal sealed partial class DesktopMeshService
                     catch(Exception e) when(e is IOException or InvalidDataException or OperationCanceledException or CryptographicException or
                         ArgumentException or InvalidOperationException or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or OverflowException)
                     {error="remote_attempt_failed";if(claim!=null)ledger.Abandon(claim);work.ThrowIfCancellationRequested();}
-                    finally{Volatile.Write(ref route.Busy,0);}
+                    finally{Release(route);}
                 }
                 if(request.LocalFallback)
                 {

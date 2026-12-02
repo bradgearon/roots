@@ -84,6 +84,7 @@
     "1028": "Lotus signed accepted contribution receipt",
     "1029": "Lotus translation input",
     "1030": "Lotus translation output",
+    "1031": "Lotus receipt acknowledgment (exact receipt SHA256)",
     "1281": "Surface text observation retention record"
   },
   "reservedRanges": {

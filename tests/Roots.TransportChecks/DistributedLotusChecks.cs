@@ -93,6 +93,11 @@ internal static class DistributedLotusChecks
             Check((await foreground).RemoteAccepted==0,"Foreground work interrupts remote lease.");
             await Until(()=>pb.Cancelled.ContainsKey("foreground")&&rb.Local.Capacity.RemoteActive==0,ct);
             Check(a.RetainedReceiptCount==3,"No receipt for revoked or foreground-interrupted work.");
+            Volatile.Write(ref busy,0);
+            var serial=await a.TranslateBatchAsync(Request(["queued 1","queued 2","queued 3","queued 4","queued 5"],[bi.Pin]),ct);
+            Check(serial.RemoteAccepted==5&&serial.Items.All(i=>i.Provider==bi.Pin&&i.Attempt==1),
+                "A busy eligible peer receives all waiting independent chunks; receipt completion releases its slot.");
+            Check(a.RetainedReceiptCount==8&&b.RetainedReceiptCount==6,"Ordered receipt acknowledgment and one receipt per queued result.");
             Console.WriteLine("Three actual private TLS Mesh hosts: denied grants, independent distributed translation, binary leases, retry fences, receipts, revoke and foreground cancellation passed.");
         }
         finally{if(Directory.Exists(scratch))Directory.Delete(scratch,true);}

@@ -10,7 +10,7 @@ namespace Wds.Roots.Api.Binary;
 // and prompt adapter remain at the existing model boundary.
 public static class LotusTranslationProtocol
 {
-    public const ushort InputType=0x0405,OutputType=0x0406;
+    public const ushort InputType=0x0405,OutputType=0x0406,ReceiptAckType=0x0407;
     public const int MaxInputBytes=8192,MaxOutputBytes=32768,MaxTokens=512;
     static readonly UTF8Encoding Utf8=new(false,true);
     static bool Language(string? s)=>s is {Length:>=2 and <=8}&&s.All(c=>c is >= 'a' and <= 'z' or '-');
@@ -57,6 +57,16 @@ public static class LotusTranslationProtocol
         string text=Utf8.GetString(RootsBinaryFrame.Read(frame,OutputType).Core);
         if(string.IsNullOrWhiteSpace(text)||text.Contains('\0'))throw new InvalidDataException("Invalid translation output.");
         return text;
+    }
+    public static byte[] EncodeReceiptAck(ReadOnlySpan<byte> receipt)
+    {
+        var frame=RootsBinaryFrame.Allocate(ReceiptAckType,32);
+        SHA256.HashData(receipt,frame.AsSpan(20));return frame;
+    }
+    public static bool VerifyReceiptAck(ReadOnlySpan<byte> frame,ReadOnlySpan<byte> receipt)
+    {
+        var core=RootsBinaryFrame.Read(frame,ReceiptAckType).Core;
+        return core.Length==32&&CryptographicOperations.FixedTimeEquals(core,SHA256.HashData(receipt));
     }
     // Required by the negotiated translation dispatch profile. The base
     // request offsets are unchanged; extension tag 1 carries chunk + attempt.
