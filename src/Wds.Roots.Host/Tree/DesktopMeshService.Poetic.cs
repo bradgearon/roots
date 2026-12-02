@@ -8,7 +8,7 @@ namespace Wds.Roots.Host;
 
 internal sealed partial class DesktopMeshService
 {
-    const string PoeticOp="lotus.poetic.state.v3";
+    const string PoeticOp="lotus.poetic.state.v4";
     PoeticPrepared? poeticProvider;
     string? poeticArmed;
     DateTimeOffset poeticArmUntil;
@@ -183,25 +183,28 @@ internal sealed partial class DesktopMeshService
         try{
             RequirePoetic(lease);
             var ready=PoeticMessage(PoeticOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
+            bool retain=lease.Provider.Settings.PagedValues&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
+            ready["retain_pages"]=retain;
             if(enroll)ready["member_token"]=grant;
             await WriteAsync(tls,ready,handshake);
-            await ServePoeticAsync(tls,lease);
+            await ServePoeticAsync(tls,lease,retain);
         }catch(Exception e) when(e is not OutOfMemoryException){
             // Never inject JSON into an unfinished binary frame or echo peer data.
             Console.Error.WriteLine("Poetic worker stopped: "+e.GetType().Name);
         }finally{await FinishPoeticAsync(lease,watch);}
     }
 
-    async Task ServePoeticAsync(SslStream tls,PoeticLease lease)
+    async Task ServePoeticAsync(SslStream tls,PoeticLease lease,bool retain)
     {
         var ct=lease.Token;var wire=PoeticWireFor(tls,()=>RequirePoetic(lease));
         await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:true);
         var initial=await PoeticCache.ReceiveAsync(wire,engine.FileFor(1),lease.Run,1,null,ct);
         ValuePageReceiver? basePages=null;
+        var retention=retain?new PoeticPageRetention(PoeticPageRetention.Root,lease.Provider.Profile,lease.Peer):null;
         int[] baseTokens;
         var initialAck=ReadyCheckpoint(initial.Index,initial.Transfer);
         if(lease.Provider.Settings.PagedValues){
-            basePages=await ValuePageReceiver.ReceiveAsync(wire,tls,initial.Index,null,ct);
+            basePages=await ValuePageReceiver.ReceiveAsync(wire,tls,initial.Index,null,ct,retention);
             baseTokens=PoeticCache.ReadSlotTokens(initial.Index.FilePath);
             if(baseTokens.Length!=initial.Index.Manifest.Tokens)throw new InvalidDataException("Initial core token count.");
             await basePages.SeedAsync(ct);basePages.Attach(initialAck);
@@ -211,7 +214,7 @@ internal sealed partial class DesktopMeshService
         if(CommonPrefix(baseTokens,PoeticCache.ReadSlotTokens(updated.Index.FilePath))<Math.Max(1,baseTokens.Length-16))
             throw new InvalidDataException("The new state does not preserve the shared prefix.");
         if(basePages!=null){
-            var pages=await ValuePageReceiver.ReceiveAsync(wire,tls,updated.Index,basePages,ct);
+            var pages=await ValuePageReceiver.ReceiveAsync(wire,tls,updated.Index,basePages,ct,retention,lease.Provider.PairedGpu);
             // The native restore reads resident keys and structural metadata.
             // Only the final value page per layer is materialized here.
             int[] pagedTokens=await pages.WithBrokerAsync(()=>engine.RestoreAsync(updated.Index,ct),lease);
@@ -298,7 +301,7 @@ internal sealed partial class DesktopMeshService
             await Emit(new("BackgroundPrepared","Prefilled shared notes and saved real native state.",Metrics:prefill.Metrics));
 
             RequirePoetic(lease);
-            var requestHeader=PoeticMessage(PoeticOp,request.Run);requestHeader["profile"]=lease.Provider.Profile;
+            var requestHeader=PoeticMessage(PoeticOp,request.Run);requestHeader["profile"]=lease.Provider.Profile;requestHeader["retain_pages"]=lease.Provider.Settings.RetainPages;
             var connected=await ConnectAsync(Current(request.Peer),requestHeader,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,PoeticOp,request.Run);
@@ -312,7 +315,7 @@ internal sealed partial class DesktopMeshService
             var baseStats=firstPages?.Verify(initialAck);
             await Emit(new(firstPages==null?"BackgroundRestored":"BackgroundSeeded",firstPages==null?
                 "Peer restored the initial token sequence and native state.":
-                "Peer retained the key core, value inventory and first/last value pages.",baseTransfer,PageStats:baseStats));
+                "Peer retained the numerical core, page inventory and first/last pages.",baseTransfer,PageStats:baseStats));
 
             var a=await local.CompleteAsync(initialTokens,PoeticBackend.WriteTokens,ct);
             await Emit(new("OpeningWritten","Local writer completed the opening.",Metrics:a.Metrics,Text:a.Text));
@@ -345,7 +348,7 @@ internal sealed partial class DesktopMeshService
             VerifyCheckpointAck(deltaAck,second,delta);
             var restoredStats=secondPages?.Verify(deltaAck);
             await Emit(new("DeltaRestored",secondPages==null?"Peer reconstructed and restored the verified revised state.":
-                "Peer restored the key core; remaining value pages can fault in on live attention.",delta,PageStats:restoredStats));
+                "Peer restored the numerical core; remaining pages can fault in on live attention.",delta,PageStats:restoredStats));
 
             var answer=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);CheckPoetic(answer,"poetic.result.v1",request.Run);
             RequirePoetic(lease);
@@ -354,6 +357,7 @@ internal sealed partial class DesktopMeshService
             if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(continuation)||continuation.Length>12000||
                 m==null||m.CachedTokens<0||m.CachedTokens>tokens.Length||m.PromptTokens<0||m.PromptTokens>tokens.Length||
                 m.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
+                m.GpuPageUploads<0||m.GpuPageHits<0||m.GpuPageEvictions<0||m.GpuPoolBytes<0||m.GpuPoolBytes>256L*1024*1024||m.PredictedPages<0||m.PredictionHits<0||m.PredictionHits>m.PredictedPages||
                 m.QuestEvents<0||m.QuestSelectedPages<0||m.QuestEligiblePages<0||m.QuestSelectedPages>m.QuestEligiblePages||
                 m.QuestEvents>0&&(m.QuestSelectedPages==0||m.QuestSelectedPages==m.QuestEligiblePages)||
                 !double.IsFinite(m.PromptMs)||m.PromptMs<0||!double.IsFinite(m.GenerationMs)||m.GenerationMs<0)
@@ -363,6 +367,9 @@ internal sealed partial class DesktopMeshService
             var receipt=PoeticMessage("poetic.result.accepted.v1",request.Run);receipt["digest"]=second.Manifest.Digest;
             if(secondPages!=null)receipt["pages_digest"]=secondPages.Digest;
             await WriteAsync(session.Tls,receipt,ct);
+            if(lease.Provider.PairedGpu&&m.GpuPageUploads==0){
+                await Emit(new("Unqualified","No actual CUDA K/V page uploads were reported; GPU paging is not qualified."));return;
+            }
             if(lease.Provider.Settings.QuestPages>0&&m.QuestEvents==0){
                 await Emit(new("Unqualified","Both halves retained, but no actual native Quest pruning was observed on the worker. Try a longer context or lower page budget."));
                 return;
