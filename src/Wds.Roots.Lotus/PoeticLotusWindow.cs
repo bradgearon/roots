@@ -167,10 +167,10 @@ internal sealed class PoeticLotusWindow:Form
                 if(IsDisposed)break;
                 Append(e.Stage+" — "+e.Message);
                 if(e.Transfer is {} t){
-                    Append($"  Revision {t.Revision}: full {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
+                    Append($"  Revision {t.Revision}: {(pagedValues.Checked?"K core":"full slot")} {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
                 }
                 if(e.PageStats is {} p){
-                    Append($"  V pages revision {p.Revision}: {p.ResidentPages:N0}/{p.InventoryPages:N0} resident, {p.RequestedPages:N0} fetched / {p.ReusedPages:N0} reused; {p.RequestedBytes:N0} B fetched, {p.ReusedBytes:N0} B reused, {p.InventoryBytes-p.ResidentBytes:N0} B never hydrated so far; V wire {p.WireBytes:N0} B");
+                    Append($"  V pages revision {p.Revision}: {p.ResidentPages:N0}/{p.InventoryPages:N0} resident, {p.RequestedPages:N0} fetched / {p.ReusedPages:N0} reused; {p.RequestedBytes:N0} B fetched, {p.ReusedBytes:N0} B reused, {p.InventoryBytes-p.ResidentBytes:N0} B unhydrated at this stage; V wire {p.WireBytes:N0} B");
                 }
                 if(e.Context is {} c){
                     Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
