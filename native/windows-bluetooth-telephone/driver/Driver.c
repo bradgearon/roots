@@ -19,6 +19,7 @@
 typedef struct _FILE_STATE {
     volatile LONG Disconnected;
     BOOLEAN Attempted; // under Control lock; one opening attempt per handle
+    BOOLEAN Closed;    // prevents a queued OPEN after file cleanup
 } FILE_STATE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_STATE, FileState)
 
@@ -40,7 +41,6 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL RootsControl;
 EVT_WDF_FILE_CLEANUP RootsCleanup;
 EVT_WDF_DEVICE_D0_ENTRY RootsD0Entry;
 EVT_WDF_DEVICE_D0_EXIT RootsD0Exit;
-static PFNSCO_INDICATION_CALLBACK ScoNotify;
 
 static NTSTATUS Profile(WDFDEVICE device, BTH_PROFILE_DRIVER_INTERFACE* profile)
 {
@@ -191,7 +191,7 @@ static NTSTATUS OpenLocked(WDFDEVICE device, WDFFILEOBJECT file,
     struct _BRB_SCO_GET_CHANNEL_INFO* info;
     NTSTATUS status;
     ULONG packets;
-    if (!s->Powered || s->Quarantined || s->Owner || FileState(file)->Attempted)
+    if (!s->Powered || s->Quarantined || s->Owner || FileState(file)->Attempted || FileState(file)->Closed)
         return STATUS_DEVICE_NOT_READY;
     FileState(file)->Attempted = TRUE;
     output->Stage = 1;
@@ -416,6 +416,7 @@ VOID RootsCleanup(WDFFILEOBJECT file)
     WDFDEVICE device = WdfFileObjectGetDevice(file);
     DEVICE_STATE* s = DeviceState(device);
     WdfWaitLockAcquire(s->Control, NULL);
+    FileState(file)->Closed = TRUE;
     (VOID)CloseLocked(device, file);
     WdfWaitLockRelease(s->Control);
 }

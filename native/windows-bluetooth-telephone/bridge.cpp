@@ -266,11 +266,11 @@ public:
         auto bytes=io.finish();
         if(bytes!=sizeof(out)||out.Version!=ROOTS_SCO_ABI||out.Size!=sizeof(out))
             throw std::runtime_error("Driver channel ABI mismatch.");
-        std::printf("Open stage=%lu NTSTATUS=0x%08lX BT=0x%lX\n",
+        std::wprintf(L"Open stage=%lu NTSTATUS=0x%08lX BT=0x%lX\n",
             out.Stage,static_cast<ULONG>(out.Status),out.BluetoothStatus);
         if(out.Status!=0||out.Stage!=4)throw std::runtime_error("SCO open/negotiation failed.");
         opened_=true;
-        std::printf("Link=%lu packet=0x%lX format=0x%lX tx=%lu rx=%lu transfer_unit_ms=%lu latency=%lu\n",
+        std::wprintf(L"Link=%lu packet=0x%lX format=0x%lX tx=%lu rx=%lu transfer_unit_ms=%lu latency=%lu\n",
             out.LinkType,out.PacketType,out.ContentFormat,out.TransmitBandwidth,out.ReceiveBandwidth,
             out.TransferUnitMs,out.MaxLatency);
         return out;
@@ -385,7 +385,7 @@ public:
         if(!found)throw std::runtime_error("Phone did not expose the HFP call indicator.");
         (void)prefix(command("AT+CIND?"),"+CIND:");
         (void)command("AT+CMER=3,0,0,1");
-        std::printf("HFP signaling ready (CVSD only). Make/answer the test call manually on your phone.\n");
+        std::wprintf(L"HFP signaling ready (CVSD only). Make/answer the test call manually on your phone.\n");
     }
     bool activeCall(){
         std::string values=prefix(command("AT+CIND?"),"+CIND:");
@@ -543,7 +543,7 @@ static int bridge(const Options& o){
     }
     if(ms>80||ms*16>ROOTS_SCO_MAX_PCM_BYTES)throw std::runtime_error("Unsupported PCM chunk duration.");
     ULONG samples=ms*8;
-    std::printf("Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
+    std::wprintf(L"Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
     Session s;std::vector<std::thread> workers;workers.reserve(4);
     auto start=[&](auto fn){
         workers.emplace_back([&,fn]{try{fn();}catch(const std::exception& e){s.fail(e);}
@@ -555,14 +555,14 @@ static int bridge(const Options& o){
         start([&]{receive(s,driver.handle(),samples);});
         start([&]{transmit(s,driver.handle(),samples);});
         while(WaitForSingleObject(stopEvent,500)==WAIT_TIMEOUT){
-            if(!hfp.activeCall()){std::printf("Call ended.\n");break;}
+            if(!hfp.activeCall()){std::wprintf(L"Call ended.\n");break;}
         }
     }catch(const std::exception& e){s.fail(e);}
     s.stop();
     // All OVERLAPPED buffers survive cancellation until the driver completes.
     for(auto& worker:workers)if(worker.joinable())worker.join();
     driver.close();
-    std::printf("Audio stopped. RX=%llu TX=%llu samples; RX drop=%llu TX drop=%llu speaker silence=%llu samples.\n",
+    std::wprintf(L"Audio stopped. RX=%llu TX=%llu samples; RX drop=%llu TX drop=%llu speaker silence=%llu samples.\n",
         static_cast<unsigned long long>(s.rxSamples.load()),static_cast<unsigned long long>(s.txSamples.load()),
         static_cast<unsigned long long>(s.incoming.dropped()),static_cast<unsigned long long>(s.outgoing.dropped()),
         static_cast<unsigned long long>(s.underruns.load()));
