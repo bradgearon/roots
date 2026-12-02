@@ -13,7 +13,7 @@ using Wds.Roots.Host.Runtime;
 namespace Wds.Roots.Host;
 
 internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,long ModelBytes,
-    IReadOnlyDictionary<string,(long Length,long Modified)> Files)
+    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine)
 {
     public bool Gpu=>Settings.GpuLayers!=0;
     public string ModelName=>Path.GetFileName(Settings.ModelPath);
@@ -42,13 +42,14 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             !dlls.Any(p=>Path.GetFileName(p).Equals("ggml.dll",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
         await VerifyVersionAsync(s.EnginePath,ct);
-        if(s.QuestPages>0&&File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)))
-            .AsSpan().IndexOf("roots-quest-v1 active pages="u8)<0)
+        bool questEngine=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)))
+            .AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
+        if(s.QuestPages>0&&!questEngine)
             throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages);
+        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(questEngine?"off":"auto"));
         foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
             ct.ThrowIfCancellationRequested();
             var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
@@ -58,7 +59,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             files.Add(p,(size,stamp));
             Add((p==s.ModelPath?"model":Path.GetFileName(p).ToLowerInvariant())+"|"+size+"|"+Convert.ToHexString(hash));
         }
-        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files);
+        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine);
     }
     static async Task VerifyVersionAsync(string exe,CancellationToken ct)
     {
@@ -125,8 +126,11 @@ internal sealed class PoeticBackend : IAsyncDisposable
             "--sleep-idle-seconds","-1","--slots","--slot-save-path",dir+Path.DirectorySeparatorChar,
             "--alias",alias,"--api-key",secret,"--jinja","--no-webui"})start.ArgumentList.Add(arg);
         start.Environment.Remove("ROOTS_QUEST_PAGES");
-        if(p.Settings.QuestPages>0){
+        if(p.Settings.QuestPages>0)
             start.Environment["ROOTS_QUEST_PAGES"]=p.Settings.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Patched exact mode uses the same non-flash graph as Quest for
+        // a controlled quality comparison. Stock exact mode is unchanged.
+        if(p.QuestEngine){
             start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add("off");
         }
         var quest=new QuestLog();
