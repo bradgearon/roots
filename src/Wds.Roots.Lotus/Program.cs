@@ -45,7 +45,7 @@ internal sealed class LotusWindow : Form
         Text="Roots · Lotuses";
         MinimumSize=new Size(860,650);Size=new Size(1060,800);StartPosition=FormStartPosition.CenterScreen;
         phone.Text=address;Font=new Font("Segoe UI",10);
-        var split=new SplitContainer{Dock=DockStyle.Fill,SplitterDistance=270,FixedPanel=FixedPanel.Panel1};
+        var split=new SplitContainer{Dock=DockStyle.Fill,Size=new Size(1000,720),SplitterDistance=270,FixedPanel=FixedPanel.Panel1};
         Controls.Add(split);
         var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Padding=new Padding(12)};
         left.RowStyles.Add(new RowStyle(SizeType.AutoSize));left.RowStyles.Add(new RowStyle(SizeType.Percent,100));
