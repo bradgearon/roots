@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Api.Lotus;
 
-public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99)
+public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=0)
 {
     public static string DirectoryPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","Lotuses","Poetic");
@@ -15,7 +15,7 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
             !Path.IsPathFullyQualified(EnginePath)||!Path.IsPathFullyQualified(ModelPath)||
             !string.Equals(Path.GetFileName(EnginePath),OperatingSystem.IsWindows()?"llama-server.exe":"llama-server",StringComparison.OrdinalIgnoreCase)||
             !string.Equals(Path.GetExtension(ModelPath),".gguf",StringComparison.OrdinalIgnoreCase)||
-            GpuLayers is not (0 or 99)||!File.Exists(EnginePath)||!File.Exists(ModelPath))
+            GpuLayers is not (0 or 99)||(QuestPages!=0&&QuestPages is <2 or >256)||!File.Exists(EnginePath)||!File.Exists(ModelPath))
             throw new ArgumentException("Select a trusted local llama-server and GGUF, and CPU or GPU execution.");
     }
     public static void EnsurePrivate(string directory)
@@ -57,7 +57,7 @@ public sealed record PoeticRunRequest(Guid Run,string Title,string Notes,string 
             throw new ArgumentException("Specify a title, up to 6000 characters of shared notes and one bound private peer.");
     }
 }
-public sealed record PoeticMetrics(int CachedTokens,int PromptTokens,int GeneratedTokens,double PromptMs,double GenerationMs);
+public sealed record PoeticMetrics(int CachedTokens,int PromptTokens,int GeneratedTokens,double PromptMs,double GenerationMs,long QuestEvents=0,int QuestSelectedPages=0,int QuestEligiblePages=0);
 public sealed record PoeticContextReport(bool Scored,int Active,int Folded,int ActiveCharacters,PoeticImportance[] Importance);
 public sealed record PoeticEvent(string Stage,string Message,PoeticTransfer? Transfer=null,PoeticMetrics? Metrics=null,string? Text=null,PoeticContextReport? Context=null);
 public sealed record PoeticResult(Guid Run,string Title,string Peer,string Profile,string Stage,string FirstHalf,string SecondHalf,
