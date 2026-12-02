@@ -21,12 +21,13 @@ final class AutoOverlaySceneView extends View {
     static final class TextItem {
         final int x, y, width, height, fillColor;
         final StaticLayout layout;
+        final boolean centered;
 
         /** Equality of the pixels this item will paint, independent of a
          * transient candidate ID or another occurrence's layout cache. */
         boolean samePaint(TextItem other) {
             if(other==null||x!=other.x||y!=other.y||width!=other.width||
-                height!=other.height||fillColor!=other.fillColor)return false;
+                height!=other.height||fillColor!=other.fillColor||centered!=other.centered)return false;
             if(layout==other.layout)return true;
             if(layout==null||other.layout==null||
                 !android.text.TextUtils.equals(layout.getText(),other.layout.getText())||
@@ -46,6 +47,11 @@ final class AutoOverlaySceneView extends View {
 
         TextItem(int x, int y, int width, int height, int fillColor,
                 StaticLayout layout) {
+            this(x,y,width,height,fillColor,layout,false);
+        }
+
+        TextItem(int x,int y,int width,int height,int fillColor,StaticLayout layout,boolean centered){
+            this.centered=centered;
             this.x = x;
             this.y = y;
             this.width = width;
