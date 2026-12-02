@@ -11,6 +11,7 @@ internal static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if(args.Contains("--poetic",StringComparer.Ordinal)){Application.Run(new PoeticLotusWindow());return;}
         string phone=Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"";
         for(int i=0;i+1<args.Length;i++)if(args[i]=="--phone")phone=args[i+1];
         Application.Run(new LotusWindow(phone));
@@ -59,6 +60,8 @@ internal sealed class LotusWindow : Form
         }
         Label Label(string text)=>new(){Text=text,AutoSize=true,MaximumSize=new Size(680,0)};
         Add(new Label{Text="Create a Lotus",AutoSize=true,Font=new Font(Font.FontFamily,16,FontStyle.Bold)});
+        var poetic=new Button{Text="Poetic Lotus — two devices",AutoSize=true};Add(poetic);
+        poetic.Click+=(_,_)=>{using var window=new PoeticLotusWindow();window.ShowDialog(this);};
         Add(Label("Who to call"));Add(who);Add(Label("Notes / objective"));Add(notes,SizeType.Absolute,110);
         var create=new Button{Text="Create Telephone Lotus",AutoSize=true};Add(create);
         create.Click+=(_,_)=>Guard(()=>{var x=store.Create(who.Text,notes.Text);selected=x.Id;who.Clear();notes.Clear();RefreshState();});

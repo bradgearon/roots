@@ -238,6 +238,28 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
                 await host!.Mesh().TelephoneKnowledgeAsync(request,context.RequestAborted);
             return Results.Json(evidence);
         });
+        // Native checkpoint handling is explicitly desktop-local. The LAN
+        // browser bridge cannot access these owner controls.
+        var poetic=group.MapGroup("/lotus/poetic");
+        poetic.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||
+                invocation.HttpContext.Request.Headers.ContainsKey("Referer"))
+                return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        poetic.MapGet("/status",()=>Results.Json(host!.Mesh().PoeticStatus()));
+        poetic.MapPost("/prepare",async (Wds.Roots.Api.Lotus.PoeticPrepare request,HttpContext ctx)=>
+            Results.Json(await host!.Mesh().PreparePoeticAsync(request,ctx.RequestAborted)));
+        poetic.MapPost("/stop",()=>Results.Json(host!.Mesh().StopPoetic()));
+        poetic.MapPost("/run",async (Wds.Roots.Api.Lotus.PoeticRunRequest request,HttpContext ctx)=>{
+            ctx.Response.ContentType="application/x-ndjson";
+            var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            await host!.Mesh().RunPoeticAsync(request,async e=>{
+                await ctx.Response.WriteAsync(JsonSerializer.Serialize(e,json)+"\n",ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            },ctx.RequestAborted);
+            return Results.Empty;
+        });
         group.MapGet("/mesh/lotus/live",()=>Results.Json(host!.Mesh().LiveStatus()));
         group.MapPost("/mesh/lotus/live",(LiveLotusPolicy policy)=>{host!.Mesh().SetLivePolicy(policy);return Results.Json(new{ok=true});});
         group.MapGet("/mesh/compute",()=>Results.Json(host!.Mesh().ComputeStatus()));

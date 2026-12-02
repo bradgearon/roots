@@ -285,6 +285,9 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
                         }
+                        if(first&&op==PoeticOp){
+                            await AcceptPoeticAsync(tls,member,grant,enroll,request,work.Token,ct);return;
+                        }
                         if(first&&op=="lotus.stream.v1"){
                             var access=ComputeAccess(member);
                             if(!persistent||access==null||!TryOpenIncomingLive(member)){
@@ -575,6 +578,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         StopPresence();_lifetime.Cancel();lock(_gate)Stop();
+        await DrainPoeticAsync();
         if(presenceWorker!=null)await presenceWorker;
         WakeLive();if(liveWorker!=null)await liveWorker;
         liveWake.Dispose();

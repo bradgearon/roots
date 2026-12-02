@@ -275,7 +275,8 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
             if(path.Length is 0 or >8192||!path.StartsWith('/')||path.StartsWith("//")||
                 path.Contains('\\')||path.Contains('#')||method is not ("GET" or "POST"))throw new InvalidDataException("invalid_tree_route");
             var uri=new Uri($"http://127.0.0.1:{_localPort}/api/tree/v1"+path);
-            if(uri.Host!="127.0.0.1"||uri.Port!=_localPort||!uri.AbsolutePath.StartsWith("/api/tree/v1/",StringComparison.Ordinal))
+            if(uri.Host!="127.0.0.1"||uri.Port!=_localPort||!uri.AbsolutePath.StartsWith("/api/tree/v1/",StringComparison.Ordinal)||
+                Uri.UnescapeDataString(uri.AbsolutePath).StartsWith("/api/tree/v1/lotus/poetic",StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("invalid_tree_route");
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             int ms=request.TryGetProperty("timeout",out var t)&&t.TryGetInt32(out int n)?Math.Clamp(n,1000,120000):10000;

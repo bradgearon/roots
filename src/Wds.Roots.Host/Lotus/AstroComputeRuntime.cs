@@ -40,6 +40,19 @@ internal sealed class AstroComputeRuntime
     internal IDisposable? Reserve()=>Profile.Length==32&&!Stopping.IsCancellationRequested&&Local.Capacity.RemoteAvailable>0?
         Budget.TryReserve(sample(),Now()):null;
     internal bool MayContinue()=>!Stopping.IsCancellationRequested&&Budget.MayContinue(sample(),Now());
+
+    // Same physical admission group as translation. Estimate model residency
+    // conservatively; do not present it as a reserved GPU allocation.
+    internal IDisposable? ReservePoetic(bool gpu,long modelBytes)
+    {
+        if(Stopping.IsCancellationRequested||Budget.Policy.ReciprocalOnly||modelBytes<=0)return null;
+        long needed=checked((modelBytes+1048575)/1048576+1024);
+        var s=sample() with{GpuRequired=gpu};
+        s=gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
+        return Budget.TryReserve(s,Now());
+    }
+    internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly&&
+        Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
     internal AstroComputeOffer Offer(string owner,string recipient)
     {
         var c=Capacity();var p=performance.Snapshot;long now=Now();
