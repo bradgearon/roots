@@ -106,6 +106,8 @@ final class XAccessibilityInspector {
         final XPostMetadata.Probe metadataProbe;
         final XNodeIdAudit audit;
         int count;
+        boolean detailScreen,openedBody;
+        int pollOptions;
         boolean truncated;
         Scan(long request,boolean automatic,boolean settled){
             this.request=request;this.automatic=automatic;this.settled=settled;
@@ -188,7 +190,10 @@ final class XAccessibilityInspector {
         }
 
         String format(){
-            StringBuilder out=new StringBuilder(audit.summary()).append("\nVisible post cards: ").append(cards.size()).append('\n');
+            StringBuilder out=new StringBuilder(audit.summary())
+                .append("\nTranslation extraction: ").append(detailScreen?(openedBody?"opened post body found":"opened post body not exposed"):"timeline")
+                .append(" · poll options found: ").append(pollOptions).append('\n')
+                .append("Visible post cards: ").append(cards.size()).append('\n');
             int index=0;
             for(String card:cards){
                 out.append("\nPost card ").append(++index).append(" · ").append(card).append('\n');
