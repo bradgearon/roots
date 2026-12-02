@@ -232,11 +232,14 @@ internal sealed partial class DesktopMeshService
         int n=0;while(n<a.Length&&n<b.Length&&a[n]==b[n])n++;return n;
     }
 
-    static string Objective(PoeticRunRequest request)=>
+    static PoeticContextReport ContextReport(PoeticContextPlan plan)=>new(plan.Scored,
+        plan.Importance.Count(x=>x.Active),plan.FoldedCount,plan.ActiveText.Length,plan.Importance);
+
+    static string Objective(PoeticRunRequest request,string activeNotes)=>
         "You are the opening author in a two-author poetic Lotus. Both authors share exactly the same background. "+
         "Compose the first half of a short poetic story, approximately 120-160 words. Respect every relevant detail in the notes. "+
         "Write only literary prose, without analysis or headings. Leave a natural transition for the other author, not a conclusion.\n"+
-        "Title: "+request.Title+"\nShared background and notes:\n"+request.Notes;
+        "Title: "+request.Title+"\nShared background and notes:\n"+activeNotes;
 
     internal async Task RunPoeticAsync(PoeticRunRequest request,Func<PoeticEvent,Task> publish,CancellationToken caller)
     {
@@ -254,7 +257,13 @@ internal sealed partial class DesktopMeshService
             await Emit(new("Preparing","Starting isolated, pinned native inference on this device."));
             var ct=lease.Token;
             await using var local=await PoeticBackend.StartAsync(lease.Provider,ct);
-            var objective=Objective(request);
+            var notes=PoeticContext.Parse(request.Notes);
+            int[]? scores=request.OptionalContextPercent==100?null:await local.RankAsync(request.Title,notes,null,ct);
+            var plan=PoeticContext.Initial(notes,scores,request.OptionalContextPercent);
+            await Emit(new("ContextCompiled",request.OptionalContextPercent==100?"Exact context baseline.":
+                plan.Scored?"Model-scored context; required notes retained, optional notes selected under character budget.":
+                "No valid model scores; retaining all notes.",Context:ContextReport(plan)));
+            var objective=Objective(request,plan.ActiveText);
             PoeticBackend.Chat[] opening=[new("user",objective)];
             int[] initialTokens=await local.TemplateAsync(opening,ct);
             var prefill=await local.CompleteAsync(initialTokens,0,ct);
@@ -275,10 +284,23 @@ internal sealed partial class DesktopMeshService
 
             var a=await local.CompleteAsync(initialTokens,PoeticBackend.WriteTokens,ct);
             await Emit(new("OpeningWritten","Local writer completed the opening.",Metrics:a.Metrics,Text:a.Text));
+            string recalled="";
+            if(plan.FoldedCount>0){
+                var nextScores=await local.RankAsync(request.Title,notes,a.Text,ct);
+                var updatedPlan=PoeticContext.Reactivate(plan,nextScores);
+                recalled=updatedPlan.ReactivatedText(plan);
+                // Ranking changed the native slot. Restore the exact shared
+                // prefix before prefilling the continuation and recalled notes.
+                await local.RestoreAsync(first,ct);
+                await Emit(new("ContextReactivated",updatedPlan.Scored?
+                    "Continuation query rescored optional notes; newly active notes append to the immutable prefix.":
+                    "No valid continuation scores; recovering all folded notes.",Context:ContextReport(updatedPlan)));
+            }
             PoeticBackend.Chat[] next=[new("user",objective),new("assistant",a.Text),
                 new("user","You are the second author in the same poetic Lotus. Continue the preceding opening as its second half. "+
                     "Use the same shared notes, characters, imagery and established events. Do not repeat the opening. "+
-                    "Write only the continuation in approximately 120-160 words and give it a satisfying ending.")];
+                    "Write only the continuation in approximately 120-160 words and give it a satisfying ending."+
+                    (recalled.Length==0?"":"\nAdditional relevant shared background:\n"+recalled))];
             int[] tokens=await local.TemplateAsync(next,ct);
             if(CommonPrefix(initialTokens,tokens)<Math.Max(1,initialTokens.Length-16))
                 throw new InvalidDataException("The model chat template rewrote the shared prefix.");
