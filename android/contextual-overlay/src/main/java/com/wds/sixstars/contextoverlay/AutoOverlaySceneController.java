@@ -143,9 +143,9 @@ final class AutoOverlaySceneController {
                 nameCount++;
             }
         }
-        int bodyCount=0;
+        int bodyCount=0,pollCount=0;
         for (TextCandidate candidate : candidates) {
-            if(candidate.authorName)continue;
+            if(candidate.authorName || (candidate.pollOption ? pollCount>=16 : bodyCount>=MAX_VISIBLE))continue;
             boolean translatable = AutoTranslationEligibilityService.accepts(
                     candidate, preferences.targetLanguage());
             if ((!translatable && !translations.containsKey(candidate.fingerprint))
@@ -157,7 +157,7 @@ final class AutoOverlaySceneController {
                             screen.widthPixels, screen.heightPixels, screen.density);
             if (rectangle != null) {
                 Rect avatar = candidate.avatarBounds;
-                AutoDetailsPlacementService.Placement tweetDetails =
+                AutoDetailsPlacementService.Placement tweetDetails = candidate.pollOption ? null :
                         AutoDetailsPlacementService.locateTweet(
                                 candidate.bounds.left, candidate.bounds.top,
                                 candidate.bounds.right, candidate.bounds.bottom,
@@ -165,7 +165,7 @@ final class AutoOverlaySceneController {
                                 screen.heightPixels, screen.density);
                 observations.add(new AutoOverlayPositionStore.Observation(
                         candidate.fingerprint, rectangle, tweetDetails));
-                if (++bodyCount >= MAX_VISIBLE) break;
+                if(candidate.pollOption)pollCount++;else bodyCount++;
             }
         }
 
@@ -280,7 +280,7 @@ final class AutoOverlaySceneController {
             if(!name||item.nameInlineSafe){
                 painted.add(new AutoOverlaySceneView.TextItem(
                         item.rectangle.x,item.rectangle.y,item.rectangle.width,item.rectangle.height,
-                        palette.background,state.inlineLayout));
+                        palette.background,state.inlineLayout,content.startsWith("poll:")));
                 translatedCount++;
             }
             if(streaming){
@@ -554,27 +554,28 @@ final class AutoOverlaySceneController {
                 return;
 
             TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-            boolean name=id.startsWith("name:");
-            paint.setTextSize(name ? Math.min(sp(16),p.height*0.78f) : sp(15));
-            paint.setFakeBoldText(name);
+            boolean name=id.startsWith("name:"),poll=id.startsWith("poll:");
+            paint.setTextSize(name||poll ? Math.min(sp(16),p.height*0.78f) : sp(15));
+            paint.setFakeBoldText(name||poll);
             paint.setColor(palette.foreground);
 
             int fullWidth = Math.max(1, p.width - dp(4));
-            int maxLines = name ? 1 : Math.max(1, p.height / dp(18));
+            int maxLines = name||poll ? 1 : Math.max(1, p.height / dp(18));
+            if(poll&&paint.measureText(translation)>fullWidth)paint.setTextSize(Math.max(sp(10),paint.getTextSize()*fullWidth/paint.measureText(translation)));
             StaticLayout full = StaticLayout.Builder.obtain(
                         translation, 0, translation.length(), paint, fullWidth)
                     .setIncludePad(false)
                     .setLineSpacing(0f, 1.09f)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setAlignment(poll?Layout.Alignment.ALIGN_CENTER:Layout.Alignment.ALIGN_NORMAL)
                     .build();
             needsMore = full.getHeight() > p.height || full.getLineCount() > maxLines;
             // Reserve the right thumb-side control without obscuring text.
-            int displayWidth = Math.max(1, fullWidth - (needsMore && !name ? dp(41) : 0));
+            int displayWidth = Math.max(1, fullWidth - (needsMore && !name && !poll ? dp(41) : 0));
             inlineLayout = StaticLayout.Builder.obtain(
                         translation, 0, translation.length(), paint, displayWidth)
                     .setIncludePad(false)
                     .setLineSpacing(0f, 1.09f)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setAlignment(poll?Layout.Alignment.ALIGN_CENTER:Layout.Alignment.ALIGN_NORMAL)
                     .setMaxLines(maxLines)
                     .setEllipsize(TextUtils.TruncateAt.END)
                     .setEllipsizedWidth(displayWidth)
