@@ -15,6 +15,7 @@ using Wds.SixStars.Api.Forge.Contracts;
 using Wds.SixStars.Api.Speech;
 using Wds.SixStars.Api.Voice;
 
+if(args.Length>0&&args[0]=="--telephone-lotus")return await TelephoneLotusRun.RunAsync(args);
 if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
     Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--trace-speech] [--no-discover-voices] [--remember-fictional-voices]");

@@ -479,6 +479,86 @@ public:
     }
 };
 
+// A same-machine duplex pipe owned by the managed Lotus process. The
+// random name is passed on the command line, the server restricts its ACL
+// to the current Windows user. No network, file audio or local microphone.
+// All overlapped buffers are drained before destruction.
+class LotusPcmPipe {
+    Handle pipe_;
+    std::mutex writeGate_;
+    static std::wstring path(const std::wstring& name){
+        constexpr std::wstring_view prefix=L"Roots.Telephone.";
+        if(!name.starts_with(prefix)||name.size()!=prefix.size()+32||
+           !std::all_of(name.begin()+prefix.size(),name.end(),[](wchar_t c){
+               return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f');}))
+            throw std::runtime_error("Invalid local Lotus pipe name.");
+        return L"\\\\.\\pipe\\"+name;
+    }
+    void exact(void* data,DWORD size,bool write){
+        auto* at=static_cast<BYTE*>(data);
+        while(size){
+            Handle event(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+            if(!event.valid())throw err("Create Lotus IO event",GetLastError());
+            OVERLAPPED ov{};ov.hEvent=event.h;
+            DWORD n=0;
+            BOOL ok=write?WriteFile(pipe_.h,at,size,&n,&ov):ReadFile(pipe_.h,at,size,&n,&ov);
+            if(!ok){
+                DWORD code=GetLastError();
+                if(code!=ERROR_IO_PENDING)throw err("Lotus PCM pipe IO",code);
+                HANDLE events[]={stopEvent,event.h};
+                DWORD wait=WaitForMultipleObjects(2,events,FALSE,5000);
+                if(wait!=WAIT_OBJECT_0+1){
+                    CancelIoEx(pipe_.h,&ov);GetOverlappedResult(pipe_.h,&ov,&n,TRUE);
+                    throw std::runtime_error("Lotus PCM pipe stopped or timed out.");
+                }
+                if(!GetOverlappedResult(pipe_.h,&ov,&n,FALSE))throw err("Complete Lotus PCM IO",GetLastError());
+            }
+            if(!n||n>size)throw std::runtime_error("Lotus PCM pipe disconnected.");
+            at+=n;size-=n;
+        }
+    }
+public:
+    enum : std::uint32_t { Ready=1,Rx=2,Tx=3,Marker=4,Ack=5 };
+    explicit LotusPcmPipe(const std::wstring& name):pipe_(CreateFileW(path(name).c_str(),GENERIC_READ|GENERIC_WRITE,
+        0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr)){
+        if(!pipe_.valid())throw err("Connect local Lotus PCM pipe",GetLastError());
+        DWORD mode=PIPE_READMODE_BYTE;
+        if(!SetNamedPipeHandleState(pipe_.h,&mode,nullptr,nullptr))throw err("Set Lotus pipe byte mode",GetLastError());
+    }
+    void send(std::uint32_t kind,const void* data,DWORD size){
+        if(!size||size>ROOTS_SCO_MAX_PCM_BYTES)throw std::runtime_error("Invalid Lotus PCM output.");
+        std::vector<BYTE> frame(8+size);
+        std::memcpy(frame.data(),&kind,4);std::memcpy(frame.data()+4,&size,4);
+        std::memcpy(frame.data()+8,data,size);
+        std::lock_guard lock(writeGate_);exact(frame.data(),static_cast<DWORD>(frame.size()),true);
+    }
+    void checkConnected(){
+        DWORD available=0;
+        if(!PeekNamedPipe(pipe_.h,nullptr,0,nullptr,&available,nullptr))
+            throw err("Lotus controller disconnected",GetLastError());
+    }
+    // Only read full bounded frames. While the actor is listening or
+    // thinking, the radio receives silence, never the local microphone.
+    void next(std::int16_t* pcm,ULONG samples){
+        std::fill_n(pcm,samples,0);
+        std::uint32_t header[2]{};DWORD read=0,available=0;
+        if(!PeekNamedPipe(pipe_.h,header,sizeof(header),&read,&available,nullptr))
+            throw err("Read Lotus PCM availability",GetLastError());
+        if(read<sizeof(header))return;
+        if(!((header[0]==Tx&&header[1]==samples*2)||(header[0]==Marker&&header[1]==4)))
+            throw std::runtime_error("Invalid Lotus PCM frame.");
+        if(available<sizeof(header)+header[1])return;
+        exact(header,sizeof(header),false);
+        if(header[0]==Tx)exact(pcm,samples*2,false);
+        else{
+            std::uint32_t marker=0;exact(&marker,4,false);
+            // All preceding SCO writes finished before this marker.
+            // This is local driver delivery, not proof of remote playback.
+            send(Ack,&marker,4);
+        }
+    }
+};
+
 class Driver {
     Handle handle_;
     bool needsClose_=false;
@@ -916,7 +996,7 @@ struct Options {
     ERole audioRole=eCommunications;
     HfpDirection hfpDirection=HfpDirection::AdvertiseClient;
     roots::hfp::Config hfp;
-    std::wstring mic,speaker;
+    std::wstring mic,speaker,lotusPipe;
 };
 static Options options(int argc,wchar_t** argv){
     Options o;bool directionSet=false;
@@ -955,7 +1035,8 @@ static Options options(int argc,wchar_t** argv){
             else if(!wcscmp(v,L"multimedia"))o.audioRole=eMultimedia;
             else if(!wcscmp(v,L"console"))o.audioRole=eConsole;
             else throw std::runtime_error("Audio role must be communications, multimedia or console.");
-        }else if(k==L"--mic-id")o.mic=v;
+        }else if(k==L"--lotus-pipe")o.lotusPipe=v;
+        else if(k==L"--mic-id")o.mic=v;
         else if(k==L"--speaker-id")o.speaker=v;
         else if(k==L"--chunk-ms"){
             wchar_t* end=nullptr;auto n=std::wcstoul(v,&end,10);
@@ -963,6 +1044,8 @@ static Options options(int argc,wchar_t** argv){
             o.chunkMs=static_cast<ULONG>(n);
         }else throw std::runtime_error("Unknown option.");
     }
+    if(!o.lotusPipe.empty()&&(o.testSpeaker||o.signalOnly||!o.mic.empty()||!o.speaker.empty()))
+        throw std::runtime_error("Lotus PCM cannot be combined with local endpoint or signaling tests.");
     if(o.testSpeaker){
         if(o.phone||o.signalOnly||o.scoOutgoing||o.releaseWindowsHfp||!o.mic.empty())
             throw std::runtime_error("--test-speaker is a standalone local playback test; no phone or microphone options.");
@@ -1051,7 +1134,7 @@ static void render(Session& s,const std::wstring& id,ERole role){
         WaitForSingleObject(stopEvent,5);
     }
 }
-static void receive(Session& s,HANDLE h,ULONG samples){
+static void receive(Session& s,HANDLE h,ULONG samples,LotusPcmPipe* pipe=nullptr){
     // Keep two independent, bounded read requests in flight. Retire in
     // submission order. Verify lower-stack ordering/jitter on real hardware.
     std::array<std::int16_t,ROOTS_SCO_MAX_PCM_BYTES/2> a{},b{};
@@ -1065,7 +1148,9 @@ static void receive(Session& s,HANDLE h,ULONG samples){
         if(!n||n>bytes||(n&1))throw std::runtime_error("Invalid Bluetooth PCM read length.");
         if(stopped())break;
         if(s.traceAudio)s.rxMeter.add(buffers[i],n/2);
-        s.incoming.push(buffers[i],n/2);s.rxSamples+=n/2;
+        if(pipe)pipe->send(LotusPcmPipe::Rx,buffers[i],n);
+        else s.incoming.push(buffers[i],n/2);
+        s.rxSamples+=n/2;
         operations[i]->begin(IOCTL_ROOTS_SCO_READ,nullptr,0,buffers[i],bytes);
     }
 }
@@ -1079,6 +1164,20 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
         }
         s.outgoing.pop(buffer.data(),samples);
         unsigned gain=s.micGain.load();
+        if(gain!=roots::hfp::MaxGain)for(ULONG i=0;i<samples;++i)buffer[i]=roots::hfp::applyGain(buffer[i],gain);
+        if(stopped())break;
+        io.begin(IOCTL_ROOTS_SCO_WRITE,buffer.data(),samples*2,nullptr,0);
+        io.finish();s.txSamples+=samples;
+        if(s.traceAudio)s.txMeter.add(buffer.data(),samples);
+    }
+}
+
+static void transmitLotus(Session& s,HANDLE h,ULONG samples,LotusPcmPipe& pipe){
+    std::array<std::int16_t,ROOTS_SCO_MAX_PCM_BYTES/2> buffer{};
+    Io io(h);
+    while(!stopped()){
+        pipe.next(buffer.data(),samples);
+        const auto gain=s.micGain.load();
         if(gain!=roots::hfp::MaxGain)for(ULONG i=0;i<samples;++i)buffer[i]=roots::hfp::applyGain(buffer[i],gain);
         if(stopped())break;
         io.begin(IOCTL_ROOTS_SCO_WRITE,buffer.data(),samples*2,nullptr,0);
@@ -1105,6 +1204,8 @@ static int bridge(const Options& o){
     // Declaration order: destroy HFP, then the Roots device handle, then
     // restore Windows HFP. The failed file context is one-shot, so a retry
     // after conflict must use a fresh handle after confirmed local cleanup.
+    std::unique_ptr<LotusPcmPipe> lotus;
+    if(!o.lotusPipe.empty())lotus=std::make_unique<LotusPcmPipe>(o.lotusPipe);
     WindowsHfpLease windowsHfp;
     auto ownedDriver=std::make_unique<Driver>();
     if(!o.scoOutgoing){
@@ -1130,6 +1231,7 @@ static int bridge(const Options& o){
     // the registered indication promptly but do not open WASAPI or transfer
     // any microphone samples until the active-call indicator is true.
     while(!stopped()){
+        if(lotus)lotus->checkConnected();
         if(!o.scoOutgoing&&!incoming){
             incoming=driver.poll();
             if(incoming)std::fprintf(stderr,"[SCO] phone-initiated channel accepted; waiting for active call if needed.\n");
@@ -1168,7 +1270,10 @@ static int bridge(const Options& o){
     }
     if(ms>80||ms*16>ROOTS_SCO_MAX_PCM_BYTES)throw std::runtime_error("Unsupported PCM chunk duration.");
     ULONG samples=ms*8;
-    std::wprintf(L"Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
+    if(lotus){
+        std::wprintf(L"Telephone Lotus PCM16 8 kHz, %lu ms chunks. No local microphone or speaker.\n",ms);
+        const std::uint32_t chunkSamples=samples;lotus->send(LotusPcmPipe::Ready,&chunkSamples,4);
+    }else std::wprintf(L"Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
     Session s;s.micGain=hfp.micGain();s.speakerGain=hfp.speakerGain();
     s.traceAudio=o.traceAudio||o.traceHfp;
     std::vector<std::thread> workers;workers.reserve(4);
@@ -1177,10 +1282,15 @@ static int bridge(const Options& o){
             catch(...){s.fail(std::runtime_error("Unknown audio worker failure."));}});
     };
     try{
-        start([&]{capture(s,o.mic,o.audioRole);});
-        start([&]{render(s,o.speaker,o.audioRole);});
-        start([&]{receive(s,driver.handle(),samples);});
-        start([&]{transmit(s,driver.handle(),samples);});
+        if(lotus){
+            start([&]{receive(s,driver.handle(),samples,lotus.get());});
+            start([&]{transmitLotus(s,driver.handle(),samples,*lotus);});
+        }else{
+            start([&]{capture(s,o.mic,o.audioRole);});
+            start([&]{render(s,o.speaker,o.audioRole);});
+            start([&]{receive(s,driver.handle(),samples);});
+            start([&]{transmit(s,driver.handle(),samples);});
+        }
         auto nextReport=std::chrono::steady_clock::now()+2s;
         while(!stopped()){
             hfp.pump(250ms);
@@ -1211,6 +1321,7 @@ int wmain(int argc,wchar_t** argv){
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
                 L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics and PCM meters.\n"
                 L"--trace-audio prints aggregate signal levels; --audio-role selects Windows default endpoints unless explicitly overridden.\n"
+                L"--lotus-pipe NAME: private local managed Telephone Lotus PCM mode (no local endpoints).\n"
                 L"Full bridge defaults to phone-initiated SCO; --sco-outgoing uses the old outgoing test path.\n"
                 L"--release-windows-hfp: on SCO address conflict, temporarily stop BTAGService, retry once, then restore it. May interrupt other headset calls.\n"
                 L"--advertise-hfp (default) publishes HF SDP; --client-only skips advertisement.\n"
