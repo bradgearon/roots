@@ -52,7 +52,10 @@ final class XPostDetailContextService {
      * conversation card. Collect its visible nodes first, then resolve the
      * body below the account header independently of language and replies. */
     record Surface(XTimelineCardRecords.Node node,int left,int top,int right,int bottom,
-                   String cardOwner) {
+                   String cardOwner,boolean clickable) {
+        Surface(XTimelineCardRecords.Node node,int left,int top,int right,int bottom,String cardOwner){
+            this(node,left,top,right,bottom,cardOwner,false);
+        }
         int width(){return right-left;}
         int height(){return bottom-top;}
         String value(){return node.text().isBlank()?node.description():node.text();}
@@ -80,7 +83,8 @@ final class XPostDetailContextService {
         return text.equals("post details")||text.equals("thread")||text.equals("conversation")
             ||text.equals("tweet")||text.equals("ポスト")||text.equals("投稿")||text.equals("スレッド")
             ||text.equals("show original")||text.equals("show translation")||text.equals("translate")
-            ||text.equals("post options")||text.equals("verified")||text.equals("verified business")
+            ||text.equals("post options")||text.equals("message")||text.equals("back")||text.equals("grok")
+            ||XPollOptionReader.footer(value)||text.equals("verified")||text.equals("verified business")
             ||text.equals("image")||text.equals("video")||text.equals("gif")
             ||text.startsWith("translated from ")||text.startsWith("translated by ")
             ||text.startsWith("profile image")||text.startsWith("profile photo")
@@ -91,6 +95,27 @@ final class XPostDetailContextService {
             ||text.matches("(?i).*\\b\\d{1,2}:\\d{2}\\s*(?:am|pm)?\\s*[·•].*")
             ||text.matches("(?i)\\d[\\d,.\\s]*[kmb]?\\s+(?:views?|likes?|reposts?|replies|bookmarks?|votes?)");
     }
+    /** Compose can expose the toolbar title as an ordinary View. Require
+     * its adjacent Back control before treating that generic title as a page. */
+    static int measuredHeadingBottom(java.util.List<Surface> visible,int height){
+        int bottom=0;
+        for(Surface title:visible){
+            String value=title.value().trim().toLowerCase(Locale.ROOT);
+            if(!java.util.Set.of("post","post details","thread","conversation","tweet","ポスト","投稿","スレッド").contains(value)
+                ||title.clickable()||title.top()<0||title.top()>height/4||title.height()>height/8)continue;
+            for(Surface back:visible)if(back.value().trim().equalsIgnoreCase("Back")
+                &&back.right()<=title.left()&&back.top()<title.bottom()&&back.bottom()>title.top()){
+                bottom=Math.max(bottom,Math.max(title.bottom(),back.bottom()));break;
+            }
+        }
+        return bottom;
+    }
+    private static boolean detailBoundary(String value){
+        String s=value.trim().toLowerCase(Locale.ROOT);
+        return s.startsWith("discover more")||s.startsWith("relevant people")
+            ||s.matches("(?i).*\\b\\d{1,2}:\\d{2}\\s*(?:am|pm)?\\s*[·•].*")
+            ||s.matches("(?i).*\\b\\d[\\d,.]*\\s+views?\\b.*");
+    }
     private static boolean within(String path,String parent){
         return path.equals(parent)||path.startsWith(parent+"/");
     }
@@ -100,6 +125,10 @@ final class XPostDetailContextService {
         int firstReplyTop=height;
         for(Surface surface:visible)if(surface.node().card()&&!surface.cardOwner().isEmpty()&&surface.top()>headingBottom)
             firstReplyTop=Math.min(firstReplyTop,surface.top());
+        // The main post may not have a conversation-card wrapper at all.
+        // Its timestamp/action separator still bounds it above recommendations.
+        for(Surface surface:visible)if(surface.cardOwner().isEmpty()&&surface.top()>headingBottom
+            &&detailBoundary(surface.value()))firstReplyTop=Math.min(firstReplyTop,surface.top());
         java.util.List<String> excluded=new java.util.ArrayList<>();
         int headerBottom=-1;
         java.util.List<Surface> ordered=new java.util.ArrayList<>(visible);
@@ -117,9 +146,10 @@ final class XPostDetailContextService {
             // separate @handle is especially useful when the text has no ID.
             if(n.primary()&&surface.cardOwner().isEmpty()&&surface.top()>=headingBottom&&
                 surface.top()<firstReplyTop&&(XAuthorNameHeuristics.looksLikeHandle(label)
-                    ||XAuthorNameHeuristics.looksCompositeHeader(label))){
+                    ||XAuthorNameHeuristics.looksCompositeHeader(label)||label.equalsIgnoreCase("Show translation")
+                    ||label.equalsIgnoreCase("Show original"))){
                 if(headerBottom<0)headerBottom=surface.bottom();
-                else if(surface.top()<=headerBottom+width/8)
+                else if(surface.top()<=headerBottom+width/4)
                     headerBottom=Math.max(headerBottom,surface.bottom());
             }
         }
@@ -142,11 +172,14 @@ final class XPostDetailContextService {
             // even if the author or the main text's left edge is clipped.
             boolean outsideCards=surface.cardOwner().isEmpty();
             boolean semantic=outsideCards&&(n.bodyRole()||n.bodySpan())&&surface.top()<firstReplyTop;
-            boolean wide=surface.left()<=width/8&&surface.width()>=width/2;
+            // Compose often reports only the measured glyph width: a short
+            // opened post (including a poll question) is not full-width.
+            boolean wide=surface.left()<=width/8&&surface.width()>=Math.max(20,width/30);
             boolean afterHeader=headerBottom>=0&&surface.top()>=headerBottom-width/80;
             boolean direct=!surface.fromDescription()&&(n.className().endsWith("TextView")
                 ||n.className().equals("android.view.View"));
-            boolean fallback=outsideCards&&wide&&afterHeader&&surface.top()<firstReplyTop&&direct;
+            boolean fallback=outsideCards&&wide&&afterHeader&&surface.top()<firstReplyTop&&direct
+                &&!surface.clickable()&&PostLanguage.letters(text)>0;
 
             // Description-only nodes can contain an entire post card. Do not
             // cover its header/actions: require a real body marker, or an
