@@ -250,7 +250,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             TranslationRuntime.startCompute(this);refreshStatus();
         });
         content.addView(externalTranslation);
-        content.addView(text("Automatically binds the translation-only transport during a successful authenticated LAN pairing. Saved routes work without a bootstrap; Kademlia recovers changed routes when available. No public translation port is opened.",13,0xFFAAC8D4));
+        content.addView(text("Automatically binds the paired compute Axon during authenticated LAN pairing. Saved routes work without a bootstrap; Kademlia recovers changed routes when available. No public translation port is opened.",13,0xFFAAC8D4));
 
         content.addView(text(getString(R.string.roots_ui_display_mode), 18, 0xFFFFFFFF));
         translationMode = new RadioGroup(this);
@@ -372,7 +372,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         intelligence.setSelection(IntelligenceModel.selected(this).ordinal());
         content.addView(intelligence);
         TextView intelligenceStatus=text(LocalIntelligenceProvider.status(this,IntelligenceModel.selected(this)),14,0xFFE5EFF4);
-        content.addView(text(getString(R.string.roots_ui_desktop_intelligence_help),13,0xFFAAC8D4));
+        content.addView(text("Use the existing paired compute identity for general intelligence.",13,0xFFAAC8D4));
         CheckBox desktopIntelligence=new CheckBox(this);
         desktopIntelligence.setText(getString(R.string.roots_ui_use_desktop_intelligence));desktopIntelligence.setTextColor(0xFFE5EFF4);
         desktopIntelligence.setChecked(prefs.desktopIntelligenceEnabled());content.addView(desktopIntelligence);

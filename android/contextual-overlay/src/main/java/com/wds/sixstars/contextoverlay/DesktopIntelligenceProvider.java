@@ -1,30 +1,13 @@
 package com.wds.sixstars.contextoverlay;
 
 import android.content.Context;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
-import java.io.IOException;
-import java.net.InetAddress;
-import java.net.Proxy;
-import java.util.Arrays;
-import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.SSLContext;
 import org.json.JSONObject;
-import okhttp3.Call;
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
 
-/** Explicit general intelligence over the separately paired desktop listener.
- * No polling, redirects, translation route, or automatic local/cloud fallback. */
+/** General intelligence capability on the same authenticated Axon socket as translation. */
 final class DesktopIntelligenceProvider {
     private static final ThreadPoolExecutor WORK=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(3),
         runnable->{Thread thread=new Thread(runnable,"RootsDesktopIntelligence");thread.setDaemon(true);return thread;},new ThreadPoolExecutor.AbortPolicy());
@@ -61,7 +44,7 @@ final class DesktopIntelligenceProvider {
         InferenceHistory.Attempt history=InferenceHistory.get(context).begin("Desktop · LLM",model.label,"Intelligence sample","General intelligence · paired desktop");
         history.running("Waiting for desktop");
         try{
-            String text=DesktopIntelligenceProtocol.answer(exchange(context,DesktopIntelligenceProtocol.GENERATE,payload,true),model);
+            String text=DesktopIntelligenceProtocol.answer(exchange(context,payload,true),model);
             history.finish(true,"Desktop intelligence completed");lastStatusModel=model;lastStatus="Last desktop intelligence request succeeded · "+lastTransport+".";return text;
         }catch(Exception error){history.finish(false,"Desktop intelligence failed");lastStatusModel=model;lastStatus=reason(error);throw error;}
     }
@@ -69,13 +52,13 @@ final class DesktopIntelligenceProvider {
         Context app=context.getApplicationContext();
         submit(()->{
             try{
-                DesktopIntelligenceProtocol.health(exchange(app,DesktopIntelligenceProtocol.HEALTH,null,false),model);
+                DesktopIntelligenceProtocol.health(exchange(app,null,false),model);
                 lastStatusModel=model;lastStatus="Connected · "+lastTransport+" · pinned TLS, paired Axon and selected model verified.";
                 result.completed(lastStatus,null);
             }catch(Exception error){lastStatusModel=model;lastStatus=reason(error);result.completed(null,lastStatus);}
         },result);
     }
-    private static JSONObject exchange(Context context,String path,JSONObject payload,boolean generation)throws Exception{
+    private static JSONObject exchange(Context context,JSONObject payload,boolean generation)throws Exception{
         checkRevision();
         JSONObject result=FastestComputeRouter.intelligence(context,payload,generation);
         checkRevision();

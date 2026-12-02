@@ -20,7 +20,6 @@ public final class TranslationRuntime {
     public static void startCompute(Context context){FastestComputeRouter.get(context).startBackground();}
     public static void stopCompute(Context context){FastestComputeRouter.get(context).stopBackground();}
     public static void disconnect() {
-        PersistentMobileTranslationSocket.instance().disconnect();
         FastestComputeRouter.invalidate();
     }
 

@@ -196,60 +196,23 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             backend = "dedicated PLaMo llama.cpp server on 8081", authentication = "required-for-inference"
         }));
 
-        app.MapPost("/api/translation/v1/detect", async (HttpContext context) =>
+        // Local compatibility callers are adapters to the same Axon
+        // capability dispatcher; active clients use the socket, not HTTP.
+        async Task<IResult> Compatibility(HttpContext context,string operation)
         {
-            if (!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
+            if(!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(),secret))
                 return Results.Unauthorized();
-            try
-            {
-                var request = await context.Request.ReadFromJsonAsync<TranslationRequest>(cancellationToken: context.RequestAborted);
-                if (request == null) return Results.BadRequest(new { error = "request_required" });
-                return Results.Json(await FastTextLanguageDetectionService.Shared.DetectAsync(request.Text, context.RequestAborted));
+            try{
+                var request=await context.Request.ReadFromJsonAsync<JsonElement>(cancellationToken:context.RequestAborted);
+                if(request.ValueKind!=JsonValueKind.Object)return Results.BadRequest(new{error="invalid_request"});
+                return Results.Json(await capabilities.InvokeAsync(operation,request,TranslationFrontend.Browser,()=>false,context.RequestAborted));
             }
-            catch (JsonException) { return Results.BadRequest(new { error = "invalid_json" }); }
-            catch (ArgumentException) { return Results.BadRequest(new { error = "invalid_request" }); }
-            catch (OperationCanceledException) { return Results.StatusCode(499); }
-            catch (Exception) { return Results.Json(new { error = "detection_unavailable" }, statusCode: 503); }
-        });
-
-        app.MapPost("/api/translation/v1/translate", async (HttpContext context) =>
-        {
-            // No CORS or ambient credentials: a Chrome extension worker supplies a local
-            // random token. The content script and the visited website never see it.
-            if (!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
-                return Results.Unauthorized();
-
-            TranslationRequest? request;
-            try
-            {
-                request = await context.Request.ReadFromJsonAsync<TranslationRequest>(
-                    cancellationToken: context.RequestAborted);
-            }
-            catch (JsonException)
-            {
-                return Results.BadRequest(new { error = "invalid_json" });
-            }
-            if (request == null) return Results.BadRequest(new { error = "request_required" });
-
-            try
-            {
-                var result = await capabilities.Translation(TranslationFrontend.Browser).TranslateAsync(request, context.RequestAborted);
-                return Results.Json(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-            }
-            catch (ArgumentException ex)
-            {
-                return Results.BadRequest(new { error = "invalid_translation_request", message = ex.Message });
-            }
-            catch (OperationCanceledException)
-            {
-                return Results.StatusCode(499);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine("Translation failed: " + ex.GetType().Name);
-                return Results.Json(new { error = "translation_unavailable" }, statusCode: 503);
-            }
-        });
+            catch(Exception e) when(e is ArgumentException or JsonException){return Results.BadRequest(new{error="invalid_request"});}
+            catch(OperationCanceledException){return Results.StatusCode(499);}
+            catch(Exception){return Results.Json(new{error="capability_unavailable"},statusCode:503);}
+        }
+        app.MapPost("/api/translation/v1/detect",(HttpContext ctx)=>Compatibility(ctx,AxonCapabilityRuntime.Detect));
+        app.MapPost("/api/translation/v1/translate",(HttpContext ctx)=>Compatibility(ctx,AxonCapabilityRuntime.Translate));
 
         DesktopRootsHost.Map(app, secret, _port + 1, _roots);
         await app.StartAsync(cancellationToken);
@@ -277,7 +240,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
         Console.WriteLine("LOCAL AXON WebSocket ws://127.0.0.1:" + (_port + 1) + AxonCapabilityRuntime.SocketPath);
         Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
-        Console.WriteLine("LOCAL TRANSLATION HTTP fallback http://127.0.0.1:" + (_port + 1) + "/api/translation/v1/translate");
+        Console.WriteLine("Legacy translation HTTP URLs are local Axon compatibility adapters only.");
         Console.WriteLine("LOCAL TRANSLATION token file: " + TokenPath());
         if (_lan)
         {

@@ -123,10 +123,10 @@ final class SecureComputeSocket {
     }
     private Session connect(Network network,String base,String key)throws Exception{
         connectGate.lockInterruptibly();
-        try{return connectCore(network,base,key,"/api/axon/v1/socket");}
+        try{return connectCore(network,base,key);}
         finally{connectGate.unlock();}
     }
-    private Session connectCore(Network network,String base,String key,String path)throws Exception{
+    private Session connectCore(Network network,String base,String key)throws Exception{
         Session s;
         long version;
         synchronized(lifecycle){
@@ -157,11 +157,11 @@ final class SecureComputeSocket {
         }
         synchronized(lifecycle){
             if(generation!=version){fail(s);throw new Failure("Desktop route changed during setup");}
-            String url="wss://"+destination.substring(8);
+            String url=AxonSocketProtocol.socketUrl(destination);
             current=s;
             trace(external?"Whirlwind TLS Axon upgrade requested":"LAN TLS Axon upgrade requested");
             try{
-                Request.Builder request=new Request.Builder().url(url+path).header("X-SixStars-Token",key.substring(0,64));
+                Request.Builder request=new Request.Builder().url(url).header("X-SixStars-Token",key.substring(0,64));
                 {
                     try{request.header("X-Roots-Translation-Device",DesktopWhirlwind.translationIdentity(context));}
                     catch(Exception|LinkageError unavailable){}
@@ -217,7 +217,9 @@ final class SecureComputeSocket {
     boolean refreshRoute(Network network,String base,String key)throws Exception{
         if(!connectGate.tryLock())return false;
         try{
-            Session s=connectCore(network,base,key,"/api/axon/v1/socket");
+            Session existing=current;
+            if(existing!=null&&!existing.matches(network,base,key)&&!existing.pending.isEmpty())return false;
+            Session s=connectCore(network,base,key);
             if(s.closed||!s.ready)throw new IOException("Paired route unavailable");
             s.socket.send("{\"type\":\"route\"}");
             return true;

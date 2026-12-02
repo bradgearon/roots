@@ -56,7 +56,7 @@ jobs:
           packages: 'platform-tools platforms;android-36'
       - name: Compile actual Android encounter and archive code and run protocol tests
         working-directory: android
-        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*KnowledgeArchiveTest' --tests '*EncounterChannelTest' --tests '*BinaryPublicFootprintTest' --no-daemon
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*KnowledgeArchiveTest' --tests '*EncounterChannelTest' --tests '*BinaryPublicFootprintTest' --tests '*AxonSocketProtocolTest' --no-daemon
   rust-directory:
     runs-on: ubuntu-latest
     timeout-minutes: 25
