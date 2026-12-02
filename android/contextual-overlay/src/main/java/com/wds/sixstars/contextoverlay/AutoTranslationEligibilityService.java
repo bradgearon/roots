@@ -18,7 +18,7 @@ public final class AutoTranslationEligibilityService {
         if(candidate.authorName)
             return candidate.text!=null && !candidate.text.trim().isEmpty()
                 && PostLanguage.letters(candidate.text)>0 && targetLanguage!=null&&!targetLanguage.isEmpty();
-        return accepts(candidate.knownPostTextId,
+        return accepts(candidate.knownPostTextId || candidate.pollOption,
                 candidate.hasPostContainer, candidate.fromDescription,
                 candidate.bodyScore, candidate.languageHint, targetLanguage,
                 candidate.text);
