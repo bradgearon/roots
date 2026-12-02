@@ -67,6 +67,24 @@ public final class XPostDetailContextServiceTest {
         assertEquals(1,chosen.order());
     }
 
+    @Test public void narrowJapaneseQuestionIsAnOpenedPostNotAReply(){
+        var handle=surface(1,"0/1","", "@example","",false,false,false,160,190,480,230,"");
+        var question=surface(2,"0/2","","今からするべきは","",false,false,false,25,300,380,345,"");
+        var date=surface(3,"0/3","","11:47 PM • 01 Dec 26 • 21 Views","",false,false,false,25,900,800,940,"");
+        var reply=surface(4,"0/4/0","","別のポスト","",false,true,true,150,1200,960,1250,"0/4");
+        var chosen=XPostDetailContextService.selectOpenedBody(java.util.List.of(handle,question,date,reply),1080,2400,140);
+        assertNotNull(chosen);
+        assertEquals(2,chosen.order());
+    }
+
+    @Test public void recommendationAndTimestampCannotSubstituteForMissingOpenedPost(){
+        var message=surface(1,"0/1","","Message","",false,false,false,730,190,1000,230,"");
+        var date=surface(2,"0/2","","11:47 PM • 01 Dec 26 • 21 Views","",false,false,false,25,900,800,940,"");
+        var discover=surface(3,"0/3","","Discover more","",false,false,false,25,1000,500,1040,"");
+        var recommendation=surface(4,"0/4/0","","おすすめのポスト","",false,true,true,150,1200,960,1250,"0/4");
+        assertNull(XPostDetailContextService.selectOpenedBody(java.util.List.of(message,date,discover,recommendation),1080,2400,140));
+    }
+
     @Test public void detailRankingPrefersOpenedPostAboveReplies() {
         int primary = XPostDetailContextService.rank(
                 120, 250, 95, false, false, true, 850);
