@@ -40,7 +40,9 @@ internal sealed partial class DesktopMeshService
                 stats.ReusedPages<0||stats.ReusedBytes<0||
                 stats.ResidentPages!=stats.RequestedPages+stats.ReusedPages||
                 stats.ResidentBytes!=stats.RequestedBytes+stats.ReusedBytes||
-                stats.ResidentPages>stats.InventoryPages||stats.ResidentBytes>stats.InventoryBytes)
+                stats.ResidentPages>stats.InventoryPages||stats.ResidentBytes>stats.InventoryBytes||
+                stats.PrefetchPages<0||stats.PrefetchPages>stats.ResidentPages||stats.PrefetchBytes<0||stats.PrefetchBytes>stats.ResidentBytes||
+                stats.RetainedPages<0||stats.RetainedPages>stats.ReusedPages||stats.RetainedBytes<0||stats.RetainedBytes>stats.ReusedBytes)
                 throw new InvalidDataException("V page receipt mismatch.");
             return stats;
         }
@@ -73,15 +75,19 @@ internal sealed partial class DesktopMeshService
         readonly Dictionary<string,PoeticValuePage> names;
         readonly Dictionary<(string,int),string> cache;
         readonly HashSet<string> resident=new(StringComparer.Ordinal);
-        int requested,reused;
-        long requestedBytes,reusedBytes,wireBytes;
+        readonly PoeticPageRetention? retention;
+        readonly bool predictive;
+        int requested,reused,prefetched,retained;
+        long requestedBytes,reusedBytes,wireBytes,prefetchedBytes,retainedBytes;
+        const int MaxPrefetch=64;
         internal string Digest {get;}
         string DirectoryPath=>PoeticValuePages.DirectoryFor(core.FilePath);
 
         ValuePageReceiver(PoeticIndex core,PoeticValueManifest manifest,PoeticWire wire,SslStream tls,
-            ValuePageReceiver? prior,int inventoryWire)
+            ValuePageReceiver? prior,int inventoryWire,PoeticPageRetention? retention,bool predictive)
         {
             this.core=core;this.manifest=manifest;this.wire=wire;this.tls=tls;
+            this.retention=retention;this.predictive=predictive;
             names=manifest.Pages.ToDictionary(p=>Path.ChangeExtension(p.Name,".req"),StringComparer.Ordinal);
             cache=prior==null?new():new(prior.cache);
             Digest=PoeticValuePages.ManifestDigest(manifest,core.Manifest);
@@ -89,20 +95,20 @@ internal sealed partial class DesktopMeshService
             PoeticProvider.EnsurePrivate(DirectoryPath);
         }
         internal static async Task<ValuePageReceiver> ReceiveAsync(PoeticWire wire,SslStream tls,PoeticIndex core,
-            ValuePageReceiver? prior,CancellationToken ct)
+            ValuePageReceiver? prior,CancellationToken ct,PoeticPageRetention? retention=null,bool predictive=false)
         {
             byte[] bytes=await wire.Read(PoeticValuePages.ManifestLimit,ct);
             var manifest=PoeticValuePages.Decode(bytes,core.Manifest);
-            return new(core,manifest,wire,tls,prior,bytes.Length+4);
+            return new(core,manifest,wire,tls,prior,bytes.Length+4,retention,predictive);
         }
         internal PoeticPageStats Stats()=>new(manifest.Revision,manifest.Pages.Length,manifest.Bytes,requested,requestedBytes,
-            reused,reusedBytes,requested+reused,requestedBytes+reusedBytes,wireBytes);
+            reused,reusedBytes,requested+reused,requestedBytes+reusedBytes,wireBytes,prefetched,prefetchedBytes,retained,retainedBytes);
         internal void Attach(JsonObject o)
         {
             o["pages_digest"]=Digest;
             o["page_stats"]=JsonSerializer.SerializeToNode(Stats(),WireOptions);
         }
-        async Task FetchAsync(PoeticValuePage p,CancellationToken ct)
+        async Task FetchAsync(PoeticValuePage p,CancellationToken ct,bool speculative=false)
         {
             if(resident.Contains(p.Name))return;
             string dest=PoeticValuePages.PathFor(core.FilePath,p);
@@ -113,6 +119,8 @@ internal sealed partial class DesktopMeshService
                 if(new FileInfo(previous).Length!=p.Bytes)throw new InvalidDataException("Retained V page changed.");
                 data=PoeticValuePages.VerifyBytes(p,await File.ReadAllBytesAsync(previous,ct));
                 reused++;reusedBytes+=data.Length;
+            }else if(retention!=null&&await retention.TryReadAsync(p,ct) is {} stored){
+                data=stored;reused++;reusedBytes+=data.Length;retained++;retainedBytes+=data.Length;
             }else{
                 var req=PoeticMessage(PoeticPageWant,manifest.Run);
                 req["revision"]=manifest.Revision;req["inventory"]=Digest;
@@ -121,6 +129,7 @@ internal sealed partial class DesktopMeshService
                 var frame=await wire.Read(PoeticValuePages.DataLimit,ct);
                 data=PoeticValuePages.DecodePage(manifest,p,frame);
                 requested++;requestedBytes+=data.Length;wireBytes+=frame.Length+4;
+                if(retention!=null)await retention.StoreAsync(p,data,ct);
             }
             string tmp=dest+".tmp";
             try{
@@ -129,6 +138,7 @@ internal sealed partial class DesktopMeshService
                 File.Move(tmp,dest);
             }finally{if(File.Exists(tmp))File.Delete(tmp);}
             cache[key]=dest;resident.Add(p.Name);
+            if(speculative){prefetched++;prefetchedBytes+=data.Length;}
         }
         internal async Task SeedAsync(CancellationToken ct)
         {
@@ -140,23 +150,35 @@ internal sealed partial class DesktopMeshService
                 if(group.Count()>1)await FetchAsync(group.Last(),ct);
             }
         }
-        async Task BrokerAsync(CancellationToken ct)
+        async Task BrokerAsync(CancellationToken ct,CancellationToken stop)
         {
-            while(true){
+            while(!stop.IsCancellationRequested){
                 ct.ThrowIfCancellationRequested();bool hadWork=false;
                 foreach(var file in Directory.EnumerateFiles(DirectoryPath,"*.req")){
+                    if(stop.IsCancellationRequested)return;
                     ct.ThrowIfCancellationRequested();
                     if(!names.TryGetValue(Path.GetFileName(file),out var page)||new FileInfo(file).Length!=0)
                         throw new InvalidDataException("Invalid native V page fault.");
                     await FetchAsync(page,ct);File.Delete(file);hadWork=true;
                 }
-                if(!hadWork)await Task.Delay(2,ct);
+                // Speculation is bounded and lower priority. Handle at most
+                // one predictive request before checking demand again.
+                if(!hadWork&&predictive&&!stop.IsCancellationRequested){
+                    var file=Directory.EnumerateFiles(DirectoryPath,"*.pre").FirstOrDefault();
+                    if(file!=null){
+                        if(!names.TryGetValue(Path.ChangeExtension(Path.GetFileName(file),".req"),out var page)||new FileInfo(file).Length!=0)
+                            throw new InvalidDataException("Invalid predictive page fault.");
+                        if(prefetched<MaxPrefetch)await FetchAsync(page,ct,speculative:true);
+                        File.Delete(file);hadWork=true;
+                    }
+                }
+                if(!hadWork)await Task.Delay(2,stop);
             }
         }
         internal async Task<T> WithBrokerAsync<T>(Func<Task<T>> operation,PoeticLease lease)
         {
             using var stop=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
-            Task broker=BrokerAsync(stop.Token);
+            Task broker=BrokerAsync(lease.Token,stop.Token);
             Task<T> work=operation();
             try{
                 if(await Task.WhenAny(work,broker)==broker){
@@ -165,6 +187,8 @@ internal sealed partial class DesktopMeshService
                 }
                 return await work;
             }finally{
+                // On normal completion finish the in-flight binary exchange
+                // before writing a stage receipt; never cancel half a frame.
                 stop.Cancel();
                 try{await broker;}catch(OperationCanceledException) when(stop.IsCancellationRequested){}
                 if(!work.IsCompleted){
