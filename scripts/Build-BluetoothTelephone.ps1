@@ -6,7 +6,8 @@ param(
     [switch]$InstallVsComponent,
     [string]$VsInstallPath,
     [switch]$InstalledWdk,
-    [switch]$TestSign
+    [switch]$TestSign,
+    [switch]$WorkerOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -180,6 +181,7 @@ function Initialize-SdkEnvironment {
 }
 
 try {
+    if ($WorkerOnly -and (-not $Build -or $TestSign)) { throw '-WorkerOnly is a build option and cannot be combined with -TestSign.' }
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     if (-not $InstalledWdk) { Restore-Wdk }
     $vs = Get-VsInstallation
@@ -190,8 +192,8 @@ try {
     }
     $vcTools = Get-SelectedVcTools $vsPath
     Write-Host "MSVC x64: $($vcTools.Version) ($($vcTools.Directory))"
-    $missingWdk = -not (Test-WdkIntegration $vsPath)
-    $missingSpectre = -not (Test-SpectreLibraries $vcTools.Directory)
+    $missingWdk = -not $WorkerOnly -and -not (Test-WdkIntegration $vsPath)
+    $missingSpectre = -not $WorkerOnly -and -not (Test-SpectreLibraries $vcTools.Directory)
     if ($missingWdk -or $missingSpectre) {
         $components = @()
         if ($missingWdk) {
@@ -246,24 +248,28 @@ try {
     if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Expected x64 Visual Studio developer environment.' }
 
     $vcTools = Get-SelectedVcTools $vsPath
-    if (-not (Test-SpectreLibraries $vcTools.Directory)) {
+    if (-not $WorkerOnly -and -not (Test-SpectreLibraries $vcTools.Directory)) {
         throw "Active compiler $($vcTools.Version) lacks Spectre libraries. Use its matching Visual Studio component."
     }
 
-    # Keep official WDK driver properties and validation, not an ad hoc kernel link.
-    $useNuGet = if ($InstalledWdk) { 'false' } else { 'true' }
-    $msargs = @((Join-Path $driver 'RootsBluetooth.vcxproj'),'/m','/p:Configuration=Release','/p:Platform=x64',"/p:RootsUseNuGetWdk=$useNuGet",'/nologo',"/bl:$out\driver-build.binlog")
-    if (-not $InstalledWdk) { $msargs += "/p:WindowsTargetPlatformVersion=$sdkVersion" }
-    $msargs += "/p:VCToolsVersion=$($vcTools.Version)"
-    if ($TestSign) {
-        Write-Host 'Explicit test-sign build: WDK may create a local test certificate. No BCD or driver installation changes.'
-        $msargs += '/p:SignMode=TestSign'
-        # Rebuild so a previously unsigned driver is not reused.
-        $msargs += '/t:Rebuild'
+    if ($WorkerOnly) {
+        Write-Host 'User-mode-only build: leave the existing SYS, CAT, INF and installed driver unchanged.'
     } else {
-        $msargs += '/p:SignMode=Off'
+        # Keep official WDK driver properties and validation, not an ad hoc kernel link.
+        $useNuGet = if ($InstalledWdk) { 'false' } else { 'true' }
+        $msargs = @((Join-Path $driver 'RootsBluetooth.vcxproj'),'/m','/p:Configuration=Release','/p:Platform=x64',"/p:RootsUseNuGetWdk=$useNuGet",'/nologo',"/bl:$out\driver-build.binlog")
+        if (-not $InstalledWdk) { $msargs += "/p:WindowsTargetPlatformVersion=$sdkVersion" }
+        $msargs += "/p:VCToolsVersion=$($vcTools.Version)"
+        if ($TestSign) {
+            Write-Host 'Explicit test-sign build: WDK may create a local test certificate. No BCD or driver installation changes.'
+            $msargs += '/p:SignMode=TestSign'
+            # Rebuild so a previously unsigned driver is not reused.
+            $msargs += '/t:Rebuild'
+        } else {
+            $msargs += '/p:SignMode=Off'
+        }
+        Run-Native $msbuild $msargs
     }
-    Run-Native $msbuild $msargs
 
     if (-not $InstalledWdk) { Initialize-SdkEnvironment }
     $flags = @('/nologo','/EHsc','/std:c++20','/W4','/DUNICODE','/D_UNICODE')
@@ -274,7 +280,8 @@ try {
     if ($TestSign) {
         Write-Host 'WDK test-sign build completed. Inspect the generated SYS, CAT, INF and test certificate before installing on a test machine.'
     }
-    Write-Host 'Built experimental driver and telephone worker. No driver installation or boot-policy change.'
+    if ($WorkerOnly) { Write-Host 'Built user-mode probe, telephone worker and PCM queue test. Existing driver package untouched.' }
+    else { Write-Host 'Built experimental driver and telephone worker. No driver installation or boot-policy change.' }
     exit 0
 } catch {
     Write-Host "Bluetooth telephone build: $($_.Exception.Message)" -ForegroundColor Red

@@ -30,8 +30,10 @@ lifetime logic still requires WDK static analysis and Driver Verifier.
 
 RFCOMM HFP HF signaling is initiated toward the paired phone's standard
 Audio Gateway (0x111F) SDP service. Mandatory service-level negotiation
-(BRSF=0, CIND, CMER) enables the basic CVSD path. Poll the call indicator;
-the user makes/answers the call manually. No AT dialing or answering is
+(BRSF=0, CIND, CMER) enables the basic CVSD path. Cache the initial call
+indicator snapshot, then listen for unsolicited +CIEV changes using a
+nonblocking RFCOMM socket and select. No periodic AT+CIND? polling.
+The user makes/answers the call manually. No AT dialing or answering is
 implemented. Phone Link calling should be disconnected for the test.
 There is no HF SDP advertisement, incoming RFCOMM server, or incoming SCO
 server registration/OPEN_CHANNEL_RESPONSE implementation in this increment.
@@ -100,6 +102,32 @@ or machine signing-policy changes. NuGet bootstrap and the Windows build
 still require local qualification.
 
 Output: build/windows-bluetooth-telephone.
+
+## RFCOMM diagnostics
+
+To iterate on the user-mode implementation without rebuilding or re-signing
+the already installed kernel driver:
+
+    build-bluetooth-telephone.cmd -WorkerOnly
+
+To isolate signaling from the kernel/PCM path:
+
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp
+
+No kernel interface is opened and no microphone or speaker is accessed in
+this mode. It runs until Ctrl+C or the RFCOMM socket disconnects. It logs
+timestamped mandatory AT commands, responses, negotiated indicator order,
+call state changes, and transport errors. Unknown response lines (including
+potential caller identities) are redacted; no audio or persistent trace
+file is created. Add --trace-hfp to an ordinary bridge invocation for
+the same detailed socket/indicator diagnostics and 5-second local heartbeat
+(no heartbeat is transmitted to the phone).
+
+WSA 10053 indicates a connection abort reported by the local socket stack;
+it does not establish the underlying cause. A failure after CMER but before
+SCO OPEN should be investigated as signaling/profile ownership, not a PCM
+transfer failure. Disconnect competing phone-call profiles for the test.
+Incoming HF SDP/RFCOMM and phone-initiated SCO acceptance remain unimplemented.
 
 ## Qualification and manual call
 

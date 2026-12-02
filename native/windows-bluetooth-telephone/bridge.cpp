@@ -28,6 +28,8 @@
 #include <chrono>
 #include <atomic>
 #include <algorithm>
+#include <charconv>
+#include <optional>
 #include "protocol.h"
 #include "pcm_queue.h"
 
@@ -323,134 +325,268 @@ public:
 // client-initiated RFCOMM service-level connection, not a custom SDP server.
 // Deliberately advertise zero optional features: mandatory basic CVSD only.
 class HfpLink {
+    using Clock=std::chrono::steady_clock;
     Winsock ws_;
     Socket socket_;
     std::string pending_;
-    std::size_t callIndex_=0;
+    std::vector<std::string> indicatorNames_;
+    std::size_t callIndex_=0; // zero based; wire CIEV indices are one based
+    bool callActive_=false;
+    bool callKnown_=false;
+    bool trace_=false;
+    Clock::time_point start_=Clock::now();
+    Clock::time_point nextHeartbeat_=start_+5s;
+    const char* phase_="connect";
     static constexpr GUID AG={0x0000111f,0x0000,0x1000,{0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb}};
-    void sendAll(std::string_view s){
-        while(!s.empty()){
-            int n=send(socket_.s,s.data(),static_cast<int>(s.size()),0);
-            if(n<=0)throw err("HFP send",WSAGetLastError());
-            s.remove_prefix(n);
+    void log(const char* kind,std::string_view message) const {
+        auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start_).count();
+        std::fprintf(stderr,"[HFP +%lld ms] %s %.*s\n",
+            static_cast<long long>(elapsed),kind,static_cast<int>(message.size()),message.data());
+        std::fflush(stderr);
+    }
+    static std::string_view trim(std::string_view v){
+        auto first=v.find_first_not_of(" \t"),last=v.find_last_not_of(" \t");
+        return first==std::string_view::npos?std::string_view{}:v.substr(first,last-first+1);
+    }
+    static std::optional<unsigned> number(std::string_view v){
+        v=trim(v);
+        if(v.empty())return {};
+        unsigned n=0;auto r=std::from_chars(v.data(),v.data()+v.size(),n);
+        if(r.ec!=std::errc{}||r.ptr!=v.data()+v.size())return {};
+        return n;
+    }
+    static bool starts(std::string_view s,std::string_view prefix){
+        return s.substr(0,prefix.size())==prefix;
+    }
+    // Log only protocol/indicator lines that do not normally contain
+    // subscriber numbers or caller identities. Unknown lines are redacted.
+    void received(std::string_view line) const {
+        if(line=="OK"||line=="ERROR"||line=="RING"||line=="NO CARRIER"||
+           starts(line,"+BRSF:")||starts(line,"+CIND:")||starts(line,"+CIEV:")||
+           starts(line,"+VGS:")||starts(line,"+VGM:")||starts(line,"+BCS:")||
+           starts(line,"+CME ERROR:")){
+            std::string safe;
+            for(char c:line) safe.push_back(c>=32&&c<=126?c:'?');
+            log("RX",safe);
+        } else if(trace_) {
+            log("RX","[other AT line redacted; "+std::to_string(line.size())+" bytes]");
         }
     }
-    std::string line(std::chrono::steady_clock::time_point deadline){
-        while(!stopped()&&std::chrono::steady_clock::now()<deadline){
+    [[noreturn]] void socketFailure(const char* operation,int code){
+        // Query SO_ERROR only after the failure, because querying can clear it.
+        int soError=0,length=sizeof(soError);
+        int result=getsockopt(socket_.s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&soError),&length);
+        log("socket",std::string("phase=")+phase_+" operation="+operation+
+            " WSA="+std::to_string(code)+" SO_ERROR="+
+            (result==0?std::to_string(soError):"unavailable")+
+            (code==WSAECONNABORTED?" (connection aborted by local stack)":
+             code==WSAECONNRESET?" (connection reset by peer/transport)":""));
+        throw err(operation,static_cast<DWORD>(code));
+    }
+    bool ready(bool write,Clock::time_point deadline){
+        // Do not use SO_RCVTIMEO/SO_SNDTIMEO: an idle interval is normal.
+        // Keep the socket nonblocking and wait for readiness without
+        // introducing a socket error on every idle interval.
+        while(!stopped()){
+            auto remaining=std::chrono::duration_cast<std::chrono::microseconds>(deadline-Clock::now()).count();
+            if(remaining<=0)return false;
+            const auto slice=std::min<long long>(remaining,250000);
+            fd_set f;FD_ZERO(&f);FD_SET(socket_.s,&f);
+            timeval t{static_cast<long>(slice/1000000),static_cast<long>(slice%1000000)};
+            int n=select(0,write?nullptr:&f,write?&f:nullptr,nullptr,&t);
+            if(n==SOCKET_ERROR)socketFailure(write?"HFP select write":"HFP select read",WSAGetLastError());
+            if(n>0)return true;
+        }
+        return false;
+    }
+    void sendAll(std::string_view s,Clock::time_point deadline){
+        while(!s.empty()){
+            if(!ready(true,deadline))throw std::runtime_error("HFP send stopped or timed out.");
+            int n=send(socket_.s,s.data(),static_cast<int>(s.size()),0);
+            if(n==SOCKET_ERROR){
+                int e=WSAGetLastError();
+                if(e==WSAEWOULDBLOCK)continue;
+                socketFailure("HFP send",e);
+            }
+            if(n==0)throw std::runtime_error("HFP send returned zero.");
+            s.remove_prefix(static_cast<std::size_t>(n));
+        }
+    }
+    std::optional<std::string> line(Clock::time_point deadline){
+        while(!stopped()){
             auto end=pending_.find_first_of("\r\n");
             if(end!=std::string::npos){
                 std::string result=pending_.substr(0,end);pending_.erase(0,end+1);
-                if(!result.empty())return result;
-                continue;
+                auto value=trim(result);
+                if(value.empty())continue;
+                std::string clean(value);
+                received(clean);
+                return clean;
             }
+            if(!ready(false,deadline))return {};
             char data[512];int n=recv(socket_.s,data,sizeof(data),0);
-            if(n>0){pending_.append(data,n);if(pending_.size()>8192)throw std::runtime_error("HFP response too large.");}
-            else if(n==0)throw std::runtime_error("HFP signaling disconnected.");
-            else {
+            if(n>0){
+                if(trace_)log("socket","read "+std::to_string(n)+" bytes");
+                pending_.append(data,static_cast<std::size_t>(n));
+                if(pending_.size()>8192)throw std::runtime_error("HFP response too large.");
+            } else if(n==0){
+                log("disconnect",std::string("phase=")+phase_+" RFCOMM recv returned EOF");
+                throw std::runtime_error("HFP signaling closed (EOF).");
+            } else {
                 int e=WSAGetLastError();
-                if(e!=WSAETIMEDOUT&&e!=WSAEWOULDBLOCK)throw err("HFP recv",e);
+                if(e==WSAEWOULDBLOCK)continue;
+                socketFailure("HFP recv",e);
             }
         }
-        throw std::runtime_error("HFP response stopped or timed out.");
+        return {};
+    }
+    void setCall(bool active){
+        if(!callKnown_||callActive_!=active)
+            log("call",active?"active=1":"active=0");
+        callKnown_=true;callActive_=active;
+    }
+    bool event(std::string_view text){
+        if(!starts(text,"+CIEV:"))return false;
+        auto v=trim(text.substr(6));auto comma=v.find(',');
+        if(comma==std::string_view::npos){
+            log("warning","Malformed CIEV indicator ignored");return true;
+        }
+        auto index=number(v.substr(0,comma)),value=number(v.substr(comma+1));
+        if(!index||!value||*index==0||*index>indicatorNames_.size()){
+            log("warning","Unknown/malformed CIEV indicator ignored");return true;
+        }
+        const auto& name=indicatorNames_[*index-1];
+        if(trace_)log("indicator",name+"="+std::to_string(*value));
+        if(*index-1==callIndex_){
+            if(*value<=1)setCall(*value==1);
+            else log("warning","Invalid call indicator value ignored");
+        }
+        return true;
     }
     std::vector<std::string> command(std::string_view cmd){
         if(stopped())throw std::runtime_error("Stopped.");
-        sendAll(cmd);sendAll("\r");
+        log("TX",cmd);
+        const auto deadline=Clock::now()+4s;
+        // Send the entire AT command, including CR, in a single logical
+        // write rather than a separate short write for the terminator.
+        std::string wire(cmd);wire.push_back('\r');
+        sendAll(wire,deadline);
         std::vector<std::string> result;
-        auto deadline=std::chrono::steady_clock::now()+4s;
-        while(result.size()<64){
+        for(unsigned count=0;count<64;++count){
+            if(Clock::now()>=deadline)break;
             auto text=line(deadline);
-            if(text=="OK")return result;
-            if(text=="ERROR"||text.rfind("+CME ERROR",0)==0)
+            if(!text)break;
+            if(event(*text))continue;
+            if(*text=="OK")return result;
+            if(*text=="ERROR"||starts(*text,"+CME ERROR"))
                 throw std::runtime_error("HFP command refused: "+std::string(cmd));
-            result.push_back(std::move(text));
+            result.push_back(std::move(*text));
         }
-        throw std::runtime_error("HFP reply line limit exceeded.");
+        throw std::runtime_error("HFP command timed out/stopped or exceeded reply limit: "+std::string(cmd));
     }
     static std::string prefix(const std::vector<std::string>& lines,std::string_view key){
-        for(auto& l:lines)if(l.rfind(key,0)==0)return l.substr(key.size());
-        throw std::runtime_error("Missing mandatory HFP indicator response.");
+        for(auto& l:lines)if(starts(l,key))return l.substr(key.size());
+        throw std::runtime_error("Missing mandatory HFP response: "+std::string(key));
+    }
+    void initialCall(std::string_view values){
+        std::size_t start=0;
+        for(std::size_t i=0;i<=callIndex_;++i){
+            auto end=values.find(',',start);
+            auto n=number(values.substr(start,end==std::string_view::npos?end:end-start));
+            if(!n)throw std::runtime_error("Invalid HFP indicator snapshot.");
+            if(i==callIndex_){
+                if(*n>1)throw std::runtime_error("Invalid HFP call indicator.");
+                setCall(*n==1);return;
+            }
+            if(end==std::string_view::npos)break;
+            start=end+1;
+        }
+        throw std::runtime_error("Missing HFP call indicator value.");
     }
 public:
-    explicit HfpLink(ULONGLONG address){
+    explicit HfpLink(ULONGLONG address,bool trace=false):trace_(trace){
+        log("stage","connect to paired phone Audio Gateway (RFCOMM UUID 0x111F)");
         socket_.s=socket(AF_BTH,SOCK_STREAM,BTHPROTO_RFCOMM);
         if(socket_.s==INVALID_SOCKET)throw err("Create HFP RFCOMM socket",WSAGetLastError());
         ULONG yes=1;
         if(setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_AUTHENTICATE,reinterpret_cast<const char*>(&yes),sizeof(yes))||
            setsockopt(socket_.s,SOL_RFCOMM,SO_BTH_ENCRYPT,reinterpret_cast<const char*>(&yes),sizeof(yes)))
-            throw err("Require authenticated encrypted RFCOMM",WSAGetLastError());
+            socketFailure("Require authenticated encrypted RFCOMM",WSAGetLastError());
         u_long nonblock=1;
-        if(ioctlsocket(socket_.s,FIONBIO,&nonblock))throw err("RFCOMM nonblocking",WSAGetLastError());
+        if(ioctlsocket(socket_.s,FIONBIO,&nonblock))socketFailure("RFCOMM nonblocking",WSAGetLastError());
         SOCKADDR_BTH remote{};remote.addressFamily=AF_BTH;remote.btAddr=address;remote.serviceClassId=AG;remote.port=0;
         if(connect(socket_.s,reinterpret_cast<sockaddr*>(&remote),sizeof(remote))==SOCKET_ERROR){
             int e=WSAGetLastError();
-            if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)throw err("Connect phone HFP AG",e);
-            auto deadline=std::chrono::steady_clock::now()+15s;
+            if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)socketFailure("Connect phone HFP AG",e);
+            auto deadline=Clock::now()+15s;
             bool connected=false;
-            while(!stopped()&&std::chrono::steady_clock::now()<deadline){
+            while(!stopped()&&Clock::now()<deadline){
                 fd_set write,except;FD_ZERO(&write);FD_ZERO(&except);FD_SET(socket_.s,&write);FD_SET(socket_.s,&except);
-                timeval t{0,250000};int ready=select(0,nullptr,&write,&except,&t);
-                if(ready==SOCKET_ERROR)throw err("Wait HFP connection",WSAGetLastError());
-                if(ready>0){
+                timeval t{0,250000};int n=select(0,nullptr,&write,&except,&t);
+                if(n==SOCKET_ERROR)socketFailure("Wait HFP connection",WSAGetLastError());
+                if(n>0){
                     int result=0,size=sizeof(result);
                     if(getsockopt(socket_.s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&result),&size))
-                        throw err("Get HFP connection result",WSAGetLastError());
-                    if(result)throw err("Connect phone HFP AG",result);
+                        socketFailure("Get HFP connection result",WSAGetLastError());
+                    if(result)socketFailure("Connect phone HFP AG",result);
                     if(!FD_ISSET(socket_.s,&write))throw std::runtime_error("HFP connection rejected.");
                     connected=true;break;
                 }
             }
             if(!connected)throw std::runtime_error("HFP connection stopped or timed out.");
         }
-        nonblock=0;if(ioctlsocket(socket_.s,FIONBIO,&nonblock))throw err("RFCOMM blocking mode",WSAGetLastError());
-        DWORD timeout=500;
-        if(setsockopt(socket_.s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))||
-           setsockopt(socket_.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout)))
-            throw err("Set RFCOMM timeouts",WSAGetLastError());
-        (void)prefix(command("AT+BRSF=0"),"+BRSF:");
+        log("stage","RFCOMM connected; nonblocking socket, authenticated/encrypted link requested");
+        phase_="service-level negotiation";
+        auto features=prefix(command("AT+BRSF=0"),"+BRSF:");
+        if(auto n=number(features))log("AG features",std::to_string(*n));
         auto indicators=prefix(command("AT+CIND=?"),"+CIND:");
-        std::size_t pos=0,index=0;
-        bool found=false;
+        std::size_t pos=0;
         while((pos=indicators.find('"',pos))!=std::string::npos){
             auto end=indicators.find('"',pos+1);if(end==std::string::npos)break;
-            if(indicators.substr(pos+1,end-pos-1)=="call"){callIndex_=index;found=true;break;}
-            ++index;pos=end+1;
+            indicatorNames_.push_back(indicators.substr(pos+1,end-pos-1));
+            pos=end+1;
         }
-        if(!found)throw std::runtime_error("Phone did not expose the HFP call indicator.");
-        (void)prefix(command("AT+CIND?"),"+CIND:");
+        auto call=std::find(indicatorNames_.begin(),indicatorNames_.end(),"call");
+        if(call==indicatorNames_.end())throw std::runtime_error("Phone did not expose the HFP call indicator.");
+        callIndex_=static_cast<std::size_t>(call-indicatorNames_.begin());
+        log("indicator map","call is index "+std::to_string(callIndex_+1));
+        initialCall(prefix(command("AT+CIND?"),"+CIND:"));
         (void)command("AT+CMER=3,0,0,1");
+        phase_="awaiting call events";
+        nextHeartbeat_=Clock::now()+5s;
+        log("stage","SLC complete; listening for +CIEV (no periodic AT polling)");
         std::wprintf(L"HFP signaling ready (CVSD only). Make/answer the test call manually on your phone.\n");
+        std::fflush(stdout);
     }
-    bool activeCall(){
-        std::string values=prefix(command("AT+CIND?"),"+CIND:");
-        std::size_t start=0;
-        for(std::size_t i=0;i<=callIndex_;++i){
-            auto end=values.find(',',start);
-            std::string token=values.substr(start,end==std::string::npos?end:end-start);
-            auto a=token.find_first_not_of(" \t"),b=token.find_last_not_of(" \t");
-            if(a==std::string::npos)throw std::runtime_error("Empty HFP indicator.");
-            token=token.substr(a,b-a+1);
-            if(i==callIndex_){
-                if(token=="1")return true;
-                if(token=="0")return false;
-                throw std::runtime_error("Invalid HFP call indicator.");
-            }
-            if(end==std::string::npos)break;
-            start=end+1;
+    void audioPhase(){phase_="audio session";log("stage","audio channel opening/active");}
+    bool activeCall() const{return callKnown_&&callActive_;}
+    void pump(std::chrono::milliseconds interval){
+        auto deadline=Clock::now()+interval;
+        for(unsigned i=0;i<64&&!stopped()&&Clock::now()<deadline;++i){
+            auto value=line(deadline);
+            if(!value)break;
+            (void)event(*value);
         }
-        throw std::runtime_error("Missing HFP call indicator value.");
+        if(trace_&&!stopped()&&Clock::now()>=nextHeartbeat_){
+            log("idle",std::string("RFCOMM open; phase=")+phase_+
+                " call="+(activeCall()?"1":"0"));
+            nextHeartbeat_=Clock::now()+5s;
+        }
     }
 };
 struct Options {
     ULONGLONG phone=0;
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
+    bool traceHfp=false,signalOnly=false;
     std::wstring mic,speaker;
 };
 static Options options(int argc,wchar_t** argv){
     Options o;
     for(int i=1;i<argc;++i){
         std::wstring_view k=argv[i];
+        if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
+        if(k==L"--signal-only"){o.signalOnly=true;continue;}
         if(i+1>=argc)throw std::runtime_error("Missing argument value.");
         const wchar_t* v=argv[++i];
         if(k==L"--phone")o.phone=parseAddress(v);
@@ -559,15 +695,31 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
 
 static int bridge(const Options& o){
     if(!phones(o.phone,false))throw std::runtime_error("Phone is not an authenticated Bluetooth Classic device. Run --discover-phones, then pair it in Windows Bluetooth settings.");
+    if(o.signalOnly){
+        std::wprintf(L"Signaling-only test: no kernel driver, microphone or speaker. Ctrl+C stops.\n");
+        HfpLink hfp(o.phone,o.traceHfp);
+        while(!stopped())hfp.pump(500ms);
+        return 0;
+    }
     Driver driver;
-    HfpLink hfp(o.phone);
+    std::wprintf(L"Roots driver interface opened. Establishing RFCOMM signaling.\n");
+    HfpLink hfp(o.phone,o.traceHfp);
     auto deadline=std::chrono::steady_clock::now()+120s;
+    // Drain unsolicited events instead of sending repeated AT+CIND?
     while(!stopped()&&!hfp.activeCall()){
         if(std::chrono::steady_clock::now()>=deadline)throw std::runtime_error("No active call within two minutes.");
-        WaitForSingleObject(stopEvent,500);
+        hfp.pump(250ms);
     }
     if(stopped())return 0;
+    hfp.audioPhase();
     auto channel=driver.open(o.phone,o.mode);
+    // Apply any events queued while the driver negotiated SCO.
+    hfp.pump(100ms);
+    if(stopped()||!hfp.activeCall()){
+        driver.close();
+        std::wprintf(L"Call ended before audio started.\n");
+        return 0;
+    }
     ULONG unit=channel.TransferUnitMs;
     ULONG ms=o.chunkMs?o.chunkMs:30;
     if(unit&&unit!=0xffff&&unit!=0xffffffff){
@@ -588,7 +740,8 @@ static int bridge(const Options& o){
         start([&]{render(s,o.speaker);});
         start([&]{receive(s,driver.handle(),samples);});
         start([&]{transmit(s,driver.handle(),samples);});
-        while(WaitForSingleObject(stopEvent,500)==WAIT_TIMEOUT){
+        while(!stopped()){
+            hfp.pump(250ms);
             if(!hfp.activeCall()){std::wprintf(L"Call ended.\n");break;}
         }
     }catch(const std::exception& e){s.fail(e);}
@@ -606,14 +759,20 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80]\n"
-                L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n");
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only]\n"
+                L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
+                L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n");
             return 0;
         }
         if(argc==2&&!wcscmp(argv[1],L"--list-phones")){phones(0,true);return 0;}
         if(argc==2&&!wcscmp(argv[1],L"--discover-phones")){phones(0,true,true);return 0;}
         if(argc==2&&!wcscmp(argv[1],L"--list-audio")){listAudio();return 0;}
-        ControlEvent control;return bridge(options(argc,argv));
+        auto o=options(argc,argv);
+        ControlEvent control;
+        try{return bridge(o);}catch(const std::exception& e){
+            if(stopped())return 0;
+            std::fprintf(stderr,"Roots telephone: %s\n",e.what());return 1;
+        }
     }catch(const std::exception& e){
         if(stopEvent&&stopped())return 0;
         std::fprintf(stderr,"Roots telephone: %s\n",e.what());return 1;
