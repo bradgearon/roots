@@ -54,7 +54,11 @@ If the VS component is absent, explicitly allow the VS Installer to add it
 
     build-bluetooth-telephone.cmd -InstallVsComponent
 
-Or run setup-bluetooth-wdk.cmd -InstallVsComponent first. Close VS normally
+Or run setup-bluetooth-wdk.cmd -InstallVsComponent first. The VS 2022
+Professional/Community/Enterprise component ID is Component.Microsoft.Windows.DriverKit;
+Build Tools uses Component.Microsoft.Windows.DriverKit.BuildTools. The script
+checks the actual installed toolset even if the installer returns exit code 0.
+Close VS normally
 if requested. The script does not force-close applications or restart Windows.
 If the installer requires a restart, rerun the build afterward.
 

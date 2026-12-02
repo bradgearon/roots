@@ -157,7 +157,7 @@ try {
             if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Visual Studio Installer setup.exe missing.' }
             $component = if ($vs.productId -eq 'Microsoft.VisualStudio.Product.BuildTools') {
                 'Component.Microsoft.Windows.DriverKit.BuildTools'
-            } else { 'Microsoft.Windows.DriverKit' }
+            } else { 'Component.Microsoft.Windows.DriverKit' }
             Write-Host "Adding Visual Studio WDK integration component $component. Close Visual Studio if requested."
             # Explicit opt-in; no forced application close or restart.
             $arguments = 'modify --installPath "' + $vsPath + '" --add ' + $component + ' --passive --norestart'
@@ -166,6 +166,11 @@ try {
                 throw 'Visual Studio Installer requires a restart. Restart and rerun the build.'
             }
             if ($process.ExitCode -ne 0) { throw "Visual Studio Installer failed (exit $($process.ExitCode))." }
+            # setup.exe can return 0 even when a requested component ID is absent.
+            # Check the actual toolset before treating installation as successful.
+            if (-not (Test-WdkIntegration $vsPath)) {
+                throw "Visual Studio Installer returned 0, but $component did not produce the x64 WindowsKernelModeDriver10.0 toolset under $vsPath. Check Windows Driver Kit under Individual components for this VS instance."
+            }
         }
         if (-not (Test-WdkIntegration $vsPath)) {
             $message = 'WDK VS integration missing. Run setup-bluetooth-wdk.cmd -InstallVsComponent, or add Windows Driver Kit in Visual Studio Installer. NuGet packages alone do not register WindowsKernelModeDriver10.0.'
