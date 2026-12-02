@@ -231,6 +231,13 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
         });
         group.MapPost("/mesh/compute/offers",async (ComputeOfferRequest request,HttpContext context)=>Results.Json(new{ok=true,items=await host!.Mesh().BrowseComputeOffersAsync(request.Peers,context.RequestAborted)}));
+        group.MapPost("/lotus/telephone/knowledge",async (Wds.Roots.Api.Lotus.TelephoneKnowledgeRequest request,HttpContext context)=>{
+            if(request.Peers==null)throw new ArgumentException("Explicit peer selection required.");
+            var evidence=request.Peers.Length==0?
+                DesktopMeshService.TelephoneLocalEvidence(host!._tree,request.Topic):
+                await host!.Mesh().TelephoneKnowledgeAsync(request,context.RequestAborted);
+            return Results.Json(evidence);
+        });
         group.MapGet("/mesh/lotus/live",()=>Results.Json(host!.Mesh().LiveStatus()));
         group.MapPost("/mesh/lotus/live",(LiveLotusPolicy policy)=>{host!.Mesh().SetLivePolicy(policy);return Results.Json(new{ok=true});});
         group.MapGet("/mesh/compute",()=>Results.Json(host!.Mesh().ComputeStatus()));
