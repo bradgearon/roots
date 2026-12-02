@@ -86,7 +86,7 @@ try{
                 throw 'The standalone Rust installation lacks the aarch64-linux-android standard library. Install rustup for Android builds (desktop-only builds do not require it), then rerun.'
             }
         }
-        & $cargoExe @cargoArgs ndk -t arm64-v8a -p 26 -o $out build --release --lib
+        & $cargoExe @cargoArgs ndk -t arm64-v8a --platform 26 -o $out build --release --lib
         if($LASTEXITCODE -ne 0){throw 'Whirlwind Android build failed'}
         Write-Host "Android native library: $out"
     }
