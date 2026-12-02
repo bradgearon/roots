@@ -15,10 +15,12 @@ public sealed record PoeticValueManifest(Guid Run,int Revision,string CoreDigest
     public long Bytes=>Pages.Sum(p=>(long)p.Bytes);
 }
 public sealed record PoeticPageStats(int Revision,int InventoryPages,long InventoryBytes,int RequestedPages,
-    long RequestedBytes,int ReusedPages,long ReusedBytes,int ResidentPages,long ResidentBytes,long WireBytes);
+    long RequestedBytes,int ReusedPages,long ReusedBytes,int ResidentPages,long ResidentBytes,long WireBytes,
+    int PrefetchPages=0,long PrefetchBytes=0,int RetainedPages=0,long RetainedBytes=0);
 
-// Native transposed F16 V pages, identified by layer and original logical
-// 16-token interval. The key cache and structural metadata travel separately.
+// Native F16 pages: CPU V-only or GPU paired K/V according to the verified
+// engine profile, addressed by layer and original logical 16-token interval.
+// Structural metadata and keys (CPU) or compact extrema (GPU) travel separately.
 // Page hashes prove bytes, not semantic equivalence across unrelated prefixes.
 public static class PoeticValuePages
 {
