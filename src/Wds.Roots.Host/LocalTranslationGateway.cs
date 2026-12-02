@@ -83,7 +83,12 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
         // Persistent local Lotus; keep the current v2 wire and PLaMo provider.
         _astro=new AstroLocalMonitor(_astroProfile,Path.Combine(Path.GetDirectoryName(TokenPath())!,"Astro"));
-        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,performance:_astro.Index);
+        // Keep at least four concurrent operations for the existing renderer;
+        // an independently reported backend slot count bounds the budget
+        // when it is >=4. Unknown or smaller slot counts are not GPU leases.
+        int operationBudget=Math.Clamp(_astroProfile.BackendSlots??16,4,16);
+        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,operationBudget,_astro.Index);
+        var standard=translationLotus.Standard;
         _roots?.AttachAstro(_astro);
         app.MapGet("/api/lotus/v1/local", (HttpContext context) =>
         {
@@ -93,12 +98,12 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
                 return Results.Unauthorized();
             return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
-                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled }, remoteEnabled = false });
+                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = false });
         });
-        SurfaceRoutes.Map(app,secret,_translator,translationLotus,FastTextLanguageDetectionService.Shared);
+        SurfaceRoutes.Map(app,secret,translationLotus,translationLotus,FastTextLanguageDetectionService.Shared);
 
         app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
-            LocalTranslationSocket.RunAsync(context, _translator, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
+            LocalTranslationSocket.RunAsync(context, standard, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
 
 
         app.MapPost("/api/forge/v1/invoke", async (HttpContext context) =>
@@ -107,7 +112,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             try {
                 var request = await context.Request.ReadFromJsonAsync<ForgeServiceRequest>(cancellationToken: context.RequestAborted);
                 if (request == null) return Results.BadRequest(new { error = "request_required" });
-                return Results.Json(await new TranslationForge(_translator, FastTextLanguageDetectionService.Shared).InvokeAsync(request, context.RequestAborted));
+                return Results.Json(await new TranslationForge(standard, FastTextLanguageDetectionService.Shared).InvokeAsync(request, context.RequestAborted));
             } catch (ArgumentException) { return Results.BadRequest(new { error = "invalid_forge_request" }); }
               catch (JsonException) { return Results.BadRequest(new { error = "invalid_json" }); }
               catch (OperationCanceledException) { return Results.StatusCode(499); }
@@ -157,7 +162,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
             try
             {
-                var result = await _translator.TranslateAsync(request, context.RequestAborted);
+                var result = await standard.TranslateAsync(request, context.RequestAborted);
                 return Results.Json(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             }
             catch (ArgumentException ex)

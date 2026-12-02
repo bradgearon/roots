@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Wds.Roots.Api.LanguageDetection;
@@ -52,7 +53,8 @@ builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(k=>k.Listen(IPAddress.Loopback,0));
 await using var app=builder.Build();
 app.UseWebSockets();
-SurfaceRoutes.Map(app,secret,provider,lotus,detector);
+SurfaceRoutes.Map(app,secret,lotus,lotus,detector);
+app.MapGet("/api/translation/v1/socket",(HttpContext context)=>LocalTranslationSocket.RunAsync(context,lotus.Standard,secret,detector,false,ct));
 await app.StartAsync(ct);
 string address=app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
 string wsBase=address.Replace("http://","ws://",StringComparison.Ordinal);
@@ -67,6 +69,68 @@ try
         try{await unauthorized.ConnectAsync(textEndpoint,ct);throw new Exception("Unauthorized socket accepted.");}
         catch(WebSocketException){Check((int)unauthorized.HttpStatusCode==403,"Missing token must be denied.");}
     }
+    // Saturate the real legacy browser socket from two connections, then
+    // verify the actual live client still admits four independent requests.
+    async Task SendJson(ClientWebSocket ws,object payload)
+    {
+        byte[] bytes=JsonSerializer.SerializeToUtf8Bytes(payload);
+        await ws.SendAsync(bytes.AsMemory(),WebSocketMessageType.Text,true,ct);
+    }
+    async Task<JsonDocument> ReceiveJson(ClientWebSocket ws)
+    {
+        byte[] buffer=new byte[4096];using var bytes=new MemoryStream();
+        while(true){
+            var part=await ws.ReceiveAsync(buffer.AsMemory(),ct);
+            Check(part.MessageType==WebSocketMessageType.Text,"Expected JSON compatibility socket reply.");
+            bytes.Write(buffer,0,part.Count);
+            Check(bytes.Length<=65536,"Bounded compatibility reply.");
+            if(part.EndOfMessage)return JsonDocument.Parse(bytes.ToArray());
+        }
+    }
+    async Task<ClientWebSocket> OpenBrowser()
+    {
+        var ws=new ClientWebSocket();
+        ws.Options.Proxy=null;
+        ws.Options.SetRequestHeader("Origin","chrome-extension://"+new string('a',32));
+        try{
+            await ws.ConnectAsync(new Uri(wsBase+"/api/translation/v1/socket"),ct);
+            await SendJson(ws,new{type="auth",token=secret});
+            using var auth=await ReceiveJson(ws);
+            Check(auth.RootElement.GetProperty("ok").GetBoolean(),"Authenticated actual browser socket.");
+            return ws;
+        }catch{ws.Dispose();throw;}
+    }
+    using(var browserA=await OpenBrowser())
+    using(var browserB=await OpenBrowser())
+    {
+        var ordinary=Enumerable.Range(0,12).Select(i=>"普通"+i).ToArray();
+        for(int i=0;i<ordinary.Length;i++)
+            await SendJson(i<6?browserA:browserB,new{type="translate",id="ordinary-"+i,text=ordinary[i],sourceLang="ja",targetLang="en"});
+        await Until(()=>ordinary.All(provider.Entered),ct);
+        Check(lotus.Capacity.StandardActive==12&&lotus.Capacity.ReservedRealtime==4,"Ordinary budget filled.");
+        await SendJson(browserA,new{type="translate",id="overflow",text="ordinary overflow",sourceLang="ja",targetLang="en"});
+        using(var rejected=await ReceiveJson(browserA))
+            Check(rejected.RootElement.GetProperty("id").GetString()=="overflow"&&!rejected.RootElement.GetProperty("ok").GetBoolean()&&!provider.Entered("ordinary overflow"),"Ordinary traffic cannot take reserved capacity.");
+        await using(var live=new SurfaceTranslationSocket(tokenPath,ct,textEndpoint)){
+            string[] reserved=["予約一","予約二","予約三","予約四"];
+            var requests=reserved.Select(x=>live.RequestAsync(Text(x),"ja",ct)).ToArray();
+            await Until(()=>reserved.All(provider.Entered),ct);
+            Check(lotus.Capacity.Active==16&&lotus.Capacity.RealtimeActive==4,"Four live operations admitted under full ordinary load.");
+            provider.Reply(reserved[3],"Fourth");
+            Check((await requests[3].WaitAsync(ct)).Text=="Fourth"&&!requests[0].IsCompleted,"Live responses stay independent under contention.");
+            foreach(string label in reserved.Take(3))provider.Reply(label,"Live");
+            await Task.WhenAll(requests).WaitAsync(ct);
+        }
+        foreach(string label in ordinary)provider.Reply(label,"Ordinary");
+        for(int i=0;i<6;i++){
+            using var ra=await ReceiveJson(browserA);using var rb=await ReceiveJson(browserB);
+            Check(ra.RootElement.GetProperty("ok").GetBoolean()&&rb.RootElement.GetProperty("ok").GetBoolean(),"Ordinary calls complete after reserved work.");
+        }
+        await Until(()=>lotus.Capacity.Active==0,ct);
+        browserA.Abort();browserB.Abort();
+        Console.WriteLine("Actual browser and live Surface/speech sockets share Astro admission with reserved live capacity.");
+    }
+
     // This exact translation client is linked into both Surface and speech.
     await using(var client=new SurfaceTranslationSocket(tokenPath,ct,textEndpoint))
     {

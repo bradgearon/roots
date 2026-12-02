@@ -11,11 +11,11 @@ public sealed class LocalTranslationLotus : ITranslationService
     public const string Address = "root://local/lotus/translation";
     public const string Capability = "language.translate";
     readonly ITranslationService provider;
-    readonly int capacity;
+    readonly AstroOperationAdmission admission;
+    readonly ITranslationService standard;
     readonly AstroPerformanceIndex performance;
     readonly long[] latency = new long[10];
     static readonly int[] UpperMs = [1, 5, 10, 25, 50, 100, 250, 1000, 5000];
-    int active;
     long completed, failed, cancelled, rejected, lastCompletedUnixMs;
 
     public LocalTranslationLotus(ITranslationService provider, int capacity = 16, AstroPerformanceIndex? performance = null)
@@ -23,27 +23,28 @@ public sealed class LocalTranslationLotus : ITranslationService
         ArgumentNullException.ThrowIfNull(provider);
         if (capacity is < 4 or > 64) throw new ArgumentOutOfRangeException(nameof(capacity));
         this.provider = provider;
-        this.capacity = capacity;
+        admission=new(capacity,Math.Min(4,capacity-1));
+        standard=new StandardView(this);
         this.performance = performance ?? new();
     }
 
-    // No queue, disk, discovery, new transport or global lock on the Surface path.
-    // A lease represents one local in-flight operation, not a GPU memory reservation.
-    bool TryAcquire()
+    public ITranslationService Standard => standard;
+    public AstroOperationCapacity Capacity => admission.Snapshot();
+    sealed class StandardView(LocalTranslationLotus owner):ITranslationService
     {
-        int count;
-        do
-        {
-            count = Volatile.Read(ref active);
-            if (count >= capacity) return false;
-        } while (Interlocked.CompareExchange(ref active, count + 1, count) != count);
-        return true;
+        public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken cancellationToken)=>
+            owner.TranslateCoreAsync(request,false,cancellationToken);
     }
+    // No queue, disk, discovery, new transport or global lock. Live callers
+    // retain independent out-of-order completion. Ordinary callers can use
+    // only the unreserved budget, and overload uses existing retry errors.
+    public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken cancellationToken)=>
+        TranslateCoreAsync(request,true,cancellationToken);
 
-    public async Task<TranslationResponse> TranslateAsync(TranslationRequest request, CancellationToken cancellationToken)
+    async Task<TranslationResponse> TranslateCoreAsync(TranslationRequest request,bool realtime,CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!TryAcquire())
+        if (!admission.TryAcquire(realtime))
         {
             Interlocked.Increment(ref rejected);
             throw new InvalidOperationException("Local Lotus capacity exhausted.");
@@ -72,7 +73,7 @@ public sealed class LocalTranslationLotus : ITranslationService
             Interlocked.Increment(ref failed);
             throw;
         }
-        finally { Interlocked.Decrement(ref active); }
+        finally { admission.Release(realtime); }
     }
 
     // Approximate concurrent snapshot, cumulative for this process only.
@@ -82,8 +83,9 @@ public sealed class LocalTranslationLotus : ITranslationService
     {
         var buckets = new long[latency.Length];
         for (int i = 0; i < buckets.Length; i++) buckets[i] = Interlocked.Read(ref latency[i]);
-        return new(Address, Capability, 1, "local", "persistent", Volatile.Read(ref active),
-            capacity, Interlocked.Read(ref completed), Interlocked.Read(ref failed),
+        var current=admission.Snapshot();
+        return new(Address, Capability, 1, "local", "persistent", current.Active,
+            current.Capacity, Interlocked.Read(ref completed), Interlocked.Read(ref failed),
             Interlocked.Read(ref cancelled), Interlocked.Read(ref rejected),
             Interlocked.Read(ref lastCompletedUnixMs), (int[])UpperMs.Clone(), buckets);
     }

@@ -103,6 +103,11 @@
         const fmt=n=>Number.isFinite(n)?n.toFixed(1):"unknown";
         line("Model profile",p.model+" · "+p.backend+" · "+p.runtime);
         line("Reported backend slots",p.backendSlots??"unknown");
+        if(astro.operationCapacity){
+          const slots=astro.operationCapacity;
+          line("Shared operation capacity",slots.active+" / "+slots.capacity+"; "+slots.reservedRealtime+" reserved for live translation");
+          line("Live / ordinary active",slots.realtimeActive+" / "+slots.standardActive);
+        }
         line("Prefill / decode",fmt(perf.promptTokensPerSecond)+" / "+fmt(perf.outputTokensPerSecond)+" tok/s");
         line("Timing sample weight",perf.samples+" (bounded rolling aggregate)");
         line("Timing last observed",perf.observedUnixMs?new Date(perf.observedUnixMs).toLocaleString():"not reported");
