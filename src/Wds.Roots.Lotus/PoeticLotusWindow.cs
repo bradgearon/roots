@@ -12,6 +12,7 @@ internal sealed class PoeticLotusWindow:Form
     const string Base="http://127.0.0.1:8224/api/tree/v1/lotus/poetic/";
     readonly TextBox engine=new(){Dock=DockStyle.Fill};
     readonly TextBox model=new(){Dock=DockStyle.Fill};
+    readonly NumericUpDown questPages=new(){Minimum=0,Maximum=256,Value=0,Width=100};
     readonly CheckBox gpu=new(){Text="GPU offload (99 layers)",Checked=true,AutoSize=true};
     readonly ComboBox peers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(940,0),Text="Refresh to see private Axons."};
@@ -52,6 +53,7 @@ internal sealed class PoeticLotusWindow:Form
         Add(PathPicker(engine,"llama-server.exe|llama-server.exe"));
         Add(PathPicker(model,"GGUF models|*.gguf"));
         Add(gpu);
+        Add(Caption("Native Quest pages per attention head (0 = exact; 2–256 = patched engine reference mode). Start with 16."));Add(questPages);
         Add(Caption("Select the other mutually bound private device. On the worker, explicitly arm for the owner's Axon."));
         Add(peers);
         var buttons=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,WrapContents=true};
@@ -64,7 +66,7 @@ internal sealed class PoeticLotusWindow:Form
         Add(transcript,SizeType.Percent,58);
         Add(Caption("Stages · measured state bytes, cache reuse, and native inference timings"));
         Add(telemetry,SizeType.Percent,42);
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;}catch{}
+        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;}catch{}
         refresh.Click+=async(_,_)=>await Guard(RefreshAsync);
         prepare.Click+=async(_,_)=>await Guard(()=>PrepareAsync(false));
         arm.Click+=async(_,_)=>await Guard(()=>PrepareAsync(true));
@@ -107,7 +109,7 @@ internal sealed class PoeticLotusWindow:Form
     void SetBusy(bool busy)
     {
         prepare.Enabled=arm.Enabled=run.Enabled=refresh.Enabled=!busy;
-        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=!busy;
+        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=questPages.Enabled=!busy;
         title.Enabled=notes.Enabled=optionalBudget.Enabled=!busy;
     }
     async Task RefreshAsync()
@@ -131,7 +133,7 @@ internal sealed class PoeticLotusWindow:Form
         if(worker&&MessageBox.Show(this,"Allow this selected private device to transfer native inference checkpoints for one run within 15 minutes? "+
             "Only arm for a device you control and trust. Native state can contain private notes. Astro sharing must already be enabled.",
             "Authorize Poetic worker",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
-        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0).Save();
+        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value).Save();
         using var ct=new CancellationTokenSource(TimeSpan.FromMinutes(6));operation=ct;preparing=true;SetBusy(true);
         try{
             Append(worker?"Preparing and arming receiver…":"Preparing local engine/model fingerprint…");
@@ -168,7 +170,10 @@ internal sealed class PoeticLotusWindow:Form
                     Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
                     Append("  Note scores: "+string.Join(", ",c.Importance.Select(x=>$"{x.Id+1}:{x.Score}{(x.Active?" active":" folded")}")));
                 }
-                if(e.Metrics is {} m)Append($"  Native tokens: {m.CachedTokens:N0} cached / {m.PromptTokens:N0} evaluated / {m.GeneratedTokens:N0} generated; prompt {m.PromptMs:N1} ms; generation {m.GenerationMs:N1} ms");
+                if(e.Metrics is {} m){
+                    Append($"  Native tokens: {m.CachedTokens:N0} cached / {m.PromptTokens:N0} evaluated / {m.GeneratedTokens:N0} generated; prompt {m.PromptMs:N1} ms; generation {m.GenerationMs:N1} ms");
+                    if(m.QuestEvents>0)Append($"  Native Quest: {m.QuestSelectedPages:N0}/{m.QuestEligiblePages:N0} head-pages in last sample; cumulative sampled pruning event {m.QuestEvents:N0}");
+                }
                 if(e.Text is {} text)transcript.AppendText((e.Stage=="OpeningWritten"?"Device A — opening":"Device B — continuation")+"\r\n"+text+"\r\n\r\n");
                 ended=e.Stage is "Completed" or "Unqualified" or "Blocked" or "Interrupted";
                 status.Text="Run "+request.Run.ToString("N")+" · "+e.Stage;
