@@ -8,6 +8,8 @@ on:
       - 'android/**'
       - 'src/Wds.Roots.Api/Binary/**'
       - 'src/Wds.Roots.Host/Tree/**'
+      - 'src/Wds.Roots.Host/Runtime/TranslationWhirlwind.cs'
+      - 'tests/Roots.RouteChecks/**'
       - '.github/workflows/roots-network-contract.yml'
   workflow_dispatch:
 permissions:
@@ -22,6 +24,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Generate and verify real certificate-signed route
+        run: dotnet run --project tests/Roots.RouteChecks -c Release -- build/route-fixture
+      - name: Verify the actual .NET route signature and Android routing policy
+        run: |
+          mkdir -p build/java-contract
+          javac -encoding UTF-8 -d build/java-contract android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/TranslationRouteRecord.java android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/TranslationRoutePolicy.java native/binary-contract/JavaTranslationRouteChecks.java
+          java -cp build/java-contract com.wds.sixstars.contextoverlay.JavaTranslationRouteChecks build/route-fixture
       - name: Verify portable signed frame against production Java codec
         run: |
           mkdir -p build/java-contract
@@ -51,4 +63,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test the actual signed directory implementation
-        run: cargo test --manifest-path native/whirlwind/Cargo.toml --lib directory::tests
+        run: cargo test --manifest-path native/whirlwind/Cargo.toml --lib
+      - name: Compile actual desktop tunnel CLI
+        run: cargo check --manifest-path native/whirlwind/Cargo.toml --bin roots-whirlwind

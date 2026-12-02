@@ -1,10 +1,12 @@
 use super::*;
 use jni::{JNIEnv,objects::{JClass,JObject,JString,JByteArray,GlobalRef},sys::jstring};
-use std::sync::{OnceLock,Mutex};
+use std::sync::{OnceLock,Mutex,atomic::{AtomicU64,Ordering}};
 static RUNTIME:OnceLock<tokio::runtime::Runtime>=OnceLock::new();
 static CONTEXT:OnceLock<GlobalRef>=OnceLock::new();
 static INIT_LOCK:Mutex<()>=Mutex::new(());
 static ACTIVE:Mutex<Option<Tunnel>>=Mutex::new(None);
+static TRANSLATION_ACTIVE:Mutex<Option<(u64,Tunnel)>>=Mutex::new(None);
+static TRANSLATION_ID:AtomicU64=AtomicU64::new(1);
 fn runtime()->&'static tokio::runtime::Runtime{RUNTIME.get_or_init(||tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"))}
 fn seed(env:&JNIEnv,bytes:&JByteArray)->Result<[u8;32]>{
     env.convert_byte_array(bytes)?.try_into().map_err(|_|anyhow!("invalid key"))
@@ -67,5 +69,54 @@ pub extern "system" fn Java_com_wds_sixstars_contextoverlay_ExternalDirectory_na
     match result{
         Ok(s)=>env.new_string(s).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut()),
         Err(_)=>{let _=env.throw_new("java/io/IOException","External directory search failed; check bootstrap address, query tag and connectivity");std::ptr::null_mut()}
+    }
+}
+
+
+// Separate handle/lifetime from the intelligence tunnel. An obsolete phone
+// session can close its own tunnel without closing the replacement.
+#[no_mangle]
+pub extern "system" fn Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_nativeOpenTranslation(mut env:JNIEnv,_:JClass,context:JObject,bytes:JByteArray,target:JString,relay:JString)->jstring{
+    let result=(||{
+        init(&env,&context)?;
+        let target:String=env.get_string(&target)?.into();
+        let relay:String=env.get_string(&relay)?.into();
+        let mut s=seed(&env,&bytes)?;
+        let result=runtime().block_on(translation::tunnel(&s,&target,&relay));s.zeroize();
+        let t=result?;let id=TRANSLATION_ID.fetch_add(1,Ordering::Relaxed);
+        let result=format!("{}:{}",t.port,id);
+        let mut active=TRANSLATION_ACTIVE.lock().map_err(|_|anyhow!("translation tunnel lock"))?;
+        if let Some((_,old))=active.take(){old.task.abort();}
+        *active=Some((id,t));Ok(result)
+    })();
+    answer(&mut env,result)
+}
+#[no_mangle]
+pub extern "system" fn Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_nativeCloseTranslation(_env:JNIEnv,_:JClass,id:jni::sys::jlong){
+    if let Ok(mut active)=TRANSLATION_ACTIVE.lock(){
+        if active.as_ref().map(|x|x.0)==Some(id as u64){
+            if let Some((_,t))=active.take(){t.task.abort();}
+        }
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_nativeResolveTranslation(mut env:JNIEnv,_:JClass,context:JObject,bytes:JByteArray,seeds:JString,locator:JByteArray)->jni::sys::jbyteArray{
+    let result:Result<Vec<u8>>=(||{
+        init(&env,&context)?;
+        let list:String=env.get_string(&seeds)?.into();
+        if list.len()>4096{bail!("Bootstrap limit")}
+        let routes=list.lines().map(str::trim).filter(|s|!s.is_empty()).map(|s|s.parse()).collect::<Result<Vec<Multiaddr>,_>>()?;
+        let locator:[u8;32]=env.convert_byte_array(locator)?.try_into().map_err(|_|anyhow!("route locator"))?;
+        let mut s=seed(&env,&bytes)?;
+        let result=runtime().block_on(directory::resolve_translation_routes(&s,routes,locator));s.zeroize();
+        let records=result?;
+        let mut data=Vec::new();
+        data.extend((records.len() as u32).to_le_bytes());
+        for record in records{data.extend((record.len() as u32).to_le_bytes());data.extend(record);}
+        Ok(data)
+    })();
+    match result{
+        Ok(data)=>env.byte_array_from_slice(&data).map(|a|a.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(_)=>{let _=env.throw_new("java/io/IOException","Paired desktop route unavailable in the existing External Mesh");std::ptr::null_mut()}
     }
 }

@@ -26,6 +26,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
     private BrowserLanGateway? _browser;
+    private Wds.Roots.Host.Runtime.TranslationWhirlwind? _whirlwind;
     private SurfaceVoiceForge? _voiceForge;
     private readonly SurfaceVoiceNeural _voiceNeural=new();
     private readonly AstroProfile _astroProfile;
@@ -71,6 +72,11 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 context.Request.Path != "/api/translation/v1/socket" &&
                 context.Request.Path != "/api/translation/v1/health")
             { context.Response.StatusCode = 404; return; }
+            if(_lan&&context.Connection.LocalPort==_port){
+                var remote=context.Connection.RemoteIpAddress;var local=context.Connection.LocalIpAddress;
+                if(remote==null||local==null||!System.Net.IPAddress.IsLoopback(BrowserLanProtocol.Normalize(remote))&&!BrowserLanProtocol.OnLink(remote,local))
+                {context.Response.StatusCode=403;return;}
+            }
             // Link all HTTP operations to host shutdown, not merely the
             // client's willingness to disconnect.
             using var request = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _stopping.Token);
@@ -249,6 +255,13 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 await _browser.DisposeAsync(); _browser = null;
             }
         }
+        if(_lan&&_port==8223)
+        {
+            try{_whirlwind=Wds.Roots.Host.Runtime.TranslationWhirlwind.Start(Directory.GetCurrentDirectory(),
+                Path.GetDirectoryName(TokenPath())!,secret,_identity!,_stopping.Token);}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {Console.Error.WriteLine("Whirlwind translation setup unavailable: "+e.GetType().Name);}
+        }
         if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
         Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
         Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
@@ -310,6 +323,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         _stopRegistration.Dispose();
         try
         {
+            if(_whirlwind!=null){await _whirlwind.DisposeAsync();_whirlwind=null;}
             if (_browser != null) { await _browser.DisposeAsync(); _browser = null; }
             if (_app != null)
             {

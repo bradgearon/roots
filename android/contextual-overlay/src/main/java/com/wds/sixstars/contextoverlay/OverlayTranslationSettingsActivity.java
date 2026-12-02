@@ -169,6 +169,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         Button clearKey = button(getString(R.string.roots_ui_clear_key));
         clearKey.setOnClickListener(v -> {
             OverlayTranslationKeyStore.clear(this);
+            prefs.setExternalTranslationEnabled(false);
             FastestComputeRouter.forgetNetworks(this);
             prefs.setDesktopTranslationEnabled(false);
             TranslationRuntime.disconnect();
@@ -235,6 +236,19 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                     .show();
         });
         content.addView(desktopTranslation);
+        CheckBox externalTranslation=new CheckBox(this);
+        externalTranslation.setText("Allow paired desktop translation over cellular / external networks");
+        externalTranslation.setTextColor(0xFFE5EFF4);
+        externalTranslation.setChecked(prefs.externalTranslationEnabled());
+        externalTranslation.setOnCheckedChangeListener((button,checked)->{
+            if(checked&&(!OverlayTranslationKeyStore.isConfigured(this)||ExternalDirectory.seeds(this).isBlank())){
+                button.setChecked(false);status.setText("Save the desktop key and configure External Mesh bootstrap nodes in Network Explorer first.");return;
+            }
+            prefs.setExternalTranslationEnabled(checked);TranslationRuntime.disconnect();
+            TranslationRuntime.startCompute(this);refreshStatus();
+        });
+        content.addView(externalTranslation);
+        content.addView(text("Uses the existing paired desktop identity. Whirlwind and an allowed Internal Mesh device identity are required on the desktop; no public translation port is opened.",13,0xFFAAC8D4));
 
         content.addView(text(getString(R.string.roots_ui_display_mode), 18, 0xFFFFFFFF));
         translationMode = new RadioGroup(this);

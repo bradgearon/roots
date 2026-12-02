@@ -77,7 +77,10 @@ async fn iroh_endpoint(seed:&[u8;32],server:bool)->Result<Endpoint>{
     Ok(b.bind().await?)
 }
 
-async fn bridge_iroh(mut local:TcpStream,mut send:iroh::endpoint::SendStream,mut recv:iroh::endpoint::RecvStream)->Result<()>{
+async fn bridge_iroh(local:TcpStream,send:iroh::endpoint::SendStream,recv:iroh::endpoint::RecvStream)->Result<()>{
+    bridge_iroh_for(local,send,recv,DEADLINE).await
+}
+async fn bridge_iroh_for(mut local:TcpStream,mut send:iroh::endpoint::SendStream,mut recv:iroh::endpoint::RecvStream,limit:Duration)->Result<()>{
     let (mut read,mut write)=local.split();
     let up=async {
         let mut buf=[0u8;16384];
@@ -89,7 +92,7 @@ async fn bridge_iroh(mut local:TcpStream,mut send:iroh::endpoint::SendStream,mut
         while let Some(n)=recv.read(&mut buf).await?{write.write_all(&buf[..n]).await?;}
         write.shutdown().await?;Ok::<_,anyhow::Error>(())
     };
-    timeout(DEADLINE,async{tokio::try_join!(up,down)?;Ok::<_,anyhow::Error>(())}).await??;Ok(())
+    timeout(limit,async{tokio::try_join!(up,down)?;Ok::<_,anyhow::Error>(())}).await??;Ok(())
 }
 async fn bridge_p2p<T:AsyncRead+AsyncWrite+Unpin>(mut local:TcpStream,mut remote:T)->Result<()>{
     timeout(DEADLINE,tokio::io::copy_bidirectional(&mut local,&mut remote)).await??;Ok(())
@@ -251,6 +254,7 @@ pub async fn tunnel(seed:&[u8;32],target:&str,relay:&str,fallback:&str)->Result<
 }
 
 pub mod directory;
+pub mod translation;
 pub async fn external_dht(seed:&[u8;32],seeds:Vec<Multiaddr>)->Result<()>{
     directory::serve(seed,seeds,None).await
 }
