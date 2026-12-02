@@ -44,7 +44,10 @@ from the stable Lotus address. A local turn uses native prefill and completion
 in the same slot. Output is persisted before the worker's final receipt.
 
 The currently existing cache wire is a bounded two-revision exchange per
-turn. This increment does not implement cross-turn GPU page residency,
+turn. When both devices explicitly enable retention, the shared cache layer
+may reuse authorized retained numerical pages across turns. The stream reports
+page transfer and GPU residency measurements. This increment does not implement
+its own cross-turn GPU page residency,
 multi-agent shared page pools, automatic primary migration, or token-level
 streaming. Those can evolve behind the existing cache/worker boundary without
 changing endpoint identity or journal semantics. The current native prompt

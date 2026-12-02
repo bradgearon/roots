@@ -182,11 +182,13 @@ internal sealed partial class DesktopMeshService
         {
             RequireCognitive(lease);
             var ready=PoeticMessage(CognitiveWorkerOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
+            bool retain=lease.Provider.Settings.PagedValues&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
+            ready["retain_pages"]=retain;
             if(enroll)ready["member_token"]=grant;
             await WriteAsync(tls,ready,handshake);
             // This existing worker restores real native checkpoints and runs
             // the resulting token sequence. It does not contain poetic prompts.
-            await ServePoeticAsync(tls,lease);
+            await ServePoeticAsync(tls,lease,retain);
         }
         catch(Exception e) when(e is not OutOfMemoryException){Console.Error.WriteLine("Lotus worker stopped: "+e.GetType().Name);}
         finally{await FinishPoeticAsync(lease,watch);}
@@ -214,8 +216,8 @@ internal sealed partial class DesktopMeshService
         var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
             ??throw new InvalidOperationException("Prepare a compatible local model; the native slot or private route may be unavailable.");
         var watch=WatchCognitiveAsync(lease);
-        void Stage(string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)=>
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,text,metrics,transfer);
+        void Stage(string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pages=null)=>
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,text,metrics,transfer,pages);
         try
         {
             var ct=lease.Token;
@@ -251,6 +253,7 @@ internal sealed partial class DesktopMeshService
             Stage("Native shared prefix saved.",prepared.Metrics);
             RequireCognitive(lease);
             var header=PoeticMessage(CognitiveWorkerOp,lease.Run);header["profile"]=lease.Provider.Profile;
+            header["retain_pages"]=lease.Provider.Settings.RetainPages;
             var connected=await ConnectAsync(Current(peer),header,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,CognitiveWorkerOp,lease.Run);
@@ -259,15 +262,15 @@ internal sealed partial class DesktopMeshService
             var initial=await PoeticCache.SendAsync(wire,first,ct);
             var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
             var ack=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
-            VerifyCheckpointAck(ack,first,initial);firstPages?.Verify(ack);
-            Stage("Worker received the shared native state.",transfer:initial);
+            VerifyCheckpointAck(ack,first,initial);var initialStats=firstPages?.Verify(ack);
+            Stage("Worker received the shared native state.",transfer:initial,pages:initialStats);
             var prefillNew=await engine.CompleteAsync(tokens,0,ct);
             var second=await engine.SaveAsync(lease.Run,2,tokens,first.Manifest.Digest,ct);
             var delta=await PoeticCache.SendAsync(wire,second,ct,first);
             var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
             ack=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
-            VerifyCheckpointAck(ack,second,delta);secondPages?.Verify(ack);
-            Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta);
+            VerifyCheckpointAck(ack,second,delta);var updatedStats=secondPages?.Verify(ack);
+            Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta,updatedStats);
             var answer=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
             CheckPoetic(answer,"poetic.result.v1",lease.Run);RequireCognitive(lease);
             var metrics=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
@@ -278,9 +281,9 @@ internal sealed partial class DesktopMeshService
                 metrics.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
                 !double.IsFinite(metrics.PromptMs)||metrics.PromptMs<0||!double.IsFinite(metrics.GenerationMs)||metrics.GenerationMs<0)
                 throw new InvalidDataException("Invalid Lotus worker result.");
-            secondPages?.Verify(answer);
+            var finalStats=secondPages?.Verify(answer);
             // The primary durably accepts the result before acknowledging it.
-            CognitiveStore.Record(turn,"Output",peer,text,metrics);
+            CognitiveStore.Record(turn,"Output",peer,text,metrics,pageStats:finalStats);
             var receipt=PoeticMessage("poetic.result.accepted.v1",lease.Run);receipt["digest"]=second.Manifest.Digest;
             if(secondPages!=null)receipt["pages_digest"]=secondPages.Digest;
             try{await WriteAsync(session.Tls,receipt,ct);}

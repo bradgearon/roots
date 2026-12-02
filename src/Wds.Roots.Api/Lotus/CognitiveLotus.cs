@@ -27,7 +27,7 @@ public sealed record CognitiveInstruction(string Address,Guid RequestId,string T
 public sealed record CognitiveArm(string? Owner);
 public sealed record CognitiveLotusInfo(string Address,string Title,string Objective,string Primary,string? Worker,DateTimeOffset Created);
 public sealed record CognitiveEvent(int Sequence,Guid RequestId,string Kind,string Actor,string Text,DateTimeOffset At,
-    PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null);
+    PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null,PoeticPageStats? PageStats=null);
 public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status);
 public sealed record CognitiveView(CognitiveSummary Summary,CognitiveEvent[] Events);
 public sealed record CognitivePeer(string Pin,string Host)
@@ -81,8 +81,8 @@ public sealed class CognitiveLotusStore
             d.Events.LastOrDefault(Terminal)?.Kind switch{"Failed"=>"Failed","Interrupted"=>"Interrupted",_=>"Ready"};
         return new(d.Info,d.Events.Length,pending.Length,status);
     }
-    static Document With(Document d,Guid request,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)=>
-        d with{Events=[..d.Events,new(d.Events.Length+1,request,kind,actor,text,DateTimeOffset.UtcNow,metrics,transfer)]};
+    static Document With(Document d,Guid request,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pageStats=null)=>
+        d with{Events=[..d.Events,new(d.Events.Length+1,request,kind,actor,text,DateTimeOffset.UtcNow,metrics,transfer,pageStats)]};
     void Save(Guid id,Document doc)
     {
         PoeticProvider.Atomic(Path.Combine(directory,id.ToString("N")+".json"),doc);
@@ -164,17 +164,18 @@ public sealed class CognitiveLotusStore
             return new(doc.Info,instruction,history);
         }
     }
-    public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)
+    public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pageStats=null)
     {
         if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted")||text==null||text.Length>12000)
             throw new ArgumentException("Invalid execution event.");
         lock(gate)
         {
             var doc=Get(turn.Info.Address,primary);var id=turn.Instruction.RequestId;
+            if(doc.Events.Any(e=>e.RequestId==id&&Terminal(e))&&kind is "Failed" or "Interrupted")return; // Accepted output is final.
             if(!doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Started")||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
                 throw new InvalidOperationException("Stale Lotus execution.");
             if(actor!=primary&&actor!=doc.Info.Worker)throw new ArgumentException("Unknown worker.");
-            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,id,kind,actor,text,metrics,transfer));
+            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,id,kind,actor,text,metrics,transfer,pageStats));
         }
     }
 }

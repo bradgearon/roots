@@ -17,6 +17,7 @@ internal sealed class CognitiveLotusWindow:Form
     readonly TextBox engine=new(){Dock=DockStyle.Fill,PlaceholderText="Trusted llama-server.exe"};
     readonly TextBox model=new(){Dock=DockStyle.Fill,PlaceholderText="Local GGUF model"};
     readonly CheckBox gpu=new(){Text="GPU (default)",Checked=true,AutoSize=true};
+    readonly CheckBox retain=new(){Text="Allow retained native pages on authorized worker",AutoSize=true};
     readonly ComboBox workers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(900,0)};
     readonly Label heading=new(){AutoSize=true,MaximumSize=new Size(900,0)};
@@ -59,14 +60,14 @@ internal sealed class CognitiveLotusWindow:Form
         Add(left,address);Add(left,open);Add(left,copy);Add(left,Bar(telephone,poetic));
         Add(right,Label("Intelligence · one compatible local model"));
         Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
-        Add(right,Bar(gpu,prepare));
+        Add(right,Bar(gpu,prepare));Add(right,retain);
         Add(right,Label("Worker / owner authorization · private Axons only"));Add(right,workers);
         var disarm=new Button{Text="Revoke worker authorization",AutoSize=true};
         Add(right,Bar(arm,disarm));Add(right,status);
         Add(right,Label("Create an open-ended Lotus"));Add(right,title);Add(right,objective,SizeType.Absolute,70);Add(right,create);
         Add(right,heading);Add(right,output,SizeType.Percent,100);Add(right,instruction,SizeType.Absolute,65);Add(right,send);
         workers.Items.Add(new Worker(null,"Local GPU / selected local backend"));workers.SelectedIndex=0;
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;}catch{}
+        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;retain.Checked=p.RetainPages;}catch{}
         try{if(File.Exists(AttachPath)&&new FileInfo(AttachPath).Length<65536)
             foreach(var a in JsonSerializer.Deserialize<string[]>(File.ReadAllText(AttachPath),Json)??[])
                 attached[CognitiveLotusAddress.Parse(a).ToString()]=a;}catch{}
@@ -185,6 +186,8 @@ internal sealed class CognitiveLotusWindow:Form
                     if(e.Metrics!=null)text+="\nKV cached tokens: "+e.Metrics.CachedTokens+" · prompt: "+e.Metrics.PromptTokens+
                         " · generated: "+e.Metrics.GeneratedTokens;
                     if(e.Transfer!=null)text+="\nKV payload: "+e.Transfer.PayloadBytes+" B · reused: "+e.Transfer.ReusedBytes+" B";
+                    if(e.PageStats!=null)text+="\nPage bytes requested: "+e.PageStats.RequestedBytes+" · reused: "+e.PageStats.ReusedBytes+" · retained: "+e.PageStats.RetainedBytes;
+                    if(e.Metrics is {GpuPageUploads:>0} m)text+="\nGPU page uploads: "+m.GpuPageUploads+" · hits: "+m.GpuPageHits+" · evictions: "+m.GpuPageEvictions;
                     output.AppendText(text+"\n\n");cursor=e.Sequence;
                 }
                 if(cursor>=view.Summary.EventCount||view.Events.Length==0)break;
@@ -203,10 +206,13 @@ internal sealed class CognitiveLotusWindow:Form
             PoeticProvider? existing=null;try{existing=PoeticProvider.Read();}catch{}
             var p=existing!=null&&existing.EnginePath==engine.Text.Trim()&&existing.ModelPath==model.Text.Trim()&&
                 existing.GpuLayers==(gpu.Checked?99:0)?existing:new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0);
+            if(retain.Checked&&!p.RetainPages&&MessageBox.Show(this,"Retained numerical pages may contain private context. Allow the existing cache retention policy for mutually authorized workers?",
+                "Retain native state",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){retain.Checked=false;return;}
+            p=p with{RetainPages=retain.Checked};
             p.Save();status.Text="Preparing trusted model and native-state fingerprint…";
             using var client=Client();using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             timeout.CancelAfter(TimeSpan.FromMinutes(6));
-            await Post<JsonDocument>(client,"prepare",new{},timeout.Token);
+            using var prepared=await Post<JsonDocument>(client,"prepare",new{prepare=true},timeout.Token);
         }
         finally{preparing=false;prepare.Enabled=true;await PollAsync();}
     }
