@@ -47,6 +47,9 @@
     <ClCompile Include="Driver.c" />
     <ClInclude Include="..\protocol.h" />
     <Inf Include="RootsBluetooth.inf" />
+    <!-- Include the linked (and, for TestSign, signed) binary in the
+         WDK package before Inf2Cat computes the catalog hashes. -->
+    <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" Condition="'$(RootsUseNuGetWdk)'=='true'">
