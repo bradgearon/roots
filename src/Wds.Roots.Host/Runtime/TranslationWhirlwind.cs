@@ -93,7 +93,8 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
                     }else if(line=="ROOTS_TRANSLATION_ROUTE_PUBLISHED")Console.WriteLine("Whirlwind external translation: signed desktop route published to Kademlia.");
                 }
             }
-            async Task Watch(){while(Configured())await Task.Delay(2000,lifetime.Token);}
+            string bootstrap=File.ReadAllText(Bootstrap);
+            async Task Watch(){while(Configured()&&File.ReadAllText(Bootstrap)==bootstrap)await Task.Delay(2000,lifetime.Token);}
             var read=Read();var drain=Drain();var watch=Watch();var exited=child.WaitForExitAsync(lifetime.Token);
             await Task.WhenAny(read,drain,watch,exited);
             lifetime.Cancel();

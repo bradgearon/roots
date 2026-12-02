@@ -105,6 +105,10 @@ final class DesktopWhirlwind {
     private static native byte[] nativeResolveTranslation(Context context,byte[] seed,String seeds,byte[] locator)throws IOException;
     private static native String nativeOpenTranslation(Context context,byte[] seed,String endpoint,String relay)throws IOException;
     private static native void nativeCloseTranslation(long handle);
+    static synchronized void networkChanged(){
+        if(loaded)try{nativeNetworkChanged();}catch(LinkageError ignored){}
+    }
+    private static native void nativeNetworkChanged();
     static synchronized void cancel(){if(loaded)nativeClose();}
     private static native String nativeIdentity(byte[] seed)throws IOException;
     private static native String nativeOpen(Context context,byte[] seed,String endpoint,String relay,String fallback)throws IOException;

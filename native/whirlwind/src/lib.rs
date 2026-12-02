@@ -77,6 +77,30 @@ async fn iroh_endpoint(seed:&[u8;32],server:bool)->Result<Endpoint>{
     Ok(b.bind().await?)
 }
 
+// A phone has one transport identity, not an endpoint per capability.
+// Weak ownership avoids keeping a relay alive after both clients close.
+#[cfg(target_os="android")]
+static CLIENT_ENDPOINT:tokio::sync::Mutex<std::sync::Weak<Endpoint>>=tokio::sync::Mutex::const_new(std::sync::Weak::new());
+async fn client_endpoint(seed:&[u8;32])->Result<Arc<Endpoint>>{
+    #[cfg(target_os="android")]
+    {
+        let mut cache=CLIENT_ENDPOINT.lock().await;
+        if let Some(endpoint)=cache.upgrade(){
+            if !endpoint.is_closed(){
+                if endpoint.id()!=iroh_key(seed).public(){bail!("Active internal identity changed")}
+                return Ok(endpoint)
+            }
+        }
+        let endpoint=Arc::new(iroh_endpoint(seed,false).await?);
+        *cache=Arc::downgrade(&endpoint);return Ok(endpoint)
+    }
+    #[cfg(not(target_os="android"))]
+    {Ok(Arc::new(iroh_endpoint(seed,false).await?))}
+}
+async fn close_client_endpoint(endpoint:Arc<Endpoint>){
+    // Atomic last-owner check: never close another capability's connection.
+    if let Ok(endpoint)=Arc::try_unwrap(endpoint){endpoint.close().await;}
+}
 async fn bridge_iroh(local:TcpStream,send:iroh::endpoint::SendStream,recv:iroh::endpoint::RecvStream)->Result<()>{
     bridge_iroh_for(local,send,recv,DEADLINE).await
 }
@@ -183,12 +207,12 @@ pub async fn serve(seed:&[u8;32],grants:PathBuf,relay:Option<&str>)->Result<()>{
     ep.close().await;Ok(())
 }
 
-struct IrohPrepared {ep:Endpoint,conn:iroh::endpoint::Connection,send:iroh::endpoint::SendStream,recv:iroh::endpoint::RecvStream}
+struct IrohPrepared {ep:Arc<Endpoint>,conn:iroh::endpoint::Connection,send:iroh::endpoint::SendStream,recv:iroh::endpoint::RecvStream}
 async fn prepare_iroh(seed:&[u8;32],target:&str,relay:&str)->Result<IrohPrepared>{
     let id=parse_iroh_id(target)?;
     if relay.is_empty(){bail!("Private relay route missing")}
     let address=EndpointAddr::new(id).with_relay_url(relay.parse()?);
-    let ep=iroh_endpoint(seed,false).await?;
+    let ep=client_endpoint(seed).await?;
     let conn=ep.connect(address,ALPN).await?;
     let (mut send,mut recv)=conn.open_bi().await?;
     send.write_all(HELLO).await?;
@@ -242,7 +266,7 @@ pub async fn tunnel(seed:&[u8;32],target:&str,relay:&str,fallback:&str)->Result<
                 Prepared::Iroh(path)=>{
                     let _=bridge_iroh(local,path.send,path.recv).await;
                     path.conn.close(0u32.into(),b"done");
-                    path.ep.close().await;
+                    close_client_endpoint(path.ep).await;
                 }
                 Prepared::P2p(mut path)=>{
                     let _=bridge_p2p(local,(&mut path.stream).compat()).await;

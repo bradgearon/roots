@@ -76,7 +76,9 @@ final class FastestComputeRouter implements TranslationProvider {
         Network next=maintaining&&prefs.enabled()&&prefs.desktopTranslationEnabled()?active():null;
         String base=choose(next);
         String fingerprint=next==null?"":base+"|"+familiar.fingerprint(next);
-        if(!java.util.Objects.equals(next,selectedNetwork)||!fingerprint.equals(selectedFingerprint))socket.disconnect();
+        if(!java.util.Objects.equals(next,selectedNetwork)||!fingerprint.equals(selectedFingerprint)){
+            DesktopWhirlwind.networkChanged();socket.disconnect();
+        }
         selectedNetwork=next;selectedFingerprint=fingerprint;
         if(next==null)connection="Local compute";
         else if(TranslationRoutePolicy.tunneled(base))connection="External Mesh · paired desktop eligible";

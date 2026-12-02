@@ -120,3 +120,14 @@ pub extern "system" fn Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_nat
         Err(_)=>{let _=env.throw_new("java/io/IOException","Paired desktop route unavailable in the existing External Mesh");std::ptr::null_mut()}
     }
 }
+
+
+#[no_mangle]
+pub extern "system" fn Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_nativeNetworkChanged(_env:JNIEnv,_:JClass){
+    // Android supplies network callbacks to Java, not to the native socket
+    // monitor. Never block a connectivity callback on relay negotiation.
+    runtime().spawn(async{
+        let ep=CLIENT_ENDPOINT.lock().await.upgrade();
+        if let Some(ep)=ep{ep.network_change().await;}
+    });
+}

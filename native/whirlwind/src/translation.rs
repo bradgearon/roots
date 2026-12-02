@@ -56,6 +56,7 @@ pub async fn serve(seed:&[u8;32],grants:PathBuf,record:PathBuf,seeds:Vec<Multiad
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop{
             ticks.tick().await;
+            if timeout(Duration::from_secs(10),ep.online()).await.is_err(){continue}
             let address=ep.addr();
             if let Some(relay)=address.relay_urls().next(){
                 // A local owned parent binds this transport address to the
@@ -75,10 +76,10 @@ pub async fn serve(seed:&[u8;32],grants:PathBuf,record:PathBuf,seeds:Vec<Multiad
 }
 async fn prepare(seed:&[u8;32],target:&str,relay:&str)->Result<IrohPrepared>{
     let address=EndpointAddr::new(parse_iroh_id(target)?).with_relay_url(relay.parse()?);
-    let ep=endpoint(seed,false).await?;
+    let ep=client_endpoint(seed).await?;
     prepare_address(ep,address).await
 }
-async fn prepare_address(ep:Endpoint,address:EndpointAddr)->Result<IrohPrepared>{
+async fn prepare_address(ep:Arc<Endpoint>,address:EndpointAddr)->Result<IrohPrepared>{
     let conn=ep.connect(address,TRANSLATION_ALPN).await?;
     let (mut send,mut recv)=conn.open_bi().await?;
     send.write_all(TRANSLATION_HELLO).await?;
@@ -95,7 +96,7 @@ pub async fn tunnel(seed:&[u8;32],target:&str,relay:&str)->Result<Tunnel>{
             drop(listener);
             let _=bridge_iroh_for(local,path.send,path.recv,SESSION_LIMIT).await;
         }
-        path.conn.close(0u32.into(),b"done");path.ep.close().await;
+        path.conn.close(0u32.into(),b"done");close_client_endpoint(path.ep).await;
     });
     Ok(Tunnel{port,transport:"iroh",task})
 }
@@ -109,8 +110,8 @@ mod tests{
         use iroh::endpoint::RelayMode;
         let server=Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled).clear_address_lookup()
             .secret_key(iroh_key(&[41;32])).alpns(vec![TRANSLATION_ALPN.to_vec()]).bind().await.unwrap();
-        let client=Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled).clear_address_lookup()
-            .secret_key(iroh_key(&[42;32])).bind().await.unwrap();
+        let client=Arc::new(Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled).clear_address_lookup()
+            .secret_key(iroh_key(&[42;32])).bind().await.unwrap());
         let port=server.bound_sockets().into_iter().find(|a|a.is_ipv4()).unwrap().port();
         let address=EndpointAddr::new(server.id()).with_ip_addr(std::net::SocketAddr::from(([127,0,0,1],port)));
         let tcp=TcpListener::bind("127.0.0.1:0").await.unwrap();
