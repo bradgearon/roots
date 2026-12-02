@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Api.Lotus;
 
-public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=0,bool PagedValues=false,bool RetainPages=false)
+public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false)
 {
     public static string DirectoryPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","Lotuses","Poetic");
