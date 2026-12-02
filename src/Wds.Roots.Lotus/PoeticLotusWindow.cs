@@ -17,6 +17,7 @@ internal sealed class PoeticLotusWindow:Form
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(940,0),Text="Refresh to see private Axons."};
     readonly TextBox title=new(){Dock=DockStyle.Fill,MaxLength=160,Text="A light beneath the roots"};
     readonly TextBox notes=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,MaxLength=6000};
+    readonly NumericUpDown optionalBudget=new(){Minimum=0,Maximum=100,Value=70,Width=100};
     readonly TextBox transcript=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=true};
     readonly TextBox telemetry=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,WordWrap=true};
     readonly Button prepare=new(){Text="Prepare this model",AutoSize=true};
@@ -57,6 +58,8 @@ internal sealed class PoeticLotusWindow:Form
         buttons.Controls.AddRange([refresh,prepare,arm,run,stop,folder]);Add(buttons);Add(status);
         Add(Caption("Title / shared background (immutable once submitted)"));Add(title);
         Add(notes,SizeType.Absolute,116);
+        Add(Caption("One note per line. Prefix optional details with '? '. Unmarked notes are required. Optional context character budget % (100 = exact baseline)."));
+        Add(optionalBudget);
         Add(Caption("Story · opening and continuation"));
         Add(transcript,SizeType.Percent,58);
         Add(Caption("Stages · measured state bytes, cache reuse, and native inference timings"));
@@ -105,7 +108,7 @@ internal sealed class PoeticLotusWindow:Form
     {
         prepare.Enabled=arm.Enabled=run.Enabled=refresh.Enabled=!busy;
         engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=!busy;
-        title.Enabled=notes.Enabled=!busy;
+        title.Enabled=notes.Enabled=optionalBudget.Enabled=!busy;
     }
     async Task RefreshAsync()
     {
@@ -141,7 +144,7 @@ internal sealed class PoeticLotusWindow:Form
     async Task RunAsync()
     {
         if(operation!=null)return;
-        var request=new PoeticRunRequest(Guid.NewGuid(),title.Text.Trim(),notes.Text.Trim(),SelectedPeer());request.Validate();
+        var request=new PoeticRunRequest(Guid.NewGuid(),title.Text.Trim(),notes.Text.Trim(),SelectedPeer(),(int)optionalBudget.Value);request.Validate();
         if(MessageBox.Show(this,"Share the notes and generated opening as native state with the selected private Axon? "+
             "The remote model may recover the text from the token sequence. Both devices must have matching state profiles.",
             "Start Poetic Lotus",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
@@ -160,6 +163,10 @@ internal sealed class PoeticLotusWindow:Form
                 Append(e.Stage+" — "+e.Message);
                 if(e.Transfer is {} t){
                     Append($"  Revision {t.Revision}: full {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
+                }
+                if(e.Context is {} c){
+                    Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
+                    Append("  Note scores: "+string.Join(", ",c.Importance.Select(x=>$"{x.Id+1}:{x.Score}{(x.Active?" active":" folded")}")));
                 }
                 if(e.Metrics is {} m)Append($"  Native tokens: {m.CachedTokens:N0} cached / {m.PromptTokens:N0} evaluated / {m.GeneratedTokens:N0} generated; prompt {m.PromptMs:N1} ms; generation {m.GenerationMs:N1} ms");
                 if(e.Text is {} text)transcript.AppendText((e.Stage=="OpeningWritten"?"Device A — opening":"Device B — continuation")+"\r\n"+text+"\r\n\r\n");
