@@ -114,7 +114,7 @@ final class XPostDetailContextService {
         String s=value.trim().toLowerCase(Locale.ROOT);
         return s.startsWith("discover more")||s.startsWith("relevant people")
             ||s.matches("(?i).*\\b\\d{1,2}:\\d{2}\\s*(?:am|pm)?\\s*[·•].*")
-            ||s.matches("(?i).*\\b\\d[\\d,.]*\\s+views?\\b.*");
+            ||s.matches("(?i)\\d[\\d,.]*\\s+views?");
     }
     private static boolean within(String path,String parent){
         return path.equals(parent)||path.startsWith(parent+"/");
@@ -147,7 +147,8 @@ final class XPostDetailContextService {
             if(n.primary()&&surface.cardOwner().isEmpty()&&surface.top()>=headingBottom&&
                 surface.top()<firstReplyTop&&(XAuthorNameHeuristics.looksLikeHandle(label)
                     ||XAuthorNameHeuristics.looksCompositeHeader(label)||label.equalsIgnoreCase("Show translation")
-                    ||label.equalsIgnoreCase("Show original"))){
+                    ||label.equalsIgnoreCase("Show original")
+                    ||label.equalsIgnoreCase("Message")&&surface.left()>=width/2)){
                 if(headerBottom<0)headerBottom=surface.bottom();
                 else if(surface.top()<=headerBottom+width/4)
                     headerBottom=Math.max(headerBottom,surface.bottom());
@@ -185,7 +186,8 @@ final class XPostDetailContextService {
             // cover its header/actions: require a real body marker, or an
             // isolated full-width description with no readable descendants.
             if(surface.fromDescription()&&!explicit&&!semantic&&outsideCards&&wide&&afterHeader
-                &&surface.top()<firstReplyTop&&surface.height()<height/2){
+                &&surface.top()<firstReplyTop&&surface.height()<height/2
+                &&surface.width()>=width/2&&!surface.clickable()){
                 boolean descendants=false;
                 for(Surface other:visible)if(other!=surface&&within(other.node().path(),n.path())&&
                     !other.node().path().equals(n.path())&&!other.value().isBlank()){descendants=true;break;}
