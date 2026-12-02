@@ -10,9 +10,10 @@ DriverVer=12/02/2026,0.1.0.0
 PnpLockdown=1
 
 [Manufacturer]
-%Company%=Roots,NTamd64
+; DIRID 13 requires Windows 10 version 1709 (build 16299) or later.
+%Company%=Roots,NTamd64.10.0...16299
 
-[Roots.NTamd64]
+[Roots.NTamd64.10.0...16299]
 %Device%=Roots_Install,BTHENUM\{593ad0a5-58d4-47a5-8d22-380ac4675171}
 
 [DestinationDirs]
