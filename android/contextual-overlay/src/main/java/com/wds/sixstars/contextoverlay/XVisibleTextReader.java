@@ -33,6 +33,8 @@ public final class XVisibleTextReader {
     private int lastAuthorMatchCount;
     private int lastClippedNameCount;
     private boolean lastPostDetail;
+    private boolean lastOpenedPostBody;
+    private int lastPollOptionCount;
     private long nextMetadataProbeAt;
     private XOverlayOrigin.Offset lastOverlayOrigin;
     private int lastOverlayWindow=-1;
@@ -54,6 +56,8 @@ public final class XVisibleTextReader {
     public int lastAuthorMatchCount() { return lastAuthorMatchCount; }
     public int lastClippedNameCount() { return lastClippedNameCount; }
     public boolean lastPostDetail() { return lastPostDetail; }
+    public boolean lastOpenedPostBody() { return lastOpenedPostBody; }
+    public int lastPollOptionCount() { return lastPollOptionCount; }
 
     public List<TextCandidate> find(AccessibilityNodeInfo root, int width, int height) {
         return find(root, width, height,
@@ -99,6 +103,7 @@ public final class XVisibleTextReader {
         lastAuthorMatchCount = 0;
         lastClippedNameCount = 0;
         lastPostDetail = false;
+        lastOpenedPostBody=false;lastPollOptionCount=0;
         lastDiscovered = Collections.emptyList();
         if (root == null || root.getPackageName() == null
                 || !X_PACKAGE.contentEquals(root.getPackageName())) return raw;
@@ -184,7 +189,7 @@ public final class XVisibleTextReader {
                         cardNodeBounds.put(order,new Rect(observedBounds));
                         if(node.isClickable())clickableOrders.add(order);
                         if(android.os.Build.VERSION.SDK_INT>=34&&node.getWindowId()==lastOverlayWindow&&
-                                ((value!=null&&value.length()>0)||(descriptionValue!=null&&descriptionValue.length()>0))){
+                                ((value!=null&&value.length()>0)||(descriptionValue!=null&&descriptionValue.length()>0)||node.isClickable()||resource!=null&&resource.toLowerCase(Locale.ROOT).contains("poll"))){
                             Rect local=new Rect();node.getBoundsInWindow(local);
                             Rect previous=windowTextBounds.putIfAbsent(new Rect(observedBounds),local);
                             if(previous!=null&&!previous.equals(local))windowTextBounds.put(new Rect(observedBounds),new Rect());
@@ -387,6 +392,9 @@ public final class XVisibleTextReader {
         List<TextCandidate> selected =
                 spatial.locate(associated, width, height, detailScreen);
         lastPostDetail = detailScreen;
+        lastOpenedPostBody=opened!=null;
+        lastPollOptionCount=pollCandidates.size();
+        if(inspector!=null){inspector.detailScreen=detailScreen;inspector.openedBody=lastOpenedPostBody;inspector.pollOptions=lastPollOptionCount;}
         // Protect the opened tweet from avatar/card deduplication and
         // reply ranking, even when its only representation is a description.
         if(opened!=null){
