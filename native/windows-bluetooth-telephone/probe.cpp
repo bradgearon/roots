@@ -24,17 +24,43 @@ static DWORD enable_load_privilege() {
     if (!LookupPrivilegeValueW(nullptr,L"SeLoadDriverPrivilege",&p.Privileges[0].Luid))
         status=GetLastError();
     else {
+        TOKEN_ELEVATION elevation{};
+        DWORD returned=0;
+        if (!GetTokenInformation(token,TokenElevation,&elevation,sizeof(elevation),&returned)) {
+            status=GetLastError();
+            CloseHandle(token);
+            return status;
+        }
+        if (!elevation.TokenIsElevated) {
+            CloseHandle(token);
+            return ERROR_ELEVATION_REQUIRED;
+        }
         p.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
         SetLastError(ERROR_SUCCESS);
         if (!AdjustTokenPrivileges(token,FALSE,&p,0,nullptr,nullptr))
             status=GetLastError();
         else status=GetLastError(); // ERROR_NOT_ALL_ASSIGNED is a failure.
+        if(status==ERROR_SUCCESS) {
+            PRIVILEGE_SET required{};
+            required.PrivilegeCount=1;
+            required.Control=PRIVILEGE_SET_ALL_NECESSARY;
+            required.Privilege[0]=p.Privileges[0];
+            BOOL enabled=FALSE;
+            if(!PrivilegeCheck(token,&required,&enabled)) status=GetLastError();
+            else if(!enabled) status=ERROR_PRIVILEGE_NOT_HELD;
+        }
     }
     CloseHandle(token);
     return status;
 }
 
 static int provision(bool enabled) {
+    // Enable and verify the documented privilege before opening any radio
+    // handles. Use the Windows Bluetooth API's default-radio path, as in
+    // Microsoft's bthecho installer, after ensuring there is only one radio.
+    DWORD status=enable_load_privilege();
+    if(status!=ERROR_SUCCESS) return error(L"Enable SeLoadDriverPrivilege (administrator required)",status);
+    std::wprintf(L"Elevated process; SeLoadDriverPrivilege verified enabled.\n");
     // Refuse ambiguity: do not provision the wrong radio on a multi-radio PC.
     BLUETOOTH_FIND_RADIO_PARAMS params{sizeof(params)};
     HANDLE radio{},other{};
@@ -51,15 +77,17 @@ static int provision(bool enabled) {
     if(enumeration!=ERROR_NO_MORE_ITEMS) {
         CloseHandle(radio); return error(L"BluetoothFindNextRadio",enumeration);
     }
-    DWORD status=enable_load_privilege();
-    if(status!=ERROR_SUCCESS) {CloseHandle(radio);return error(L"Enable SeLoadDriverPrivilege",status);}
+    CloseHandle(radio);
     BLUETOOTH_LOCAL_SERVICE_INFO info{};
     info.Enabled=enabled?TRUE:FALSE;
     wcscpy_s(info.szName,L"Roots SCO Qualification");
     // Zero remote address: custom service PDO, not a phone-specific HFP service.
-    status=BluetoothSetLocalServiceInfo(radio,&ROOTS_BT_SERVICE,0,&info);
-    CloseHandle(radio);
-    if(status!=ERROR_SUCCESS) return error(L"BluetoothSetLocalServiceInfo",status);
+    status=BluetoothSetLocalServiceInfo(nullptr,&ROOTS_BT_SERVICE,0,&info);
+    if(status!=ERROR_SUCCESS) {
+        if(status==ERROR_PRIVILEGE_NOT_HELD)
+            std::fwprintf(stderr,L"Bluetooth stack rejected the local service request despite the verified process privilege. Do not modify account privilege policy; check the radio/service installation and report this status.\n");
+        return error(L"BluetoothSetLocalServiceInfo (default radio)",status);
+    }
     std::wprintf(L"Custom Roots diagnostic service %ls. No HFP/SCO channel opened.\n",
         enabled?L"enabled":L"disabled");
     return 0;
