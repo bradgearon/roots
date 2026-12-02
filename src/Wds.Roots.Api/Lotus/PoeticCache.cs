@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using Wds.Roots.Api.Binary;
 
@@ -12,7 +13,7 @@ public sealed record PoeticBlock(string Hash,int Length);
 public sealed record PoeticCheckpoint(Guid Run,int Revision,int Tokens,long Bytes,string Digest,
     string Parent,PoeticBlock[] Blocks);
 public sealed record PoeticTransfer(int Revision,int Tokens,long StateBytes,long PayloadBytes,
-    long ReusedBytes,int Blocks,int SentBlocks,long FramedBytes,long ElapsedMs);
+    long ReusedBytes,int Blocks,int SentBlocks,long FramedBytes,long ElapsedMs,long CompressionSavedBytes=0);
 public sealed record PoeticIndex(PoeticCheckpoint Manifest,string FilePath);
 public sealed record PoeticWire(Func<int,CancellationToken,Task<byte[]>> Read,
     Func<byte[],CancellationToken,Task> Write);
@@ -23,7 +24,7 @@ public static class PoeticCache
     public const long MaxStateBytes=384L*1024*1024;
     public const int MaxBlocks=(int)(MaxStateBytes/MinBlock)+1;
     public const int ManifestLimit=20+100+36*MaxBlocks;
-    public const ushort ManifestType=0x0410,WantType=0x0411,BlockType=0x0412;
+    public const ushort ManifestType=0x0410,WantType=0x0411,BlockType=0x0413;
     public static readonly string EmptyDigest=new('0',64);
     static readonly ulong[] Gear=MakeGear();
     static ulong[] MakeGear()
@@ -168,17 +169,51 @@ public static class PoeticCache
         // A peer may request extra known blocks, but never arbitrary files.
         return result;
     }
-    static byte[] BlockFrame(PoeticCheckpoint m,int index,byte[] data)
+    // A changed content-defined block may still differ in only a few
+    // bytes. Try a lossless Brotli residual against the verified parent's
+    // same absolute range, or standalone compression, whichever is smaller.
+    // No tensor arithmetic or lossy approximation is performed.
+    static byte[]? Compress(byte[] data)
     {
-        var f=RootsBinaryFrame.Allocate(BlockType,24+data.Length);PutId(f.AsSpan(20),m.Run,m.Revision);
-        I32(f.AsSpan(20),20,index);data.CopyTo(f,44);return f;
+        var dst=new byte[data.Length];
+        return BrotliEncoder.TryCompress(data,dst,out int written,quality:1,window:22)&&written<data.Length
+            ?dst.AsSpan(0,written).ToArray():null;
     }
-    static byte[] ReadBlock(PoeticCheckpoint m,int index,byte[] f)
+    static async Task<byte[]?> ParentRange(FileStream? parent,long pos,int length,CancellationToken ct)
+    {
+        if(parent==null||pos<0||pos>parent.Length-length)return null;
+        byte[] data=new byte[length];parent.Position=pos;
+        await parent.ReadExactlyAsync(data.AsMemory(),ct);return data;
+    }
+    static byte[] BlockFrame(PoeticCheckpoint m,int index,byte[] raw,byte[]? parent)
+    {
+        byte mode=0;byte[] data=raw;
+        if(Compress(raw) is {} compressed){mode=1;data=compressed;}
+        if(parent!=null){
+            byte[] residual=new byte[raw.Length];
+            for(int i=0;i<raw.Length;i++)residual[i]=(byte)(raw[i]^parent[i]);
+            if(Compress(residual) is {} delta&&delta.Length<data.Length){mode=2;data=delta;}
+        }
+        var f=RootsBinaryFrame.Allocate(BlockType,25+data.Length);PutId(f.AsSpan(20),m.Run,m.Revision);
+        I32(f.AsSpan(20),20,index);f[44]=mode;data.CopyTo(f,45);return f;
+    }
+    static byte[] ReadBlock(PoeticCheckpoint m,int index,byte[] f,byte[]? parent)
     {
         var v=RootsBinaryFrame.Read(f,BlockType);var b=v.Core;CheckId(b,m.Run,m.Revision);
-        if(!v.Extensions.IsEmpty||b.Length!=24+m.Blocks[index].Length||I32(b,20)!=index)
+        int size=m.Blocks[index].Length;
+        if(!v.Extensions.IsEmpty||b.Length<26||b.Length>25+size||I32(b,20)!=index)
             throw new InvalidDataException("Checkpoint block order or size.");
-        var data=b[24..].ToArray();if(Hash(data)!=m.Blocks[index].Hash)throw new InvalidDataException("Checkpoint block digest.");
+        byte mode=b[24];var encoded=b[25..];byte[] data;
+        if(mode==0&&encoded.Length==size)data=encoded.ToArray();
+        else if((mode==1||mode==2&&parent!=null)&&encoded.Length<size){
+            data=new byte[size];
+            using var decoder=new BrotliDecoder();
+            if(decoder.Decompress(encoded,data,out int consumed,out int written)!=System.Buffers.OperationStatus.Done||
+                consumed!=encoded.Length||written!=size)
+                throw new InvalidDataException("Invalid compressed checkpoint block.");
+            if(mode==2)for(int i=0;i<size;i++)data[i]^=parent![i];
+        }else throw new InvalidDataException("Unsupported checkpoint block encoding.");
+        if(Hash(data)!=m.Blocks[index].Hash)throw new InvalidDataException("Checkpoint block digest.");
         return data;
     }
     static async Task<byte[]> At(FileStream f,long pos,PoeticBlock b,CancellationToken ct)
@@ -186,25 +221,29 @@ public static class PoeticCache
         f.Position=pos;byte[] data=new byte[b.Length];await f.ReadExactlyAsync(data.AsMemory(),ct);
         if(Hash(data)!=b.Hash)throw new InvalidDataException("Local checkpoint block changed.");return data;
     }
-    static PoeticTransfer Report(PoeticCheckpoint m,long payload,int count,long framed,long ms)=>
-        new(m.Revision,m.Tokens,m.Bytes,payload,m.Bytes-payload,m.Blocks.Length,count,framed,ms);
-    public static async Task<PoeticTransfer> SendAsync(PoeticWire wire,PoeticIndex source,CancellationToken ct)
+    static PoeticTransfer Report(PoeticCheckpoint m,long payload,long raw,int count,long framed,long ms)=>
+        new(m.Revision,m.Tokens,m.Bytes,payload,m.Bytes-raw,m.Blocks.Length,count,framed,ms,raw-payload);
+    public static async Task<PoeticTransfer> SendAsync(PoeticWire wire,PoeticIndex source,CancellationToken ct,PoeticIndex? prior=null)
     {
         var watch=System.Diagnostics.Stopwatch.StartNew();var m=source.Manifest;byte[] manifest=Encode(m);
+        _=Missing(m,prior?.Manifest);
+        using var parent=prior==null?null:new FileStream(prior.FilePath,FileMode.Open,FileAccess.Read,FileShare.Read,MaxBlock,true);
+        if(parent!=null&&parent.Length!=prior!.Manifest.Bytes)throw new InvalidDataException("Parent file changed.");
         await wire.Write(manifest,ct);
         var wantBytes=await wire.Read(40+(MaxBlocks+7)/8,ct);var want=ReadWant(m,wantBytes);
-        long framed=manifest.Length+wantBytes.Length+8,payload=0,pos=0;int count=0;
+        long framed=manifest.Length+wantBytes.Length+8,payload=0,raw=0,pos=0;int count=0;
         using var f=new FileStream(source.FilePath,FileMode.Open,FileAccess.Read,FileShare.Read,MaxBlock,true);
         if(f.Length!=m.Bytes)throw new IOException("Checkpoint file changed.");
         for(int i=0;i<m.Blocks.Length;i++){
             ct.ThrowIfCancellationRequested();var b=m.Blocks[i];
             if(want[i]){
-                var data=await At(f,pos,b,ct);var frame=BlockFrame(m,i,data);await wire.Write(frame,ct);
-                payload+=data.Length;count++;framed+=frame.Length+4;
+                var data=await At(f,pos,b,ct);var basis=await ParentRange(parent,pos,b.Length,ct);
+                var frame=BlockFrame(m,i,data,basis);await wire.Write(frame,ct);
+                payload+=frame.Length-45;raw+=data.Length;count++;framed+=frame.Length+4;
             }
             pos+=b.Length;
         }
-        return Report(m,payload,count,framed,watch.ElapsedMilliseconds);
+        return Report(m,payload,raw,count,framed,watch.ElapsedMilliseconds);
     }
     // Reconstruct to a new path, never overwrite the verified parent. Only
     // publish the candidate after every block AND the whole digest match.
@@ -215,7 +254,7 @@ public static class PoeticCache
         byte[] manifest=await wire.Read(ManifestLimit,ct);var m=Decode(manifest);
         if(m.Run!=run||m.Revision!=revision)throw new InvalidDataException("Unexpected Lotus revision.");
         var missing=Missing(m,prior?.Manifest);var want=Want(m,missing);await wire.Write(want,ct);
-        long framed=manifest.Length+want.Length+8,payload=0,pos=0;int count=0;bool created=false,complete=false;
+        long framed=manifest.Length+want.Length+8,payload=0,raw=0,pos=0;int count=0;bool created=false,complete=false;
         try{
             using var parent=prior==null?null:new FileStream(prior.FilePath,FileMode.Open,FileAccess.Read,FileShare.Read,MaxBlock,true);
             if(parent!=null&&parent.Length!=prior!.Manifest.Bytes)throw new InvalidDataException("Parent file changed.");
@@ -225,8 +264,9 @@ public static class PoeticCache
                 for(int i=0;i<m.Blocks.Length;i++){
                     ct.ThrowIfCancellationRequested();var b=m.Blocks[i];byte[] data;
                     if(missing[i]){
-                        var frame=await wire.Read(44+MaxBlock,ct);data=ReadBlock(m,i,frame);
-                        payload+=data.Length;count++;framed+=frame.Length+4;
+                        var frame=await wire.Read(45+MaxBlock,ct);
+                        var basis=await ParentRange(parent,pos,b.Length,ct);data=ReadBlock(m,i,frame,basis);
+                        payload+=frame.Length-45;raw+=data.Length;count++;framed+=frame.Length+4;
                     }else if(old.TryGetValue(b,out long offset)){
                         data=await At(parent!,offset,b,ct);
                     }else if(written.TryGetValue(b,out offset)){
@@ -238,7 +278,7 @@ public static class PoeticCache
                 if(pos!=m.Bytes||Digest(full.GetHashAndReset())!=m.Digest)throw new InvalidDataException("Reconstructed state digest.");
                 await f.FlushAsync(ct);f.Flush(true);
             }
-            complete=true;return (new(m,destination),Report(m,payload,count,framed,watch.ElapsedMilliseconds));
+            complete=true;return (new(m,destination),Report(m,payload,raw,count,framed,watch.ElapsedMilliseconds));
         }finally{if(created&&!complete)File.Delete(destination);}
     }
 }
