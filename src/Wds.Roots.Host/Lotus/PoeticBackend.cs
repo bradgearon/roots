@@ -16,6 +16,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
     IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine)
 {
     public bool Gpu=>Settings.GpuLayers!=0;
+    public bool PairedGpu=>Gpu&&Settings.PagedValues;
     public string ModelName=>Path.GetFileName(Settings.ModelPath);
     public void CheckUnchanged()
     {
@@ -45,13 +46,18 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         byte[] library=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)));
         bool questEngine=library.AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
         if(s.PagedValues&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
-            throw new InvalidOperationException("Value paging requires the new patched CPU engine. Rebuild with build-poetic-quest.cmd -Cpu.");
+            throw new InvalidOperationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.");
+        if(s.PagedValues&&s.GpuLayers!=0){
+            string? cuda=dlls.FirstOrDefault(p=>Path.GetFileName(p).Equals("ggml-cuda.dll",StringComparison.OrdinalIgnoreCase));
+            if(cuda==null||File.ReadAllBytes(cuda).AsSpan().IndexOf("roots-kv-cuda-v1 uploads="u8)<0)
+                throw new InvalidOperationException("GPU paging requires the paired CUDA engine. Run build-poetic-quest.cmd (without -Cpu).");
+        }
         if(s.QuestPages>0&&!questEngine)
             throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(questEngine?"off":"auto")+"|paged-v="+s.PagedValues);
+        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(s.PagedValues&&s.GpuLayers!=0?"on":questEngine?"off":"auto")+"|page-layout="+(s.PagedValues?(s.GpuLayers!=0?"paired-kv-v1":"cpu-v-v1"):"exact"));
         foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
             ct.ThrowIfCancellationRequested();
             var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
@@ -96,15 +102,24 @@ internal sealed class PoeticBackend : IAsyncDisposable
     {
         readonly object gate=new();
         long events;int selected,eligible;
+        long uploads,hits,evictions,pool,predictions,predictionHits;
         internal void Observe(string line)
         {
+            var gpu=Regex.Match(line,@"^\[stderr\] roots-kv-cuda-v1 uploads=(\d+) hits=(\d+) evictions=(\d+) pool=(\d+) predictions=(\d+) prediction_hits=(\d+)$");
+            if(gpu.Success){
+                var values=gpu.Groups.Cast<Group>().Skip(1).Select(g=>long.TryParse(g.Value,out var v)?v:-1).ToArray();
+                if(values.All(v=>v>=0)&&values[3]<=256L*1024*1024&&values[5]<=values[4]){
+                    lock(gate){uploads=values[0];hits=values[1];evictions=values[2];pool=values[3];predictions=values[4];predictionHits=values[5];}
+                }
+                return;
+            }
             var m=Regex.Match(line,@"^\[stderr\] roots-quest-v1 active pages=(\d+)/(\d+) event=(\d+)$");
             if(!m.Success||!int.TryParse(m.Groups[1].Value,out int s)||!int.TryParse(m.Groups[2].Value,out int e)||
                 !long.TryParse(m.Groups[3].Value,out long n)||s<1||e<=s||n<1)return;
             lock(gate)if(n>events){events=n;selected=s;eligible=e;}
         }
         internal PoeticMetrics Add(PoeticMetrics m)
-        {lock(gate)return m with{QuestEvents=events,QuestSelectedPages=selected,QuestEligiblePages=eligible};}
+        {lock(gate)return m with{QuestEvents=events,QuestSelectedPages=selected,QuestEligiblePages=eligible,GpuPageUploads=uploads,GpuPageHits=hits,GpuPageEvictions=evictions,GpuPoolBytes=pool,PredictedPages=predictions,PredictionHits=predictionHits};}
     }
     readonly QuestLog quest;
     PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
@@ -122,20 +137,30 @@ internal sealed class PoeticBackend : IAsyncDisposable
         foreach(string key in start.Environment.Keys.Where(x=>x.StartsWith("LLAMA_ARG_",StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(key);
         foreach(var arg in new[]{"-m",p.Settings.ModelPath,"--host","127.0.0.1","--port",Port.ToString(),
-            "--ctx-size",Context.ToString(),"-np","1","-ngl",p.Settings.GpuLayers.ToString(),
+            "--ctx-size",Context.ToString(),"-np","1","-ngl",p.PairedGpu?"all":p.Settings.GpuLayers.ToString(),
             "--cache-type-k","f16","--cache-type-v","f16","--cache-reuse","0","--no-context-shift",
             "--cache-ram","0","--ctx-checkpoints","1","--spec-type","none","--reasoning","off",
             "--sleep-idle-seconds","-1","--slots","--slot-save-path",dir+Path.DirectorySeparatorChar,
             "--alias",alias,"--api-key",secret,"--jinja","--no-webui"})start.ArgumentList.Add(arg);
         start.Environment.Remove("ROOTS_QUEST_PAGES");
         start.Environment.Remove("ROOTS_KV_PAGE_MODE");
-        if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?"worker":"owner";
+        start.Environment.Remove("ROOTS_KV_PAGE_DIR");
+        if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?(p.PairedGpu?"worker-gpu":"worker"):(p.PairedGpu?"owner-gpu":"owner");
+        if(p.PairedGpu){
+            // A dynamically faulting graph cannot be captured in a CUDA graph.
+            // One GPU owns the model and page pool; do not auto-fit to CPU.
+            start.Environment["GGML_CUDA_DISABLE_GRAPHS"]="1";
+            start.Environment["GGML_CUDA_GRAPH_OPT"]="0";
+            start.Environment["ROOTS_KV_PAGE_DIR"]=PoeticValuePages.DirectoryFor(Path.Combine(dir,"state-2.bin"));
+            foreach(var arg in new[]{"--device","CUDA0","--split-mode","none","--main-gpu","0","--fit","off","--no-warmup"})
+                start.ArgumentList.Add(arg);
+        }
         if(p.Settings.QuestPages>0)
             start.Environment["ROOTS_QUEST_PAGES"]=p.Settings.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
         // Patched exact mode uses the same non-flash graph as Quest for
         // a controlled quality comparison. Stock exact mode is unchanged.
         if(p.QuestEngine){
-            start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add("off");
+            start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add(p.PairedGpu?"on":"off");
         }
         var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
