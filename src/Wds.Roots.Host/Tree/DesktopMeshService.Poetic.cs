@@ -319,11 +319,17 @@ internal sealed partial class DesktopMeshService
             if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(continuation)||continuation.Length>12000||
                 m==null||m.CachedTokens<0||m.CachedTokens>tokens.Length||m.PromptTokens<0||m.PromptTokens>tokens.Length||
                 m.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
+                m.QuestEvents<0||m.QuestSelectedPages<0||m.QuestEligiblePages<0||m.QuestSelectedPages>m.QuestEligiblePages||
+                m.QuestEvents>0&&(m.QuestSelectedPages==0||m.QuestSelectedPages==m.QuestEligiblePages)||
                 !double.IsFinite(m.PromptMs)||m.PromptMs<0||!double.IsFinite(m.GenerationMs)||m.GenerationMs<0)
                 throw new InvalidDataException("Poetic continuation receipt invalid.");
             await Emit(new("ContinuationWritten","Remote writer completed the second half.",Metrics:m,Text:continuation));
             var receipt=PoeticMessage("poetic.result.accepted.v1",request.Run);receipt["digest"]=second.Manifest.Digest;
             await WriteAsync(session.Tls,receipt,ct);
+            if(lease.Provider.Settings.QuestPages>0&&m.QuestEvents==0){
+                await Emit(new("Unqualified","Both halves retained, but no actual native Quest pruning was observed on the worker. Try a longer context or lower page budget."));
+                return;
+            }
             await Emit(m.CachedTokens>0&&(delta.ReusedBytes+delta.CompressionSavedBytes)>0
                 ?new("Completed","Both halves retained; native cache reuse and binary transfer savings reported. Review continuity.")
                 :new("Unqualified","Both halves retained, but native cache reuse or binary transfer savings was zero."));
