@@ -22,12 +22,13 @@ internal static class PoeticCacheChecks
         CancellationToken ct)
     {
         var (sender,receiver)=Pair();
-        var send=PoeticCache.SendAsync(sender,source,ct);
+        var send=PoeticCache.SendAsync(sender,source,ct,prior);
         var receive=PoeticCache.ReceiveAsync(receiver,dest,source.Manifest.Run,source.Manifest.Revision,prior,ct);
         await Task.WhenAll(send,receive);
         var output=await receive;var report=await send;
         Check(report.PayloadBytes==output.Transfer.PayloadBytes&&report.FramedBytes==output.Transfer.FramedBytes&&
-            report.SentBlocks==output.Transfer.SentBlocks,"both endpoints count actual framed bytes consistently");
+            report.SentBlocks==output.Transfer.SentBlocks&&report.ReusedBytes==output.Transfer.ReusedBytes&&
+            report.CompressionSavedBytes==output.Transfer.CompressionSavedBytes,"both endpoints count actual framed bytes consistently");
         Check(File.ReadAllBytes(source.FilePath).SequenceEqual(File.ReadAllBytes(dest)),"exact reconstruction");
         return output;
     }
@@ -52,7 +53,8 @@ internal static class PoeticCacheChecks
             var remote1=await Exchange(i1,Path.Combine(dir,"remote1.bin"),null,ct);
             var remote2=await Exchange(i2,Path.Combine(dir,"remote2.bin"),remote1.Index,ct);
             Check(remote2.Transfer.PayloadBytes<next.Length&&remote2.Transfer.ReusedBytes>original.Length/2,"substantial reuse on a synthetic small update");
-            Check(remote2.Transfer.ReusedBytes+remote2.Transfer.PayloadBytes==next.Length,"exact payload/reuse accounting");
+            Check(remote2.Transfer.ReusedBytes+remote2.Transfer.PayloadBytes+remote2.Transfer.CompressionSavedBytes==next.Length,"exact payload/reuse accounting");
+            Check(remote2.Transfer.CompressionSavedBytes>0,"actual changed-byte residual compression");
             await Reject(()=>Task.Run(()=>PoeticCache.Missing(i2.Manifest,i1.Manifest with{Run=Guid.NewGuid()})),"wrong run");
             await Reject(()=>Task.Run(()=>PoeticCache.Missing(i2.Manifest,i1.Manifest with{Digest=new string('a',64)})),"wrong parent");
             await Reject(()=>Task.Run(()=>PoeticCache.Validate(i2.Manifest with{Bytes=i2.Manifest.Bytes+1})),"wrong length");
@@ -60,6 +62,24 @@ internal static class PoeticCacheChecks
             var corrupt=PoeticCache.Encode(i2.Manifest);corrupt[0]^=1;
             await Reject(()=>Task.Run(()=>PoeticCache.Decode(corrupt)),"invalid binary header");
 
+            // Standalone compression also applies to the first checkpoint.
+            string zero=Path.Combine(dir,"zero.bin");await File.WriteAllBytesAsync(zero,new byte[512*1024],ct);
+            var iz=await PoeticCache.IndexAsync(zero,Guid.NewGuid(),1,1,PoeticCache.EmptyDigest,ct);
+            var rz=await Exchange(iz,Path.Combine(dir,"remote-zero.bin"),null,ct);
+            Check(rz.Transfer.CompressionSavedBytes>0&&rz.Transfer.PayloadBytes<4096,"compressed native-like zero blocks");
+
+            // The scorer must never drop required context or destroy the source.
+            var notes=PoeticContext.Parse("Required rule\n? red boat\n? blue sky");
+            var initial=PoeticContext.Initial(notes,[0,9,1],50);
+            Check(initial.Scored&&initial.ActiveText=="Required rule\nred boat"&&initial.FoldedCount==1,"model relevance and stable mandatory note");
+            var later=PoeticContext.Reactivate(initial,[0,1,9]);
+            Check(later.ReactivatedText(initial)=="blue sky"&&later.FoldedCount==0,"recovery on new query without changing prefix");
+            Check(PoeticContext.Initial(notes,null,0).FoldedCount==0,"invalid scoring retains all notes");
+            Check(PoeticContext.Reactivate(initial,null).FoldedCount==0,"invalid rescore recovers folded notes");
+            Check(PoeticContext.Initial(notes,[0,9,1],100).FoldedCount==0,"exact baseline");
+            Check(PoeticContext.ReadScores("[0,9,1]",3)!.SequenceEqual(new[]{0,9,1}),"strict relevance result");
+            Check(PoeticContext.ReadScores("[0,10,1]",3)==null&&PoeticContext.ReadScores("[0]",3)==null,"invalid relevance result");
+            
             // Tamper with a real block frame after the manifest negotiation.
             int writes=0;var pair=Pair(f=>{if(++writes==2)f[^1]^=1;return f;});
             string broken=Path.Combine(dir,"tampered.bin");
