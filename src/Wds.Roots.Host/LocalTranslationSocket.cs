@@ -24,16 +24,16 @@ internal static class LocalTranslationSocket
     // Frontend is determined by the authenticated connection, not a field
     // supplied in the request JSON.
     internal static void Map(WebApplication app,ITranslationService browser,ITranslationService android,
-        string secret,ILanguageDetectionService detector,bool lan,CancellationToken stopping)
+        string secret,ILanguageDetectionService detector,bool lan,CancellationToken stopping,Func<HttpContext,object?>? mobileBinding=null)
     {
         app.MapGet("/api/translation/v1/socket",(HttpContext context)=>
-            RunAsync(context,browser,secret,detector,lan&&context.Request.IsHttps,stopping,android));
+            RunAsync(context,browser,secret,detector,lan&&context.Request.IsHttps,stopping,android,mobileBinding));
     }
 
     public static async Task RunAsync(
         HttpContext context, ITranslationService translator, string secret,
         ILanguageDetectionService detector, bool lan = false, CancellationToken stopping = default,
-        ITranslationService? android = null)
+        ITranslationService? android = null,Func<HttpContext,object?>? mobileBinding=null)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -60,6 +60,7 @@ internal static class LocalTranslationSocket
         using var sendGate = new SemaphoreSlim(1, 1);
         var active = new ConcurrentDictionary<string, CancellationTokenSource>(StringComparer.Ordinal);
         var tasks = new ConcurrentBag<Task>();
+        long lastRoute=Environment.TickCount64;
 
         try
         {
@@ -77,7 +78,7 @@ internal static class LocalTranslationSocket
             }
 
             await TrySendAsync(socket, sendGate,
-                new { type = "auth", ok = true, transport = "websocket" }, lifetime.Token);
+                new { type = "auth", ok = true, transport = "websocket", binding=mobile?mobileBinding?.Invoke(context):null }, lifetime.Token);
 
             while (socket.State == WebSocketState.Open && !lifetime.IsCancellationRequested)
             {
@@ -98,6 +99,12 @@ internal static class LocalTranslationSocket
                     JsonElement root = document.RootElement;
                     if (root.ValueKind != JsonValueKind.Object) continue;
                     string? type = GetString(root, "type");
+                    if(type=="route"&&mobile){
+                        if(Environment.TickCount64-lastRoute<2000)continue;
+                        lastRoute=Environment.TickCount64;
+                        await TrySendAsync(socket,sendGate,new {type="route",binding=mobileBinding?.Invoke(context)},lifetime.Token);
+                        continue;
+                    }
                     if (type == "ping")
                     {
                         await TrySendAsync(socket, sendGate,

@@ -22,6 +22,7 @@ using var supervisor = new ServiceSupervisor(root, aiRoot, http);
 ManagedModelProcess? engine = null;
 DesktopRootsHost? roots = null;
 LocalTranslationGateway? gateway = null;
+ExternalNodeWorker? node = null;
 HostInstanceLease? lease = null;
 int exitCode = 0;
 AstroProfile astroProfile = new("plamo-3-translate",null,"external-or-unknown","unknown",null,null,false);
@@ -31,6 +32,10 @@ try
     string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     if (string.IsNullOrWhiteSpace(local)) local = Path.GetTempPath();
     lease = HostInstanceLease.Acquire(Path.Combine(local, "Roots", "desktop-host.lock"));
+    if(args.Contains("--node")){
+        if(!lan)throw new ArgumentException("--node cannot be combined with --local-only.");
+        node=new ExternalNodeWorker(root,Path.Combine(local,"Roots"),quit.Token);
+    }
 
     // Reject existing listeners before provisioning or allocating another model.
     // Never adopt or kill another application merely because it uses this port.
@@ -194,7 +199,8 @@ finally
         var stopping = quit.CancelAsync();
         var modelStop = engine == null ? Task.CompletedTask : engine.DisposeAsync().AsTask();
         var gatewayStop = gateway == null ? Task.CompletedTask : Task.Run(async () => await gateway.DisposeAsync());
-        try { await Task.WhenAll(stopping, modelStop, gatewayStop).WaitAsync(TimeSpan.FromSeconds(12)); }
+        var nodeStop = node == null ? Task.CompletedTask : node.DisposeAsync().AsTask();
+        try { await Task.WhenAll(stopping, modelStop, gatewayStop,nodeStop).WaitAsync(TimeSpan.FromSeconds(12)); }
         catch (Exception e)
         {
             exitCode = 1;

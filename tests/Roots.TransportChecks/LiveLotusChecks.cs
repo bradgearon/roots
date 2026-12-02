@@ -62,6 +62,7 @@ internal static class LiveLotusChecks
             if(!mobile)await Send(ws,new{type="auth",token},ct);
             using var ready=await Read(ws,ct);
             Check(ready.RootElement.GetProperty("ok").GetBoolean(),"Authenticated production frontend socket.");
+            Check(mobile?ready.RootElement.GetProperty("binding").GetProperty("granted").GetBoolean():ready.RootElement.GetProperty("binding").ValueKind==JsonValueKind.Null,"Binding metadata only on authenticated mobile ingress.");
             return ws;
         }catch{ws.Dispose();throw;}
     }
@@ -112,7 +113,7 @@ internal static class LiveLotusChecks
                 var detector=new ControlledDetector();
                 SurfaceRoutes.Map(app,secret,live,live,detector);
                 LocalTranslationSocket.Map(app,a.LiveTranslation(ar,TranslationFrontend.Browser),
-                    a.LiveTranslation(ar,TranslationFrontend.Android),secret,detector,true,ct);
+                    a.LiveTranslation(ar,TranslationFrontend.Android),secret,detector,true,ct,_=>new{granted=true,route="controlled-binding"});
                 await app.StartAsync(ct);
                 var addresses=app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
                 string address=addresses.Single(x=>x.StartsWith("http://",StringComparison.Ordinal));

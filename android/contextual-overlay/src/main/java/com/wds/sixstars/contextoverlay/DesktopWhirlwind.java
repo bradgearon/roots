@@ -87,20 +87,35 @@ final class DesktopWhirlwind {
     }
     static TranslationTunnel openTranslation(Context context,String pairing)throws Exception{
         load();
-        String seeds=ExternalDirectory.seeds(context);
-        if(seeds.isBlank())throw new IOException("Configure the existing External Mesh bootstrap nodes");
+        String seeds=PairedTranslationRoutes.seeds(context,pairing);
         byte[] key=seed(context);
         try{
+            // Try the last certificate-authenticated endpoint first, even if
+            // its freshness lease expired. A failed dial never discloses text.
+            var cached=PairedTranslationRoutes.cached(context,pairing);
+            if(cached!=null){
+                try{return dialTranslation(context,key,cached);}
+                catch(IOException unavailable){if(seeds.isBlank())throw unavailable;}
+            }
+            if(seeds.isBlank())throw new IOException("No saved desktop route; pair once on home Wi-Fi");
             byte[] candidates=nativeResolveTranslation(context.getApplicationContext(),key,seeds,TranslationRouteRecord.locator(pairing));
             var route=TranslationRouteRecord.newest(candidates,pairing,System.currentTimeMillis());
-            String opened=nativeOpenTranslation(context.getApplicationContext(),key,route.endpoint(),route.relay());
-            String[] fields=opened.split(":");
-            if(fields.length!=2)throw new IOException("Invalid translation tunnel response");
-            long handle=Long.parseLong(fields[1]);int port=Integer.parseInt(fields[0]);
-            if(handle<=0||port<1||port>65535){nativeCloseTranslation(handle);throw new IOException("Invalid translation tunnel handle");}
-            return new TranslationTunnel(port,handle);
+            return dialTranslation(context,key,route);
         }catch(LinkageError e){throw new IOException("Rebuild the Whirlwind Android library for external translation",e);}
         finally{Arrays.fill(key,(byte)0);}
+    }
+    private static TranslationTunnel dialTranslation(Context context,byte[] key,TranslationRouteRecord.Route route)throws IOException{
+        String opened=nativeOpenTranslation(context.getApplicationContext(),key,route.endpoint(),route.relay());
+        String[] fields=opened.split(":");
+        if(fields.length!=2)throw new IOException("Invalid translation tunnel response");
+        long handle=Long.parseLong(fields[1]);int port=Integer.parseInt(fields[0]);
+        if(handle<=0||port<1||port>65535){nativeCloseTranslation(handle);throw new IOException("Invalid translation tunnel handle");}
+        return new TranslationTunnel(port,handle);
+    }
+    static String translationIdentity(Context context)throws IOException{
+        for(String line:identity(context).split("\\R"))
+            if(line.matches("iroh [0-9a-f]{64}"))return line.substring(5);
+        throw new IOException("Missing translation endpoint identity");
     }
     private static native byte[] nativeResolveTranslation(Context context,byte[] seed,String seeds,byte[] locator)throws IOException;
     private static native String nativeOpenTranslation(Context context,byte[] seed,String endpoint,String relay)throws IOException;
