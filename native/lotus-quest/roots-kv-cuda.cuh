@@ -57,7 +57,8 @@ struct state{
     std::mutex mutex;
     int device=-1;
     size_t allocated=0;
-    uint64_t clock=0,uploads=0,hits=0,evictions=0,predictions=0,prediction_hits=0,pruning=0;
+    uint64_t clock=0,launches=0,uploads=0,hits=0,evictions=0,predictions=0,prediction_hits=0,pruning=0;
+    bool reported=false;
     std::map<int,layer> layers;
     std::map<std::pair<int,int>,page_entry> pool;
     device_buffer<float> scores,logits;
@@ -351,7 +352,10 @@ inline void run(ggml_backend_cuda_context&ctx,ggml_tensor *dst){
             if(pages&&budget()){
                 ++l.step;
                 for(int p=0;p<pages;++p)l.recent[p]=0.85f*l.recent[p]+(needed.count(p)?1.0f:0.0f);
-                if(l.step>=4&&l.step%8==0&&l.predictions.size()<2){
+                // Honey feedback: throttle low-value guesses and permit a
+                // shorter cadence when at least half arrive before demand.
+                int interval=s.predictions<8?8:(s.prediction_hits*4<s.predictions?32:(s.prediction_hits*2>=s.predictions?4:8));
+                if(l.step>=4&&l.step%interval==0&&l.predictions.size()<2){
                     int best=-1;float best_score=-INFINITY;
                     for(int p=0;p<pages;++p){
                         if(needed.count(p)||l.predictions.count(p)||fs::exists(page_path(dir,id,p)))continue;
@@ -365,7 +369,9 @@ inline void run(ggml_backend_cuda_context&ctx,ggml_tensor *dst){
                     if(best>=0){request(page_path(dir,id,best),true);l.predictions.insert(best);++s.predictions;}
                 }
             }
-            if(s.uploads&&((s.clock%128)==0||s.clock==1)){
+            ++s.launches;
+            if(s.uploads&&(!s.reported||s.launches%128==0)){
+                s.reported=true;
                 std::fprintf(stderr,"roots-kv-cuda-v1 uploads=%llu hits=%llu evictions=%llu pool=%zu predictions=%llu prediction_hits=%llu\n",
                     (unsigned long long)s.uploads,(unsigned long long)s.hits,(unsigned long long)s.evictions,
                     s.allocated,(unsigned long long)s.predictions,(unsigned long long)s.prediction_hits);
