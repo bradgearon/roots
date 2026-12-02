@@ -17,16 +17,22 @@ jobs:
       - run: dotnet build src/Wds.Roots.Lotus -c Release
   quest-native:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Query-dependent page selection checks
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/lotus-quest/quest-check.cpp -o /tmp/roots-quest-check
           /tmp/roots-quest-check
-      - name: Compile patched pinned llama.cpp CPU engine
+      - name: Compile patched pinned llama.cpp CPU server
         run: |
           git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git /tmp/roots-llama
           pwsh -NoProfile -File scripts/Apply-PoeticQuest.ps1 -Source /tmp/roots-llama
-          cmake -S /tmp/roots-llama -B /tmp/roots-llama-build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF
-          cmake --build /tmp/roots-llama-build --target llama --parallel 2
+          pwsh -NoProfile -File scripts/Apply-PoeticKvPages.ps1 -Source /tmp/roots-llama
+          cmake -S /tmp/roots-llama -B /tmp/roots-llama-build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
+          cmake --build /tmp/roots-llama-build --target llama-server --parallel 2
+      - name: Actual native demand-paged continuation (tiny GGUF)
+        run: |
+          curl --fail --location --retry 3 'https://huggingface.co/ggml-org/models-moved/resolve/96f460f/tinyllamas/stories260K.gguf' -o /tmp/roots-stories.gguf
+          echo '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  /tmp/roots-stories.gguf' | sha256sum -c -
+          bash tests/native/poetic-value-pages-smoke.sh /tmp/roots-llama-build/bin/llama-server /tmp/roots-stories.gguf
