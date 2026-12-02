@@ -94,6 +94,7 @@ using(var json=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":20,
     Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,key,now+2000)==null,"Expired report.");
 }
 await PoeticCacheChecks.Run();
+await PoeticValuePageChecks.Run();
 TelephoneChecks.Run();
 BinaryChecks.Run();
 WorkRecordChecks.Run();
