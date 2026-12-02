@@ -162,7 +162,7 @@ internal sealed class PoeticLotusWindow:Form
                 if(IsDisposed)break;
                 Append(e.Stage+" — "+e.Message);
                 if(e.Transfer is {} t){
-                    Append($"  Revision {t.Revision}: full {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
+                    Append($"  Revision {t.Revision}: full {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
                 }
                 if(e.Context is {} c){
                     Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
