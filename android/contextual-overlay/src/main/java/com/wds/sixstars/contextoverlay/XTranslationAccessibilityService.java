@@ -534,9 +534,10 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 return Collections.emptyList();
             }
         }
-        readerStatus = found.isEmpty()
-                ? (reader.lastPostDetail() ? "X active; post detail heading found, no body text" : "X active; no eligible visible text found")
-                : (reader.lastPostDetail() ? "X active; post detail text found" : "X active; candidate text found");
+        readerStatus = reader.lastPostDetail()
+                ? (reader.lastOpenedPostBody() ? "X active; opened post body found" : "X active; opened post body not exposed")
+                : (found.isEmpty() ? "X active; no eligible visible text found" : "X active; candidate text found");
+        readerStatus += " · poll options: "+reader.lastPollOptionCount();
         return found;
     }
 
