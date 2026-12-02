@@ -1,77 +1,126 @@
-# Roots Windows Bluetooth telephone — qualification increment
+# Roots Windows Bluetooth telephone
 
-Status: experimental source, not WDK-built or hardware-qualified. The current
-module is a read-only SCO/eSCO system-capability probe, NOT a working headset.
-It does not advertise the HFP UUID, open a voice connection, capture or render
-audio, or place calls. It makes no changes to Phone Link, Surface, or Six Stars.
+Status: experimental source; not WDK-built, signed, installed, or hardware
+qualified here. Two incremental implementations: SCO capability probe, and
+a client-initiated narrowband CVSD duplex channel with a local WASAPI bridge.
+This is not a fully qualified Bluetooth headset or a replacement for Phone
+Link. No AI, Mesh, recording, background microphone or automatic dialing.
 
 ## Architecture
 
 Use the profile-driver approach demonstrated by Nefarius BthPS3, not its PS3
-L2CAP PSM filter or bus emulation. No third-party driver code is copied. Our
-custom Bluetooth-enumerated service obtains the documented
-GUID_BTHDDI_PROFILE_DRIVER_INTERFACE and submits BRBs to the installed Windows
-stack. Its distinct service GUID is for the local PnP profile binding only;
-it is NOT the Bluetooth SIG Hands-Free service UUID. The future user-mode
-HFP implementation must separately advertise/resolve the standard HF/AG
-SDP records and negotiate a valid RFCOMM service-level connection.
+L2CAP PSM filter or bus emulation. No third-party driver code is copied.
+A distinct custom Bluetooth-enumerated PnP service queries Microsoft's
+GUID_BTHDDI_PROFILE_DRIVER_INTERFACE and submits documented BRBs. The custom
+GUID is NOT the Bluetooth SIG Hands-Free service UUID. There is no filter or
+replacement of a Microsoft driver.
 
-Current source exposes only a fixed-size, administrator-restricted read-only
-IOCTL for BRB_SCO_GET_SYSTEM_INFO. The transient WDF interface reference is
-released after the request. The driver returns raw radio capability masks and
-separate submission and BRB statuses. A feature flag does not prove an actual
-voice link, PCM access, or coexistence with another profile.
+The administrator-restricted, exclusive device interface accepts only
+fixed-format QUERY, OPEN, CLOSE, READ and WRITE IOCTLs. OPEN requests one
+authenticated encrypted connection to the explicitly selected Bluetooth
+address, permits SCO/eSCO or an explicit packet family, requests CVSD with
+linear signed PCM16 host voice settings, and queries negotiated channel
+information before admitting transfers. The worker requests 8 kHz mono
+WASAPI using shared-mode PCM conversion, with one microphone-to-phone and
+one phone-to-speaker path. Two read requests can be outstanding and one
+write request. Transfer buffers are bounded and owned until completion.
+The driver fences callbacks by file object, closes on file cleanup/D0 exit,
+and quarantines an instance after ambiguous timeout/failed close. This
+lifetime logic still requires WDK static analysis and Driver Verifier.
 
-## Local build and qualification
+RFCOMM HFP HF signaling is initiated toward the paired phone's standard
+Audio Gateway (0x111F) SDP service. Mandatory service-level negotiation
+(BRSF=0, CIND, CMER) enables the basic CVSD path. Poll the call indicator;
+the user makes/answers the call manually. No AT dialing or answering is
+implemented. Phone Link calling should be disconnected for the test.
+There is no HF SDP advertisement, incoming RFCOMM server, or incoming SCO
+server registration/OPEN_CHANNEL_RESPONSE implementation in this increment.
+Some phones initiate SCO themselves or refuse this host-initiated path.
+No claim is made that the Android call-audio chooser will expose Roots.
 
-1. Use an x64 Visual Studio Developer Command Prompt with the matching WDK
-   installed. Run build-bluetooth-telephone.cmd. No install runs from the build.
-2. Review the unsigned package and obtain a suitable signed driver for an
-   isolated Windows test system. Do not weaken production driver-signing,
-   Secure Boot or memory-integrity settings. Stage the signed INF with the
-   standard Windows driver tools and verify the package before provisioning.
-3. In an elevated shell on the test system, run the built roots-bt-probe.exe
-   --provision. This calls BluetoothSetLocalServiceInfo with the private
-   service GUID, triggering the matching BTHENUM device instance. It refuses
-   multiple local radios until explicit radio selection is implemented.
-4. Run roots-bt-probe.exe --query. Record the status, SCO/eSCO flags, packet
-   types, formats, transfer unit and channel limit. Test after radio
-   disable/enable and device removal, and verify that other Bluetooth devices
-   remain functional. Run Driver Verifier on a recoverable test system.
-5. Run roots-bt-probe.exe --disable to remove/disable the custom local
-   service. Remove only the exact Roots driver package via standard Windows
-   driver administration if desired.
+## Build (on Windows x64)
 
-Build output: build/windows-bluetooth-telephone. No actual WDK build, signed
-binary, device installation, SCO transfer or end-to-end call is claimed.
+Use an x64 Visual Studio Developer Command Prompt with matching Windows SDK
+and WDK installed (no Python). Run:
 
-## Next milestones (not implemented)
+    build-bluetooth-telephone.cmd
 
-- Qualify remote-device enumeration and the authorized phone's Bluetooth
-  address. Use explicit paired-device selection. No global filter.
-- Implement RFCOMM HFP HF signaling in the user-mode worker. Do not confuse
-  the custom PnP service GUID with HFP's standard service class.
-- Register per-remote-address SCO server with BRB_SCO_REGISTER_SERVER and
-  properly reference callback objects, fence disconnects and implement
-  OPEN_CHANNEL_RESPONSE. Also support OPEN_CHANNEL when appropriate after
-  service-level negotiation. Report conflicting address registrations
-  rather than taking over another profile or modifying Windows drivers.
-- Implement asynchronous bounded SCO_TRANSFER read/write queues, close and
-  unregister on cancellation, removal, suspend and disconnect. Validate
-  actual host transfer format, packet sizes, narrowband CVSD and negotiated
-  eSCO; do not assume eSCO implies wideband. mSBC is separate qualification.
-- Use ordinary WASAPI capture from the selected physical microphone and
-  WASAPI render to the selected speaker/headphones. Resample to the measured
-  negotiated format; no virtual microphone or virtual audio driver is needed
-  if direct duplex SCO audio is available. Add mute, echo cancellation,
-  underrun metrics, explicit session start/stop and no recording by default.
-- Expose an independent local Telephone module before any Six Stars or
-  distributed intelligence integration. No automatic dialing in this stage.
+This builds the unsigned driver, roots-bt-probe.exe, roots-bt-telephone.exe,
+and the portable bounded-PCM queue test, then runs that queue test.
+No installation, signing-policy changes or system-default audio changes
+are performed by the build.
 
-Sources and design references:
-- https://github.com/nefarius/BthPS3 (profile driver, BSD-3-Clause; reference only)
-- https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/installing-a-bluetooth-device
+Output: build/windows-bluetooth-telephone.
+
+## Qualification and manual call
+
+1. Review the experimental driver, run WDK analysis, and obtain a suitably
+   signed driver package for an isolated recoverable Windows test system.
+   Do not weaken production Secure Boot, memory integrity or driver signing.
+   Stage the signed INF using the standard Windows driver tools.
+2. In an elevated shell, run the built roots-bt-probe.exe --provision, then
+   roots-bt-probe.exe --query. These register the private local service
+   and query SCO/eSCO capability masks. This is not an HFP advertisement.
+   If multiple radios exist, provisioning/bridge refuse ambiguity.
+3. Pair the phone using Windows Bluetooth settings. Disconnect Phone Link's
+   calling function for this phone. Do not disable the Bluetooth stack.
+4. Enumerate authenticated devices and audio endpoints:
+
+       launch-bluetooth-telephone.cmd --list-phones
+       launch-bluetooth-telephone.cmd --list-audio
+
+5. Run the worker in an elevated shell, using the actual phone address:
+
+       launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --mode auto
+
+   Default endpoints are the Windows communications microphone and speaker,
+   resolved once per stream. Select explicit IDs with --mic-id "ID" and
+   --speaker-id "ID". Use headphones; no echo cancellation is implemented.
+   --mode sco or --mode esco restricts the packet family.
+   --chunk-ms 5..80 overrides the default and must be a multiple of a
+   known radio transfer unit. The default targets 20 ms with known unit,
+   30 ms when the unit is unknown.
+
+6. Make or answer a test call on the phone with a consenting participant
+   when the worker reports HFP signaling ready. The worker waits at most
+   two minutes for a live call, then tries BRB_SCO_OPEN_CHANNEL. It starts
+   microphone/speaker I/O only after channel negotiation succeeds.
+   Ctrl+C or call termination stops audio, drains pending requests, and
+   closes the channel. No captured words/audio are retained.
+7. Verify both directions with a known audio signal. Negotiated voice
+   settings and nonzero transfer lengths do NOT establish that the host
+   transfer data is usable PCM or correctly timed. Test sample rates,
+   transfer units, packet order, underruns and device-specific behavior.
+   Driver Verifier, radio disconnect, phone disconnect, process kill,
+   standby, unpair, and reinstall tests are mandatory before routine use.
+8. Stop the worker and run roots-bt-probe.exe --disable to disable the
+   private service. Remove only the exact Roots package if desired.
+
+## Remaining work and failure behavior
+
+- A phone-initiated SCO/eSCO request needs per-address SCO_REGISTER_SERVER,
+  a lifetime-safe callback/OPEN_CHANNEL_RESPONSE path and UNREGISTER_SERVER.
+  This is separate from opening a host-initiated audio connection and is
+  not implemented here. If the phone initiates the link first, the worker
+  may fail at OPEN. Do not retry blindly, steal the profile or alter system
+  drivers. Report the displayed stage and status.
+- Host voice settings versus actual controller transport format, data
+  buffering and two-read ordering must be verified. eSCO does not itself
+  imply wideband mSBC. No transparent codec/mSBC implementation.
+- No echo cancellation, long-call clock-drift correction, device-switch
+  recovery, standard HF SDP server, call control or autonomous agent.
+- Explicit stop or process close tears down local audio; a lower driver's
+  cancellation may exceed the requested timeout. A failed/ambiguous open
+  or close requires profile requalification rather than reconnecting
+  automatically. Do not use on critical or emergency calls.
+- Six Stars and Lotus integration are separate subsequent work. Keep this
+  manual phone-audio transport independent from existing Surface/Speech.
+
+References:
+- https://github.com/nefarius/BthPS3 (BSD-3-Clause; reference only)
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/using-the-bluetooth-driver-stack
-- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_sco_get_system_info
-- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_sco_register_server
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/creating-a-sco-client-connection-to-a-remote-device
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/accepting-sco-connections-in-a-bluetooth-profile-driver
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_sco_open_channel
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_sco_transfer
+- https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-connect

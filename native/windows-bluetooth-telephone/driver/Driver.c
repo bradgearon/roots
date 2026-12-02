@@ -66,12 +66,14 @@ static NTSTATUS Submit(WDFDEVICE device, PBRB brb, ULONG bytes, LONG timeoutMs)
 {
     WDF_MEMORY_DESCRIPTOR arg;
     WDF_REQUEST_SEND_OPTIONS options;
+    NTSTATUS status;
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&arg, brb, bytes);
     WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_MS(timeoutMs));
-    return WdfIoTargetSendInternalIoctlOthersSynchronously(
+    status = WdfIoTargetSendInternalIoctlOthersSynchronously(
         WdfDeviceGetIoTarget(device), NULL, IOCTL_INTERNAL_BTH_SUBMIT_BRB,
         &arg, NULL, NULL, &options, NULL);
+    return status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : status;
 }
 static NTSTATUS Result(NTSTATUS status, const BRB_HEADER* h)
 {
