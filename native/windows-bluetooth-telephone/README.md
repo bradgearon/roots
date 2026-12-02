@@ -1,8 +1,9 @@
 # Roots Windows Bluetooth telephone
 
-Status: experimental source; not WDK-built, signed, installed, or hardware
-qualified here. Two incremental implementations: SCO capability probe, and
-a client-initiated narrowband CVSD duplex channel with a local WASAPI bridge.
+Status: experimental source. Earlier driver and HFP signaling builds have
+been exercised by the user; this incoming-audio driver revision has not
+been WDK-built or hardware qualified here. Two incremental implementations: SCO capability probe, and
+a one-shot incoming or outgoing narrowband CVSD duplex channel with a local WASAPI bridge.
 This is not a fully qualified Bluetooth headset or a replacement for Phone
 Link. No AI, Mesh, recording, background microphone or automatic dialing.
 
@@ -16,7 +17,8 @@ GUID is NOT the Bluetooth SIG Hands-Free service UUID. There is no filter or
 replacement of a Microsoft driver.
 
 The administrator-restricted, exclusive device interface accepts only
-fixed-format QUERY, OPEN, CLOSE, READ and WRITE IOCTLs. OPEN requests one
+fixed-format QUERY, OPEN, ARM, POLL, CLOSE, READ and WRITE IOCTLs. ABI 2
+requires the matching driver (INF version 0.2.0.0). OPEN requests one
 authenticated encrypted connection to the explicitly selected Bluetooth
 address, permits SCO/eSCO or an explicit packet family, requests CVSD with
 linear signed PCM16 host voice settings, and queries negotiated channel
@@ -39,9 +41,13 @@ The user makes/answers the call manually. No AT dialing or answering is
 implemented. Phone Link calling should be disconnected for the test.
 The default temporary standard HF SDP advertisement includes the required
 Audio service class. Phone-initiated RFCOMM can be selected explicitly.
-Incoming SCO server registration/OPEN_CHANNEL_RESPONSE is not implemented.
-Some phones initiate SCO themselves or refuse this host-initiated path.
-No claim is made that the Android call-audio chooser will expose Roots.
+The default full bridge registers a selected-peer SCO server before RFCOMM
+negotiation. The nonblocking callback publishes one incoming request to a
+per-file slot; a short user-mode poll invokes the PASSIVE_LEVEL
+OPEN_CHANNEL_RESPONSE operation. After one successful response/qualification,
+the server is unregistered. No audio is captured or rendered until an active
+call is detected. The old outgoing path is available with --sco-outgoing.
+Neither path has been qualified on real hardware by the author of this change.
 
 ## Build (on Windows x64)
 
@@ -106,6 +112,14 @@ still require local qualification.
 
 Output: build/windows-bluetooth-telephone.
 
+ABI 2 changes the driver package. Build with -TestSign, inspect/verify the
+matching signed SYS, CAT and certificate, and stage the updated INF on the
+existing recoverable test installation. Stop the worker first. pnputil
+/add-driver <package> /install updates the matching private Roots device;
+if Windows requests a restart, honor it. Query with the rebuilt probe to
+confirm the installed ABI before opening SCO. Do not delete other drivers
+or change boot/security settings.
+
 ## RFCOMM diagnostics
 
 To iterate on the user-mode implementation without rebuilding or re-signing
@@ -152,7 +166,7 @@ and encryption, rejects every non-selected/unpaired peer, and unregisters
 only its own record when the worker exits. No Windows service or global
 Bluetooth policy is changed. In either mode the worker rejects duplicate
 incoming sessions rather than taking over a live connection. Use
---signal-only first; phone-initiated SCO acceptance is still not implemented.
+--signal-only first; it does not register a kernel SCO server.
 
 The state machine follows the staged setup used by BlueALSA and PipeWire.
 It tries BlueALSA's five-field CMER command, falls back to the four-field
@@ -244,8 +258,12 @@ The EOF itself does not identify the initiating side or the cause.
 
 6. Make or answer a test call on the phone with a consenting participant
    when the worker reports HFP signaling ready. The worker waits at most
-   two minutes for a live call, then tries BRB_SCO_OPEN_CHANNEL. It starts
-   microphone/speaker I/O only after channel negotiation succeeds.
+   two minutes for a live call, accepting a selected phone's incoming
+   SCO/eSCO request in parallel with indicator events. If the call is active
+   but no request arrives, choose this PC in Android's Bluetooth audio menu.
+   It times out after 20 seconds of active call without audio. The outgoing
+   test variant is --sco-outgoing. The microphone/speaker start only after
+   channel negotiation succeeds and an active call is confirmed.
    Ctrl+C or call termination stops audio, drains pending requests, and
    closes the channel. No captured words/audio are retained.
 7. Verify both directions with a known audio signal. Negotiated voice
@@ -259,12 +277,20 @@ The EOF itself does not identify the initiating side or the cause.
 
 ## Remaining work and failure behavior
 
-- A phone-initiated SCO/eSCO request needs per-address SCO_REGISTER_SERVER,
-  a lifetime-safe callback/OPEN_CHANNEL_RESPONSE path and UNREGISTER_SERVER.
-  This is separate from opening a host-initiated audio connection and is
-  not implemented here. If the phone initiates the link first, the worker
-  may fail at OPEN. Do not retry blindly, steal the profile or alter system
-  drivers. Report the displayed stage and status.
+- Incoming SCO now uses BRB_SCO_REGISTER_SERVER, a one-slot selected-peer
+  callback, BRB_SCO_OPEN_CHANNEL_RESPONSE, and BRB_SCO_UNREGISTER_SERVER.
+  No automatic fallback or competing profile takeover. A registration
+  conflict can indicate another Windows HFP component owns this address.
+  Registration failure, incoming response failure, format mismatch, and
+  ambiguous cleanup are distinct diagnostic stages. The lower submission
+  NTSTATUS, BRB status, and Bluetooth status are reported separately.
+  A failed/ambiguous unregister quarantines the device, disables new
+  requests, and retains the callback context until confirmed cleanup;
+  a known server handle can be retried at file cleanup/D0 exit. A timeout
+  with an unknown registration handle requires recovery of the test system
+  (possibly reboot); do not repeatedly open it. Surprise removal and
+  unregistration failure paths require Driver Verifier qualification.
+  This remains a one-shot, recoverable-test-system implementation.
 - Host voice settings versus actual controller transport format, data
   buffering and two-read ordering must be verified. eSCO does not itself
   imply wideband mSBC. No transparent codec/mSBC implementation.

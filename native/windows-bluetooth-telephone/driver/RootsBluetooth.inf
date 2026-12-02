@@ -6,7 +6,7 @@ Class=Bluetooth
 ClassGuid={e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider=%Company%
 CatalogFile=RootsBluetooth.cat
-DriverVer=12/02/2026,0.1.0.0
+DriverVer=12/02/2026,0.2.0.0
 PnpLockdown=1
 
 [Manufacturer]

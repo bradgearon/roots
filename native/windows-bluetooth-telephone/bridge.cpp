@@ -292,39 +292,97 @@ static std::wstring driverPath() {
 }
 class Driver {
     Handle handle_;
-    bool opened_=false;
+    bool needsClose_=false;
+    static const char* stage(ULONG stage) {
+        switch(stage){
+        case ROOTS_SCO_STAGE_QUERY: return "radio capability query";
+        case ROOTS_SCO_STAGE_OUTGOING: return "outgoing SCO OPEN";
+        case ROOTS_SCO_STAGE_CHANNEL_INFO: return "negotiated channel query";
+        case ROOTS_SCO_STAGE_READY: return "audio channel ready";
+        case ROOTS_SCO_STAGE_REGISTER: return "incoming SCO server registration/cleanup";
+        case ROOTS_SCO_STAGE_WAITING: return "waiting for incoming SCO";
+        case ROOTS_SCO_STAGE_INCOMING: return "incoming SCO OPEN_CHANNEL_RESPONSE";
+        default:return "driver preflight";
+        }
+    }
+    void validate(const ROOTS_SCO_CHANNEL_INFO& out,DWORD bytes) {
+        if(bytes!=sizeof(out)||out.Version!=ROOTS_SCO_ABI||out.Size!=sizeof(out))
+            throw std::runtime_error("Driver channel ABI mismatch; install the newly built signed Roots driver.");
+    }
+    static void report(const ROOTS_SCO_CHANNEL_INFO& out) {
+        std::fprintf(stderr,"[SCO] stage=%lu (%s) NTSTATUS=0x%08lX submitted=%lu",
+            out.Stage,stage(out.Stage),static_cast<ULONG>(out.Status),out.LowerStatusValid);
+        if(out.LowerStatusValid)std::fprintf(stderr," submit=0x%08lX BRB=0x%08lX BT=0x%lX",
+            static_cast<ULONG>(out.SubmissionStatus),static_cast<ULONG>(out.BrbStatus),out.BluetoothStatus);
+        std::fprintf(stderr," requested_packets=0x%lX requested_format=0x%lX indications=%lu incoming_type=%lu\n",
+            out.RequestedPackets,out.RequestedFormat,out.Indications,out.IncomingLinkType);
+        if(out.Status==static_cast<LONG>(0xc0000018u))
+            std::fprintf(stderr,"[SCO] conflicting address: Windows reports another SCO server already registered for this phone.\n");
+        if(out.Status==static_cast<LONG>(0xc000009au))
+            std::fprintf(stderr,"[SCO] insufficient resources: radio/stack allocation or profile ownership; not necessarily system RAM.\n");
+        if(out.Stage==ROOTS_SCO_STAGE_READY)
+            std::fprintf(stderr,"[SCO] link=%lu packet=0x%lX format=0x%lX tx=%lu rx=%lu transfer_unit_ms=%lu latency=%lu\n",
+                out.LinkType,out.PacketType,out.ContentFormat,out.TransmitBandwidth,out.ReceiveBandwidth,
+                out.TransferUnitMs,out.MaxLatency);
+        std::fflush(stderr);
+    }
+    ROOTS_SCO_CHANNEL_INFO request(DWORD code,ULONGLONG address,ULONG mode){
+        ROOTS_SCO_OPEN_REQUEST in{address,ROOTS_SCO_ABI,mode};
+        ROOTS_SCO_CHANNEL_INFO out{};
+        needsClose_=true;
+        Io io(handle());
+        io.begin(code,&in,sizeof(in),&out,sizeof(out));
+        validate(out,io.finish());report(out);
+        return out;
+    }
 public:
     Driver():handle_(CreateFileW(driverPath().c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
         OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr)) {
         if(!handle_.valid())throw err("Open exclusive Roots driver (administrator required)",GetLastError());
+        ROOTS_SCO_INFO info{};Io io(handle());
+        io.begin(IOCTL_ROOTS_SCO_QUERY,nullptr,0,&info,sizeof(info));
+        auto bytes=io.finish();
+        if(bytes!=sizeof(info)||info.Version!=ROOTS_SCO_ABI||info.Size!=sizeof(info))
+            throw std::runtime_error("Roots driver ABI mismatch; install version 0.2.0.0 of the signed package.");
+        std::fprintf(stderr,"[SCO] radio: submit=0x%08lX BRB=0x%08lX BT=0x%lX SCO=%lu eSCO=%lu features=0x%lX max_channels=%lu transfer_unit_ms=%lu packet_types=0x%lX formats=0x%lX\n",
+            static_cast<ULONG>(info.SubmissionStatus),static_cast<ULONG>(info.BrbStatus),info.BluetoothStatus,
+            info.SupportsSco,info.SupportsEsco,info.Features,info.MaxChannels,info.TransferUnitMs,info.PacketTypes,info.DataFormats);
+        std::fflush(stderr);
+        if(info.SubmissionStatus<0||info.BrbStatus<0||info.BluetoothStatus||(!info.SupportsSco&&!info.SupportsEsco))
+            throw std::runtime_error("Radio SCO capability query failed or SCO is unsupported.");
     }
     HANDLE handle() const{return handle_.h;}
+    void arm(ULONGLONG address,ULONG mode){
+        auto out=request(IOCTL_ROOTS_SCO_ARM,address,mode);
+        if(out.Status!=0||out.Stage!=ROOTS_SCO_STAGE_WAITING)
+            throw std::runtime_error("SCO server registration failed; no automatic profile takeover or outbound retry.");
+        std::fprintf(stderr,"[SCO] selected-peer incoming server armed before HFP negotiation.\n");
+    }
+    std::optional<ROOTS_SCO_CHANNEL_INFO> poll(){
+        ROOTS_SCO_CHANNEL_INFO out{};Io io(handle());
+        io.begin(IOCTL_ROOTS_SCO_POLL,nullptr,0,&out,sizeof(out));
+        validate(out,io.finish());
+        if(out.Status==0&&out.Stage==ROOTS_SCO_STAGE_WAITING)return {};
+        report(out);
+        if(out.Status!=0||out.Stage!=ROOTS_SCO_STAGE_READY)
+            throw std::runtime_error("Incoming SCO response/qualification failed.");
+        return out;
+    }
     ROOTS_SCO_CHANNEL_INFO open(ULONGLONG address,ULONG mode){
-        ROOTS_SCO_OPEN_REQUEST in{address,ROOTS_SCO_ABI,mode};
-        ROOTS_SCO_CHANNEL_INFO out{};
-        Io io(handle());
-        io.begin(IOCTL_ROOTS_SCO_OPEN,&in,sizeof(in),&out,sizeof(out));
-        auto bytes=io.finish();
-        if(bytes!=sizeof(out)||out.Version!=ROOTS_SCO_ABI||out.Size!=sizeof(out))
-            throw std::runtime_error("Driver channel ABI mismatch.");
-        std::wprintf(L"Open stage=%lu NTSTATUS=0x%08lX BT=0x%lX\n",
-            out.Stage,static_cast<ULONG>(out.Status),out.BluetoothStatus);
-        if(out.Status!=0||out.Stage!=4)throw std::runtime_error("SCO open/negotiation failed.");
-        opened_=true;
-        std::wprintf(L"Link=%lu packet=0x%lX format=0x%lX tx=%lu rx=%lu transfer_unit_ms=%lu latency=%lu\n",
-            out.LinkType,out.PacketType,out.ContentFormat,out.TransmitBandwidth,out.ReceiveBandwidth,
-            out.TransferUnitMs,out.MaxLatency);
+        auto out=request(IOCTL_ROOTS_SCO_OPEN,address,mode);
+        if(out.Status!=0||out.Stage!=ROOTS_SCO_STAGE_READY)
+            throw std::runtime_error("Outgoing SCO open/negotiation failed.");
         return out;
     }
     void close(){
-        if(!opened_)return;
+        if(!needsClose_)return;
         Io io(handle());io.begin(IOCTL_ROOTS_SCO_CLOSE,nullptr,0,nullptr,0);
-        io.finish(false);opened_=false;
+        io.finish(false);needsClose_=false;
     }
-    // If close fails or the process is terminated, driver file cleanup owns
-    // the last-resort channel close. Do not throw from the destructor.
+    // Failed registration/open still requires explicit close and file cleanup.
     ~Driver(){try{close();}catch(const std::exception& e){std::fprintf(stderr,"SCO close: %s\n",e.what());}}
 };
+
 
 // Phone is the HFP Audio Gateway. We are the Hands-Free role. This is a
 // client-initiated RFCOMM service-level connection, not a custom SDP server.
@@ -660,7 +718,7 @@ struct Options {
     ULONGLONG phone=0;
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
-    bool traceHfp=false,signalOnly=false;
+    bool traceHfp=false,signalOnly=false,scoOutgoing=false;
     HfpDirection hfpDirection=HfpDirection::AdvertiseClient;
     roots::hfp::Config hfp;
     std::wstring mic,speaker;
@@ -671,6 +729,7 @@ static Options options(int argc,wchar_t** argv){
         std::wstring_view k=argv[i];
         if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
         if(k==L"--signal-only"){o.signalOnly=true;continue;}
+        if(k==L"--sco-outgoing"){o.scoOutgoing=true;continue;}
         if(k==L"--minimal-hfp"){o.hfp.minimal=true;continue;}
         if(k==L"--negotiate-cvsd"){o.hfp.negotiateCvsd=true;continue;}
         if(k==L"--advertise-hfp"||k==L"--listen-hfp"||k==L"--client-only"){
@@ -815,17 +874,39 @@ static int bridge(const Options& o){
         return 0;
     }
     Driver driver;
+    if(!o.scoOutgoing)driver.arm(o.phone,o.mode);
+    else std::fprintf(stderr,"[SCO] explicit outgoing qualification mode; incoming server not armed.\n");
     std::wprintf(L"Roots driver interface opened. Establishing RFCOMM signaling.\n");
     HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection,o.hfp);
     auto deadline=std::chrono::steady_clock::now()+120s;
-    // Drain unsolicited events instead of sending repeated AT+CIND?
-    while(!stopped()&&!hfp.activeCall()){
-        if(std::chrono::steady_clock::now()>=deadline)throw std::runtime_error("No active call within two minutes.");
-        hfp.pump(250ms);
+    std::optional<ROOTS_SCO_CHANNEL_INFO> incoming;
+    std::optional<std::chrono::steady_clock::time_point> audioDeadline;
+    // Android can initiate SCO while a call is still ringing. Respond to
+    // the registered indication promptly but do not open WASAPI or transfer
+    // any microphone samples until the active-call indicator is true.
+    while(!stopped()){
+        if(!o.scoOutgoing&&!incoming){
+            incoming=driver.poll();
+            if(incoming)std::fprintf(stderr,"[SCO] phone-initiated channel accepted; waiting for active call if needed.\n");
+        }
+        auto now=std::chrono::steady_clock::now();
+        if(hfp.activeCall()){
+            if(o.scoOutgoing||incoming)break;
+            if(!audioDeadline){
+                audioDeadline=now+20s;
+                std::fprintf(stderr,"[SCO] active call; waiting for phone's audio request. Select the desktop in the call's Bluetooth audio chooser.\n");
+            }
+            if(now>=*audioDeadline)
+                throw std::runtime_error("No incoming SCO request within 20 seconds of active call; verify the phone selected this PC and no competing call profile owns SCO.");
+        }else{
+            if(audioDeadline)throw std::runtime_error("Call ended before an incoming audio channel was established.");
+            if(now>=deadline)throw std::runtime_error("No active call within two minutes.");
+        }
+        hfp.pump(50ms);
     }
     if(stopped())return 0;
     hfp.audioPhase();
-    auto channel=driver.open(o.phone,o.mode);
+    auto channel=o.scoOutgoing?driver.open(o.phone,o.mode):*incoming;
     // Apply any events queued while the driver negotiated SCO.
     hfp.pump(100ms);
     if(stopped()||!hfp.activeCall()){
@@ -874,9 +955,10 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--advertise-hfp | --listen-hfp | --client-only]\n"
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--sco-outgoing] [--advertise-hfp | --listen-hfp | --client-only]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
                 L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n"
+                L"Full bridge defaults to phone-initiated SCO; --sco-outgoing uses the old outgoing test path.\n"
                 L"--advertise-hfp (default) publishes HF SDP; --client-only skips advertisement.\n"
                 L"--listen-hfp waits for phone-initiated RFCOMM; signal-only can advertise before manual pairing.\n"
                 L"--mic-gain / --speaker-gain 0..15 set initial local PCM gains (15/8 defaults).\n"
