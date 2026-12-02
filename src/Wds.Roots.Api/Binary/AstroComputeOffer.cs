@@ -34,10 +34,10 @@ public sealed record AstroComputeOffer(string Owner,string Recipient,ReadOnlyMem
         var b=RootsBinaryFrame.Read(frame.Span,Type,RootsBinaryFrame.SignedP256).Core;
         if(b.Length!=CoreSize||!b[..32].SequenceEqual(Convert.FromHexString(owner))||
             !b.Slice(32,32).SequenceEqual(Convert.FromHexString(recipient))||!b.Slice(64,32).SequenceEqual(Convert.FromHexString(challenge))||
-            BinaryPrimitives.ReadUInt32LittleEndian(b[164..])!=0)throw new InvalidDataException("Compute offer scope.");
+            BinaryPrimitives.ReadUInt32LittleEndian(b[164..])!=0||BinaryPrimitives.ReadUInt32LittleEndian(b[160..])>2)throw new InvalidDataException("Compute offer scope.");
         var offer=new AstroComputeOffer(owner,recipient,frame.Slice(20+96,32),BinaryPrimitives.ReadInt64LittleEndian(b[128..]),
             BinaryPrimitives.ReadInt64LittleEndian(b[136..]),BinaryPrimitives.ReadDoubleLittleEndian(b[144..]),
-            BinaryPrimitives.ReadDoubleLittleEndian(b[152..]),checked((int)BinaryPrimitives.ReadUInt32LittleEndian(b[160..])));
+            BinaryPrimitives.ReadDoubleLittleEndian(b[152..]),(int)BinaryPrimitives.ReadUInt32LittleEndian(b[160..]));
         if(!Valid(offer)||offer.ExpiresUnixMs<=now||offer.IssuedUnixMs>now+5000)throw new InvalidDataException("Expired or invalid compute offer.");
         return offer;
     }

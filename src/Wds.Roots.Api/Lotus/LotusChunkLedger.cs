@@ -53,6 +53,14 @@ public sealed class LotusChunkLedger
             return s.Accepted = new(claim.Chunk, claim.Participant, claim.Epoch, digest, nowUnixMs);
         }
     }
+    public bool Abandon(ChunkClaim claim)
+    {
+        lock(gate)
+        {
+            if(claim.Chunk<0||claim.Chunk>=slots.Length||slots[claim.Chunk].Claim!=claim||slots[claim.Chunk].Accepted!=null)return false;
+            slots[claim.Chunk].Claim=null;return true;
+        }
+    }
     public void Cancel() { lock (gate) cancelled = true; }
     public AcceptedChunk[] Snapshot()
     {

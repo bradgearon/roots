@@ -156,7 +156,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=pin).ToList();
             SavePeers(updated);_peers=updated;
-            RemoveAstroGrant(pin);RemovePresence(pin);
+            RemoveAstroGrant(pin);RemovePresence(pin);RemoveComputeGrant(pin);
         }
     }
     void SavePeers(List<MeshInvitation> peers)
@@ -270,7 +270,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                 {
                     if(client.Client.RemoteEndPoint is not IPEndPoint remote||client.Client.LocalEndPoint is not IPEndPoint local||
                         !RouteAllowed(remote.Address,local.Address))return;
-                    using(var work=Deadline(ct))
+                    using(var work=Deadline(ct,S(request,"op")=="lotus.translate.v1"?35_000:15_000))
                     {
                         byte[]? binary=null;
                         string op=S(request,"op");
@@ -281,6 +281,17 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             if(enroll)ready["member_token"]=grant;
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
+                        }
+                        if(first&&op is "lotus.compute.offer.v1" or "lotus.translate.v1")
+                        {
+                            var access=ComputeAccess(member);
+                            if(!persistent||access==null){await WriteAsync(tls,Error("compute_not_granted"),work.Token);return;}
+                            var ready=Message(op);ready["session"]=true;ready["binary_compute_v1"]=true;
+                            if(enroll)ready["member_token"]=grant;
+                            await WriteAsync(tls,ready,work.Token);
+                            if(op=="lotus.compute.offer.v1")await ServeComputeOfferAsync(tls,member,nonce,access.Value.Runtime,access.Value.Epoch,work.Token);
+                            else await ServeComputeAsync(tls,member,nonce,memberCertificate,access.Value.Runtime,access.Value.Epoch,work.Token);
+                            return;
                         }
                         var response=op=="lotus.astro.status"?RespondAstro(request,member,out binary):
                             op=="inventory"&&B(request,"binary_inventory_v1")?RespondBinaryInventory(request,out binary):Respond(request);
@@ -295,7 +306,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                     request=await ReadAsync(tls,idle.Token);
                 }
             }
-            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException or InvalidDataException or System.Security.Cryptography.CryptographicException)
+            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException or InvalidDataException or System.Security.Cryptography.CryptographicException or HttpRequestException or OverflowException)
             { /* Never log peer content or tokens. The next request can reconnect. */ }
         }
     }
@@ -556,6 +567,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         if(_receiveJob!=null)await _receiveJob;
         await _receive.WaitAsync();
         await astroProbe.WaitAsync();
+        await batchGate.WaitAsync();batchGate.Dispose();
         _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();astroProbe.Dispose();
     }
 }

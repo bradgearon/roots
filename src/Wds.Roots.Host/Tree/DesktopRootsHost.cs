@@ -48,7 +48,8 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
             return null;
         }
     }
-    internal void AttachAstro(AstroLocalMonitor monitor)=>_mesh?.AttachAstro(monitor);
+    internal void AttachAstro(AstroLocalMonitor monitor,AstroComputeRuntime runtime)
+    { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime); }
     DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
     record AstroGrantRequest(string Pin,bool Enabled);
@@ -226,6 +227,10 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         group.MapPost("/mesh/public-block",(PublicBlockRequest request)=>{
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
         });
+        group.MapGet("/mesh/compute",()=>Results.Json(host!.Mesh().ComputeStatus()));
+        group.MapPost("/mesh/compute/policy",(Wds.Roots.Api.Lotus.AstroSharePolicy policy)=>{host!.Mesh().SetComputePolicy(policy);return Results.Json(new{ok=true});});
+        group.MapPost("/mesh/compute/grant",(AstroGrantRequest request)=>{host!.Mesh().SetComputeGrant(request.Pin,request.Enabled);return Results.Json(new{ok=true});});
+        group.MapPost("/mesh/lotus/translate",async (LotusBatchRequest request,HttpContext context)=>Results.Json(await host!.Mesh().TranslateBatchAsync(request,context.RequestAborted)));
         group.MapGet("/mesh/presence",()=>Results.Json(new {ok=true,items=host!.Mesh().PresencePeers()}));
         group.MapGet("/mesh/public-footprints",()=>Results.Json(new {ok=true,items=host!.Mesh().PublicFootprints()}));
         group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));

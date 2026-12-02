@@ -24,6 +24,7 @@ public sealed class AstroRemoteBudget
     readonly object gate=new();
     AstroSharePolicy policy=new();
     int active;
+    public AstroSharePolicy Policy {get{lock(gate)return policy;}}
     public void SetPolicy(AstroSharePolicy value){value.Validate();lock(gate)policy=value;}
     string Reason(AstroResourceObservation s,long now,bool continuation)
     {

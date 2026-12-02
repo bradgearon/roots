@@ -82,6 +82,8 @@
     "1026": "Lotus chunk",
     "1027": "Astro signed lease for Lotus work",
     "1028": "Lotus signed accepted contribution receipt",
+    "1029": "Lotus translation input",
+    "1030": "Lotus translation output",
     "1281": "Surface text observation retention record"
   },
   "reservedRanges": {
@@ -93,5 +95,10 @@
   },
   "capabilities": {
     "1": "language.translate"
+  },
+  "extensions": {
+    "0x0401": {
+      "1": "Translation dispatch chunk u32 and attempt fence u64; required in lotus.translate.v1 profile"
+    }
   }
 }

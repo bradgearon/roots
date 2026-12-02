@@ -89,7 +89,8 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         int operationBudget=Math.Clamp(_astroProfile.BackendSlots??16,4,16);
         var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,operationBudget,_astro.Index);
         var standard=translationLotus.Standard;
-        _roots?.AttachAstro(_astro);
+        var computeRuntime=new AstroComputeRuntime(translationLotus,_astro,_stopping.Token);
+        _roots?.AttachAstro(_astro,computeRuntime);
         app.MapGet("/api/lotus/v1/local", (HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -98,7 +99,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
                 return Results.Unauthorized();
             return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
-                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = false });
+                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = computeRuntime.Capacity().Policy.Enabled });
         });
         SurfaceRoutes.Map(app,secret,translationLotus,translationLotus,FastTextLanguageDetectionService.Shared);
 

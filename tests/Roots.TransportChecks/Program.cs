@@ -228,6 +228,7 @@ finally
 }
 
 await PrivateMeshChecks.RunAsync();
+await DistributedLotusChecks.RunAsync();
 
 sealed class ControlledProvider:ITranslationService
 {

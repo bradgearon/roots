@@ -50,13 +50,87 @@
           const fmt=n=>Number.isFinite(n)?n.toFixed(1):"unknown";
           report.textContent="Peer-reported (signed) · "+r.model+" · slots "+(r.backendSlots??"unknown")+
             " · prefill "+fmt(r.performance?.promptTokensPerSecond)+" tok/s · decode "+fmt(r.performance?.outputTokensPerSecond)+
-            " tok/s · exchange "+peer.exchangeMs+" ms · expires "+new Date(r.expiresUnixMs).toLocaleTimeString()+" · compute disabled";
+            " tok/s · exchange "+peer.exchangeMs+" ms · expires "+new Date(r.expiresUnixMs).toLocaleTimeString()+" · status only";
         }else report.textContent="No fresh peer report.";
         row.append(report);peers.append(row);
       }
       if(!peers.children.length)peers.textContent="No private Axons bound.";
     }catch{peers.textContent="Private Mesh unavailable.";}
   }
+  const byId=id=>document.getElementById(id);
+  let computeToken, computePolicy, computeAbort;
+  async function computeRequest(path,body,signal){
+    const response=await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/"+path,{
+      method:body===undefined?"GET":"POST",headers:{"X-SixStars-Token":computeToken,"Content-Type":"application/json"},
+      cache:"no-store",credentials:"omit",redirect:"error",
+      body:body===undefined?undefined:JSON.stringify(body),signal:signal||AbortSignal.timeout(5000)
+    });
+    if(!response.ok)throw new Error("Request unavailable ("+response.status+")");
+    return await response.json();
+  }
+  async function showCompute(token){
+    computeToken=token;
+    try{
+      const state=await computeRequest("compute"), presence=await computeRequest("presence");
+      const capacity=state.capacity;
+      computePolicy=capacity?.policy;
+      byId("computeEnabled").checked=computePolicy?.enabled===true;
+      byId("computeHeadless").checked=computePolicy?.allowHeadless===true;
+      byId("computePolicySave").disabled=!computePolicy;
+      byId("computeStatus").textContent=(state.available?"Verified translation profile":"No verified remote profile")+
+        " · "+(capacity?.reason||"capacity available")+" · incoming "+(capacity?.active??0)+" · accepted receipt cache "+state.retainedReceipts;
+      const list=byId("computePeers");
+      const selected=new Set(Array.from(list.querySelectorAll("input[data-recipient]:checked")).map(x=>x.dataset.recipient));
+      list.replaceChildren();
+      for(const peer of state.peers||[]){
+        if(!/^[a-f0-9]{64}$/.test(peer.pin))continue;
+        const row=document.createElement("div");row.className="screen-card";
+        const p=(presence.items||[]).find(x=>x.pin===peer.pin);
+        const title=document.createElement("div");
+        title.textContent=peer.pin.slice(0,12)+" · "+(p?.fresh&&p.listening?"fresh signed presence":"presence unknown or expired");
+        const allow=document.createElement("input");allow.type="checkbox";allow.checked=peer.grant;
+        const label=document.createElement("label");label.append(allow," Let this Axon request compute");
+        allow.addEventListener("change",async()=>{
+          allow.disabled=true;
+          try{await computeRequest("compute/grant",{pin:peer.pin,enabled:allow.checked});}
+          catch{allow.checked=!allow.checked;byId("computeStatus").textContent="Unable to change compute grant.";}
+          finally{allow.disabled=false;}
+        });
+        const recipient=document.createElement("input");recipient.type="checkbox";recipient.dataset.recipient=peer.pin;recipient.checked=selected.has(peer.pin);
+        const send=document.createElement("label");send.append(recipient," Allow this explicit batch to send text to this Axon");
+        row.append(title,label,document.createElement("br"),send);list.append(row);
+      }
+    }catch{byId("computeStatus").textContent="Private compute controls unavailable.";}
+  }
+  byId("computePolicySave")?.addEventListener("click",async()=>{
+    if(!computePolicy)return;
+    const save=byId("computePolicySave");save.disabled=true;
+    try{
+      await computeRequest("compute/policy",{...computePolicy,enabled:byId("computeEnabled").checked,allowHeadless:byId("computeHeadless").checked});
+      await showCompute(computeToken);
+    }catch{byId("computeStatus").textContent="Unable to apply policy.";save.disabled=false;}
+  });
+  byId("computeRun")?.addEventListener("click",async()=>{
+    if(computeAbort||!computeToken)return;
+    const texts=byId("computeInput").value.split(/\\r?\\n/).filter(x=>x.trim());
+    const peers=Array.from(byId("computePeers").querySelectorAll("input[data-recipient]:checked")).map(x=>x.dataset.recipient);
+    const ms=Number(byId("computeDeadline").value)*1000;
+    if(!texts.length||texts.length>32||!Number.isInteger(ms)||ms<1000||ms>60000){
+      byId("computeResult").textContent="Enter 1–32 nonempty texts and a 1–60 second deadline.";return;
+    }
+    const controller=new AbortController();computeAbort=controller;
+    byId("computeRun").disabled=true;byId("computeCancel").disabled=false;
+    byId("computeResult").textContent="Executing explicit batch…";
+    try{
+      const result=await computeRequest("lotus/translate",{texts,peers,sourceLang:byId("computeSource").value.trim().toLowerCase(),
+        targetLang:byId("computeTarget").value.trim().toLowerCase(),maxTokens:128,deadlineMs:ms,
+        localFallback:byId("computeFallback").checked},AbortSignal.any([controller.signal,AbortSignal.timeout(ms+5000)]));
+      byId("computeResult").textContent=result.remoteAccepted+" remote / "+result.localAccepted+" local accepted\\n"+
+        result.items.map(i=>(i.index+1)+". "+(i.translation??i.error)+" ["+(i.provider==="local"?"local":i.provider?.slice(0,12)??"none")+", attempt "+i.attempt+"]").join("\\n");
+    }catch(e){byId("computeResult").textContent=controller.signal.aborted?"Cancelled.":"Batch unavailable or deadline reached.";}
+    finally{computeAbort=null;byId("computeRun").disabled=false;byId("computeCancel").disabled=true;}
+  });
+  byId("computeCancel")?.addEventListener("click",()=>computeAbort?.abort());
   async function refresh() {
     if (location.href.split(/[?#]/)[0] !== chrome.runtime.getURL("tree.html")) return;
     button.disabled = true;
@@ -106,7 +180,7 @@
         if(astro.operationCapacity){
           const slots=astro.operationCapacity;
           line("Shared operation capacity",slots.active+" / "+slots.capacity+"; "+slots.reservedRealtime+" reserved for live translation");
-          line("Live / ordinary active",slots.realtimeActive+" / "+slots.standardActive);
+          line("Live / ordinary / remote active",slots.realtimeActive+" / "+slots.standardActive+" / "+(slots.remoteActive??0));
         }
         line("Prefill / decode",fmt(perf.promptTokensPerSecond)+" / "+fmt(perf.outputTokensPerSecond)+" tok/s");
         line("Timing sample weight",perf.samples+" (bounded rolling aggregate)");
@@ -120,8 +194,10 @@
           if(!hw.gpus?.length)line("GPU memory / utilization","unknown");
         }else line("Hardware sample","unavailable or stale");
       }
-      line("Remote compute / public listings", "Not enabled");
+      line("Private remote serving policy",data.remoteEnabled?"Enabled (individual grants and resource admission required)":"Off");
+      line("Public remote compute","Not enabled");
       await showPeers(token);
+      await showCompute(token);
       try {
         const directory=await fetch("http://127.0.0.1:8224/api/tree/v1/mesh/public-footprints",{
           headers:{"X-SixStars-Token":token},cache:"no-store",credentials:"omit",redirect:"error",signal:AbortSignal.timeout(5000)
