@@ -38,6 +38,11 @@
     <OutDir>$(MSBuildProjectDirectory)\..\..\..\build\windows-bluetooth-telephone\driver\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
   </PropertyGroup>
+  <ItemDefinitionGroup>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Driver.c" />
     <ClInclude Include="..\protocol.h" />

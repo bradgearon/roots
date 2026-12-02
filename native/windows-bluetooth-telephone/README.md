@@ -43,7 +43,11 @@ No claim is made that the Android call-audio chooser will expose Roots.
 Use Visual Studio 2022 with Desktop development with C++. A full machine-wide
 WDK install is not needed for the NuGet path. The scripts locate VS2022 via
 vswhere and initialize its x64 build environment. The official VS WDK
-integration component must be installed to provide the driver toolset.
+integration component and the selected MSVC version's x64 Spectre-mitigated
+libraries must be installed to provide the driver toolset. Mitigation is
+not disabled. For VS2022 17.14 / MSVC 14.44 the bootstrap installs
+Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64.Spectre if missing.
+Other MSVC versions require their corresponding library component.
 
     setup-bluetooth-wdk.cmd
     build-bluetooth-telephone.cmd
@@ -78,7 +82,18 @@ Optional: -VsInstallPath "C:\...\2022\..." selects a VS instance. If you
 already have a compatible installed WDK, use
 build-bluetooth-telephone.cmd -InstalledWdk. No silent fallback.
 
-The build produces the unsigned driver, roots-bt-probe.exe,
+For an explicitly test-signed development build on a recoverable test system:
+
+    build-bluetooth-telephone.cmd -InstallVsComponent -TestSign
+
+This asks the official WDK MSBuild signing targets to create/use a local
+test certificate and sign using SHA-256. It does not set BCD test mode or
+install the driver. Verify the resulting INF, catalog, embedded SYS
+signature and test certificate before staging. The WDK may create/import a
+local signing certificate during this explicitly requested build.
+No private key or certificate is committed.
+
+The ordinary build produces an unsigned driver, roots-bt-probe.exe,
 roots-bt-telephone.exe, and runs the bounded-PCM queue test. A driver
 MSBuild binary log is saved as driver-build.binlog. No driver installation
 or machine signing-policy changes. NuGet bootstrap and the Windows build
@@ -90,6 +105,15 @@ Output: build/windows-bluetooth-telephone.
 
 1. Review the experimental driver, run WDK analysis, and obtain a suitably
    signed driver package for an isolated recoverable Windows test system.
+   For development test signing, enable TESTSIGNING with an elevated
+   bcdedit /set testsigning on, reboot, and verify the setting. Test mode
+   relaxes kernel signing policy; if Secure Boot blocks this setting, use a
+   separate test installation. Keep Memory Integrity enabled and use a signed
+   binary. Trust only the public certificate for the actual local test build
+   in LocalMachine Root and TrustedPublisher, then stage the matching INF.
+   See https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing
+   Remove the Roots package and test certificate and restore testsigning off
+   (reboot) when testing is finished.
    Do not weaken production Secure Boot, memory integrity or driver signing.
    Stage the signed INF using the standard Windows driver tools.
 2. In an elevated shell, run the built roots-bt-probe.exe --provision, then

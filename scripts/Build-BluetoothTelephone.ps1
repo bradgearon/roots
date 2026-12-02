@@ -5,7 +5,8 @@ param(
     [switch]$Build,
     [switch]$InstallVsComponent,
     [string]$VsInstallPath,
-    [switch]$InstalledWdk
+    [switch]$InstalledWdk,
+    [switch]$TestSign
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,39 @@ function Test-WdkIntegration {
     return ((Test-Path -LiteralPath (Join-Path $toolset 'Toolset.props') -PathType Leaf) -and
             (Test-Path -LiteralPath (Join-Path $toolset 'Toolset.targets') -PathType Leaf))
 }
+function Get-SelectedVcTools {
+    param([string]$Path)
+    if ($env:VSINSTALLDIR -and $env:VSCMD_ARG_TGT_ARCH -eq 'x64' -and
+        $env:VSINSTALLDIR.TrimEnd('\') -ieq $Path.TrimEnd('\') -and $env:VCToolsInstallDir) {
+        $directory = $env:VCToolsInstallDir.TrimEnd('\')
+        $toolVersion = Split-Path -Leaf $directory
+    } else {
+        $versionFile = Join-Path $Path 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
+        if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+            throw "Cannot find default MSVC toolset version: $versionFile"
+        }
+        $toolVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+        $directory = Join-Path $Path "VC\Tools\MSVC\$toolVersion"
+    }
+    if ($toolVersion -notmatch '^\d+\.\d+\.\d+$' -or
+        -not (Test-Path -LiteralPath (Join-Path $directory 'lib\x64\libcmt.lib') -PathType Leaf)) {
+        throw "Selected x64 MSVC toolset is missing or incomplete: $directory"
+    }
+    return [PSCustomObject]@{ Version=$toolVersion; Directory=$directory }
+}
+function Test-SpectreLibraries {
+    param([string]$ToolsPath)
+    return (Test-Path -LiteralPath (Join-Path $ToolsPath 'lib\spectre\x64\libcmt.lib') -PathType Leaf)
+}
+function Get-SpectreComponent {
+    param([string]$ToolsVersion)
+    # Official VS2022 17.14 component ID; do not upgrade the compiler.
+    if ($ToolsVersion -match '^14\.44\.') {
+        return 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64.Spectre'
+    }
+    throw "MSVC $ToolsVersion needs its matching x64/x86 Spectre libraries. Add that version under Visual Studio Installer > Individual components, then rerun. Automatic installation currently covers v143 14.44."
+}
+
 function Assert-MicrosoftExecutable {
     param([string]$Path)
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -151,39 +185,55 @@ try {
     $vs = Get-VsInstallation
     $vsPath = $vs.installationPath
     Write-Host "Visual Studio: $vsPath ($($vs.installationVersion))"
-    if (-not (Test-WdkIntegration $vsPath)) {
-        if ($InstallVsComponent) {
-            $setup = Join-Path $installer 'setup.exe'
-            if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Visual Studio Installer setup.exe missing.' }
+    if ($env:VSINSTALLDIR -and $env:VSINSTALLDIR.TrimEnd('\') -ine $vsPath.TrimEnd('\')) {
+        throw 'Open a regular command prompt before switching Visual Studio instances.'
+    }
+    $vcTools = Get-SelectedVcTools $vsPath
+    Write-Host "MSVC x64: $($vcTools.Version) ($($vcTools.Directory))"
+    $missingWdk = -not (Test-WdkIntegration $vsPath)
+    $missingSpectre = -not (Test-SpectreLibraries $vcTools.Directory)
+    if ($missingWdk -or $missingSpectre) {
+        $components = @()
+        if ($missingWdk) {
             $component = if ($vs.productId -eq 'Microsoft.VisualStudio.Product.BuildTools') {
                 'Component.Microsoft.Windows.DriverKit.BuildTools'
             } else { 'Component.Microsoft.Windows.DriverKit' }
-            Write-Host "Adding Visual Studio WDK integration component $component. Close Visual Studio if requested."
-            # Explicit opt-in; no forced application close or restart.
-            $arguments = 'modify --installPath "' + $vsPath + '" --add ' + $component + ' --passive --norestart'
-            $process = Start-Process -FilePath $setup -ArgumentList $arguments -Verb RunAs -Wait -PassThru
-            if ($process.ExitCode -eq 3010 -or $process.ExitCode -eq 1641) {
-                throw 'Visual Studio Installer requires a restart. Restart and rerun the build.'
-            }
-            if ($process.ExitCode -ne 0) { throw "Visual Studio Installer failed (exit $($process.ExitCode))." }
-            # setup.exe can return 0 even when a requested component ID is absent.
-            # Check the actual toolset before treating installation as successful.
-            if (-not (Test-WdkIntegration $vsPath)) {
-                throw "Visual Studio Installer returned 0, but $component did not produce the x64 WindowsKernelModeDriver10.0 toolset under $vsPath. Check Windows Driver Kit under Individual components for this VS instance."
-            }
+            $components += $component
         }
-        if (-not (Test-WdkIntegration $vsPath)) {
-            $message = 'WDK VS integration missing. Run setup-bluetooth-wdk.cmd -InstallVsComponent, or add Windows Driver Kit in Visual Studio Installer. NuGet packages alone do not register WindowsKernelModeDriver10.0.'
+        if ($missingSpectre) { $components += (Get-SpectreComponent $vcTools.Version) }
+        $componentList = $components -join ', '
+        if (-not $InstallVsComponent) {
+            $message = "Missing Visual Studio prerequisites: $componentList. Close Visual Studio and run build-bluetooth-telephone.cmd -InstallVsComponent."
             if ($Build) { throw $message }
             Write-Warning $message
             exit 0
         }
+        $setup = Join-Path $installer 'setup.exe'
+        if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Visual Studio Installer setup.exe missing.' }
+        Write-Host "Adding Visual Studio components: $componentList"
+        Write-Host 'Save work and close Visual Studio if requested. Spectre mitigation remains enabled.'
+        # Explicit opt-in; no forced application close or restart.
+        $arguments = 'modify --installPath "' + $vsPath + '"'
+        foreach ($component in $components) { $arguments += ' --add ' + $component }
+        $arguments += ' --passive --norestart'
+        $process = Start-Process -FilePath $setup -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+        if ($process.ExitCode -eq 3010 -or $process.ExitCode -eq 1641) {
+            throw 'Visual Studio Installer requires a restart. Restart and rerun the build.'
+        }
+        if ($process.ExitCode -eq 8006) {
+            throw 'Visual Studio Installer blocked by running VS processes (8006). Save work, close all Visual Studio instances and builds, then rerun.'
+        }
+        if ($process.ExitCode -ne 0) { throw "Visual Studio Installer failed (exit $($process.ExitCode))." }
+        $vcTools = Get-SelectedVcTools $vsPath
+        if (-not (Test-WdkIntegration $vsPath)) {
+            throw "Visual Studio Installer returned 0, but the x64 WindowsKernelModeDriver10.0 toolset is still missing under $vsPath."
+        }
+        if (-not (Test-SpectreLibraries $vcTools.Directory)) {
+            throw "Visual Studio Installer returned 0, but matching Spectre libraries are still missing under $($vcTools.Directory)\lib\spectre\x64."
+        }
     }
     if (-not $Build) { Write-Host 'WDK bootstrap ready. Run build-bluetooth-telephone.cmd.'; exit 0 }
 
-    if ($env:VSINSTALLDIR -and $env:VSINSTALLDIR.TrimEnd('\') -ine $vsPath.TrimEnd('\')) {
-        throw 'Open a regular command prompt before switching Visual Studio instances.'
-    }
     if (-not ($env:VSINSTALLDIR -and $env:VSCMD_ARG_TGT_ARCH -eq 'x64')) {
         $devshell = Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
         if (-not (Test-Path -LiteralPath $devshell -PathType Leaf)) { throw 'Visual Studio Developer Shell not found.' }
@@ -195,10 +245,24 @@ try {
     $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
     if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Expected x64 Visual Studio developer environment.' }
 
+    $vcTools = Get-SelectedVcTools $vsPath
+    if (-not (Test-SpectreLibraries $vcTools.Directory)) {
+        throw "Active compiler $($vcTools.Version) lacks Spectre libraries. Use its matching Visual Studio component."
+    }
+
     # Keep official WDK driver properties and validation, not an ad hoc kernel link.
     $useNuGet = if ($InstalledWdk) { 'false' } else { 'true' }
     $msargs = @((Join-Path $driver 'RootsBluetooth.vcxproj'),'/m','/p:Configuration=Release','/p:Platform=x64',"/p:RootsUseNuGetWdk=$useNuGet",'/nologo',"/bl:$out\driver-build.binlog")
     if (-not $InstalledWdk) { $msargs += "/p:WindowsTargetPlatformVersion=$sdkVersion" }
+    $msargs += "/p:VCToolsVersion=$($vcTools.Version)"
+    if ($TestSign) {
+        Write-Host 'Explicit test-sign build: WDK may create a local test certificate. No BCD or driver installation changes.'
+        $msargs += '/p:SignMode=TestSign'
+        # Rebuild so a previously unsigned driver is not reused.
+        $msargs += '/t:Rebuild'
+    } else {
+        $msargs += '/p:SignMode=Off'
+    }
     Run-Native $msbuild $msargs
 
     if (-not $InstalledWdk) { Initialize-SdkEnvironment }
@@ -207,7 +271,10 @@ try {
     Run-Native $cl ($flags + @("/Fo$out\bridge.obj","/Fe$out\roots-bt-telephone.exe",(Join-Path $module 'bridge.cpp'),'/link','Bthprops.lib','Setupapi.lib','Ws2_32.lib','Ole32.lib','Propsys.lib','Uuid.lib'))
     Run-Native $cl ($flags + @("/Fo$out\pcm_queue_test.obj","/Fe$out\pcm_queue_test.exe",(Join-Path $module 'tests\pcm_queue_test.cpp')))
     Run-Native (Join-Path $out 'pcm_queue_test.exe') @()
-    Write-Host 'Built experimental driver and telephone worker. No driver installation or signing-policy change.'
+    if ($TestSign) {
+        Write-Host 'WDK test-sign build completed. Inspect the generated SYS, CAT, INF and test certificate before installing on a test machine.'
+    }
+    Write-Host 'Built experimental driver and telephone worker. No driver installation or boot-policy change.'
     exit 0
 } catch {
     Write-Host "Bluetooth telephone build: $($_.Exception.Message)" -ForegroundColor Red
