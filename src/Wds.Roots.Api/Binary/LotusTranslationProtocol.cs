@@ -96,7 +96,7 @@ public static class LotusTranslationProtocol
         if(a==b)throw new ArgumentException("Self work dictionary.");
         string[] pins=[a,b];Array.Sort(pins,StringComparer.Ordinal);
         byte[] first=Convert.FromHexString(pins[0]),second=Convert.FromHexString(pins[1]);
-        var digest=Domain("roots.mesh.work.dictionary.v1",[...first,...second]);
+        var digest=Domain("roots.mesh.work.dictionary.v1",[..first,..second]);
         return MeshReferenceTable.Open(MeshReferenceTable.Encode(new Guid(digest.AsSpan(0,16),true),1,
             [new(MeshIdentitySchemes.TlsCertificateSha256,first),new(MeshIdentitySchemes.TlsCertificateSha256,second)]));
     }
