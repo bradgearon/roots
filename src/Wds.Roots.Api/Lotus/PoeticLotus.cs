@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Api.Lotus;
 
-public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false)
+public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false,int PagingSchema=0)
 {
     public static string DirectoryPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","Lotuses","Poetic");
@@ -29,11 +29,15 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
             throw new InvalidOperationException("Choose the local Poetic Lotus engine and GGUF in the desktop UI first.");
         var value=JsonSerializer.Deserialize<PoeticProvider>(File.ReadAllText(SettingsPath),Json)
             ??throw new InvalidDataException("Poetic provider settings.");
+        // v3 forced CPU when page mode was enabled. Upgrade that old
+        // setting to CUDA; a newly saved explicit CPU choice stays intact.
+        if(value.PagingSchema==0&&value.PagedValues&&value.GpuLayers==0)
+            value=value with{GpuLayers=99,QuestPages=value.QuestPages==0?16:value.QuestPages};
         value.Validate();return value;
     }
     // Only the local desktop UI writes model/executable paths. No Mesh or
     // browser operation can specify an executable, path or process arguments.
-    public void Save(){Validate();EnsurePrivate(DirectoryPath);Atomic(SettingsPath,this);}
+    public void Save(){Validate();EnsurePrivate(DirectoryPath);Atomic(SettingsPath,this with{PagingSchema=1});}
     public static void Atomic<T>(string path,T value)
     {
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
