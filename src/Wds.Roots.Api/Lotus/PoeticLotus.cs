@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Api.Lotus;
 
-public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=0)
+public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=0,bool PagedValues=false)
 {
     public static string DirectoryPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roots","Lotuses","Poetic");
@@ -15,7 +15,7 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
             !Path.IsPathFullyQualified(EnginePath)||!Path.IsPathFullyQualified(ModelPath)||
             !string.Equals(Path.GetFileName(EnginePath),OperatingSystem.IsWindows()?"llama-server.exe":"llama-server",StringComparison.OrdinalIgnoreCase)||
             !string.Equals(Path.GetExtension(ModelPath),".gguf",StringComparison.OrdinalIgnoreCase)||
-            GpuLayers is not (0 or 99)||(QuestPages!=0&&(QuestPages is <2 or >256))||!File.Exists(EnginePath)||!File.Exists(ModelPath))
+            GpuLayers is not (0 or 99)||(QuestPages!=0&&(QuestPages is <2 or >256))||(PagedValues&&GpuLayers!=0)||!File.Exists(EnginePath)||!File.Exists(ModelPath))
             throw new ArgumentException("Select a trusted local llama-server and GGUF, and CPU or GPU execution.");
     }
     public static void EnsurePrivate(string directory)
@@ -59,10 +59,10 @@ public sealed record PoeticRunRequest(Guid Run,string Title,string Notes,string 
 }
 public sealed record PoeticMetrics(int CachedTokens,int PromptTokens,int GeneratedTokens,double PromptMs,double GenerationMs,long QuestEvents=0,int QuestSelectedPages=0,int QuestEligiblePages=0);
 public sealed record PoeticContextReport(bool Scored,int Active,int Folded,int ActiveCharacters,PoeticImportance[] Importance);
-public sealed record PoeticEvent(string Stage,string Message,PoeticTransfer? Transfer=null,PoeticMetrics? Metrics=null,string? Text=null,PoeticContextReport? Context=null);
+public sealed record PoeticEvent(string Stage,string Message,PoeticTransfer? Transfer=null,PoeticMetrics? Metrics=null,string? Text=null,PoeticContextReport? Context=null,PoeticPageStats? PageStats=null);
 public sealed record PoeticResult(Guid Run,string Title,string Peer,string Profile,string Stage,string FirstHalf,string SecondHalf,
     PoeticTransfer? Initial,PoeticTransfer? Delta,PoeticMetrics? LocalMetrics,PoeticMetrics? RemoteMetrics,
-    string Reason,DateTimeOffset Updated);
+    string Reason,DateTimeOffset Updated,PoeticPageStats? InitialPages=null,PoeticPageStats? FinalPages=null);
 
 // Separate from captured Tree/public knowledge. Durable local owner journal;
 // no automatic publishing and no state files in the retained record.
@@ -92,6 +92,8 @@ public sealed class PoeticJournal
         // metadata/visible work second. If interrupted, checkpoint remains.
         Result=Result with{
             Stage=e.Stage,Updated=DateTimeOffset.UtcNow,
+            InitialPages=e.PageStats?.Revision==1?e.PageStats:Result.InitialPages,
+            FinalPages=e.PageStats?.Revision==2?e.PageStats:Result.FinalPages,
             Initial=e.Transfer?.Revision==1?e.Transfer:Result.Initial,
             Delta=e.Transfer?.Revision==2?e.Transfer:Result.Delta,
             FirstHalf=e.Stage=="OpeningWritten"?e.Text??"":Result.FirstHalf,
