@@ -12,7 +12,7 @@ if(!(Test-Path $Source)){
 }
 & (Join-Path $PSScriptRoot 'Apply-PoeticQuest.ps1') -Source $Source
 $cuda=if($Cpu){'OFF'}else{'ON'}
-cmake -S $Source -B $Build -DBUILD_SHARED_LIBS=ON "-DGGML_CUDA=$cuda" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
+cmake -S $Source -B $Build -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 "-DGGML_CUDA=$cuda" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
