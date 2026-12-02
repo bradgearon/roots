@@ -41,7 +41,26 @@ internal static class PoeticValuePageChecks
             Reject(()=>PoeticValuePages.Validate(m with{Pages=m.Pages[..^1]},core.Manifest),"missing page");
             Reject(()=>PoeticValuePages.Validate(m with{CoreDigest=new string('a',64)},core.Manifest),"wrong core");
             Check(m.Pages[0].Hash==m.Pages[3].Hash,"Lily recognizes identical content independently of address");
-            Console.WriteLine("Native value page inventory and wire checks passed.");
+            string root=Path.Combine(temp,"retained");
+            string profile=new string('a',64),peer=new string('b',64);
+            var store=new PoeticPageRetention(root,profile,peer,256);
+            Check(await store.TryReadAsync(p,default)==null,"fresh retained cache");
+            await store.StoreAsync(p,first,default);
+            var next=new PoeticPageRetention(root,profile,peer,256);
+            Check((await next.TryReadAsync(p,default))!.SequenceEqual(first),"same authorized peer/profile reuse");
+            Check(await new PoeticPageRetention(root,profile,new string('c',64),256).TryReadAsync(p,default)==null,"other peer isolation");
+            Check(await new PoeticPageRetention(root,new string('d',64),peer,256).TryReadAsync(p,default)==null,"other profile isolation");
+            string cached=Directory.GetFiles(Path.Combine(root,profile,peer),"*.page").Single();
+            File.SetLastWriteTimeUtc(cached,DateTime.UtcNow-TimeSpan.FromHours(25));
+            Check(await new PoeticPageRetention(root,profile,peer,256).TryReadAsync(p,default)==null,"expired page not reused");
+            await new PoeticPageRetention(root,profile,peer,256).StoreAsync(p,first,default);
+            var bad=first.ToArray();bad[0]^=1;
+            await File.WriteAllBytesAsync(cached,bad);
+            Check(await new PoeticPageRetention(root,profile,peer,256).TryReadAsync(p,default)==null,"corrupt retained page rejected");
+            var bounded=new PoeticPageRetention(root,profile,peer,32);
+            await bounded.StoreAsync(p,first,default);
+            Check(await bounded.TryReadAsync(p,default)==null,"retained byte bound");
+            Console.WriteLine("Native page inventory, wire and authorized retention checks passed.");
         }finally{Directory.Delete(temp,true);}
     }
 }
