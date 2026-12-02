@@ -106,3 +106,22 @@ Console.WriteLine("Binary archive, manifest and checkpoint checks passed.");
 var footprintFixture=Convert.FromHexString("5242494e010006010100010013010000d30000000200020040420f0000000000e0fd1c000000000011086649cd3e5d1892200a4200b165bbea5c9f9b47ca83792d4f9a1ef0dc89215b000000111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222223059301306072a8648ce3d020106082a8648ce3d030107034200048e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a373eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b448a3ac70983d4751f8d89fe277dd48e51c2c68b89a8bd4856c7d80e8f846b34960fdf7035c4d9a9bca6241e6a4c13f08ca517326acee42c08f1459222b46b6dd");
 var fixtureCard=PublicMeshFootprint.Verify(footprintFixture,"11086649cd3e5d1892200a4200b165bbea5c9f9b47ca83792d4f9a1ef0dc8921",1000000);
 Check(fixtureCard.Count==2&&fixtureCard.Link(0).SequenceEqual(Enumerable.Repeat((byte)0x11,32).ToArray())&&fixtureCard.Bytes.Span.SequenceEqual(footprintFixture),"Independent signed portable Java/.NET fixture");
+
+var retainedRoot=Path.Combine(Path.GetTempPath(),"roots-receipt-"+Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(retainedRoot);
+try{
+    var receipt=new DesktopPublicAxonReceipt(decoded,aid,1001,false);
+    string path=Path.Combine(retainedRoot,"sample.pending.rbin.gz");
+    DesktopBinaryReceipts.WriteArchive(path,[receipt]);
+    var restored=DesktopBinaryReceipts.ReadArchive(path,false).Single();
+    Check(!restored.Promoted&&restored.Peer==aid&&restored.At==1001&&restored.Parsed.Id==decoded.Id,"Recover pending durable receipt.");
+    Check(DesktopBinaryKnowledge.Row(restored.Parsed).SequenceEqual(DesktopBinaryKnowledge.Row(decoded)),"Preserve exact knowledge row bytes.");
+    File.Move(path,Path.Combine(retainedRoot,"sample.rbin.gz"));
+    Check(DesktopBinaryReceipts.ReadArchive(Path.Combine(retainedRoot,"sample.rbin.gz"),true).Single().Promoted,"Committed receipt projection.");
+    var damagedReceipt=DesktopBinaryReceipts.Encode(receipt);damagedReceipt[^1]^=1;
+    try{DesktopBinaryReceipts.Decode(damagedReceipt,true);throw new Exception("Receipt tampering accepted");}
+    catch(InvalidDataException){}
+    var oldReceipt=JsonSerializer.Deserialize<DesktopPublicAxonReceipt>(JsonSerializer.Serialize(receipt),DesktopPublicAxonReceipt.Options);
+    Check(oldReceipt?.Parsed.Id==receipt.Parsed.Id,"Legacy JSON receipt can still be read.");
+    Console.WriteLine("Durable binary knowledge receipt and recovery checks passed.");
+}finally{Directory.Delete(retainedRoot,true);}

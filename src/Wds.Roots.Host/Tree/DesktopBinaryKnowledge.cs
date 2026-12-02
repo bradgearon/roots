@@ -90,6 +90,7 @@ internal static class DesktopBinaryKnowledge
     // Legacy uses language/topic/text/link; graph uses source/key/language/text.
     public static byte[] Row(DesktopPublicItem item)
     {
+        if(item.BinaryRow!=null)return item.BinaryRow;
         // The binary profile carries only the validated v1 semantic fields.
         // Preserve unexpected legacy extensions by refusing this profile.
         string[] canonical=item.Graph==null?["id","language","topic","text","link"]:
@@ -131,11 +132,11 @@ internal static class DesktopBinaryKnowledge
         if(row[0]==0)
         {
             if(at!=0||row.Slice(44,32).IndexOfAnyExcept((byte)0)>=0)throw new InvalidDataException("Legacy provenance fields.");
-            return DesktopPublicItem.Parse(JsonSerializer.SerializeToElement(new {id,language=fields[0],topic=fields[1],text=fields[2],link=fields[3]}));
+            return DesktopPublicItem.Parse(JsonSerializer.SerializeToElement(new {id,language=fields[0],topic=fields[1],text=fields[2],link=fields[3]})) with {BinaryRow=row.ToArray()};
         }
         var graph=MeshGraphItem.Create(row[0]==1?"fragment":"branch",fields[0],fields[1],fields[2],at,fields[3]);
         if(graph.Id!=id||graph.Digest!=Hash(row.Slice(44,32)))throw new InvalidDataException("Knowledge identity or provenance mismatch.");
-        return DesktopPublicItem.Parse(JsonSerializer.SerializeToElement(graph.Wire()));
+        return DesktopPublicItem.Parse(JsonSerializer.SerializeToElement(graph.Wire())) with {BinaryRow=row.ToArray()};
     }
     public static byte[] Archive(IReadOnlyList<byte[]> rows,int count)
     {

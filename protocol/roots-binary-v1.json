@@ -78,6 +78,7 @@
     "770": "Knowledge manifest (64 partitions)",
     "771": "Knowledge archive",
     "772": "Knowledge transfer checkpoints",
+    "773": "Private local durable knowledge receipt row",
     "1025": "Lotus request",
     "1026": "Lotus chunk",
     "1027": "Astro signed lease for Lotus work",

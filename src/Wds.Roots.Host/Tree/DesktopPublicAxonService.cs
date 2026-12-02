@@ -81,7 +81,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                 if(new FileInfo(path).Length>256*1024)continue;
                 var receipt=JsonSerializer.Deserialize<Receipt>(File.ReadAllText(path),Receipt.Options)??throw new InvalidDataException();
                 if(!ValidReceipt(receipt))continue;
-                var item=DesktopPublicItem.Parse(receipt.Item);
+                var item=receipt.Parsed;
                 if(Path.GetFileNameWithoutExtension(path)!=item.Id)continue;
                 _receipts[item.Id]=receipt;
             }catch(Exception){/* malformed receipt does not prevent other peers */}
@@ -153,28 +153,14 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         catch(TimeoutException){return new(0,0,1,0);}
     }
     void Finish(MeshReceiveResult result){lock(_gate){_manual?.TrySetResult(result);_manual=null;}}
-    ulong Retain(DesktopPublicItem item,string peer)
-    {
-        if(!_receipts.TryGetValue(item.Id,out var receipt))
-        {
-            if(_receipts.Count>=MaxReceipts)throw new IOException("External receipt storage limit reached.");
-            receipt=new(item.Envelope,peer,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),false);
-            Atomic(Path.Combine(_receiptDirectory,item.Id+".json"),JsonSerializer.Serialize(receipt));
-            _receipts[item.Id]=receipt;
-        }
-        if(receipt.Promoted)return 0;
-        ulong inserted=_tree.ImportExternal(item,receipt.Peer,receipt.At);
-        receipt=receipt with{Promoted=true};
-        Atomic(Path.Combine(_receiptDirectory,item.Id+".json"),JsonSerializer.Serialize(receipt));_receipts[item.Id]=receipt;
-        return inserted;
-    }
+    ulong Retain(DesktopPublicItem item,string peer)=>RetainArchive([item],peer);
     async Task RunAsync(CancellationToken ct)
     {
         // Recover prior interrupted writes, never replay already promoted receipts.
         foreach(var batch in _receipts.Values.Where(r=>!r.Promoted).ToArray().Chunk(4096))
         {
             if(ct.IsCancellationRequested)return;
-            try{RetainArchive(batch.Select(r=>DesktopPublicItem.Parse(r.Item)).ToArray(),_id);}catch(Exception){}
+            try{RetainArchive(batch.Select(r=>r.Parsed).ToArray(),_id);}catch(Exception){}
         }
         bool pending=false;long lastBle=0,routeEpoch=Volatile.Read(ref _networkEpoch);
         while(!ct.IsCancellationRequested)
@@ -319,7 +305,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                     Update(peer,p=>p with{Received=p.Received+1,Root=remoteRoot,After=id,Status="Receiving"});
                     var ack=Message("ack");ack["id"]=id;await channel.SendAsync(ack,ct);
                 }
-                else if(!receipt.Promoted)inserted+=Retain(DesktopPublicItem.Parse(receipt.Item),peer);
+                else if(!receipt.Promoted)inserted+=Retain(receipt.Parsed,peer);
                 after=id;processed++;examined++;
             }
             if(processed==page.Count&&!more){after="";complete=true;}
