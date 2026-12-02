@@ -6,9 +6,6 @@ plugins {
 }
 // Explicit model-free CI profile; the normal build keeps all native components.
 val protocolChecksOnly = providers.gradleProperty("rootsProtocolChecksOnly").orElse("false").get().toBoolean()
-if (protocolChecksOnly) require(gradle.startParameter.taskNames.all { it.contains("UnitTest") || it.contains("JavaWithJavac") }) {
-    "rootsProtocolChecksOnly is reserved for Java compile/unit-test tasks, not APK builds."
-}
 val rootsTreeEnabled = providers.gradleProperty("rootsEnableTree").orElse("true")
 val rootsSqliteDir = providers.gradleProperty("rootsSqliteAmalgamationDir")
     .orElse(providers.environmentVariable("ROOTS_SQLITE_DIR"))

@@ -9,9 +9,14 @@ plugins {
 
 val protocolChecksOnly = providers.gradleProperty("rootsProtocolChecksOnly").orElse("false").get().toBoolean()
 if (protocolChecksOnly) {
-    require(gradle.startParameter.taskNames.isNotEmpty() && gradle.startParameter.taskNames.all {
-        it.contains("UnitTest") || it.contains("JavaWithJavac")
-    }) { "Protocol check profile cannot package an application." }
+    // Gradle includes task options (for example --tests and its value) in
+    // requested arguments. Guard the resolved task graph, not CLI tokens.
+    gradle.taskGraph.whenReady {
+        require(allTasks.none { task ->
+            task.name.endsWith("Aar") || task.name.startsWith("publish") ||
+                (task.project.path == ":app" && listOf("assemble","bundle","package","install").any { task.name.startsWith(it) })
+        }) { "Protocol check profile cannot package or publish an application or library." }
+    }
     extra["rootsNdkVersion"] = ""
     logger.lifecycle("Roots: Java protocol checks only; no native SDK/model build")
 } else {
