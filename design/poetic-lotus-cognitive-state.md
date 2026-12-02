@@ -90,3 +90,42 @@ Reference implementation contracts:
 These research systems are references; none of their trained projection
 weights or native attention kernels is bundled or claimed to be implemented
 in this increment.
+
+## Run the two-device experiment
+
+On both trusted Windows x64 devices, check out `feature/lotus-cognitive-state`,
+rebuild/restart the normal Roots desktop host, enable private Mesh listening,
+and bind each device to the other. Use existing private Mesh administration.
+On the receiving device, enable Astro remote compute sharing, with reciprocal-only
+disabled for this unpaid experiment. The receiving device must have available
+RAM/VRAM and fresh hardware observations.
+
+Launch `launch-lotus.cmd --poetic` on each device (or select **Poetic Lotus —
+two devices** from the existing Lotus window). Choose the locally installed
+trusted llama.cpp b11960 engine and the identical text-only single-file GGUF
+on both. CPU/GPU selection and engine/DLL bytes must match. Prepare the model
+on the owner. On the worker select the owner and click **Arm as worker**;
+check that the displayed state profiles match. Worker consent is one-use
+and expires after 15 minutes.
+
+On the owner select the worker, enter the title and background notes, and
+click **Run two writers**. Roots starts dedicated native inference processes
+on both devices on loopback port 8249. No separately running LM Studio server
+is needed; leave sufficient resources free. The owner displays the two halves
+and stage-by-stage measurements. Stop/disarm is explicit; no automatic
+retry or fallback. The worker authorization is consumed when admitted.
+
+The local run directory is
+`%LOCALAPPDATA%\Roots\Lotuses\Poetic\runs\<run-id>` (objective.json,
+checkpoint.json, journal.jsonl). These contain private notes/results; do
+not publish them unintentionally. Native scratch files are deleted on
+normal disposal; remove abandoned private scratch directories after stopping
+the host if a hard crash interrupts cleanup.
+
+Model-free checks: `dotnet run --project tests/Roots.LotusChecks -c Release`.
+These check exact binary reconstruction, changed-block accounting, invalid
+identity/version/size, corrupted frames, and a synthetic slot header. They
+do not establish real native restore success or story quality. Qualify those
+on two actual compatible devices and record the reported cache and transfer
+measurements. If zero native reuse or zero changed-block savings is reported,
+the run is explicitly marked Unqualified even if both story halves exist.

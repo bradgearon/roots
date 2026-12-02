@@ -1,0 +1,17 @@
+name: Poetic Lotus qualification build
+on:
+  push:
+    branches: [feature/lotus-cognitive-state]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet run --project tests/Roots.LotusChecks -c Release
+      - run: dotnet build src/Wds.Roots.Host -c Release
+      - run: dotnet build src/Wds.Roots.Lotus -c Release
