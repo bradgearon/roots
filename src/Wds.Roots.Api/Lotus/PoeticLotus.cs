@@ -47,18 +47,19 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
     }
 }
 public sealed record PoeticPrepare(string? ArmPeer);
-public sealed record PoeticRunRequest(Guid Run,string Title,string Notes,string Peer)
+public sealed record PoeticRunRequest(Guid Run,string Title,string Notes,string Peer,int OptionalContextPercent=70)
 {
     public void Validate()
     {
         if(Run==Guid.Empty||string.IsNullOrWhiteSpace(Title)||Title.Length>160||
-            string.IsNullOrWhiteSpace(Notes)||Notes.Length>6000||Notes.Contains('\0')||
+            string.IsNullOrWhiteSpace(Notes)||Notes.Length>6000||Notes.Contains('\0')||OptionalContextPercent is <0 or >100||
             !PoeticCache.IsDigest(Peer)||Peer==PoeticCache.EmptyDigest)
             throw new ArgumentException("Specify a title, up to 6000 characters of shared notes and one bound private peer.");
     }
 }
 public sealed record PoeticMetrics(int CachedTokens,int PromptTokens,int GeneratedTokens,double PromptMs,double GenerationMs);
-public sealed record PoeticEvent(string Stage,string Message,PoeticTransfer? Transfer=null,PoeticMetrics? Metrics=null,string? Text=null);
+public sealed record PoeticContextReport(bool Scored,int Active,int Folded,int ActiveCharacters,PoeticImportance[] Importance);
+public sealed record PoeticEvent(string Stage,string Message,PoeticTransfer? Transfer=null,PoeticMetrics? Metrics=null,string? Text=null,PoeticContextReport? Context=null);
 public sealed record PoeticResult(Guid Run,string Title,string Peer,string Profile,string Stage,string FirstHalf,string SecondHalf,
     PoeticTransfer? Initial,PoeticTransfer? Delta,PoeticMetrics? LocalMetrics,PoeticMetrics? RemoteMetrics,
     string Reason,DateTimeOffset Updated);
