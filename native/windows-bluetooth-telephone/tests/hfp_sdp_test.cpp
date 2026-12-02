@@ -24,8 +24,8 @@ static unsigned scalar(const std::vector<std::uint8_t>& r,Element e,unsigned typ
     assert(e.type==type&&e.end-e.begin==bytes);
     unsigned value=0;for(auto p=e.begin;p<e.end;++p)value=(value<<8)|r[p];return value;
 }
-static void check(unsigned channel){
-    auto r=roots::hfp::serviceRecord(static_cast<std::uint8_t>(channel));
+static void check(unsigned channel,unsigned version,unsigned features){
+    auto r=roots::hfp::serviceRecord(static_cast<std::uint8_t>(channel),static_cast<std::uint16_t>(version),static_cast<std::uint16_t>(features));
     std::size_t p=0;auto root=read(r,p,r.size());assert(root.type==6&&p==r.size());
     std::map<unsigned,Element> attrs; p=root.begin;
     while(p<root.end){
@@ -44,13 +44,13 @@ static void check(unsigned channel){
     auto profile=attrs.at(9);assert(profile.type==6);
     p=profile.begin;auto item=read(r,p,profile.end);assert(item.type==6&&p==profile.end);
     q=item.begin;assert(scalar(r,read(r,q,item.end),3,2)==0x111e);
-    assert(scalar(r,read(r,q,item.end),1,2)==0x0105&&q==item.end);
+    assert(scalar(r,read(r,q,item.end),1,2)==version&&q==item.end);
     auto name=attrs.at(0x0100);assert(name.type==4);
     assert(std::string(r.begin()+name.begin,r.begin()+name.end)=="Roots Hands-Free");
-    assert(scalar(r,attrs.at(0x0311),1,2)==0);
+    assert(scalar(r,attrs.at(0x0311),1,2)==features);
 }
 int main(){
-    for(unsigned i=1;i<=30;++i)check(i);
+    for(unsigned i=1;i<=30;++i){check(i,0x0105,0);check(i,0x0105,0x10);check(i,0x0106,0x10);}
     for(auto i:{0,31}){
         bool rejected=false;try{(void)roots::hfp::serviceRecord(static_cast<std::uint8_t>(i));}catch(const std::invalid_argument&){rejected=true;}
         assert(rejected);

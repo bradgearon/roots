@@ -279,10 +279,12 @@ try {
     Run-Native (Join-Path $out 'pcm_queue_test.exe') @()
     Run-Native $cl ($flags + @("/Fo$out\hfp_sdp_test.obj","/Fe$out\hfp_sdp_test.exe",(Join-Path $module 'tests\hfp_sdp_test.cpp')))
     Run-Native (Join-Path $out 'hfp_sdp_test.exe') @()
+    Run-Native $cl ($flags + @("/Fo$out\hfp_session_test.obj","/Fe$out\hfp_session_test.exe",(Join-Path $module 'tests\hfp_session_test.cpp')))
+    Run-Native (Join-Path $out 'hfp_session_test.exe') @()
     if ($TestSign) {
         Write-Host 'WDK test-sign build completed. Inspect the generated SYS, CAT, INF and test certificate before installing on a test machine.'
     }
-    if ($WorkerOnly) { Write-Host 'Built user-mode probe, telephone worker and PCM queue test. Existing driver package untouched.' }
+    if ($WorkerOnly) { Write-Host 'Built user-mode probe, telephone worker, PCM queue, SDP and HFP transcript tests. Existing driver package untouched.' }
     else { Write-Host 'Built experimental driver and telephone worker. No driver installation or boot-policy change.' }
     exit 0
 } catch {

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <bluetoothapis.h>
+#include <bthdef.h>
 #include <setupapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -35,6 +36,7 @@
 #include "protocol.h"
 #include "pcm_queue.h"
 #include "hfp_sdp.h"
+#include "hfp_session.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -360,7 +362,7 @@ public:
             else std::fprintf(stderr,"[HF SDP] local service removed\n");
         }
     }
-    void publish(){
+    void publish(const roots::hfp::Config& config){
         listener_.s=socket(AF_BTH,SOCK_STREAM,BTHPROTO_RFCOMM);
         if(listener_.s==INVALID_SOCKET)throw err("Create HF listener",WSAGetLastError());
         requireSecurity(listener_.s);
@@ -375,18 +377,22 @@ public:
         if(local.port<1||local.port>30)throw std::runtime_error("Invalid local RFCOMM server channel.");
         channel_=local.port;
         if(listen(listener_.s,2)==SOCKET_ERROR)throw err("Listen on HF RFCOMM channel",WSAGetLastError());
-        auto bytes=roots::hfp::serviceRecord(static_cast<std::uint8_t>(channel_));
+        auto bytes=roots::hfp::serviceRecord(static_cast<std::uint8_t>(channel_),config.profileVersion(),config.sdpFeatures());
         // Windows expects the inline SDP payload and pointers to caller-owned
         // version and record handle. No global service/class policy is changed.
         std::vector<BYTE> buffer(sizeof(BTH_SET_SERVICE)+bytes.size()-1,0);
         auto* record=reinterpret_cast<BTH_SET_SERVICE*>(buffer.data());
         record->pSdpVersion=&version_;record->pRecordHandle=&recordHandle_;
+        // The HF role requires the Audio service-class bit. Windows adds
+        // this bit for the lifetime of this SDP record, not globally forever.
+        record->fCodService=COD_SERVICE_AUDIO;
         record->ulRecordLength=static_cast<ULONG>(bytes.size());
         std::memcpy(record->pRecord,bytes.data(),bytes.size());
         if(service(record,static_cast<ULONG>(buffer.size()),RNRSERVICE_REGISTER)==SOCKET_ERROR)
             throw err("Register standard HF SDP UUID 0x111E via WSASetService",WSAGetLastError());
         published_=true;
-        std::fprintf(stderr,"[HF SDP] registered UUID=0x111E profile=1.5 features=0x0000 RFCOMM=%lu\n",channel_);
+        std::fprintf(stderr,"[HF SDP] registered UUID=0x111E profile=0x%04X features=0x%04X CoD Audio RFCOMM=%lu\n",
+            static_cast<unsigned>(config.profileVersion()),static_cast<unsigned>(config.sdpFeatures()),channel_);
         std::fflush(stderr);
     }
     SOCKET listener() const{return listener_.s;}
@@ -439,10 +445,7 @@ class HfpLink {
     Socket socket_;
     ULONGLONG selected_=0;
     std::string pending_;
-    std::vector<std::string> indicatorNames_;
-    std::size_t callIndex_=0; // zero based; wire CIEV indices are one based
-    bool callActive_=false;
-    bool callKnown_=false;
+    roots::hfp::Session protocol_;
     bool trace_=false;
     Clock::time_point start_=Clock::now();
     Clock::time_point nextHeartbeat_=start_+5s;
@@ -454,27 +457,13 @@ class HfpLink {
             static_cast<long long>(elapsed),kind,static_cast<int>(message.size()),message.data());
         std::fflush(stderr);
     }
-    static std::string_view trim(std::string_view v){
-        auto first=v.find_first_not_of(" \t"),last=v.find_last_not_of(" \t");
-        return first==std::string_view::npos?std::string_view{}:v.substr(first,last-first+1);
-    }
-    static std::optional<unsigned> number(std::string_view v){
-        v=trim(v);
-        if(v.empty())return {};
-        unsigned n=0;auto r=std::from_chars(v.data(),v.data()+v.size(),n);
-        if(r.ec!=std::errc{}||r.ptr!=v.data()+v.size())return {};
-        return n;
-    }
-    static bool starts(std::string_view s,std::string_view prefix){
-        return s.substr(0,prefix.size())==prefix;
-    }
     // Log only protocol/indicator lines that do not normally contain
     // subscriber numbers or caller identities. Unknown lines are redacted.
     void received(std::string_view line) const {
         if(line=="OK"||line=="ERROR"||line=="RING"||line=="NO CARRIER"||
-           starts(line,"+BRSF:")||starts(line,"+CIND:")||starts(line,"+CIEV:")||
-           starts(line,"+VGS:")||starts(line,"+VGM:")||starts(line,"+BCS:")||
-           starts(line,"+CME ERROR:")){
+           roots::hfp::starts(line,"+BRSF:")||roots::hfp::starts(line,"+CIND:")||roots::hfp::starts(line,"+CIEV:")||
+           roots::hfp::starts(line,"+VGS:")||roots::hfp::starts(line,"+VGM:")||roots::hfp::starts(line,"+BCS:")||
+           roots::hfp::starts(line,"+CME ERROR:")){
             std::string safe;
             for(char c:line) safe.push_back(c>=32&&c<=126?c:'?');
             log("RX",safe);
@@ -537,7 +526,7 @@ class HfpLink {
             auto end=pending_.find_first_of("\r\n");
             if(end!=std::string::npos){
                 std::string result=pending_.substr(0,end);pending_.erase(0,end+1);
-                auto value=trim(result);
+                auto value=roots::hfp::trim(result);
                 if(value.empty())continue;
                 std::string clean(value);
                 received(clean);
@@ -560,76 +549,41 @@ class HfpLink {
         }
         return {};
     }
-    void setCall(bool active){
-        if(!callKnown_||callActive_!=active)
-            log("call",active?"active=1":"active=0");
-        callKnown_=true;callActive_=active;
+    void consume(std::string_view text){
+        bool previous=protocol_.activeCall(),slc=protocol_.slcComplete();
+        auto message=protocol_.consume(text);
+        if(!message.empty())log("protocol",message);
+        if(previous!=protocol_.activeCall())log("call",protocol_.activeCall()?"active=1":"active=0");
+        if(!slc&&protocol_.slcComplete()){
+            log("stage","CMER acknowledged; entering post-SLC setup");
+            phase_="post-SLC setup";
+        }
     }
-    bool event(std::string_view text){
-        if(!starts(text,"+CIEV:"))return false;
-        auto v=trim(text.substr(6));auto comma=v.find(',');
-        if(comma==std::string_view::npos){
-            log("warning","Malformed CIEV indicator ignored");return true;
+    // The pure state machine owns command ordering and response correlation.
+    // Socket code only transports one complete CR-terminated AT transaction.
+    bool drive(){
+        auto cmd=protocol_.nextCommand();
+        if(!cmd)return false;
+        if(stopped())throw std::runtime_error("Stopped.");
+        log("TX",*cmd);
+        auto deadline=Clock::now()+4s;
+        auto wire=*cmd+"\r";
+        sendAll(wire,deadline);
+        for(unsigned count=0;count<128&&Clock::now()<deadline&&protocol_.waiting();++count){
+            auto value=line(deadline);
+            if(!value)break;
+            consume(*value);
         }
-        auto index=number(v.substr(0,comma)),value=number(v.substr(comma+1));
-        if(!index||!value||*index==0||*index>indicatorNames_.size()){
-            log("warning","Unknown/malformed CIEV indicator ignored");return true;
-        }
-        const auto& name=indicatorNames_[*index-1];
-        if(trace_)log("indicator",name+"="+std::to_string(*value));
-        if(*index-1==callIndex_){
-            if(*value<=1)setCall(*value==1);
-            else log("warning","Invalid call indicator value ignored");
-        }
+        if(protocol_.waiting())throw std::runtime_error("HFP command timed out/stopped or exceeded reply limit: "+*cmd);
         return true;
     }
-    std::vector<std::string> command(std::string_view cmd){
-        if(stopped())throw std::runtime_error("Stopped.");
-        log("TX",cmd);
-        const auto deadline=Clock::now()+4s;
-        // Send the entire AT command, including CR, in a single logical
-        // write rather than a separate short write for the terminator.
-        std::string wire(cmd);wire.push_back('\r');
-        sendAll(wire,deadline);
-        std::vector<std::string> result;
-        for(unsigned count=0;count<64;++count){
-            if(Clock::now()>=deadline)break;
-            auto text=line(deadline);
-            if(!text)break;
-            if(event(*text))continue;
-            if(*text=="OK")return result;
-            if(*text=="ERROR"||starts(*text,"+CME ERROR"))
-                throw std::runtime_error("HFP command refused: "+std::string(cmd));
-            result.push_back(std::move(*text));
-        }
-        throw std::runtime_error("HFP command timed out/stopped or exceeded reply limit: "+std::string(cmd));
-    }
-    static std::string prefix(const std::vector<std::string>& lines,std::string_view key){
-        for(auto& l:lines)if(starts(l,key))return l.substr(key.size());
-        throw std::runtime_error("Missing mandatory HFP response: "+std::string(key));
-    }
-    void initialCall(std::string_view values){
-        std::size_t start=0;
-        for(std::size_t i=0;i<=callIndex_;++i){
-            auto end=values.find(',',start);
-            auto n=number(values.substr(start,end==std::string_view::npos?end:end-start));
-            if(!n)throw std::runtime_error("Invalid HFP indicator snapshot.");
-            if(i==callIndex_){
-                if(*n>1)throw std::runtime_error("Invalid HFP call indicator.");
-                setCall(*n==1);return;
-            }
-            if(end==std::string_view::npos)break;
-            start=end+1;
-        }
-        throw std::runtime_error("Missing HFP call indicator value.");
-    }
 public:
-    explicit HfpLink(ULONGLONG address,bool trace=false,HfpDirection direction=HfpDirection::Client)
-        :selected_(address),trace_(trace){
+    explicit HfpLink(ULONGLONG address,bool trace,HfpDirection direction,const roots::hfp::Config& config)
+        :selected_(address),protocol_(config),trace_(trace){
         if(direction!=HfpDirection::Client){
             phase_="HF SDP registration";
             advertisement_=std::make_unique<HfpAdvertisement>();
-            advertisement_->publish();
+            advertisement_->publish(config);
         }
         if(direction==HfpDirection::Listen){
             phase_="waiting for incoming RFCOMM";
@@ -669,39 +623,35 @@ public:
         }
         log("stage","RFCOMM connected; nonblocking socket, authenticated/encrypted link requested");
         phase_="service-level negotiation";
-        auto features=prefix(command("AT+BRSF=0"),"+BRSF:");
-        if(auto n=number(features))log("AG features",std::to_string(*n));
-        auto indicators=prefix(command("AT+CIND=?"),"+CIND:");
-        std::size_t pos=0;
-        while((pos=indicators.find('"',pos))!=std::string::npos){
-            auto end=indicators.find('"',pos+1);if(end==std::string::npos)break;
-            indicatorNames_.push_back(indicators.substr(pos+1,end-pos-1));
-            pos=end+1;
+        log("features","HF="+std::to_string(config.features())+" (CVSD only)");
+        while(!protocol_.ready()){
+            if(!drive())throw std::runtime_error("HFP negotiation made no progress.");
         }
-        auto call=std::find(indicatorNames_.begin(),indicatorNames_.end(),"call");
-        if(call==indicatorNames_.end())throw std::runtime_error("Phone did not expose the HFP call indicator.");
-        callIndex_=static_cast<std::size_t>(call-indicatorNames_.begin());
-        log("indicator map","call is index "+std::to_string(callIndex_+1));
-        initialCall(prefix(command("AT+CIND?"),"+CIND:"));
-        (void)command("AT+CMER=3,0,0,1");
+        // Handle an offer interleaved with the last setup response, if any.
+        while(drive()){}
         phase_="awaiting call events";
         nextHeartbeat_=Clock::now()+5s;
-        log("stage","SLC complete; listening for +CIEV (no periodic AT polling)");
+        log("stage","HFP setup complete; "+protocol_.summary());
+        log("audio","codec="+(protocol_.codec()?std::to_string(*protocol_.codec()):std::string("awaiting selection"))+
+            " mic gain="+std::to_string(protocol_.micGain())+" speaker gain="+std::to_string(protocol_.speakerGain()));
         std::wprintf(L"HFP signaling ready (CVSD only). Make/answer the test call manually on your phone.\n");
         std::fflush(stdout);
     }
     void audioPhase(){phase_="audio session";log("stage","audio channel opening/active");}
-    bool activeCall() const{return callKnown_&&callActive_;}
+    bool activeCall() const{return protocol_.activeCall();}
+    unsigned micGain() const{return protocol_.micGain();}
+    unsigned speakerGain() const{return protocol_.speakerGain();}
     void pump(std::chrono::milliseconds interval){
         auto deadline=Clock::now()+interval;
         for(unsigned i=0;i<64&&!stopped()&&Clock::now()<deadline;++i){
             auto value=line(deadline);
             if(!value)break;
-            (void)event(*value);
+            consume(*value);
+            while(drive()){}
         }
         if(trace_&&!stopped()&&Clock::now()>=nextHeartbeat_){
             log("idle",std::string("RFCOMM open; phase=")+phase_+
-                " call="+(activeCall()?"1":"0"));
+                " "+protocol_.summary());
             nextHeartbeat_=Clock::now()+5s;
         }
     }
@@ -711,18 +661,23 @@ struct Options {
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
     bool traceHfp=false,signalOnly=false;
-    HfpDirection hfpDirection=HfpDirection::Client;
+    HfpDirection hfpDirection=HfpDirection::AdvertiseClient;
+    roots::hfp::Config hfp;
     std::wstring mic,speaker;
 };
 static Options options(int argc,wchar_t** argv){
-    Options o;
+    Options o;bool directionSet=false;
     for(int i=1;i<argc;++i){
         std::wstring_view k=argv[i];
         if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
         if(k==L"--signal-only"){o.signalOnly=true;continue;}
-        if(k==L"--advertise-hfp"||k==L"--listen-hfp"){
-            if(o.hfpDirection!=HfpDirection::Client)throw std::runtime_error("Choose only one HFP connection mode.");
-            o.hfpDirection=k==L"--listen-hfp"?HfpDirection::Listen:HfpDirection::AdvertiseClient;
+        if(k==L"--minimal-hfp"){o.hfp.minimal=true;continue;}
+        if(k==L"--negotiate-cvsd"){o.hfp.negotiateCvsd=true;continue;}
+        if(k==L"--advertise-hfp"||k==L"--listen-hfp"||k==L"--client-only"){
+            if(directionSet)throw std::runtime_error("Choose only one HFP connection mode.");
+            directionSet=true;
+            o.hfpDirection=k==L"--listen-hfp"?HfpDirection::Listen:
+                k==L"--client-only"?HfpDirection::Client:HfpDirection::AdvertiseClient;
             continue;
         }
         if(i+1>=argc)throw std::runtime_error("Missing argument value.");
@@ -733,6 +688,11 @@ static Options options(int argc,wchar_t** argv){
             else if(!wcscmp(v,L"esco"))o.mode=ROOTS_SCO_MODE_ESCO;
             else if(!wcscmp(v,L"auto"))o.mode=ROOTS_SCO_MODE_AUTO;
             else throw std::runtime_error("Mode must be auto, sco or esco.");
+        }else if(k==L"--mic-gain"||k==L"--speaker-gain"){
+            wchar_t* end=nullptr;auto gain=std::wcstoul(v,&end,10);
+            if(!*v||*end||gain>roots::hfp::MaxGain)throw std::runtime_error("HFP gain must be 0..15.");
+            if(k==L"--mic-gain")o.hfp.micGain=static_cast<unsigned>(gain);
+            else o.hfp.speakerGain=static_cast<unsigned>(gain);
         }else if(k==L"--mic-id")o.mic=v;
         else if(k==L"--speaker-id")o.speaker=v;
         else if(k==L"--chunk-ms"){
@@ -741,7 +701,9 @@ static Options options(int argc,wchar_t** argv){
             o.chunkMs=static_cast<ULONG>(n);
         }else throw std::runtime_error("Unknown option.");
     }
-    if(!o.phone)throw std::runtime_error("Select an explicitly paired phone with --phone.");
+    if(!o.phone)throw std::runtime_error("Select a phone with --phone.");
+    if(o.hfp.negotiateCvsd&&(!o.signalOnly||o.hfp.minimal))
+        throw std::runtime_error("--negotiate-cvsd requires --signal-only and cannot use --minimal-hfp.");
     return o;
 }
 
@@ -749,6 +711,7 @@ struct Session {
     PcmQueue incoming{1600},outgoing{1600};
     std::mutex errors;
     std::atomic<bool> failed{false};
+    std::atomic<unsigned> micGain{15},speakerGain{8};
     std::atomic<std::uint64_t> rxSamples{0},txSamples{0},underruns{0};
     void fail(const std::exception& e){
         if(!stopped()){
@@ -794,7 +757,10 @@ static void render(Session& s,const std::wstring& id){
             check(client->GetBuffer(available,&data),"Get speaker buffer");
             std::size_t n=s.incoming.pop(reinterpret_cast<std::int16_t*>(data),available);
             if(n<available)s.underruns+=available-n;
-            check(client->ReleaseBuffer(available,n?0:AUDCLNT_BUFFERFLAGS_SILENT),"Release speaker buffer");
+            unsigned gain=s.speakerGain.load();
+            auto pcm=reinterpret_cast<std::int16_t*>(data);
+            if(gain!=roots::hfp::MaxGain)for(std::size_t i=0;i<n;++i)pcm[i]=roots::hfp::applyGain(pcm[i],gain);
+            check(client->ReleaseBuffer(available,n&&gain?0:AUDCLNT_BUFFERFLAGS_SILENT),"Release speaker buffer");
         }
         WaitForSingleObject(stopEvent,5);
     }
@@ -825,6 +791,8 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
             throw std::runtime_error("Microphone PCM stalled.");
         }
         s.outgoing.pop(buffer.data(),samples);
+        unsigned gain=s.micGain.load();
+        if(gain!=roots::hfp::MaxGain)for(ULONG i=0;i<samples;++i)buffer[i]=roots::hfp::applyGain(buffer[i],gain);
         if(stopped())break;
         io.begin(IOCTL_ROOTS_SCO_WRITE,buffer.data(),samples*2,nullptr,0);
         io.finish();s.txSamples+=samples;
@@ -832,16 +800,23 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
 }
 
 static int bridge(const Options& o){
-    if(!phones(o.phone,false))throw std::runtime_error("Phone is not an authenticated Bluetooth Classic device. Run --discover-phones, then pair it in Windows Bluetooth settings.");
+    if(!phones(o.phone,false)){
+        // Publish before manual pairing to allow Android to discover the HF
+        // UUID during its initial service discovery. acceptSelected still
+        // requires a completed bond and the exact selected address.
+        if(o.signalOnly&&o.hfpDirection==HfpDirection::Listen)
+            std::wprintf(L"Selected phone is not paired yet; advertising for manual pairing. Only a bonded selected peer will be accepted.\n");
+        else throw std::runtime_error("Phone is not an authenticated Bluetooth Classic device. Run --discover-phones, then pair it in Windows Bluetooth settings.");
+    }
     if(o.signalOnly){
         std::wprintf(L"Signaling-only test: no kernel driver, microphone or speaker. Ctrl+C stops.\n");
-        HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection);
+        HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection,o.hfp);
         while(!stopped())hfp.pump(500ms);
         return 0;
     }
     Driver driver;
     std::wprintf(L"Roots driver interface opened. Establishing RFCOMM signaling.\n");
-    HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection);
+    HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection,o.hfp);
     auto deadline=std::chrono::steady_clock::now()+120s;
     // Drain unsolicited events instead of sending repeated AT+CIND?
     while(!stopped()&&!hfp.activeCall()){
@@ -868,7 +843,8 @@ static int bridge(const Options& o){
     if(ms>80||ms*16>ROOTS_SCO_MAX_PCM_BYTES)throw std::runtime_error("Unsupported PCM chunk duration.");
     ULONG samples=ms*8;
     std::wprintf(L"Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
-    Session s;std::vector<std::thread> workers;workers.reserve(4);
+    Session s;s.micGain=hfp.micGain();s.speakerGain=hfp.speakerGain();
+    std::vector<std::thread> workers;workers.reserve(4);
     auto start=[&](auto fn){
         workers.emplace_back([&,fn]{try{fn();}catch(const std::exception& e){s.fail(e);}
             catch(...){s.fail(std::runtime_error("Unknown audio worker failure."));}});
@@ -880,6 +856,7 @@ static int bridge(const Options& o){
         start([&]{transmit(s,driver.handle(),samples);});
         while(!stopped()){
             hfp.pump(250ms);
+            s.micGain=hfp.micGain();s.speakerGain=hfp.speakerGain();
             if(!hfp.activeCall()){std::wprintf(L"Call ended.\n");break;}
         }
     }catch(const std::exception& e){s.fail(e);}
@@ -897,11 +874,13 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--advertise-hfp | --listen-hfp]\n"
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--advertise-hfp | --listen-hfp | --client-only]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
                 L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n"
-                L"--advertise-hfp publishes a temporary standard HF SDP record before outbound RFCOMM.\n"
-                L"--listen-hfp publishes that record and waits for phone-initiated RFCOMM.\n");
+                L"--advertise-hfp (default) publishes HF SDP; --client-only skips advertisement.\n"
+                L"--listen-hfp waits for phone-initiated RFCOMM; signal-only can advertise before manual pairing.\n"
+                L"--mic-gain / --speaker-gain 0..15 set initial local PCM gains (15/8 defaults).\n"
+                L"--minimal-hfp restores BRSF=0/four-field CMER; --negotiate-cvsd tests CVSD-only codec exchange in signal-only mode.\n");
             return 0;
         }
         if(argc==2&&!wcscmp(argv[1],L"--list-phones")){phones(0,true);return 0;}

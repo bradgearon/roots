@@ -29,13 +29,16 @@ and quarantines an instance after ambiguous timeout/failed close. This
 lifetime logic still requires WDK static analysis and Driver Verifier.
 
 RFCOMM HFP HF signaling is initiated toward the paired phone's standard
-Audio Gateway (0x111F) SDP service. Mandatory service-level negotiation
-(BRSF=0, CIND, CMER) enables the basic CVSD path. Cache the initial call
-indicator snapshot, then listen for unsolicited +CIEV changes using a
-nonblocking RFCOMM socket and select. No periodic AT+CIND? polling.
+Audio Gateway (0x111F) SDP service. A transport-independent HF state machine handles feature exchange, complete
+indicator snapshots, reporting setup, conditional extended error reporting,
+and initial microphone/speaker gain synchronization. It consumes unsolicited
++CIEV and gain updates in wire order even during AT transactions. Defaults
+advertise only implemented remote PCM gain control (BRSF=16) and CVSD.
+No periodic AT+CIND? polling, caller-ID subscription or call control.
 The user makes/answers the call manually. No AT dialing or answering is
 implemented. Phone Link calling should be disconnected for the test.
-An explicit temporary HF SDP/RFCOMM listener is available for diagnostics.
+The default temporary standard HF SDP advertisement includes the required
+Audio service class. Phone-initiated RFCOMM can be selected explicitly.
 Incoming SCO server registration/OPEN_CHANNEL_RESPONSE is not implemented.
 Some phones initiate SCO themselves or refuse this host-initiated path.
 No claim is made that the Android call-audio chooser will expose Roots.
@@ -132,11 +135,17 @@ If the outbound SLC closes after a few seconds, compare these two modes:
     launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp --advertise-hfp
     launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp --listen-hfp
 
-The former advertises a temporary standard HF SDP record (0x111E, HFP 1.5,
-CVSD-only features) before making an outbound RFCOMM connection. The latter
+The former (now the default) advertises a temporary standard HF SDP record
+(0x111E, HFP 1.5, CVSD and remote volume control, Audio service class) before
+making an outbound RFCOMM connection. The latter
 waits up to 120 seconds for the selected paired phone to initiate RFCOMM.
 On the phone, open the PC's Bluetooth device details and connect/enable phone
-calls if that option is offered. SDP registration can fail or coexist with
+calls if that option is offered. If Android cached the PC before the HF
+record existed, start --listen-hfp --signal-only, then manually forget and
+re-pair the PC (and remove its old pairing on Windows as needed). The
+listener can advertise before pairing but will not accept an unbonded or
+non-selected peer. Check that phone-call audio is enabled. Do not override
+Android's connection policy or disconnect unrelated devices automatically. SDP registration can fail or coexist with
 a conflicting built-in Windows HFP record; successful registration does not
 prove that Android chose our record. The listener requests authentication
 and encryption, rejects every non-selected/unpaired peer, and unregisters
@@ -145,13 +154,43 @@ Bluetooth policy is changed. In either mode the worker rejects duplicate
 incoming sessions rather than taking over a live connection. Use
 --signal-only first; phone-initiated SCO acceptance is still not implemented.
 
+The state machine follows the staged setup used by BlueALSA and PipeWire.
+It tries BlueALSA's five-field CMER command, falls back to the four-field
+form only on a negative final response, enables CMEE when the AG supports
+it, and synchronizes VGM/VGS. Optional command rejection is nonfatal;
+timeouts, malformed required responses, and required command failures are
+fatal. A transport disconnect never triggers an automatic reconnect.
+--mic-gain and --speaker-gain set initial local PCM gains (0..15, defaults
+15 and 8). Incoming gain changes affect only the bridge's samples, not
+Windows endpoint volume. --minimal-hfp reproduces the BRSF=0, four-field
+CMER protocol for comparison; --client-only omits the local advertisement.
+No unsupported call control, caller ID, battery reports or vendor emulation.
+
+An experimental codec-negotiation comparison is restricted to signaling:
+
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --signal-only --trace-hfp --negotiate-cvsd
+
+This advertises HFP 1.6 codec negotiation and lists only CVSD (AT+BAC=1)
+when supported by both peers, accepts +BCS:1 with AT+BCS=1, and re-advertises
+CVSD once if the AG proposes a different codec. It does not initiate audio
+or advertise wideband support; the full bridge stays on the basic CVSD path.
+The portable hfp_session_test replays negotiation transcripts including the
+observed feature mask 3951, asynchronous call/gain updates, rejected optional
+commands, CMER fallback, malformed required payloads and codec selection.
+hfp_sdp_test verifies the records for all 30 RFCOMM channels and each
+supported configuration. Neither test establishes Bluetooth interoperability.
+
 For a repeatable early EOF, capture Android's local Bluetooth logcat around
 the failed attempt (with USB debugging explicitly enabled):
 
     adb logcat -v threadtime
 
 Filter locally for HeadsetService, HeadsetStateMachine, bta_ag, btif_hf,
-RFCOMM and SDP. Remove personal call details or addresses before sharing.
+RFCOMM and SDP (also look for rejected incoming HF, connectionPolicy,
+maximum connections, and SLC timeout). Android can reject an HFP session
+based on profile policy, bond state or other connected headsets even if AT
+commands have succeeded. The AT trace does not identify this policy decision.
+Remove personal call details or addresses before sharing.
 The EOF itself does not identify the initiating side or the cause.
 
 ## Qualification and manual call
@@ -230,7 +269,7 @@ The EOF itself does not identify the initiating side or the cause.
   buffering and two-read ordering must be verified. eSCO does not itself
   imply wideband mSBC. No transparent codec/mSBC implementation.
 - No echo cancellation, long-call clock-drift correction, device-switch
-  recovery, standard HF SDP server, call control or autonomous agent.
+  recovery, call control or autonomous agent.
 - Explicit stop or process close tears down local audio; a lower driver's
   cancellation may exceed the requested timeout. A failed/ambiguous open
   or close requires profile requalification rather than reconnecting
@@ -239,6 +278,9 @@ The EOF itself does not identify the initiating side or the cause.
   manual phone-audio transport independent from existing Surface/Speech.
 
 References:
+- https://github.com/arkq/bluez-alsa/blob/master/src/ba-rfcomm.c (MIT; independent implementation reference)
+- https://github.com/PipeWire/pipewire/blob/master/spa/plugins/bluez5/backend-native.c (independent implementation reference)
+- https://learn.microsoft.com/en-us/windows/win32/api/ws2bth/ns-ws2bth-bth_set_service (Audio service class)
 - https://github.com/nefarius/BthPS3 (BSD-3-Clause; reference only)
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/using-the-bluetooth-driver-stack
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/creating-a-sco-client-connection-to-a-remote-device
