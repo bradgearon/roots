@@ -1,11 +1,11 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 namespace Wds.Roots.Host.Runtime;
 
-// These grants are translation-only. A bearer-authenticated LAN mobile
-// connection may enroll its own public Iroh ID, not grant intelligence,
-// Tree, Axon access or third-party work. The Iroh handshake later proves
-// possession of the endpoint key. A persistent deny marker wins over all
-// grants, including a subsequent authenticated LAN reconnect.
+// Shared paired-compute device registry (legacy directory name retained).
+// The TLS bearer authenticates LAN pairing; the Iroh handshake proves
+// endpoint possession on remote connections. Capability availability is
+// checked separately; no Tree/public Axon or third-party peer grant follows.
+// A persistent deny marker wins over automatic re-enrollment.
 internal sealed class TranslationDeviceBinding(string data)
 {
     readonly string root=Path.Combine(data,"intelligence","internal-mesh","translation-devices");

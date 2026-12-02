@@ -62,6 +62,19 @@ final class PairedTranslationRoutes {
             return cachedRoute=TranslationRouteRecord.verify(Base64.decode(raw,Base64.NO_WRAP),key,seen);
         }catch(Exception invalid){return null;}
     }
+    static synchronized String axon(Context c,String key){
+        try{return prefs(c).getString(slot(key)+".axon","");}catch(Exception e){return "";}
+    }
+    static synchronized void acceptAxon(Context c,String key,JSONObject frame){
+        if(!key.equals(OverlayTranslationKeyStore.read(c)))return;
+        try{
+            String id=slot(key),address=frame.optString("axon","");
+            JSONObject binding=frame.optJSONObject("binding");
+            if(binding!=null&&!binding.optBoolean("granted",false)){prefs(c).edit().remove(id+".axon").apply();return;}
+            if(binding!=null&&binding.optBoolean("granted")&&address.matches("root://id/"+key.substring(65)+"/axon/[0-9a-f]{64}"))
+                prefs(c).edit().putString(id+".axon",address).apply();
+        }catch(Exception ignored){}
+    }
     static synchronized void clear(Context c){cachedSlot="";cachedRoute=null;prefs(c).edit().clear().apply();}
     static synchronized String seeds(Context c,String key){
         Set<String> result=new LinkedHashSet<>();

@@ -2,8 +2,7 @@
 // service worker talks to the desktop translation gateway.
 chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(console.warn);
 
-const HTTP_BASE = "http://127.0.0.1:8224/api/translation/v1";
-const SOCKET_URL = "ws://127.0.0.1:8224/api/translation/v1/socket";
+const SOCKET_URL = "ws://127.0.0.1:8224/api/axon/v1/socket";
 const ALLOWED_HOSTS = new Set(["x.com", "twitter.com"]);
 const REQUEST_TIMEOUT_MS = 95000;
 const HANDSHAKE_TIMEOUT_MS = 2500;
@@ -404,36 +403,18 @@ function translateOverSocket(ws, body, signal, operation = "translate") {
       finish(new Error("translation_timeout"), null);
     }, operation === "detect" ? 5000 : REQUEST_TIMEOUT_MS);
 
-    try { ws.send(JSON.stringify({type:operation,id,...body})); }
+    try { ws.send(JSON.stringify({type:"invoke",id,capability:operation==="detect"?"language.detect":"language.translate",input:body})); }
     catch { finish(new Error("websocket_send_failed"), null); }
   });
 }
 
-async function translateOverHttp(body, token, signal, operation = "translate") {
-  const response = await fetch(HTTP_BASE + "/" + operation, {
-    method:"POST",
-    headers:{"Content-Type":"application/json","X-SixStars-Token":keyParts(token).token},
-    body:JSON.stringify(body),
-    signal:AbortSignal.any([signal, AbortSignal.timeout(operation === "detect" ? 5000 : REQUEST_TIMEOUT_MS)])
-  });
-  if (!response.ok) throw new Error("Local translation returned HTTP " + response.status);
-  return {ok:true,...await response.json(), transport:"http-fallback"};
-}
-
 async function translate(body, token, signal, operation = "translate") {
-  // Fall back to HTTP only if a socket could not be established. Once a
-  // request is sent over the socket, do not duplicate GPU work on disconnect.
-  let ws;
-  try { ws = await getSocket(token); }
-  catch (error) {
-    // Never silently fall back to another machine after binding.
-    if(await bindingFor(token))throw error;
-    try{return await translateOverHttp(body, token, signal, operation);}
-    catch{throw error;}
-  }
+  // All active clients use the authenticated Axon socket. No HTTP replay or
+  // silent local-host switch when a paired desktop is unavailable.
+  const ws = await getSocket(token);
   const result = await translateOverSocket(ws, body, signal, operation);
   return result.ok === true
-    ? {ok:true, ...result, transport:ws.browserLan?"lan-webtransport":"websocket"}
+    ? {ok:true, ...result.output, transport:ws.browserLan?"lan-webtransport":"websocket"}
     : {ok:false,error:result.error || "translation_unavailable"};
 }
 

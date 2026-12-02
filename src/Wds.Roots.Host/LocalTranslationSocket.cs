@@ -24,16 +24,20 @@ internal static class LocalTranslationSocket
     // Frontend is determined by the authenticated connection, not a field
     // supplied in the request JSON.
     internal static void Map(WebApplication app,ITranslationService browser,ITranslationService android,
-        string secret,ILanguageDetectionService detector,bool lan,CancellationToken stopping,Func<HttpContext,object?>? mobileBinding=null)
+        string secret,ILanguageDetectionService detector,bool lan,CancellationToken stopping,Func<HttpContext,object?>? mobileBinding=null,
+        AxonCapabilityRuntime? runtime=null)
     {
-        app.MapGet("/api/translation/v1/socket",(HttpContext context)=>
-            RunAsync(context,browser,secret,detector,lan&&context.Request.IsHttps,stopping,android,mobileBinding));
+        runtime??=new(browser,android,browser,detector);
+        Task Run(HttpContext context)=>RunAsync(context,browser,secret,detector,lan&&context.Request.IsHttps,stopping,android,mobileBinding,runtime);
+        app.MapGet(AxonCapabilityRuntime.SocketPath,Run);
+        // Old clients can migrate without a second execution path.
+        app.MapGet("/api/translation/v1/socket",Run);
     }
 
     public static async Task RunAsync(
         HttpContext context, ITranslationService translator, string secret,
         ILanguageDetectionService detector, bool lan = false, CancellationToken stopping = default,
-        ITranslationService? android = null,Func<HttpContext,object?>? mobileBinding=null)
+        ITranslationService? android = null,Func<HttpContext,object?>? mobileBinding=null,AxonCapabilityRuntime? runtime=null)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -53,13 +57,16 @@ internal static class LocalTranslationSocket
             return;
         }
 
+        runtime??=new(translator,android??translator,translator,detector);
+        bool CanGenerate()=>runtime.CanGenerate(context,mobile);
+        var frontend=mobile?TranslationFrontend.Android:TranslationFrontend.Browser;
         using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync(new WebSocketAcceptContext { KeepAliveInterval = mobile ? TimeSpan.Zero : TimeSpan.FromSeconds(20) });
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
         // A persistent client must not hold the host open during shutdown.
         using var abortOnStop = stopping.Register(() => { try { socket.Abort(); } catch (ObjectDisposedException) { } });
         using var sendGate = new SemaphoreSlim(1, 1);
         var active = new ConcurrentDictionary<string, CancellationTokenSource>(StringComparer.Ordinal);
-        var tasks = new ConcurrentBag<Task>();
+        var tasks = new List<Task>();
         long lastRoute=Environment.TickCount64;
 
         try
@@ -78,7 +85,7 @@ internal static class LocalTranslationSocket
             }
 
             await TrySendAsync(socket, sendGate,
-                new { type = "auth", ok = true, transport = "websocket", binding=mobile?mobileBinding?.Invoke(context):null }, lifetime.Token);
+                new { type = "auth", ok = true, transport = "websocket", binding=mobile?mobileBinding?.Invoke(context):null,axon=runtime.Address(context,mobile),capabilities=runtime.Capabilities(context,mobile) }, lifetime.Token);
 
             while (socket.State == WebSocketState.Open && !lifetime.IsCancellationRequested)
             {
@@ -119,7 +126,13 @@ internal static class LocalTranslationSocket
                         if (active.TryGetValue(id!, out var running)) { try { running.Cancel(); } catch (ObjectDisposedException) { } }
                         continue;
                     }
-                    if (type != "translate" && type != "detect") continue;
+                    string? operation=type switch{
+                        "invoke"=>GetString(root,"capability"),
+                        "translate"=>AxonCapabilityRuntime.Translate,
+                        "detect"=>AxonCapabilityRuntime.Detect,
+                        _=>null
+                    };
+                    if(operation==null)continue;
 
                     if (active.Count >= MaxInFlight)
                     {
@@ -129,17 +142,14 @@ internal static class LocalTranslationSocket
                         continue;
                     }
 
-                    TranslationRequest? request;
-                    try { request = JsonSerializer.Deserialize<TranslationRequest>(message, JsonOptions); }
-                    catch (JsonException) { request = null; }
-                    if (request == null || string.IsNullOrWhiteSpace(request.Text)
-                        || request.Text.Length > 12000)
-                    {
-                        await TrySendAsync(socket, sendGate,
-                            new { type = "result", id, ok = false, error = "invalid_request" },
-                            lifetime.Token);
+                    // Clone before releasing the JSON document. New envelopes
+                    // carry a bounded typed input object; old frames use the same dispatcher.
+                    JsonElement input=type=="invoke"&&root.TryGetProperty("input",out var payload)?payload:root;
+                    if(input.ValueKind!=JsonValueKind.Object){
+                        await TrySendAsync(socket,sendGate,new{type="result",id,ok=false,error="invalid_request"},lifetime.Token);
                         continue;
                     }
+                    input=input.Clone();
 
                     var requestCancellation =
                         CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -154,9 +164,8 @@ internal static class LocalTranslationSocket
 
                     // Do not block the receive loop: it must remain available to
                     // process cancellation and further translation requests.
-                    tasks.Add(TranslateAndRespondAsync(id!, request,
-                        mobile?android??translator:translator, detector, type == "detect", socket, sendGate, active,
-                        requestCancellation, lifetime.Token));
+                    tasks.RemoveAll(t=>t.IsCompleted);
+                    tasks.Add(InvokeAndRespondAsync(id!,operation,input,type=="invoke",runtime,frontend,CanGenerate,socket,sendGate,active,requestCancellation,lifetime.Token));
                 }
             }
         }
@@ -181,61 +190,34 @@ internal static class LocalTranslationSocket
 
     private static void Trace(string message){ Console.WriteLine("[Roots compute] " + message); Wds.Roots.Host.Runtime.RootsDailyLog.Write("compute", message); }
 
-    private static async Task TranslateAndRespondAsync(
-        string id, TranslationRequest request, ITranslationService translator,
-        ILanguageDetectionService detector, bool detectOnly, WebSocket socket, SemaphoreSlim sendGate,
-        ConcurrentDictionary<string, CancellationTokenSource> active,
-        CancellationTokenSource requestCancellation, CancellationToken lifetime)
+    private static async Task InvokeAndRespondAsync(string id,string operation,JsonElement input,bool capabilityEnvelope,
+        AxonCapabilityRuntime runtime,TranslationFrontend frontend,Func<bool> authorizedIntelligence,
+        WebSocket socket,SemaphoreSlim sendGate,ConcurrentDictionary<string,CancellationTokenSource> active,
+        CancellationTokenSource cancellation,CancellationToken lifetime)
     {
-        // Preserve per-response elapsedMs for clients, but do not log each
-        // request's size or duration in the host console/daily log.
-        try
-        {
-            if (detectOnly)
-            {
-                var detected = await detector.DetectAsync(request.Text, requestCancellation.Token);
-                if (!requestCancellation.IsCancellationRequested)
-                    await TrySendAsync(socket, sendGate, new
-                    {
-                        type = "result", id, ok = true, operation = "detect",
-                        language = detected.Language, confidence = detected.Confidence,
-                        reliable = detected.Reliable, model = detected.Model, elapsedMs = detected.ElapsedMs
-                    }, lifetime);
-                return;
-            }
-            // The model remains loaded in the independent llama.cpp process.
-            TranslationResponse answer = await translator.TranslateAsync(
-                request, requestCancellation.Token);
-            if (!requestCancellation.IsCancellationRequested)
-            {
-                await TrySendAsync(socket, sendGate, new
-                {
-                    type = "result", id, ok = true,
-                    translation = answer.Translation, sourceLang = answer.SourceLang,
-                    targetLang = answer.TargetLang, model = answer.Model,
-                    elapsedMs = answer.ElapsedMs
-                }, lifetime);
-            }
+        try{
+            object output=await runtime.InvokeAsync(operation,input,frontend,authorizedIntelligence,cancellation.Token);
+            cancellation.Token.ThrowIfCancellationRequested();
+            // The flat compatibility fields remain during rolling upgrade.
+            // New clients consume the same capability result and correlation ID.
+            var frame=new Dictionary<string,object?>{{"type","result"},{"id",id},{"ok",true},{"capability",operation}};
+            var data=JsonSerializer.SerializeToElement(output,JsonOptions);
+            if(capabilityEnvelope)frame["output"]=data;
+            else foreach(var property in data.EnumerateObject())frame.TryAdd(property.Name,property.Value);
+            await TrySendAsync(socket,sendGate,frame,lifetime);
         }
-        catch (OperationCanceledException) { /* Client cancelled or disconnected. */ }
-        catch (ArgumentException)
-        {
-            await TrySendAsync(socket, sendGate,
-                new { type = "result", id, ok = false, error = "invalid_request" }, lifetime);
+        catch(OperationCanceledException){}
+        catch(IntelligenceFailure e){
+            await TrySendAsync(socket,sendGate,new{type="result",id,ok=false,error=e.Code},lifetime);
         }
-        catch (Exception e)
-        {
-            Trace("request failed error=" + e.GetType().Name);
-            // Never log, echo or include source text or secret credentials.
-            await TrySendAsync(socket, sendGate,
-                new { type = "result", id, ok = false, error = detectOnly ? "detection_unavailable" : "translation_unavailable" },
-                lifetime);
+        catch(Exception e) when(e is ArgumentException or JsonException){
+            await TrySendAsync(socket,sendGate,new{type="result",id,ok=false,error="invalid_request"},lifetime);
         }
-        finally
-        {
-            active.TryRemove(id, out _);
-            requestCancellation.Dispose();
+        catch(Exception e){
+            Trace("capability failed error="+e.GetType().Name);
+            await TrySendAsync(socket,sendGate,new{type="result",id,ok=false,error=operation==AxonCapabilityRuntime.Detect?"detection_unavailable":operation==AxonCapabilityRuntime.Translate?"translation_unavailable":"capability_unavailable"},lifetime);
         }
+        finally{active.TryRemove(id,out _);cancellation.Dispose();}
     }
 
     private static bool IsChromeExtensionOrigin(string value)

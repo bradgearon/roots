@@ -55,11 +55,11 @@ builder.WebHost.ConfigureKestrel(k=>k.Listen(IPAddress.Loopback,0));
 await using var app=builder.Build();
 app.UseWebSockets();
 SurfaceRoutes.Map(app,secret,lotus,lotus,detector);
-app.MapGet("/api/translation/v1/socket",(HttpContext context)=>LocalTranslationSocket.RunAsync(context,lotus.Standard,secret,detector,false,ct));
+LocalTranslationSocket.Map(app,lotus.Standard,lotus.Standard,secret,detector,false,ct);
 await app.StartAsync(ct);
 string address=app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
 string wsBase=address.Replace("http://","ws://",StringComparison.Ordinal);
-var textEndpoint=new Uri(wsBase+"/api/surface/v2/text");
+var textEndpoint=new Uri(wsBase+"/api/axon/v1/surface/text");
 var audioEndpoint=new Uri(wsBase+"/api/surface/v1/audio");
 try
 {
@@ -94,7 +94,7 @@ try
         ws.Options.Proxy=null;
         ws.Options.SetRequestHeader("Origin","chrome-extension://"+new string('a',32));
         try{
-            await ws.ConnectAsync(new Uri(wsBase+"/api/translation/v1/socket"),ct);
+            await ws.ConnectAsync(new Uri(wsBase+"/api/axon/v1/socket"),ct);
             await SendJson(ws,new{type="auth",token=secret});
             using var auth=await ReceiveJson(ws);
             Check(auth.RootElement.GetProperty("ok").GetBoolean(),"Authenticated actual browser socket.");
@@ -232,6 +232,7 @@ await NativePipeChecks.RunAsync();
 await PrivateMeshChecks.RunAsync();
 await DistributedLotusChecks.RunAsync();
 await LiveLotusChecks.RunAsync();
+await AxonCapabilityChecks.RunAsync();
 ContributionChecks.Run();
 
 sealed class ControlledProvider:ITranslationService

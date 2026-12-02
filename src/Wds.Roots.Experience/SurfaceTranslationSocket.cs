@@ -111,11 +111,11 @@ internal sealed class SurfaceTranslationSocket(string tokenPath,CancellationToke
             try{
                 using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 limit.CancelAfter(TimeSpan.FromSeconds(3));
-                if(endpoint!=null&&(endpoint.Scheme!="ws"||!endpoint.IsLoopback||endpoint.AbsolutePath!="/api/surface/v2/text"))throw new ArgumentException("Translation endpoint must be the local Surface route.");
+                if(endpoint!=null&&(endpoint.Scheme!="ws"||!endpoint.IsLoopback||endpoint.AbsolutePath is not ("/api/axon/v1/surface/text" or "/api/surface/v2/text")))throw new ArgumentException("Translation endpoint must be the local Surface route.");
                 string secret=await ReadToken(limit.Token);
                 socket.Options.Proxy=null;socket.Options.SetRequestHeader("X-SixStars-Token",secret);
                 socket.Options.CollectHttpResponseDetails=true;
-                await socket.ConnectAsync(endpoint??new Uri("ws://127.0.0.1:8224/api/surface/v2/text"),limit.Token);
+                await socket.ConnectAsync(endpoint??new Uri("ws://127.0.0.1:8224/api/axon/v1/surface/text"),limit.Token);
                 reconnectAfter=0;
                 Console.Error.WriteLine("Surface: translation socket v2 connected; correlated parallel requests enabled.");
                 return current=new Connection(socket,stopping);

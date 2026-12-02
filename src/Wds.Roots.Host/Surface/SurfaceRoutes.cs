@@ -15,6 +15,7 @@ internal static class SurfaceRoutes
     {
         var sockets=new SurfaceSockets();
         app.MapGet("/api/surface/v1/text",(HttpContext context)=>sockets.TextAsync(context,secret,original,detector));
+        app.MapGet("/api/axon/v1/surface/text",(HttpContext context)=>sockets.TextParallelAsync(context,secret,parallel));
         app.MapGet("/api/surface/v2/text",(HttpContext context)=>sockets.TextParallelAsync(context,secret,parallel));
         app.MapGet("/api/surface/v1/audio",(HttpContext context)=>sockets.AudioAsync(context,secret));
     }

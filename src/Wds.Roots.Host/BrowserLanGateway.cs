@@ -205,12 +205,14 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         {await Write(output,gate,new{type="auth",ok=false,error="roots_auth_rejected"},authCt);return;}
         using var socket=new ClientWebSocket();
         socket.Options.Proxy=null;socket.Options.SetRequestHeader("Origin",origin);
-        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{_localPort}/api/translation/v1/socket"),authCt);
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{_localPort}/api/axon/v1/socket"),authCt);
         await Send(socket,JsonSerializer.SerializeToUtf8Bytes(new{type="auth",token=_secret},Json),authCt);
         using var ready=await Receive(socket,authCt);
         if(ready==null||Str(ready.RootElement,"type")!="auth"||!ready.RootElement.TryGetProperty("ok",out var ok)||ok.ValueKind!=JsonValueKind.True)
             throw new InvalidDataException("local_auth");
-        await Write(output,gate,new{type="auth",ok=true,transport="lan-webtransport",host=Environment.MachineName,pin=_stablePin,treeAvailable=_tree},authCt);
+        await Write(output,gate,new{type="auth",ok=true,transport="lan-webtransport",host=Environment.MachineName,pin=_stablePin,treeAvailable=_tree,
+            axon=ready.RootElement.TryGetProperty("axon",out var a)?a:(JsonElement?)null,
+            capabilities=ready.RootElement.TryGetProperty("capabilities",out var c)?c:(JsonElement?)null},authCt);
         using var slots=new SemaphoreSlim(8);
         var treeTasks=new List<Task>();
         var treeRequests=new ConcurrentDictionary<string,CancellationTokenSource>(StringComparer.Ordinal);
@@ -243,7 +245,7 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
                     if(treeRequests.TryGetValue(id,out var requestStop))
                         try{requestStop.Cancel();}catch(ObjectDisposedException){}
                 }
-                else if(type is "translate" or "detect" or "cancel" or "ping")
+                else if(type is "invoke" or "translate" or "detect" or "cancel" or "ping")
                 {
                     byte[] data=Encoding.UTF8.GetBytes(frame.GetRawText());
                     if(data.Length<=64*1024)await Send(socket,data,life.Token);

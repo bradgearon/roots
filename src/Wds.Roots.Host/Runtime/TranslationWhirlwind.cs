@@ -39,6 +39,13 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
     string Grants=>Path.Combine(directory,"allowed-devices.txt");
     string Bootstrap=>Path.Combine(directory,"translation-bootstrap.active.txt");
     string[] CurrentSeeds()=>ExternalNodeWorker.Seeds(data,true);
+    // Reuse the existing paired endpoint registry and its persistent denies.
+    // No new key or independent capability-specific transport.
+    internal bool IsPaired(HttpContext context)
+    {
+        string device=context.Request.Headers["X-Roots-Translation-Device"].ToString();
+        return TranslationDeviceBinding.Valid(device)&&bindings.Allowed(device,false);
+    }
     internal object? Binding(HttpContext context)
     {
         string device=context.Request.Headers["X-Roots-Translation-Device"].ToString();

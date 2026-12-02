@@ -100,8 +100,7 @@ final class LocalIntelligenceProvider {
         },()->result.completed(null,"Local inference queue is busy."));
     }
     private static void submit(Runnable task,Runnable rejected){
-        try{LocalPLaMoTranslationProvider.WORK.execute(task);}
-        catch(RejectedExecutionException e){rejected.run();}
+        LocalComputeAxon.submitIntelligence(task,rejected);
     }
     private static void cancelIdle(){
         ++epoch;

@@ -70,10 +70,10 @@ internal static class LiveLotusChecks
     {
         // Deliberately include untrusted priority metadata. The authenticated
         // transport, not the JSON fields, determines the frontend.
-        await Send(ws,new{type="translate",id,text=value,sourceLang="ja",targetLang="en",maxTokens=64,frontend="live",priority=65535},ct);
+        await Send(ws,new{type="invoke",id,capability="language.translate",input=new{text=value,sourceLang="ja",targetLang="en",maxTokens=64},frontend="live",priority=65535},ct);
         using var result=await Read(ws,ct);
         Check(result.RootElement.GetProperty("id").GetString()==id&&result.RootElement.GetProperty("ok").GetBoolean(),"Correlated frontend result.");
-        return result.RootElement.GetProperty("translation").GetString()!;
+        return result.RootElement.GetProperty("output").GetProperty("translation").GetString()!;
     }
     internal static async Task RunAsync()
     {
@@ -118,8 +118,8 @@ internal static class LiveLotusChecks
                 var addresses=app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
                 string address=addresses.Single(x=>x.StartsWith("http://",StringComparison.Ordinal));
                 string secure=addresses.Single(x=>x.StartsWith("https://",StringComparison.Ordinal));
-                var browserEndpoint=new Uri(address.Replace("http://","ws://")+"/api/translation/v1/socket");
-                var mobileEndpoint=new Uri(secure.Replace("https://","wss://")+"/api/translation/v1/socket");
+                var browserEndpoint=new Uri(address.Replace("http://","ws://")+"/api/axon/v1/socket");
+                var mobileEndpoint=new Uri(secure.Replace("https://","wss://")+"/api/axon/v1/socket");
                 using(var rejected=new ClientWebSocket()){
                     rejected.Options.Proxy=null;rejected.Options.CollectHttpResponseDetails=true;
                     rejected.Options.RemoteCertificateValidationCallback=(_,certificate,_,_)=>
@@ -130,7 +130,7 @@ internal static class LiveLotusChecks
                 }
                 using var browser=await Open(browserEndpoint,secret,false,tlsPin,ct);
                 using var mobile=await Open(mobileEndpoint,secret,true,tlsPin,ct);
-                await using(var socket=new SurfaceTranslationSocket(tokenPath,ct,new Uri(address.Replace("http://","ws://")+"/api/surface/v2/text"))){
+                await using(var socket=new SurfaceTranslationSocket(tokenPath,ct,new Uri(address.Replace("http://","ws://")+"/api/axon/v1/surface/text"))){
                     Task<SurfaceTextPacket> Request(string s,CancellationToken token)=>socket.RequestAsync(new SurfaceTextPacket(SurfaceWire.Observe,1,0,0,120,26,320,0,0,"en",s),"ja",token);
                     Check((await Request("disabled",ct)).Text=="local:disabled"&&remote.Calls.IsEmpty,"No implicit live disclosure.");
                     // All frontends enter the Lotus, but none may send private

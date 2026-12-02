@@ -44,6 +44,16 @@ public sealed class LocalTranslationLotus : ITranslationService
     public Task<TranslationResponse> TranslateRemoteAsync(TranslationRequest request,Func<CancellationToken,Task> admitted,CancellationToken ct)=>
         TranslateCoreAsync(request,AstroLane.Remote,ct,admitted);
 
+    // Other local Axon capabilities share ordinary admission without
+    // polluting translation-specific token and latency measurements.
+    public async Task<T> ExecuteStandardAsync<T>(Func<CancellationToken,Task<T>> operation,CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if(!admission.TryAcquire(AstroLane.Standard))throw new InvalidOperationException("Local Lotus capacity exhausted.");
+        try{return await operation(ct).ConfigureAwait(false);}
+        finally{admission.Release(AstroLane.Standard);}
+    }
+
     async Task<TranslationResponse> TranslateCoreAsync(TranslationRequest request,AstroLane lane,CancellationToken cancellationToken,Func<CancellationToken,Task>? admitted)
     {
         cancellationToken.ThrowIfCancellationRequested();

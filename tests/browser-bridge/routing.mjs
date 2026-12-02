@@ -28,6 +28,7 @@ class WT {
     const writable=new WritableStream({write(frame){
       const message=JSON.parse(new TextDecoder().decode(frame.subarray(4)));sent.push(message);
       const reply=message.type==="auth"?{type:"auth",ok:true,pin,host:"DESKTOP",treeAvailable:true}:
+        message.type==="invoke"&&message.capability==="language.translate"?{type:"result",id:message.id,ok:true,capability:message.capability,output:{translation:"hello"}}:
         message.type==="tree"&&message.path!=="/mesh/lotus/translate"?{type:"treeResult",id:message.id,httpOk:true,result:{ok:true,count:42}}:null;
       if(!reply)return;
       const data=new TextEncoder().encode(JSON.stringify(reply)),bytes=new Uint8Array(data.length+4);
@@ -54,6 +55,7 @@ try {
   assert.ok(fetchUrl.startsWith("http://roots-"));
   assert.ok(fetchUrl.includes(".local:8225/"));
   assert.ok(!fetchUrl.includes(key),"discovery must not transmit the key");
+  context.stateTokenForTest=key;
   context.fakeDiscover=async(_key,expectedPin)=>{
     if(!lanEnabled)throw new Error("roots_host_not_found");
     if(expectedPin&&expectedPin!==pin)throw new Error("invalid_host_identity");
@@ -66,6 +68,8 @@ try {
   assert.equal(state.hostBinding.pin,pin);
   assert.equal(connections[0].options.serverCertificateHashes[0].value.length,32);
   assert.equal((await run('treeCall("/status")')).count,42);
+  assert.equal((await run('translate({text:"bonjour",targetLang:"en"},stateTokenForTest,AbortSignal.timeout(1000))')).translation,"hello");
+  assert.ok(sent.some(m=>m.type==="invoke"&&m.capability==="language.translate"),"Translation uses the shared Axon envelope");
   const sender={id:"test-extension",url:"chrome-extension://test-extension/tree.html"};
   context.sender=sender;
   const id="12345678-1234-1234-1234-123456789abc";

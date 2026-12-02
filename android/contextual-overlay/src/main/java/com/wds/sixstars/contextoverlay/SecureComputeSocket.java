@@ -8,7 +8,8 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -16,7 +17,7 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
-/** One paired compute connection. A standard TLS WebSocket with authenticated upgrade. One in-flight envelope per socket. */
+/** One paired compute connection. A standard TLS WebSocket with authenticated upgrade. Independent correlated capability requests per socket. */
 final class SecureComputeSocket {
     private static final long RETRY_MS=8000;
     private static void trace(String message){android.util.Log.i("RootsCompute",message);}
@@ -33,7 +34,8 @@ final class SecureComputeSocket {
     }
     private final android.content.Context context;
     SecureComputeSocket(android.content.Context context){this.context=context.getApplicationContext();}
-    private final ReentrantLock exchange=new ReentrantLock();
+    private final ReentrantLock connectGate=new ReentrantLock();
+    private final Semaphore slots=new Semaphore(6);
     private final Object lifecycle=new Object();
     private volatile Session current;
     private volatile long retryAt;
@@ -42,6 +44,9 @@ final class SecureComputeSocket {
     private volatile String retryBase="",retryKey="";
     private static final class Pending {
         final CountDownLatch done=new CountDownLatch(1);
+        final String capability;
+        Pending(String capability){this.capability=capability;}
+        volatile boolean cancelled;
         volatile String reply;
         final String id=java.util.UUID.randomUUID().toString();
     }
@@ -50,7 +55,7 @@ final class SecureComputeSocket {
         final OkHttpClient client;
         final DesktopWhirlwind.TranslationTunnel tunnel;
         final CountDownLatch opened=new CountDownLatch(1);
-        final AtomicReference<Pending> pending=new AtomicReference<>();
+        final ConcurrentHashMap<String,Pending> pending=new ConcurrentHashMap<>();
         volatile WebSocket socket;
         volatile boolean open,ready,closed;
         volatile String failure="Desktop socket disconnected";
@@ -94,7 +99,7 @@ final class SecureComputeSocket {
         synchronized(lifecycle){
             if(s.closed)return;
             s.closed=true;s.open=false;s.ready=false;s.opened.countDown();
-            Pending p=s.pending.getAndSet(null);if(p!=null)p.done.countDown();
+            for(Pending p:s.pending.values())p.done.countDown();
             if(current==s){
                 current=null;retryNetwork=s.network;retryBase=s.base;retryKey=s.key;
                 retryAt=SystemClock.elapsedRealtime()+RETRY_MS;
@@ -105,12 +110,23 @@ final class SecureComputeSocket {
         s.client.dispatcher().executorService().shutdown();
         if(s.tunnel!=null)s.tunnel.close();
     }
+    void cancelIntelligence(){
+        Session s=current;
+        if(s!=null)for(Pending p:s.pending.values())if(p.capability.startsWith("intelligence.")){
+            p.cancelled=true;p.done.countDown();
+        }
+    }
     void disconnect(){
         Session old;
         synchronized(lifecycle){generation++;old=current;current=null;retryAt=0;retryNetwork=null;retryBase="";retryKey="";}
         if(old!=null)fail(old);
     }
-    private Session connect(Network network,String base,String key,String path)throws Exception{
+    private Session connect(Network network,String base,String key)throws Exception{
+        connectGate.lockInterruptibly();
+        try{return connectCore(network,base,key,"/api/axon/v1/socket");}
+        finally{connectGate.unlock();}
+    }
+    private Session connectCore(Network network,String base,String key,String path)throws Exception{
         Session s;
         long version;
         synchronized(lifecycle){
@@ -143,10 +159,10 @@ final class SecureComputeSocket {
             if(generation!=version){fail(s);throw new Failure("Desktop route changed during setup");}
             String url="wss://"+destination.substring(8);
             current=s;
-            trace(external?"Whirlwind TLS translation upgrade requested":"LAN TLS translation upgrade requested");
+            trace(external?"Whirlwind TLS Axon upgrade requested":"LAN TLS Axon upgrade requested");
             try{
                 Request.Builder request=new Request.Builder().url(url+path).header("X-SixStars-Token",key.substring(0,64));
-                if(new OverlayPreferences(context).externalTranslationEnabled()){
+                {
                     try{request.header("X-Roots-Translation-Device",DesktopWhirlwind.translationIdentity(context));}
                     catch(Exception|LinkageError unavailable){}
                 }
@@ -159,12 +175,15 @@ final class SecureComputeSocket {
                             if("auth".equals(frame.optString("type"))){
                                 if(!frame.optBoolean("ok"))throw new IOException("Authentication rejected");
                                 PairedTranslationRoutes.accept(context,s.key,frame.optJSONObject("binding"));
+                                PairedTranslationRoutes.acceptAxon(context,s.key,frame);
                                 s.ready=true;s.opened.countDown();return;
                             }
                             if("route".equals(frame.optString("type"))){PairedTranslationRoutes.accept(context,s.key,frame.optJSONObject("binding"));return;}
-                            Pending p=s.pending.get();
-                            if(p==null||p.reply!=null||!"result".equals(frame.optString("type"))||!p.id.equals(frame.optString("id")))throw new IOException("Unexpected frame");
-                            p.reply=message;p.done.countDown();
+                            if("pong".equals(frame.optString("type")))return;
+                            if(!"result".equals(frame.optString("type")))throw new IOException("Unexpected frame");
+                            Pending p=s.pending.get(frame.optString("id"));
+                            // Cancelled/late results must not tear down other capabilities.
+                            if(p!=null&&p.reply==null){p.reply=message;p.done.countDown();}
                         }catch(Exception e){s.failure="Invalid desktop JSON response";fail(s);}
                     }
                     @Override public void onMessage(WebSocket ws,okio.ByteString bytes){fail(s);}
@@ -196,67 +215,63 @@ final class SecureComputeSocket {
     }
     /** Authenticated route maintenance, with no inference or captured text. */
     boolean refreshRoute(Network network,String base,String key)throws Exception{
-        if(!exchange.tryLock())return false;
-        Session s=null;
+        if(!connectGate.tryLock())return false;
         try{
-            s=connect(network,base,key,"/api/translation/v1/socket");
+            Session s=connectCore(network,base,key,"/api/axon/v1/socket");
             if(s.closed||!s.ready)throw new IOException("Paired route unavailable");
-            if(new OverlayPreferences(context).externalTranslationEnabled())s.socket.send("{\"type\":\"route\"}");
+            s.socket.send("{\"type\":\"route\"}");
             return true;
-        }catch(Exception e){if(s!=null)fail(s);throw e;}
-        finally{exchange.unlock();}
+        }finally{connectGate.unlock();}
     }
-    /** Connect on demand, or reuse the already authenticated pairing lane. */
     JSONObject translate(Network network,String base,String key,JSONObject payload,Runnable started)throws Exception{
-        return runRequest(network,base,key,payload,30000,started);
+        return invoke(network,base,key,"language.translate",payload.getJSONObject("request"),30000,started).getJSONObject("output");
     }
     JSONObject detect(Network network,String base,String key,String text)throws Exception{
-        return runRequest(network,base,key,new JSONObject().put("kind","detect")
-            .put("request",new JSONObject().put("text",text)),2500,()->{});
+        return invoke(network,base,key,"language.detect",new JSONObject().put("text",text),2500,()->{}).getJSONObject("output");
     }
-    private JSONObject runRequest(Network network,String base,String key,JSONObject payload,long timeout,Runnable started)throws Exception{
-        if(!exchange.tryLock())throw new IOException("Compute socket busy");
-        Session s=null;
-        try{
-            s=connect(network,base,key,"/api/translation/v1/socket");
-            if(s==null)throw new IOException("Compute socket unavailable");
-            JSONObject reply=request(s,payload,timeout,started);
-            s.ready=true;return reply;
-        }catch(Exception e){if(s!=null)fail(s);throw e;}
-        finally{exchange.unlock();}
+    JSONObject intelligence(Network network,String base,String key,JSONObject payload,boolean generate)throws Exception{
+        JSONObject frame=invoke(network,base,key,generate?"intelligence.generate":"intelligence.health",
+            payload==null?new JSONObject():payload,generate?90000:12000,()->{});
+        return frame.getJSONObject("output");
     }
-    private boolean authorized(Session s){
+    private boolean authorized(Session s,String operation){
         OverlayPreferences p=new OverlayPreferences(context);
-        if(!p.enabled()||!p.desktopTranslationEnabled()||!s.key.equals(OverlayTranslationKeyStore.read(context)))return false;
+        boolean permitted=operation.startsWith("intelligence.")?p.desktopIntelligenceEnabled():p.enabled()&&p.desktopTranslationEnabled();
+        if(!permitted||!s.key.equals(OverlayTranslationKeyStore.read(context)))return false;
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
         if(cm==null||!s.network.equals(cm.getActiveNetwork()))return false;
-        if(s.tunnel!=null)return p.externalTranslationEnabled();
-        return s.base.equals(p.bridgeUrl());
+        return s.tunnel!=null?p.externalTranslationEnabled():s.base.equals(p.bridgeUrl());
     }
-    private JSONObject request(Session s,JSONObject payload,long timeout)throws Exception{
-        return request(s,payload,timeout,()->{});
-    }
-    private JSONObject request(Session s,JSONObject payload,long timeout,Runnable started)throws Exception{
-        if(s.closed||s.socket==null)throw new IOException("Compute socket closed");
-        Pending pending=new Pending();
-        String id=pending.id;
+    private JSONObject invoke(Network network,String base,String key,String operation,JSONObject input,long timeout,Runnable started)throws Exception{
+        // Check capability consent before dialing as well as before sending.
+        OverlayPreferences permission=new OverlayPreferences(context);
+        if(operation.startsWith("intelligence.")?!permission.desktopIntelligenceEnabled():!permission.enabled()||!permission.desktopTranslationEnabled())throw new Failure("Axon capability disabled");
+        if(!slots.tryAcquire())throw new Failure("Axon request capacity exhausted");
+        Session s=null;Pending pending=new Pending(operation);boolean sent=false,complete=false;
         try{
-            JSONObject input=payload.getJSONObject("request");
-            input.put("type","detect".equals(payload.optString("kind"))?"detect":"translate").put("id",id);
-            if(!s.pending.compareAndSet(null,pending))throw new IOException("Compute socket busy");
-            if(!authorized(s)||s.closed||!s.socket.send(input.toString()))throw new IOException("Compute permission or route changed");
-            trace("request="+id+" JSON frame queued over TLS");
-            started.run();
+            s=connect(network,base,key);
+            if(s.closed||!s.ready||!authorized(s,operation))throw new Failure("Axon permission or route changed");
+            s.pending.put(pending.id,pending);
+            JSONObject frame=new JSONObject().put("type","invoke").put("id",pending.id).put("capability",operation).put("input",input);
+            if(s.closed||!authorized(s,operation)||!s.socket.send(frame.toString()))throw new Failure("Axon send failed");
+            sent=true;started.run();
             if(!pending.done.await(timeout,TimeUnit.MILLISECONDS))throw new Failure("Desktop inference response timed out");
+            if(pending.cancelled)throw new Failure("Axon capability cancelled");
             if(s.closed||pending.reply==null)throw new Failure(s.failure);
-            JSONObject reply=new JSONObject(pending.reply);
+            JSONObject reply=new JSONObject(pending.reply);complete=true;
+            if(!authorized(s,operation))throw new Failure("Axon permission or route changed");
             if(!reply.optBoolean("ok"))throw new Failure("Desktop inference rejected: "+safeError(reply.optString("error")));
-            trace("request="+id+" TLS response received");
+            if(!operation.equals(reply.optString("capability")))throw new Failure("Mismatched Axon capability result");
             return reply;
-        }catch(Exception e){throw new Failure("Request "+id+": "+reason(e));}
-        finally{s.pending.compareAndSet(pending,null);}
+        }finally{
+            if(s!=null){
+                s.pending.remove(pending.id,pending);
+                if(sent&&!complete&&!s.closed)try{s.socket.send(new JSONObject().put("type","cancel").put("id",pending.id).toString());}catch(Exception ignored){}
+            }
+            slots.release();
+        }
     }
     private static String safeError(String error){
-        return java.util.Set.of("invalid_request","translation_unavailable","detection_unavailable","too_many_requests","duplicate_id").contains(error)?error:"unknown_error";
+        return java.util.Set.of("invalid_request","translation_unavailable","detection_unavailable","too_many_requests","duplicate_id","capability_denied","capability_unavailable","unsupported_capability","intelligence_unavailable","intelligence_timeout","busy","model_mismatch","backend_model_mismatch").contains(error)?error:"unknown_error";
     }
 }
