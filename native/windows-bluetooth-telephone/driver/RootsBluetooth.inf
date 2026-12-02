@@ -1,0 +1,58 @@
+; Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+; Custom local service only. No class filter, HFP replacement, or radio match.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Bluetooth
+ClassGuid={e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider=%Company%
+CatalogFile=RootsBluetooth.cat
+DriverVer=12/02/2026,0.1.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Company%=Roots,NTamd64
+
+[Roots.NTamd64]
+%Device%=Roots_Install,BTHENUM\{593ad0a5-58d4-47a5-8d22-380ac4675171}
+
+[DestinationDirs]
+Roots_Copy=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+RootsBluetooth.sys=1
+
+[Roots_Install.NT]
+CopyFiles=Roots_Copy
+
+[Roots_Copy]
+RootsBluetooth.sys
+
+[Roots_Install.NT.HW]
+AddReg=Roots_Security
+
+[Roots_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Roots_Install.NT.Services]
+AddService=RootsBluetooth,0x00000002,Roots_Service
+
+[Roots_Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\RootsBluetooth.sys
+
+[Roots_Install.NT.Wdf]
+KmdfService=RootsBluetooth,Roots_Wdf
+
+[Roots_Wdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+Company="We Develop Software LLC"
+Device="Roots Bluetooth SCO Qualification"
+Disk="Roots Bluetooth Driver"
