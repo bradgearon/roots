@@ -2,15 +2,28 @@ param([ValidateSet('desktop','android','all')][string]$Target='all')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $crate=Join-Path $root 'native\whirlwind'
-if(-not (Get-Command cargo -ErrorAction SilentlyContinue)){throw 'Install Rust via rustup (stable MSVC) before building Whirlwind.'}
+# Iroh and its dependencies require newer Rust than the legacy 1.82 toolchain.
+# Pin the compiler for this build only; do not change rustup defaults or update other projects.
+$toolchain='1.100.1-x86_64-pc-windows-msvc'
+if(-not (Get-Command rustup -ErrorAction SilentlyContinue)){throw 'Install rustup from https://rustup.rs/ before building Whirlwind (Windows MSVC).'}
+$installed=@(& rustup toolchain list)
+if($LASTEXITCODE -ne 0){throw 'Could not enumerate installed Rust toolchains.'}
+if(-not ($installed | Where-Object { ($_ -split '\s+')[0] -eq $toolchain })){
+    Write-Host "Installing pinned Whirlwind Rust toolchain: $toolchain"
+    & rustup toolchain install $toolchain --profile minimal
+    if($LASTEXITCODE -ne 0){throw "Could not install Whirlwind Rust toolchain $toolchain."}
+}
+Write-Host "Whirlwind Rust toolchain: $toolchain"
+& rustup run $toolchain cargo --version
+if($LASTEXITCODE -ne 0){throw "Could not run Cargo from $toolchain."}
 Push-Location $crate
 try{
     if($Target -in @('desktop','all')){
-        & cargo build --release --bin roots-whirlwind
+        & rustup run $toolchain cargo build --release --bin roots-whirlwind
         if($LASTEXITCODE -ne 0){throw 'Whirlwind desktop build failed'}
     }
     if($Target -in @('android','all')){
-        if(-not (Get-Command cargo-ndk -ErrorAction SilentlyContinue)){throw 'Install cargo-ndk explicitly with cargo install cargo-ndk, then rerun.'}
+        if(-not (Get-Command cargo-ndk -ErrorAction SilentlyContinue)){throw "Install cargo-ndk explicitly with rustup run $toolchain cargo install cargo-ndk, then rerun."}
         $ndk=$env:ANDROID_NDK_HOME
         if(-not $ndk){
             $sdk=$env:ANDROID_HOME
@@ -29,7 +42,9 @@ try{
         if(-not $ndk -or -not(Test-Path (Join-Path $ndk 'source.properties'))){throw 'Set ANDROID_NDK_HOME to an installed Android NDK.'}
         $env:ANDROID_NDK_HOME=$ndk
         $out=Join-Path $root 'android\.roots-whirlwind\jniLibs'
-        & cargo ndk -t arm64-v8a -p 26 -o $out build --release --lib
+        & rustup target add --toolchain $toolchain aarch64-linux-android
+        if($LASTEXITCODE -ne 0){throw 'Could not install the Whirlwind Android Rust target.'}
+        & rustup run $toolchain cargo ndk -t arm64-v8a -p 26 -o $out build --release --lib
         if($LASTEXITCODE -ne 0){throw 'Whirlwind Android build failed'}
         Write-Host "Android native library: $out"
     }
