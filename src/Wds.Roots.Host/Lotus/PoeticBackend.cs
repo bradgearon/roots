@@ -42,14 +42,16 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             !dlls.Any(p=>Path.GetFileName(p).Equals("ggml.dll",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
         await VerifyVersionAsync(s.EnginePath,ct);
-        bool questEngine=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)))
-            .AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
+        byte[] library=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)));
+        bool questEngine=library.AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
+        if(s.PagedValues&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
+            throw new InvalidOperationException("Value paging requires the new patched CPU engine. Rebuild with build-poetic-quest.cmd -Cpu.");
         if(s.QuestPages>0&&!questEngine)
             throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(questEngine?"off":"auto"));
+        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(questEngine?"off":"auto")+"|paged-v="+s.PagedValues);
         foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
             ct.ThrowIfCancellationRequested();
             var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
@@ -108,7 +110,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
     {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false)
     {
         p.CheckUnchanged();RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
@@ -126,6 +128,8 @@ internal sealed class PoeticBackend : IAsyncDisposable
             "--sleep-idle-seconds","-1","--slots","--slot-save-path",dir+Path.DirectorySeparatorChar,
             "--alias",alias,"--api-key",secret,"--jinja","--no-webui"})start.ArgumentList.Add(arg);
         start.Environment.Remove("ROOTS_QUEST_PAGES");
+        start.Environment.Remove("ROOTS_KV_PAGE_MODE");
+        if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?"worker":"owner";
         if(p.Settings.QuestPages>0)
             start.Environment["ROOTS_QUEST_PAGES"]=p.Settings.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
         // Patched exact mode uses the same non-flash graph as Quest for
@@ -244,7 +248,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         var reply=await Post("slots/0?action=restore",new {filename=Path.GetFileName(index.FilePath)},ct);
         if(reply.GetProperty("id_slot").GetInt32()!=0||reply.GetProperty("n_restored").GetInt32()!=m.Tokens||
             reply.GetProperty("n_read").GetInt64()!=m.Bytes)
-            throw new InvalidDataException("Native restore did not consume the verified complete checkpoint.");
+            throw new InvalidDataException("Native restore did not consume the verified core checkpoint.");
         return tokens;
     }
     static void DeleteScratch(string path)
