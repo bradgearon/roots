@@ -105,6 +105,8 @@
     try{
       const state=await computeRequest("lotus/live");
       byId("liveEnabled").checked=state.policy.enabled;
+      byId("liveBrowser").checked=state.policy.browserEnabled===true;
+      byId("liveAndroid").checked=state.policy.androidEnabled===true;
       byId("livePreferRemote").checked=state.policy.preferRemote;
       byId("liveBudget").value=state.policy.remoteBudgetMs;
       const list=byId("livePeers");list.replaceChildren();
@@ -116,6 +118,12 @@
       }
       byId("liveStatus").textContent=state.address+" · "+(state.active?"active":"dormant")+" · "+state.outstanding+" needs · "+
         state.routes.length+" warm peers · "+state.remoteAccepted+" remote / "+state.localAccepted+" local";
+      const frontends=byId("liveFrontends");frontends.replaceChildren();
+      for(const f of state.frontends||[]){
+        const row=document.createElement("div");row.textContent=f.frontend+" · "+f.outstanding+" needs · "+f.remoteAccepted+
+          " remote / "+f.localAccepted+" local · "+(f.remoteEnabled?"remote allowed":"local only");
+        frontends.append(row);
+      }
       const history=byId("liveHistory");history.replaceChildren();
       for(const h of state.history||[]){
         const row=document.createElement("div");
@@ -132,7 +140,7 @@
     const button=byId("liveSave");button.disabled=true;
     try{
       const peers=Array.from(byId("livePeers").querySelectorAll("input[data-live-peer]:checked")).map(x=>x.dataset.livePeer);
-      await computeRequest("lotus/live",{enabled:byId("liveEnabled").checked,peers,remoteBudgetMs:Number(byId("liveBudget").value),preferRemote:byId("livePreferRemote").checked});
+      await computeRequest("lotus/live",{enabled:byId("liveEnabled").checked,browserEnabled:byId("liveBrowser").checked,androidEnabled:byId("liveAndroid").checked,peers,remoteBudgetMs:Number(byId("liveBudget").value),preferRemote:byId("livePreferRemote").checked});
       await showCompute(computeToken);
     }catch{byId("liveStatus").textContent="Unable to apply live policy. Select bound private Axons and a valid budget.";}
     finally{button.disabled=false;}

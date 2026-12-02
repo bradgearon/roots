@@ -50,7 +50,8 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     }
     internal void AttachAstro(AstroLocalMonitor monitor,AstroComputeRuntime runtime)
     { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime); }
-    internal Wds.Roots.Api.Translation.ITranslationService LiveTranslation(AstroComputeRuntime runtime)=>_mesh?.LiveTranslation(runtime)??runtime.Local;
+    internal Wds.Roots.Api.Translation.ITranslationService LiveTranslation(AstroComputeRuntime runtime,TranslationFrontend frontend=TranslationFrontend.Live)=>
+        _mesh?.LiveTranslation(runtime,frontend)??(frontend==TranslationFrontend.Live?runtime.Local:runtime.Local.Standard);
     DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
     record AstroGrantRequest(string Pin,bool Enabled);

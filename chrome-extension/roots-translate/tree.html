@@ -73,13 +73,15 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <h3>Private Axon intelligence status</h3><div id="astroPeers"></div>
 <h3>Private distributed translation</h3>
 <p class="muted">Remote serving is off on startup. Grant specific private Axons access to this device separately from selecting recipients for an explicit text batch. No automatic screen or audio offloading.</p>
-<h3>Continuous Surface and speech translation Lotus</h3>
-<p class="muted">Off at startup. Selected private Axons may receive actual live recognized text, including speech transcripts. Do not enable for peers you do not trust with that text.</p>
-<label><input type="checkbox" id="liveEnabled"> Allow continuous remote translation</label><br>
+<h3>Continuous translation Lotus</h3>
+<p class="muted">Each frontend uses the shared Lotus. Remote text sharing starts disabled. Selected private Axons may receive actual text from the enabled sources, including transcripts or webpage/app content. Select only trusted peers.</p>
+<label><input type="checkbox" id="liveEnabled"> Allow remote Surface and speech translation</label><br>
+<label><input type="checkbox" id="liveBrowser"> Allow remote Chrome extension translation</label><br>
+<label><input type="checkbox" id="liveAndroid"> Allow remote paired Android translation</label><br>
 <label><input type="checkbox" id="livePreferRemote"> Prefer eligible remote providers even when local is faster</label><br>
 <label>Remote attempt budget (ms) <input id="liveBudget" type="number" min="1000" max="15000" value="5000"></label>
 <div id="livePeers"></div><button id="liveSave" type="button">Apply live Lotus policy</button>
-<div id="liveStatus" role="status"></div><div id="liveHistory"></div>
+<div id="liveStatus" role="status"></div><div id="liveFrontends"></div><div id="liveHistory"></div>
 <div id="computeStatus" role="status"></div>
 <label><input id="computeEnabled" type="checkbox"> Serve authorized private Axons</label><br>
 <label><input id="computeReciprocal" type="checkbox"> Require reciprocal contributions (starter allowance below)</label><br>

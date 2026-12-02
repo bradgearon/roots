@@ -13,7 +13,15 @@ namespace Wds.Roots.Host;
 
 // Outbound disclosure is separate from permission to serve others.
 // The selection is intentionally session-local and starts disabled.
-internal sealed record LiveLotusPolicy(bool Enabled=false,string[]? Peers=null,int RemoteBudgetMs=5000,bool PreferRemote=false);
+internal enum TranslationFrontend { Live, Browser, Android }
+internal sealed record LiveLotusPolicy(bool Enabled=false,string[]? Peers=null,int RemoteBudgetMs=5000,bool PreferRemote=false,
+    bool BrowserEnabled=false,bool AndroidEnabled=false)
+{
+    internal bool AnyRemote=>Enabled||BrowserEnabled||AndroidEnabled;
+    internal bool Permits(TranslationFrontend frontend)=>frontend switch{
+        TranslationFrontend.Live=>Enabled,TranslationFrontend.Browser=>BrowserEnabled,
+        TranslationFrontend.Android=>AndroidEnabled,_=>false};
+}
 
 internal sealed partial class DesktopMeshService
 {
@@ -28,6 +36,8 @@ internal sealed partial class DesktopMeshService
     {
         internal LiveLotusPolicy Policy {get;}=policy;
         internal CancellationTokenSource Stop {get;}=new();
+        internal long LastDemand;
+        internal int Demand;
     }
     LiveSelection liveSelection=new(new());
     LiveRoute[] liveRoutes=[];
@@ -35,16 +45,18 @@ internal sealed partial class DesktopMeshService
     Task? liveWorker;
     long liveLastActivity,liveSequence,liveRemoteAccepted,liveLocalAccepted,liveFailed,liveCancelled,liveConnected;
     int liveOutstanding,liveRemoteActive;
-    internal ITranslationService LiveTranslation(AstroComputeRuntime runtime)=>new LiveView(this,runtime);
-    sealed class LiveView(DesktopMeshService owner,AstroComputeRuntime runtime):ITranslationService
+    readonly long[] frontendAccepted=new long[3],frontendLocal=new long[3];
+    readonly int[] frontendOutstanding=new int[3];
+    internal ITranslationService LiveTranslation(AstroComputeRuntime runtime,TranslationFrontend frontend=TranslationFrontend.Live)=>new LiveView(this,runtime,frontend);
+    sealed class LiveView(DesktopMeshService owner,AstroComputeRuntime runtime,TranslationFrontend frontend):ITranslationService
     {
-        public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken ct)=>owner.TranslateLiveAsync(runtime,request,ct);
+        public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken ct)=>owner.TranslateLiveAsync(runtime,request,frontend,ct);
     }
     internal void SetLivePolicy(LiveLotusPolicy policy)
     {
         string[] peers=policy.Peers??[];
         if(peers.Length>8||peers.Any(p=>!MeshGraphItem.IsHash(p))||peers.Distinct(StringComparer.Ordinal).Count()!=peers.Length||
-            policy.RemoteBudgetMs is <1000 or >15000||policy.Enabled&&peers.Length==0)throw new ArgumentException("Invalid live Lotus policy.");
+            policy.RemoteBudgetMs is <1000 or >15000||policy.AnyRemote&&peers.Length==0)throw new ArgumentException("Invalid live Lotus policy.");
         LiveSelection previous;
         lock(_gate){
             if(peers.Any(pin=>!_peers.Any(p=>p.Pin==pin)))throw new ArgumentException("Select existing private Axons only.");
@@ -63,7 +75,7 @@ internal sealed partial class DesktopMeshService
     }
     bool LiveAllowed(LiveSelection selection,string pin)=>
         ReferenceEquals(selection,Volatile.Read(ref liveSelection))&&!selection.Stop.IsCancellationRequested&&
-        selection.Policy.Enabled&&selection.Policy.Peers?.Contains(pin,StringComparer.Ordinal)==true&&PrivateAllowed(pin);
+        selection.Policy.AnyRemote&&selection.Policy.Peers?.Contains(pin,StringComparer.Ordinal)==true&&PrivateAllowed(pin);
     string LiveAddress=>"root://id/"+_identity.Pin+"/lotus/"+LotusAnnouncement.LogicalId(_identity.Pin).ToString("N");
     internal object LiveStatus()
     {
@@ -75,6 +87,9 @@ internal sealed partial class DesktopMeshService
             remoteAccepted=Interlocked.Read(ref liveRemoteAccepted),localAccepted=Interlocked.Read(ref liveLocalAccepted),
             failed=Interlocked.Read(ref liveFailed),cancelled=Interlocked.Read(ref liveCancelled),
             connectionsOpened=Interlocked.Read(ref liveConnected),
+            frontends=Enum.GetValues<TranslationFrontend>().Select(f=>new {frontend=f.ToString().ToLowerInvariant(),
+                outstanding=Volatile.Read(ref frontendOutstanding[(int)f]),remoteAccepted=Interlocked.Read(ref frontendAccepted[(int)f]),
+                localAccepted=Interlocked.Read(ref frontendLocal[(int)f]),remoteEnabled=selection.Policy.Permits(f)}).ToArray(),
             routes=routes.Where(r=>r.Mux.Alive&&LiveAllowed(selection,r.Pin)).Select(r=>{
                 var o=r.Offer;return new {pin=r.Pin,active=r.Busy,available=o?.ExpiresUnixMs>now?o.Available:0,
                     prefill=o?.PrefillTokensPerSecond,decode=o?.DecodeTokensPerSecond,exchangeMs=r.ExchangeMs,expires=o?.ExpiresUnixMs};
@@ -95,12 +110,14 @@ internal sealed partial class DesktopMeshService
         AstroComputeOffer? offer;
         long sent;
         double exchangeMs;
+        // Low byte total lanes, next byte ordinary lanes: reserve atomically.
         int busy;
         internal string Pin {get;}
         internal LotusMux Mux {get;}
         internal AstroComputeOffer? Offer=>Volatile.Read(ref offer);
         internal double ExchangeMs=>Volatile.Read(ref exchangeMs);
-        internal int Busy=>Volatile.Read(ref busy);
+        internal int Busy=>Volatile.Read(ref busy)&255;
+        internal int OrdinaryBusy=>(Volatile.Read(ref busy)>>8)&255;
         internal string Challenge=>session.Challenge;
         internal byte[] Certificate=>peerCertificate;
         internal bool Matches(LiveSelection s,string g)=>ReferenceEquals(s,selection)&&generation==g&&Mux.Alive;
@@ -125,18 +142,22 @@ internal sealed partial class DesktopMeshService
             Volatile.Write(ref offer,value);owner.routeHistory?.Offer(value);
             return Task.CompletedTask;
         }
-        internal bool TryReserve()
+        internal bool TryReserve(TranslationFrontend frontend)
         {
             var o=Offer;
             if(!Mux.Alive||o==null||o.ExpiresUnixMs<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())return false;
-            int prior;
+            bool ordinary=frontend!=TranslationFrontend.Live;
+            int limit=Math.Min(2,o.Available),prior;
             do{
                 prior=Volatile.Read(ref busy);
-                if(prior>=Math.Min(2,o.Available))return false;
-            }while(Interlocked.CompareExchange(ref busy,prior+1,prior)!=prior);
+                if((prior&255)>=limit)return false;
+                // Browser and Android share one ordinary lane per peer. If
+                // live remote is enabled, do not take the only offered lane.
+                if(ordinary&&(((prior>>8)&255)>=1||selection.Policy.Enabled&&limit<2))return false;
+            }while(Interlocked.CompareExchange(ref busy,prior+1+(ordinary?256:0),prior)!=prior);
             return true;
         }
-        internal void Release()=>Interlocked.Decrement(ref busy);
+        internal void Release(TranslationFrontend frontend)=>Interlocked.Add(ref busy,-1-(frontend==TranslationFrontend.Live?0:256));
         internal async Task Announce(CancellationToken ct)
         {
             if(!owner.LiveAllowed(selection,Pin))throw new IOException("Live Lotus selection withdrawn.");
@@ -144,7 +165,7 @@ internal sealed partial class DesktopMeshService
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var announcement=new LotusAnnouncement(LotusAnnouncement.LogicalId(owner._identity.Pin),owner.liveInstance,
                 checked((ulong)Interlocked.Increment(ref owner.liveSequence)),now,now+30_000,runtime.Profile,
-                Math.Clamp(Volatile.Read(ref owner.liveOutstanding),0,64),stats?.Accepted??0,stats?.Failed??0,
+                Math.Clamp(Volatile.Read(ref selection.Demand),0,64),stats?.Accepted??0,stats?.Failed??0,
                 stats?.ObservedMs??0,Math.Min(now,stats?.ObservedAt??0));
             using var key=owner._identity.Certificate.GetECDsaPrivateKey()??throw new CryptographicException("Requester key.");
             Interlocked.Exchange(ref sent,Stopwatch.GetTimestamp());
@@ -185,13 +206,13 @@ internal sealed partial class DesktopMeshService
             while(!ct.IsCancellationRequested){
                 await liveWake.WaitAsync(TimeSpan.FromSeconds(10),ct);
                 var selection=Volatile.Read(ref liveSelection);
-                var last=Volatile.Read(ref liveLastActivity);
-                bool active=last>0&&(Volatile.Read(ref liveOutstanding)>0||Environment.TickCount64-last<LiveIdleMs);
+                var last=Volatile.Read(ref selection.LastDemand);
+                bool active=last!=0&&(Volatile.Read(ref selection.Demand)>0||Environment.TickCount64-last<LiveIdleMs);
                 foreach(var old in routes.Where(r=>!active||!r.Matches(selection,RouteGenerationFor(r.Pin))||!LiveAllowed(selection,r.Pin)).ToArray()){
                     routes.Remove(old);old.Mux.Abort();await old.DisposeAsync();
                 }
                 Volatile.Write(ref liveRoutes,routes.ToArray());
-                if(active&&runtime.Profile.Length==32&&selection.Policy.Enabled){
+                if(active&&runtime.Profile.Length==32&&selection.Policy.AnyRemote){
                     using var refresh=CancellationTokenSource.CreateLinkedTokenSource(ct,selection.Stop.Token);
                     var desired=(selection.Policy.Peers??[]).Where(p=>LiveAllowed(selection,p)).ToArray();
                     // Existing connections refresh their signed offers and
@@ -220,17 +241,23 @@ internal sealed partial class DesktopMeshService
     }
     // The first need triggers discovery; no request waits for a cold route.
     // Every subsequent element can independently use a current warm offer.
-    async Task<TranslationResponse> TranslateLiveAsync(AstroComputeRuntime runtime,TranslationRequest request,CancellationToken ct)
+    async Task<TranslationResponse> TranslateLiveAsync(AstroComputeRuntime runtime,TranslationRequest request,TranslationFrontend frontend,CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        long last=Interlocked.Exchange(ref liveLastActivity,Environment.TickCount64);
+        Interlocked.Exchange(ref liveLastActivity,Environment.TickCount64);
         Interlocked.Increment(ref liveOutstanding);
-        // Cold failures retry in the control worker on its bounded refresh
-        // cadence; isolated frontend elements never each initiate a dial.
-        if(last==0||Environment.TickCount64-last>=LiveIdleMs)WakeLive();
+        Interlocked.Increment(ref frontendOutstanding[(int)frontend]);
+        var selection=Volatile.Read(ref liveSelection);
+        bool share=selection.Policy.Permits(frontend)&&runtime.Profile.Length==32&&!_lifetime.IsCancellationRequested;
+        if(share){
+            long last=Interlocked.Exchange(ref selection.LastDemand,Environment.TickCount64);
+            Interlocked.Increment(ref selection.Demand);
+            // Only consented frontend demand is announced. Local-only
+            // browser/mobile use must not activate remote discovery.
+            if(last==0||Environment.TickCount64-last>=LiveIdleMs)WakeLive();
+        }
         try{
-            var selection=Volatile.Read(ref liveSelection);
-            if(selection.Policy.Enabled&&runtime.Profile.Length==32&&!_lifetime.IsCancellationRequested){
+            if(share){
                 var routes=Volatile.Read(ref liveRoutes);
                 if(routes.Length>0){
                     byte[]? input=null;
@@ -260,23 +287,24 @@ internal sealed partial class DesktopMeshService
                             }
                             return predicted;
                         }
-                        foreach(var route in routes.Where(r=>LiveAllowed(selection,r.Pin)).OrderBy(Estimate)){
+                        foreach(var route in routes.Where(r=>LiveAllowed(selection,r.Pin)&&r.Matches(selection,RouteGenerationFor(r.Pin))).OrderBy(Estimate)){
                             ct.ThrowIfCancellationRequested();
                             double estimate=Estimate(route);long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                             if(!double.IsFinite(estimate)||estimate+250>=end-now||
-                                !selection.Policy.PreferRemote&&runtime.Local.Capacity.Active<runtime.Local.Capacity.ReservedRealtime&&estimate>=localEstimate||
-                                !route.TryReserve())continue;
+                                !selection.Policy.PreferRemote&&LocalAvailable(runtime.Local.Capacity,frontend)&&estimate>=localEstimate||
+                                !route.TryReserve(frontend))continue;
                             long expires=Math.Min(end,now+Math.Clamp((long)(estimate*2+1000),1000,selection.Policy.RemoteBudgetMs));
                             var claim=ledger.Claim(0,route.Pin,now,expires);
-                            if(claim==null){route.Release();break;}
+                            if(claim==null){route.Release(frontend);break;}
                             var response=new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
                             Guid attempt=Guid.NewGuid();
-                            var task=Task.Run(()=>RunLiveAttemptAsync(runtime,selection,route,key,input,request.MaxTokens,claim,ledger,response,ct));
+                            var task=Task.Run(()=>RunLiveAttemptAsync(runtime,selection,route,key,input,request.MaxTokens,claim,ledger,response,frontend,ct));
                             liveAttempts[attempt]=task;
                             _=task.ContinueWith(_=>liveAttempts.TryRemove(attempt,out var ignored),CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
                             var translated=await response.Task.WaitAsync(ct);
                             if(translated!=null){
                                 Interlocked.Increment(ref liveRemoteAccepted);
+                                Interlocked.Increment(ref frontendAccepted[(int)frontend]);
                                 return new TranslationResponse{Translation=translated,SourceLang=request.SourceLang??"auto",TargetLang=request.TargetLang,ElapsedMs=Math.Max(0,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-now)};
                             }
                             ledger.Abandon(claim);
@@ -286,14 +314,23 @@ internal sealed partial class DesktopMeshService
             }
             // Same actual provider and live slot budget, no batch/discovery
             // wait, no disk operation and no additional local network hop.
-            var value=await runtime.Local.TranslateAsync(request,ct);
-            Interlocked.Increment(ref liveLocalAccepted);return value;
+            var local=frontend==TranslationFrontend.Live?(ITranslationService)runtime.Local:runtime.Local.Standard;
+            var value=await local.TranslateAsync(request,ct);
+            Interlocked.Increment(ref liveLocalAccepted);
+            Interlocked.Increment(ref frontendLocal[(int)frontend]);return value;
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){Interlocked.Increment(ref liveCancelled);throw;}
         catch{Interlocked.Increment(ref liveFailed);throw;}
-        finally{Interlocked.Exchange(ref liveLastActivity,Environment.TickCount64);Interlocked.Decrement(ref liveOutstanding);}
+        finally{
+            if(share){Interlocked.Exchange(ref selection.LastDemand,Environment.TickCount64);Interlocked.Decrement(ref selection.Demand);}
+            Interlocked.Exchange(ref liveLastActivity,Environment.TickCount64);Interlocked.Decrement(ref liveOutstanding);
+            Interlocked.Decrement(ref frontendOutstanding[(int)frontend]);
+        }
     }
+    static bool LocalAvailable(AstroOperationCapacity c,TranslationFrontend frontend)=>
+        frontend==TranslationFrontend.Live?c.Active<c.ReservedRealtime:
+        c.Active<c.Capacity&&c.StandardActive+c.RemoteActive<c.Capacity-c.ReservedRealtime;
     async Task RunLiveAttemptAsync(AstroComputeRuntime runtime,LiveSelection selection,LiveRoute route,LotusWorkKey key,
-        byte[] input,int maxTokens,ChunkClaim claim,LotusChunkLedger ledger,TaskCompletionSource<string?> response,CancellationToken caller)
+        byte[] input,int maxTokens,ChunkClaim claim,LotusChunkLedger ledger,TaskCompletionSource<string?> response,TranslationFrontend frontend,CancellationToken caller)
     {
         Interlocked.Increment(ref liveRemoteActive);
         long started=Stopwatch.GetTimestamp();LotusMux.Lane? lane=null;
@@ -301,7 +338,7 @@ internal sealed partial class DesktopMeshService
         try{
             using var attempt=CancellationTokenSource.CreateLinkedTokenSource(caller,selection.Stop.Token,route.Mux.Token,_lifetime.Token);
             attempt.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1,claim.ExpiresUnixMs-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())));
-            void Authorize(){if(!LiveAllowed(selection,route.Pin))throw new IOException("Live Lotus selection withdrawn.");}
+            void Authorize(){if(!selection.Policy.Permits(frontend)||!LiveAllowed(selection,route.Pin))throw new IOException("Live Lotus selection withdrawn.");}
             Authorize();lane=route.Mux.Open(key.Request);
             await ExecuteWorkAsync(lane.Wire,route.Pin,route.Challenge,route.Certificate,runtime,key,input,maxTokens,claim,ledger,
                 translated=>{accepted=true;response.TrySetResult(translated);},Authorize,attempt.Token);
@@ -315,7 +352,7 @@ internal sealed partial class DesktopMeshService
                 if(lane!=null)await lane.CancelRemote();
             }
         }finally{
-            lane?.Dispose();route.Release();Interlocked.Decrement(ref liveRemoteActive);
+            lane?.Dispose();route.Release(frontend);Interlocked.Decrement(ref liveRemoteActive);
             response.TrySetResult(null);
         }
     }
