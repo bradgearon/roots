@@ -27,8 +27,9 @@ inline const char *mode() {
     const char *s=std::getenv("ROOTS_KV_PAGE_MODE");
     return s?s:"";
 }
-inline bool enabled() { return std::strcmp(mode(),"owner")==0||std::strcmp(mode(),"worker")==0; }
-inline bool worker() { return std::strcmp(mode(),"worker")==0; }
+inline bool enabled() { return std::strcmp(mode(),"owner")==0||std::strcmp(mode(),"worker")==0||std::strcmp(mode(),"owner-gpu")==0||std::strcmp(mode(),"worker-gpu")==0; }
+inline bool worker() { return std::strcmp(mode(),"worker")==0||std::strcmp(mode(),"worker-gpu")==0; }
+inline bool cpu_worker() { return std::strcmp(mode(),"worker")==0; }
 inline bool slot_path(const std::string &path) {
     auto name=fs::path(path).filename().string();
     return enabled()&&(name=="state-1.bin"||name=="state-2.bin");
