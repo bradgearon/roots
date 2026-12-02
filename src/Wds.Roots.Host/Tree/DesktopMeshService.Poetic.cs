@@ -8,7 +8,7 @@ namespace Wds.Roots.Host;
 
 internal sealed partial class DesktopMeshService
 {
-    const string PoeticOp="lotus.poetic.state.v2";
+    const string PoeticOp="lotus.poetic.state.v3";
     PoeticPrepared? poeticProvider;
     string? poeticArmed;
     DateTimeOffset poeticArmUntil;
@@ -195,13 +195,39 @@ internal sealed partial class DesktopMeshService
     async Task ServePoeticAsync(SslStream tls,PoeticLease lease)
     {
         var ct=lease.Token;var wire=PoeticWireFor(tls,()=>RequirePoetic(lease));
-        await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct);
+        await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:true);
         var initial=await PoeticCache.ReceiveAsync(wire,engine.FileFor(1),lease.Run,1,null,ct);
-        int[] baseTokens=await engine.RestoreAsync(initial.Index,ct);
-        RequirePoetic(lease);await WriteAsync(tls,ReadyCheckpoint(initial.Index,initial.Transfer),ct);
+        ValuePageReceiver? basePages=null;
+        int[] baseTokens;
+        var initialAck=ReadyCheckpoint(initial.Index,initial.Transfer);
+        if(lease.Provider.Settings.PagedValues){
+            basePages=await ValuePageReceiver.ReceiveAsync(wire,tls,initial.Index,null,ct);
+            baseTokens=PoeticCache.ReadSlotTokens(initial.Index.FilePath);
+            if(baseTokens.Length!=initial.Index.Manifest.Tokens)throw new InvalidDataException("Initial core token count.");
+            await basePages.SeedAsync(ct);basePages.Attach(initialAck);
+        }else baseTokens=await engine.RestoreAsync(initial.Index,ct);
+        RequirePoetic(lease);await WriteAsync(tls,initialAck,ct);
         var updated=await PoeticCache.ReceiveAsync(wire,engine.FileFor(2),lease.Run,2,initial.Index,ct);
         if(CommonPrefix(baseTokens,PoeticCache.ReadSlotTokens(updated.Index.FilePath))<Math.Max(1,baseTokens.Length-16))
             throw new InvalidDataException("The new state does not preserve the shared prefix.");
+        if(basePages!=null){
+            var pages=await ValuePageReceiver.ReceiveAsync(wire,tls,updated.Index,basePages,ct);
+            // The native restore reads resident keys and structural metadata.
+            // Only the final value page per layer is materialized here.
+            int[] pagedTokens=await pages.WithBrokerAsync(()=>engine.RestoreAsync(updated.Index,ct),lease);
+            var ready=ReadyCheckpoint(updated.Index,updated.Transfer);pages.Attach(ready);
+            RequirePoetic(lease);await WriteAsync(tls,ready,ct);
+            var generated=await pages.WithBrokerAsync(()=>engine.CompleteAsync(pagedTokens,PoeticBackend.WriteTokens,ct),lease);
+            RequirePoetic(lease);
+            var result=PoeticMessage("poetic.result.v1",lease.Run);
+            result["digest"]=updated.Index.Manifest.Digest;result["text"]=generated.Text;
+            result["metrics"]=JsonSerializer.SerializeToNode(generated.Metrics,WireOptions);pages.Attach(result);
+            await WriteAsync(tls,result,ct);
+            var accepted=await ReadAsync(tls,ct);CheckPoetic(accepted,"poetic.result.accepted.v1",lease.Run);
+            if(S(accepted,"digest")!=updated.Index.Manifest.Digest||S(accepted,"pages_digest")!=pages.Digest)
+                throw new InvalidDataException("Paged result receipt.");
+            return;
+        }
         int[] continuation=await engine.RestoreAsync(updated.Index,ct);
         RequirePoetic(lease);await WriteAsync(tls,ReadyCheckpoint(updated.Index,updated.Transfer),ct);
 
@@ -280,8 +306,13 @@ internal sealed partial class DesktopMeshService
             var wire=PoeticWireFor(session.Tls,()=>RequirePoetic(lease));
             await Emit(new("SharingBackground","Selected peer authorized. Sending initial state inventory and requested binary blocks."));
             var baseTransfer=await PoeticCache.SendAsync(wire,first,ct);
-            VerifyCheckpointAck(await ReadAsync(session.Tls,ct),first,baseTransfer);
-            await Emit(new("BackgroundRestored","Peer restored the initial token sequence and native state.",baseTransfer));
+            var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
+            var initialAck=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
+            VerifyCheckpointAck(initialAck,first,baseTransfer);
+            var baseStats=firstPages?.Verify(initialAck);
+            await Emit(new(firstPages==null?"BackgroundRestored":"BackgroundSeeded",firstPages==null?
+                "Peer restored the initial token sequence and native state.":
+                "Peer retained the key core, value inventory and first/last value pages.",baseTransfer,PageStats:baseStats));
 
             var a=await local.CompleteAsync(initialTokens,PoeticBackend.WriteTokens,ct);
             await Emit(new("OpeningWritten","Local writer completed the opening.",Metrics:a.Metrics,Text:a.Text));
@@ -309,10 +340,14 @@ internal sealed partial class DesktopMeshService
             var second=await local.SaveAsync(request.Run,2,tokens,first.Manifest.Digest,ct);
             await Emit(new("SharingDelta","Publishing revision 2; peer requests missing content hashes only.",Metrics:extended.Metrics));
             var delta=await PoeticCache.SendAsync(wire,second,ct,first);
-            VerifyCheckpointAck(await ReadAsync(session.Tls,ct),second,delta);
-            await Emit(new("DeltaRestored","Peer reconstructed and restored the verified revised state.",delta));
+            var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
+            var deltaAck=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
+            VerifyCheckpointAck(deltaAck,second,delta);
+            var restoredStats=secondPages?.Verify(deltaAck);
+            await Emit(new("DeltaRestored",secondPages==null?"Peer reconstructed and restored the verified revised state.":
+                "Peer restored the key core; remaining value pages can fault in on live attention.",delta,PageStats:restoredStats));
 
-            var answer=await ReadAsync(session.Tls,ct);CheckPoetic(answer,"poetic.result.v1",request.Run);
+            var answer=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);CheckPoetic(answer,"poetic.result.v1",request.Run);
             RequirePoetic(lease);
             string continuation=S(answer,"text");
             var m=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
@@ -323,14 +358,20 @@ internal sealed partial class DesktopMeshService
                 m.QuestEvents>0&&(m.QuestSelectedPages==0||m.QuestSelectedPages==m.QuestEligiblePages)||
                 !double.IsFinite(m.PromptMs)||m.PromptMs<0||!double.IsFinite(m.GenerationMs)||m.GenerationMs<0)
                 throw new InvalidDataException("Poetic continuation receipt invalid.");
-            await Emit(new("ContinuationWritten","Remote writer completed the second half.",Metrics:m,Text:continuation));
+            var finalStats=secondPages?.Verify(answer);
+            await Emit(new("ContinuationWritten","Remote writer completed the second half.",Metrics:m,Text:continuation,PageStats:finalStats));
             var receipt=PoeticMessage("poetic.result.accepted.v1",request.Run);receipt["digest"]=second.Manifest.Digest;
+            if(secondPages!=null)receipt["pages_digest"]=secondPages.Digest;
             await WriteAsync(session.Tls,receipt,ct);
             if(lease.Provider.Settings.QuestPages>0&&m.QuestEvents==0){
                 await Emit(new("Unqualified","Both halves retained, but no actual native Quest pruning was observed on the worker. Try a longer context or lower page budget."));
                 return;
             }
-            await Emit(m.CachedTokens>0&&(delta.ReusedBytes+delta.CompressionSavedBytes)>0
+            if(finalStats!=null&&(m.CachedTokens<tokens.Length-1||finalStats.RequestedPages+finalStats.ReusedPages<=restoredStats!.ResidentPages)){
+                await Emit(new("Unqualified","Paged run did not demonstrate full-prefix native reuse and additional value-page hydration during inference."));
+                return;
+            }
+            await Emit(m.CachedTokens>0&&(delta.ReusedBytes+delta.CompressionSavedBytes+(finalStats==null?0:finalStats.InventoryBytes-finalStats.RequestedBytes))>0
                 ?new("Completed","Both halves retained; native cache reuse and binary transfer savings reported. Review continuity.")
                 :new("Unqualified","Both halves retained, but native cache reuse or binary transfer savings was zero."));
         }
