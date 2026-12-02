@@ -1,0 +1,316 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Net.Security;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Wds.Roots.Api.Lotus;
+
+namespace Wds.Roots.Host;
+
+internal sealed partial class DesktopMeshService
+{
+    const string PoeticOp="lotus.poetic.state.v1";
+    PoeticPrepared? poeticProvider;
+    string? poeticArmed;
+    DateTimeOffset poeticArmUntil;
+    bool poeticPreparing;
+    long poeticPermit;
+    PoeticLease? poeticActive;
+
+    sealed class PoeticLease(PoeticPrepared provider,Guid run,string peer,bool incoming,
+        AstroComputeRuntime? runtime,IDisposable? reservation,CancellationTokenSource stop)
+    {
+        internal PoeticPrepared Provider {get;}=provider;
+        internal Guid Run {get;}=run;
+        internal string Peer {get;}=peer;
+        internal bool Incoming {get;}=incoming;
+        internal AstroComputeRuntime? Runtime {get;}=runtime;
+        internal IDisposable? Reservation {get;}=reservation;
+        internal CancellationTokenSource Stop {get;}=stop;
+        internal CancellationToken Token=>Stop.Token;
+        internal TaskCompletionSource Done {get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    internal object PoeticStatus()
+    {
+        lock(_gate)return new {
+            ready=poeticProvider!=null,preparing=poeticPreparing,busy=poeticActive!=null,
+            model=poeticProvider?.ModelName,profile=poeticProvider?.Profile,localPin=_identity.Pin,
+            peers=_peers.Select(p=>new {pin=p.Pin,host=p.Host}).ToArray(),
+            listening=_enabled&&_lan&&_listener!=null,
+            armedPeer=poeticArmUntil>DateTimeOffset.UtcNow?poeticArmed:null,armUntil=poeticArmUntil,
+            activeRun=poeticActive?.Run,receiving=poeticActive?.Incoming,
+            astroSharing=compute?.Budget.Policy.Enabled??false,reciprocalOnly=compute?.Budget.Policy.ReciprocalOnly??false
+        };
+    }
+
+    internal async Task<object> PreparePoeticAsync(PoeticPrepare request,CancellationToken ct)
+    {
+        string? peer=string.IsNullOrWhiteSpace(request.ArmPeer)?null:request.ArmPeer;
+        long permit;
+        lock(_gate){
+            if(poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested)
+                throw new InvalidOperationException("A Poetic operation is already active.");
+            if(peer!=null&&(!PoeticCache.IsDigest(peer)||!PrivateAllowed(peer)))
+                throw new ArgumentException("Arm one currently bound private Axon.");
+            if(peer!=null&&compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false})
+                throw new InvalidOperationException("Enable Astro remote sharing first; this experiment does not settle reciprocal credit.");
+            poeticPreparing=true;poeticProvider=null;poeticArmed=null;poeticArmUntil=default;
+            permit=++poeticPermit;
+        }
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(5));
+        try{
+            var p=await PoeticPrepared.PrepareAsync(PoeticProvider.Read(),deadline.Token);
+            lock(_gate){
+                deadline.Token.ThrowIfCancellationRequested();
+                if(permit!=poeticPermit||peer!=null&&!PrivateAllowed(peer))
+                    throw new OperationCanceledException("Poetic permission withdrawn.");
+                poeticProvider=p;poeticArmed=peer;
+                poeticArmUntil=peer==null?default:DateTimeOffset.UtcNow.AddMinutes(15);
+            }
+        }finally{lock(_gate)poeticPreparing=false;}
+        return PoeticStatus();
+    }
+
+    internal object StopPoetic()
+    {
+        PoeticLease? active;
+        lock(_gate){++poeticPermit;poeticArmed=null;poeticArmUntil=default;active=poeticActive;}
+        if(active!=null)try{active.Stop.Cancel();}catch(ObjectDisposedException){}
+        return PoeticStatus();
+    }
+
+    PoeticLease? BeginPoetic(Guid run,string peer,string? profile,bool incoming,CancellationToken ct)
+    {
+        lock(_gate){
+            var p=poeticProvider;
+            if(run==Guid.Empty||poeticPreparing||poeticActive!=null||p==null||
+                _lifetime.IsCancellationRequested||!PrivateAllowed(peer))return null;
+            if(profile!=null&&!string.Equals(p.Profile,profile,StringComparison.Ordinal))return null;
+            AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
+            if(incoming){
+                if(poeticArmed!=peer||poeticArmUntil<=DateTimeOffset.UtcNow)return null;
+                runtime=compute;
+                if(runtime==null)return null;
+                reservation=runtime.ReservePoetic(p.Gpu,p.ModelBytes);
+                if(reservation==null)return null;
+                poeticArmed=null;poeticArmUntil=default;
+            }
+            var stop=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
+            stop.CancelAfter(TimeSpan.FromMinutes(10));
+            var lease=new PoeticLease(p,run,peer,incoming,runtime,reservation,stop);
+            poeticActive=lease;return lease;
+        }
+    }
+
+    void RequirePoetic(PoeticLease lease)
+    {
+        lease.Token.ThrowIfCancellationRequested();
+        if(!PrivateAllowed(lease.Peer)||
+            lease.Incoming&&(lease.Runtime==null||!ReferenceEquals(Volatile.Read(ref compute),lease.Runtime)||
+                !lease.Runtime.MayContinuePoetic(lease.Provider.Gpu)))
+            throw new IOException("Poetic Axon authorization or Astro headroom withdrawn.");
+    }
+
+    async Task WatchPoeticAsync(PoeticLease lease)
+    {
+        try{
+            while(!lease.Token.IsCancellationRequested){
+                RequirePoetic(lease);await Task.Delay(250,lease.Token);
+            }
+        }catch(OperationCanceledException) when(lease.Token.IsCancellationRequested){}
+        catch(IOException){lease.Stop.Cancel();}
+    }
+
+    async Task FinishPoeticAsync(PoeticLease lease,Task watch)
+    {
+        try{lease.Stop.Cancel();await watch;}
+        finally{
+            lease.Reservation?.Dispose();
+            lock(_gate){if(ReferenceEquals(poeticActive,lease))poeticActive=null;}
+            lease.Stop.Dispose();lease.Done.TrySetResult();
+        }
+    }
+
+    async Task DrainPoeticAsync()
+    {
+        PoeticLease? current;
+        lock(_gate)current=poeticActive;
+        if(current!=null){try{current.Stop.Cancel();}catch(ObjectDisposedException){}await current.Done.Task;}
+    }
+
+    static PoeticWire PoeticWireFor(SslStream tls,Action require)=>new(
+        async (max,ct)=>{require();return await ReadBinaryAsync(tls,max,ct);},
+        async (frame,ct)=>{require();await WriteBinaryAsync(tls,frame,ct);});
+
+    static JsonObject PoeticMessage(string op,Guid run)
+    {
+        var o=Message(op);o["run"]=run.ToString("N");return o;
+    }
+    static void CheckPoetic(JsonObject o,string op,Guid run)
+    {
+        Check(o);if(S(o,"op")!=op||S(o,"run")!=run.ToString("N"))
+            throw new InvalidDataException("Poetic control correlation.");
+    }
+
+    static JsonObject ReadyCheckpoint(PoeticIndex i,PoeticTransfer t)
+    {
+        var o=PoeticMessage("poetic.checkpoint.ready.v1",i.Manifest.Run);
+        o["revision"]=i.Manifest.Revision;o["digest"]=i.Manifest.Digest;o["tokens"]=i.Manifest.Tokens;
+        o["payload_bytes"]=t.PayloadBytes;o["state_bytes"]=t.StateBytes;o["framed_bytes"]=t.FramedBytes;
+        o["sent_blocks"]=t.SentBlocks;return o;
+    }
+    static void VerifyCheckpointAck(JsonObject ack,PoeticIndex i,PoeticTransfer t)
+    {
+        CheckPoetic(ack,"poetic.checkpoint.ready.v1",i.Manifest.Run);
+        if(N(ack,"revision")!=i.Manifest.Revision||S(ack,"digest")!=i.Manifest.Digest||
+            N(ack,"tokens")!=i.Manifest.Tokens||ack["payload_bytes"]?.GetValue<long>()!=t.PayloadBytes||
+            ack["state_bytes"]?.GetValue<long>()!=t.StateBytes||ack["framed_bytes"]?.GetValue<long>()!=t.FramedBytes||
+            N(ack,"sent_blocks")!=t.SentBlocks)throw new InvalidDataException("Peer checkpoint receipt mismatch.");
+    }
+
+    async Task AcceptPoeticAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,
+        CancellationToken handshake,CancellationToken ct)
+    {
+        if(!B(request,"session")||!Guid.TryParseExact(S(request,"run"),"N",out var run)||
+            !PoeticCache.IsDigest(S(request,"profile"))){
+            await WriteAsync(tls,Error("invalid_poetic_request"),handshake);return;
+        }
+        var lease=BeginPoetic(run,member,S(request,"profile"),true,ct);
+        if(lease==null){await WriteAsync(tls,Error("poetic_not_armed_profile_mismatch_or_astro_busy"),handshake);return;}
+        var watch=WatchPoeticAsync(lease);
+        try{
+            RequirePoetic(lease);
+            var ready=PoeticMessage(PoeticOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
+            if(enroll)ready["member_token"]=grant;
+            await WriteAsync(tls,ready,handshake);
+            await ServePoeticAsync(tls,lease);
+        }catch(Exception e) when(e is not OutOfMemoryException){
+            // Never inject JSON into an unfinished binary frame or echo peer data.
+            Console.Error.WriteLine("Poetic worker stopped: "+e.GetType().Name);
+        }finally{await FinishPoeticAsync(lease,watch);}
+    }
+
+    async Task ServePoeticAsync(SslStream tls,PoeticLease lease)
+    {
+        var ct=lease.Token;var wire=PoeticWireFor(tls,()=>RequirePoetic(lease));
+        await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct);
+        var initial=await PoeticCache.ReceiveAsync(wire,engine.FileFor(1),lease.Run,1,null,ct);
+        int[] baseTokens=await engine.RestoreAsync(initial.Index,ct);
+        RequirePoetic(lease);await WriteAsync(tls,ReadyCheckpoint(initial.Index,initial.Transfer),ct);
+        var updated=await PoeticCache.ReceiveAsync(wire,engine.FileFor(2),lease.Run,2,initial.Index,ct);
+        if(CommonPrefix(baseTokens,PoeticCache.ReadSlotTokens(updated.Index.FilePath))<Math.Max(1,baseTokens.Length-16))
+            throw new InvalidDataException("The new state does not preserve the shared prefix.");
+        int[] continuation=await engine.RestoreAsync(updated.Index,ct);
+        RequirePoetic(lease);await WriteAsync(tls,ReadyCheckpoint(updated.Index,updated.Transfer),ct);
+
+        // The owner may disconnect while the model is running. Observe that
+        // independently so generation cannot outlive the authorized session.
+        Task<JsonObject> acknowledgement=ReadAsync(tls,ct);
+        Task<(string Text,PoeticMetrics Metrics)> inference=engine.CompleteAsync(continuation,PoeticBackend.WriteTokens,ct);
+        try{
+            if(await Task.WhenAny(inference,acknowledgement)!=inference){
+                lease.Stop.Cancel();throw new IOException("Poetic owner disconnected or acknowledged early.");
+            }
+            var generated=await inference;
+            RequirePoetic(lease);
+            var answer=PoeticMessage("poetic.result.v1",lease.Run);
+            answer["digest"]=updated.Index.Manifest.Digest;answer["text"]=generated.Text;
+            answer["metrics"]=JsonSerializer.SerializeToNode(generated.Metrics,WireOptions);
+            await WriteAsync(tls,answer,ct);
+            var receipt=await acknowledgement;CheckPoetic(receipt,"poetic.result.accepted.v1",lease.Run);
+            if(S(receipt,"digest")!=updated.Index.Manifest.Digest)throw new InvalidDataException("Poetic result receipt.");
+        }finally{
+            lease.Stop.Cancel();
+            try{await inference;}catch{}
+            try{await acknowledgement;}catch{}
+        }
+    }
+
+    static int CommonPrefix(int[] a,int[] b)
+    {
+        int n=0;while(n<a.Length&&n<b.Length&&a[n]==b[n])n++;return n;
+    }
+
+    static string Objective(PoeticRunRequest request)=>
+        "You are the opening author in a two-author poetic Lotus. Both authors share exactly the same background. "+
+        "Compose the first half of a short poetic story, approximately 120-160 words. Respect every relevant detail in the notes. "+
+        "Write only literary prose, without analysis or headings. Leave a natural transition for the other author, not a conclusion.\n"+
+        "Title: "+request.Title+"\nShared background and notes:\n"+request.Notes;
+
+    internal async Task RunPoeticAsync(PoeticRunRequest request,Func<PoeticEvent,Task> publish,CancellationToken caller)
+    {
+        request.Validate();
+        var lease=BeginPoetic(request.Run,request.Peer,null,false,caller)
+            ??throw new InvalidOperationException("Prepare a local model, enable private Mesh, and select one bound peer.");
+        var watch=WatchPoeticAsync(lease);
+        PoeticJournal? journal=null;string stage="Preparing";
+        async Task Emit(PoeticEvent e)
+        {
+            journal!.Record(e);stage=e.Stage;await publish(e);
+        }
+        try{
+            journal=new PoeticJournal(request,lease.Provider.Profile);
+            await Emit(new("Preparing","Starting isolated, pinned native inference on this device."));
+            var ct=lease.Token;
+            await using var local=await PoeticBackend.StartAsync(lease.Provider,ct);
+            var objective=Objective(request);
+            PoeticBackend.Chat[] opening=[new("user",objective)];
+            int[] initialTokens=await local.TemplateAsync(opening,ct);
+            var prefill=await local.CompleteAsync(initialTokens,0,ct);
+            var first=await local.SaveAsync(request.Run,1,initialTokens,PoeticCache.EmptyDigest,ct);
+            await Emit(new("BackgroundPrepared","Prefilled shared notes and saved real native state.",Metrics:prefill.Metrics));
+
+            RequirePoetic(lease);
+            var requestHeader=PoeticMessage(PoeticOp,request.Run);requestHeader["profile"]=lease.Provider.Profile;
+            var connected=await ConnectAsync(Current(request.Peer),requestHeader,ct);
+            using var session=connected.Item1;
+            CheckPoetic(connected.Item2,PoeticOp,request.Run);
+            if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
+            var wire=PoeticWireFor(session.Tls,()=>RequirePoetic(lease));
+            await Emit(new("SharingBackground","Selected peer authorized. Sending initial state inventory and requested binary blocks."));
+            var baseTransfer=await PoeticCache.SendAsync(wire,first,ct);
+            VerifyCheckpointAck(await ReadAsync(session.Tls,ct),first,baseTransfer);
+            await Emit(new("BackgroundRestored","Peer restored the initial token sequence and native state.",baseTransfer));
+
+            var a=await local.CompleteAsync(initialTokens,PoeticBackend.WriteTokens,ct);
+            await Emit(new("OpeningWritten","Local writer completed the opening.",Metrics:a.Metrics,Text:a.Text));
+            PoeticBackend.Chat[] next=[new("user",objective),new("assistant",a.Text),
+                new("user","You are the second author in the same poetic Lotus. Continue the preceding opening as its second half. "+
+                    "Use the same shared notes, characters, imagery and established events. Do not repeat the opening. "+
+                    "Write only the continuation in approximately 120-160 words and give it a satisfying ending.")];
+            int[] tokens=await local.TemplateAsync(next,ct);
+            if(CommonPrefix(initialTokens,tokens)<Math.Max(1,initialTokens.Length-16))
+                throw new InvalidDataException("The model chat template rewrote the shared prefix.");
+            var extended=await local.CompleteAsync(tokens,0,ct);
+            var second=await local.SaveAsync(request.Run,2,tokens,first.Manifest.Digest,ct);
+            await Emit(new("SharingDelta","Publishing revision 2; peer requests missing content hashes only.",Metrics:extended.Metrics));
+            var delta=await PoeticCache.SendAsync(wire,second,ct);
+            VerifyCheckpointAck(await ReadAsync(session.Tls,ct),second,delta);
+            await Emit(new("DeltaRestored","Peer reconstructed and restored the verified revised state.",delta));
+
+            var answer=await ReadAsync(session.Tls,ct);CheckPoetic(answer,"poetic.result.v1",request.Run);
+            RequirePoetic(lease);
+            string continuation=S(answer,"text");
+            var m=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
+            if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(continuation)||continuation.Length>12000||
+                m==null||m.CachedTokens<0||m.CachedTokens>tokens.Length||m.PromptTokens<0||m.PromptTokens>tokens.Length||
+                m.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
+                !double.IsFinite(m.PromptMs)||m.PromptMs<0||!double.IsFinite(m.GenerationMs)||m.GenerationMs<0)
+                throw new InvalidDataException("Poetic continuation receipt invalid.");
+            await Emit(new("ContinuationWritten","Remote writer completed the second half.",Metrics:m,Text:continuation));
+            var receipt=PoeticMessage("poetic.result.accepted.v1",request.Run);receipt["digest"]=second.Manifest.Digest;
+            await WriteAsync(session.Tls,receipt,ct);
+            await Emit(m.CachedTokens>0&&delta.ReusedBytes>0
+                ?new("Completed","Both halves retained; native cache reuse and changed-block savings reported. Review continuity.")
+                :new("Unqualified","Both halves retained, but native cache reuse or delta byte savings was zero."));
+        }
+        catch(Exception e) when(e is not OutOfMemoryException){
+            var failure=new PoeticEvent(lease.Token.IsCancellationRequested?"Interrupted":"Blocked",stage+": "+e.GetType().Name);
+            if(journal!=null){
+                try{journal.Record(failure);}catch(IOException){}
+                try{if(!caller.IsCancellationRequested)await publish(failure);}catch(IOException){}
+            }else throw;
+        }finally{await FinishPoeticAsync(lease,watch);}
+    }
+}
