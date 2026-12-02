@@ -20,6 +20,8 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     const int Port=8233, FrameLimit=256*1024, PageSize=256, BatchSize=32;
     static readonly JsonSerializerOptions WireOptions=new(JsonSerializerDefaults.Web){Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
     readonly DesktopTreeService _tree;
+    readonly MeshNetworkProfile? networkProfile;
+    bool RouteAllowed(IPAddress address,IPAddress? local)=>networkProfile?.Allow(address,local)??DesktopMeshNetwork.SameSubnet(address,local);
     readonly DesktopMeshIdentity _identity;
     readonly DesktopPublicAxonService? _public;
     readonly string _publicError="";
@@ -65,9 +67,10 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             return new {ok=true,running=true};
         }
     }
-    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null)
+    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null)
     {
-        _tree=tree;_directory=directory;_lan=lan;
+        if(tree==null&&networkProfile==null)throw new ArgumentNullException(nameof(tree));
+        _tree=tree!;_directory=directory;_lan=lan;this.networkProfile=networkProfile;
         _identity=new DesktopMeshIdentity(directory);
         string file=Path.Combine(directory,"peers.protected");
         _peers=File.Exists(file)?JsonSerializer.Deserialize<List<MeshInvitation>>(_identity.ReadProtected(file))??[]:[];
@@ -76,12 +79,14 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         LoadAstroGrants();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
-        if(_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
+        if(networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
         {
             try{_public=new DesktopPublicAxonService(tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
+        StartPresence();
     }
+    internal int ListenerPort {get{lock(_gate)return (_listener?.LocalEndpoint as IPEndPoint)?.Port??0;}}
     public object Status()
     {
         lock(_gate)return new { enabled=_enabled,lan=_lan,listening=_listener!=null,status=_status,pin=_identity.Pin,
@@ -94,7 +99,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
-        lock(_gate)return _listener==null?[]:DesktopMeshNetwork.Hosts().Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
+        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
     }
     public void Enable(bool enabled)
     {
@@ -105,12 +110,13 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             if(enabled)File.WriteAllText(path,"1");else File.Delete(path);
             _enabled=enabled;
             if(enabled)Start();else Stop();
+            WakePresence();
         }
     }
     void Start()
     {
         if(_listener!=null||!_lan||!_enabled)return;
-        var listener=new TcpListener(IPAddress.Any,Port);
+        var listener=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??Port);
         try
         {
             listener.Start(8);
@@ -136,7 +142,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=peer.Pin).Append(peer).ToList();
             if(updated.Count>8)throw new ArgumentException("At most eight bound peers.");
-            SavePeers(updated);_peers=updated;
+            SavePeers(updated);_peers=updated;WakePresence();
         }
     }
     public void BlockPublic(string pin,bool blocked)
@@ -150,7 +156,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=pin).ToList();
             SavePeers(updated);_peers=updated;
-            RemoveAstroGrant(pin);
+            RemoveAstroGrant(pin);RemovePresence(pin);
         }
     }
     void SavePeers(List<MeshInvitation> peers)
@@ -215,7 +221,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             {
                 var client=await listener.AcceptTcpClientAsync(ct);
                 if(_handlers.Count>=8||client.Client.RemoteEndPoint is not IPEndPoint remote||
-                    client.Client.LocalEndPoint is not IPEndPoint local||!DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))
+                    client.Client.LocalEndPoint is not IPEndPoint local||!RouteAllowed(remote.Address,local.Address))
                 {client.Dispose();continue;}
                 int id=Interlocked.Increment(ref _serial);
                 Task job=ServeAsync(client,ct);_handlers[id]=job;
@@ -237,7 +243,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         {
             try
             {
-                JsonObject request;string member,grant;bool enroll,persistent;
+                JsonObject request;string member,grant,nonce;byte[] memberCertificate;bool enroll,persistent;
                 using(var initial=Deadline(ct,8000))
                 {
                     await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{
@@ -251,22 +257,31 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                     enroll=DesktopMeshIdentity.Equal(_identity.Enrollment,S(request,"token"));
                     if(!enroll&&!DesktopMeshIdentity.Equal(grant,S(request,"token")))
                     {await WriteAsync(tls,Error("unauthorized"),initial.Token);return;}
-                    string nonce=DesktopMeshIdentity.Nonce();
+                    nonce=DesktopMeshIdentity.Nonce();
                     var challenge=Message("member_challenge");challenge["nonce"]=nonce;await WriteAsync(tls,challenge,initial.Token);
                     var proof=await ReadAsync(tls,initial.Token);
                     if(N(proof,"version")!=1||S(proof,"op")!="member_proof"||!DesktopMeshIdentity.Verify(S(proof,"certificate"),S(proof,"proof"),_identity.Pin,member,nonce))
                     {await WriteAsync(tls,Error("member_proof_failed"),initial.Token);return;}
+                    memberCertificate=Convert.FromBase64String(S(proof,"certificate"));
                     persistent=B(request,"session");
                 }
                 bool first=true;
                 while(!ct.IsCancellationRequested)
                 {
                     if(client.Client.RemoteEndPoint is not IPEndPoint remote||client.Client.LocalEndPoint is not IPEndPoint local||
-                        !DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))return;
+                        !RouteAllowed(remote.Address,local.Address))return;
                     using(var work=Deadline(ct))
                     {
                         byte[]? binary=null;
                         string op=S(request,"op");
+                        if(first&&op=="mesh.presence.v1")
+                        {
+                            if(!persistent||!PrivateAllowed(member)){await WriteAsync(tls,Error("presence_not_granted"),work.Token);return;}
+                            var ready=Message(op);ready["session"]=true;ready["binary_presence_v1"]=true;
+                            if(enroll)ready["member_token"]=grant;
+                            await WriteAsync(tls,ready,work.Token);
+                            await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
+                        }
                         var response=op=="lotus.astro.status"?RespondAstro(request,member,out binary):
                             op=="inventory"&&B(request,"binary_inventory_v1")?RespondBinaryInventory(request,out binary):Respond(request);
                         if(first&&enroll&&!response.ContainsKey("error"))response["member_token"]=grant;
@@ -280,7 +295,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                     request=await ReadAsync(tls,idle.Token);
                 }
             }
-            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException)
+            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException or InvalidDataException or System.Security.Cryptography.CryptographicException)
             { /* Never log peer content or tokens. The next request can reconnect. */ }
         }
     }
@@ -348,21 +363,24 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         _demand.AddOrUpdate(id,1,(_,v)=>Math.Min(1000,v+1));
     }
 
-    sealed class Session(TcpClient client,SslStream tls) : IDisposable
+    sealed class Session(TcpClient client,SslStream tls,string challenge) : IDisposable
     {
         public SslStream Tls=>tls;
+        public string Challenge=>challenge;
+        public IPAddress RemoteAddress=>((IPEndPoint)client.Client.RemoteEndPoint!).Address;
         public void Dispose(){tls.Dispose();client.Dispose();}
     }
     async Task<(Session,JsonObject)> ConnectAsync(MeshInvitation peer,JsonObject request,CancellationToken ct)
     {
-        var ip=IPAddress.Parse(peer.Host);
-        if(!_lan||!Bound(peer.Pin)||!DesktopMeshNetwork.SameSubnet(ip))throw new IOException("Peer is not bound on the local subnet.");
+        var endpoint=networkProfile?.Resolve(peer)??new IPEndPoint(IPAddress.Parse(peer.Host),Port);
+        var ip=endpoint.Address;
+        if(!_lan||!Bound(peer.Pin)||!RouteAllowed(ip,null))throw new IOException("Peer is not bound on the local subnet.");
         var client=new TcpClient(AddressFamily.InterNetwork);
         SslStream? tls=null;
         try
         {
             using var deadline=Deadline(ct);
-            await client.ConnectAsync(ip,Port,deadline.Token);
+            await client.ConnectAsync(endpoint,deadline.Token);
             tls=new SslStream(client.GetStream(),false,(_,cert,_,_)=>{
                 if(cert==null)return false;
                 using var received=X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
@@ -380,7 +398,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             var answer=await ReadAsync(tls,deadline.Token);Check(answer);
             if(!B(answer,"session"))throw new IOException("Peer does not support persistent Mesh sessions.");
             if(answer.ContainsKey("member_token"))SaveGrant(peer,S(answer,"member_token"));
-            return(new Session(client,tls),answer);
+            return(new Session(client,tls,nonce),answer);
         }
         catch{tls?.Dispose();client.Dispose();throw;}
     }
@@ -529,7 +547,9 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        _lifetime.Cancel();lock(_gate)Stop();
+        StopPresence();_lifetime.Cancel();lock(_gate)Stop();
+        if(presenceWorker!=null)await presenceWorker;
+        presenceWake.Dispose();
         if(_public!=null)await _public.DisposeAsync();
         if(_accept!=null)try{await _accept;}catch{}
         await Task.WhenAll(_handlers.Values.ToArray());

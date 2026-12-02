@@ -227,6 +227,8 @@ finally
     Directory.Delete(path,true);
 }
 
+await PrivateMeshChecks.RunAsync();
+
 sealed class ControlledProvider:ITranslationService
 {
     readonly ConcurrentDictionary<string,TaskCompletionSource<TranslationResponse>> calls=new();
