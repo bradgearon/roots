@@ -9,6 +9,7 @@ public final class TextCandidate {
     String knowledgeKey="";
     long knowledgeEpoch=-1;
     public final boolean authorName;
+    public final boolean pollOption;
     public final String text;
     public final String languageHint;
     /** Bounds of just the selected post body, not the profile/header/actions. */
@@ -70,12 +71,25 @@ public final class TextCandidate {
                 author.avatarBounds, author, true);
     }
 
+    static TextCandidate forPollOption(String text,String language,Rect bounds,int order) {
+        return new TextCandidate(text,language,bounds,bounds,order,350,true,false,false,null,null,false,true);
+    }
+
     private TextCandidate(String text, String languageHint, Rect bounds, Rect postBounds,
                   int order, int bodyScore, boolean hasPostContainer,
                   boolean fromDescription, boolean knownPostTextId, Rect avatarBounds,
                   XAuthorInfo author, boolean authorName) {
+        this(text,languageHint,bounds,postBounds,order,bodyScore,hasPostContainer,fromDescription,
+            knownPostTextId,avatarBounds,author,authorName,false);
+    }
+
+    private TextCandidate(String text, String languageHint, Rect bounds, Rect postBounds,
+                  int order, int bodyScore, boolean hasPostContainer,
+                  boolean fromDescription, boolean knownPostTextId, Rect avatarBounds,
+                  XAuthorInfo author, boolean authorName,boolean pollOption) {
         this.authorName = authorName;
-        this.fingerprint = (authorName ? "name:" : "") + TextFingerprint.of(text);
+        this.pollOption = pollOption;
+        this.fingerprint = (authorName ? "name:" : pollOption ? "poll:" : "") + TextFingerprint.of(text);
         this.text = text;
         this.languageHint = languageHint;
         this.bounds = new Rect(bounds);
