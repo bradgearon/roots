@@ -13,12 +13,14 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
     readonly string root,secret;
     readonly X509Certificate2 certificate;
     readonly CancellationTokenSource stop;
-    readonly string directory,recordPath;
+    readonly string data,directory,recordPath;
+    readonly TranslationDeviceBinding bindings;
     readonly ChildProcessJob children=ChildProcessJob.Create();
     readonly Task worker;
     TranslationWhirlwind(string root,string directory,string secret,X509Certificate2 certificate,CancellationToken ct)
     {
         this.root=root;this.directory=directory;this.secret=secret;this.certificate=certificate;
+        data=Path.GetDirectoryName(Path.GetDirectoryName(directory)!)!;bindings=new(data);
         recordPath=Path.Combine(directory,"translation-route.rbin");
         stop=CancellationTokenSource.CreateLinkedTokenSource(ct);worker=Task.Run(RunAsync);
     }
@@ -35,24 +37,32 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
     static string Helper(string root)=>Path.Combine(root,"native","whirlwind","target","release",
         OperatingSystem.IsWindows()?"roots-whirlwind.exe":"roots-whirlwind");
     string Grants=>Path.Combine(directory,"allowed-devices.txt");
-    string Bootstrap=>Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(directory)!)!,"external-bootstrap.txt");
-    bool Configured()
+    string Bootstrap=>Path.Combine(directory,"translation-bootstrap.active.txt");
+    string[] CurrentSeeds()=>ExternalNodeWorker.Seeds(data,true);
+    internal object? Binding(HttpContext context)
     {
-        try{return File.Exists(Grants)&&new FileInfo(Grants).Length<=65536&&File.ReadLines(Grants).Any(l=>
-                l.StartsWith("iroh ",StringComparison.Ordinal)&&l.Length==69&&l[5..].All(Uri.IsHexDigit))&&
-            File.Exists(Bootstrap)&&new FileInfo(Bootstrap).Length is >0 and <=4096&&File.ReadLines(Bootstrap).Any(l=>!string.IsNullOrWhiteSpace(l));}
-        catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
+        string device=context.Request.Headers["X-Roots-Translation-Device"].ToString();
+        if(!TranslationDeviceBinding.Valid(device))return null;
+        var remote=context.Connection.RemoteIpAddress;var local=context.Connection.LocalIpAddress;
+        bool onLan=remote!=null&&local!=null&&BrowserLanProtocol.OnLink(remote,local);
+        bool granted=bindings.Allowed(device,onLan);
+        string? route=null;
+        if(granted){
+            try{
+                if(File.Exists(recordPath)&&new FileInfo(recordPath).Length<=TranslationRouteRecord.MaxBytes){
+                    var bytes=File.ReadAllBytes(recordPath);
+                    TranslationRouteRecord.Verify(bytes,secret,BrowserLanProtocol.Pin(certificate),DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    route=Convert.ToBase64String(bytes);
+                }
+            }catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException or ArgumentException){}
+        }
+        return new {granted,route,bootstrap=ExternalNodeWorker.Seeds(data,false)};
     }
     async Task RunAsync()
     {
-        var ct=stop.Token;bool reported=false;
+        var ct=stop.Token;
         try{
             while(!ct.IsCancellationRequested){
-                if(!Configured()){
-                    if(!reported){Console.WriteLine("Whirlwind external translation: waiting for an allowed phone and existing External Mesh bootstrap configuration.");reported=true;}
-                    await Task.Delay(5000,ct);continue;
-                }
-                reported=false;
                 try{await RunChildAsync(ct);}
                 catch(Exception e) when(!ct.IsCancellationRequested){Console.Error.WriteLine("Whirlwind translation unavailable: "+e.GetType().Name);}
                 await Task.Delay(5000,ct);
@@ -64,6 +74,8 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
     async Task RunChildAsync(CancellationToken ct)
     {
         DeleteRecord();
+        string[] seeds=CurrentSeeds();
+        File.WriteAllLines(Bootstrap,seeds);
         using var child=new Process{StartInfo=new ProcessStartInfo(Helper(root)){
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
             WorkingDirectory=root}};
@@ -82,7 +94,7 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
                 while(await child.StandardOutput.ReadLineAsync(lifetime.Token) is string line){
                     if(line.StartsWith("ROOTS_TRANSLATION_ROUTE ",StringComparison.Ordinal)&&line.Length<=640){
                         var parts=line.Split(' ');
-                        if(parts.Length!=3||!Configured())continue;
+                        if(parts.Length!=3)continue;
                         var bytes=TranslationRouteRecord.Sign(secret,certificate,parts[1],parts[2],DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                         string temp=recordPath+".new";
                         try{
@@ -93,8 +105,7 @@ internal sealed class TranslationWhirlwind:IAsyncDisposable
                     }else if(line=="ROOTS_TRANSLATION_ROUTE_PUBLISHED")Console.WriteLine("Whirlwind external translation: signed desktop route published to Kademlia.");
                 }
             }
-            string bootstrap=File.ReadAllText(Bootstrap);
-            async Task Watch(){while(Configured()&&File.ReadAllText(Bootstrap)==bootstrap)await Task.Delay(2000,lifetime.Token);}
+            async Task Watch(){while(CurrentSeeds().SequenceEqual(seeds))await Task.Delay(2000,lifetime.Token);}
             var read=Read();var drain=Drain();var watch=Watch();var exited=child.WaitForExitAsync(lifetime.Token);
             await Task.WhenAny(read,drain,watch,exited);
             lifetime.Cancel();

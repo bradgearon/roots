@@ -120,7 +120,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         bridgeAddress.setSingleLine(true);
         bridgeAddress.setText(prefs.bridgeUrl());
         bridgeAddress.setTextColor(Color.WHITE);
-        bridgeAddress.setHint("https://192.168.1.100:8223");
+        bridgeAddress.setHint("Optional LAN address — automatically discovered from key");
         bridgeAddress.setHintTextColor(0xFF8AADB6);
         bridgeAddress.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         content.addView(bridgeAddress);
@@ -154,7 +154,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         testDesktop.setOnClickListener(v->{
             // Do not silently test an older saved destination when an edit is pending.
             String entered=bridgeAddress.getText().toString().trim().replaceAll("/+$","").replaceFirst("^http://","https://");
-            if(!entered.equals(prefs.bridgeUrl())||!translationKey.getText().toString().trim().isEmpty()){
+            if(!entered.isEmpty()&&!entered.equals(prefs.bridgeUrl())&&!entered.equals("https://127.0.0.1:8223")||!translationKey.getText().toString().trim().isEmpty()){
                 desktopTestStatus.setText(getString(R.string.roots_ui_save_translation_connection_first_then_test, entered));
                 return;
             }
@@ -168,6 +168,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
 
         Button clearKey = button(getString(R.string.roots_ui_clear_key));
         clearKey.setOnClickListener(v -> {
+            PairedTranslationRoutes.clear(this);
             OverlayTranslationKeyStore.clear(this);
             prefs.setExternalTranslationEnabled(false);
             FastestComputeRouter.forgetNetworks(this);
@@ -241,14 +242,14 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         externalTranslation.setTextColor(0xFFE5EFF4);
         externalTranslation.setChecked(prefs.externalTranslationEnabled());
         externalTranslation.setOnCheckedChangeListener((button,checked)->{
-            if(checked&&(!OverlayTranslationKeyStore.isConfigured(this)||ExternalDirectory.seeds(this).isBlank())){
-                button.setChecked(false);status.setText("Save the desktop key and configure External Mesh bootstrap nodes in Network Explorer first.");return;
+            if(checked&&!OverlayTranslationKeyStore.isConfigured(this)){
+                button.setChecked(false);status.setText("Save the paired desktop key first.");return;
             }
             prefs.setExternalTranslationEnabled(checked);TranslationRuntime.disconnect();
             TranslationRuntime.startCompute(this);refreshStatus();
         });
         content.addView(externalTranslation);
-        content.addView(text("Uses the existing paired desktop identity. Whirlwind and an allowed Internal Mesh device identity are required on the desktop; no public translation port is opened.",13,0xFFAAC8D4));
+        content.addView(text("Automatically binds the translation-only transport during a successful authenticated LAN pairing. Saved routes work without a bootstrap; Kademlia recovers changed routes when available. No public translation port is opened.",13,0xFFAAC8D4));
 
         content.addView(text(getString(R.string.roots_ui_display_mode), 18, 0xFFFFFFFF));
         translationMode = new RadioGroup(this);
@@ -581,9 +582,10 @@ public final class OverlayTranslationSettingsActivity extends Activity {
 
     private void saveTranslationConnection() {
         try {
-            prefs.setBridgeUrl(bridgeAddress.getText().toString());
+            if(!bridgeAddress.getText().toString().trim().isEmpty())prefs.setBridgeUrl(bridgeAddress.getText().toString());
             String typed = translationKey.getText().toString().trim();
             if (!typed.isEmpty()) {
+                if(!typed.equalsIgnoreCase(OverlayTranslationKeyStore.read(this)))PairedTranslationRoutes.clear(this);
                 OverlayTranslationKeyStore.save(this, typed);
                 translationKey.setText("");
                 translationKey.setHint(getString(R.string.roots_ui_key_saved_securely_leave_blank_to));

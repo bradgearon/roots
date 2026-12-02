@@ -26,6 +26,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
     private BrowserLanGateway? _browser;
+    private BrowserMdns? _mobileMdns;
     private Wds.Roots.Host.Runtime.TranslationWhirlwind? _whirlwind;
     private SurfaceVoiceForge? _voiceForge;
     private readonly SurfaceVoiceNeural _voiceNeural=new();
@@ -166,7 +167,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
         var browserTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Browser)??standard;
         var androidTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Android)??standard;
-        LocalTranslationSocket.Map(app,browserTranslation,androidTranslation,secret,FastTextLanguageDetectionService.Shared,_lan,_stopping.Token);
+        LocalTranslationSocket.Map(app,browserTranslation,androidTranslation,secret,FastTextLanguageDetectionService.Shared,_lan,_stopping.Token,ctx=>_whirlwind?.Binding(ctx));
 
 
         app.MapPost("/api/forge/v1/invoke", async (HttpContext context) =>
@@ -255,6 +256,10 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                 await _browser.DisposeAsync(); _browser = null;
             }
         }
+        if(_lan&&_browser==null){
+            try{_mobileMdns=new BrowserMdns(BrowserLanProtocol.HostName(secret));}
+            catch(System.Net.Sockets.SocketException){Console.Error.WriteLine("Roots LAN discovery unavailable.");}
+        }
         if(_lan&&_port==8223)
         {
             try{_whirlwind=Wds.Roots.Host.Runtime.TranslationWhirlwind.Start(Directory.GetCurrentDirectory(),
@@ -325,6 +330,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         {
             if(_whirlwind!=null){await _whirlwind.DisposeAsync();_whirlwind=null;}
             if (_browser != null) { await _browser.DisposeAsync(); _browser = null; }
+            if(_mobileMdns!=null){await _mobileMdns.DisposeAsync();_mobileMdns=null;}
             if (_app != null)
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));

@@ -14,6 +14,13 @@ async fn endpoint(seed:&[u8;32],server:bool)->Result<Endpoint>{
     Ok(b.bind().await?)
 }
 
+fn translation_allowed(grants:&Path,id:&str)->bool{
+    if id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit()){return false}
+    let Some(parent)=grants.parent()else{return false};
+    let directory=parent.join("translation-devices");
+    if directory.join(format!("{id}.deny")).exists(){return false}
+    allowed(grants,"iroh",id)||directory.join(format!("{id}.allow")).is_file()
+}
 async fn host(ep:Endpoint,grants:PathBuf,slots:Arc<Semaphore>,gateway:std::net::SocketAddr){
     while let Some(incoming)=ep.accept().await{
         let Ok(permit)=slots.clone().try_acquire_owned()else{drop(incoming);continue};
@@ -23,17 +30,17 @@ async fn host(ep:Endpoint,grants:PathBuf,slots:Arc<Semaphore>,gateway:std::net::
             let result:Result<()>=async{
                 let conn=timeout(SETUP,async{incoming.await}).await??;
                 let id=hex::encode(conn.remote_id().as_bytes());
-                if !allowed(&grants,"iroh",&id){conn.close(1u32.into(),b"denied");bail!("not authorized")}
+                if !translation_allowed(&grants,&id){conn.close(1u32.into(),b"denied");bail!("not authorized")}
                 let (mut send,mut recv)=timeout(SETUP,conn.accept_bi()).await??;
                 let mut hello=[0;4];timeout(SETUP,recv.read_exact(&mut hello)).await??;
-                if &hello!=TRANSLATION_HELLO||!allowed(&grants,"iroh",&id){bail!("translation capability denied")}
+                if &hello!=TRANSLATION_HELLO||!translation_allowed(&grants,&id){bail!("translation capability denied")}
                 let local=timeout(Duration::from_secs(4),TcpStream::connect(gateway)).await??;
                 send.write_all(&[OK]).await?;
                 // Revoking an existing device terminates its active tunnel,
                 // not merely future handshakes. The inner TLS socket closes.
                 let revoke=async{
                     loop{tokio::time::sleep(Duration::from_secs(1)).await;
-                        if !allowed(&grants,"iroh",&id){break}}
+                        if !translation_allowed(&grants,&id){break}}
                 };
                 tokio::select!{
                     result=bridge_iroh_for(local,send,recv,SESSION_LIMIT)=>result?,
@@ -46,7 +53,6 @@ async fn host(ep:Endpoint,grants:PathBuf,slots:Arc<Semaphore>,gateway:std::net::
     }
 }
 pub async fn serve(seed:&[u8;32],grants:PathBuf,record:PathBuf,seeds:Vec<Multiaddr>)->Result<()>{
-    if seeds.is_empty(){bail!("Configure existing External Mesh bootstrap")}
     // The normal host uses a separate translation transport seed. It can
     // coexist with the independently running intelligence tunnel.
     let ep=endpoint(seed,true).await?;
@@ -65,11 +71,15 @@ pub async fn serve(seed:&[u8;32],grants:PathBuf,record:PathBuf,seeds:Vec<Multiad
             };
         }
     };
+    let publish=async{
+        if seeds.is_empty(){std::future::pending::<Result<()>>().await}
+        else{directory::publish_translation_routes(seed,seeds,record).await}
+    };
     let slots=Arc::new(Semaphore::new(4));
     tokio::select!{
         _=host(ep.clone(),grants,slots,TRANSLATION_GATEWAY.parse()?)=>bail!("Translation listener stopped"),
         _=emit=>bail!("Translation route monitor stopped"),
-        result=directory::publish_translation_routes(seed,seeds,record)=>result?,
+        result=publish=>result?,
         result=tokio::signal::ctrl_c()=>result?,
     }
     ep.close().await;Ok(())

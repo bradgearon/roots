@@ -145,7 +145,12 @@ final class SecureComputeSocket {
             current=s;
             trace(external?"Whirlwind TLS translation upgrade requested":"LAN TLS translation upgrade requested");
             try{
-                s.socket=s.client.newWebSocket(new Request.Builder().url(url+path).header("X-SixStars-Token",key.substring(0,64)).build(),new WebSocketListener(){
+                Request.Builder request=new Request.Builder().url(url+path).header("X-SixStars-Token",key.substring(0,64));
+                if(new OverlayPreferences(context).externalTranslationEnabled()){
+                    try{request.header("X-Roots-Translation-Device",DesktopWhirlwind.translationIdentity(context));}
+                    catch(Exception|LinkageError unavailable){}
+                }
+                s.socket=s.client.newWebSocket(request.build(),new WebSocketListener(){
                     @Override public void onOpen(WebSocket ws,Response response){if(s.closed){ws.cancel();return;}trace("WebSocket upgrade accepted");s.open=true;}
                     @Override public void onMessage(WebSocket ws,String message){
                         try{
@@ -153,8 +158,10 @@ final class SecureComputeSocket {
                             JSONObject frame=new JSONObject(message);
                             if("auth".equals(frame.optString("type"))){
                                 if(!frame.optBoolean("ok"))throw new IOException("Authentication rejected");
+                                PairedTranslationRoutes.accept(context,s.key,frame.optJSONObject("binding"));
                                 s.ready=true;s.opened.countDown();return;
                             }
+                            if("route".equals(frame.optString("type"))){PairedTranslationRoutes.accept(context,s.key,frame.optJSONObject("binding"));return;}
                             Pending p=s.pending.get();
                             if(p==null||p.reply!=null||!"result".equals(frame.optString("type"))||!p.id.equals(frame.optString("id")))throw new IOException("Unexpected frame");
                             p.reply=message;p.done.countDown();
@@ -187,7 +194,19 @@ final class SecureComputeSocket {
         if(code==1013)return "Desktop temporarily busy";
         return "Desktop closed socket ("+code+")";
     }
-    /** No discovery or heartbeat. Connect only to send actual requested work. */
+    /** Authenticated route maintenance, with no inference or captured text. */
+    boolean refreshRoute(Network network,String base,String key)throws Exception{
+        if(!exchange.tryLock())return false;
+        Session s=null;
+        try{
+            s=connect(network,base,key,"/api/translation/v1/socket");
+            if(s.closed||!s.ready)throw new IOException("Paired route unavailable");
+            if(new OverlayPreferences(context).externalTranslationEnabled())s.socket.send("{\"type\":\"route\"}");
+            return true;
+        }catch(Exception e){if(s!=null)fail(s);throw e;}
+        finally{exchange.unlock();}
+    }
+    /** Connect on demand, or reuse the already authenticated pairing lane. */
     JSONObject translate(Network network,String base,String key,JSONObject payload,Runnable started)throws Exception{
         return runRequest(network,base,key,payload,30000,started);
     }
@@ -211,7 +230,7 @@ final class SecureComputeSocket {
         if(!p.enabled()||!p.desktopTranslationEnabled()||!s.key.equals(OverlayTranslationKeyStore.read(context)))return false;
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
         if(cm==null||!s.network.equals(cm.getActiveNetwork()))return false;
-        if(s.tunnel!=null)return p.externalTranslationEnabled()&&!ExternalDirectory.seeds(context).isBlank();
+        if(s.tunnel!=null)return p.externalTranslationEnabled();
         return s.base.equals(p.bridgeUrl());
     }
     private JSONObject request(Session s,JSONObject payload,long timeout)throws Exception{

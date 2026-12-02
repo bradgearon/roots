@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup>
 <Compile Include="../../src/Wds.Roots.Api/Binary/RootsBinaryFrame.cs" Link="Production/RootsBinaryFrame.cs" />
 <Compile Include="../../src/Wds.Roots.Api/Binary/TranslationRouteRecord.cs" Link="Production/TranslationRouteRecord.cs" />
+<Compile Include="../../src/Wds.Roots.Host/Runtime/TranslationDeviceBinding.cs" Link="Production/TranslationDeviceBinding.cs" />
 </ItemGroup></Project>

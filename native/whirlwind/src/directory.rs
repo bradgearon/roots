@@ -242,6 +242,86 @@ pub async fn serve(seed:&[u8;32],seeds:Vec<Multiaddr>,publication:Option<Publica
         _=tokio::signal::ctrl_c()=>return Ok(()),
     }}
 }
+/// Opt-in ordinary desktop routing node. Use Kademlia's built-in maintenance
+/// rather than a second global heartbeat protocol. Retain only dialed peers
+/// which have proved their identity and announced the existing DHT protocol.
+pub async fn serve_node(seed:&[u8;32],mut seeds:Vec<Multiaddr>,cache:PathBuf)->Result<()>{
+    let peer=p2p_key(seed,true)?.public().to_peer_id();
+    if let Ok(meta)=std::fs::metadata(&cache){
+        if meta.len()<=16384{
+            if let Ok(text)=std::fs::read_to_string(&cache){
+                for line in text.lines().take(32){
+                    if seeds.len()>=8{break}
+                    if let Ok(addr)=line.parse::<Multiaddr>(){
+                        if matches!(addr.iter().last(),Some(Protocol::P2p(id)) if id!=peer)&&!seeds.contains(&addr){seeds.push(addr)}
+                    }
+                }
+            }
+        }
+    }
+    seeds.retain(|a|!matches!(a.iter().last(),Some(Protocol::P2p(id)) if id==peer));
+    seeds.truncate(8);
+    let mut swarm=create(seed,seeds.clone(),true).await?;
+    let mut dialed:HashMap<PeerId,Multiaddr>=HashMap::new();
+    let mut known:BTreeMap<String,Multiaddr>=BTreeMap::new();
+    let mut tick=tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut listening=false;let mut bootstrap_ok=0u64;let mut last_dial=Instant::now();
+    loop{tokio::select!{
+        event=swarm.select_next_some()=>{
+            observe(&mut swarm,&event);
+            match event{
+                SwarmEvent::NewListenAddr{address,..}=>{
+                    println!("External DHT route: {address}/p2p/{peer}");
+                    if !listening&&address.iter().any(|p|matches!(p,Protocol::Tcp(8240))){
+                        listening=true;println!("ROOTS_NODE_READY {peer}");
+                    }
+                }
+                SwarmEvent::ListenerClosed{addresses,..} if addresses.iter().any(|a|a.iter().any(|p|matches!(p,Protocol::Tcp(8240))))=>{
+                    bail!("Kademlia node listener closed")
+                }
+                SwarmEvent::ConnectionEstablished{peer_id,endpoint,..}=>{
+                    if let libp2p::core::ConnectedPoint::Dialer{address,..}=endpoint{
+                        let addr=if matches!(address.iter().last(),Some(Protocol::P2p(_))){address}else{address.with(Protocol::P2p(peer_id))};
+                        if addr.to_string().len()<=512&&dialed.len()<128{dialed.insert(peer_id,addr);}
+                    }
+                }
+                SwarmEvent::ConnectionClosed{peer_id,num_established:0,..}=>{dialed.remove(&peer_id);}
+                SwarmEvent::Behaviour(DirectoryBehaviourEvent::Identify(libp2p::identify::Event::Received{peer_id,info,..}))=>{
+                    if info.protocols.iter().any(|p|p==&EXTERNAL_KAD_PROTOCOL){
+                        if let Some(addr)=dialed.get(&peer_id){
+                            if known.len()<32||known.contains_key(&peer_id.to_string()){
+                                known.insert(peer_id.to_string(),addr.clone());
+                            }
+                        }
+                    }
+                }
+                SwarmEvent::Behaviour(DirectoryBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{result:QueryResult::Bootstrap(Ok(_)),step,..}))=>{
+                    if step.last{bootstrap_ok=now()?;}
+                }
+                _=>{}
+            }
+        }
+        _=tick.tick()=>{
+            // Local supervisor status; NOT a distributed heartbeat. Do not
+            // restart a healthy listener just because no other peers are online.
+            println!("ROOTS_NODE_STATUS listening={listening} peers={} bootstrap_last_success={bootstrap_ok}",swarm.connected_peers().count());
+            if !known.is_empty(){
+                let text=known.values().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+                if let Err(e)=std::fs::write(&cache,text){eprintln!("Unable to retain node routes: {}",e.kind());}
+            }
+            // Built-in automatic Kademlia refresh handles normal churn. Only
+            // use retained starting addresses to recover an isolated node.
+            if swarm.connected_peers().next().is_none()&&last_dial.elapsed()>=Duration::from_secs(60){
+                last_dial=Instant::now();
+                let candidates=seeds.iter().chain(known.values()).take(8).cloned().collect::<Vec<_>>();
+                for addr in candidates{let _=swarm.dial(addr);}
+                let _=swarm.behaviour_mut().kad.bootstrap();
+            }
+        }
+        _=tokio::signal::ctrl_c()=>return Ok(()),
+    }}
+}
 /// Browse is sampled, not a global enumeration. Exact topic search verifies
 /// provider advertisements against the actual signed card before presenting it.
 pub async fn search(seed:&[u8;32],seeds:Vec<Multiaddr>,query:&str)->Result<SearchResults>{

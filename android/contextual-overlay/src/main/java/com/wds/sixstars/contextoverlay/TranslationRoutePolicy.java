@@ -6,9 +6,9 @@ package com.wds.sixstars.contextoverlay;
 final class TranslationRoutePolicy {
     static final String DHT="root://paired/translation";
     static String choose(boolean wifi,boolean familiar,boolean internet,boolean external,
-                         boolean bootstrapped,String lan){
+                         boolean routeAvailable,String lan){
         if(wifi&&familiar)return lan;
-        if(internet&&external&&bootstrapped)return DHT;
+        if(internet&&external&&routeAvailable)return DHT;
         return "";
     }
     static boolean tunneled(String base){return DHT.equals(base);}
