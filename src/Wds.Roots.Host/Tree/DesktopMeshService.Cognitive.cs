@@ -9,7 +9,7 @@ namespace Wds.Roots.Host;
 internal sealed partial class DesktopMeshService
 {
     const string CognitiveOpenOp="lotus.cognitive.open.v1",CognitiveInstructionOp="lotus.cognitive.instruction.v1",
-        CognitiveWorkerOp="lotus.cognitive.worker.v1";
+        CognitiveWorkerOp="lotus.cognitive.worker.v2";
     CognitiveLotusStore? cognitiveStore;
     Task? cognitiveQueue;
     string? cognitiveArmedOwner;
@@ -282,6 +282,12 @@ internal sealed partial class DesktopMeshService
                 !double.IsFinite(metrics.PromptMs)||metrics.PromptMs<0||!double.IsFinite(metrics.GenerationMs)||metrics.GenerationMs<0)
                 throw new InvalidDataException("Invalid Lotus worker result.");
             var finalStats=secondPages?.Verify(answer);
+            if(lease.Provider.PairedGpu&&metrics.GpuPageUploads==0)
+                throw new InvalidDataException("CUDA worker did not report native page execution.");
+            if(metrics.GpuPageUploads<0||metrics.GpuPageHits<0||metrics.GpuPageEvictions<0||
+                metrics.GpuPoolBytes<0||metrics.GpuPoolBytes>256L*1024*1024||
+                metrics.PredictedPages<0||metrics.PredictionHits<0||metrics.PredictionHits>metrics.PredictedPages)
+                throw new InvalidDataException("Invalid CUDA worker telemetry.");
             // The primary durably accepts the result before acknowledging it.
             CognitiveStore.Record(turn,"Output",peer,text,metrics,pageStats:finalStats);
             var receipt=PoeticMessage("poetic.result.accepted.v1",lease.Run);receipt["digest"]=second.Manifest.Digest;
