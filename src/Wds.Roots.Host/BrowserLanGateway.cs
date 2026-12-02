@@ -211,8 +211,8 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         if(ready==null||Str(ready.RootElement,"type")!="auth"||!ready.RootElement.TryGetProperty("ok",out var ok)||ok.ValueKind!=JsonValueKind.True)
             throw new InvalidDataException("local_auth");
         await Write(output,gate,new{type="auth",ok=true,transport="lan-webtransport",host=Environment.MachineName,pin=_stablePin,treeAvailable=_tree,
-            axon=ready.RootElement.TryGetProperty("axon",out var a)?a:(JsonElement?)null,
-            capabilities=ready.RootElement.TryGetProperty("capabilities",out var c)?c:(JsonElement?)null},authCt);
+            axon=ready.RootElement.TryGetProperty("axon",out var axonValue)?axonValue:(JsonElement?)null,
+            capabilities=ready.RootElement.TryGetProperty("capabilities",out var capabilityValues)?capabilityValues:(JsonElement?)null},authCt);
         using var slots=new SemaphoreSlim(8);
         var treeTasks=new List<Task>();
         var treeRequests=new ConcurrentDictionary<string,CancellationTokenSource>(StringComparer.Ordinal);

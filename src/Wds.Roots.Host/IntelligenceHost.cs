@@ -17,11 +17,11 @@ internal static class IntelligenceHost
         try
         {
             if (args.Any(arg => arg is not ("--intelligence" or "--lan" or "--local-only" or "--whirlwind")))
-                throw new ArgumentException("Intelligence launch accepts --lan, --local-only or --whirlwind. Translation has its own launch.cmd.");
+                throw new ArgumentException("Intelligence provider accepts --lan, --local-only or --whirlwind as migration aliases; normal Roots owns the paired Axon.");
             // The old flags are accepted for launcher migration. This process owns only the loopback model provider.
             string root = Directory.GetCurrentDirectory(), aiRoot = AiRuntimeRoot.Resolve();
             string data = IntelligenceProtocol.DataDirectory();
-            lease = HostInstanceLease.Acquire(Path.Combine(data, "intelligence-host.lock"), "Roots intelligence host", "8082 and 8221");
+            lease = HostInstanceLease.Acquire(Path.Combine(data, "intelligence-host.lock"), "Roots intelligence host", "8082");
             RuntimePort.EnsureAvailable(IntelligenceProtocol.BackendPort);
 
 
