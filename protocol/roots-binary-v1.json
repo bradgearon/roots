@@ -73,6 +73,8 @@
     "262": "Signed public REP Axon footprint (bounded direct-owner peer sample)",
     "263": "Signed direct private TLS Mesh presence/movement generation",
     "264": "Bounded public directory batch of exact relay-authorized signed REP cards",
+    "265": "Paired translation Whirlwind route descriptor",
+    "266": "Compute certificate signed translation route envelope",
     "513": "Astro private status",
     "514": "Signed private Astro conditional compute offer",
     "515": "Local Astroengram peer/profile route statistics",

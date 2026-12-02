@@ -318,6 +318,116 @@ pub async fn search(seed:&[u8;32],seeds:Vec<Multiaddr>,query:&str)->Result<Searc
     Ok(SearchResults{nodes,partial})
 }
 
+// Private lookup records share the existing Kademlia routing plane, but
+// never enter public topic/provider indexes. Consumers verify the actual
+// desktop certificate signature before connecting; DHT values are hints.
+const ROUTE_ENVELOPE:u16=0x010a;
+const ROUTE_DESCRIPTOR:u16=0x0109;
+const MAX_ROUTE_CANDIDATES:usize=8;
+fn translation_key(locator:&[u8;32])->RecordKey{
+    RecordKey::new(&format!("roots/translation/route/1/{}",hex::encode(locator)))
+}
+fn route_locator(frame:&[u8],at:u64)->Result<[u8;32]>{
+    let mut c=core(frame,ROUTE_ENVELOPE)?;
+    let locator:[u8;32]=take(&mut c,32)?.try_into()?;
+    let n=u32le(&mut c)? as usize;
+    let cert=u16le(&mut c)? as usize;let sig=u16le(&mut c)? as usize;
+    if !(113..=616).contains(&n)||!(1..=4096).contains(&cert)||!(256..=512).contains(&sig)||c.len()!=n+cert+sig{
+        bail!("Translation route bounds")
+    }
+    let mut inner=core(take(&mut c,n)?,ROUTE_DESCRIPTOR)?;
+    if take(&mut inner,32)?!=locator{bail!("Translation route lookup mismatch")}
+    let _endpoint=take(&mut inner,32)?;
+    let issued=u64le(&mut inner)?;let expiry=u64le(&mut inner)?;
+    let len=u16le(&mut inner)? as usize;
+    if u16le(&mut inner)?!=0||!(9..=512).contains(&len)||inner.len()!=len||
+        issued>at.saturating_add(5000)||expiry<=at||expiry<=issued||expiry-issued>300_000{
+        bail!("Expired or malformed translation route")
+    }
+    Ok(locator)
+}
+fn now_ms()->Result<u64>{Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?)}
+async fn route_client(seed:&[u8;32],seeds:Vec<Multiaddr>)->Result<Swarm<DirectoryBehaviour>>{
+    if seeds.is_empty(){bail!("Configure an external bootstrap node")}
+    let mut isolated=derived(seed,b"external/translation-route-client");
+    let result=create(&isolated,seeds,false).await;isolated.zeroize();result
+}
+async fn wait_router(swarm:&mut Swarm<DirectoryBehaviour>)->Result<()>{
+    let until=Instant::now()+Duration::from_secs(12);
+    while swarm.connected_peers().next().is_none(){
+        let event=timeout_at(until,swarm.select_next_some()).await?;
+        observe(swarm,&event);
+    }
+    Ok(())
+}
+fn route_record(locator:&[u8;32],bytes:Vec<u8>)->Record{
+    let mut record=Record::new(translation_key(locator),bytes);
+    record.expires=Some(std::time::Instant::now()+Duration::from_secs(300));record
+}
+pub async fn publish_translation_routes(seed:&[u8;32],seeds:Vec<Multiaddr>,path:PathBuf)->Result<()>{
+    let mut swarm=route_client(seed,seeds).await?;
+    let mut tick=tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pending:Option<(QueryId,[u8;32])>=None;
+    let mut last:Option<[u8;32]>=None;
+    let mut confirmed=false;
+    loop{tokio::select!{
+        _=tick.tick()=>{
+            if pending.is_some()||swarm.connected_peers().next().is_none(){
+                if swarm.connected_peers().next().is_none(){let _=swarm.behaviour_mut().kad.bootstrap();}
+                continue
+            }
+            if let Ok(meta)=std::fs::metadata(&path){
+                if meta.len()>MAX_RECORD as u64{continue}
+                if let Ok(bytes)=std::fs::read(&path){
+                    if let Ok(locator)=route_locator(&bytes,now_ms()?){
+                        let digest:[u8;32]=Sha256::digest(&bytes).into();
+                        if last==Some(digest){continue}
+                        if let Ok(id)=swarm.behaviour_mut().kad.put_record(route_record(&locator,bytes),Quorum::One){
+                            pending=Some((id,digest));
+                        }
+                    }
+                }
+            }
+        }
+        event=swarm.select_next_some()=>{
+            observe(&mut swarm,&event);
+            if let SwarmEvent::Behaviour(DirectoryBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id,result:QueryResult::PutRecord(value),step,..}))=event{
+                if let Some((wanted,digest))=pending{
+                    if id==wanted&&step.last{
+                        pending=None;
+                        if value.is_ok(){last=Some(digest);if !confirmed{println!("ROOTS_TRANSLATION_ROUTE_PUBLISHED");confirmed=true;}}
+                        else{last=None;confirmed=false;}
+                    }
+                }
+            }
+        }
+    }}
+}
+pub async fn resolve_translation_routes(seed:&[u8;32],seeds:Vec<Multiaddr>,locator:[u8;32])->Result<Vec<Vec<u8>>>{
+    let mut swarm=route_client(seed,seeds).await?;
+    wait_router(&mut swarm).await?;
+    let wanted=translation_key(&locator);
+    let query=swarm.behaviour_mut().kad.get_record(wanted.clone());
+    let until=Instant::now()+Duration::from_secs(14);
+    let mut candidates=Vec::new();
+    while let Ok(event)=timeout_at(until,swarm.select_next_some()).await{
+        observe(&mut swarm,&event);
+        if let SwarmEvent::Behaviour(DirectoryBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id,result:QueryResult::GetRecord(value),step,..}))=event{
+            if id!=query{continue}
+            if let Ok(GetRecordOk::FoundRecord(found))=value{
+                if found.record.key==wanted&&route_locator(&found.record.value,now_ms()?).ok()==Some(locator)&&
+                    !candidates.contains(&found.record.value)&&candidates.len()<MAX_ROUTE_CANDIDATES{
+                    candidates.push(found.record.value);
+                }
+            }
+            if step.last||candidates.len()>=MAX_ROUTE_CANDIDATES{break}
+        }
+    }
+    if candidates.is_empty(){bail!("No current paired translation route")}
+    Ok(candidates)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -344,6 +454,46 @@ mod tests{
         let mut changed=data.clone();let end=changed.len()-1;changed[end]^=1;
         assert!(verify_binary(&changed,key.public().to_peer_id(),1001).is_err());
         assert!(verify_binary(&data[..data.len()-1],key.public().to_peer_id(),1001).is_err());
+    }
+    #[tokio::test]
+    async fn translation_route_uses_existing_kademlia_router(){
+        // Deliberately synthetic opaque envelope: actual certificate/signature
+        // validation is independently covered by the C# -> Java fixture check.
+        let locator=[7u8;32];let at=now_ms().unwrap();
+        let mut c=locator.to_vec();c.extend([3u8;32]);c.extend(at.to_le_bytes());c.extend((at+300_000).to_le_bytes());
+        let relay=b"https://relay.example.org/";
+        c.extend((relay.len() as u16).to_le_bytes());c.extend(0u16.to_le_bytes());c.extend(relay);
+        let descriptor=frame(ROUTE_DESCRIPTOR,&c).unwrap();
+        let mut e=locator.to_vec();e.extend((descriptor.len() as u32).to_le_bytes());
+        e.extend(1u16.to_le_bytes());e.extend(256u16.to_le_bytes());e.extend(descriptor);e.push(1);e.extend([2u8;256]);
+        let bytes=frame(ROUTE_ENVELOPE,&e).unwrap();
+        assert_eq!(route_locator(&bytes,at).unwrap(),locator);
+        assert!(route_locator(&bytes,at+300_000).is_err());
+        let mut router=create(&[11u8;32],vec![],false).await.unwrap();
+        router.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
+        router.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+        let address=timeout(Duration::from_secs(5),async{
+            loop{if let SwarmEvent::NewListenAddr{address,..}=router.select_next_some().await{
+                break address.with(Protocol::P2p(*router.local_peer_id()));
+            }}
+        }).await.unwrap();
+        let driver=tokio::spawn(async move{loop{let event=router.select_next_some().await;observe(&mut router,&event);}});
+        let mut publisher=route_client(&[12u8;32],vec![address.clone()]).await.unwrap();
+        wait_router(&mut publisher).await.unwrap();
+        let id=publisher.behaviour_mut().kad.put_record(route_record(&locator,bytes.clone()),Quorum::One).unwrap();
+        timeout(Duration::from_secs(18),async{
+            loop{
+                let event=publisher.select_next_some().await;observe(&mut publisher,&event);
+                if let SwarmEvent::Behaviour(DirectoryBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id:query,result:QueryResult::PutRecord(value),..}))=event{
+                    if id==query{value.unwrap();break}
+                }
+            }
+        }).await.unwrap();
+        // Publisher is no longer running. The independent phone lookup has
+        // to obtain the stored bytes from the existing router.
+        drop(publisher);
+        let received=resolve_translation_routes(&[13u8;32],vec![address],locator).await.unwrap();
+        assert!(received.contains(&bytes));driver.abort();
     }
     #[test]fn index_tags_are_bounded(){assert!(topic("Private prompt text").is_err());assert_eq!(topic("MUSIC").unwrap(),"music");}
 }

@@ -31,10 +31,13 @@ final class SecureComputeSocket {
         if(error instanceof java.net.SocketTimeoutException)return "Desktop connection timed out";
         return "Desktop exchange failed ("+error.getClass().getSimpleName()+")";
     }
+    private final android.content.Context context;
+    SecureComputeSocket(android.content.Context context){this.context=context.getApplicationContext();}
     private final ReentrantLock exchange=new ReentrantLock();
     private final Object lifecycle=new Object();
     private volatile Session current;
     private volatile long retryAt;
+    private long generation;
     private volatile Network retryNetwork;
     private volatile String retryBase="",retryKey="";
     private static final class Pending {
@@ -45,6 +48,7 @@ final class SecureComputeSocket {
     private static final class Session {
         final Network network;final String base,key;
         final OkHttpClient client;
+        final DesktopWhirlwind.TranslationTunnel tunnel;
         final CountDownLatch opened=new CountDownLatch(1);
         final AtomicReference<Pending> pending=new AtomicReference<>();
         volatile WebSocket socket;
@@ -52,16 +56,19 @@ final class SecureComputeSocket {
         volatile String failure="Desktop socket disconnected";
         volatile String destination="";
          
-        Session(Network network,String base,String key)throws Exception{
-            this.network=network;this.base=base;this.key=key;
+        Session(Network network,String base,String key,DesktopWhirlwind.TranslationTunnel tunnel)throws Exception{
+            this.network=network;this.base=base;this.key=key;this.tunnel=tunnel;
             if(!key.matches("[0-9a-f]{64}:[0-9a-f]{64}"))throw new Failure("Refresh connection key using get-key.cmd");
             DesktopTlsPin pin=new DesktopTlsPin(key.substring(65));
             javax.net.ssl.SSLContext tls=javax.net.ssl.SSLContext.getInstance("TLS");
             tls.init(null,new javax.net.ssl.TrustManager[]{pin},null);
-            client=new OkHttpClient.Builder().socketFactory(network.getSocketFactory())
+            OkHttpClient.Builder builder=new OkHttpClient.Builder();
+            // The native relay owns a local listener; binding that socket to
+            // Android's cellular Network would bypass loopback routing.
+            if(tunnel==null)builder.socketFactory(network.getSocketFactory()).dns(host->Arrays.asList(network.getAllByName(host)));
+            client=builder
                 .sslSocketFactory(tls.getSocketFactory(),pin)
                 .hostnameVerifier((hostname,session)->pin.matchesPeer(session))
-                .dns(host->Arrays.asList(network.getAllByName(host)))
                 .followRedirects(false).followSslRedirects(false)
                 .proxy(java.net.Proxy.NO_PROXY)
                 .eventListener(new okhttp3.EventListener(){
@@ -96,31 +103,47 @@ final class SecureComputeSocket {
         WebSocket ws=s.socket;if(ws!=null)ws.cancel();
         s.client.connectionPool().evictAll();
         s.client.dispatcher().executorService().shutdown();
+        if(s.tunnel!=null)s.tunnel.close();
     }
     void disconnect(){
         Session old;
-        synchronized(lifecycle){old=current;current=null;retryAt=0;retryNetwork=null;retryBase="";retryKey="";}
+        synchronized(lifecycle){generation++;old=current;current=null;retryAt=0;retryNetwork=null;retryBase="";retryKey="";}
         if(old!=null)fail(old);
     }
     private Session connect(Network network,String base,String key,String path)throws Exception{
         Session s;
+        long version;
         synchronized(lifecycle){
             Session old=current;
             if(old!=null&&!old.matches(network,base,key)){fail(old);retryAt=0;}
             if(current!=null)return current;
             long now=SystemClock.elapsedRealtime();
             if(now<retryAt&&Objects.equals(retryNetwork,network)&&retryBase.equals(base)&&retryKey.equals(key))throw new Failure("Desktop retry cooldown after failed connection");
-            okhttp3.HttpUrl address=okhttp3.HttpUrl.parse(base);
+            version=generation;
+        }
+        boolean external=TranslationRoutePolicy.tunneled(base);
+        DesktopWhirlwind.TranslationTunnel tunnel=null;
+        String destination=base;
+        // DHT lookup and NAT/relay handshake are off the lifecycle lock;
+        // Android network change callbacks can invalidate a cold attempt.
+        try{
+            if(external){tunnel=DesktopWhirlwind.openTranslation(context,key);destination=tunnel.base();}
+            okhttp3.HttpUrl address=okhttp3.HttpUrl.parse(destination);
             if(address==null||!address.isHttps())throw new Failure("Desktop URL must use HTTPS");
             String host=address.host();
-            if(host.equalsIgnoreCase("localhost")||host.equals("::1")||host.startsWith("127.")||host.equals("0.0.0.0")||host.equals("::"))
-                throw new Failure("Saved desktop address points to this phone, not your PC: "+base);
-            s=new Session(network,base,key);
-            String url;
-            if(base.startsWith("https://"))url="wss://"+base.substring(8);
-            else throw new Failure("Desktop URL must use HTTPS");
+            if(!external&&(host.equalsIgnoreCase("localhost")||host.equals("::1")||host.startsWith("127.")||host.equals("0.0.0.0")||host.equals("::")))
+                throw new Failure("Saved desktop address points to this phone, not your PC");
+            s=new Session(network,base,key,tunnel);
+        }catch(Exception e){
+            if(tunnel!=null)tunnel.close();
+            synchronized(lifecycle){if(generation==version){retryNetwork=network;retryBase=base;retryKey=key;retryAt=SystemClock.elapsedRealtime()+RETRY_MS;}}
+            throw e;
+        }
+        synchronized(lifecycle){
+            if(generation!=version){fail(s);throw new Failure("Desktop route changed during setup");}
+            String url="wss://"+destination.substring(8);
             current=s;
-            trace("WebSocket upgrade requested "+url+path);
+            trace(external?"Whirlwind TLS translation upgrade requested":"LAN TLS translation upgrade requested");
             try{
                 s.socket=s.client.newWebSocket(new Request.Builder().url(url+path).header("X-SixStars-Token",key.substring(0,64)).build(),new WebSocketListener(){
                     @Override public void onOpen(WebSocket ws,Response response){if(s.closed){ws.cancel();return;}trace("WebSocket upgrade accepted");s.open=true;}
@@ -154,7 +177,7 @@ final class SecureComputeSocket {
                 });
             }catch(Exception e){fail(s);throw e;}
         }
-        if(!s.opened.await(3500,TimeUnit.MILLISECONDS)){fail(s);throw new Failure("Desktop WebSocket connect timed out · "+base+(s.destination.isEmpty()?"":" · TCP "+s.destination));}
+        if(!s.opened.await(s.tunnel!=null?8000:3500,TimeUnit.MILLISECONDS)){fail(s);throw new Failure("Desktop WebSocket connect timed out · "+base+(s.destination.isEmpty()?"":" · TCP "+s.destination));}
         if(!s.open||!s.ready||s.closed){fail(s);throw new Failure(s.failure);}
         return s;
     }
@@ -183,6 +206,14 @@ final class SecureComputeSocket {
         }catch(Exception e){if(s!=null)fail(s);throw e;}
         finally{exchange.unlock();}
     }
+    private boolean authorized(Session s){
+        OverlayPreferences p=new OverlayPreferences(context);
+        if(!p.enabled()||!p.desktopTranslationEnabled()||!s.key.equals(OverlayTranslationKeyStore.read(context)))return false;
+        android.net.ConnectivityManager cm=(android.net.ConnectivityManager)context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+        if(cm==null||!s.network.equals(cm.getActiveNetwork()))return false;
+        if(s.tunnel!=null)return p.externalTranslationEnabled()&&!ExternalDirectory.seeds(context).isBlank();
+        return s.base.equals(p.bridgeUrl());
+    }
     private JSONObject request(Session s,JSONObject payload,long timeout)throws Exception{
         return request(s,payload,timeout,()->{});
     }
@@ -194,7 +225,7 @@ final class SecureComputeSocket {
             JSONObject input=payload.getJSONObject("request");
             input.put("type","detect".equals(payload.optString("kind"))?"detect":"translate").put("id",id);
             if(!s.pending.compareAndSet(null,pending))throw new IOException("Compute socket busy");
-            if(s.closed||!s.socket.send(input.toString()))throw new IOException("Compute send failed");
+            if(!authorized(s)||s.closed||!s.socket.send(input.toString()))throw new IOException("Compute permission or route changed");
             trace("request="+id+" JSON frame queued over TLS");
             started.run();
             if(!pending.done.await(timeout,TimeUnit.MILLISECONDS))throw new Failure("Desktop inference response timed out");
