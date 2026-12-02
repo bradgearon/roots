@@ -8,7 +8,7 @@ namespace Wds.Roots.Api.Lotus;
 
 public sealed record PoeticValuePage(int Layer,int Page,int Bytes,string Hash)
 {
-    public string Name=>$"p-{Layer}-{Page}.bin";
+    public string Name=>FormattableString.Invariant($"p-{Layer}-{Page}.bin");
 }
 public sealed record PoeticValueManifest(Guid Run,int Revision,string CoreDigest,PoeticValuePage[] Pages)
 {
@@ -76,7 +76,7 @@ public static class PoeticValuePages
                 throw new InvalidDataException("Native V page budget.");
             using var stream=File.OpenRead(file);
             string digest=Convert.ToHexString(await SHA256.HashDataAsync(stream,ct)).ToLowerInvariant();
-            pages.Add(new(int.Parse(m.Groups[1].Value),int.Parse(m.Groups[2].Value),(int)size,digest));
+            pages.Add(new(int.Parse(m.Groups[1].Value,System.Globalization.CultureInfo.InvariantCulture),int.Parse(m.Groups[2].Value,System.Globalization.CultureInfo.InvariantCulture),(int)size,digest));
         }
         var result=new PoeticValueManifest(core.Manifest.Run,core.Manifest.Revision,core.Manifest.Digest,
             pages.OrderBy(p=>p.Layer).ThenBy(p=>p.Page).ToArray());
