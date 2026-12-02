@@ -92,7 +92,17 @@ function Restore-Wdk {
         }
         Assert-MicrosoftExecutable $nuget
         Write-Host "Restoring signed WDK and SDK packages $version..."
-        Run-Native $nuget @('restore',$config,'-PackagesDirectory',$packages,'-ConfigFile',(Join-Path $driver 'NuGet.Config'),'-NonInteractive')
+        # An empty trustedSigners list makes require-mode reject downloaded
+        # packages, often reported by packages.config as "Unable to find version".
+        # Keep signature enforcement and the pinned source. Detailed output
+        # distinguishes certificate, download, and extraction errors.
+        $restoreConfig = Join-Path $driver 'NuGet.Config'
+        [xml]$trust = Get-Content -LiteralPath $restoreConfig -Raw
+        if (-not $trust.SelectSingleNode('/configuration/trustedSigners/author/certificate') -or
+            -not $trust.SelectSingleNode('/configuration/trustedSigners/repository/certificate')) {
+            throw 'Missing pinned Microsoft/NuGet.org package signing certificates.'
+        }
+        Run-Native $nuget @('restore',$config,'-PackagesDirectory',$packages,'-ConfigFile',$restoreConfig,'-Source','https://api.nuget.org/v3/index.json','-NonInteractive','-Verbosity','detailed','-DisableParallelProcessing')
         foreach ($relative in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $packages $relative) -PathType Leaf)) {
                 throw "NuGet restore incomplete: $relative. Inspect or remove only the affected package directory in $packages and rerun."

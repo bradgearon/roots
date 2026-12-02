@@ -63,7 +63,10 @@ and Microsoft.Windows.SDK.CPP.x64, all 10.0.26100.6584 (VS2022 supported kit).
 They are restored from nuget.org into the ignored
 build/windows-bluetooth-telephone/packages directory and reused. The pinned
 NuGet CLI is downloaded from Microsoft's distribution server and its
-Authenticode signature checked; restore requires signed packages.
+Authenticode signature checked; restore requires signed packages from the
+pinned Microsoft author or NuGet.org repository signing certificates (the
+repository signer is restricted to the Microsoft owner). No machine-wide
+NuGet settings are changed. Restore logs use detailed verbosity.
 The driver imports the NuGet build properties/targets and the user-mode
 worker uses matching SDK headers and libraries. No automatic kit upgrades.
 
