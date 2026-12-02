@@ -249,7 +249,8 @@ The EOF itself does not identify the initiating side or the cause.
        launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --mode auto
 
    Default endpoints are the Windows communications microphone and speaker,
-   resolved once per stream. Select explicit IDs with --mic-id "ID" and
+   resolved once per stream. Use --audio-role multimedia for ordinary desktop
+   defaults, or console for that role. Select explicit IDs with --mic-id "ID" and
    --speaker-id "ID". Use headphones; no echo cancellation is implemented.
    --mode sco or --mode esco restricts the packet family.
    --chunk-ms 5..80 overrides the default and must be a multiple of a
@@ -274,6 +275,38 @@ The EOF itself does not identify the initiating side or the cause.
    standby, unpair, and reinstall tests are mandatory before routine use.
 8. Stop the worker and run roots-bt-probe.exe --disable to disable the
    private service. Remove only the exact Roots package if desired.
+
+## Audio endpoint and silence diagnostics
+
+The default role remains communications. Windows may select a different
+endpoint for multimedia, console and communications. --list-audio lists
+friendly names, IDs and every applicable default role. Explicit --mic-id /
+--speaker-id override --audio-role. Launch-time audio diagnostics show
+endpoint names, active state, mix format, hardware endpoint volume/mute,
+and (if available) Roots' render session volume/mute. No OS gain or mute
+settings are changed.
+
+Test the identical 8-kHz mono WASAPI rendering path with a quiet local tone:
+
+    launch-bluetooth-telephone.cmd --test-speaker --audio-role multimedia
+
+or use --speaker-id "ID" to select the exact output. This opens no Bluetooth
+connection or microphone and exits after the tone.
+
+To use normal desktop defaults for a call:
+
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --mode auto --audio-role multimedia --trace-hfp
+
+--trace-hfp now includes aggregate PCM levels, or use --trace-audio alone.
+Each two-second interval reports RMS and peak (16-bit PCM units, full scale
+approximately 32768), received radio sample count, rendered samples after
+HFP gain, captured microphone signal, transmitted PCM after gain and
+cumulative queue/underrun counts. The trace retains no speech or samples.
+Nonzero transfer lengths alone do not establish valid decoded speech.
+A silent radio meter points upstream of WASAPI; a nonzero speaker meter
+with an inaudible local tone points toward routing or system volume/mute.
+Nonzero radio levels are not proof of a valid CVSD-to-PCM conversion.
+No automatic gain boost, endpoint switch, or clock-drift correction.
 
 ## Windows HFP registration conflict
 

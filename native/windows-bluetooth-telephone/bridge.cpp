@@ -13,6 +13,8 @@
 #include <setupapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
+#include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <cstdio>
@@ -34,6 +36,8 @@
 #include <optional>
 #include <memory>
 #include <cstddef>
+#include <cmath>
+#include "pcm_meter.h"
 #include "protocol.h"
 #include "pcm_queue.h"
 #include "hfp_sdp.h"
@@ -176,39 +180,86 @@ static ComPtr<IMMDeviceEnumerator> enumerator(){
     check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(e.GetAddressOf())),
         "Create audio endpoint enumerator");return e;
 }
+static const wchar_t* roleName(ERole role){
+    switch(role){
+    case eConsole:return L"console";
+    case eMultimedia:return L"multimedia";
+    case eCommunications:return L"communications";
+    default:return L"unknown";
+    }
+}
+static std::wstring endpointId(IMMDevice* device){
+    LPWSTR value=nullptr;check(device->GetId(&value),"Get endpoint ID");
+    std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(value,&CoTaskMemFree);
+    return value?std::wstring(value):std::wstring();
+}
+static std::wstring endpointName(IMMDevice* device){
+    ComPtr<IPropertyStore> props;PROPVARIANT name;PropVariantInit(&name);
+    std::wstring result=L"(unnamed)";
+    if(SUCCEEDED(device->OpenPropertyStore(STGM_READ,props.GetAddressOf()))&&
+        SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName,&name))&&name.vt==VT_LPWSTR&&name.pwszVal)
+        result=name.pwszVal;
+    PropVariantClear(&name);return result;
+}
 static void listAudio() {
     Com com;auto e=enumerator();
+    const ERole roles[]={eConsole,eMultimedia,eCommunications};
     for(auto flow:{eCapture,eRender}){
         std::wprintf(L"%ls endpoints:\n",flow==eCapture?L"Capture":L"Render");
+        std::array<std::wstring,3> defaults;
+        for(std::size_t i=0;i<defaults.size();++i){
+            ComPtr<IMMDevice> device;
+            if(SUCCEEDED(e->GetDefaultAudioEndpoint(flow,roles[i],device.GetAddressOf())))
+                defaults[i]=endpointId(device.Get());
+        }
         ComPtr<IMMDeviceCollection> devices;
         check(e->EnumAudioEndpoints(flow,DEVICE_STATE_ACTIVE,devices.GetAddressOf()),"EnumAudioEndpoints");
         UINT count=0;check(devices->GetCount(&count),"Get endpoint count");
         for(UINT i=0;i<count;++i){
-            ComPtr<IMMDevice> d;check(devices->Item(i,d.GetAddressOf()),"Get endpoint");
-            LPWSTR id=nullptr;check(d->GetId(&id),"Get endpoint ID");
-            ComPtr<IPropertyStore> props;PROPVARIANT name;PropVariantInit(&name);
-            if(SUCCEEDED(d->OpenPropertyStore(STGM_READ,props.GetAddressOf())))
-                props->GetValue(PKEY_Device_FriendlyName,&name);
-            std::wprintf(L"  %ls\n    %ls\n",
-                name.vt==VT_LPWSTR?name.pwszVal:L"(unnamed)",id);
-            PropVariantClear(&name);CoTaskMemFree(id);
+            ComPtr<IMMDevice> device;check(devices->Item(i,device.GetAddressOf()),"Get endpoint");
+            const auto id=endpointId(device.Get()),name=endpointName(device.Get());
+            std::wstring labels;
+            for(std::size_t j=0;j<defaults.size();++j)if(defaults[j]==id){
+                if(!labels.empty())labels+=L", ";
+                labels+=roleName(roles[j]);
+            }
+            if(labels.empty())labels=L"not default";
+            std::wprintf(L"  %ls [%ls]\n    %ls\n",name.c_str(),labels.c_str(),id.c_str());
         }
     }
 }
 struct Endpoint {
     ComPtr<IAudioClient> audio;
     UINT32 frames=0;
-    explicit Endpoint(EDataFlow flow,const std::wstring& id) {
+    explicit Endpoint(EDataFlow flow,const std::wstring& id,ERole role) {
         auto e=enumerator();ComPtr<IMMDevice> d;
-        if(id.empty())check(e->GetDefaultAudioEndpoint(flow,eCommunications,d.GetAddressOf()),"Default communications endpoint");
+        if(id.empty())check(e->GetDefaultAudioEndpoint(flow,role,d.GetAddressOf()),"Default audio endpoint");
         else check(e->GetDevice(id.c_str(),d.GetAddressOf()),"Selected audio endpoint");
         ComPtr<IMMEndpoint> endpoint;check(d.As(&endpoint),"Query endpoint direction");
         EDataFlow actual;check(endpoint->GetDataFlow(&actual),"Get endpoint direction");
         if(actual!=flow)throw std::runtime_error("Selected endpoint has the wrong audio direction.");
-        LPWSTR name=nullptr;check(d->GetId(&name),"Get selected endpoint ID");
-        std::wprintf(L"%ls endpoint: %ls\n",flow==eCapture?L"Microphone":L"Speaker",name);CoTaskMemFree(name);
+        DWORD state=0;check(d->GetState(&state),"Get endpoint state");
+        if(state!=DEVICE_STATE_ACTIVE)throw std::runtime_error("Selected audio endpoint is not active.");
+        const auto name=endpointName(d.Get()),selectedId=endpointId(d.Get());
+        const wchar_t* direction=flow==eCapture?L"Microphone":L"Speaker";
+        std::wprintf(L"%ls: %ls [%ls]\n  Endpoint ID: %ls\n",
+            direction,name.c_str(),id.empty()?roleName(role):L"explicit ID",selectedId.c_str());
+        ComPtr<IAudioEndpointVolume> volume;
+        if(SUCCEEDED(d->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,
+            reinterpret_cast<void**>(volume.GetAddressOf())))){
+            float scalar=0;BOOL muted=FALSE;
+            if(SUCCEEDED(volume->GetMasterVolumeLevelScalar(&scalar))&&SUCCEEDED(volume->GetMute(&muted)))
+                std::wprintf(L"  %ls endpoint volume=%.0f%% mute=%ls\n",direction,
+                    static_cast<double>(scalar)*100.0,muted?L"yes":L"no");
+        }
         check(d->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(audio.GetAddressOf())),
             "Activate WASAPI");
+        WAVEFORMATEX* mix=nullptr;
+        if(SUCCEEDED(audio->GetMixFormat(&mix))&&mix){
+            std::wprintf(L"  %ls mix format: %lu Hz, %u channel(s), %u bits\n",
+                direction,mix->nSamplesPerSec,static_cast<unsigned>(mix->nChannels),static_cast<unsigned>(mix->wBitsPerSample));
+            CoTaskMemFree(mix);
+        }
         WAVEFORMATEX format{};
         format.wFormatTag=WAVE_FORMAT_PCM;format.nChannels=1;format.nSamplesPerSec=ROOTS_SCO_PCM_RATE;
         format.wBitsPerSample=16;format.nBlockAlign=2;format.nAvgBytesPerSec=ROOTS_SCO_PCM_RATE*2;
@@ -217,9 +268,52 @@ struct Endpoint {
             AUDCLNT_STREAMFLAGS_NOPERSIST,300000,0,&format,nullptr),"Initialize 8 kHz shared WASAPI");
         check(audio->GetBufferSize(&frames),"Get audio buffer size");
         if(!frames||frames>ROOTS_SCO_PCM_RATE*2)throw std::runtime_error("Unexpected WASAPI buffer size.");
+        if(flow==eRender){
+            ComPtr<ISimpleAudioVolume> sessionVolume;
+            if(SUCCEEDED(audio->GetService(IID_PPV_ARGS(sessionVolume.GetAddressOf())))){
+                float scalar=0;BOOL muted=FALSE;
+                if(SUCCEEDED(sessionVolume->GetMasterVolume(&scalar))&&SUCCEEDED(sessionVolume->GetMute(&muted)))
+                    std::wprintf(L"  Roots playback session volume=%.0f%% mute=%ls\n",
+                        static_cast<double>(scalar)*100.0,muted?L"yes":L"no");
+            }
+        }
+        std::fflush(stdout);
     }
     ~Endpoint(){if(audio)audio->Stop();}
 };
+
+// Deliberately local and quiet: exercise exactly the same 8-kHz WASAPI
+// render path without pairing, driver access, calls or microphone capture.
+static int testSpeaker(const std::wstring& id,ERole role){
+    Com com;Endpoint device(eRender,id,role);
+    ComPtr<IAudioRenderClient> client;
+    check(device.audio->GetService(IID_PPV_ARGS(client.GetAddressOf())),"WASAPI test render service");
+    constexpr unsigned total=ROOTS_SCO_PCM_RATE*2;
+    unsigned sent=0;
+    std::wprintf(L"Playing a quiet two-second test tone on the selected speaker. Ctrl+C stops.\n");
+    check(device.audio->Start(),"Start speaker test");
+    const auto deadline=std::chrono::steady_clock::now()+5s;
+    while(!stopped()&&std::chrono::steady_clock::now()<deadline){
+        UINT32 padding=0;check(device.audio->GetCurrentPadding(&padding),"Test speaker padding");
+        if(padding>device.frames)throw std::runtime_error("Invalid test speaker padding.");
+        if(sent==total&&padding==0)return 0;
+        UINT32 available=std::min<UINT32>(device.frames-padding,total-sent);
+        if(available){
+            BYTE* data=nullptr;check(client->GetBuffer(available,&data),"Get test speaker buffer");
+            auto* pcm=reinterpret_cast<std::int16_t*>(data);
+            for(UINT32 i=0;i<available;++i){
+                unsigned n=sent+i;
+                double fade=std::min({1.0,static_cast<double>(n)/400.0,static_cast<double>(total-1-n)/400.0});
+                pcm[i]=static_cast<std::int16_t>(1800.0*fade*std::sin(6.283185307179586*440.0*n/ROOTS_SCO_PCM_RATE));
+            }
+            check(client->ReleaseBuffer(available,0),"Release test speaker buffer");
+            sent+=available;
+        }
+        WaitForSingleObject(stopEvent,5);
+    }
+    if(stopped())return 0;
+    throw std::runtime_error("Speaker test did not drain within five seconds.");
+}
 
 // A single OVERLAPPED owns its event and never releases buffers while a
 // lower request is pending. Driver timeout is still required if an IRP is
@@ -818,7 +912,8 @@ struct Options {
     ULONGLONG phone=0;
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
-    bool traceHfp=false,signalOnly=false,scoOutgoing=false,releaseWindowsHfp=false;
+    bool traceHfp=false,traceAudio=false,signalOnly=false,scoOutgoing=false,releaseWindowsHfp=false,testSpeaker=false;
+    ERole audioRole=eCommunications;
     HfpDirection hfpDirection=HfpDirection::AdvertiseClient;
     roots::hfp::Config hfp;
     std::wstring mic,speaker;
@@ -828,6 +923,8 @@ static Options options(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         std::wstring_view k=argv[i];
         if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
+        if(k==L"--trace-audio"){o.traceAudio=true;continue;}
+        if(k==L"--test-speaker"){o.testSpeaker=true;continue;}
         if(k==L"--signal-only"){o.signalOnly=true;continue;}
         if(k==L"--sco-outgoing"){o.scoOutgoing=true;continue;}
         if(k==L"--release-windows-hfp"){o.releaseWindowsHfp=true;continue;}
@@ -853,6 +950,11 @@ static Options options(int argc,wchar_t** argv){
             if(!*v||*end||gain>roots::hfp::MaxGain)throw std::runtime_error("HFP gain must be 0..15.");
             if(k==L"--mic-gain")o.hfp.micGain=static_cast<unsigned>(gain);
             else o.hfp.speakerGain=static_cast<unsigned>(gain);
+        }else if(k==L"--audio-role"){
+            if(!wcscmp(v,L"communications"))o.audioRole=eCommunications;
+            else if(!wcscmp(v,L"multimedia"))o.audioRole=eMultimedia;
+            else if(!wcscmp(v,L"console"))o.audioRole=eConsole;
+            else throw std::runtime_error("Audio role must be communications, multimedia or console.");
         }else if(k==L"--mic-id")o.mic=v;
         else if(k==L"--speaker-id")o.speaker=v;
         else if(k==L"--chunk-ms"){
@@ -860,6 +962,11 @@ static Options options(int argc,wchar_t** argv){
             if(!*v||*end||n<5||n>80)throw std::runtime_error("chunk-ms must be 5..80.");
             o.chunkMs=static_cast<ULONG>(n);
         }else throw std::runtime_error("Unknown option.");
+    }
+    if(o.testSpeaker){
+        if(o.phone||o.signalOnly||o.scoOutgoing||o.releaseWindowsHfp||!o.mic.empty())
+            throw std::runtime_error("--test-speaker is a standalone local playback test; no phone or microphone options.");
+        return o;
     }
     if(!o.phone)throw std::runtime_error("Select a phone with --phone.");
     if(o.releaseWindowsHfp&&(o.signalOnly||o.scoOutgoing))
@@ -875,6 +982,18 @@ struct Session {
     std::atomic<bool> failed{false};
     std::atomic<unsigned> micGain{15},speakerGain{8};
     std::atomic<std::uint64_t> rxSamples{0},txSamples{0},underruns{0};
+    bool traceAudio=false;
+    roots::audio::PcmMeter rxMeter,micMeter,speakerMeter,txMeter;
+    void reportAudio(){
+        auto rx=rxMeter.take(),mic=micMeter.take(),sp=speakerMeter.take(),tx=txMeter.take();
+        const auto rms=[](const roots::audio::PcmStats& p){return p.samples?std::sqrt(static_cast<double>(p.squareSum)/static_cast<double>(p.samples)):0.0;};
+        std::fprintf(stderr,"[Audio] RX radio rms=%.0f peak=%u (%llu samples); speaker rms=%.0f peak=%u; mic rms=%.0f peak=%u; TX radio rms=%.0f peak=%u (%llu samples); gains mic=%u speaker=%u; drops RX=%llu TX=%llu; underruns=%llu\n",
+            rms(rx),rx.peak,static_cast<unsigned long long>(rx.samples),rms(sp),sp.peak,
+            rms(mic),mic.peak,rms(tx),tx.peak,static_cast<unsigned long long>(tx.samples),
+            micGain.load(),speakerGain.load(),static_cast<unsigned long long>(incoming.dropped()),
+            static_cast<unsigned long long>(outgoing.dropped()),static_cast<unsigned long long>(underruns.load()));
+        std::fflush(stderr);
+    }
     void fail(const std::exception& e){
         if(!stopped()){
             std::lock_guard lock(errors);
@@ -884,8 +1003,8 @@ struct Session {
     }
     void stop(){SetEvent(stopEvent);incoming.stop();outgoing.stop();}
 };
-static void capture(Session& s,const std::wstring& id){
-    Com com;Endpoint device(eCapture,id);
+static void capture(Session& s,const std::wstring& id,ERole role){
+    Com com;Endpoint device(eCapture,id,role);
     ComPtr<IAudioCaptureClient> client;
     check(device.audio->GetService(IID_PPV_ARGS(client.GetAddressOf())),"WASAPI capture service");
     check(device.audio->Start(),"Start microphone capture");
@@ -895,8 +1014,12 @@ static void capture(Session& s,const std::wstring& id){
             BYTE* data=nullptr;UINT32 frames=0;DWORD flags=0;
             check(client->GetBuffer(&data,&frames,&flags,nullptr,nullptr),"Get microphone samples");
             // No echo cancellation in this qualification build. Use headphones.
-            try{s.outgoing.push(reinterpret_cast<const std::int16_t*>(data),frames,
-                (flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0);}
+            try{
+                bool silent=(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0;
+                auto pcm=reinterpret_cast<const std::int16_t*>(data);
+                if(s.traceAudio)s.micMeter.add(pcm,frames,silent);
+                s.outgoing.push(pcm,frames,silent);
+            }
             catch(...){client->ReleaseBuffer(frames);throw;}
             check(client->ReleaseBuffer(frames),"Release microphone packet");
             check(client->GetNextPacketSize(&n),"Get capture packet size");
@@ -904,8 +1027,8 @@ static void capture(Session& s,const std::wstring& id){
         WaitForSingleObject(stopEvent,5);
     }
 }
-static void render(Session& s,const std::wstring& id){
-    Com com;Endpoint device(eRender,id);
+static void render(Session& s,const std::wstring& id,ERole role){
+    Com com;Endpoint device(eRender,id,role);
     ComPtr<IAudioRenderClient> client;
     check(device.audio->GetService(IID_PPV_ARGS(client.GetAddressOf())),"WASAPI render service");
     BYTE* data=nullptr;check(client->GetBuffer(device.frames,&data),"Prime speaker");
@@ -922,6 +1045,7 @@ static void render(Session& s,const std::wstring& id){
             unsigned gain=s.speakerGain.load();
             auto pcm=reinterpret_cast<std::int16_t*>(data);
             if(gain!=roots::hfp::MaxGain)for(std::size_t i=0;i<n;++i)pcm[i]=roots::hfp::applyGain(pcm[i],gain);
+            if(s.traceAudio)s.speakerMeter.add(pcm,available);
             check(client->ReleaseBuffer(available,n&&gain?0:AUDCLNT_BUFFERFLAGS_SILENT),"Release speaker buffer");
         }
         WaitForSingleObject(stopEvent,5);
@@ -940,6 +1064,7 @@ static void receive(Session& s,HANDLE h,ULONG samples){
         DWORD n=operations[i]->finish();
         if(!n||n>bytes||(n&1))throw std::runtime_error("Invalid Bluetooth PCM read length.");
         if(stopped())break;
+        if(s.traceAudio)s.rxMeter.add(buffers[i],n/2);
         s.incoming.push(buffers[i],n/2);s.rxSamples+=n/2;
         operations[i]->begin(IOCTL_ROOTS_SCO_READ,nullptr,0,buffers[i],bytes);
     }
@@ -958,6 +1083,7 @@ static void transmit(Session& s,HANDLE h,ULONG samples){
         if(stopped())break;
         io.begin(IOCTL_ROOTS_SCO_WRITE,buffer.data(),samples*2,nullptr,0);
         io.finish();s.txSamples+=samples;
+        if(s.traceAudio)s.txMeter.add(buffer.data(),samples);
     }
 }
 
@@ -1044,25 +1170,31 @@ static int bridge(const Options& o){
     ULONG samples=ms*8;
     std::wprintf(L"Experimental duplex PCM16 8 kHz, %lu ms chunks. Microphone active during the call. Ctrl+C stops. Use headphones.\n",ms);
     Session s;s.micGain=hfp.micGain();s.speakerGain=hfp.speakerGain();
+    s.traceAudio=o.traceAudio||o.traceHfp;
     std::vector<std::thread> workers;workers.reserve(4);
     auto start=[&](auto fn){
         workers.emplace_back([&,fn]{try{fn();}catch(const std::exception& e){s.fail(e);}
             catch(...){s.fail(std::runtime_error("Unknown audio worker failure."));}});
     };
     try{
-        start([&]{capture(s,o.mic);});
-        start([&]{render(s,o.speaker);});
+        start([&]{capture(s,o.mic,o.audioRole);});
+        start([&]{render(s,o.speaker,o.audioRole);});
         start([&]{receive(s,driver.handle(),samples);});
         start([&]{transmit(s,driver.handle(),samples);});
+        auto nextReport=std::chrono::steady_clock::now()+2s;
         while(!stopped()){
             hfp.pump(250ms);
             s.micGain=hfp.micGain();s.speakerGain=hfp.speakerGain();
+            if(s.traceAudio&&std::chrono::steady_clock::now()>=nextReport){
+                s.reportAudio();nextReport=std::chrono::steady_clock::now()+2s;
+            }
             if(!hfp.activeCall()){std::wprintf(L"Call ended.\n");break;}
         }
     }catch(const std::exception& e){s.fail(e);}
     s.stop();
     // All OVERLAPPED buffers survive cancellation until the driver completes.
     for(auto& worker:workers)if(worker.joinable())worker.join();
+    if(s.traceAudio)s.reportAudio();
     driver.close();
     std::wprintf(L"Audio stopped. RX=%llu TX=%llu samples; RX drop=%llu TX drop=%llu speaker silence=%llu samples.\n",
         static_cast<unsigned long long>(s.rxSamples.load()),static_cast<unsigned long long>(s.txSamples.load()),
@@ -1074,9 +1206,11 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--sco-outgoing] [--release-windows-hfp] [--advertise-hfp | --listen-hfp | --client-only]\n"
+                L"roots-bt-telephone --test-speaker [--speaker-id ID] [--audio-role communications|multimedia|console]\n"
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--trace-audio] [--audio-role communications|multimedia|console] [--signal-only] [--sco-outgoing] [--release-windows-hfp] [--advertise-hfp | --listen-hfp | --client-only]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
-                L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n"
+                L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics and PCM meters.\n"
+                L"--trace-audio prints aggregate signal levels; --audio-role selects Windows default endpoints unless explicitly overridden.\n"
                 L"Full bridge defaults to phone-initiated SCO; --sco-outgoing uses the old outgoing test path.\n"
                 L"--release-windows-hfp: on SCO address conflict, temporarily stop BTAGService, retry once, then restore it. May interrupt other headset calls.\n"
                 L"--advertise-hfp (default) publishes HF SDP; --client-only skips advertisement.\n"
@@ -1090,7 +1224,7 @@ int wmain(int argc,wchar_t** argv){
         if(argc==2&&!wcscmp(argv[1],L"--list-audio")){listAudio();return 0;}
         auto o=options(argc,argv);
         ControlEvent control;
-        try{return bridge(o);}catch(const std::exception& e){
+        try{return o.testSpeaker?testSpeaker(o.speaker,o.audioRole):bridge(o);}catch(const std::exception& e){
             if(stopped())return 0;
             std::fprintf(stderr,"Roots telephone: %s\n",e.what());return 1;
         }
