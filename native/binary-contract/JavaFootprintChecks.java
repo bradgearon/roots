@@ -20,6 +20,12 @@ final class JavaFootprintChecks {
         check(BinaryPublicFootprint.verify(own,id,2000000).links().equals(List.of("11".repeat(32),"aa".repeat(32))),"Canonical bounded set");
         try{BinaryPublicFootprint.verify(own,id,2900000);throw new AssertionError("Expired card accepted");}
         catch(java.io.IOException expected){}
-        System.out.println("Production Java public footprint codec passed.");
+        byte[] allowed=BinaryPublicFootprint.sign(key,List.of("11".repeat(32)),2000000,true);
+        var relay=BinaryPublicFootprint.verify(allowed,id,2000000);
+        var direct=BinaryPublicFootprint.verify(own,id,2000000);
+        check(relay.relayAllowed()&&!direct.relayAllowed(),"Signed forwarding consent");
+        var cards=BinaryPublicFootprint.readDirectory(BinaryPublicFootprint.directory(List.of(direct,relay),2000000),2000000);
+        check(cards.size()==1&&Arrays.equals(cards.get(0).bytes(),allowed),"Exact relay-authorized card forwarding");
+        System.out.println("Production Java public footprint and directory batch codec passed.");
     }
 }

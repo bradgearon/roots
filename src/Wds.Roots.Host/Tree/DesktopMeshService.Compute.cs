@@ -193,6 +193,29 @@ internal sealed partial class DesktopMeshService
         public double ExchangeMs=>exchangeMs;
         public int Busy;
     }
+    // Explicit local browse only. No input text, public/private identity
+    // aliasing, or implicit compute grants. Limit concurrent browse to one.
+    readonly SemaphoreSlim offerBrowse=new(1,1);
+    internal async Task<object[]> BrowseComputeOffersAsync(string[] peers,CancellationToken token)
+    {
+        if(peers==null||peers.Length>8||peers.Any(p=>!MeshGraphItem.IsHash(p))||
+            peers.Distinct(StringComparer.Ordinal).Count()!=peers.Length)throw new ArgumentException("Invalid offer peers.");
+        var runtime=Volatile.Read(ref compute)??throw new InvalidOperationException("Compute provider unavailable.");
+        lock(_gate)if(peers.Any(pin=>!_peers.Any(p=>p.Pin==pin)))throw new ArgumentException("Select existing private Axons.");
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_lifetime.Token,runtime.Stopping);
+        if(!await offerBrowse.WaitAsync(0,linked.Token))throw new InvalidOperationException("Offer browse already active.");
+        try{
+            var results=await Task.WhenAll(peers.Select(async pin=>{
+                var route=await ProbeComputeAsync(pin,runtime,linked.Token);
+                return (object)new {pin,eligible=route!=null,
+                    available=route?.Offer.Available??0,prefill=route?.Offer.PrefillTokensPerSecond,
+                    decode=route?.Offer.DecodeTokensPerSecond,exchangeMs=route?.ExchangeMs,
+                    expiresUnixMs=route?.Offer.ExpiresUnixMs,
+                    profile=route==null?null:Convert.ToHexString(route.Offer.Profile.Span).ToLowerInvariant()};
+            }));
+            linked.Token.ThrowIfCancellationRequested();return results;
+        }finally{offerBrowse.Release();}
+    }
     async Task<ComputeRoute?> ProbeComputeAsync(string pin,AstroComputeRuntime runtime,CancellationToken ct)
     {
         try

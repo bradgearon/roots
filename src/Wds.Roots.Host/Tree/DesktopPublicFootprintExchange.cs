@@ -9,9 +9,9 @@ namespace Wds.Roots.Host;
 internal static class DesktopPublicFootprintExchange
 {
     internal static async Task<PublicMeshFootprint> ExchangeAsync(DesktopRepChannel channel,ECDsa key,
-        IEnumerable<string> publicLinks,bool client,Action require,CancellationToken ct)
+        IEnumerable<string> publicLinks,bool client,Action require,CancellationToken ct,bool relayAllowed=false)
     {
-        var own=PublicMeshFootprint.Sign(key,publicLinks,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var own=PublicMeshFootprint.Sign(key,publicLinks,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),relayAllowed);
         require();
         if(client)await channel.SendPublicBytesAsync(own,PublicMeshFootprint.MaxBytes,ct);
         var received=await channel.ReadPublicBytesAsync(-1,PublicMeshFootprint.MaxBytes,ct);
@@ -20,5 +20,17 @@ internal static class DesktopPublicFootprintExchange
         if(!client)await channel.SendPublicBytesAsync(own,PublicMeshFootprint.MaxBytes,ct);
         require();
         return card;
+    }
+    internal static async Task<PublicMeshFootprint[]> ExchangeDirectoryAsync(DesktopRepChannel channel,
+        IEnumerable<PublicMeshFootprint> cards,bool client,Action require,CancellationToken ct)
+    {
+        byte[] own=PublicDirectoryBatch.Encode(cards,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        require();
+        if(client)await channel.SendPublicBytesAsync(own,PublicDirectoryBatch.MaxBytes,ct);
+        var bytes=await channel.ReadPublicBytesAsync(-1,PublicDirectoryBatch.MaxBytes,ct);
+        var received=PublicDirectoryBatch.Read(bytes,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        require();
+        if(!client)await channel.SendPublicBytesAsync(own,PublicDirectoryBatch.MaxBytes,ct);
+        return received;
     }
 }

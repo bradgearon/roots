@@ -110,6 +110,26 @@
       await showCompute(computeToken);
     }catch{byId("computeStatus").textContent="Unable to apply policy.";save.disabled=false;}
   });
+  byId("computeBrowse")?.addEventListener("click",async()=>{
+    if(!computeToken)return;
+    const button=byId("computeBrowse");button.disabled=true;
+    try{
+      const peers=Array.from(byId("computePeers").querySelectorAll("input[data-recipient]:checked")).map(x=>x.dataset.recipient);
+      const offers=await computeRequest("compute/offers",{peers},AbortSignal.timeout(12000));
+      byId("computeOffers").replaceChildren();
+      for(const offer of offers.items||[]){
+        const row=document.createElement("div");row.textContent=offer.pin.slice(0,12)+": "+
+          (offer.eligible?offer.available+" conditional slots · prefill "+(offer.prefill??0).toFixed(1)+" · decode "+(offer.decode??0).toFixed(1)+" tok/s · exchange "+(offer.exchangeMs??0).toFixed(0)+" ms":"No authorized compatible offer");
+        byId("computeOffers").append(row);
+      }
+    }catch{byId("computeOffers").textContent="Offers unavailable.";}finally{button.disabled=false;}
+  });
+  byId("directoryRelay")?.addEventListener("change",async()=>{
+    const toggle=byId("directoryRelay");toggle.disabled=true;
+    try{await computeRequest("public-footprints/relay",{enabled:toggle.checked});}
+    catch{toggle.checked=!toggle.checked;message.textContent="Unable to change public relay preference.";}
+    finally{toggle.disabled=false;}
+  });
   byId("computeRun")?.addEventListener("click",async()=>{
     if(computeAbort||!computeToken)return;
     const texts=byId("computeInput").value.split(/\\r?\\n/).filter(x=>x.trim());
@@ -203,9 +223,10 @@
           headers:{"X-SixStars-Token":token},cache:"no-store",credentials:"omit",redirect:"error",signal:AbortSignal.timeout(5000)
         });
         if(directory.ok){
-          const cards=(await directory.json()).items||[];
+          const publicDirectory=await directory.json();
+          const cards=publicDirectory.items||[];byId("directoryRelay").checked=publicDirectory.relayEnabled===true;
           line("Fresh signed public Axon samples",cards.length);
-          for(const card of cards)line("Public "+card.owner.slice(0,12),card.links.map(id=>id.slice(0,12)).join(", ")||"No links in sample");
+          for(const card of cards)line((card.relayed?"Relayed public ":"Direct public ")+card.owner.slice(0,12),card.links.map(id=>id.slice(0,12)).join(", ")||"No links in sample");
         }
       }catch{/* local-only view remains available */}
     } catch (e) {

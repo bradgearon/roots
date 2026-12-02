@@ -72,6 +72,7 @@
     "261": "Signed dictionary-pinned Mesh Axon/presence/movement delta",
     "262": "Signed public REP Axon footprint (bounded direct-owner peer sample)",
     "263": "Signed direct private TLS Mesh presence/movement generation",
+    "264": "Bounded public directory batch of exact relay-authorized signed REP cards",
     "513": "Astro private status",
     "514": "Signed private Astro conditional compute offer",
     "769": "Knowledge inventory page",
@@ -108,6 +109,9 @@
   "extensions": {
     "0x0401": {
       "1": "Translation dispatch chunk u32 and attempt fence u64; required in lotus.translate.v1 profile"
+    },
+    "0x0106": {
+      "1": "Owner signed public relay consent, one byte 1; absent is direct-only"
     }
   }
 }

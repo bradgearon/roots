@@ -13,7 +13,7 @@ import java.util.*;
 final class BinaryPublicFootprint {
     static final int TYPE=0x0106,HEADER=20,PREFIX=56,MAX_LINKS=8,MAX_BYTES=1024;
     static final long LIFETIME=900000,SKEW=5000;
-    record Card(String owner,long issued,long expires,List<String> links,byte[] bytes){}
+    record Card(String owner,long issued,long expires,List<String> links,byte[] bytes,boolean relayAllowed){}
     static boolean hash(String s){return s!=null&&s.matches("[0-9a-f]{64}");}
     static String hex(byte[] b){
         StringBuilder s=new StringBuilder(b.length*2);
@@ -73,7 +73,8 @@ final class BinaryPublicFootprint {
         for(byte[] v:ints)b.put((byte)2).put((byte)v.length).put(v);
         return b.array();
     }
-    static byte[] sign(KeyPair key,Iterable<String> candidates,long now)throws Exception{
+    static byte[] sign(KeyPair key,Iterable<String> candidates,long now)throws Exception{return sign(key,candidates,now,false);}
+    static byte[] sign(KeyPair key,Iterable<String> candidates,long now,boolean relayAllowed)throws Exception{
         if(now<0||now>Long.MAX_VALUE-LIFETIME)throw new IOException("Invalid footprint time");
         byte[] spki=key.getPublic().getEncoded();
         if(spki.length<1||spki.length>256)throw new IOException("Invalid key size");
@@ -82,11 +83,12 @@ final class BinaryPublicFootprint {
         TreeSet<String> links=new TreeSet<>();
         for(String id:candidates){if(hash(id)&&!id.equals(own))links.add(id);if(links.size()==MAX_LINKS)break;}
         int core=PREFIX+links.size()*32+spki.length;
-        ByteBuffer b=ByteBuffer.allocate(HEADER+core+64).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b=ByteBuffer.allocate(HEADER+core+64+(relayAllowed?9:0)).order(ByteOrder.LITTLE_ENDIAN);
         b.put(new byte[]{'R','B','I','N'}).putShort((short)1).putShort((short)TYPE).putShort((short)1).putShort((short)1)
-            .putInt(core+64).putInt(core).putShort((short)2).putShort((short)links.size()).putLong(now).putLong(now+LIFETIME)
+            .putInt(core+64+(relayAllowed?9:0)).putInt(core).putShort((short)2).putShort((short)links.size()).putLong(now).putLong(now+LIFETIME)
             .put(owner).putShort((short)spki.length).putShort((short)0);
         for(String id:links)b.put(unhex(id));b.put(spki);
+        if(relayAllowed)b.putShort((short)1).putShort((short)0).putInt(1).put((byte)1);
         Signature signer=Signature.getInstance("SHA256withECDSA");signer.initSign(key.getPrivate());
         signer.update(b.array(),0,b.position());b.put(fromDer(signer.sign()));return b.array();
     }
@@ -110,11 +112,12 @@ final class BinaryPublicFootprint {
         }
         byte[] spki=new byte[keyLength];b.get(spki);
         // Same optional TLV convention as RootsBinaryFrame, covered by signature.
-        int signedLength=frame.length-64,tag=0;
+        int signedLength=frame.length-64,tag=0;boolean relayAllowed=false;
         while(b.position()<signedLength){
             if(signedLength-b.position()<8)throw new IOException("Truncated extension");
             int next=Short.toUnsignedInt(b.getShort()),flags=Short.toUnsignedInt(b.getShort()),size=b.getInt();
             if(next<=tag||flags!=0||size<0||size>signedLength-b.position())throw new IOException("Invalid extension");
+            if(next==1){if(size!=1||b.get(b.position())!=1)throw new IOException("Invalid public relay consent");relayAllowed=true;}
             b.position(b.position()+size);tag=next;
         }
         if(!MessageDigest.isEqual(owner,digest(spki)))throw new GeneralSecurityException("REP key identity mismatch");
@@ -122,6 +125,37 @@ final class BinaryPublicFootprint {
         verifier.update(frame,0,signedLength);
         if(!verifier.verify(toDer(Arrays.copyOfRange(frame,signedLength,frame.length))))
             throw new GeneralSecurityException("Invalid public footprint signature");
-        return new Card(expected,issued,expires,Collections.unmodifiableList(links),frame.clone());
+        return new Card(expected,issued,expires,Collections.unmodifiableList(links),frame.clone(),relayAllowed);
+    }
+    static final int DIRECTORY_TYPE=0x0108,DIRECTORY_LIMIT=8,DIRECTORY_MAX=20+4+DIRECTORY_LIMIT*(2+MAX_BYTES);
+    static byte[] directory(List<Card> cards,long now)throws Exception{
+        TreeMap<String,Card> sorted=new TreeMap<>();
+        for(Card c:cards)if(c.relayAllowed()&&c.expires()>now+5000&&!sorted.containsKey(c.owner())&&sorted.size()<DIRECTORY_LIMIT)sorted.put(c.owner(),c);
+        int size=4;for(Card c:sorted.values())size+=2+c.bytes().length;
+        ByteBuffer b=ByteBuffer.allocate(HEADER+size).order(ByteOrder.LITTLE_ENDIAN);
+        b.put(new byte[]{'R','B','I','N'}).putShort((short)1).putShort((short)DIRECTORY_TYPE).putShort((short)1)
+            .putShort((short)0).putInt(size).putInt(size).putShort((short)sorted.size()).putShort((short)0);
+        for(Card c:sorted.values())b.putShort((short)c.bytes().length).put(c.bytes());
+        return b.array();
+    }
+    static List<Card> readDirectory(byte[] frame,long now)throws Exception{
+        if(frame.length<24||frame.length>DIRECTORY_MAX)throw new IOException("Public directory bounds");
+        ByteBuffer b=ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        if(b.get()!='R'||b.get()!='B'||b.get()!='I'||b.get()!='N'||b.getShort()!=1||b.getShort()!=DIRECTORY_TYPE||
+            b.getShort()!=1||b.getShort()!=0||b.getInt()!=frame.length-20||b.getInt()!=frame.length-20)
+            throw new IOException("Public directory profile");
+        int count=Short.toUnsignedInt(b.getShort());if(count>DIRECTORY_LIMIT||b.getShort()!=0)throw new IOException("Public directory count");
+        List<Card> cards=new ArrayList<>();String previous="";
+        for(int i=0;i<count;i++){
+            if(b.remaining()<2)throw new IOException("Truncated card length");
+            int n=Short.toUnsignedInt(b.getShort());
+            if(n<HEADER+PREFIX+64||n>MAX_BYTES||n>b.remaining())throw new IOException("Card bounds");
+            byte[] bytes=new byte[n];b.get(bytes);String owner=hex(Arrays.copyOfRange(bytes,HEADER+20,HEADER+52));
+            if(owner.compareTo(previous)<=0)throw new IOException("Directory order");previous=owner;
+            Card card=verify(bytes,owner,now);
+            if(!card.relayAllowed())throw new IOException("Owner has not authorized public relay");
+            cards.add(card);
+        }
+        if(b.hasRemaining())throw new IOException("Trailing directory bytes");return Collections.unmodifiableList(cards);
     }
 }

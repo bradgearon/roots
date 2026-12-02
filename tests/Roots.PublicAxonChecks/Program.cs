@@ -15,6 +15,11 @@ using var cancellation=new CancellationTokenSource(TimeSpan.FromSeconds(15));
 var ct=cancellation.Token;
 using var a=ECDsa.Create(ECCurve.NamedCurves.nistP256);
 using var b=ECDsa.Create(ECCurve.NamedCurves.nistP256);
+using var third=ECDsa.Create(ECCurve.NamedCurves.nistP256);
+string thirdId=DesktopRepChannel.Fingerprint(third);
+long relayNow=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+byte[] relayBytes=PublicMeshFootprint.Sign(third,[new string('3',64)],relayNow,true);
+var relayCard=PublicMeshFootprint.Verify(relayBytes,thirdId,relayNow);
 string aid=DesktopRepChannel.Fingerprint(a),bid=DesktopRepChannel.Fingerprint(b);
 Check(aid!=bid,"Separate identities");
 byte[] publicArchive=new byte[2*1024*1024];new Random(42).NextBytes(publicArchive);
@@ -42,6 +47,8 @@ try
         await channel.SendAsync(new JsonObject{["op"]="bound",["root_graph"]=true,["binary_footprint_v1"]=true},ct);
         var card=await DesktopPublicFootprintExchange.ExchangeAsync(channel,b,[new string('1',64)],false,()=>{},ct);
         Check(card.Owner==aid&&card.Count==1&&Convert.ToHexString(card.Link(0)).ToLowerInvariant()==new string('2',64),"Production server received binary peer list");
+        var forwarded=await DesktopPublicFootprintExchange.ExchangeDirectoryAsync(channel,[relayCard],false,()=>{},ct);
+        Check(forwarded.Length==0,"No unsolicited relay from client");
         Check((await channel.ReadPublicBytesAsync(publicArchive.Length,DesktopKnowledgeArchive.MaxWire,ct)).SequenceEqual(publicArchive),"Large archive through TLS without additional payload encryption");
         await channel.SendAsync(new JsonObject{["op"]="archive_ack"},ct);
     },ct);
@@ -61,6 +68,8 @@ try
     byte[] damaged=card.Bytes.ToArray();damaged[^1]^=1;
     try{PublicMeshFootprint.Verify(damaged,bid,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());throw new Exception("Tampered footprint accepted");}
     catch(CryptographicException){}
+    var forwarded=await DesktopPublicFootprintExchange.ExchangeDirectoryAsync(channel,[card],true,()=>{},ct);
+    Check(forwarded.Length==1&&forwarded[0].Owner==thirdId&&forwarded[0].RelayAllowed&&forwarded[0].Bytes.Span.SequenceEqual(relayBytes),"Actual TLS exact third-party relay; direct-only card excluded");
     await channel.SendPublicBytesAsync(publicArchive,DesktopKnowledgeArchive.MaxWire,ct);
     Check((await channel.ReadAsync(ct))["op"]?.GetValue<string>()=="archive_ack","TLS archive receipt");
     await server;

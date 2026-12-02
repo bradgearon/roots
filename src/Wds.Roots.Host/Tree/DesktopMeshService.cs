@@ -96,6 +96,8 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             publicReceiving=_public?.Receiving??false,
             receiving=_receiveJob is {IsCompleted:false},receiveStatus=_receiveStatus,receiveResult=_receiveResult };
     }
+    public bool PublicDirectoryRelay=>_public?.DirectoryRelayEnabled??false;
+    public void SetPublicDirectoryRelay(bool enabled)=>(_public??throw new InvalidOperationException("Public Axon unavailable.")).SetDirectoryRelay(enabled);
     public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
@@ -568,6 +570,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         await _receive.WaitAsync();
         await astroProbe.WaitAsync();
         await batchGate.WaitAsync();batchGate.Dispose();
+        await offerBrowse.WaitAsync();offerBrowse.Dispose();
         _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();astroProbe.Dispose();
     }
 }

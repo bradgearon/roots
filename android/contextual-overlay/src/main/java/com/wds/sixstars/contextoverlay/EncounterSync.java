@@ -109,11 +109,11 @@ final class EncounterSync {
         return received;
     }
     private JSONObject capabilities(String op)throws JSONException{
-        return message(op).put("root_graph",true).put("bulk_receive_v1",true).put("knowledge_archives_v1",true).put("archive_channel_v2",true).put("lan_tls_v1",!directLan).put("binary_footprint_v1",true);
+        return message(op).put("root_graph",true).put("bulk_receive_v1",true).put("knowledge_archives_v1",true).put("archive_channel_v2",true).put("lan_tls_v1",!directLan).put("binary_footprint_v1",true).put("binary_directory_v1",true);
     }
     private void exchangeFootprints(JSONObject hello,boolean client)throws Exception{
         if(channel.overTls()&&hello.optBoolean("binary_footprint_v1",false))
-            BinaryFootprintStore.get(context).exchange(channel,identity,client,this::check);
+            BinaryFootprintStore.get(context).exchange(channel,identity,client,hello.optBoolean("binary_directory_v1",false),this::check);
     }
     private void negotiate(JSONObject hello,boolean client)throws Exception{
         peerGraph=hello.optBoolean("root_graph",false);

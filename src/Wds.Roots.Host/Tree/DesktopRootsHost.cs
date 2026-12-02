@@ -53,6 +53,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
     record AstroGrantRequest(string Pin,bool Enabled);
+    record ComputeOfferRequest(string[] Peers);
     record BindRequest(string Invitation);
     record UnbindRequest(string Pin);
     record PublicBlockRequest(string Pin,bool Blocked);
@@ -227,12 +228,14 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         group.MapPost("/mesh/public-block",(PublicBlockRequest request)=>{
             host!.Mesh().BlockPublic(request.Pin,request.Blocked);return Results.Json(new {ok=true,mesh=host.Mesh().Status()});
         });
+        group.MapPost("/mesh/compute/offers",async (ComputeOfferRequest request,HttpContext context)=>Results.Json(new{ok=true,items=await host!.Mesh().BrowseComputeOffersAsync(request.Peers,context.RequestAborted)}));
         group.MapGet("/mesh/compute",()=>Results.Json(host!.Mesh().ComputeStatus()));
         group.MapPost("/mesh/compute/policy",(Wds.Roots.Api.Lotus.AstroSharePolicy policy)=>{host!.Mesh().SetComputePolicy(policy);return Results.Json(new{ok=true});});
         group.MapPost("/mesh/compute/grant",(AstroGrantRequest request)=>{host!.Mesh().SetComputeGrant(request.Pin,request.Enabled);return Results.Json(new{ok=true});});
         group.MapPost("/mesh/lotus/translate",async (LotusBatchRequest request,HttpContext context)=>Results.Json(await host!.Mesh().TranslateBatchAsync(request,context.RequestAborted)));
         group.MapGet("/mesh/presence",()=>Results.Json(new {ok=true,items=host!.Mesh().PresencePeers()}));
-        group.MapGet("/mesh/public-footprints",()=>Results.Json(new {ok=true,items=host!.Mesh().PublicFootprints()}));
+        group.MapGet("/mesh/public-footprints",()=>Results.Json(new {ok=true,items=host!.Mesh().PublicFootprints(),relayEnabled=host.Mesh().PublicDirectoryRelay}));
+        group.MapPost("/mesh/public-footprints/relay",(CaptureSetting setting)=>{host!.Mesh().SetPublicDirectoryRelay(setting.Enabled);return Results.Json(new{ok=true});});
         group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));
         group.MapPost("/mesh/astro/grant",(AstroGrantRequest request)=>{
             host!.Mesh().SetAstroGrant(request.Pin,request.Enabled);
