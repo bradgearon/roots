@@ -33,18 +33,21 @@ public sealed class LocalTranslationLotus : ITranslationService
     sealed class StandardView(LocalTranslationLotus owner):ITranslationService
     {
         public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken cancellationToken)=>
-            owner.TranslateCoreAsync(request,false,cancellationToken);
+            owner.TranslateCoreAsync(request,AstroLane.Standard,cancellationToken,null);
     }
     // No queue, disk, discovery, new transport or global lock. Live callers
     // retain independent out-of-order completion. Ordinary callers can use
     // only the unreserved budget, and overload uses existing retry errors.
     public Task<TranslationResponse> TranslateAsync(TranslationRequest request,CancellationToken cancellationToken)=>
-        TranslateCoreAsync(request,true,cancellationToken);
+        TranslateCoreAsync(request,AstroLane.Live,cancellationToken,null);
 
-    async Task<TranslationResponse> TranslateCoreAsync(TranslationRequest request,bool realtime,CancellationToken cancellationToken)
+    public Task<TranslationResponse> TranslateRemoteAsync(TranslationRequest request,Func<CancellationToken,Task> admitted,CancellationToken ct)=>
+        TranslateCoreAsync(request,AstroLane.Remote,ct,admitted);
+
+    async Task<TranslationResponse> TranslateCoreAsync(TranslationRequest request,AstroLane lane,CancellationToken cancellationToken,Func<CancellationToken,Task>? admitted)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!admission.TryAcquire(realtime))
+        if (!admission.TryAcquire(lane))
         {
             Interlocked.Increment(ref rejected);
             throw new InvalidOperationException("Local Lotus capacity exhausted.");
@@ -52,6 +55,7 @@ public sealed class LocalTranslationLotus : ITranslationService
         long start = Stopwatch.GetTimestamp();
         try
         {
+            if(admitted!=null)await admitted(cancellationToken).ConfigureAwait(false);
             var result = await provider.TranslateAsync(request, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -73,7 +77,7 @@ public sealed class LocalTranslationLotus : ITranslationService
             Interlocked.Increment(ref failed);
             throw;
         }
-        finally { admission.Release(realtime); }
+        finally { admission.Release(lane); }
     }
 
     // Approximate concurrent snapshot, cumulative for this process only.

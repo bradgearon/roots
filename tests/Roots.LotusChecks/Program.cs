@@ -95,6 +95,25 @@ using(var json=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":20,
 }
 BinaryChecks.Run();
 WorkRecordChecks.Run();
+var budget=new AstroRemoteBudget();
+var healthy=new AstroResourceObservation(now,8192,12,true,4096,10,AstroForeground.Clear);
+Check(budget.TryReserve(healthy,now)==null,"Remote work is off by default.");
+budget.SetPolicy(new AstroSharePolicy(Enabled:true));
+using(var one=budget.TryReserve(healthy,now)??throw new Exception("First resource reservation denied."))
+using(var two=budget.TryReserve(healthy,now)??throw new Exception("Second resource reservation denied."))
+{
+    Check(budget.TryReserve(healthy,now)==null&&budget.Snapshot(healthy,now).Active==2,"Shared resource cap.");
+    Check(!budget.MayContinue(healthy with{Foreground=AstroForeground.Busy},now),"Foreground work fences remote work.");
+    Check(budget.MayContinue(healthy with{GpuPercent=98},now),"Own GPU utilization alone does not preempt running work.");
+}
+Check(budget.Snapshot(healthy,now).Active==0,"Remote resource leases released.");
+Check(budget.TryReserve(healthy with{GpuFreeMiB=600},now)==null,"Headroom protects memory floor.");
+Check(budget.TryReserve(healthy with{Foreground=AstroForeground.Unknown},now)==null,"Unknown foreground is fail closed.");
+Check(budget.TryReserve(healthy,now+26_000)==null,"Stale samples deny admission.");
+var offer=new Wds.Roots.Api.Binary.AstroComputeOffer(new string('a',64),new string('b',64),RandomNumberGenerator.GetBytes(32),now,now+30_000,2000,100,2);
+var offerBytes=Wds.Roots.Api.Binary.AstroComputeOffer.Sign(offer,new string('c',64),key);
+var verified=Wds.Roots.Api.Binary.AstroComputeOffer.Verify(offerBytes,offer.Owner,offer.Recipient,new string('c',64),key,now);
+Check(verified.Available==2&&verified.EstimateMilliseconds(64,64,10)<1000,"Signed measured-rate deadline estimate.");
 var gpu=Wds.Roots.Host.AstroLocalMonitor.ParseNvidia("0, 24576, 15000, 7\n1, 8192, 9000, 10\n0, 24576, 1, 4\n2, 4096, 1024, 90\n");
 Check(gpu.Length==2&&gpu[0].FreeMiB==15000&&gpu[1].Index==2,"GPU inventory bounds and duplicate validation.");
 Console.WriteLine("Lotus local concurrency, signed records, movement cursor and chunk fencing checks passed.");

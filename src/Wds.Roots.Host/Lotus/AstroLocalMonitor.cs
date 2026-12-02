@@ -11,7 +11,7 @@ internal sealed record AstroProfile(string Model, string? ModelSha256, string Ba
     int? BackendSlots, int? ContextSize, bool Managed);
 internal sealed record AstroGpu(int Index, long TotalMiB, long FreeMiB, int UtilizationPercent);
 internal sealed record AstroHardware(long ObservedUnixMs, int LogicalCpuCount, long? AvailableRamBytes,
-    long? TotalRamBytes, AstroGpu[] Gpus, string GpuSource);
+    long? TotalRamBytes, AstroGpu[] Gpus, string GpuSource,double? CpuUtilizationPercent=null);
 
 // Host-owned background sampling only. No commands supplied by the network,
 // no dependency installation, no GPU benchmark or new inference.
@@ -58,6 +58,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
     {
         try
         {
+            var previousCpu=AstroHardwareReadings.CpuTimes();
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
             do
             {
@@ -65,8 +66,10 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
                 {
                     var (available,total) = Memory();
                     var gpus = await NvidiaAsync(stop.Token);
+                    var cpu=AstroHardwareReadings.CpuTimes();
+                    double? utilization=AstroHardwareReadings.CpuPercent(previousCpu,cpu);previousCpu=cpu;
                     Volatile.Write(ref hardware,new AstroHardware(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Environment.ProcessorCount,available,total,gpus,gpus.Length>0?"nvidia-smi":"unavailable"));
+                        Environment.ProcessorCount,available,total,gpus,gpus.Length>0?"nvidia-smi":"unavailable",utilization));
                     Save();
                 }
                 catch (Exception) when (!stop.IsCancellationRequested) { Volatile.Write(ref hardware,null); }

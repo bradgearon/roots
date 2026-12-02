@@ -73,6 +73,7 @@
     "262": "Signed public REP Axon footprint (bounded direct-owner peer sample)",
     "263": "Signed direct private TLS Mesh presence/movement generation",
     "513": "Astro private status",
+    "514": "Signed private Astro conditional compute offer",
     "769": "Knowledge inventory page",
     "770": "Knowledge manifest (64 partitions)",
     "771": "Knowledge archive",
