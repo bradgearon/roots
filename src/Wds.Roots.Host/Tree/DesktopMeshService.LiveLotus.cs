@@ -314,8 +314,8 @@ internal sealed partial class DesktopMeshService
             }
             // Same actual provider and live slot budget, no batch/discovery
             // wait, no disk operation and no additional local network hop.
-            var local=frontend==TranslationFrontend.Live?(ITranslationService)runtime.Local:runtime.Local.Standard;
-            var value=await local.TranslateAsync(request,ct);
+            var fallback=frontend==TranslationFrontend.Live?(ITranslationService)runtime.Local:runtime.Local.Standard;
+            var value=await fallback.TranslateAsync(request,ct);
             Interlocked.Increment(ref liveLocalAccepted);
             Interlocked.Increment(ref frontendLocal[(int)frontend]);return value;
         }catch(OperationCanceledException) when(ct.IsCancellationRequested){Interlocked.Increment(ref liveCancelled);throw;}
