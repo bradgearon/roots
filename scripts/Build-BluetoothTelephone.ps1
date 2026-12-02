@@ -274,7 +274,7 @@ try {
     if (-not $InstalledWdk) { Initialize-SdkEnvironment }
     $flags = @('/nologo','/EHsc','/std:c++20','/W4','/DUNICODE','/D_UNICODE')
     Run-Native $cl ($flags + @("/Fo$out\probe.obj","/Fe$out\roots-bt-probe.exe",(Join-Path $module 'probe.cpp'),'/link','Bthprops.lib','Setupapi.lib','Advapi32.lib'))
-    Run-Native $cl ($flags + @("/Fo$out\bridge.obj","/Fe$out\roots-bt-telephone.exe",(Join-Path $module 'bridge.cpp'),'/link','Bthprops.lib','Setupapi.lib','Ws2_32.lib','Ole32.lib','Propsys.lib','Uuid.lib'))
+    Run-Native $cl ($flags + @("/Fo$out\bridge.obj","/Fe$out\roots-bt-telephone.exe",(Join-Path $module 'bridge.cpp'),'/link','Bthprops.lib','Setupapi.lib','Ws2_32.lib','Ole32.lib','Propsys.lib','Uuid.lib','Advapi32.lib'))
     Run-Native $cl ($flags + @("/Fo$out\pcm_queue_test.obj","/Fe$out\pcm_queue_test.exe",(Join-Path $module 'tests\pcm_queue_test.cpp')))
     Run-Native (Join-Path $out 'pcm_queue_test.exe') @()
     Run-Native $cl ($flags + @("/Fo$out\hfp_sdp_test.obj","/Fe$out\hfp_sdp_test.exe",(Join-Path $module 'tests\hfp_sdp_test.cpp')))

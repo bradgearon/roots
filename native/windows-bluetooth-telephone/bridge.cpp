@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2bth.h>
 #include <windows.h>
+#include <winsvc.h>
 #include <winioctl.h>
 #include <bluetoothapis.h>
 #include <bthdef.h>
@@ -290,6 +291,100 @@ static std::wstring driverPath() {
     if(path.empty())throw std::runtime_error("No installed Roots Bluetooth profile driver.");
     return path;
 }
+// Explicit, scoped handoff of the Windows Audio Gateway service. This is
+// not a foreign BRB unregister: only the original owner can unregister its
+// handle. Do not alter startup type, kill svchost, or stop dependencies.
+class WindowsHfpLease {
+    struct ScHandle {
+        SC_HANDLE h=nullptr;
+        ~ScHandle(){if(h)CloseServiceHandle(h);}
+        ScHandle()=default;
+        ScHandle(const ScHandle&)=delete;
+        ScHandle& operator=(const ScHandle&)=delete;
+    };
+    ScHandle manager_,service_;
+    bool restore_=false;
+    SERVICE_STATUS_PROCESS query() const {
+        SERVICE_STATUS_PROCESS status{};DWORD bytes=0;
+        if(!QueryServiceStatusEx(service_.h,SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<BYTE*>(&status),sizeof(status),&bytes))
+            throw err("Query BTAGService",GetLastError());
+        return status;
+    }
+    bool waitFor(DWORD target,std::chrono::milliseconds timeout,bool interruptible) const {
+        auto deadline=std::chrono::steady_clock::now()+timeout;
+        do {
+            auto state=query().dwCurrentState;
+            if(state==target)return true;
+            if(interruptible&&stopped())return false;
+            // Do not send further controls during an SCM pending transition.
+            if(state!=SERVICE_STOP_PENDING&&state!=SERVICE_START_PENDING)return false;
+            Sleep(100);
+        }while(std::chrono::steady_clock::now()<deadline);
+        return false;
+    }
+public:
+    WindowsHfpLease()=default;
+    WindowsHfpLease(const WindowsHfpLease&)=delete;
+    WindowsHfpLease& operator=(const WindowsHfpLease&)=delete;
+    void releaseForSession(){
+        manager_.h=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);
+        if(!manager_.h)throw err("Open Service Control Manager",GetLastError());
+        service_.h=OpenServiceW(manager_.h,L"BTAGService",SERVICE_QUERY_STATUS|SERVICE_STOP|SERVICE_START);
+        if(!service_.h)throw err("Open Bluetooth Audio Gateway Service (administrator required)",GetLastError());
+        auto status=query();
+        std::fprintf(stderr,"[HFP handoff] BTAGService state=%lu; startup configuration will not be changed.\n",status.dwCurrentState);
+        if(status.dwCurrentState==SERVICE_STOPPED){
+            std::fprintf(stderr,"[HFP handoff] BTAGService is already stopped; retrying registration once without changing services.\n");
+            return;
+        }
+        if(status.dwCurrentState!=SERVICE_RUNNING)
+            throw std::runtime_error("BTAGService is not in a stable running/stopped state. Check sc query BTAGService and retry when stable.");
+        if(!(status.dwControlsAccepted&SERVICE_ACCEPT_STOP))
+            throw std::runtime_error("BTAGService does not currently accept stop controls.");
+        if(stopped())throw std::runtime_error("Stopped.");
+        std::fprintf(stderr,"[HFP handoff] Temporarily stopping Windows HFP (may interrupt other Bluetooth headset microphones).\n");
+        SERVICE_STATUS result{};
+        if(!ControlService(service_.h,SERVICE_CONTROL_STOP,&result)){
+            DWORD code=GetLastError();
+            if(code==ERROR_SERVICE_NOT_ACTIVE){
+                std::fprintf(stderr,"[HFP handoff] Service stopped independently; not taking ownership of restoration.\n");
+                return;
+            }
+            throw err("Stop BTAGService (no dependent-service shutdown)",code);
+        }
+        restore_=true; // only restore a running service we actually stopped
+        if(!waitFor(SERVICE_STOPPED,10s,true))
+            throw std::runtime_error("BTAGService did not finish stopping within the handoff interval.");
+        std::fprintf(stderr,"[HFP handoff] BTAGService stopped; retrying Roots SCO registration once.\n");
+    }
+    ~WindowsHfpLease(){
+        if(!restore_)return;
+        // The HFP socket and Roots driver must already have been destroyed.
+        // Restore even on normal exceptions or Ctrl+C. Forced termination
+        // cannot run destructors; no persistent startup change was made.
+        try{
+            auto state=query().dwCurrentState;
+            if(state==SERVICE_STOP_PENDING){
+                if(!waitFor(SERVICE_STOPPED,10s,false))
+                    throw std::runtime_error("BTAGService still stopping");
+                state=query().dwCurrentState;
+            }
+            if(state==SERVICE_STOPPED){
+                if(!StartServiceW(service_.h,0,nullptr)){
+                    DWORD code=GetLastError();
+                    if(code!=ERROR_SERVICE_ALREADY_RUNNING)throw err("Restart BTAGService",code);
+                }
+            }
+            if(query().dwCurrentState!=SERVICE_RUNNING&&!waitFor(SERVICE_RUNNING,10s,false))
+                throw std::runtime_error("BTAGService did not return to running");
+            std::fprintf(stderr,"[HFP handoff] Windows Bluetooth Audio Gateway Service restored.\n");
+        }catch(const std::exception& e){
+            std::fprintf(stderr,"[HFP handoff] Restore incomplete: %s. In an elevated CMD run sc query BTAGService and sc start BTAGService if stopped.\n",e.what());
+        }
+    }
+};
+
 class Driver {
     Handle handle_;
     bool needsClose_=false;
@@ -352,11 +447,16 @@ public:
             throw std::runtime_error("Radio SCO capability query failed or SCO is unsupported.");
     }
     HANDLE handle() const{return handle_.h;}
-    void arm(ULONGLONG address,ULONG mode){
+    // Only the documented address conflict is eligible for a fresh handle
+    // and service handoff. Never retry ambiguous kernel failures/timeouts.
+    bool arm(ULONGLONG address,ULONG mode){
         auto out=request(IOCTL_ROOTS_SCO_ARM,address,mode);
+        if(out.Stage==ROOTS_SCO_STAGE_REGISTER&&out.LowerStatusValid&&
+           out.Status==static_cast<LONG>(0xc0000018u))return false;
         if(out.Status!=0||out.Stage!=ROOTS_SCO_STAGE_WAITING)
             throw std::runtime_error("SCO server registration failed; no automatic profile takeover or outbound retry.");
         std::fprintf(stderr,"[SCO] selected-peer incoming server armed before HFP negotiation.\n");
+        return true;
     }
     std::optional<ROOTS_SCO_CHANNEL_INFO> poll(){
         ROOTS_SCO_CHANNEL_INFO out{};Io io(handle());
@@ -718,7 +818,7 @@ struct Options {
     ULONGLONG phone=0;
     ULONG mode=ROOTS_SCO_MODE_AUTO;
     ULONG chunkMs=0;
-    bool traceHfp=false,signalOnly=false,scoOutgoing=false;
+    bool traceHfp=false,signalOnly=false,scoOutgoing=false,releaseWindowsHfp=false;
     HfpDirection hfpDirection=HfpDirection::AdvertiseClient;
     roots::hfp::Config hfp;
     std::wstring mic,speaker;
@@ -730,6 +830,7 @@ static Options options(int argc,wchar_t** argv){
         if(k==L"--trace-hfp"){o.traceHfp=true;continue;}
         if(k==L"--signal-only"){o.signalOnly=true;continue;}
         if(k==L"--sco-outgoing"){o.scoOutgoing=true;continue;}
+        if(k==L"--release-windows-hfp"){o.releaseWindowsHfp=true;continue;}
         if(k==L"--minimal-hfp"){o.hfp.minimal=true;continue;}
         if(k==L"--negotiate-cvsd"){o.hfp.negotiateCvsd=true;continue;}
         if(k==L"--advertise-hfp"||k==L"--listen-hfp"||k==L"--client-only"){
@@ -761,6 +862,8 @@ static Options options(int argc,wchar_t** argv){
         }else throw std::runtime_error("Unknown option.");
     }
     if(!o.phone)throw std::runtime_error("Select a phone with --phone.");
+    if(o.releaseWindowsHfp&&(o.signalOnly||o.scoOutgoing))
+        throw std::runtime_error("--release-windows-hfp requires the incoming SCO full bridge.");
     if(o.hfp.negotiateCvsd&&(!o.signalOnly||o.hfp.minimal))
         throw std::runtime_error("--negotiate-cvsd requires --signal-only and cannot use --minimal-hfp.");
     return o;
@@ -873,9 +976,25 @@ static int bridge(const Options& o){
         while(!stopped())hfp.pump(500ms);
         return 0;
     }
-    Driver driver;
-    if(!o.scoOutgoing)driver.arm(o.phone,o.mode);
-    else std::fprintf(stderr,"[SCO] explicit outgoing qualification mode; incoming server not armed.\n");
+    // Declaration order: destroy HFP, then the Roots device handle, then
+    // restore Windows HFP. The failed file context is one-shot, so a retry
+    // after conflict must use a fresh handle after confirmed local cleanup.
+    WindowsHfpLease windowsHfp;
+    auto ownedDriver=std::make_unique<Driver>();
+    if(!o.scoOutgoing){
+        if(!ownedDriver->arm(o.phone,o.mode)){
+            if(!o.releaseWindowsHfp)
+                throw std::runtime_error("Another SCO server owns this phone. Retry with --release-windows-hfp to explicitly permit a temporary Windows HFP service stop.");
+            ownedDriver->close();
+            ownedDriver.reset();
+            windowsHfp.releaseForSession();
+            if(stopped())return 0;
+            ownedDriver=std::make_unique<Driver>();
+            if(!ownedDriver->arm(o.phone,o.mode))
+                throw std::runtime_error("SCO conflict persists after BTAGService stop. Another owner or kernel registration remains; no further services will be stopped.");
+        }
+    }else std::fprintf(stderr,"[SCO] explicit outgoing qualification mode; incoming server not armed.\n");
+    Driver& driver=*ownedDriver;
     std::wprintf(L"Roots driver interface opened. Establishing RFCOMM signaling.\n");
     HfpLink hfp(o.phone,o.traceHfp,o.hfpDirection,o.hfp);
     auto deadline=std::chrono::steady_clock::now()+120s;
@@ -955,10 +1074,11 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==1||(argc==2&&!wcscmp(argv[1],L"--help"))){
             std::wprintf(L"roots-bt-telephone --list-phones | --discover-phones | --list-audio\n"
-                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--sco-outgoing] [--advertise-hfp | --listen-hfp | --client-only]\n"
+                L"roots-bt-telephone --phone AABBCCDDEEFF [--mode auto|sco|esco] [--mic-id ID] [--speaker-id ID] [--chunk-ms 5..80] [--trace-hfp] [--signal-only] [--sco-outgoing] [--release-windows-hfp] [--advertise-hfp | --listen-hfp | --client-only]\n"
                 L"Experimental local manual-call bridge; admin + signed test driver + paired phone. No recording or dialing. Ctrl+C stops.\n"
                 L"--signal-only tests RFCOMM without the driver or audio; --trace-hfp adds socket/indicator diagnostics.\n"
                 L"Full bridge defaults to phone-initiated SCO; --sco-outgoing uses the old outgoing test path.\n"
+                L"--release-windows-hfp: on SCO address conflict, temporarily stop BTAGService, retry once, then restore it. May interrupt other headset calls.\n"
                 L"--advertise-hfp (default) publishes HF SDP; --client-only skips advertisement.\n"
                 L"--listen-hfp waits for phone-initiated RFCOMM; signal-only can advertise before manual pairing.\n"
                 L"--mic-gain / --speaker-gain 0..15 set initial local PCM gains (15/8 defaults).\n"

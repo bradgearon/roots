@@ -275,12 +275,49 @@ The EOF itself does not identify the initiating side or the cause.
 8. Stop the worker and run roots-bt-probe.exe --disable to disable the
    private service. Remove only the exact Roots package if desired.
 
+## Windows HFP registration conflict
+
+STATUS_CONFLICTING_ADDRESSES (0xC0000018) at stage 5 means the Windows
+Bluetooth stack already has a SCO server for the selected phone. A possible
+owner is the Windows Bluetooth Audio Gateway Service (BTAGService); this
+status alone does not identify its owner. The foreign server cannot be
+unregistered by address because the unregister BRB needs the owner's handle.
+
+For an explicit temporary handoff, run the full bridge from an elevated
+shell:
+
+    launch-bluetooth-telephone.cmd --phone AABBCCDDEEFF --mode auto --trace-hfp --release-windows-hfp
+
+Only after an actual stage-5 address conflict, close the failed Roots file
+handle, request BTAGService to stop through the Windows Service Control
+Manager, wait for it to stop, and retry once with a fresh Roots file handle.
+No change to startup type, registry, radio, pairing or driver packages.
+No service is stopped on successful first registration, and no other
+service is stopped if the conflict persists. A service-triggered restart
+can still race the retry. This is a machine-wide HFP service, so other
+Bluetooth headset microphones/call sessions may be interrupted. Use only
+when not using them.
+
+On orderly exit, Ctrl+C or an ordinary exception, the worker tears down
+RFCOMM and its driver handle before restoring BTAGService if it had been
+running and Roots stopped it. If the service was already stopped, it is
+left stopped. Forced termination or a failed SCM restart can leave it
+stopped; use elevated CMD to check/restore:
+
+    sc query BTAGService
+    sc start BTAGService
+
+If the same conflict remains, inspect the phone-specific PnP/profile
+ownership; do not force removal or disable the core Bluetooth stack.
+Service stop is a supported administrative operation, not a guarantee
+that a particular kernel registration will be released.
+
 ## Remaining work and failure behavior
 
 - Incoming SCO now uses BRB_SCO_REGISTER_SERVER, a one-slot selected-peer
   callback, BRB_SCO_OPEN_CHANNEL_RESPONSE, and BRB_SCO_UNREGISTER_SERVER.
-  No automatic fallback or competing profile takeover. A registration
-  conflict can indicate another Windows HFP component owns this address.
+  No implicit fallback or foreign handle takeover. An explicit temporary
+  BTAGService stop/retry is available on registration conflict.
   Registration failure, incoming response failure, format mismatch, and
   ambiguous cleanup are distinct diagnostic stages. The lower submission
   NTSTATUS, BRB status, and Bluetooth status are reported separately.
@@ -304,6 +341,9 @@ The EOF itself does not identify the initiating side or the cause.
   manual phone-audio transport independent from existing Surface/Speech.
 
 References:
+- https://learn.microsoft.com/en-us/previous-versions/ff536628(v=vs.85) (SCO registration conflict)
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_sco_unregister_server (owner handle required)
+- https://learn.microsoft.com/en-us/answers/questions/1918308/how-to-disable-btagservice-automic-register-sco-se (unconfirmed report of the same BTAGService conflict)
 - https://github.com/arkq/bluez-alsa/blob/master/src/ba-rfcomm.c (MIT; independent implementation reference)
 - https://github.com/PipeWire/pipewire/blob/master/spa/plugins/bluez5/backend-native.c (independent implementation reference)
 - https://learn.microsoft.com/en-us/windows/win32/api/ws2bth/ns-ws2bth-bth_set_service (Audio service class)
