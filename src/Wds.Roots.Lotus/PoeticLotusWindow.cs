@@ -12,9 +12,10 @@ internal sealed class PoeticLotusWindow:Form
     const string Base="http://127.0.0.1:8224/api/tree/v1/lotus/poetic/";
     readonly TextBox engine=new(){Dock=DockStyle.Fill};
     readonly TextBox model=new(){Dock=DockStyle.Fill};
-    readonly CheckBox pagedValues=new(){Text="Demand-page native V cache (CPU reference; Llama / Qwen2 / Qwen3)",AutoSize=true};
-    readonly NumericUpDown questPages=new(){Minimum=0,Maximum=256,Value=0,Width=100};
-    readonly CheckBox gpu=new(){Text="GPU offload (99 layers)",Checked=true,AutoSize=true};
+    readonly CheckBox pagedValues=new(){Text="Demand-page native K/V (CUDA default; CPU V-only fallback)",Checked=true,AutoSize=true};
+    readonly NumericUpDown questPages=new(){Minimum=0,Maximum=256,Value=16,Width=100};
+    readonly CheckBox gpu=new(){Text="CUDA GPU inference (uncheck for CPU fallback)",Checked=true,AutoSize=true};
+    readonly CheckBox retainPages=new(){Text="Allow this peer to retain verified pages for up to 24 hours (both devices must opt in)",AutoSize=true};
     readonly ComboBox peers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(940,0),Text="Refresh to see private Axons."};
     readonly TextBox title=new(){Dock=DockStyle.Fill,MaxLength=160,Text="A light beneath the roots"};
@@ -54,9 +55,8 @@ internal sealed class PoeticLotusWindow:Form
         Add(PathPicker(engine,"llama-server.exe|llama-server.exe"));
         Add(PathPicker(model,"GGUF models|*.gguf"));
         Add(gpu);Add(pagedValues);
-        pagedValues.CheckedChanged+=(_,_)=>{if(pagedValues.Checked)gpu.Checked=false;};
-        gpu.CheckedChanged+=(_,_)=>{if(gpu.Checked)pagedValues.Checked=false;};
-        Add(Caption("Native Quest pages per attention head (0 = exact; 2–256 = patched engine reference mode). Start with 16."));Add(questPages);
+        Add(retainPages);
+        Add(Caption("Native Quest pages per attention head (0 = full attention; 2–256 = selective). Default 16."));Add(questPages);
         Add(Caption("Select the other mutually bound private device. On the worker, explicitly arm for the owner's Axon."));
         Add(peers);
         var buttons=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,WrapContents=true};
@@ -69,7 +69,7 @@ internal sealed class PoeticLotusWindow:Form
         Add(transcript,SizeType.Percent,58);
         Add(Caption("Stages · measured state bytes, cache reuse, and native inference timings"));
         Add(telemetry,SizeType.Percent,42);
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;pagedValues.Checked=p.PagedValues;}catch{}
+        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;pagedValues.Checked=p.PagedValues;retainPages.Checked=p.RetainPages;}catch{}
         refresh.Click+=async(_,_)=>await Guard(RefreshAsync);
         prepare.Click+=async(_,_)=>await Guard(()=>PrepareAsync(false));
         arm.Click+=async(_,_)=>await Guard(()=>PrepareAsync(true));
@@ -112,7 +112,7 @@ internal sealed class PoeticLotusWindow:Form
     void SetBusy(bool busy)
     {
         prepare.Enabled=arm.Enabled=run.Enabled=refresh.Enabled=!busy;
-        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=questPages.Enabled=pagedValues.Enabled=!busy;
+        engine.Enabled=model.Enabled=gpu.Enabled=peers.Enabled=questPages.Enabled=pagedValues.Enabled=retainPages.Enabled=!busy;
         title.Enabled=notes.Enabled=optionalBudget.Enabled=!busy;
     }
     async Task RefreshAsync()
@@ -134,9 +134,10 @@ internal sealed class PoeticLotusWindow:Form
         if(operation!=null)return;
         string? peer=worker?SelectedPeer():null;
         if(worker&&MessageBox.Show(this,"Allow this selected private device to transfer native inference checkpoints for one run within 15 minutes? "+
-            "Only arm for a device you control and trust. Native state can contain private notes. Astro sharing must already be enabled.",
+            "Only arm for a device you control and trust. Native state can contain private notes. Astro sharing must already be enabled. "+
+            (retainPages.Checked?"Both devices may authorize verified page retention for 24 hours.":"No cross-run page retention authorized."),
             "Authorize Poetic worker",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
-        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value,pagedValues.Checked).Save();
+        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value,pagedValues.Checked,retainPages.Checked).Save();
         using var ct=new CancellationTokenSource(TimeSpan.FromMinutes(6));operation=ct;preparing=true;SetBusy(true);
         try{
             Append(worker?"Preparing and arming receiver…":"Preparing local engine/model fingerprint…");
@@ -167,10 +168,11 @@ internal sealed class PoeticLotusWindow:Form
                 if(IsDisposed)break;
                 Append(e.Stage+" — "+e.Message);
                 if(e.Transfer is {} t){
-                    Append($"  Revision {t.Revision}: {(pagedValues.Checked?"K core":"full slot")} {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
+                    Append($"  Revision {t.Revision}: {(pagedValues.Checked?(gpu.Checked?"summary core":"K core"):"full slot")} {t.StateBytes:N0} B; sent {t.PayloadBytes:N0} B; reused {t.ReusedBytes:N0} B; compression saved {t.CompressionSavedBytes:N0} B; framed {t.FramedBytes:N0} B; blocks {t.SentBlocks}/{t.Blocks}; {t.ElapsedMs:N0} ms");
                 }
                 if(e.PageStats is {} p){
-                    Append($"  V pages revision {p.Revision}: {p.ResidentPages:N0}/{p.InventoryPages:N0} resident, {p.RequestedPages:N0} fetched / {p.ReusedPages:N0} reused; {p.RequestedBytes:N0} B fetched, {p.ReusedBytes:N0} B reused, {p.InventoryBytes-p.ResidentBytes:N0} B unhydrated at this stage; V wire {p.WireBytes:N0} B");
+                    Append($"  {(gpu.Checked?"K/V":"V")} pages revision {p.Revision}: {p.ResidentPages:N0}/{p.InventoryPages:N0} resident, {p.RequestedPages:N0} fetched / {p.ReusedPages:N0} reused; {p.RequestedBytes:N0} B fetched, {p.ReusedBytes:N0} B reused, {p.InventoryBytes-p.ResidentBytes:N0} B unhydrated at this stage; page wire {p.WireBytes:N0} B");
+                    Append($"  Predictive hydration: {p.PrefetchPages:N0} pages / {p.PrefetchBytes:N0} B; previous authorized runs: {p.RetainedPages:N0} pages / {p.RetainedBytes:N0} B reused");
                 }
                 if(e.Context is {} c){
                     Append($"  Context: {c.Active} active / {c.Folded} folded; {c.ActiveCharacters:N0} characters; model scores: {c.Scored}");
@@ -178,6 +180,7 @@ internal sealed class PoeticLotusWindow:Form
                 }
                 if(e.Metrics is {} m){
                     Append($"  Native tokens: {m.CachedTokens:N0} cached / {m.PromptTokens:N0} evaluated / {m.GeneratedTokens:N0} generated; prompt {m.PromptMs:N1} ms; generation {m.GenerationMs:N1} ms");
+                    if(m.GpuPageUploads>0)Append($"  CUDA pool: {m.GpuPoolBytes:N0} B; {m.GpuPageUploads:N0} uploads, {m.GpuPageHits:N0} hits, {m.GpuPageEvictions:N0} evictions; {m.PredictionHits:N0}/{m.PredictedPages:N0} predicted pages used");
                     if(m.QuestEvents>0)Append($"  Native Quest: {m.QuestSelectedPages:N0}/{m.QuestEligiblePages:N0} head-pages in last sample; cumulative sampled pruning event {m.QuestEvents:N0}");
                 }
                 if(e.Text is {} text)transcript.AppendText((e.Stage=="OpeningWritten"?"Device A — opening":"Device B — continuation")+"\r\n"+text+"\r\n\r\n");
