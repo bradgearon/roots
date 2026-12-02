@@ -39,9 +39,9 @@ internal sealed class SurfaceSockets
             // A bounded cache avoids rerunning PLaMo when a visible label moves or returns.
             var cache=new Dictionary<(string Text,string Language),(byte Kind,string Text)>();
             while(!token.IsCancellationRequested){
-                var bytes=await SurfaceWire.ReceiveAsync(ws,token);
+                using var bytes=await SurfaceWire.ReceiveOwnedAsync(ws,token);
                 if(bytes==null)break;
-                var p=SurfaceWire.DecodeText(bytes);
+                var p=SurfaceWire.DecodeText(bytes.Memory.Span);
                 if(p.Kind!=SurfaceWire.Observe)throw new InvalidDataException();
                 var key=(p.Text,p.Language);
                 if(!cache.TryGetValue(key,out var result)){
@@ -101,42 +101,43 @@ internal sealed class SurfaceSockets
             var active=new Dictionary<ulong,CancellationTokenSource>();
             object sync=new();
             var jobs=new List<Task>();
-            async Task Reply(SurfaceTextPacket p){
+            async Task ReplyBytes(byte[] bytes){
                 await sendGate.WaitAsync(stop.Token);
-                try{await SurfaceWire.SendAsync(ws,SurfaceWire.EncodeText(p),stop.Token);}
+                try{await SurfaceWire.SendAsync(ws,bytes,stop.Token);}
                 finally{sendGate.Release();}
             }
+            Task Reply(SurfaceTextPacket p)=>ReplyBytes(SurfaceWire.EncodeText(p));
             async Task Run(SurfaceTextPacket p,string? source,CancellationTokenSource request){
                 try{
                     using var deadline=CancellationTokenSource.CreateLinkedTokenSource(request.Token);
                     deadline.CancelAfter(TimeSpan.FromSeconds(40));
-                    SurfaceTextPacket reply;
+                    byte[] encoded;
                     try{
                         var value=await translator.TranslateAsync(new TranslationRequest {
                             Text=p.Text,SourceLang=source,TargetLang=p.Language,MaxTokens=512
                         },deadline.Token);
-                        reply=string.Equals(value.Translation,p.Text,StringComparison.Ordinal)
+                        var reply=string.Equals(value.Translation,p.Text,StringComparison.Ordinal)
                             ?p with{Kind=SurfaceWire.Original,Text=""}:p with{Kind=SurfaceWire.Translated,Text=value.Translation};
-                        _=SurfaceWire.EncodeText(reply);
+                        encoded=SurfaceWire.EncodeText(reply);
                     }catch(OperationCanceledException) when(request.IsCancellationRequested){return;}
                     catch(Exception ex){
                         Console.Error.WriteLine("Surface: parallel translation request failed: "+ex.GetType().Name);
-                        reply=p with{Kind=SurfaceWire.Retry,Text=""};
+                        encoded=SurfaceWire.EncodeText(p with{Kind=SurfaceWire.Retry,Text=""});
                     }
-                    if(!request.IsCancellationRequested)await Reply(reply);
+                    if(!request.IsCancellationRequested)await ReplyBytes(encoded);
                 }catch(OperationCanceledException){}
                 catch(Exception ex){Console.Error.WriteLine("Surface parallel reply: "+ex.GetType().Name);stop.Cancel();ws.Abort();}
                 finally{lock(sync){active.Remove(p.Element);request.Dispose();}}
             }
             try{
                 while(!stop.IsCancellationRequested){
-                    var bytes=await SurfaceWire.ReceiveAsync(ws,stop.Token);
+                    using var bytes=await SurfaceWire.ReceiveOwnedAsync(ws,stop.Token);
                     if(bytes==null)break;
-                    if(SurfaceScoredWire.TryCancel(bytes,out ulong cancel)){
+                    if(SurfaceScoredWire.TryCancel(bytes.Memory.Span,out ulong cancel)){
                         lock(sync)if(active.TryGetValue(cancel,out var request))request.Cancel();
                         continue;
                     }
-                    var (p,source)=SurfaceScoredWire.Decode(bytes);
+                    var (p,source)=SurfaceScoredWire.Decode(bytes.Memory.Span);
                     CancellationTokenSource? next=null;
                     lock(sync){
                         if(active.ContainsKey(p.Element))throw new InvalidDataException("Duplicate active request ID.");
@@ -178,9 +179,9 @@ internal sealed class SurfaceSockets
                 peer=await (renderer?pair.Provider.Task:pair.Renderer.Task).WaitAsync(deadline.Token);
             }
             while(!lifetime.IsCancellationRequested){
-                var bytes=await SurfaceWire.ReceiveAsync(ws,lifetime.Token);
+                using var bytes=await SurfaceWire.ReceiveOwnedAsync(ws,lifetime.Token);
                 if(bytes==null)break;
-                var packet=SurfaceWire.DecodeAudio(bytes);
+                var packet=SurfaceWire.ReadAudioHeader(bytes.Memory.Span);
                 if(renderer?packet.Kind is not (SurfaceWire.OriginalPcm or SurfaceWire.Reset):
                    packet.Kind is not (SurfaceWire.Pcm or SurfaceWire.Silence or SurfaceWire.End or SurfaceWire.BackgroundPcm or SurfaceWire.Reset))
                     throw new InvalidDataException("Wrong audio direction.");
@@ -190,7 +191,7 @@ internal sealed class SurfaceSockets
                 }
                 using var send=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 send.CancelAfter(TimeSpan.FromSeconds(2));
-                await SurfaceWire.SendAsync(peer,bytes,send.Token);
+                await SurfaceWire.SendAsync(peer,bytes.Memory,send.Token);
             }
         }catch(OperationCanceledException){}
          catch(Exception e){Console.Error.WriteLine("Surface audio lane closed: "+e.GetType().Name);}

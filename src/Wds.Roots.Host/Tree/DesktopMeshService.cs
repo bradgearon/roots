@@ -9,16 +9,19 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Wds.Roots.Tree;
+using Wds.Roots.Api.Binary;
 
 namespace Wds.Roots.Host;
 
 /// <summary>Roots Mesh v1 on TCP 8233. No HTTP, plaintext, or model endpoint.
 /// Authenticated sessions exchange the same graph fragments as Android.</summary>
-internal sealed class DesktopMeshService : IAsyncDisposable
+internal sealed partial class DesktopMeshService : IAsyncDisposable
 {
     const int Port=8233, FrameLimit=256*1024, PageSize=256, BatchSize=32;
     static readonly JsonSerializerOptions WireOptions=new(JsonSerializerDefaults.Web){Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
     readonly DesktopTreeService _tree;
+    readonly MeshNetworkProfile? networkProfile;
+    bool RouteAllowed(IPAddress address,IPAddress? local)=>networkProfile?.Allow(address,local)??DesktopMeshNetwork.SameSubnet(address,local);
     readonly DesktopMeshIdentity _identity;
     readonly DesktopPublicAxonService? _public;
     readonly string _publicError="";
@@ -64,22 +67,27 @@ internal sealed class DesktopMeshService : IAsyncDisposable
             return new {ok=true,running=true};
         }
     }
-    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null)
+    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null)
     {
-        _tree=tree;_directory=directory;_lan=lan;
+        if(tree==null&&networkProfile==null)throw new ArgumentNullException(nameof(tree));
+        _tree=tree!;_directory=directory;_lan=lan;this.networkProfile=networkProfile;
         _identity=new DesktopMeshIdentity(directory);
         string file=Path.Combine(directory,"peers.protected");
         _peers=File.Exists(file)?JsonSerializer.Deserialize<List<MeshInvitation>>(_identity.ReadProtected(file))??[]:[];
         if(_peers.Count>8||_peers.Any(p=>!MeshGraphItem.IsHash(p.Pin)||!MeshGraphItem.IsHash(p.Token)))
             throw new InvalidDataException("Invalid saved Axon peers.");
+        LoadAstroGrants();
+        OpenContributionLedger();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
-        if(_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
+        if(networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
         {
-            try{_public=new DesktopPublicAxonService(tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
+            try{_public=new DesktopPublicAxonService(_tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
+        StartPresence();
     }
+    internal int ListenerPort {get{lock(_gate)return (_listener?.LocalEndpoint as IPEndPoint)?.Port??0;}}
     public object Status()
     {
         lock(_gate)return new { enabled=_enabled,lan=_lan,listening=_listener!=null,status=_status,pin=_identity.Pin,
@@ -89,9 +97,12 @@ internal sealed class DesktopMeshService : IAsyncDisposable
             publicReceiving=_public?.Receiving??false,
             receiving=_receiveJob is {IsCompleted:false},receiveStatus=_receiveStatus,receiveResult=_receiveResult };
     }
+    public bool PublicDirectoryRelay=>_public?.DirectoryRelayEnabled??false;
+    public void SetPublicDirectoryRelay(bool enabled)=>(_public??throw new InvalidOperationException("Public Axon unavailable.")).SetDirectoryRelay(enabled);
+    public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
-        lock(_gate)return _listener==null?[]:DesktopMeshNetwork.Hosts().Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
+        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
     }
     public void Enable(bool enabled)
     {
@@ -102,12 +113,13 @@ internal sealed class DesktopMeshService : IAsyncDisposable
             if(enabled)File.WriteAllText(path,"1");else File.Delete(path);
             _enabled=enabled;
             if(enabled)Start();else Stop();
+            WakePresence();WakeLive();
         }
     }
     void Start()
     {
         if(_listener!=null||!_lan||!_enabled)return;
-        var listener=new TcpListener(IPAddress.Any,Port);
+        var listener=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??Port);
         try
         {
             listener.Start(8);
@@ -133,7 +145,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=peer.Pin).Append(peer).ToList();
             if(updated.Count>8)throw new ArgumentException("At most eight bound peers.");
-            SavePeers(updated);_peers=updated;
+            SavePeers(updated);_peers=updated;WakePresence();WakeLive();
         }
     }
     public void BlockPublic(string pin,bool blocked)
@@ -147,6 +159,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         {
             var updated=_peers.Where(p=>p.Pin!=pin).ToList();
             SavePeers(updated);_peers=updated;
+            RemoveAstroGrant(pin);RemovePresence(pin);RemoveComputeGrant(pin);WakeLive();
         }
     }
     void SavePeers(List<MeshInvitation> peers)
@@ -211,7 +224,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
             {
                 var client=await listener.AcceptTcpClientAsync(ct);
                 if(_handlers.Count>=8||client.Client.RemoteEndPoint is not IPEndPoint remote||
-                    client.Client.LocalEndPoint is not IPEndPoint local||!DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))
+                    client.Client.LocalEndPoint is not IPEndPoint local||!RouteAllowed(remote.Address,local.Address))
                 {client.Dispose();continue;}
                 int id=Interlocked.Increment(ref _serial);
                 Task job=ServeAsync(client,ct);_handlers[id]=job;
@@ -233,7 +246,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         {
             try
             {
-                JsonObject request;string member,grant;bool enroll,persistent;
+                JsonObject request;string member,grant,nonce;byte[] memberCertificate;bool enroll,persistent;
                 using(var initial=Deadline(ct,8000))
                 {
                     await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{
@@ -247,24 +260,61 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                     enroll=DesktopMeshIdentity.Equal(_identity.Enrollment,S(request,"token"));
                     if(!enroll&&!DesktopMeshIdentity.Equal(grant,S(request,"token")))
                     {await WriteAsync(tls,Error("unauthorized"),initial.Token);return;}
-                    string nonce=DesktopMeshIdentity.Nonce();
+                    nonce=DesktopMeshIdentity.Nonce();
                     var challenge=Message("member_challenge");challenge["nonce"]=nonce;await WriteAsync(tls,challenge,initial.Token);
                     var proof=await ReadAsync(tls,initial.Token);
                     if(N(proof,"version")!=1||S(proof,"op")!="member_proof"||!DesktopMeshIdentity.Verify(S(proof,"certificate"),S(proof,"proof"),_identity.Pin,member,nonce))
                     {await WriteAsync(tls,Error("member_proof_failed"),initial.Token);return;}
+                    memberCertificate=Convert.FromBase64String(S(proof,"certificate"));
                     persistent=B(request,"session");
                 }
                 bool first=true;
                 while(!ct.IsCancellationRequested)
                 {
                     if(client.Client.RemoteEndPoint is not IPEndPoint remote||client.Client.LocalEndPoint is not IPEndPoint local||
-                        !DesktopMeshNetwork.SameSubnet(remote.Address,local.Address))return;
-                    using(var work=Deadline(ct))
+                        !RouteAllowed(remote.Address,local.Address))return;
+                    using(var work=Deadline(ct,S(request,"op")=="lotus.translate.v1"?35_000:15_000))
                     {
-                        var response=Respond(request);
+                        byte[]? binary=null;
+                        string op=S(request,"op");
+                        if(first&&op=="mesh.presence.v1")
+                        {
+                            if(!persistent||!PrivateAllowed(member)){await WriteAsync(tls,Error("presence_not_granted"),work.Token);return;}
+                            var ready=Message(op);ready["session"]=true;ready["binary_presence_v1"]=true;
+                            if(enroll)ready["member_token"]=grant;
+                            await WriteAsync(tls,ready,work.Token);
+                            await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
+                        }
+                        if(first&&op=="lotus.stream.v1"){
+                            var access=ComputeAccess(member);
+                            if(!persistent||access==null||!TryOpenIncomingLive(member)){
+                                await WriteAsync(tls,Error("stream_not_granted"),work.Token);return;
+                            }
+                            try{
+                                var ready=Message(op);ready["session"]=true;ready["binary_stream_v1"]=true;
+                                if(enroll)ready["member_token"]=grant;
+                                await WriteAsync(tls,ready,work.Token);
+                                await ServeLiveMuxAsync(tls,member,nonce,memberCertificate,access.Value.Runtime,access.Value.Epoch,ct);
+                            }finally{lock(_gate)incomingLive.Remove(member);}
+                            return;
+                        }
+                        if(first&&op is "lotus.compute.offer.v1" or "lotus.translate.v1")
+                        {
+                            var access=ComputeAccess(member);
+                            if(!persistent||access==null){await WriteAsync(tls,Error("compute_not_granted"),work.Token);return;}
+                            var ready=Message(op);ready["session"]=true;ready["binary_compute_v1"]=true;
+                            if(enroll)ready["member_token"]=grant;
+                            await WriteAsync(tls,ready,work.Token);
+                            if(op=="lotus.compute.offer.v1")await ServeComputeOfferAsync(tls,member,nonce,access.Value.Runtime,access.Value.Epoch,work.Token);
+                            else await ServeComputeAsync(tls,member,nonce,memberCertificate,access.Value.Runtime,access.Value.Epoch,work.Token);
+                            return;
+                        }
+                        var response=op=="lotus.astro.status"?RespondAstro(request,member,out binary):
+                            op=="inventory"&&B(request,"binary_inventory_v1")?RespondBinaryInventory(request,out binary):Respond(request);
                         if(first&&enroll&&!response.ContainsKey("error"))response["member_token"]=grant;
                         if(first&&persistent&&!response.ContainsKey("error"))response["session"]=true;
                         await WriteAsync(tls,response,work.Token);
+                        if(binary!=null)await WriteBinaryAsync(tls,binary,work.Token);
                         if(!persistent||response.ContainsKey("error"))return;
                     }
                     first=false;
@@ -272,7 +322,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                     request=await ReadAsync(tls,idle.Token);
                 }
             }
-            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException)
+            catch(Exception e) when(e is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or JsonException or ArgumentException or InvalidDataException or System.Security.Cryptography.CryptographicException or HttpRequestException or OverflowException)
             { /* Never log peer content or tokens. The next request can reconnect. */ }
         }
     }
@@ -340,21 +390,24 @@ internal sealed class DesktopMeshService : IAsyncDisposable
         _demand.AddOrUpdate(id,1,(_,v)=>Math.Min(1000,v+1));
     }
 
-    sealed class Session(TcpClient client,SslStream tls) : IDisposable
+    sealed class Session(TcpClient client,SslStream tls,string challenge) : IDisposable
     {
         public SslStream Tls=>tls;
+        public string Challenge=>challenge;
+        public IPAddress RemoteAddress=>((IPEndPoint)client.Client.RemoteEndPoint!).Address;
         public void Dispose(){tls.Dispose();client.Dispose();}
     }
     async Task<(Session,JsonObject)> ConnectAsync(MeshInvitation peer,JsonObject request,CancellationToken ct)
     {
-        var ip=IPAddress.Parse(peer.Host);
-        if(!_lan||!Bound(peer.Pin)||!DesktopMeshNetwork.SameSubnet(ip))throw new IOException("Peer is not bound on the local subnet.");
+        var endpoint=networkProfile?.Resolve(peer)??new IPEndPoint(IPAddress.Parse(peer.Host),Port);
+        var ip=endpoint.Address;
+        if(!_lan||!Bound(peer.Pin)||!RouteAllowed(ip,null))throw new IOException("Peer is not bound on the local subnet.");
         var client=new TcpClient(AddressFamily.InterNetwork);
         SslStream? tls=null;
         try
         {
             using var deadline=Deadline(ct);
-            await client.ConnectAsync(ip,Port,deadline.Token);
+            await client.ConnectAsync(endpoint,deadline.Token);
             tls=new SslStream(client.GetStream(),false,(_,cert,_,_)=>{
                 if(cert==null)return false;
                 using var received=X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
@@ -372,7 +425,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
             var answer=await ReadAsync(tls,deadline.Token);Check(answer);
             if(!B(answer,"session"))throw new IOException("Peer does not support persistent Mesh sessions.");
             if(answer.ContainsKey("member_token"))SaveGrant(peer,S(answer,"member_token"));
-            return(new Session(client,tls),answer);
+            return(new Session(client,tls,nonce),answer);
         }
         catch{tls?.Dispose();client.Dispose();throw;}
     }
@@ -380,7 +433,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
     {
         lock(_gate)return _peers.FirstOrDefault(p=>p.Pin==pin)??throw new IOException("Axon binding removed.");
     }
-    async Task<JsonObject> ExchangeAsync(string pin,Dictionary<string,Session> sessions,JsonObject request,CancellationToken ct)
+    async Task<(JsonObject Header,KnowledgeInventory? Binary)> ExchangeAsync(string pin,Dictionary<string,Session> sessions,JsonObject request,CancellationToken ct)
     {
         request["graph"]=true;var peer=Current(pin);
         if(!_lan||!DesktopMeshNetwork.SameSubnet(IPAddress.Parse(peer.Host)))throw new IOException("Peer no longer on local subnet.");
@@ -391,13 +444,23 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                 using var deadline=Deadline(ct);
                 await WriteAsync(session.Tls,request,deadline.Token);
                 var reply=await ReadAsync(session.Tls,deadline.Token);Check(reply);
+                var payload=await ReadInventoryPayloadAsync(session,request,reply,deadline.Token);
                 if(Current(pin).Host!=peer.Host)throw new IOException("Axon binding changed.");
-                return reply;
+                return (reply,payload);
             }
             catch(Exception e) when(!ct.IsCancellationRequested&&(e is IOException or SocketException or OperationCanceledException or AuthenticationException))
             {sessions.Remove(pin);session.Dispose();}
         }
-        var connected=await ConnectAsync(Current(pin),request,ct);sessions[pin]=connected.Item1;return connected.Item2;
+        var connected=await ConnectAsync(Current(pin),request,ct);
+        try
+        {
+            using var deadline=Deadline(ct);
+            var payload=await ReadInventoryPayloadAsync(connected.Item1,request,connected.Item2,deadline.Token);
+            if(Current(pin).Host!=peer.Host)throw new IOException("Axon binding changed.");
+            sessions[pin]=connected.Item1;
+            return (connected.Item2,payload);
+        }
+        catch{connected.Item1.Dispose();throw;}
     }
     public async Task<MeshReceiveResult> ReceiveAsync(CancellationToken cancellationToken)
     {
@@ -422,26 +485,48 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                     do
                     {
                         ct.ThrowIfCancellationRequested();
-                        var request=Message("inventory");request["after"]=after;
-                        var reply=await ExchangeAsync(pin,sessions,request,ct);
-                        if(!B(reply,"graph")||reply["items"] is not JsonArray rows||rows.Count>PageSize||N(reply,"total")<rows.Count)
-                            throw new InvalidDataException("Invalid inventory.");
+                        var request=Message("inventory");request["after"]=after;request["binary_inventory_v1"]=true;
+                        var (reply,payload)=await ExchangeAsync(pin,sessions,request,ct);
+                        if(!B(reply,"graph"))throw new InvalidDataException("Invalid inventory.");
                         string last=after;
-                        foreach(var row in rows.OfType<JsonObject>())
+                        void Offer(string id,string topic,int requested)
                         {
-                            string id=S(row,"id"),topic=S(row,"topic"),language=S(row,"language");
-                            if(!MeshGraphItem.IsHash(id)||string.CompareOrdinal(id,last)<=0||topic.Length is <1 or >120||
-                                !System.Text.RegularExpressions.Regex.IsMatch(language,"^[a-z]{2,3}$"))throw new InvalidDataException("Invalid inventory.");
-                            last=id;
-                            if(known.Contains(id))continue;
                             if(!offers.TryGetValue(id,out var sources))offers[id]=sources=[];
                             if(!sources.Contains(pin))sources.Add(pin);
-                            demand[id]=Math.Max(demand.GetValueOrDefault(id),Math.Clamp(N(row,"demand"),0,1000));
+                            demand[id]=Math.Max(demand.GetValueOrDefault(id),Math.Clamp(requested,0,1000));
                             topics[id]=topic;
                         }
-                        string next=S(reply,"next");
-                        if(next!=""&&(next!=last||next==after))throw new InvalidDataException("Invalid inventory cursor.");
-                        after=next;
+                        if(payload!=null)
+                        {
+                            var page=payload;
+                            for(int i=0;i<page.Count;i++)
+                            {
+                                string id=Convert.ToHexString(page.Id(i)).ToLowerInvariant();
+                                if(string.CompareOrdinal(id,last)<=0)throw new InvalidDataException("Invalid binary cursor.");
+                                last=id;
+                                if(!known.Contains(id))Offer(id,page.Topic(i),page.Demand(i));
+                            }
+                            after=page.More?last:"";
+                        }
+                        else
+                        {
+                            // Old Android/desktop peers can ignore the offered format.
+                            if(reply["items"] is not JsonArray rows||rows.Count>PageSize||N(reply,"total")<rows.Count)
+                                throw new InvalidDataException("Invalid inventory.");
+                            foreach(var node in rows)
+                            {
+                                if(node is not JsonObject row)throw new InvalidDataException("Invalid inventory row.");
+                                string id=S(row,"id"),topic=S(row,"topic"),language=S(row,"language");
+                                if(!MeshGraphItem.IsHash(id)||string.CompareOrdinal(id,last)<=0||topic.Length is <1 or >120||
+                                    !System.Text.RegularExpressions.Regex.IsMatch(language,"^[a-z]{2,3}$"))
+                                    throw new InvalidDataException("Invalid inventory.");
+                                last=id;
+                                if(!known.Contains(id))Offer(id,topic,N(row,"demand"));
+                            }
+                            string next=S(reply,"next");
+                            if(next!=""&&(next!=last||next==after))throw new InvalidDataException("Invalid inventory cursor.");
+                            after=next;
+                        }
                     }while(after!="");
                     peers++;
                 }
@@ -463,7 +548,7 @@ internal sealed class DesktopMeshService : IAsyncDisposable
                     {
                         var batch=ordered.Where(x=>pending.Contains(x)&&offers[x].Contains(pin)).Take(BatchSize).ToArray();
                         var request=Message("want_batch");request["ids"]=new JsonArray(batch.Select(x=>(JsonNode?)JsonValue.Create(x)).ToArray());
-                        var reply=await ExchangeAsync(pin,sessions,request,ct);
+                        var (reply,_)=await ExchangeAsync(pin,sessions,request,ct);
                         int processed=N(reply,"processed");
                         if(processed<1||processed>batch.Length||reply["items"] is not JsonArray rows||rows.Count>processed)
                             throw new InvalidDataException("Invalid batch.");
@@ -489,12 +574,20 @@ internal sealed class DesktopMeshService : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        _lifetime.Cancel();lock(_gate)Stop();
+        StopPresence();_lifetime.Cancel();lock(_gate)Stop();
+        if(presenceWorker!=null)await presenceWorker;
+        WakeLive();if(liveWorker!=null)await liveWorker;
+        liveWake.Dispose();
+        presenceWake.Dispose();
         if(_public!=null)await _public.DisposeAsync();
         if(_accept!=null)try{await _accept;}catch{}
         await Task.WhenAll(_handlers.Values.ToArray());
         if(_receiveJob!=null)await _receiveJob;
         await _receive.WaitAsync();
-        _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();
+        await astroProbe.WaitAsync();
+        await batchGate.WaitAsync();batchGate.Dispose();
+        await offerBrowse.WaitAsync();offerBrowse.Dispose();
+        contributionLedger?.Dispose();
+        _identity.Dispose();_serving?.Dispose();_lifetime.Dispose();_receive.Dispose();astroProbe.Dispose();
     }
 }

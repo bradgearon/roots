@@ -24,5 +24,7 @@ namespace Wds.Roots.Api.Translation
         public string TargetLang { get; set; } = "en";
         public string Model { get; set; } = "plamo-3-translate";
         public long ElapsedMs { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public Wds.Roots.Api.Lotus.AstroTiming? BackendTiming { get; set; }
     }
 }

@@ -14,10 +14,10 @@ Roots is both an intended open specification for portable, searchable, developab
 | [Tree of Life](tree-of-life.md) | ChristEye relationships, micro-cognition, deliberate writing and native web presence |
 | [Honeycomb and Whirlwind](honeycomb-whirlwind.md) | Mesh neighborhoods, reciprocal Winds, emergence, judgment, retention and reversible reweaving |
 | [Garden participation](garden.md) | Patrols, anonymous nearby presence, swipe discovery, foreign Forge characters and optional playful Serpent encounters and blind actor battles |
+| [Desktop live speech integration](desktop-surface-live-speech.md) | Native WASAPI capture, local Six Stars Forge voice adapter, private transcript records, continuous interpretation and remaining routing gates |
 | [Decentralized identity and channel promotion](decentralized-identity.md) | DIDs, user/device association, optional website or self-hosted account management, Axon/Astro promotion, recovery and implementation gates |
 | [Knowledge index and distributed search](knowledge-index.md) | Incremental local knowledge statistics, signed public summaries, topic/language search, chronological catalogs and query routing |
 | [Architecture and roadmap](architecture.md) | Forge operations, service boundaries, Tree of Life storage, background work and delivery phases |
-| [Desktop live speech integration](desktop-surface-live-speech.md) | Native WASAPI capture, local Six Stars Forge voice adapter, private transcript records, continuous interpretation and remaining routing gates |
 | [Desktop Surface and Experience](desktop-surface-experience.md) | Windows capture and adaptive translation, browser/audio adapters, memory-only checkpoints, local experience records, timesheets and implementation milestones |
 
 ## Principles
@@ -54,3 +54,15 @@ Working names (Doxa, Gardens, Resonance, Poetic Field, Kairos and Tendrils) are 
 - [Whirlwind exchange](whirlwind-exchange.md): the BitTorrent-inspired distribution and reciprocal development network; not a separate Torrent concept.
 - [Developing neural intelligence](developing-neural-intelligence.md): selective Engram AI reuse, teacher/student learning, micro-fragment research and poetic styles.
 - [Economy and bounties](economy-bounties.md): creator/friend payments, shared income, work contracts, optional attestations and settlement. Financial participation is independent from knowledge, Doxa and fellowship.
+
+## Persistent Lotus intelligence network
+
+- [Lotus — persistent distributed intelligence](lotus-intelligence-network.md): signed portable needs/rules/agreements, persistent service endpoints, purpose-qualified Wind, Axon bindings, Astro capacity and performance, mobility and swarm response streams, source identity, real-time Surface, participation index, model Explorer, reciprocal credit and device-first inference. Proposed additive architecture; no implemented or benchmarked claim.
+
+- [Local Lotus runtime increment](lotus-runtime-increment.md): implementation scope, checks, and remaining gates.
+
+- [Astro performance and private Mesh status](astro-performance-increment.md): measured timings, hardware observations, retained local profile and scoped peer reports.
+
+## Binary-first data architecture
+
+- [Roots binary record profile](binary-records.md): shared versioned envelope, typed Mesh references, peer dictionaries, Astro reports, packed inventory, compatibility, retention and migration gates.

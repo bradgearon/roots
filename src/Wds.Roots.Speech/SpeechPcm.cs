@@ -125,19 +125,23 @@ internal static class SpeakerProfileIndex
         double margin=ranked.Length==1?2:best.Score-ranked[1].Score;
         bool strong=best.Score>=.72&&margin>=.08;
         bool returning=best.Score>=.50&&margin>=.035;
+        // A moderately separated returning match may contribute exclusive
+        // PCM to synthetic enrollment. Only strong matches update embeddings.
+        bool usableReturn=best.Score>=.60&&margin>=.05;
         if(current!=null){
             double prior=ranked.FirstOrDefault(x=>x.Id==current).Score;
             if(best.Id!=current&&best.Score>=.60&&best.Score-prior>=.10&&margin>=.035)
-                return new(best.Id,false,strong,strong,0,"confirmed competing profile");
+                return new(best.Id,false,strong,usableReturn,0,"confirmed competing profile");
             if(best.Score<.40){
                 if(novelChecks>=1)return new(null,true,false,true,0,"repeated novel profile");
                 return new(current,false,false,false,novelChecks+1,"retained known speaker; checking novel result");
             }
             bool confirmed=best.Id==current&&strong;
-            return new(current,false,confirmed,confirmed,0,
-                confirmed?"confirmed cached profile":"retained known speaker through weak check");
+            bool collect=best.Id==current&&usableReturn;
+            return new(current,false,confirmed,collect,0,
+                confirmed?"confirmed cached profile":collect?"usable cached profile; collecting exclusive speech":"retained known speaker through weak check");
         }
-        if(returning)return new(best.Id,false,strong,strong,0,strong?"confirmed returning profile":"best returning profile");
+        if(returning)return new(best.Id,false,strong,usableReturn,0,strong?"confirmed returning profile":usableReturn?"usable returning profile; collecting exclusive speech":"best returning profile");
         if(best.Score<.40)return new(null,true,false,true,0,"new distinct profile");
         return new(null,false,false,false,0,"unresolved profile");
     }
@@ -280,7 +284,9 @@ internal sealed class SpeakerTimeline
 // a pre-roll around wakeup; do not run a neural model on indefinite silence.
 internal static class SpeakerActivity
 {
-    internal const int QuietHoldFrames=SurfaceWire.AudioRate;
+    // Keep the diarizer and its per-slot two-second embedding buffers
+    // through ordinary conversational pauses. Long quiet still parks it.
+    internal const int QuietHoldFrames=3*SurfaceWire.AudioRate;
     internal static bool HasSignal(ReadOnlySpan<byte> pcm){
         const int block=SurfaceWire.AudioRate/50; // 20 ms
         if(pcm.Length%2!=0)throw new InvalidDataException("Incomplete mono PCM.");

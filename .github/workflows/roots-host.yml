@@ -2,6 +2,9 @@ name: Roots Host Checks
 on:
   pull_request:
     paths:
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'launch.cmd'
       - 'src/Wds.Roots.Host/**'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
@@ -9,6 +12,11 @@ on:
       - 'src/Wds.Roots.BleDiscovery/**'
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
+      - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.TransportChecks/**'
+      - 'src/Wds.Roots.Experience/**'
+      - 'protocol/**'
+      - 'native/binary-contract/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -19,6 +27,9 @@ on:
   push:
     branches: ['feature/native-tree-core']
     paths:
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'launch.cmd'
       - 'src/Wds.Roots.Host/**'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
@@ -26,6 +37,11 @@ on:
       - 'src/Wds.Roots.BleDiscovery/**'
       - 'tests/Roots.ContractChecks/**'
       - 'tests/Roots.IntelligenceChecks/**'
+      - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.TransportChecks/**'
+      - 'src/Wds.Roots.Experience/**'
+      - 'protocol/**'
+      - 'native/binary-contract/**'
       - 'config/runtime.json'
       - 'config/intelligence.runtime.json'
       - 'launch-intelligence.cmd'
@@ -52,7 +68,24 @@ jobs:
       - run: dotnet build src/Wds.Roots.Host -c Release
       - if: runner.os == 'Windows'
         run: dotnet build src/Wds.Roots.BleDiscovery -c Release
+      - run: dotnet run --project tests/Roots.LotusChecks -c Release
+      - run: dotnet run --project tests/Roots.TransportChecks -c Release
       - run: dotnet run --project tests/Roots.PublicAxonChecks -c Release
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release
       - run: dotnet run --project tests/Roots.IntelligenceChecks -c Release
+      - run: node --check chrome-extension/roots-translate/background.js
+      - run: node --check chrome-extension/roots-translate/popup.js
+      - run: node tests/browser-bridge/routing.mjs
+  binary-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/binary-contract -B build/binary-contract -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/binary-contract --config Release
+      - run: ctest --test-dir build/binary-contract -C Release --output-on-failure

@@ -6,7 +6,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/Wds.Roots.Tree/ExperienceCaptureControl.cs" Link="Tree/ExperienceCaptureControl.cs" />
+    <ProjectReference Include="../../src/Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
+    <Compile Include="../../src/Wds.Roots.Host/BrowserLanProtocol.cs" Link="BrowserLanProtocol.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/BrowserMdns.cs" Link="BrowserMdns.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicItem.cs" Link="Tree/DesktopPublicItem.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicAxonReceipt.cs" Link="Tree/DesktopPublicAxonReceipt.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/ManagedModelProcess.cs" Link="Runtime/ManagedModelProcess.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/HostInstanceLease.cs" Link="Runtime/HostInstanceLease.cs" />

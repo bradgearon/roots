@@ -78,6 +78,33 @@ Directory.CreateDirectory(scratch);
 int passed = 0;
 try
 {
+    await Run("Browser LAN discovery binds nonce, identity and TLS certificate", () =>
+    {
+        string key=new('a',64),other=new('b',64),nonce=new('c',64),pin=new('d',64),tls=new('e',64);
+        string name=BrowserLanProtocol.HostName(key);
+        Require(name.StartsWith("roots-")&&name.EndsWith(".local")&&!name.Contains(key),"Invalid private discovery name.");
+        Require(name!=BrowserLanProtocol.HostName(other),"Different keys alias.");
+        string transcript=BrowserLanProtocol.Transcript(nonce,pin,tls,"Desktop",true,"192.168.1.10");
+        string proof=BrowserLanProtocol.HostProof(key,transcript);
+        Require(!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.QueryProof(key,nonce)),"Proof domain collision.");
+        Require(!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.HostProof(other,transcript)),"Wrong key accepted.");
+        Require(!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.HostProof(key,BrowserLanProtocol.Transcript(other,pin,tls,"Desktop",true,"192.168.1.10"))),"Replayed nonce accepted.");
+        Require(!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.HostProof(key,BrowserLanProtocol.Transcript(nonce,pin,other,"Desktop",true,"192.168.1.10"))),"TLS certificate swap accepted.");
+        Require(!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.HostProof(key,BrowserLanProtocol.Transcript(nonce,pin,tls,"Desktop",false,"192.168.1.10"))),"Tree capability swap accepted.");
+        var local=IPAddress.Parse("192.168.1.10");
+        Require(BrowserLanProtocol.OnLink(IPAddress.Parse("192.168.1.20"),local,24),"LAN peer refused.");
+        Require(!BrowserLanProtocol.OnLink(IPAddress.Parse("192.168.2.20"),local,24),"Off-link peer accepted.");
+        Require(!BrowserLanProtocol.OnLink(IPAddress.Parse("192.168.1.255"),local,24),"Broadcast accepted.");
+        using var query=new MemoryStream();
+        query.Write(new byte[]{0,7,0,0,0,1,0,0,0,0,0,0});
+        foreach(var label in name.Split('.')){var data=Encoding.ASCII.GetBytes(label);query.WriteByte((byte)data.Length);query.Write(data);}
+        query.Write(new byte[]{0,0,1,0,1});
+        Require(BrowserMdns.TryAnswer(query.ToArray(),name,local,true,out var answer,out bool unicast)&&unicast,"Matching mDNS query not answered.");
+        Require(answer.TakeLast(4).SequenceEqual(local.GetAddressBytes()),"Wrong mDNS address.");
+        Require(!BrowserMdns.TryAnswer(query.ToArray(),BrowserLanProtocol.HostName(other),local,true,out _,out _),"Unrelated name answered.");
+        Require(!BrowserMdns.TryAnswer(new byte[]{0,1},name,local,true,out _,out _),"Malformed mDNS packet answered.");
+        return Task.CompletedTask;
+    });
     await Run("Experience pause survives restart and fences old native and DOM observations", async () =>
     {
         string directory=Path.Combine(scratch,"experience-policy");

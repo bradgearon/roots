@@ -15,7 +15,7 @@ public final class NetworkExplorerActivity extends Activity {
     private final ExecutorService work=Executors.newSingleThreadExecutor();
     private EditText query;
     private TextView status,policy,searchButton;
-    private LinearLayout nearby,remote;
+    private LinearLayout nearby,remote,publicSamples;
     private boolean busy,closed,initialBrowse;
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
@@ -28,10 +28,15 @@ public final class NetworkExplorerActivity extends Activity {
         query=new EditText(this);query.setSingleLine(true);query.setHint(getString(R.string.roots_ui_music_neuroscience_engineering));query.setFilters(new InputFilter[]{new InputFilter.LengthFilter(48)});controls.addView(query);
         searchButton=RootsUi.action(this,getString(R.string.roots_ui_search_browse_network),this::search);controls.addView(searchButton);
         controls.addView(RootsUi.action(this,getString(R.string.roots_ui_external_bootstrap_settings),this::configure));
+        CheckBox relay=new CheckBox(this);relay.setText("Allow public directory relay (signed public Axon samples expire after 15 minutes)");
+        var footprintStore=BinaryFootprintStore.get(this);relay.setChecked(footprintStore.relayEnabled());
+        relay.setOnCheckedChangeListener((button,checked)->footprintStore.setRelayEnabled(checked));controls.addView(relay);
         controls.addView(RootsUi.action(this,getString(R.string.roots_ui_manage_nearby_connections),()->startActivity(new Intent(this,EncounterActivity.class))));
         status=RootsUi.text(this,getString(R.string.roots_ui_no_search_yet),13,RootsUi.MUTED,false);controls.addView(status);
         LinearLayout local=RootsUi.card(this,content);local.addView(RootsUi.text(this,getString(R.string.roots_ui_nearby_bound_axons),18,RootsUi.TEXT,true));
         nearby=RootsUi.column(this);local.addView(nearby);
+        LinearLayout samples=RootsUi.card(this,content);samples.addView(RootsUi.text(this,"Replicated public Axon samples (not connections)",18,RootsUi.TEXT,true));
+        publicSamples=RootsUi.column(this);samples.addView(publicSamples);
         LinearLayout internet=RootsUi.card(this,content);internet.addView(RootsUi.text(this,getString(R.string.roots_ui_internet_directory),18,RootsUi.TEXT,true));
         internet.addView(RootsUi.text(this,getString(R.string.roots_ui_a_valid_signature_proves_a_card),13,RootsUi.MUTED,false));
         remote=RootsUi.column(this);internet.addView(remote);
@@ -45,7 +50,8 @@ public final class NetworkExplorerActivity extends Activity {
         policy.setText(EncounterSettings.enabled(this) ? getString(R.string.roots_ui_nearby_automatic_binding_enabled) : getString(R.string.roots_ui_nearby_automatic_binding_off));
         if(!work.isShutdown())work.execute(()->{
             var snapshot=EncounterBindings.get(this).snapshot();
-            runOnUiThread(()->{if(!closed)renderNearby(snapshot);});
+            var footprints=BinaryFootprintStore.get(this).snapshot();
+            runOnUiThread(()->{if(!closed)renderNearby(snapshot,footprints);});
         });
         if(initialBrowse){initialBrowse=false;search();}
     }
@@ -59,14 +65,25 @@ public final class NetworkExplorerActivity extends Activity {
             catch(IllegalArgumentException failure){field.setError(failure.getMessage());}
         }));dialog.show();
     }
-    private void renderNearby(EncounterBindings.Snapshot snapshot){
-        nearby.removeAllViews();
+    private void renderNearby(EncounterBindings.Snapshot snapshot,List<BinaryPublicFootprint.Card> footprints){
+        nearby.removeAllViews();publicSamples.removeAllViews();
+        Set<String> bound=new HashSet<>();for(var peer:snapshot.peers())bound.add(peer.binding().peer());
+        for(var card:footprints)if(!bound.contains(card.owner())){
+            LinearLayout row=RootsUi.card(this,publicSamples);TextView ref=RootsUi.text(this,card.owner(),12,RootsUi.MUTED,false);ref.setTextIsSelectable(true);row.addView(ref);
+            row.addView(RootsUi.text(this,"Owner-signed directory sample · "+card.links().size()+" public references",13,RootsUi.MUTED,false));
+        }
         if(snapshot.peers().isEmpty())nearby.addView(RootsUi.text(this,getString(R.string.roots_ui_no_saved_nearby_bindings_yet),13,RootsUi.MUTED,false));
         for(var peer:snapshot.peers()){
             String id=peer.binding().peer();
             LinearLayout row=RootsUi.card(this,nearby);
             row.addView(RootsUi.text(this,peer.label().isEmpty() ? getString(R.string.roots_ui_axon_1_s, id.substring(0,12)) : peer.label(),15,RootsUi.TEXT,true));
             row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, (peer.blocked()?getString(R.string.roots_ui_blocked):id.equals(EncounterService.activePeer())?getString(R.string.roots_ui_connected_label):getString(R.string.roots_ui_bound_offline)), peer.received()),13,RootsUi.MUTED,false));
+            if(!peer.blocked())for(var card:footprints)if(card.owner().equals(id)){
+                row.addView(RootsUi.text(this,"Signed public Axon sample (not online status)",13,RootsUi.MUTED,false));
+                for(String link:card.links())if(!EncounterBindings.get(this).blocked(link)){
+                    TextView ref=RootsUi.text(this,link,12,RootsUi.MUTED,false);ref.setTextIsSelectable(true);row.addView(ref);
+                }
+            }
         }
     }
     private void search(){

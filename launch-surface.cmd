@@ -23,6 +23,7 @@ if /i "%~1"=="--pause" goto run
 if /i "%~1"=="--resume" goto run
 if /i "%~1"=="--backup" goto run
 if /i "%~1"=="--search" goto run
+if /i "%~1"=="--purge-binary" goto run
 rem Live replacement defaults to bilingual Japanese/English for game UI.
 rem An explicit OCR source profile or environment setting takes precedence.
 set "ROOTS_LIVE_OCR="

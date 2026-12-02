@@ -67,6 +67,39 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <form id="bind" class="row"><input id="invitation" type="password" placeholder="Paste Roots Mesh invitation" aria-label="Mesh invitation" autocomplete="off" maxlength="1024" required><button>Bind Axon</button></form>
 <div id="peers"></div>
 </section>
+<section><h2>Intelligence Explorer</h2>
+<p class="muted" id="lotusStatus" role="status">Reading local Lotus…</p>
+<div id="lotusDetails"></div><button id="lotusRefresh" type="button">Refresh intelligence</button>
+<h3>Private Axon intelligence status</h3><div id="astroPeers"></div>
+<h3>Private distributed translation</h3>
+<p class="muted">Remote serving is off on startup. Grant specific private Axons access to this device separately from selecting recipients for an explicit text batch. No automatic screen or audio offloading.</p>
+<h3>Continuous Surface and speech translation Lotus</h3>
+<p class="muted">Off at startup. Selected private Axons may receive actual live recognized text, including speech transcripts. Do not enable for peers you do not trust with that text.</p>
+<label><input type="checkbox" id="liveEnabled"> Allow continuous remote translation</label><br>
+<label><input type="checkbox" id="livePreferRemote"> Prefer eligible remote providers even when local is faster</label><br>
+<label>Remote attempt budget (ms) <input id="liveBudget" type="number" min="1000" max="15000" value="5000"></label>
+<div id="livePeers"></div><button id="liveSave" type="button">Apply live Lotus policy</button>
+<div id="liveStatus" role="status"></div><div id="liveHistory"></div>
+<div id="computeStatus" role="status"></div>
+<label><input id="computeEnabled" type="checkbox"> Serve authorized private Axons</label><br>
+<label><input id="computeReciprocal" type="checkbox"> Require reciprocal contributions (starter allowance below)</label><br>
+<label>Starter operations per private Axon <input id="computeStarter" type="number" min="0" max="64" value="4"></label><br>
+<label><input id="computeHeadless" type="checkbox"> Allow remote work when interactive foreground state is unknown</label><br>
+<button id="computePolicySave" type="button">Apply serving policy</button>
+<div id="computePeers"></div>
+<button id="computeBrowse" type="button">Browse selected private intelligence offers</button>
+<div id="computeOffers" role="status"></div>
+<label><input type="checkbox" id="directoryRelay"> Allow public directory relay (owner-signed, expiring samples only)</label>
+<label for="computeInput">Independent texts, one per line</label>
+<textarea id="computeInput" rows="5" maxlength="32000" style="width:100%;box-sizing:border-box"></textarea>
+<label>Source <input id="computeSource" value="auto" maxlength="8" size="8"></label>
+<label>Target <input id="computeTarget" value="en" maxlength="8" size="8"></label>
+<label>Deadline (seconds) <input id="computeDeadline" type="number" min="1" max="60" value="30"></label>
+<label><input id="computeFallback" type="checkbox" checked> Allow local fallback</label>
+<button id="computeRun" type="button">Translate explicit batch</button>
+<button id="computeCancel" type="button" disabled>Cancel batch</button>
+<pre id="computeResult" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+</section>
 <section><h2>Knowledge source</h2>
 <div class="row"><select id="knowledgeSource" aria-label="Knowledge source"><option value="knowledge">Knowledge · social / received</option><option value="experience">Experience · desktop</option></select>
 <label><input id="liveKnowledge" type="checkbox" checked> Live updates</label>
@@ -80,4 +113,4 @@ details{color:#b7c4d3;margin-top:8px}details p{font-size:13px}
 <section><h2>Knowledge timeline</h2><p class="muted" id="timelineOrder">Newest first · by observation time</p>
 <form id="search" class="row"><input id="term" placeholder="Search the Tree" aria-label="Search" maxlength="512"><button>Search</button><select id="view" aria-label="Knowledge view"><option value="screens" hidden disabled>Screen groups</option><option value="records" selected>Grouped records</option><option value="feed">All fragments</option></select><select id="branchFilter" aria-label="Filter by branch"><option value="0">All branches</option></select></form>
 <div id="items"></div><button id="more" hidden>Load more</button></section>
-</main><script src="tree.js"></script><script src="experience-control.js"></script></body></html>
+</main><script src="tree.js"></script><script src="experience-control.js"></script><script src="lotus-explorer.js"></script></body></html>

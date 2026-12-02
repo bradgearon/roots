@@ -15,9 +15,9 @@ small{display:block;margin:8px 0;color:#cbd5e1}
 </head>
 <body>
 <h1>Roots · Tree and Translate</h1>
-<small>Requires Roots running on this PC. Only 127.0.0.1:8224 is used.</small>
-<label for="token">Local access token</label>
-<input type="password" id="token" autocomplete="off" placeholder="Paste token from Show-TranslationToken.ps1">
+<small>Connects to local Roots or automatically discovers your desktop on the private network. No IP address needed.</small>
+<label for="token">Roots connection key</label>
+<input type="password" id="token" autocomplete="off" placeholder="Paste existing key or get-key.cmd output">
 <label for="target">Translate into</label>
 <select id="target">
 <option value="en">English</option><option value="ja">Japanese</option><option value="es">Spanish</option>
@@ -25,7 +25,8 @@ small{display:block;margin:8px 0;color:#cbd5e1}
 </select>
 <label><input type="checkbox" id="auto"> Auto-translate nearby foreign-language X posts</label>
 <button id="save">Save settings</button>
-<button id="ping" style="background:#475569">Check service</button>
+<button id="ping" style="background:#475569">Discover / reconnect</button>
+<button id="forget" style="background:#374151">Forget desktop</button>
 <div id="status" role="status"></div>
 <hr style="border:0;border-top:1px solid #475569;margin:14px 0">
 <label><input type="checkbox" id="capture" disabled> Capture visible X posts into Roots Tree</label>

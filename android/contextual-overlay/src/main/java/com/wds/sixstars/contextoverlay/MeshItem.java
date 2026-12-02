@@ -50,7 +50,7 @@ record MeshItem(String id,String language,String topic,String text,String link,G
     static MeshItem fromBranch(NativeTree.Agent a)throws Exception{
         return graphItem(new Graph("branch","branch",a.name(),"",0),a.term());
     }
-    private static MeshItem graphItem(Graph g,String body)throws Exception{
+    static MeshItem graphItem(Graph g,String body)throws Exception{
         boolean branch=g.kind().equals("branch");
         if(branch){
             if(!g.source().equals("branch")||!g.language().isEmpty()||g.at()!=0
@@ -71,7 +71,7 @@ record MeshItem(String id,String language,String topic,String text,String link,G
         String link=g.source().endsWith(".link")||g.source().endsWith(".link-confirmed")?XPostLink.canonical(body):"";
         return new MeshItem(id,lang,topic,body,link,g);
     }
-    private String payloadDigest()throws Exception{
+    String payloadDigest()throws Exception{
         return hash("roots.mesh.graph.payload.v1\n"+field(id)+field(graph.kind())+field(graph.source())+
             field(graph.key())+field(text)+field(graph.language())+field(Long.toString(graph.at())));
     }

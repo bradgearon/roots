@@ -17,7 +17,7 @@ using Wds.SixStars.Api.Voice;
 
 if(args is ["--self-test"]){SpeechChecks.Run();return 0;}
 if(args.Length==0||args.Contains("--help")){
-    Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--trace-speech] [--discover-voices] [--remember-fictional-voices]");
+    Console.WriteLine("launch-speech.cmd [--all-audio | --pid PID] --target en [--interpret] [--voice elusiaa|astral|default] [--voice-id ID] [--record | --no-record] [--raw] [--trace-speech] [--no-discover-voices] [--remember-fictional-voices]");
     Console.WriteLine("Default: system playback mix, excluding this Roots process tree. No focus requirement; no microphone. Mix recording requires --record. Ctrl+C or desktop lock stops capture. --pid opts into the legacy foreground-only mode.");
     Console.WriteLine("Speech playback defaults to shared WASAPI; ROOTS_SPEECH_OUTPUT=directsound explicitly selects DirectSound.");
     return 0;
@@ -51,7 +51,7 @@ namespace Wds.Roots.Speech
             var values=new Dictionary<string,string>(StringComparer.Ordinal);
             for(int i=0;i<args.Length;i++){
                 string key=args[i];
-                if(key is "--interpret" or "--all-audio" or "--record" or "--no-record" or "--raw" or "--trace-speech" or "--discover-voices" or "--remember-fictional-voices"){
+                if(key is "--interpret" or "--all-audio" or "--record" or "--no-record" or "--raw" or "--trace-speech" or "--discover-voices" or "--no-discover-voices" or "--remember-fictional-voices"){
                     if(!flags.Add(key))throw new ArgumentException("Duplicate switch.");
                 }else if(key is "--pid" or "--target" or "--voice" or "--voice-id" or "--voice-reference" or "--reference-text" or "--asr" or "--tts"){
                     if(++i>=args.Length||args[i].StartsWith("--")||!values.TryAdd(key,args[i]))throw new ArgumentException("Missing or duplicate value.");
@@ -71,9 +71,11 @@ namespace Wds.Roots.Speech
             string tts=SpeechEndpoint.Loopback(Get("--tts")??"http://127.0.0.1:8101");
             var preset=interpret?VoicePreset.Load(AppContext.BaseDirectory,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
             bool remember=flags.Contains("--remember-fictional-voices");
-            bool discover=flags.Contains("--discover-voices")||remember;
-            if(discover&&(!interpret||flags.Contains("--raw")))
-                throw new ArgumentException("Voice discovery requires interpretation and isolated speech.");
+            bool explicitDiscovery=flags.Contains("--discover-voices")||remember;
+            bool disabled=flags.Contains("--no-discover-voices")||Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED")=="0";
+            if(explicitDiscovery&&(disabled||!interpret||flags.Contains("--raw")))
+                throw new ArgumentException("Voice discovery requires enabled interpretation and isolated speech.");
+            bool discover=interpret&&!flags.Contains("--raw")&&!disabled;
             return new(pid,target,interpret,record,flags.Contains("--raw"),root,asr,tts,preset,discover,remember,flags.Contains("--trace-speech"));
         }
 
@@ -127,6 +129,10 @@ namespace Wds.Roots.Speech
                 "Native WASAPI helper","Run build-speech.cmd.");
             string tokenPath=SpeechSetup.RequireFile(Path.Combine(local,"translation-token.txt"),"Roots translation token",
                 "Start the existing Roots host with launch.cmd.");
+            // Start the optional neural socket before native dependency/model
+            // initialization so CUDA can warm while the rest of speech starts.
+            await using var neuralSocket=options.Discover?new SurfaceVoiceReadingSocket(File.ReadAllText(tokenPath).Trim(),Token):null;
+            Task? neuralWarm=neuralSocket?.WarmAsync(Token);
             string? separatorWorker=null,checkpoint=null,separatorBackend=null;
             if(!options.Raw){
                 separatorWorker=SpeechSetup.RequireFile(Environment.GetEnvironmentVariable("ROOTS_INWORLD_WORKER")??
@@ -139,7 +145,14 @@ namespace Wds.Roots.Speech
                 separatorBackend=Environment.GetEnvironmentVariable("ROOTS_INWORLD_DEVICE")??
                     (File.Exists(backendFile)?File.ReadAllText(backendFile).Trim():"cuda");
             }
-            if(options.Discover)await SpeakerWorker.EnsureConfigurationAsync(options.Root,children,Token);
+            bool discover=options.Discover;
+            if(discover){
+                try{await SpeakerWorker.EnsureConfigurationAsync(options.Root,children,Token);}
+                catch(Exception e) when(!Token.IsCancellationRequested&&!options.RememberFictional&&e is not OutOfMemoryException){
+                    discover=false;Volatile.Write(ref speakerDisabled,1);
+                    Console.Error.WriteLine("Voice discovery unavailable ("+e.GetType().Name+"); using configured fallback voice.");
+                }
+            }
             using var target=options.Pid is int pid?Process.GetProcessById(pid):null;
             using var self=Process.GetCurrentProcess();
             var anchor=target??self; // exclude Roots playback and its children, regardless of output backend
@@ -167,14 +180,21 @@ namespace Wds.Roots.Speech
             Task<InworldStereoSeparator> OpenSeparatorAsync()=>InworldStereoSeparator.OpenAsync(
                 separatorWorker!,checkpoint!,separatorBackend!,epoch,Token,children.Attach);
             await using var separator=options.Raw?null:await OpenSeparatorAsync();
-            if(options.Discover)Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
-            await using var speakerWorker=options.Discover?await SpeakerWorker.OpenAsync(options.Root,children,Token):null;
+            SpeakerWorker? discoveredWorker=null;
+            if(discover){
+                Console.WriteLine("Roots speech: opening native speaker-discovery worker.");
+                try{discoveredWorker=await SpeakerWorker.OpenAsync(options.Root,children,Token);}
+                catch(Exception e) when(!Token.IsCancellationRequested&&!options.RememberFictional&&e is not OutOfMemoryException){
+                    Volatile.Write(ref speakerDisabled,1);
+                    Console.Error.WriteLine("Voice discovery unavailable ("+e.GetType().Name+"); using configured fallback voice.");
+                }
+            }
+            await using var speakerWorker=discoveredWorker;
             await using var speakerTracks=speakerWorker==null?null:new SpeakerTracks(
                 options.RememberFictional?(target?.MainModule?.FileName??throw new InvalidOperationException("Target executable path unavailable.")):options.Root,
                 speakerWorker.ModelFingerprint,options.RememberFictional,local,
                 File.ReadAllText(tokenPath).Trim(),Token);
-            await using var neuralSocket=speakerWorker==null?null:new SurfaceVoiceReadingSocket(File.ReadAllText(tokenPath).Trim(),Token);
-            if(neuralSocket!=null)await neuralSocket.WarmAsync(Token);
+            if(neuralWarm!=null)await neuralWarm;
             await using var neuralReadings=neuralSocket==null?null:new SpeakerNeuralReadings(neuralSocket.RequestAsync,Token);
             using var speechStop=CancellationTokenSource.CreateLinkedTokenSource(Token);
             using var output=options.Interpret?new InterpretationOutput(epoch,speechStop):null;
@@ -514,8 +534,9 @@ namespace Wds.Roots.Speech
                         long channel=region.Slot>0?streamGeneration*16+region.Slot:0;
                         long regionFirst=baseOffset+region.First*3,regionEnd=baseOffset+region.End*3;
                         speakerTimeline.Add(regionFirst,regionEnd,track,channel);
-                        neural?.Observe(regionFirst,regionEnd,channel,tracks.IsConfirmed(region.Slot,track)?track:null,
-                            region.Pcm,tracks.GetReady(track)!=null);
+                        bool confirmed=tracks.IsConfirmed(region.Slot,track);
+                        neural?.Observe(regionFirst,regionEnd,channel,confirmed?track:null,
+                            region.Pcm,confirmed&&tracks.GetReady(track)!=null,track==null||confirmed,track);
                         if(region.Slot!=assumedSlot||track!=assumedTrack){
                             assumedSlot=region.Slot;assumedTrack=track;
                             if(options.TraceSpeech)Console.WriteLine($"Speaker turn: channel {assumedSlot}; track {TrackLabel(track)}; {(track==null?"unconfirmed":"matched")}; acoustic changes {region.DirtyFrames}.");
@@ -688,7 +709,13 @@ namespace Wds.Roots.Speech
                     var discovered=tracks?.GetReady(track);
                     long readingFirst=Math.Max(0,(long)Math.Round((job.Source.Start-sourceStart).TotalSeconds*SurfaceWire.AudioRate));
                     long readingEnd=(long)Math.Round((job.Source.End-sourceStart).TotalSeconds*SurfaceWire.AudioRate);
-                    VoiceReading? reading=discovered==null?neural?.Get(track,readingFirst,readingEnd):null;
+                    VoiceReading? reading=null;
+                    if(discovered==null&&neural!=null){
+                        // Only a matching in-flight reading gets a short
+                        // render grace. Never wait for voice design or delay ASR.
+                        reading=await neural.GetForRenderAsync(track,readingFirst,readingEnd,voiceToken);
+                        discovered=tracks?.GetReady(track); // Forge may have completed during the grace
+                    }
                     VoicePreset preset=VoicePreset.Select(discovered,reading,astral,elusiaa,options.Voice!);
                     if(options.TraceSpeech&&tracks!=null){
                         string selection=discovered!=null?$"discovered synthetic Star {TrackLabel(track)}":

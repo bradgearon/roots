@@ -101,15 +101,19 @@ final class EncounterSync {
         stage="Binding handshake";
         if(client){
             send(capabilities("bind"));JSONObject reply=read();expect(reply,"bound");
-            binding=bindings.bind(channel.peerId);negotiate(reply,true);pull();serve();
+            binding=bindings.bind(channel.peerId);negotiate(reply,true);exchangeFootprints(reply,true);pull();serve();
         }else{
             JSONObject request=read();expect(request,"bind");binding=bindings.bind(channel.peerId);
-            send(capabilities("bound"));negotiate(request,false);serve();pull();
+            send(capabilities("bound"));negotiate(request,false);exchangeFootprints(request,false);serve();pull();
         }
         return received;
     }
     private JSONObject capabilities(String op)throws JSONException{
-        return message(op).put("root_graph",true).put("bulk_receive_v1",true).put("knowledge_archives_v1",true).put("archive_channel_v2",true).put("lan_tls_v1",!directLan);
+        return message(op).put("root_graph",true).put("bulk_receive_v1",true).put("knowledge_archives_v1",true).put("archive_channel_v2",true).put("lan_tls_v1",!directLan).put("binary_footprint_v1",true).put("binary_directory_v1",true);
+    }
+    private void exchangeFootprints(JSONObject hello,boolean client)throws Exception{
+        if(channel.overTls()&&hello.optBoolean("binary_footprint_v1",false))
+            BinaryFootprintStore.get(context).exchange(channel,identity,client,hello.optBoolean("binary_directory_v1",false),this::check);
     }
     private void negotiate(JSONObject hello,boolean client)throws Exception{
         peerGraph=hello.optBoolean("root_graph",false);
@@ -231,13 +235,13 @@ final class EncounterSync {
         long start=android.os.SystemClock.elapsedRealtime();
         stage="Receiving compressed archive";
         progress.accept("Requesting public archive · "+requested.size()+" records · "+(budget.estimatedMs()<0?"measuring device performance":budget.estimatedMs()+" ms estimated for "+budget.records()+" records"));
-        send(message("want_archive").put("count",requested.size()).put("raw_limit",budget.rawBytes()).put("wire_limit",budget.wireBytes()));
+        send(message("want_archive").put("count",requested.size()).put("raw_limit",budget.rawBytes()).put("wire_limit",budget.wireBytes()).put("binary_archive_v1",true));
         sendBytes(KnowledgeChunk.encodeIds(requested));
         JSONObject header=read();expect(header,"archive");
         int raw=header.getInt("raw_size"),wireSize=header.getInt("wire_size"),count=header.getInt("count");
         if(raw<2||raw>budget.rawBytes()||count<1||count>requested.size())throw new IOException("Invalid archive header");
         byte[] wire=readBytes(wireSize,budget.wireBytes());
-        List<MeshItem> items=KnowledgeChunk.unpack(wire,header.getString("codec"),header.getString("sha256"),raw,requested,count,budget.rawBytes(),budget.wireBytes());
+        List<MeshItem> items=KnowledgeChunk.unpack(wire,header.getString("codec"),header.getString("sha256"),raw,requested,count,budget.rawBytes(),budget.wireBytes(),header.optBoolean("binary_archive_v1",false));
         stage="Retaining verified archive";check();
         received+=external.retainBatch(items,channel.peerId,tree,epoch);
         for(MeshItem item:items){heldManifest.add(item.id());pendingReceipts.remove(item.id());}
@@ -281,9 +285,11 @@ final class EncounterSync {
     }
     private void pullChunks()throws Exception{
         stage="Comparing knowledge manifests";
-        send(message("manifest"));
+        send(message("manifest").put("binary_manifest_v1",true));
         JSONObject reply=read();expect(reply,"manifest");
-        List<KnowledgeManifest.Part> remote=KnowledgeManifest.parse(reply.getJSONArray("parts"));
+        List<KnowledgeManifest.Part> remote=reply.optBoolean("binary_manifest_v1",false)?
+            BinaryKnowledge.readManifest(readBytes(BinaryKnowledge.MANIFEST_BYTES,BinaryKnowledge.MANIFEST_BYTES)):
+            KnowledgeManifest.parse(reply.getJSONArray("parts"));
         remoteTotal=0;for(var part:remote)remoteTotal+=part.count();remotePageSeen=true;
         Map<Integer,KnowledgeManifest.Checkpoint> saved=external.inventoryProgress(channel.peerId);
         int inspected=0,transferred=0,windowIds=0;
@@ -336,7 +342,10 @@ final class EncounterSync {
             if("release".equals(op)){peerMore=request.optBoolean("more_pending",false);return;}
             if("manifest".equals(op)&&peerChunks){
                 if(++pages>maxPages)throw new IOException("Manifest budget exceeded");
-                send(message("manifest").put("parts",offeredManifest.json()));
+                if(request.optBoolean("binary_manifest_v1",false)){
+                    send(message("manifest").put("binary_manifest_v1",true));
+                    sendBytes(BinaryKnowledge.manifest(offeredManifest));
+                }else send(message("manifest").put("parts",offeredManifest.json()));
             }else if("inventory".equals(op)){
                 if(++pages>maxPages)throw new IOException("Inventory budget exceeded");
                 String after=request.getString("after"),knownRoot=request.getString("root");
@@ -373,9 +382,12 @@ final class EncounterSync {
                 for(String id:ids){
                     MeshItem item=catalog.get(id);if(item==null)throw new IOException("Record not offered");wanted.add(item);
                 }
-                KnowledgeChunk.Packed archive=KnowledgeChunk.pack(wanted,rawLimit,wireLimit);
-                send(message("archive").put("codec",archive.codec()).put("sha256",archive.sha()).put("raw_size",archive.rawSize())
-                    .put("wire_size",archive.bytes().length).put("count",archive.count()));
+                boolean binary=request.optBoolean("binary_archive_v1",false);
+                KnowledgeChunk.Packed archive=binary?KnowledgeChunk.packBinary(wanted,rawLimit,wireLimit):KnowledgeChunk.pack(wanted,rawLimit,wireLimit);
+                JSONObject header=message("archive").put("codec",archive.codec()).put("sha256",archive.sha()).put("raw_size",archive.rawSize())
+                    .put("wire_size",archive.bytes().length).put("count",archive.count());
+                if(binary)header.put("binary_archive_v1",true);
+                send(header);
                 sendBytes(archive.bytes());
                 JSONObject ack=read();expect(ack,"archive_ack");
                 if(!archive.sha().equals(ack.getString("sha256"))||archive.count()!=ack.getInt("count"))throw new IOException("Invalid archive receipt");

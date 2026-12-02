@@ -42,9 +42,9 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
 
     public static SurfaceVoiceForge? TryCreate(string localSecret)
     {
-        if (Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED") != "1")
+        if (Environment.GetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED") == "0")
         {
-            Console.WriteLine("Surface voice Forge disabled; start Roots with --voice-forge to enable native voice creation.");
+            Console.WriteLine("Surface voice Forge explicitly disabled.");
             return null;
         }
         try
@@ -56,7 +56,7 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
                 throw new ArgumentException("Invalid voice Forge configuration.");
             Console.WriteLine($"Surface voice Forge: native .NET acoustic descriptors, Six Stars loopback port {port}.");
             if (!File.Exists(tokenPath))
-                Console.WriteLine("Surface voice Forge: waiting for Six Stars --voice-forge to create the shared token.");
+                Console.WriteLine("Surface voice Forge: waiting for the existing local Six Stars voice Forge service and its token.");
             return new(tokenPath, localSecret, port);
         }
         catch (Exception)
@@ -71,7 +71,7 @@ internal sealed class SurfaceVoiceForge : IAsyncDisposable
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, Uri uri, HttpContent? content, CancellationToken ct)
     {
         if (!File.Exists(tokenPath))
-            throw new InvalidOperationException("Six Stars Forge token is unavailable; start Six Stars with --voice-forge.");
+            throw new InvalidOperationException("Six Stars Forge token is unavailable; start the existing local Six Stars voice Forge service.");
         string token = (await File.ReadAllTextAsync(tokenPath, ct)).Trim();
         if (!Hex(token,64)) throw new InvalidDataException("Invalid Forge token.");
         using var request = new HttpRequestMessage(method, uri) { Content = content };

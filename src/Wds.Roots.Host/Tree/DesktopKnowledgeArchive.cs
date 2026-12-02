@@ -43,7 +43,31 @@ internal static class DesktopKnowledgeArchive
         }
         throw new InvalidDataException("Record does not fit archive.");
     }
-    public static List<DesktopPublicItem> Unpack(byte[] wire,string codec,string sha,int rawSize,IReadOnlyList<string> requested,int count,int rawLimit,int wireLimit)
+    public static Packed PackBinary(IReadOnlyList<DesktopPublicItem> items,int rawLimit,int wireLimit)
+    {
+        Limits(rawLimit,wireLimit);
+        if(items.Count<1||items.Count>MaxItems)throw new InvalidDataException("Invalid archive count.");
+        int size=24;var rows=new List<byte[]>();
+        foreach(var item in items)
+        {
+            var row=DesktopBinaryKnowledge.Row(item);
+            if(size+4+row.Length>rawLimit)break;
+            rows.Add(row);size+=4+row.Length;
+        }
+        for(int n=rows.Count;n>=1;)
+        {
+            byte[] raw=DesktopBinaryKnowledge.Archive(rows,n);
+            using var zipped=new MemoryStream();
+            using(var gzip=new GZipStream(zipped,CompressionLevel.Fastest,true))gzip.Write(raw);
+            byte[] compressed=zipped.ToArray();bool use=compressed.Length<raw.Length;
+            byte[] wire=use?compressed:raw;
+            if(wire.Length<=wireLimit)return new(wire,use?"gzip":"identity",Hash(raw),raw.Length,n);
+            if(n==1)break;
+            n=Math.Max(1,Math.Min(n-1,(int)((long)n*wireLimit/wire.Length*0.9)));
+        }
+        throw new InvalidDataException("Record does not fit binary archive.");
+    }
+    public static List<DesktopPublicItem> Unpack(byte[] wire,string codec,string sha,int rawSize,IReadOnlyList<string> requested,int count,int rawLimit,int wireLimit,bool binary=false)
     {
         Limits(rawLimit,wireLimit);
         if(wire.Length<1||wire.Length>wireLimit||rawSize<2||rawSize>rawLimit||!MeshGraphItem.IsHash(sha)||count<1||count>requested.Count||count>MaxItems)
@@ -57,6 +81,7 @@ internal static class DesktopKnowledgeArchive
         }
         else throw new InvalidDataException("Unknown archive codec.");
         if(raw.Length!=rawSize||Hash(raw)!=sha)throw new InvalidDataException("Archive digest mismatch.");
+        if(binary)return DesktopBinaryKnowledge.ReadArchive(raw,requested,count);
         using var doc=JsonDocument.Parse(raw);
         if(doc.RootElement.ValueKind!=JsonValueKind.Array||doc.RootElement.GetArrayLength()!=count)throw new InvalidDataException("Archive member count.");
         var items=new List<DesktopPublicItem>(count);int i=0;

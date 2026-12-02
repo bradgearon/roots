@@ -25,15 +25,19 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private CancellationTokenRegistration _stopRegistration;
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
+    private BrowserLanGateway? _browser;
     private SurfaceVoiceForge? _voiceForge;
     private readonly SurfaceVoiceNeural _voiceNeural=new();
+    private readonly AstroProfile _astroProfile;
+    private AstroLocalMonitor? _astro;
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
-    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
+    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null, AstroProfile? astroProfile = null)
     {
         _port = port;
         _lan = lan;
         _roots = roots;
+        _astroProfile=astroProfile??new("plamo-3-translate",null,"unknown","unknown",null,null,false);
         _translator = new PLaMoLocalTranslationService(llamaChatEndpoint);
     }
 
@@ -80,9 +84,35 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(20)
         });
 
+        // Persistent local Lotus; keep the current v2 wire and PLaMo provider.
+        _astro=new AstroLocalMonitor(_astroProfile,Path.Combine(Path.GetDirectoryName(TokenPath())!,"Astro"));
+        // Keep at least four concurrent operations for the existing renderer;
+        // an independently reported backend slot count bounds the budget
+        // when it is >=4. Unknown or smaller slot counts are not GPU leases.
+        int operationBudget=Math.Clamp(_astroProfile.BackendSlots??16,4,16);
+        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,operationBudget,_astro.Index);
+        var standard=translationLotus.Standard;
+        var computeRuntime=new AstroComputeRuntime(translationLotus,_astro,_stopping.Token);
+        _roots?.AttachAstro(_astro,computeRuntime);
+        IResult LotusStatus(HttpContext context)
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (context.Connection.LocalPort != _port + 1 ||
+                !System.Net.IPAddress.IsLoopback(context.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) ||
+                !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
+                return Results.Unauthorized();
+            return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
+                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = computeRuntime.Capacity().Policy.Enabled });
+        }
+        app.MapGet("/api/lotus/v1/local",LotusStatus);
+        // Same loopback/token guard. The authenticated browser bridge can
+        // route this alias alongside existing Tree commands.
+        app.MapGet("/api/tree/v1/lotus/local",LotusStatus);
+        var liveTranslation=_roots?.LiveTranslation(computeRuntime)??translationLotus;
+        SurfaceRoutes.Map(app,secret,liveTranslation,liveTranslation,FastTextLanguageDetectionService.Shared);
+
         _voiceForge = SurfaceVoiceForge.TryCreate(secret);
-        var surfaceSockets=new SurfaceSockets();
-        // Opt-in provider lane. Browser pages and LAN peers cannot observe voices.
+        // Local authenticated provider lane. Browser pages and LAN peers cannot observe voices.
         bool AuthorizeVoice(HttpContext ctx) =>
             ctx.Connection.LocalPort == _port + 1 &&
             System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) &&
@@ -127,15 +157,9 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             }
             catch (ArgumentException) { return Results.BadRequest(); }
         });
-        app.MapGet("/api/surface/v1/text", (HttpContext context) =>
-            surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
-        app.MapGet("/api/surface/v2/text", (HttpContext context) =>
-            surfaceSockets.TextParallelAsync(context,secret,_translator));
-        app.MapGet("/api/surface/v1/audio", (HttpContext context) =>
-            surfaceSockets.AudioAsync(context,secret));
 
         app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
-            LocalTranslationSocket.RunAsync(context, _translator, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
+            LocalTranslationSocket.RunAsync(context, standard, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
 
 
         app.MapPost("/api/forge/v1/invoke", async (HttpContext context) =>
@@ -144,7 +168,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             try {
                 var request = await context.Request.ReadFromJsonAsync<ForgeServiceRequest>(cancellationToken: context.RequestAborted);
                 if (request == null) return Results.BadRequest(new { error = "request_required" });
-                return Results.Json(await new TranslationForge(_translator, FastTextLanguageDetectionService.Shared).InvokeAsync(request, context.RequestAborted));
+                return Results.Json(await new TranslationForge(standard, FastTextLanguageDetectionService.Shared).InvokeAsync(request, context.RequestAborted));
             } catch (ArgumentException) { return Results.BadRequest(new { error = "invalid_forge_request" }); }
               catch (JsonException) { return Results.BadRequest(new { error = "invalid_json" }); }
               catch (OperationCanceledException) { return Results.StatusCode(499); }
@@ -194,7 +218,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
             try
             {
-                var result = await _translator.TranslateAsync(request, context.RequestAborted);
+                var result = await standard.TranslateAsync(request, context.RequestAborted);
                 return Results.Json(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             }
             catch (ArgumentException ex)
@@ -214,6 +238,17 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
         DesktopRootsHost.Map(app, secret, _port + 1, _roots);
         await app.StartAsync(cancellationToken);
+        if (_lan)
+        {
+            _browser = new BrowserLanGateway(secret, _identity!, _port + 1, _roots != null);
+            try { await _browser.StartAsync(cancellationToken); }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("Roots browser LAN unavailable: " + e.GetType().Name);
+                await _browser.DisposeAsync(); _browser = null;
+            }
+        }
+        if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
         Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
         Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
         Console.WriteLine("LOCAL TRANSLATION HTTP fallback http://127.0.0.1:" + (_port + 1) + "/api/translation/v1/translate");
@@ -274,6 +309,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         _stopRegistration.Dispose();
         try
         {
+            if (_browser != null) { await _browser.DisposeAsync(); _browser = null; }
             if (_app != null)
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -286,6 +322,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         {
             if (_voiceForge != null) await _voiceForge.DisposeAsync();
             await _voiceNeural.DisposeAsync();
+            if(_astro!=null)await _astro.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();
             _stopping.Dispose();

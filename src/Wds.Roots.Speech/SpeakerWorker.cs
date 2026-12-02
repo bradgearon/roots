@@ -52,7 +52,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
     private static (string Path,string Hash) CamPin()=>ModelPin("ROOTS_CAM_MODEL",
         "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx","53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b");
     private static string Pinned(string name,(string Path,string Hash) pin){
-        string path=SpeechSetup.RequireFile(pin.Path,name,"Run build-speech.cmd --speaker or launch with --discover-voices.");
+        string path=SpeechSetup.RequireFile(pin.Path,name,"Run build-speech.cmd --speaker or start normal interpretation.");
         using var f=File.OpenRead(path);
         if(!string.Equals(Convert.ToHexString(SHA256.HashData(f)),pin.Hash,StringComparison.OrdinalIgnoreCase))
             throw new SpeechSetupException(name+" checksum mismatch; verify the pinned model. No automatic overwrite.");
@@ -69,7 +69,7 @@ internal sealed class SpeakerWorker : IAsyncDisposable
             SpeechSetup.RequireFile(custom,"ROOTS_SPEAKER_WORKER","Provide an existing custom native speaker worker or clear this override.");
     }
     private static string WorkerPath(string root)=>SpeechSetup.RequireFile(WorkerCandidate(root),
-        "Native speaker worker (--discover-voices)","Run build-speech.cmd --speaker to provision the pinned native dependencies.");
+        "Native speaker worker","Run build-speech.cmd --speaker to provision the pinned native dependencies.");
     internal static async Task EnsureConfigurationAsync(string root,ChildProcessJob owner,CancellationToken ct){
         var diar=DiarPin();var cam=CamPin();
         string exe=WorkerCandidate(root);

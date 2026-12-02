@@ -44,7 +44,7 @@ The live speech branch is included in this feature branch. The speech worker
 now has an optional native 48 kHz PCM16 → anti-aliased 16 kHz lane, continuous
 10 ms NeMo speaker probabilities, acoustic energy and eight-band Goertzel
 spectral-flux hints, 100 ms speaker-transition hysteresis, overlap/uncertainty
-handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after one second of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
+handling, bounded speech regions and CAM++ matching. Cheap activity and DSP run on CPU; Nemotron runs on CUDA by default. A 20 ms RMS gate avoids neural inference on quiet isolated PCM, parks the stream after three seconds of quiet, and retains a short pre-roll for wakeup. The gate detects acoustic activity, not speaker identity or guaranteed speech.
 Nemotron supplies the assumed active speaker channel. The native worker
 releases live evidence at least every one second of an active region.
 A small amplitude-normalized spectral texture per channel provides a
@@ -156,7 +156,7 @@ Only user-authorized application speech should enter the pipeline.
 
 Ordinary Inworld isolation and Whisper recognition remain independent of
 speaker discovery. The optional native lane consumes isolated audio in 250 ms
-batches on a bounded eight-second queue, at below-normal process priority. After one second of low-energy isolated PCM the neural stream finishes its pending tail and parks with both model weights resident; subsequent quiet batches do not invoke either model. On activity, the worker resets its streaming context, rechecks speaker assignments and uses one prior batch for pre-roll. This does not gate ordinary ASR or translation.
+batches on a bounded eight-second queue, at below-normal process priority. After three seconds of low-energy isolated PCM the neural stream finishes its pending tail and parks with both model weights resident; subsequent quiet batches do not invoke either model. On activity, the worker resets its streaming context, rechecks speaker assignments and uses one prior batch for pre-roll. This does not gate ordinary ASR or translation.
 If it falls behind, stale samples are discarded, the native stream and
 anonymous channel assignments reset, and processing resumes at the next
 retained interval. Only timestamp-correlated, sufficiently covered,
@@ -227,11 +227,14 @@ Submit an exclusive 0.75–1 second 16 kHz PCM16 window on the native
 speaker lane as soon as possible, even before CAM++ confirms a track.
 This is a separate neural operation, not gender identity recognition,
 not a voiceprint, and not a requirement for transcription. An anonymous
-turn is keyed by generation/channel and source sample interval; only a
-reading made entirely from confirmed-track evidence may populate the
-in-memory track cache. Overlap, different tracks, gaps and new generations
-cannot inherit the previous turn's provisional reading. An uncertain
-reading can be retried on fresh speech. Initial 0.55 softmax threshold is a
+turn is keyed by generation/channel and source sample interval. A reading
+can follow a subsequently confirmed CAM++ association, whether the promise
+completes before or after confirmation. Backfill only recent exclusive
+turns on that same channel/generation, stopping at a different channel,
+disputed match, known conflicting identity, or a two-second horizon.
+Once associated, reuse the cached reading for that confirmed track across
+quiet boundaries and generations. Unbound readings never cross generations.
+An uncertain reading can be retried on fresh speech. Initial 0.55 softmax threshold is a
 greedy heuristic, not calibrated confidence.
 
 The authenticated local binary WebSocket at
@@ -241,9 +244,17 @@ promises. Host admission is four active/queued requests with one GPU
 inference at a time. No HTTP polling, no PCM persistence or network
 publication, and no blocking capture, ASR, PLaMo or Forge. Class results
 are ephemeral; stale results can update only their original retained turn.
-The first request uses the already warming resident session. Failed readings
-keep the configured preset, with bounded demand-driven retries. A failed
-model initialization needs a host restart after the runtime/model is fixed.
+On --voice-forge startup, the host begins warming a cached model; the
+speech client also connects before opening other native models. Warmup
+executes the actual GPU graph once on a synthetic tone. Log elapsed warmup
+and per-reading latency with anonymous channel/track labels. The first
+request may take up to 45 seconds while cold without discarding a late
+useful result. At the render boundary only, wait up to 500 ms for an
+already pending, matching reading (never wait on voice creation or delay
+ASR/translation). Recheck the generated binding after this short grace.
+Failed readings keep the configured preset, with bounded demand-driven
+retries. A failed model initialization needs a host restart after the
+runtime/model is fixed.
 
 Pinned checkpoint:
 prithivMLmods/Common-Voice-Gender-Detection-ONNX at
@@ -284,3 +295,26 @@ Never change a phrase already being synthesized. The class does not alter
 the speaker identity, embeddings, synthetic Forge registration or durable
 speaker catalogs. Live model graph compatibility, short-window multilingual
 quality, GPU occupancy and first-phrase latency require Windows/CUDA tests.
+
+
+### Short alternating speakers
+
+Retain a bounded, ephemeral provisional classification lane per exclusive
+diarizer channel/generation. Keep up to one second of that channel's clean
+PCM across brief interjections; other channels and overlap never enter its
+sample. Retain the result across short replies on the same channel even
+before CAM++ supplies a profile. Retire unbound channel lanes after an
+eight-second source-time absence or a generation/track change. Historical
+turn metadata continues to resolve already queued dialogue; a confirmed
+track can reuse its own class after a generation reset. A distinct track
+assignment starts a fresh lane. If multiple material channels have the
+same known class, use that shared provisional preset, not a guessed
+generated speaker. Unresolved or conflicting classes still fall back.
+
+Keep the diarizer alive for three seconds of quiet (instead of one) so
+normal conversational pauses do not repeatedly clear its per-channel
+embedding buffers. A usable returning embedding match (cosine >=0.60 and
+margin >=0.05) can accumulate exclusive synthetic-enrollment PCM without
+learning the profile; strong learning thresholds stay at 0.72/0.08.
+Weak or contradictory matches still cannot collect. These are initial
+heuristics that require multilingual short-turn and false-match tests.

@@ -4,7 +4,8 @@ using Wds.Roots.Host;
 using Wds.Roots.Host.Runtime;
 
 if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args);
-if (args.Contains("--voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED", "1");
+// Voice Forge is available by default; explicit opt-out remains available.
+if (args.Contains("--no-voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED", "0");
 
 var root = Directory.GetCurrentDirectory();
 using var quit = new CancellationTokenSource();
@@ -15,7 +16,7 @@ using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect =
     Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 64 * 1024
 };
 bool external = args.Contains("--external-model");
-bool lan = args.Contains("--lan") && !args.Contains("--local-only");
+bool lan = !args.Contains("--local-only");
 string aiRoot = AiRuntimeRoot.Resolve();
 using var supervisor = new ServiceSupervisor(root, aiRoot, http);
 ManagedModelProcess? engine = null;
@@ -23,6 +24,7 @@ DesktopRootsHost? roots = null;
 LocalTranslationGateway? gateway = null;
 HostInstanceLease? lease = null;
 int exitCode = 0;
+AstroProfile astroProfile = new("plamo-3-translate",null,"external-or-unknown","unknown",null,null,false);
 
 try
 {
@@ -51,6 +53,30 @@ try
         string exe = Path.Combine(dir, "llama-server.exe");
         if (!File.Exists(exe)) throw new FileNotFoundException("llama-server not found", exe);
         if (!File.Exists(model)) throw new FileNotFoundException("PLaMo model not found", model);
+        // Reuse the provisioner's verified receipt; do not hash the model again on startup.
+        string? digest=null;
+        if (!manifest.UseExistingStack && manifest.ProvisionAiRuntime && manifest.RequireHashes)
+        {
+            try {
+                var receipt=JsonSerializer.Deserialize(await File.ReadAllTextAsync(model+".wds-ai.json",quit.Token),RuntimeJson.Default.ModelReceipt);
+                var stamp=new FileInfo(model);
+                if(receipt!=null&&receipt.Id==enabledModels[0].Id&&receipt.Version==enabledModels[0].Version&&
+                    receipt.Url==enabledModels[0].Url&&receipt.Sha256 is {Length:64}&&receipt.Sha256.All(Uri.IsHexDigit)&&
+                    receipt.FileLength==stamp.Length&&receipt.LastWriteUtcTicks==stamp.LastWriteTimeUtc.Ticks)
+                    digest=receipt.Sha256.ToLowerInvariant();
+            }catch(Exception e) when(e is IOException or JsonException or UnauthorizedAccessException){}
+        }
+        string? engineFingerprint=null;
+        if(digest!=null)
+        {
+            try{
+                var receipt=JsonSerializer.Deserialize(await File.ReadAllTextAsync(Path.Combine(dir,".wds-ai-engine.json"),quit.Token),RuntimeJson.Default.EnginePackReceipt);
+                if(receipt!=null&&receipt.Version=="b11960"&&receipt.Sha256 is {Length:64}&&receipt.Sha256.All(Uri.IsHexDigit))
+                    engineFingerprint=receipt.Version+":"+receipt.Sha256.ToLowerInvariant();
+            }catch(Exception e) when(e is IOException or JsonException or UnauthorizedAccessException){}
+        }
+        astroProfile=new(enabledModels[0].Id,digest,supervisor.SelectedBackend,
+            engineFingerprint??"unverified",null,null,digest!=null&&engineFingerprint!=null);
         // Optional configured services, or another application, may have bound
         // the model port during provisioning. Check again before spawning.
         RuntimePort.EnsureAvailable(8081);
@@ -70,6 +96,7 @@ try
         if (parallel == 0 && !string.IsNullOrWhiteSpace(contextSetting))
             throw new ArgumentException("Set ROOTS_PLAMO_PARALLEL when specifying per-slot context.");
         int totalContext = parallel == 0 ? 8192 : checked(parallel * contextPerSlot);
+        astroProfile=astroProfile with {ContextSize=totalContext};
         foreach (var arg in new[] { "-m", model, "--host", "127.0.0.1", "--port", "8081", "--ctx-size", totalContext.ToString(System.Globalization.CultureInfo.InvariantCulture), "--jinja", "--no-prefill-assistant", "--alias", PLaMoReadiness.ModelAlias, "-ngl", supervisor.SelectedBackend == "cpu" ? "0" : "99" })
             start.ArgumentList.Add(arg);
         if (parallel > 0)
@@ -125,8 +152,10 @@ try
         using var props=await readiness.GetAsync(PLaMoReadiness.BaseUrl+"/props",quit.Token);
         if(props.IsSuccessStatusCode){
             using var json=JsonDocument.Parse(await props.Content.ReadAsStringAsync(quit.Token));
-            if(json.RootElement.TryGetProperty("total_slots",out var slots))
+            if(json.RootElement.TryGetProperty("total_slots",out var slots)){
+                if(slots.ValueKind==JsonValueKind.Number&&slots.TryGetInt32(out int actual)&&actual is >0 and <=256)astroProfile=astroProfile with{BackendSlots=actual};
                 Console.WriteLine("PLaMo inference slots: "+slots.GetRawText());
+            }
             else Console.WriteLine("PLaMo inference slot count not reported by server.");
         }
     }catch(Exception ex) when(!quit.IsCancellationRequested){
@@ -134,7 +163,7 @@ try
     }
     roots = DesktopRootsHost.TryOpen(root,lan);
     if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
-    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots);
+    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots, astroProfile);
     await gateway.StartAsync(quit.Token);
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
     if (engine != null)

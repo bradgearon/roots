@@ -65,6 +65,6 @@ if(Test-Path -LiteralPath $profile -PathType Leaf){
 $speakerBackend=Get-RootsSpeakerBackend
 $speaker=Join-Path $build "speaker-$speakerBackend\Release\roots-speaker-worker.exe"
 if(-not (Test-Path -LiteralPath $speaker -PathType Leaf) -and (-not $env:ROOTS_SPEAKER_WORKER -or -not (Test-Path -LiteralPath $env:ROOTS_SPEAKER_WORKER -PathType Leaf))){
-    Write-Host 'Optional speaker worker not built. First --discover-voices launch provisions the pinned native worker automatically; build-speech.cmd --speaker prepares it in advance.'
+    Write-Host 'Optional speaker worker not built. First normal interpretation launch provisions the pinned native worker automatically; build-speech.cmd --speaker prepares it in advance.'
 }
 Write-Host 'Speech build complete. Run launch-speech.cmd --help.'

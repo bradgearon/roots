@@ -10,8 +10,12 @@ if not exist "%SPEECH%" (
   exit /b 1
 )
 set "ROOTS_NEURAL_DISCOVERY="
-for %%A in (%*) do if /i "%%~A"=="--discover-voices" set "ROOTS_NEURAL_DISCOVERY=1"
+rem Interpretation automatically enables voice discovery unless explicitly disabled.
+for %%A in (%*) do if /i "%%~A"=="--interpret" set "ROOTS_NEURAL_DISCOVERY=1"
 for %%A in (%*) do if /i "%%~A"=="--remember-fictional-voices" set "ROOTS_NEURAL_DISCOVERY=1"
+for %%A in (%*) do if /i "%%~A"=="--raw" set "ROOTS_NEURAL_DISCOVERY="
+for %%A in (%*) do if /i "%%~A"=="--no-discover-voices" set "ROOTS_NEURAL_DISCOVERY="
+if "%ROOTS_VOICE_FORGE_ENABLED%"=="0" set "ROOTS_NEURAL_DISCOVERY="
 if defined ROOTS_NEURAL_DISCOVERY (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Ensure-VoiceReadingModel.ps1"
   if errorlevel 1 echo Optional voice neural reading model unavailable. Continuing speech normally.
