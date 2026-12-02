@@ -119,55 +119,36 @@ intervals, has a visible console rather than a tray, and has no retention UI.
 The view can read during capture. Stop the watcher and host before removing private data. OS-managed paging/crash
 behavior is outside the collector's guarantees.
 
-## Audio: Inworld realtime adapter
+## Audio: native Inworld realtime adapter
 
-The chosen initial separator is Inworld Voice Isolator v1 realtime (Apache-2.0,
-48 kHz mono). The upstream package version is pinned to 1.0.0; model registry
-checksums are verified by the publisher's loader. This reference worker is
-Python/PyTorch, not GGUF; native conversion is not a prerequisite for testing.
-Create a dedicated virtual environment, select the matching PyTorch CPU/CUDA
-wheel, and install audio/requirements-inworld.txt explicitly. The ordinary
-Surface and Roots launchers never install it, download weights or start it.
+The speech sidecar uses Inworld Voice Isolator v1 via the pinned native
+audio.cpp v0.9.6 C API and the pinned realtime F32 GGUF. No Python runtime,
+PyTorch, or conversion is required. Run build-speech.cmd to provision the
+isolated SDK/model and compile roots-inworld-worker.exe. CUDA 13.3 is the
+default; set ROOTS_INWORLD_DEVICE=cpu or vulkan before building to select an
+alternative. The build does not modify existing model installations or PATH.
+The release/revision is fixed; publisher digests are resolved and locked on
+first provisioning. Launch does not download files.
 
-audio/inworld_worker.py implements a binary, memory-only streaming transport.
-It loads once, opens one model streaming session, accepts little-endian float32
-mono blocks (normally 960 samples / 20 ms) and returns final speech and
-sample-aligned residual pairs. The default lookahead is 2 frames / 20 ms;
-startup handshake reports the model's actual algorithmic latency in samples.
-The reference 63 ms excludes inference, scheduling, transport and speech
-translation. CPU/CUDA selection is explicit, a backlog is bounded to two
-seconds, and explicit EOS flushes only real input. EOF cancels. The worker
-requires cached weights or an explicit local safetensors path unless the
-operator selects --allow-download. Do not use --allow-download in the live lane.
+The C++ worker speaks the original binary RVI1 in-memory streaming protocol:
+48 kHz mono float32 blocks, 3008-sample algorithmic lookahead/window latency,
+source sample indices, isolated voice and aligned residual. The managed
+adapter subtracts the voice estimate from each original stereo channel to
+preserve the stereo side channel. One warm model is retained; upstream
+final-result accumulation is bounded by segment finalization after quiet
+periods (60 s) or 120 s. The remaining aligned audio is emitted before the
+warm stream resets. EOF cancels without fabricating a tail. The model
+estimates foreground voice and may miss overlapping voices or preserve
+some music/effects. The native WASAPI mix and Six Stars interpretation are
+connected by launch-speech.cmd; original playback remains unchanged.
 
-Source sample indices allow the caller to align the residual with original PCM.
-Voice plus residual reconstructs the aligned mono input, within floating-point
-roundoff. Inworld estimates foreground voice, not all speakers, and can remove
-or retain portions of music/effects or overlapping dialogue. Stereo preservation
-requires a separate evaluated method; do not simply discard stereo. Existing
-Six Stars ASR must receive the original authorized stream as specified in the
-speech contract (isolated speech may be an explicitly evaluated optional input).
-Only the replacement mix uses the separation lane.
-
-This worker is **not yet wired to WASAPI**, a virtual audio route, or Six Stars.
-The next runtime work is process-loopback capture with timestamps, persistent
-local speech adapter, stable translated phrases and the adaptive PCM renderer.
-Native loopback is read-only; selective audible suppression needs an authorized
-routing endpoint. Until that path is verified, do not mute the original app.
-Normal translation and original audio are unchanged.
-
-Model-free protocol fixtures:
-
-```cmd
-cd native\desktop-surface\audio
-python -m unittest -v test_inworld_worker.py
-```
+See [live speech setup](../../design/desktop-surface-live-speech.md) and
+[audio.cpp Voice Isolator](https://github.com/0xShug0/audio.cpp/blob/v0.9.6/docs/models/voice_isolator.md).
+Native runtime/backend and real-device streaming still need qualification.
 
 The Windows CI workflow compiles the native/managed components and runs these
 fixtures, but live UIA/OCR, GPU throughput, real model streaming, audio routing
-and privacy edge cases still require target-device testing. The initial console
-watcher is not a finished compositor, full scene-understanding system, or automatic
-translation of live desktop speech.
+and privacy edge cases still require target-device testing. The visual watcher and experimental speech sidecar remain separate launchers; full native dialogue replacement is not verified.
 
 References: [Surface plan](../../design/desktop-surface-experience.md),
 [Six Stars speech contract](../../design/desktop-surface-speech.md),

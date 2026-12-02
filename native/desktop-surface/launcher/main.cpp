@@ -66,7 +66,7 @@ static std::wstring lower(std::wstring s) {
     for(auto& c:s) c=static_cast<wchar_t>(towlower(c)); return s;
 }
 namespace wire=roots::surface::pipe;
-static bool binaryPipe=false;
+static bool binaryPipe=true;
 static std::string utf8(const std::wstring& s) {
     if(s.empty())return {};
     int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
@@ -590,7 +590,8 @@ int wmain(int argc,wchar_t** argv) {
             std::wstring arg=argv[++i];initialExperience.assign(arg.begin(),arg.end());
             if(!validEpoch(initialExperience))return 2;
         }
-        else if(a==L"--binary-pipe")binaryPipe=true;
+        else if(a==L"--binary-pipe")binaryPipe=true; // legacy compatible no-op
+        else if(a==L"--legacy-text-pipe")binaryPipe=false;
         else if(a==L"--present")present=true;
         else if(a==L"--software-overlay"){present=true;softwareOverlay=true;}
         else if(a==L"--overlay-probe"){present=true;overlayProbe=true;}

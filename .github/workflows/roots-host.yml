@@ -2,6 +2,9 @@ name: Roots Host Checks
 on:
   pull_request:
     paths:
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'launch.cmd'
       - 'src/Wds.Roots.Host/**'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
@@ -24,6 +27,9 @@ on:
   push:
     branches: ['feature/native-tree-core']
     paths:
+      - 'chrome-extension/roots-translate/**'
+      - 'tests/browser-bridge/**'
+      - 'launch.cmd'
       - 'src/Wds.Roots.Host/**'
       - 'src/Wds.Roots.Api/**'
       - 'tests/Roots.HostChecks/**'
@@ -68,6 +74,9 @@ jobs:
       - run: dotnet run --project tests/Roots.ContractChecks -c Release
       - run: dotnet run --project tests/Roots.HostChecks -c Release
       - run: dotnet run --project tests/Roots.IntelligenceChecks -c Release
+      - run: node --check chrome-extension/roots-translate/background.js
+      - run: node --check chrome-extension/roots-translate/popup.js
+      - run: node tests/browser-bridge/routing.mjs
   binary-native:
     strategy:
       fail-fast: false

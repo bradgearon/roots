@@ -8,6 +8,12 @@ if defined ROOTS_LAN (
     if errorlevel 1 echo Roots LAN firewall setup was not completed. Continuing launch.
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8233
     if errorlevel 1 echo Roots Mesh firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8225
+    if errorlevel 1 echo Roots browser discovery firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8226 -Protocol UDP
+    if errorlevel 1 echo Roots browser TLS firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 5353 -Protocol UDP
+    if errorlevel 1 echo Roots mDNS firewall setup was not completed. Continuing launch.
 )
 rem Optional Windows WinRT BLE route reader. Local IP discovery works without it.
 if defined ROOTS_LAN (
@@ -25,6 +31,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-LanguageDete
 if errorlevel 1 exit /b %ERRORLEVEL%
 dotnet build src\Wds.Roots.Host -c Release
 if errorlevel 1 exit /b %ERRORLEVEL%
+rem Voice Forge is available automatically; prepare its cached native runtime.
+set "ROOTS_PREPARE_VOICE_RUNTIME=1"
+if "%ROOTS_VOICE_FORGE_ENABLED%"=="0" set "ROOTS_PREPARE_VOICE_RUNTIME="
+for %%A in (%*) do if /i "%%~A"=="--no-voice-forge" set "ROOTS_PREPARE_VOICE_RUNTIME="
+if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voice-reading-v1\model_fp16.onnx" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-VoiceReadingRuntime.ps1
+    if errorlevel 1 echo Optional voice neural reading runtime unavailable. Continuing Roots normally.
+)
 rem Run the actual host directly; do not leave dotnet run supervising it.
 dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
 exit /b %ERRORLEVEL%

@@ -78,3 +78,24 @@ internal sealed class ExperienceBinaryLog:IDisposable
     }
     public void Dispose()=>stream.Dispose();
 }
+
+
+// Default retention follows the existing Experience policy. No file is
+// opened until the first admitted observation; opting out leaves existing
+// history untouched. Quota/write failures never stop the primary Tree.
+internal sealed class LazyExperienceBinaryLog(string path,bool enabled):IDisposable
+{
+    ExperienceBinaryLog? log;
+    bool stopped=!enabled;
+    internal bool Append(Guid device,Guid run,Guid epoch,long sequence,ReadOnlySpan<byte> frame)
+    {
+        if(stopped)return false;
+        try{
+            log??=new ExperienceBinaryLog(path);
+            if(log.Append(device,run,epoch,sequence,frame))return true;
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){}
+        stopped=true;Console.Error.WriteLine("Binary observation retention stopped (quota or write failure); Tree remains authoritative.");
+        return false;
+    }
+    public void Dispose()=>log?.Dispose();
+}

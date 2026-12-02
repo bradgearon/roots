@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
+    <Compile Include="../../src/Wds.Roots.Host/BrowserLanProtocol.cs" Link="BrowserLanProtocol.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/BrowserMdns.cs" Link="BrowserMdns.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicItem.cs" Link="Tree/DesktopPublicItem.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Tree/DesktopPublicAxonReceipt.cs" Link="Tree/DesktopPublicAxonReceipt.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Runtime/ManagedModelProcess.cs" Link="Runtime/ManagedModelProcess.cs" />

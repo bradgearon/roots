@@ -63,7 +63,18 @@ internal static class NativePipeChecks
                 Check(recovered.Count==1&&recovered.Get(run,1)!.NativeFrame.Span.SequenceEqual(raw),"Recover partial tail and indexed exact bytes.");
                 Check(!recovered.Append(device,run,Guid.Empty,1,raw),"Duplicate sequence rejected.");
             }
-            Console.WriteLine("Production native binary capture fixture, pause fence, recovery and exact-byte index checks passed.");
+            string lazyPath=Path.Combine(path,"default.rbin");
+            using(var lazy=new LazyExperienceBinaryLog(lazyPath,true)){
+                Check(!File.Exists(lazyPath),"Default retention creates no file before an authorized observation.");
+                Check(!capture.TryCommit(state.Epoch,()=>lazy.Append(device,run,Guid.ParseExact(state.Epoch,"N"),2,raw))&&
+                    !File.Exists(lazyPath),"Paused capture does not create a binary sidecar.");
+                capture.SetEnabled(true);var resumed=capture.Read();
+                Check(capture.TryCommit(resumed.Epoch,()=>Check(lazy.Append(device,run,Guid.ParseExact(resumed.Epoch,"N"),2,raw),"Default binary retention")),"Resumed capture admits binary bytes.");
+            }
+            string optOut=Path.Combine(path,"disabled.rbin");
+            using(var disabled=new LazyExperienceBinaryLog(optOut,false))
+                Check(!disabled.Append(device,run,Guid.Empty,3,raw)&&!File.Exists(optOut),"Explicit binary retention opt-out.");
+            Console.WriteLine("Production native binary capture fixture, pause fence, recovery, defaults and exact-byte index checks passed.");
         }finally{Directory.Delete(path,true);}
     }
 }

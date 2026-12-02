@@ -25,6 +25,9 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private CancellationTokenRegistration _stopRegistration;
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
+    private BrowserLanGateway? _browser;
+    private SurfaceVoiceForge? _voiceForge;
+    private readonly SurfaceVoiceNeural _voiceNeural=new();
     private readonly AstroProfile _astroProfile;
     private AstroLocalMonitor? _astro;
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
@@ -103,6 +106,53 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         });
         var liveTranslation=_roots?.LiveTranslation(computeRuntime)??translationLotus;
         SurfaceRoutes.Map(app,secret,liveTranslation,liveTranslation,FastTextLanguageDetectionService.Shared);
+
+        _voiceForge = SurfaceVoiceForge.TryCreate(secret);
+        // Local authenticated provider lane. Browser pages and LAN peers cannot observe voices.
+        bool AuthorizeVoice(HttpContext ctx) =>
+            ctx.Connection.LocalPort == _port + 1 &&
+            System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) &&
+            !ctx.Request.Headers.ContainsKey("Origin") &&
+            IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(), secret);
+
+        app.MapGet("/api/surface/v1/neural", async (HttpContext ctx) =>
+        {
+            if(!AuthorizeVoice(ctx)||!ctx.WebSockets.IsWebSocketRequest){ctx.Response.StatusCode=403;return;}
+            await _voiceNeural.RunAsync(ctx);
+        });
+
+        app.MapPost("/api/surface/v1/voice/observe", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            // Only this explicitly authorized route allows a bounded PCM sample.
+            var size = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (size == null || size.IsReadOnly) return Results.StatusCode(503);
+            size.MaxRequestBodySize = 700_000;
+            try
+            {
+                var request = await ctx.Request.ReadFromJsonAsync<SurfaceVoiceForge.Observation>(
+                    cancellationToken: ctx.RequestAborted);
+                if (request == null) return Results.BadRequest();
+                var status = _voiceForge.Submit(request);
+                return status == null ? Results.StatusCode(429) : Results.Json(status, statusCode: 202);
+            }
+            catch (JsonException) { return Results.BadRequest(); }
+            catch (ArgumentException) { return Results.BadRequest(); }
+            catch (BadHttpRequestException e) { return Results.StatusCode(e.StatusCode); }
+        });
+
+        app.MapGet("/api/surface/v1/voice/{key}", (HttpContext ctx, string key) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            try
+            {
+                var status = _voiceForge.Get(key);
+                return status == null ? Results.NotFound() : Results.Json(status);
+            }
+            catch (ArgumentException) { return Results.BadRequest(); }
+        });
 
         app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
             LocalTranslationSocket.RunAsync(context, standard, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
@@ -184,6 +234,17 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
 
         DesktopRootsHost.Map(app, secret, _port + 1, _roots);
         await app.StartAsync(cancellationToken);
+        if (_lan)
+        {
+            _browser = new BrowserLanGateway(secret, _identity!, _port + 1, _roots != null);
+            try { await _browser.StartAsync(cancellationToken); }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("Roots browser LAN unavailable: " + e.GetType().Name);
+                await _browser.DisposeAsync(); _browser = null;
+            }
+        }
+        if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
         Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
         Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
         Console.WriteLine("LOCAL TRANSLATION HTTP fallback http://127.0.0.1:" + (_port + 1) + "/api/translation/v1/translate");
@@ -244,6 +305,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         _stopRegistration.Dispose();
         try
         {
+            if (_browser != null) { await _browser.DisposeAsync(); _browser = null; }
             if (_app != null)
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -254,6 +316,8 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         }
         finally
         {
+            if (_voiceForge != null) await _voiceForge.DisposeAsync();
+            await _voiceNeural.DisposeAsync();
             if(_astro!=null)await _astro.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();

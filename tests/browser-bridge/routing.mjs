@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { webcrypto, createHmac } from "node:crypto";
+import vm from "node:vm";
+const key="a".repeat(64),pin="b".repeat(64),tls="c".repeat(64);
+const state={token:key},connections=[],locals=[];
+let localEnabled=false,lanEnabled=true,fetchUrl="";
+const event=()=>({addListener(fn){this.listener=fn;}});
+class WS {
+  static CONNECTING=0;static OPEN=1;static CLOSED=3;
+  constructor(){locals.push(this);this.readyState=0;queueMicrotask(()=>{
+    if(this.readyState===3)return;
+    if(localEnabled){this.readyState=1;this.onopen?.();}
+    else{this.readyState=3;this.onclose?.();}
+  });}
+  send(value){if(JSON.parse(value).type==="auth")queueMicrotask(()=>this.onmessage?.({data:'{"type":"auth","ok":true}'}));}
+  close(){this.readyState=3;this.onclose?.();}
+}
+class WT {
+  constructor(url,options){
+    this.url=url;this.options=options;connections.push(this);
+    this.ready=Promise.resolve();this.closed=new Promise(resolve=>this.finish=resolve);
+  }
+  async createBidirectionalStream(){
+    let controller;
+    const readable=new ReadableStream({start(c){controller=c;}});
+    this.controller=controller;
+    const writable=new WritableStream({write(frame){
+      const message=JSON.parse(new TextDecoder().decode(frame.subarray(4)));
+      const reply=message.type==="auth"?{type:"auth",ok:true,pin,host:"DESKTOP",treeAvailable:true}:
+        message.type==="tree"?{type:"treeResult",id:message.id,httpOk:true,result:{ok:true,count:42}}:null;
+      if(!reply)return;
+      const data=new TextEncoder().encode(JSON.stringify(reply)),bytes=new Uint8Array(data.length+4);
+      new DataView(bytes.buffer).setUint32(0,data.length,true);bytes.set(data,4);
+      controller.enqueue(bytes.subarray(0,2));controller.enqueue(bytes.subarray(2));
+    }});
+    return {readable,writable};
+  }
+  close(){this.finish();try{this.controller?.close();}catch{}}
+}
+const chrome={
+  storage:{local:{setAccessLevel:async()=>{},get:async keys=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,state[k]])),set:async values=>Object.assign(state,values)},onChanged:event()},
+  tabs:{onActivated:event()},windows:{onFocusChanged:event()},permissions:{onRemoved:event()},
+  runtime:{onMessage:event()}
+};
+const context=vm.createContext({chrome,WebSocket:WS,WebTransport:WT,crypto:webcrypto,TextEncoder,TextDecoder,
+  ReadableStream,WritableStream,atob,console,queueMicrotask,setTimeout,clearTimeout,setInterval,clearInterval,AbortController,AbortSignal,DOMException,
+  fetch:async url=>{fetchUrl=url;return {ok:true,json:async()=>({pin:"not-valid"})};}});
+vm.runInContext(readFileSync(new URL("../../chrome-extension/roots-translate/background.js",import.meta.url),"utf8"),context);
+const run=source=>vm.runInContext(source,context);
+try {
+  assert.equal(await run('mac("'+key+'","roots.browser.name.v2")'),createHmac("sha256",Buffer.from(key,"hex")).update("roots.browser.name.v2").digest("hex"));
+  await assert.rejects(run("discoverHost('"+key+"',null,null,AbortSignal.timeout(1000))"),/invalid_host_identity/);
+  assert.ok(fetchUrl.startsWith("http://roots-"));
+  assert.ok(fetchUrl.includes(".local:8225/"));
+  assert.ok(!fetchUrl.includes(key),"discovery must not transmit the key");
+  context.fakeDiscover=async(_key,expectedPin)=>{
+    if(!lanEnabled)throw new Error("roots_host_not_found");
+    if(expectedPin&&expectedPin!==pin)throw new Error("invalid_host_identity");
+    return {pin,tls,name:"DESKTOP",hostname:"roots-example.local",address:"192.168.1.20",treeAvailable:true};
+  };
+  run("discoverHost=fakeDiscover");
+  const [one,two]=await Promise.all([run("getSocket('"+key+"')"),run("getSocket('"+key+"')")]);
+  assert.equal(one,two);
+  assert.equal(connections.length,1);
+  assert.equal(state.hostBinding.pin,pin);
+  assert.equal(connections[0].options.serverCertificateHashes[0].value.length,32);
+  assert.equal((await run('treeCall("/status")')).count,42);
+  run("resetRoute()");localEnabled=true;
+  await run("getSocket('"+key+"')");
+  assert.equal(connections.length,2);assert.equal(locals.length,1);
+  run("resetRoute()");lanEnabled=false;
+  await assert.rejects(run("getSocket('"+key+"')"),/roots_host_not_found/);
+  assert.equal(locals.length,1,"bound desktop must not silently switch");
+  run("resetRoute()");delete state.hostBinding;
+  assert.equal((await run("getSocket('"+key+"')")).browserLan,undefined);
+  assert.equal(locals.length,2);
+  console.log("Browser-only LAN routing checks passed.");
+} finally {run("resetRoute()");}

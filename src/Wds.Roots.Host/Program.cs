@@ -4,6 +4,8 @@ using Wds.Roots.Host;
 using Wds.Roots.Host.Runtime;
 
 if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args);
+// Voice Forge is available by default; explicit opt-out remains available.
+if (args.Contains("--no-voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED", "0");
 
 var root = Directory.GetCurrentDirectory();
 using var quit = new CancellationTokenSource();
@@ -14,7 +16,7 @@ using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect =
     Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 64 * 1024
 };
 bool external = args.Contains("--external-model");
-bool lan = args.Contains("--lan") && !args.Contains("--local-only");
+bool lan = !args.Contains("--local-only");
 string aiRoot = AiRuntimeRoot.Resolve();
 using var supervisor = new ServiceSupervisor(root, aiRoot, http);
 ManagedModelProcess? engine = null;

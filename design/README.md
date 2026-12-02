@@ -14,6 +14,7 @@ Roots is both an intended open specification for portable, searchable, developab
 | [Tree of Life](tree-of-life.md) | ChristEye relationships, micro-cognition, deliberate writing and native web presence |
 | [Honeycomb and Whirlwind](honeycomb-whirlwind.md) | Mesh neighborhoods, reciprocal Winds, emergence, judgment, retention and reversible reweaving |
 | [Garden participation](garden.md) | Patrols, anonymous nearby presence, swipe discovery, foreign Forge characters and optional playful Serpent encounters and blind actor battles |
+| [Desktop live speech integration](desktop-surface-live-speech.md) | Native WASAPI capture, local Six Stars Forge voice adapter, private transcript records, continuous interpretation and remaining routing gates |
 | [Decentralized identity and channel promotion](decentralized-identity.md) | DIDs, user/device association, optional website or self-hosted account management, Axon/Astro promotion, recovery and implementation gates |
 | [Knowledge index and distributed search](knowledge-index.md) | Incremental local knowledge statistics, signed public summaries, topic/language search, chronological catalogs and query routing |
 | [Architecture and roadmap](architecture.md) | Forge operations, service boundaries, Tree of Life storage, background work and delivery phases |

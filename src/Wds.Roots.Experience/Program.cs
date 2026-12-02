@@ -69,7 +69,7 @@ try
     if (args[0] != "--capture" || Console.IsInputRedirected || Console.IsOutputRedirected) return Usage();
     var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     bool noOcr = false, diagnostics = false, softwareOverlay = false, overlayProbe = false, overlayDebug = false, recordOverlay = false;
-    bool retainBinary=false;
+    bool retainBinary=true;
     string? targetLanguage=null, ocrLanguage=null;
     for (int i = 1; i < args.Length; i++)
     {
@@ -81,7 +81,8 @@ try
         else if (args[i] is "--overlay-debug" or "--debug") {overlayDebug=true;diagnostics=true;}
         else if (args[i] == "--record-overlay") recordOverlay=true;
         else if (args[i] == "--software-overlay") softwareOverlay=true;
-        else if (args[i] == "--retain-binary") retainBinary=true;
+        else if (args[i] == "--retain-binary") retainBinary=true; // backward compatible
+        else if (args[i] == "--no-retain-binary") retainBinary=false;
         else if (args[i] == "--diagnostics") diagnostics = true;
         else if (args[i] == "--no-ocr") noOcr = true;
         else if (args[i] == "--ocr") noOcr = false;
@@ -101,13 +102,9 @@ try
     Directory.CreateDirectory(directory);
     // Separate database, separate handle; no DesktopTreeService or Mesh catalog references.
     using var lease = new FileStream(Path.Combine(directory, "capture.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-    ExperienceBinaryLog? binaryLog=null;
-    if(retainBinary){
-        try{binaryLog=new ExperienceBinaryLog(Path.Combine(directory,"experience-observations.rbin"));}
-        catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine("Optional binary capture unavailable: "+e.GetType().Name);}
-    }
-    using var binaryLogLifetime=binaryLog;
-    bool binaryRetentionStopped=binaryLog==null;
+    // Open lazily inside the existing recording permission/epoch gate.
+    // A paused or translation-only watcher does not create a sidecar.
+    using var binaryLog=new LazyExperienceBinaryLog(Path.Combine(directory,"experience-observations.rbin"),retainBinary);
     var devicePath = Path.Combine(directory, "device-id.txt");
     if (!File.Exists(devicePath)) File.WriteAllText(devicePath, Guid.NewGuid().ToString("N"), Encoding.ASCII);
     var device = Guid.Parse(File.ReadAllText(devicePath));
@@ -131,6 +128,7 @@ try
     if(overlayDebug)Console.WriteLine("Roots debug overlay: retained detector boxes, live elements and discovery status.");
     if(targetLanguage!=null)Console.WriteLine("Roots overlay is recordable: display screenshots and recordings may include translations.");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
+    Console.WriteLine(retainBinary?"Private binary observations retained within the existing capture policy (64 MiB cap).":"Exact-byte observation sidecar disabled for this run.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
     var backupTask=Task.Run(()=>MaintainBackups(database,cancellation.Token));
     long sequence=0,textEvents=0,activityEvents=0;
@@ -160,7 +158,6 @@ try
                 RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=new UTF8Encoding(false,true),
                 StandardInputEncoding=new UTF8Encoding(false,true)
             };
-            start.ArgumentList.Add("--binary-pipe");
             start.ArgumentList.Add("--experience-epoch");start.ArgumentList.Add(requestedEpoch);
             if(noOcr)start.ArgumentList.Add("--no-ocr");
             if(targetLanguage!=null)start.ArgumentList.Add(softwareOverlay?"--software-overlay":"--present");
@@ -237,11 +234,8 @@ try
                         privateTree.Observe(observation.ToRows(device,run,++sequence));
                         // The same capture permission/epoch and semantic checks
                         // fence optional retention. Never record translation-only scenes.
-                        if(!binaryRetentionStopped&&observation.Kind is "uia" or "ocr"){
-                            try{if(!binaryLog!.Append(device,run,Guid.ParseExact(appliedEpoch,"N"),sequence,frame))binaryRetentionStopped=true;}
-                            catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){binaryRetentionStopped=true;}
-                            if(binaryRetentionStopped)Console.Error.WriteLine("Optional binary capture stopped (quota or write failure); Tree remains authoritative.");
-                        }
+                        if(observation.Kind is "uia" or "ocr")
+                            binaryLog.Append(device,run,Guid.ParseExact(appliedEpoch,"N"),sequence,frame);
                     })){
                         if(!translating){pass.Cancel();break;}
                         // Stay alive; the next ordered boundary will install
@@ -368,7 +362,7 @@ static async Task MaintainBackups(string database,CancellationToken ct)
 static string SafeConsole(string s) => string.Concat(s.Select(c => char.IsControl(c) ? ' ' : c));
 static int Usage()
 {
-    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--retain-binary] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
+    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--no-retain-binary] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
     Console.WriteLine("launch-surface.cmd --status");
     Console.WriteLine("launch-surface.cmd --pause");
     Console.WriteLine("launch-surface.cmd --resume");
