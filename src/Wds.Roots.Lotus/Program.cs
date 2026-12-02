@@ -14,7 +14,9 @@ internal static class Program
         if(args.Contains("--poetic",StringComparer.Ordinal)){Application.Run(new PoeticLotusWindow());return;}
         string phone=Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"";
         for(int i=0;i+1<args.Length;i++)if(args[i]=="--phone")phone=args[i+1];
-        Application.Run(new LotusWindow(phone));
+        if(args.Contains("--telephone",StringComparer.Ordinal)||args.Contains("--phone",StringComparer.Ordinal))
+            Application.Run(new LotusWindow(phone));
+        else Application.Run(new CognitiveLotusWindow());
     }
 }
 

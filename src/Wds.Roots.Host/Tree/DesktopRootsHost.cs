@@ -240,6 +240,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         });
         // Native checkpoint handling is explicitly desktop-local. The LAN
         // browser bridge cannot access these owner controls.
+        CognitiveLotusRoutes.Map(group,()=>host!.Mesh());
         var poetic=group.MapGroup("/lotus/poetic");
         poetic.AddEndpointFilter(async (invocation,next)=>{
             if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||

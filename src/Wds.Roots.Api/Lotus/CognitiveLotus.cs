@@ -1,0 +1,180 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Text.Json;
+
+namespace Wds.Roots.Api.Lotus;
+
+// Stable identity, not a network locator or bearer credential.
+public sealed record CognitiveLotusAddress(string Primary,Guid Id)
+{
+    public override string ToString()=>$"root://id/{Primary}/lotus/{Id:N}";
+    public static CognitiveLotusAddress Parse(string value)
+    {
+        const string prefix="root://id/";
+        if(value==null||!value.StartsWith(prefix,StringComparison.Ordinal))throw new ArgumentException("Invalid Lotus address.");
+        var parts=value[prefix.Length..].Split('/');
+        if(parts.Length!=3||!PoeticCache.IsDigest(parts[0])||parts[0]==PoeticCache.EmptyDigest||
+            parts[1]!="lotus"||!Guid.TryParseExact(parts[2],"N",out var id)||id==Guid.Empty)
+            throw new ArgumentException("Invalid Lotus address.");
+        var address=new CognitiveLotusAddress(parts[0],id);
+        if(address.ToString()!=value)throw new ArgumentException("Use the canonical Lotus address.");
+        return address;
+    }
+}
+
+public sealed record CognitiveCreate(Guid Id,string Title,string Objective,string? Worker=null);
+public sealed record CognitiveOpen(string Address,int After=0);
+public sealed record CognitiveInstruction(string Address,Guid RequestId,string Text);
+public sealed record CognitiveArm(string? Owner);
+public sealed record CognitiveLotusInfo(string Address,string Title,string Objective,string Primary,string? Worker,DateTimeOffset Created);
+public sealed record CognitiveEvent(int Sequence,Guid RequestId,string Kind,string Actor,string Text,DateTimeOffset At,
+    PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null);
+public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status);
+public sealed record CognitiveView(CognitiveSummary Summary,CognitiveEvent[] Events);
+public sealed record CognitivePeer(string Pin,string Host)
+{
+    public override string ToString()=>Host+" · "+Pin[..Math.Min(12,Pin.Length)];
+}
+public sealed record CognitiveStatus(string LocalPin,bool Ready,bool Busy,string? Model,string? Profile,
+    CognitivePeer[] Peers,string? ArmedOwner,DateTimeOffset ArmUntil,bool AstroSharing);
+public sealed record CognitiveTurn(CognitiveLotusInfo Info,CognitiveEvent Instruction,CognitiveEvent[] History);
+
+// Primary-owned, private, write-before-ack journal. The journal is the
+// instruction ordering authority; native state is an execution optimization.
+public sealed class CognitiveLotusStore
+{
+    const int MaxLotuses=256,MaxInstructions=256,MaxPending=8;
+    readonly string directory,primary;
+    readonly object gate=new();
+    readonly Dictionary<Guid,Document> documents=new();
+    static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
+    sealed record Document(CognitiveLotusInfo Info,CognitiveEvent[] Events);
+    public CognitiveLotusStore(string directory,string primary)
+    {
+        if(!PoeticCache.IsDigest(primary)||primary==PoeticCache.EmptyDigest)throw new ArgumentException("Primary identity.");
+        this.directory=directory;this.primary=primary;
+        PoeticProvider.EnsurePrivate(directory);
+        foreach(var path in Directory.EnumerateFiles(directory,"*.json"))
+        {
+            if(!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path),"N",out var id))continue;
+            if(documents.Count>=MaxLotuses||new FileInfo(path).Length>32L*1024*1024)
+                throw new InvalidDataException("Lotus journal bounds.");
+            var doc=JsonSerializer.Deserialize<Document>(File.ReadAllText(path),Json)??throw new InvalidDataException("Lotus journal.");
+            var address=CognitiveLotusAddress.Parse(doc.Info.Address);
+            if(address.Id!=id||address.Primary!=primary||doc.Info.Primary!=primary||
+                doc.Events.Where((e,i)=>e.Sequence!=i+1).Any())throw new InvalidDataException("Lotus journal identity/order.");
+            // Never silently replay an uncertain execution after host restart.
+            foreach(var pending in Pending(doc).ToArray())
+                doc=With(doc,pending.RequestId,"Interrupted",primary,"Host restarted; submit a new instruction to continue.");
+            Save(id,doc);
+        }
+    }
+    static bool Terminal(CognitiveEvent e)=>e.Kind is "Output" or "Failed" or "Interrupted";
+    static IEnumerable<CognitiveEvent> Pending(Document d)
+    {
+        var done=d.Events.Where(Terminal).Select(e=>e.RequestId).ToHashSet();
+        return d.Events.Where(e=>e.Kind=="Instruction"&&!done.Contains(e.RequestId));
+    }
+    static CognitiveSummary Summary(Document d)
+    {
+        var pending=Pending(d).ToArray();
+        string status=pending.Length>0?(d.Events.Any(e=>e.RequestId==pending[0].RequestId&&e.Kind=="Started")?"Running":"Queued"):
+            d.Events.LastOrDefault(Terminal)?.Kind switch{"Failed"=>"Failed","Interrupted"=>"Interrupted",_=>"Ready"};
+        return new(d.Info,d.Events.Length,pending.Length,status);
+    }
+    static Document With(Document d,Guid request,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)=>
+        d with{Events=[..d.Events,new(d.Events.Length+1,request,kind,actor,text,DateTimeOffset.UtcNow,metrics,transfer)]};
+    void Save(Guid id,Document doc)
+    {
+        PoeticProvider.Atomic(Path.Combine(directory,id.ToString("N")+".json"),doc);
+        documents[id]=doc;
+    }
+    Document Get(string address,string actor)
+    {
+        var key=CognitiveLotusAddress.Parse(address);
+        if(key.Primary!=primary||!documents.TryGetValue(key.Id,out var doc)||
+            (actor!=primary&&actor!=doc.Info.Worker))throw new ArgumentException("Lotus unavailable to this identity.");
+        return doc;
+    }
+    static void Text(string text,int max)
+    {
+        if(string.IsNullOrWhiteSpace(text)||text.Length>max||text.Contains('\0'))throw new ArgumentException("Invalid Lotus text.");
+    }
+    public CognitiveSummary Create(CognitiveCreate request)
+    {
+        Text(request.Title,160);Text(request.Objective,6000);
+        if(request.Id==Guid.Empty||request.Worker!=null&&(!PoeticCache.IsDigest(request.Worker)||
+            request.Worker==primary||request.Worker==PoeticCache.EmptyDigest))throw new ArgumentException("Invalid Lotus identity or worker.");
+        lock(gate)
+        {
+            if(documents.TryGetValue(request.Id,out var old))
+            {
+                if(old.Info.Title!=request.Title||old.Info.Objective!=request.Objective||old.Info.Worker!=request.Worker)
+                    throw new ArgumentException("Lotus creation ID already used.");
+                return Summary(old);
+            }
+            if(documents.Count>=MaxLotuses)throw new InvalidOperationException("Lotus journal capacity.");
+            var info=new CognitiveLotusInfo(new CognitiveLotusAddress(primary,request.Id).ToString(),request.Title,request.Objective,
+                primary,request.Worker,DateTimeOffset.UtcNow);
+            var doc=With(new(info,[]),request.Id,"Instruction",primary,"Begin working on the objective.");
+            Save(request.Id,doc);return Summary(doc);
+        }
+    }
+    public CognitiveSummary[] List(){lock(gate)return documents.Values.OrderByDescending(d=>d.Info.Created).Select(Summary).ToArray();}
+    public CognitiveView Open(CognitiveOpen request,string actor)
+    {
+        lock(gate)
+        {
+            var doc=Get(request.Address,actor);
+            if(request.After<0||request.After>doc.Events.Length)throw new ArgumentException("Invalid event cursor.");
+            // Stay inside the existing authenticated Mesh JSON frame bound.
+            return new(Summary(doc),doc.Events.Skip(request.After).Take(2).ToArray());
+        }
+    }
+    public CognitiveEvent Instruct(CognitiveInstruction request,string actor)
+    {
+        Text(request.Text,6000);if(request.RequestId==Guid.Empty)throw new ArgumentException("Instruction ID required.");
+        lock(gate)
+        {
+            var doc=Get(request.Address,actor);
+            var old=doc.Events.FirstOrDefault(e=>e.RequestId==request.RequestId&&e.Kind=="Instruction");
+            if(old!=null)
+            {
+                if(old.Actor!=actor||old.Text!=request.Text)throw new ArgumentException("Instruction ID already used.");
+                return old;
+            }
+            if(Pending(doc).Count()>=MaxPending||doc.Events.Count(e=>e.Kind=="Instruction")>=MaxInstructions)
+                throw new InvalidOperationException("Lotus instruction capacity.");
+            doc=With(doc,request.RequestId,"Instruction",actor,request.Text);
+            Save(CognitiveLotusAddress.Parse(request.Address).Id,doc);return doc.Events[^1];
+        }
+    }
+    public CognitiveTurn? StartNext()
+    {
+        lock(gate)
+        {
+            var next=documents.Values.Select(d=>(Doc:d,Instruction:Pending(d).FirstOrDefault()))
+                .Where(x=>x.Instruction!=null).OrderBy(x=>x.Instruction!.At).FirstOrDefault();
+            if(next.Doc==null||next.Instruction==null)return null;
+            var doc=next.Doc;var instruction=next.Instruction;
+            if(doc.Events.Any(e=>e.RequestId==instruction.RequestId&&e.Kind=="Started"))
+                throw new InvalidOperationException("Concurrent Lotus execution.");
+            var priorIds=doc.Events.Where(e=>e.Kind=="Instruction"&&e.Sequence<instruction.Sequence).Select(e=>e.RequestId).ToHashSet();
+            var history=doc.Events.Where(e=>priorIds.Contains(e.RequestId)&&(e.Kind is "Instruction" or "Output")).ToArray();
+            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,instruction.RequestId,"Started",primary,"Primary accepted execution."));
+            return new(doc.Info,instruction,history);
+        }
+    }
+    public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)
+    {
+        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted")||text==null||text.Length>12000)
+            throw new ArgumentException("Invalid execution event.");
+        lock(gate)
+        {
+            var doc=Get(turn.Info.Address,primary);var id=turn.Instruction.RequestId;
+            if(!doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Started")||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
+                throw new InvalidOperationException("Stale Lotus execution.");
+            if(actor!=primary&&actor!=doc.Info.Worker)throw new ArgumentException("Unknown worker.");
+            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,id,kind,actor,text,metrics,transfer));
+        }
+    }
+}

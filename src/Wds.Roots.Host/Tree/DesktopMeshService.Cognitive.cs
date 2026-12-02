@@ -1,0 +1,292 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Net.Security;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Wds.Roots.Api.Lotus;
+
+namespace Wds.Roots.Host;
+
+internal sealed partial class DesktopMeshService
+{
+    const string CognitiveOpenOp="lotus.cognitive.open.v1",CognitiveInstructionOp="lotus.cognitive.instruction.v1",
+        CognitiveWorkerOp="lotus.cognitive.worker.v1";
+    CognitiveLotusStore? cognitiveStore;
+    Task? cognitiveQueue;
+    string? cognitiveArmedOwner;
+    DateTimeOffset cognitiveArmUntil;
+    CognitiveLotusStore CognitiveStore
+    {
+        get{lock(_gate)return cognitiveStore??=new(Path.Combine(_directory,"Lotuses"),_identity.Pin);}
+    }
+    internal CognitiveStatus CognitiveStatus()
+    {
+        lock(_gate)return new(_identity.Pin,poeticProvider!=null,poeticActive!=null||poeticPreparing,
+            poeticProvider?.ModelName,poeticProvider?.Profile,_peers.Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),
+            cognitiveArmUntil>DateTimeOffset.UtcNow?cognitiveArmedOwner:null,cognitiveArmUntil,compute?.Budget.Policy.Enabled??false);
+    }
+    internal CognitiveStatus ArmCognitive(CognitiveArm request)
+    {
+        lock(_gate)
+        {
+            if(request.Owner!=null&&(!PrivateAllowed(request.Owner)||poeticProvider==null||
+                compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false}))
+                throw new ArgumentException("Prepare the model, enable Astro sharing and select a bound owner.");
+            cognitiveArmedOwner=request.Owner;
+            cognitiveArmUntil=request.Owner==null?default:DateTimeOffset.UtcNow.AddHours(1);
+            return CognitiveStatus();
+        }
+    }
+    internal CognitiveSummary[] ListCognitive()=>CognitiveStore.List();
+    internal CognitiveSummary CreateCognitive(CognitiveCreate request)
+    {
+        if(request.Worker!=null&&!PrivateAllowed(request.Worker))throw new ArgumentException("Select a bound private worker.");
+        var result=CognitiveStore.Create(request);KickCognitive();return result;
+    }
+    internal async Task<CognitiveView> OpenCognitiveAsync(CognitiveOpen request,CancellationToken ct)
+    {
+        var address=CognitiveLotusAddress.Parse(request.Address);
+        if(address.Primary==_identity.Pin)return CognitiveStore.Open(request,_identity.Pin);
+        var view=await RouteCognitiveAsync<CognitiveView>(address,CognitiveOpenOp,request,ct);
+        if(view.Summary.Info.Address!=request.Address||view.Summary.Info.Primary!=address.Primary||
+            view.Events.Length>2||view.Events.Where((e,i)=>e.Sequence!=request.After+i+1).Any())
+            throw new InvalidDataException("Lotus stream correlation.");
+        return view;
+    }
+    internal async Task<CognitiveEvent> InstructCognitiveAsync(CognitiveInstruction request,CancellationToken ct)
+    {
+        var address=CognitiveLotusAddress.Parse(request.Address);
+        if(address.Primary==_identity.Pin)
+        {
+            var result=CognitiveStore.Instruct(request,_identity.Pin);KickCognitive();return result;
+        }
+        var receipt=await RouteCognitiveAsync<CognitiveEvent>(address,CognitiveInstructionOp,request,ct);
+        if(receipt.Kind!="Instruction"||receipt.RequestId!=request.RequestId||receipt.Actor!=_identity.Pin||
+            receipt.Text!=request.Text)throw new InvalidDataException("Lotus instruction receipt correlation.");
+        return receipt;
+    }
+    async Task<T> RouteCognitiveAsync<T>(CognitiveLotusAddress address,string op,object payload,CancellationToken ct) where T:class
+    {
+        if(!PrivateAllowed(address.Primary))throw new IOException("Lotus primary is not a bound private Axon.");
+        var message=Message(op);message["data"]=JsonSerializer.SerializeToNode(payload,WireOptions);
+        var connected=await ConnectAsync(Current(address.Primary),message,ct);
+        using var session=connected.Item1;
+        if(!PrivateAllowed(address.Primary)||S(connected.Item2,"op")!=op)throw new IOException("Lotus primary route withdrawn.");
+        return connected.Item2["data"]?.Deserialize<T>(WireOptions)??throw new InvalidDataException("Missing Lotus response.");
+    }
+    async Task AcceptCognitiveControlAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,CancellationToken ct)
+    {
+        try
+        {
+            if(!PrivateAllowed(member)||!B(request,"session"))throw new ArgumentException("Private Axon required.");
+            string op=S(request,"op");object result;
+            if(op==CognitiveOpenOp)
+            {
+                var input=request["data"]?.Deserialize<CognitiveOpen>(WireOptions)??throw new ArgumentException("Missing address.");
+                result=CognitiveStore.Open(input,member);
+            }
+            else
+            {
+                var input=request["data"]?.Deserialize<CognitiveInstruction>(WireOptions)??throw new ArgumentException("Missing instruction.");
+                result=CognitiveStore.Instruct(input,member);KickCognitive();
+            }
+            if(!PrivateAllowed(member))throw new IOException("Private Axon withdrawn.");
+            var response=Message(op);response["session"]=true;response["data"]=JsonSerializer.SerializeToNode(result,WireOptions);
+            if(enroll)response["member_token"]=grant;
+            await WriteAsync(tls,response,ct);
+        }
+        catch(Exception e) when(e is ArgumentException or InvalidOperationException or JsonException or IOException)
+        {
+            await WriteAsync(tls,Error("lotus_unavailable_or_not_authorized"),ct);
+        }
+    }
+    void KickCognitive()
+    {
+        lock(_gate)
+        {
+            if(!_lifetime.IsCancellationRequested&&(cognitiveQueue==null||cognitiveQueue.IsCompleted))
+                cognitiveQueue=Task.Run(RunCognitiveQueueAsync);
+        }
+    }
+    async Task DrainCognitiveAsync()
+    {
+        Task? running;lock(_gate)running=cognitiveQueue;
+        if(running!=null)await running;
+    }
+    async Task RunCognitiveQueueAsync()
+    {
+        try
+        {
+            while(!_lifetime.IsCancellationRequested)
+            {
+                CognitiveTurn? turn;
+                lock(_gate)
+                {
+                    turn=CognitiveStore.StartNext();
+                    if(turn==null){cognitiveQueue=null;return;}
+                }
+                try{await ExecuteCognitiveAsync(turn);}
+                catch(Exception e) when(e is not OutOfMemoryException)
+                {
+                    CognitiveStore.Record(turn,_lifetime.IsCancellationRequested?"Interrupted":"Failed",_identity.Pin,
+                        "Execution stopped: "+e.GetType().Name+". "+(e is InvalidOperationException?"Check model preparation and worker availability.":"Review the host and worker status."));
+                }
+            }
+        }
+        catch(Exception e) when(e is not OutOfMemoryException){Console.Error.WriteLine("Lotus queue stopped: "+e.GetType().Name);}
+    }
+    // Share the existing single native slot ownership and Astro reservations,
+    // rather than starting an unaccounted second inference process.
+    PoeticLease? BeginCognitive(Guid transfer,string peer,string? profile,bool incoming,CancellationToken caller)
+    {
+        lock(_gate)
+        {
+            var p=poeticProvider;
+            if(p==null||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
+                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&!PrivateAllowed(peer))return null;
+            AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
+            if(incoming)
+            {
+                if(cognitiveArmedOwner!=peer||cognitiveArmUntil<=DateTimeOffset.UtcNow)return null;
+                runtime=compute;reservation=runtime?.ReservePoetic(p.Gpu,p.ModelBytes);
+                if(reservation==null)return null;
+            }
+            var stop=CancellationTokenSource.CreateLinkedTokenSource(caller,_lifetime.Token);
+            stop.CancelAfter(TimeSpan.FromMinutes(10));
+            return poeticActive=new PoeticLease(p,transfer,peer,incoming,runtime,reservation,stop);
+        }
+    }
+    void RequireCognitive(PoeticLease lease)
+    {
+        lease.Token.ThrowIfCancellationRequested();
+        if(lease.Peer!=_identity.Pin)RequirePoetic(lease);
+        if(lease.Incoming)
+            lock(_gate)if(cognitiveArmedOwner!=lease.Peer||cognitiveArmUntil<=DateTimeOffset.UtcNow)
+                throw new IOException("Lotus worker authorization withdrawn.");
+    }
+    async Task WatchCognitiveAsync(PoeticLease lease)
+    {
+        try{while(!lease.Token.IsCancellationRequested){RequireCognitive(lease);await Task.Delay(250,lease.Token);}}
+        catch(OperationCanceledException) when(lease.Token.IsCancellationRequested){}
+        catch(IOException){lease.Stop.Cancel();}
+    }
+    async Task AcceptCognitiveWorkerAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,
+        CancellationToken handshake,CancellationToken ct)
+    {
+        if(!B(request,"session")||!Guid.TryParseExact(S(request,"run"),"N",out var run)||run==Guid.Empty||
+            !PoeticCache.IsDigest(S(request,"profile")))
+        {await WriteAsync(tls,Error("invalid_lotus_worker_request"),handshake);return;}
+        var lease=BeginCognitive(run,member,S(request,"profile"),true,ct);
+        if(lease==null){await WriteAsync(tls,Error("lotus_worker_not_armed_profile_mismatch_or_busy"),handshake);return;}
+        var watch=WatchCognitiveAsync(lease);
+        try
+        {
+            RequireCognitive(lease);
+            var ready=PoeticMessage(CognitiveWorkerOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
+            if(enroll)ready["member_token"]=grant;
+            await WriteAsync(tls,ready,handshake);
+            // This existing worker restores real native checkpoints and runs
+            // the resulting token sequence. It does not contain poetic prompts.
+            await ServePoeticAsync(tls,lease);
+        }
+        catch(Exception e) when(e is not OutOfMemoryException){Console.Error.WriteLine("Lotus worker stopped: "+e.GetType().Name);}
+        finally{await FinishPoeticAsync(lease,watch);}
+    }
+    static PoeticBackend.Chat[] CognitiveMessages(CognitiveTurn turn,int skip,bool includeCurrent)
+    {
+        var successful=turn.History.Where(e=>e.Kind=="Instruction").Select(e=>(Instruction:e,
+            Answer:turn.History.FirstOrDefault(a=>a.Kind=="Output"&&a.RequestId==e.RequestId)))
+            .Where(x=>x.Answer!=null).Skip(skip).ToArray();
+        var messages=new List<PoeticBackend.Chat>();
+        string objective="Persistent Lotus objective:\n"+turn.Info.Objective+"\n\n";
+        foreach(var item in successful)
+        {
+            messages.Add(new("user",(messages.Count==0?objective:"")+item.Instruction.Text));
+            messages.Add(new("assistant",item.Answer!.Text));
+        }
+        if(includeCurrent)messages.Add(new("user",(messages.Count==0?objective:"")+turn.Instruction.Text));
+        else if(messages.Count==0)messages.Add(new("user",objective));
+        else messages.RemoveAt(messages.Count-1); // previous generation prefix
+        return messages.ToArray();
+    }
+    async Task ExecuteCognitiveAsync(CognitiveTurn turn)
+    {
+        var peer=turn.Info.Worker??_identity.Pin;
+        var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
+            ??throw new InvalidOperationException("Prepare a compatible local model; the native slot or private route may be unavailable.");
+        var watch=WatchCognitiveAsync(lease);
+        void Stage(string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null)=>
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,text,metrics,transfer);
+        try
+        {
+            var ct=lease.Token;
+            Stage("Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
+            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct);
+            int skip=0;int[] tokens;
+            int exchanges=turn.History.Count(e=>e.Kind=="Output");
+            while(true)
+            {
+                try{tokens=await engine.TemplateAsync(CognitiveMessages(turn,skip,true),ct);break;}
+                catch(InvalidDataException) when(skip<exchanges){skip++;}
+            }
+            if(skip>0)Stage("Context window: retained objective and newest exchanges; "+skip+" older exchanges remain in the journal, outside this native prompt.");
+            RequireCognitive(lease);
+            if(turn.Info.Worker==null)
+            {
+                var prefill=await engine.CompleteAsync(tokens,0,ct);
+                Stage("Native KV prefilled.",prefill.Metrics);
+                var result=await engine.CompleteAsync(tokens,PoeticBackend.WriteTokens,ct);
+                RequireCognitive(lease);
+                CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
+                return;
+            }
+
+            int[] previous=await engine.TemplateAsync(CognitiveMessages(turn,skip,false),ct);
+            // Export only an exact prefix of the revised model token sequence.
+            // A chat template may rewrite the generation suffix on new turns.
+            int shared=CommonPrefix(previous,tokens);
+            if(shared<1)shared=Math.Max(1,tokens.Length/2);
+            var prefix=tokens[..shared];
+            var prepared=await engine.CompleteAsync(prefix,0,ct);
+            var first=await engine.SaveAsync(lease.Run,1,prefix,PoeticCache.EmptyDigest,ct);
+            Stage("Native shared prefix saved.",prepared.Metrics);
+            RequireCognitive(lease);
+            var header=PoeticMessage(CognitiveWorkerOp,lease.Run);header["profile"]=lease.Provider.Profile;
+            var connected=await ConnectAsync(Current(peer),header,ct);
+            using var session=connected.Item1;
+            CheckPoetic(connected.Item2,CognitiveWorkerOp,lease.Run);
+            if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
+            var wire=PoeticWireFor(session.Tls,()=>RequireCognitive(lease));
+            var initial=await PoeticCache.SendAsync(wire,first,ct);
+            var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
+            var ack=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
+            VerifyCheckpointAck(ack,first,initial);firstPages?.Verify(ack);
+            Stage("Worker received the shared native state.",transfer:initial);
+            var prefillNew=await engine.CompleteAsync(tokens,0,ct);
+            var second=await engine.SaveAsync(lease.Run,2,tokens,first.Manifest.Digest,ct);
+            var delta=await PoeticCache.SendAsync(wire,second,ct,first);
+            var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
+            ack=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
+            VerifyCheckpointAck(ack,second,delta);secondPages?.Verify(ack);
+            Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta);
+            var answer=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
+            CheckPoetic(answer,"poetic.result.v1",lease.Run);RequireCognitive(lease);
+            var metrics=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
+            string text=S(answer,"text");
+            if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(text)||text.Length>12000||
+                metrics==null||metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||
+                metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
+                metrics.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
+                !double.IsFinite(metrics.PromptMs)||metrics.PromptMs<0||!double.IsFinite(metrics.GenerationMs)||metrics.GenerationMs<0)
+                throw new InvalidDataException("Invalid Lotus worker result.");
+            secondPages?.Verify(answer);
+            // The primary durably accepts the result before acknowledging it.
+            CognitiveStore.Record(turn,"Output",peer,text,metrics);
+            var receipt=PoeticMessage("poetic.result.accepted.v1",lease.Run);receipt["digest"]=second.Manifest.Digest;
+            if(secondPages!=null)receipt["pages_digest"]=secondPages.Digest;
+            try{await WriteAsync(session.Tls,receipt,ct);}
+            catch(IOException){Console.Error.WriteLine("Lotus output retained; worker receipt disconnected.");}
+            catch(OperationCanceledException){Console.Error.WriteLine("Lotus output retained; worker receipt cancelled.");}
+        }
+        finally{await FinishPoeticAsync(lease,watch);}
+    }
+}

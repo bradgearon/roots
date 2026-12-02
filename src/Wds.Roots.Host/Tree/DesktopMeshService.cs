@@ -285,6 +285,12 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
                         }
+                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp){
+                            await AcceptCognitiveControlAsync(tls,member,grant,enroll,request,work.Token);return;
+                        }
+                        if(first&&op==CognitiveWorkerOp){
+                            await AcceptCognitiveWorkerAsync(tls,member,grant,enroll,request,work.Token,ct);return;
+                        }
                         if(first&&op==PoeticOp){
                             await AcceptPoeticAsync(tls,member,grant,enroll,request,work.Token,ct);return;
                         }
@@ -578,6 +584,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         StopPresence();_lifetime.Cancel();lock(_gate)Stop();
+        await DrainCognitiveAsync();
         await DrainPoeticAsync();
         if(presenceWorker!=null)await presenceWorker;
         WakeLive();if(liveWorker!=null)await liveWorker;
