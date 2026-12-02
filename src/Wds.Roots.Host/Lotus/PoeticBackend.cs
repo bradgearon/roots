@@ -42,10 +42,13 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             !dlls.Any(p=>Path.GetFileName(p).Equals("ggml.dll",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
         await VerifyVersionAsync(s.EnginePath,ct);
+        if(s.QuestPages>0&&File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)))
+            .AsSpan().IndexOf("roots-quest-v1 active pages="u8)<0)
+            throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers);
+        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages);
         foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
             ct.ThrowIfCancellationRequested();
             var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
@@ -86,8 +89,23 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly HttpClient http;
     readonly ManagedModelProcess process;
     readonly string alias,directory;
-    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory)
-    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;}
+    sealed class QuestLog
+    {
+        readonly object gate=new();
+        long events;int selected,eligible;
+        internal void Observe(string line)
+        {
+            var m=Regex.Match(line,@"roots-quest-v1 active pages=(\d+)/(\d+) event=(\d+)");
+            if(!m.Success||!int.TryParse(m.Groups[1].Value,out int s)||!int.TryParse(m.Groups[2].Value,out int e)||
+                !long.TryParse(m.Groups[3].Value,out long n)||s<1||e<=s||n<1)return;
+            lock(gate)if(n>events){events=n;selected=s;eligible=e;}
+        }
+        internal PoeticMetrics Add(PoeticMetrics m)
+        {lock(gate)return m with{QuestEvents=events,QuestSelectedPages=selected,QuestEligiblePages=eligible};}
+    }
+    readonly QuestLog quest;
+    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
+    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
     internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct)
     {
@@ -106,14 +124,20 @@ internal sealed class PoeticBackend : IAsyncDisposable
             "--cache-ram","0","--ctx-checkpoints","1","--spec-type","none","--reasoning","off",
             "--sleep-idle-seconds","-1","--slots","--slot-save-path",dir+Path.DirectorySeparatorChar,
             "--alias",alias,"--api-key",secret,"--jinja","--no-webui"})start.ArgumentList.Add(arg);
+        start.Environment.Remove("ROOTS_QUEST_PAGES");
+        if(p.Settings.QuestPages>0){
+            start.Environment["ROOTS_QUEST_PAGES"]=p.Settings.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add("off");
+        }
+        var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
         try{
-            owned=ManagedModelProcess.Start(start,name:"Poetic Lotus");
+            owned=ManagedModelProcess.Start(start,quest.Observe,name:"Poetic Lotus");
             client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){
                 BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
                 MaxResponseContentBufferSize=512*1024};
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
-            var instance=new PoeticBackend(client,owned,alias,dir);
+            var instance=new PoeticBackend(client,owned,alias,dir,quest);
             await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
             return instance;
         }catch{
@@ -176,7 +200,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             text.Length>12000||predict==0&&(text.Length!=0||metrics.GeneratedTokens!=0)||
             predict>0&&string.IsNullOrWhiteSpace(text))
             throw new InvalidDataException("Native completion metrics or result bounds.");
-        return(text.Trim(),metrics);
+        return(text.Trim(),quest.Add(metrics));
     }
     // A real inference pass, separate from the writing prompt. Model scores
     // are a context-compiler signal, not native attention weights.
