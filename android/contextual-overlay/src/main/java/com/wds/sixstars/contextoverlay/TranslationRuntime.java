@@ -2,7 +2,7 @@ package com.wds.sixstars.contextoverlay;
 
 import android.content.Context;
 
-/** Injectable transport. The default implementation calls the existing desktop LAN mobile bridge. */
+/** Translation capability facade. FastestComputeRouter resolves the paired Axon or executes the on-device provider. */
 public final class TranslationRuntime {
     private static volatile TranslationProvider.Factory factory = FastestComputeRouter::get;
     private TranslationRuntime() { }
@@ -20,7 +20,6 @@ public final class TranslationRuntime {
     public static void startCompute(Context context){FastestComputeRouter.get(context).startBackground();}
     public static void stopCompute(Context context){FastestComputeRouter.get(context).stopBackground();}
     public static void disconnect() {
-        PersistentMobileTranslationSocket.instance().disconnect();
         FastestComputeRouter.invalidate();
     }
 

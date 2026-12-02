@@ -1,10 +1,12 @@
 # Only the explicitly requested LAN bridge is opened. Never elevate the host.
 [CmdletBinding()]
-param([switch]$Apply, [ValidateSet(8221, 8223, 8233)][int]$Port = 8223)
+param([switch]$Apply, [ValidateSet(8221, 8223, 8225, 8226, 8233, 5353)][int]$Port = 8223, [ValidateSet('TCP','UDP')][string]$Protocol = 'TCP')
 
 $ErrorActionPreference = 'Stop'
-$ruleName = "Wds.Roots.DesktopLan.Tcp$Port"
-$displayName = "Roots Desktop LAN (TCP $Port)"
+$protocolLabel = if ($Protocol -eq 'TCP') { 'Tcp' } else { 'Udp' }
+$protocolNumber = if ($Protocol -eq 'TCP') { '6' } else { '17' }
+$ruleName = "Wds.Roots.DesktopLan.$protocolLabel$Port"
+$displayName = "Roots Desktop LAN ($Protocol $Port)"
 
 function Test-RootsRule {
     param([string]$PolicyStore = 'ActiveStore')
@@ -20,7 +22,7 @@ function Test-RootsRule {
         [string]$rule.Action -eq 'Allow' -and
         [string]$rule.Profile -eq 'Private' -and
         [string]$rule.EdgeTraversalPolicy -eq 'Block' -and
-        [string]$portFilter.Protocol -in @('TCP', '6') -and
+        [string]$portFilter.Protocol -in @($Protocol, $protocolNumber) -and
         @($portFilter.LocalPort).Count -eq 1 -and
         [string]$portFilter.LocalPort -eq [string]$Port -and
         @($address.RemoteAddress).Count -eq 1 -and
@@ -43,7 +45,7 @@ try {
             if ($existing) {
                 Remove-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName
             }
-            New-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -DisplayName $displayName -Description 'Roots desktop TLS bridge. Private profile and local subnet only.' -Enabled True -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private -RemoteAddress LocalSubnet -EdgeTraversalPolicy Block | Out-Null
+            New-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -DisplayName $displayName -Description 'Roots desktop TLS bridge. Private profile and local subnet only.' -Enabled True -Direction Inbound -Action Allow -Protocol $Protocol -LocalPort $Port -Profile Private -RemoteAddress LocalSubnet -EdgeTraversalPolicy Block | Out-Null
             if (-not (Test-RootsRule)) {
                 throw 'The rule was created but is not effective in ActiveStore. Check Windows Firewall or managed policy.'
             }
@@ -52,11 +54,11 @@ try {
     }
 
     if (Test-RootsRule) {
-        Write-Host "Roots LAN firewall rule is already configured (private local subnet, TCP $Port)."
+        Write-Host "Roots LAN firewall rule is already configured (private local subnet, $Protocol $Port)."
     } else {
         Write-Host ''
-        Write-Host "Roots LAN mode accepts TLS connections from your phone on TCP $Port."
-        Write-Host "Allow inbound TCP $Port from the local subnet on Private networks only?"
+        Write-Host "Roots LAN mode accepts Roots LAN connections on $Protocol $Port."
+        Write-Host "Allow inbound $Protocol $Port from the local subnet on Private networks only?"
         Write-Host 'Windows may prompt for administrator approval. No public-network rule will be added.'
         $answer = Read-Host 'Add Windows Firewall rule [y/N]'
         if ($answer -notmatch '^(y|yes)$') {
@@ -66,12 +68,12 @@ try {
         $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
         if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             # Run in a child process so that the apply branch can return an exit code.
-            $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Apply', '-Port', [string]$Port) -Wait -PassThru
+            $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Apply', '-Port', [string]$Port, '-Protocol', $Protocol) -Wait -PassThru
         } else {
-            $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Apply', '-Port', [string]$Port) -Verb RunAs -Wait -PassThru
+            $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Apply', '-Port', [string]$Port, '-Protocol', $Protocol) -Verb RunAs -Wait -PassThru
         }
         if ($child.ExitCode -ne 0) { throw 'Firewall rule installation failed.' }
-        Write-Host "Roots LAN firewall rule installed (private local subnet, TCP $Port)."
+        Write-Host "Roots LAN firewall rule installed (private local subnet, $Protocol $Port)."
     }
 
     # Report the profile without changing it. Public Wi-Fi remains blocked.

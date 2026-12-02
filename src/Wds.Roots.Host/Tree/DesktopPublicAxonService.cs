@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -33,6 +34,8 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
     readonly CancellationTokenSource _lifetime=new();
     readonly SemaphoreSlim _wake=new(0,1);
     readonly Task _worker;
+    long _networkEpoch;
+    bool _addressWatch,_availabilityWatch;
     TaskCompletionSource<MeshReceiveResult>? _manual;
     string _status="Discovering public Axons";
     bool _receiving;
@@ -78,23 +81,26 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                 if(new FileInfo(path).Length>256*1024)continue;
                 var receipt=JsonSerializer.Deserialize<Receipt>(File.ReadAllText(path),Receipt.Options)??throw new InvalidDataException();
                 if(!ValidReceipt(receipt))continue;
-                var item=DesktopPublicItem.Parse(receipt.Item);
+                var item=receipt.Parsed;
                 if(Path.GetFileNameWithoutExtension(path)!=item.Id)continue;
                 _receipts[item.Id]=receipt;
             }catch(Exception){/* malformed receipt does not prevent other peers */}
         }
         LoadArchiveReceipts();
+        LoadBinaryFootprints();
         Console.WriteLine("ROOTS PUBLIC AXONS: "+_id[..12]+" · automatic BLE and local IP discovery; receive public knowledge into Tree.");
+        StartNetworkWatch();
         _worker=Task.Run(()=>RunAsync(_lifetime.Token));
     }
     ECDsa Key(){var key=ECDsa.Create();key.ImportPkcs8PrivateKey(_privateKey,out _);return key;}
-    static void Atomic(string path,string text)
+    static void Atomic(string path,string text)=>Atomic(path,Encoding.UTF8.GetBytes(text));
+    static void Atomic(string path,byte[] bytes)
     {
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try
         {
             using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-            {byte[] bytes=Encoding.UTF8.GetBytes(text);stream.Write(bytes);stream.Flush(true);}
+            {stream.Write(bytes);stream.Flush(true);}
             if(!OperatingSystem.IsWindows())File.SetUnixFileMode(temp,UnixFileMode.UserRead|UnixFileMode.UserWrite);
             File.Move(temp,path,true);
         }
@@ -125,6 +131,19 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
     public bool Receiving{get{lock(_gate)return _receiving;}}
     void Note(string status){lock(_gate)_status=status;}
     void Wake(){try{_wake.Release();}catch(SemaphoreFullException){}catch(ObjectDisposedException){}}
+    void StartNetworkWatch()
+    {
+        try{NetworkChange.NetworkAddressChanged+=NetworkAddressChanged;_addressWatch=true;}catch(PlatformNotSupportedException){}catch(NetworkInformationException){}
+        try{NetworkChange.NetworkAvailabilityChanged+=NetworkAvailabilityChanged;_availabilityWatch=true;}catch(PlatformNotSupportedException){}catch(NetworkInformationException){}
+    }
+    void NetworkAddressChanged(object? sender,EventArgs e)=>NetworkChanged();
+    void NetworkAvailabilityChanged(object? sender,NetworkAvailabilityEventArgs e)=>NetworkChanged();
+    void NetworkChanged(){Interlocked.Increment(ref _networkEpoch);Wake();}
+    void StopNetworkWatch()
+    {
+        if(_addressWatch)NetworkChange.NetworkAddressChanged-=NetworkAddressChanged;
+        if(_availabilityWatch)NetworkChange.NetworkAvailabilityChanged-=NetworkAvailabilityChanged;
+    }
     public async Task<MeshReceiveResult> RequestAsync(CancellationToken ct)
     {
         Task<MeshReceiveResult> wait;
@@ -134,30 +153,16 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         catch(TimeoutException){return new(0,0,1,0);}
     }
     void Finish(MeshReceiveResult result){lock(_gate){_manual?.TrySetResult(result);_manual=null;}}
-    ulong Retain(DesktopPublicItem item,string peer)
-    {
-        if(!_receipts.TryGetValue(item.Id,out var receipt))
-        {
-            if(_receipts.Count>=MaxReceipts)throw new IOException("External receipt storage limit reached.");
-            receipt=new(item.Envelope,peer,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),false);
-            Atomic(Path.Combine(_receiptDirectory,item.Id+".json"),JsonSerializer.Serialize(receipt));
-            _receipts[item.Id]=receipt;
-        }
-        if(receipt.Promoted)return 0;
-        ulong inserted=_tree.ImportExternal(item,receipt.Peer,receipt.At);
-        receipt=receipt with{Promoted=true};
-        Atomic(Path.Combine(_receiptDirectory,item.Id+".json"),JsonSerializer.Serialize(receipt));_receipts[item.Id]=receipt;
-        return inserted;
-    }
+    ulong Retain(DesktopPublicItem item,string peer)=>RetainArchive([item],peer);
     async Task RunAsync(CancellationToken ct)
     {
         // Recover prior interrupted writes, never replay already promoted receipts.
         foreach(var batch in _receipts.Values.Where(r=>!r.Promoted).ToArray().Chunk(4096))
         {
             if(ct.IsCancellationRequested)return;
-            try{RetainArchive(batch.Select(r=>DesktopPublicItem.Parse(r.Item)).ToArray(),_id);}catch(Exception){}
+            try{RetainArchive(batch.Select(r=>r.Parsed).ToArray(),_id);}catch(Exception){}
         }
-        bool pending=false;long lastBle=0;
+        bool pending=false;long lastBle=0,routeEpoch=Volatile.Read(ref _networkEpoch);
         while(!ct.IsCancellationRequested)
         {
             int peers=0,missing=0,failed=0;ulong inserted=0;
@@ -165,6 +170,13 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
             {
                 lock(_gate)_receiving=true;
                 Note("Searching local network for Roots Axons");
+                long observedEpoch=Volatile.Read(ref _networkEpoch);
+                if(routeEpoch!=observedEpoch)
+                {
+                    // Coalesce interface churn; discard all old locator hints.
+                    await Task.Delay(250,ct);
+                    routeEpoch=Volatile.Read(ref _networkEpoch);_routes.Clear();lastBle=0;
+                }
                 // Discover IP peers each sweep. BLE discovery is bounded and
                 // complements broadcast, rather than delaying every continuation.
                 long now=Environment.TickCount64;
@@ -172,12 +184,15 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                     DesktopAxonDiscovery.BleAsync(_root,ct):Task.FromResult(new List<PublicAxonRoute>());
                 if(lastBle==0||now-lastBle>=45000)lastBle=now;
                 var lan=await DesktopAxonDiscovery.LanAsync(ct);
+                var nearby=await ble;
+                if(routeEpoch!=Volatile.Read(ref _networkEpoch)){pending=true;continue;}
                 foreach(var r in lan)if(r.Id!=_id)_routes[r.Id]=(r,Environment.TickCount64);
-                foreach(var r in await ble)if(r.Id!=_id)_routes[r.Id]=(r,Environment.TickCount64);
+                foreach(var r in nearby)if(r.Id!=_id)_routes[r.Id]=(r,Environment.TickCount64);
                 now=Environment.TickCount64;
                 foreach(var id in _routes.Where(x=>now-x.Value.Seen>120000).Select(x=>x.Key).ToArray())_routes.Remove(id);
                 foreach(var hint in _routes.Values.OrderBy(x=>x.Route.Id,StringComparer.Ordinal).Take(64).ToArray())
                 {
+                    if(routeEpoch!=Volatile.Read(ref _networkEpoch)){pending=true;break;}
                     if(Blocked(hint.Route.Id))continue;
                     ct.ThrowIfCancellationRequested();
                     try
@@ -192,7 +207,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                 }
                 int unavailable;lock(_gate)unavailable=Math.Max(0,_peers.Values.Count(p=>!p.Blocked)-peers-failed);
                 failed+=unavailable;
-                pending=missing>0;
+                pending=missing>0||routeEpoch!=Volatile.Read(ref _networkEpoch);
                 Note(peers+" public Axon(s) reached · "+inserted+" fragments added"+(pending?" · inventory remaining":"")+
                     (failed>0?" · "+failed+" unavailable":""));
             }
@@ -241,7 +256,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,true,route.Id,ct);
         string peer=channel.PeerId;Require(peer,ct);
         bool firstBinding=!Contains(peer);
-        var bind=Message("bind");bind["root_graph"]=true;bind["bulk_receive_v1"]=true;bind["knowledge_archives_v1"]=true;bind["archive_channel_v2"]=true;bind["lan_tls_v1"]=false;
+        var bind=Message("bind");bind["root_graph"]=true;bind["bulk_receive_v1"]=true;bind["knowledge_archives_v1"]=true;bind["archive_channel_v2"]=true;bind["lan_tls_v1"]=false;bind["binary_footprint_v1"]=true;bind["binary_directory_v1"]=true;
         await channel.SendAsync(bind,ct);var response=await channel.ReadAsync(ct);Expect(response,"bound");
         if(!B(response,"root_graph")||!B(response,"bulk_receive_v1"))throw new IOException("Phone needs current public Axon protocol.");
         lock(_gate)
@@ -250,6 +265,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
             if(existing.Blocked)throw new IOException("Public Axon blocked.");
             Save(existing with{Host=route.Address.ToString(),Via=route.Via,Status="Receiving",LastSeen=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()});
         }
+        if(B(response,"binary_footprint_v1"))await ExchangeBinaryFootprintsAsync(channel,key,ct,B(response,"binary_directory_v1"));
         if(firstBinding)Console.WriteLine("ROOTS PUBLIC AXON: bound "+peer[..12]+" via "+route.Via+" · "+route.Address);
         if(B(response,"knowledge_archives_v1")&&B(response,"archive_channel_v2"))
             return await ExchangeArchivesAsync(channel,peer,ct);
@@ -289,7 +305,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
                     Update(peer,p=>p with{Received=p.Received+1,Root=remoteRoot,After=id,Status="Receiving"});
                     var ack=Message("ack");ack["id"]=id;await channel.SendAsync(ack,ct);
                 }
-                else if(!receipt.Promoted)inserted+=Retain(DesktopPublicItem.Parse(receipt.Item),peer);
+                else if(!receipt.Promoted)inserted+=Retain(receipt.Parsed,peer);
                 after=id;processed++;examined++;
             }
             if(processed==page.Count&&!more){after="";complete=true;}
@@ -329,7 +345,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        _lifetime.Cancel();Wake();try{await _worker;}catch{}
+        StopNetworkWatch();_lifetime.Cancel();Wake();try{await _worker;}catch{}
         CryptographicOperations.ZeroMemory(_privateKey);_wake.Dispose();_lifetime.Dispose();
     }
 }

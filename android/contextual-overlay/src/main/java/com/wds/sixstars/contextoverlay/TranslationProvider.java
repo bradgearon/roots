@@ -3,9 +3,9 @@ package com.wds.sixstars.contextoverlay;
 import android.content.Context;
 
 /**
- * Portable transport boundary. The default implementation calls the existing
- * desktop mobile bridge over authenticated HTTP on trusted Wi-Fi. A future
- * standalone app can replace it without changing overlays or X scanning.
+ * Portable translation capability boundary. The default selects the paired
+ * compute Axon over authenticated LAN/Whirlwind, or an in-process local Axon.
+ * Providers can be replaced without changing overlays or X scanning.
  * Implementations respond asynchronously and call back exactly once.
  */
 public interface TranslationProvider {

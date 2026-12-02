@@ -1,0 +1,123 @@
+{
+  "status": "experimental; qualification before stable release",
+  "envelope": {
+    "magic": "RBIN",
+    "version": 1,
+    "byteOrder": "little",
+    "headerBytes": 20,
+    "maxFrameBytes": 16777216,
+    "fields": [
+      [
+        "magic",
+        0,
+        "bytes[4]"
+      ],
+      [
+        "envelopeVersion",
+        4,
+        "u16"
+      ],
+      [
+        "recordType",
+        6,
+        "u16"
+      ],
+      [
+        "schemaVersion",
+        8,
+        "u16"
+      ],
+      [
+        "flags",
+        10,
+        "u16"
+      ],
+      [
+        "bodyLength",
+        12,
+        "u32"
+      ],
+      [
+        "coreLength",
+        16,
+        "u32"
+      ]
+    ],
+    "flags": {
+      "0": "unsigned",
+      "1": "P-256 SHA-256 P1363 signature trailer 64 bytes"
+    },
+    "extension": {
+      "headerBytes": 8,
+      "fields": [
+        "tag:u16",
+        "flags:u16",
+        "length:u32"
+      ],
+      "rules": "ascending unique nonzero tags; flags=0 optional; unknown critical/flags rejected"
+    }
+  },
+  "identitySchemes": {
+    "1": "TLS certificate SHA256 (32 raw bytes)",
+    "2": "REP SPKI SHA256 (32 raw bytes)",
+    "3": "libp2p binary PeerId (1..128 bytes)",
+    "4": "opaque DID UTF-8 (5..512 bytes)",
+    "5": "Iroh public key (32 raw bytes)"
+  },
+  "recordTypes": {
+    "257": "Mesh dictionary snapshot",
+    "258": "Mesh peer set",
+    "259": "Public directory descriptor (libp2p identity)",
+    "260": "Signed public directory descriptor envelope",
+    "261": "Signed dictionary-pinned Mesh Axon/presence/movement delta",
+    "262": "Signed public REP Axon footprint (bounded direct-owner peer sample)",
+    "263": "Signed direct private TLS Mesh presence/movement generation",
+    "264": "Bounded public directory batch of exact relay-authorized signed REP cards",
+    "265": "Paired translation Whirlwind route descriptor",
+    "266": "Compute certificate signed translation route envelope",
+    "513": "Astro private status",
+    "514": "Signed private Astro conditional compute offer",
+    "515": "Local Astroengram peer/profile route statistics",
+    "769": "Knowledge inventory page",
+    "770": "Knowledge manifest (64 partitions)",
+    "771": "Knowledge archive",
+    "772": "Knowledge transfer checkpoints",
+    "773": "Private local durable knowledge receipt row",
+    "1025": "Lotus request",
+    "1026": "Lotus chunk",
+    "1027": "Astro signed lease for Lotus work",
+    "1028": "Lotus signed accepted contribution receipt",
+    "1029": "Lotus translation input",
+    "1030": "Lotus translation output",
+    "1031": "Lotus receipt acknowledgment (exact receipt SHA256)",
+    "1032": "Local durable bilateral signed lease and contribution receipt record",
+    "1033": "Signed scoped live Lotus announcement and coalesced demand",
+    "1034": "Multiplexed Lotus work lane envelope",
+    "1281": "Surface text observation retention record",
+    "1282": "Native Surface observation",
+    "1283": "Native Surface scene begin",
+    "1284": "Native Surface scene item",
+    "1285": "Native Surface scene end",
+    "1286": "Native Experience capture epoch",
+    "1287": "Native Surface content-result batch",
+    "1288": "Private retained native observation"
+  },
+  "reservedRanges": {
+    "0x0100-0x01ff": "Mesh identities, relationships, peer presence, movement and Axons",
+    "0x0200-0x02ff": "Astro capabilities, performance, resource leases",
+    "0x0300-0x03ff": "knowledge descriptors, inventories, manifests, archives and transfer state",
+    "0x0400-0x04ff": "Lotus manifests, participation, requests, chunks, receipts",
+    "0x0500-0x05ff": "capture, observation and payload references"
+  },
+  "capabilities": {
+    "1": "language.translate"
+  },
+  "extensions": {
+    "0x0401": {
+      "1": "Translation dispatch chunk u32 and attempt fence u64; required in lotus.translate.v1 profile"
+    },
+    "0x0106": {
+      "1": "Owner signed public relay consent, one byte 1; absent is direct-only"
+    }
+  }
+}

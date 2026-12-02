@@ -25,13 +25,22 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
     private CancellationTokenRegistration _stopRegistration;
     private readonly PLaMoLocalTranslationService _translator;
     private WebApplication? _app;
+    private BrowserLanGateway? _browser;
+    private BrowserMdns? _mobileMdns;
+    private Wds.Roots.Host.Runtime.TranslationWhirlwind? _whirlwind;
+    private SurfaceVoiceForge? _voiceForge;
+    private readonly SurfaceVoiceNeural _voiceNeural=new();
+    private readonly AstroProfile _astroProfile;
+    private AstroLocalMonitor? _astro;
+    private IntelligenceBackend? _intelligence;
     private System.Security.Cryptography.X509Certificates.X509Certificate2? _identity;
 
-    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null)
+    public LocalTranslationGateway(int port, string llamaChatEndpoint, bool lan = false, DesktopRootsHost? roots = null, AstroProfile? astroProfile = null)
     {
         _port = port;
         _lan = lan;
         _roots = roots;
+        _astroProfile=astroProfile??new("plamo-3-translate",null,"unknown","unknown",null,null,false);
         _translator = new PLaMoLocalTranslationService(llamaChatEndpoint);
     }
 
@@ -62,9 +71,15 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         {
             // LAN port accepts only the existing authenticated mobile socket and health.
             if (context.Connection.LocalPort == _port &&
+                context.Request.Path != AxonCapabilityRuntime.SocketPath &&
                 context.Request.Path != "/api/translation/v1/socket" &&
                 context.Request.Path != "/api/translation/v1/health")
             { context.Response.StatusCode = 404; return; }
+            if(_lan&&context.Connection.LocalPort==_port){
+                var remote=context.Connection.RemoteIpAddress;var local=context.Connection.LocalIpAddress;
+                if(remote==null||local==null||!System.Net.IPAddress.IsLoopback(BrowserLanProtocol.Normalize(remote))&&!BrowserLanProtocol.OnLink(remote,local))
+                {context.Response.StatusCode=403;return;}
+            }
             // Link all HTTP operations to host shutdown, not merely the
             // client's willingness to disconnect.
             using var request = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _stopping.Token);
@@ -78,16 +93,88 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(20)
         });
 
-        var surfaceSockets=new SurfaceSockets();
-        app.MapGet("/api/surface/v1/text", (HttpContext context) =>
-            surfaceSockets.TextAsync(context,secret,_translator,FastTextLanguageDetectionService.Shared));
-        app.MapGet("/api/surface/v2/text", (HttpContext context) =>
-            surfaceSockets.TextParallelAsync(context,secret,_translator));
-        app.MapGet("/api/surface/v1/audio", (HttpContext context) =>
-            surfaceSockets.AudioAsync(context,secret));
+        // Persistent local Lotus; keep the current v2 wire and PLaMo provider.
+        _astro=new AstroLocalMonitor(_astroProfile,Path.Combine(Path.GetDirectoryName(TokenPath())!,"Astro"));
+        // Keep at least four concurrent operations for the existing renderer;
+        // an independently reported backend slot count bounds the budget
+        // when it is >=4. Unknown or smaller slot counts are not GPU leases.
+        int operationBudget=Math.Clamp(_astroProfile.BackendSlots??16,4,16);
+        var translationLotus = new Wds.Roots.Api.Lotus.LocalTranslationLotus(_translator,operationBudget,_astro.Index);
+        var standard=translationLotus.Standard;
+        var computeRuntime=new AstroComputeRuntime(translationLotus,_astro,_stopping.Token);
+        _roots?.AttachAstro(_astro,computeRuntime);
+        IResult LotusStatus(HttpContext context)
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (context.Connection.LocalPort != _port + 1 ||
+                !System.Net.IPAddress.IsLoopback(context.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) ||
+                !IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
+                return Results.Unauthorized();
+            return Results.Json(new { ok = true, lotus = translationLotus.Status(), astro = new { profile=_astro.Profile, hardware=_astro.Hardware,
+                performance=_astro.Index.Snapshot, retained=_astro.HistoryEnabled, operationCapacity=translationLotus.Capacity }, remoteEnabled = computeRuntime.Capacity().Policy.Enabled });
+        }
+        app.MapGet("/api/lotus/v1/local",LotusStatus);
+        // Same loopback/token guard. The authenticated browser bridge can
+        // route this alias alongside existing Tree commands.
+        app.MapGet("/api/tree/v1/lotus/local",LotusStatus);
+        var liveTranslation=_roots?.LiveTranslation(computeRuntime)??translationLotus;
+        var browserTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Browser)??standard;
+        var androidTranslation=_roots?.LiveTranslation(computeRuntime,TranslationFrontend.Android)??standard;
+        // The optional Qwen provider is separately loaded, not separately paired.
+        _intelligence=new IntelligenceBackend();
+        var capabilities=new AxonCapabilityRuntime(browserTranslation,androidTranslation,liveTranslation,
+            FastTextLanguageDetectionService.Shared,_intelligence,ctx=>_whirlwind?.IsPaired(ctx)==true,
+            _identity==null?null:BrowserLanProtocol.Pin(_identity),translationLotus);
+        SurfaceRoutes.Map(app,secret,capabilities.Translation(TranslationFrontend.Live),capabilities.Translation(TranslationFrontend.Live),capabilities.Detector);
 
-        app.MapGet("/api/translation/v1/socket", (HttpContext context) =>
-            LocalTranslationSocket.RunAsync(context, _translator, secret, FastTextLanguageDetectionService.Shared, _lan && context.Request.IsHttps, _stopping.Token));
+        _voiceForge = SurfaceVoiceForge.TryCreate(secret);
+        // Local authenticated provider lane. Browser pages and LAN peers cannot observe voices.
+        bool AuthorizeVoice(HttpContext ctx) =>
+            ctx.Connection.LocalPort == _port + 1 &&
+            System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None) &&
+            !ctx.Request.Headers.ContainsKey("Origin") &&
+            IsAuthorized(ctx.Request.Headers["X-SixStars-Token"].ToString(), secret);
+
+        app.MapGet("/api/surface/v1/neural", async (HttpContext ctx) =>
+        {
+            if(!AuthorizeVoice(ctx)||!ctx.WebSockets.IsWebSocketRequest){ctx.Response.StatusCode=403;return;}
+            await _voiceNeural.RunAsync(ctx);
+        });
+
+        app.MapPost("/api/surface/v1/voice/observe", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            // Only this explicitly authorized route allows a bounded PCM sample.
+            var size = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (size == null || size.IsReadOnly) return Results.StatusCode(503);
+            size.MaxRequestBodySize = 700_000;
+            try
+            {
+                var request = await ctx.Request.ReadFromJsonAsync<SurfaceVoiceForge.Observation>(
+                    cancellationToken: ctx.RequestAborted);
+                if (request == null) return Results.BadRequest();
+                var status = _voiceForge.Submit(request);
+                return status == null ? Results.StatusCode(429) : Results.Json(status, statusCode: 202);
+            }
+            catch (JsonException) { return Results.BadRequest(); }
+            catch (ArgumentException) { return Results.BadRequest(); }
+            catch (BadHttpRequestException e) { return Results.StatusCode(e.StatusCode); }
+        });
+
+        app.MapGet("/api/surface/v1/voice/{key}", (HttpContext ctx, string key) =>
+        {
+            if (!AuthorizeVoice(ctx)) return Results.StatusCode(403);
+            if (_voiceForge == null) return Results.StatusCode(503);
+            try
+            {
+                var status = _voiceForge.Get(key);
+                return status == null ? Results.NotFound() : Results.Json(status);
+            }
+            catch (ArgumentException) { return Results.BadRequest(); }
+        });
+
+        LocalTranslationSocket.Map(app,browserTranslation,androidTranslation,secret,capabilities.Detector,_lan,_stopping.Token,ctx=>_whirlwind?.Binding(ctx),capabilities);
 
 
         app.MapPost("/api/forge/v1/invoke", async (HttpContext context) =>
@@ -96,7 +183,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             try {
                 var request = await context.Request.ReadFromJsonAsync<ForgeServiceRequest>(cancellationToken: context.RequestAborted);
                 if (request == null) return Results.BadRequest(new { error = "request_required" });
-                return Results.Json(await new TranslationForge(_translator, FastTextLanguageDetectionService.Shared).InvokeAsync(request, context.RequestAborted));
+                return Results.Json(await new TranslationForge(capabilities.Translation(TranslationFrontend.Browser), capabilities.Detector).InvokeAsync(request, context.RequestAborted));
             } catch (ArgumentException) { return Results.BadRequest(new { error = "invalid_forge_request" }); }
               catch (JsonException) { return Results.BadRequest(new { error = "invalid_json" }); }
               catch (OperationCanceledException) { return Results.StatusCode(499); }
@@ -109,66 +196,51 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
             backend = "dedicated PLaMo llama.cpp server on 8081", authentication = "required-for-inference"
         }));
 
-        app.MapPost("/api/translation/v1/detect", async (HttpContext context) =>
+        // Local compatibility callers are adapters to the same Axon
+        // capability dispatcher; active clients use the socket, not HTTP.
+        async Task<IResult> Compatibility(HttpContext context,string operation)
         {
-            if (!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
+            if(!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(),secret))
                 return Results.Unauthorized();
-            try
-            {
-                var request = await context.Request.ReadFromJsonAsync<TranslationRequest>(cancellationToken: context.RequestAborted);
-                if (request == null) return Results.BadRequest(new { error = "request_required" });
-                return Results.Json(await FastTextLanguageDetectionService.Shared.DetectAsync(request.Text, context.RequestAborted));
+            try{
+                var request=await context.Request.ReadFromJsonAsync<JsonElement>(cancellationToken:context.RequestAborted);
+                if(request.ValueKind!=JsonValueKind.Object)return Results.BadRequest(new{error="invalid_request"});
+                return Results.Json(await capabilities.InvokeAsync(operation,request,TranslationFrontend.Browser,()=>false,context.RequestAborted));
             }
-            catch (JsonException) { return Results.BadRequest(new { error = "invalid_json" }); }
-            catch (ArgumentException) { return Results.BadRequest(new { error = "invalid_request" }); }
-            catch (OperationCanceledException) { return Results.StatusCode(499); }
-            catch (Exception) { return Results.Json(new { error = "detection_unavailable" }, statusCode: 503); }
-        });
-
-        app.MapPost("/api/translation/v1/translate", async (HttpContext context) =>
-        {
-            // No CORS or ambient credentials: a Chrome extension worker supplies a local
-            // random token. The content script and the visited website never see it.
-            if (!IsAuthorized(context.Request.Headers["X-SixStars-Token"].ToString(), secret))
-                return Results.Unauthorized();
-
-            TranslationRequest? request;
-            try
-            {
-                request = await context.Request.ReadFromJsonAsync<TranslationRequest>(
-                    cancellationToken: context.RequestAborted);
-            }
-            catch (JsonException)
-            {
-                return Results.BadRequest(new { error = "invalid_json" });
-            }
-            if (request == null) return Results.BadRequest(new { error = "request_required" });
-
-            try
-            {
-                var result = await _translator.TranslateAsync(request, context.RequestAborted);
-                return Results.Json(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-            }
-            catch (ArgumentException ex)
-            {
-                return Results.BadRequest(new { error = "invalid_translation_request", message = ex.Message });
-            }
-            catch (OperationCanceledException)
-            {
-                return Results.StatusCode(499);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine("Translation failed: " + ex.GetType().Name);
-                return Results.Json(new { error = "translation_unavailable" }, statusCode: 503);
-            }
-        });
+            catch(Exception e) when(e is ArgumentException or JsonException){return Results.BadRequest(new{error="invalid_request"});}
+            catch(OperationCanceledException){return Results.StatusCode(499);}
+            catch(Exception){return Results.Json(new{error="capability_unavailable"},statusCode:503);}
+        }
+        app.MapPost("/api/translation/v1/detect",(HttpContext ctx)=>Compatibility(ctx,AxonCapabilityRuntime.Detect));
+        app.MapPost("/api/translation/v1/translate",(HttpContext ctx)=>Compatibility(ctx,AxonCapabilityRuntime.Translate));
 
         DesktopRootsHost.Map(app, secret, _port + 1, _roots);
         await app.StartAsync(cancellationToken);
-        Console.WriteLine("LOCAL TRANSLATION WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/translation/v1/socket");
+        if (_lan)
+        {
+            _browser = new BrowserLanGateway(secret, _identity!, _port + 1, _roots != null);
+            try { await _browser.StartAsync(cancellationToken); }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("Roots browser LAN unavailable: " + e.GetType().Name);
+                await _browser.DisposeAsync(); _browser = null;
+            }
+        }
+        if(_lan&&_browser==null){
+            try{_mobileMdns=new BrowserMdns(BrowserLanProtocol.HostName(secret));}
+            catch(System.Net.Sockets.SocketException){Console.Error.WriteLine("Roots LAN discovery unavailable.");}
+        }
+        if(_lan&&_port==8223)
+        {
+            try{_whirlwind=Wds.Roots.Host.Runtime.TranslationWhirlwind.Start(Directory.GetCurrentDirectory(),
+                Path.GetDirectoryName(TokenPath())!,secret,_identity!,_stopping.Token);}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {Console.Error.WriteLine("Whirlwind translation setup unavailable: "+e.GetType().Name);}
+        }
+        if(_voiceForge!=null)_voiceNeural.WarmIfProvisioned();
+        Console.WriteLine("LOCAL AXON WebSocket ws://127.0.0.1:" + (_port + 1) + AxonCapabilityRuntime.SocketPath);
         Console.WriteLine("LOCAL SURFACE parallel translation WebSocket ws://127.0.0.1:" + (_port + 1) + "/api/surface/v2/text");
-        Console.WriteLine("LOCAL TRANSLATION HTTP fallback http://127.0.0.1:" + (_port + 1) + "/api/translation/v1/translate");
+        Console.WriteLine("Legacy translation HTTP URLs are local Axon compatibility adapters only.");
         Console.WriteLine("LOCAL TRANSLATION token file: " + TokenPath());
         if (_lan)
         {
@@ -184,7 +256,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
                     Console.WriteLine("  https://" + ip.Address + ":" + _port + " (" + nic.Name + ")");
                 }
             }
-            Console.WriteLine("PAIRED COMPUTE TLS WebSocket path: /api/translation/v1/socket");
+            Console.WriteLine("PAIRED AXON TLS WebSocket path: "+AxonCapabilityRuntime.SocketPath);
         }
         Console.WriteLine("PAIRED COMPUTE log: " + Wds.Roots.Host.Runtime.RootsDailyLog.CurrentPath);
     }
@@ -226,6 +298,9 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         _stopRegistration.Dispose();
         try
         {
+            if(_whirlwind!=null){await _whirlwind.DisposeAsync();_whirlwind=null;}
+            if (_browser != null) { await _browser.DisposeAsync(); _browser = null; }
+            if(_mobileMdns!=null){await _mobileMdns.DisposeAsync();_mobileMdns=null;}
             if (_app != null)
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -236,8 +311,12 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         }
         finally
         {
+            if (_voiceForge != null) await _voiceForge.DisposeAsync();
+            await _voiceNeural.DisposeAsync();
+            if(_astro!=null)await _astro.DisposeAsync();
             _identity?.Dispose();
             _translator.Dispose();
+            _intelligence?.Dispose();
             _stopping.Dispose();
         }
     }

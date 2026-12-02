@@ -13,6 +13,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly SurfaceCommandWriter native;
     private readonly string target;
     private readonly SurfaceTranslationSocket socket;
+    private readonly ILanguageDetectionService detector;
     private readonly Task classifier,delivery;
     private readonly Task[] workers;
     private record Classification(bool Original,string? Source,double Priority);
@@ -30,12 +31,13 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
     private readonly Dictionary<string,(byte Kind,string Text)> cache=new(StringComparer.Ordinal);
     private readonly Queue<string> cacheOrder=new();
 
-    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct)
+    public SurfaceTextClient(SurfaceCommandWriter native,string target,string tokenPath,CancellationToken ct,Uri? endpoint=null,ILanguageDetectionService? detector=null)
     {
         if(!SurfaceWire.LanguageValid(target))throw new ArgumentException("Invalid target language.");
         this.native=native;this.target=target;
         stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        socket=new SurfaceTranslationSocket(tokenPath,stop.Token);
+        socket=new SurfaceTranslationSocket(tokenPath,stop.Token,endpoint);
+        this.detector=detector??FastTextLanguageDetectionService.Shared;
         classifier=Task.Run(ClassifyAsync);delivery=Task.Run(DeliveryAsync);
         workers=Enumerable.Range(0,ParallelTranslations).Select(_=>Task.Run(TranslateAsync)).ToArray();
     }
@@ -54,7 +56,38 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
             }
             return true;
         }
-        if(line=="@end"){
+        if(line=="@end"){CommitScene();return true;}
+        if(incoming==null||line.Length>18000||incoming.Count>=256)throw new InvalidDataException("Invalid scene item.");
+        var p=line.Split('\t');
+        if(p.Length!=10||p[0]!="@item")throw new InvalidDataException("Unknown scene item.");
+        static int I(string s)=>int.Parse(s,CultureInfo.InvariantCulture);
+        static uint U(string s)=>uint.Parse(s,NumberStyles.None,CultureInfo.InvariantCulture);
+        var packet=new SurfaceTextPacket(SurfaceWire.Observe,ulong.Parse(p[1],CultureInfo.InvariantCulture),
+            I(p[2]),I(p[3]),I(p[4]),I(p[5]),ushort.Parse(p[6],CultureInfo.InvariantCulture),
+            U(p[7]),U(p[8]),target,new UTF8Encoding(false,true).GetString(Convert.FromHexString(p[9])));
+        // Validate before queuing; malformed presentation input is never written to the Tree.
+        _=SurfaceWire.EncodeText(packet);
+        if(!incoming.TryAdd(packet.Element,packet))throw new InvalidDataException("Repeated scene element.");
+        return true;
+    }
+    public bool ConsumeBinary(ReadOnlySpan<byte> frame)
+    {
+        switch(SurfaceNativePipe.Type(frame)){
+            case SurfaceNativePipe.SceneBegin:
+                if(incoming!=null)throw new InvalidDataException("Overlapping native scenes.");
+                var source=SurfaceNativePipe.ReadSceneBegin(frame);
+                incoming=new();incomingSource=FormattableString.Invariant($"{source.Pid}\t{source.Created}\t{source.Window}");return true;
+            case SurfaceNativePipe.SceneItem:
+                if(incoming==null||incoming.Count>=256)throw new InvalidDataException("Invalid scene item.");
+                var p=SurfaceNativePipe.ReadSceneItem(frame,target);
+                if(!incoming.TryAdd(p.Element,p))throw new InvalidDataException("Repeated scene element.");return true;
+            case SurfaceNativePipe.SceneEnd:
+                SurfaceNativePipe.CheckSceneEnd(frame);CommitScene();return true;
+            default:return false;
+        }
+    }
+    private void CommitScene()
+    {
             if(incoming==null)throw new InvalidDataException("Missing scene start.");
             lock(gate){
                 var previous=scene;scene=incoming;incoming=null;
@@ -69,20 +102,8 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                     completed.Remove(id);
                 foreach(var id in retryAt.Keys.Where(id=>!scene.ContainsKey(id)).ToArray())retryAt.Remove(id);
             }
-            WakeClassification();WakeTranslations();WakeDelivery();return true;
-        }
-        if(incoming==null||line.Length>18000||incoming.Count>=256)throw new InvalidDataException("Invalid scene item.");
-        var p=line.Split('\t');
-        if(p.Length!=10||p[0]!="@item")throw new InvalidDataException("Unknown scene item.");
-        static int I(string s)=>int.Parse(s,CultureInfo.InvariantCulture);
-        static uint U(string s)=>uint.Parse(s,NumberStyles.None,CultureInfo.InvariantCulture);
-        var packet=new SurfaceTextPacket(SurfaceWire.Observe,ulong.Parse(p[1],CultureInfo.InvariantCulture),
-            I(p[2]),I(p[3]),I(p[4]),I(p[5]),ushort.Parse(p[6],CultureInfo.InvariantCulture),
-            U(p[7]),U(p[8]),target,new UTF8Encoding(false,true).GetString(Convert.FromHexString(p[9])));
-        // Validate before queuing; malformed presentation input is never written to the Tree.
-        _=SurfaceWire.EncodeText(packet);
-        if(!incoming.TryAdd(packet.Element,packet))throw new InvalidDataException("Repeated scene element.");
-        return true;
+            WakeClassification();WakeTranslations();WakeDelivery();
+
     }
     private static bool SameText(SurfaceTextPacket a,SurfaceTextPacket b)=>a.Text==b.Text&&a.Language==b.Language;
     private static bool Kana(string s)=>s.Any(c=>c is >= '\u3041' and <= '\u3096' or >= '\u30a1' and <= '\u30fa');
@@ -104,7 +125,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
         bool warned=false;
         try{
             // Load the existing pinned model without waiting for a game crop.
-            try{await FastTextLanguageDetectionService.Shared.DetectAsync("Language detector initialization.",ct);}
+            try{await detector.DetectAsync("Language detector initialization.",ct);}
             catch(OperationCanceledException) when(ct.IsCancellationRequested){return;}
             catch(Exception){warned=true;Console.Error.WriteLine("Surface: language detector unavailable; using script and automatic source fallback");}
             while(!ct.IsCancellationRequested){
@@ -118,7 +139,7 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                 try{
                     if(!text.Any(char.IsLetter))classification=new(true,null,2);
                     else{
-                        var detected=await FastTextLanguageDetectionService.Shared.DetectAsync(text,ct);
+                        var detected=await detector.DetectAsync(text,ct);
                         bool reliable=detected.Language!="und"&&SurfaceWire.LanguageValid(detected.Language)&&
                             (detected.Reliable||(text.Count(char.IsLetter)>=3&&detected.Confidence>=.85));
                         if((kana&&target=="ja")||(!kana&&reliable&&detected.Language==target))
@@ -184,19 +205,27 @@ internal sealed class SurfaceTextClient : IAsyncDisposable
                             ready.TryAdd(p.Text,result);
                 }
                 if(ready.Count==0){await deliverySignal.WaitAsync(ct);continue;}
-                var batch=new StringBuilder("B");
                 var sent=new Dictionary<string,byte>(StringComparer.Ordinal);
-                foreach(var (source,result) in ready){
-                    string original=Convert.ToHexString(Encoding.UTF8.GetBytes(source));
-                    string replacement=result.Kind==SurfaceWire.Translated?
-                        Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text)):"";
-                    if(batch.Length+original.Length+replacement.Length+2>batchLimit)break;
-                    batch.Append('\t').Append(original).Append('\t').Append(replacement);
-                    sent.Add(source,result.Kind);
+                if(native.Binary){
+                    var entries=ready.Select(x=>(x.Key,x.Value.Kind==SurfaceWire.Translated?x.Value.Text:"")).ToArray();
+                    var batch=SurfaceNativePipe.EncodeContentBatch(entries);
+                    foreach(var (source,_) in entries.Take(batch.Count))sent.Add(source,ready[source].Kind);
+                    await native.SendBinaryAsync(batch.Frame,ct);
+                }else{
+                    var batch=new StringBuilder("B");
+                    foreach(var (source,result) in ready){
+                        string original=Convert.ToHexString(Encoding.UTF8.GetBytes(source));
+                        string replacement=result.Kind==SurfaceWire.Translated?
+                            Convert.ToHexString(Encoding.UTF8.GetBytes(result.Text)):"";
+                        if(batch.Length+original.Length+replacement.Length+2>batchLimit)break;
+                        batch.Append('\t').Append(original).Append('\t').Append(replacement);
+                        sent.Add(source,result.Kind);
+                    }
+                    // Single results fit the existing per-text wire bounds.
+                    if(sent.Count==0)throw new InvalidDataException("Surface cache result too large.");
+                    await native.SendAsync(batch.ToString(),ct);
+    
                 }
-                // Single results fit the existing per-text wire bounds.
-                if(sent.Count==0)throw new InvalidDataException("Surface cache result too large.");
-                await native.SendAsync(batch.ToString(),ct);
                 lock(gate){
                     // The native compositor attaches content only to its
                     // current admitted geometry, not to an old element ID.

@@ -12,6 +12,8 @@ namespace Wds.Roots.Host;
 /// reference projection; foreign branch definitions do not become commands.</summary>
 internal sealed record DesktopPublicItem(string Id,string Language,string Topic,string Text,string Link,MeshGraphItem? Graph,JsonElement Envelope)
 {
+    // Owned, immutable canonical bytes from the verified binary reader.
+    internal byte[]? BinaryRow {get;init;}
     internal static readonly JsonSerializerOptions WireOptions=new(JsonSerializerDefaults.Web){Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
     static string Field(string s)=>Encoding.UTF8.GetByteCount(s).ToString(CultureInfo.InvariantCulture)+":"+s;
     public static DesktopPublicItem Parse(JsonElement element)

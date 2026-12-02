@@ -12,6 +12,8 @@ var forge = new TranslationForge(service, new FakeDetector());
 var request = new ForgeServiceRequest { RequestId = "test-1", Operation = ForgeOperations.LanguageTranslate, Input = new() { ["text"] = "こんにちは。", ["sourceLang"] = "ja", ["targetLang"] = "en" } };
 var result = await forge.InvokeAsync(request, CancellationToken.None);
 if (result.CorrelationId != "test-1" || result.Content["translation"] != "Hello.") throw new Exception("Forge translation contract failed.");
+var backend=await service.TranslateAsync(new TranslationRequest {Text="こんにちは。",SourceLang="ja",TargetLang="en"},CancellationToken.None);
+if(backend.BackendTiming?.OutputTokens!=5||backend.BackendTiming.OutputMs!=100)throw new Exception("Backend timings not captured.");
 request.Operation = ForgeOperations.LanguageDetect;
 result = await forge.InvokeAsync(request, CancellationToken.None);
 if (result.Content["language"] != "ja") throw new Exception("Detection contract failed.");
@@ -23,7 +25,7 @@ sealed class FakeModel : HttpMessageHandler {
         using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
         var prompt = doc.RootElement.GetProperty("prompt").GetString()!;
         if (!prompt.Contains("<|plamo:key|>lang<|plamo:val|>ja") || !prompt.EndsWith("<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>")) throw new Exception("Invalid PFML3 prompt.");
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"text\":\"Hello.\"}]}", Encoding.UTF8, "application/json") };
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"text\":\"Hello.\"}],\"timings\":{\"prompt_n\":20,\"prompt_ms\":50,\"predicted_n\":5,\"predicted_ms\":100}}", Encoding.UTF8, "application/json") };
     }
 }
 sealed class FakeDetector : ILanguageDetectionService {

@@ -19,7 +19,7 @@ final class FastestComputeRouter implements TranslationProvider {
     private static volatile FastestComputeRouter instance;
     private static volatile String status="On-device PLaMo";
     private static final java.util.concurrent.atomic.AtomicLong generation=new java.util.concurrent.atomic.AtomicLong();
-    private final SecureComputeSocket socket=new SecureComputeSocket();
+    private final SecureComputeSocket socket;
     private ConnectivityManager.NetworkCallback networkCallback;
     private volatile Network selectedNetwork;
     private volatile String selectedFingerprint="";
@@ -28,7 +28,11 @@ final class FastestComputeRouter implements TranslationProvider {
     private volatile String connection="Not connected";
     private final Context app;
     private final OverlayPreferences prefs;
-    private final LocalPLaMoTranslationProvider local;
+    private final LocalComputeAxon local;
+    private final java.util.concurrent.ScheduledExecutorService routeMaintenance=java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private java.util.concurrent.ScheduledFuture<?> maintenance;
+    private final AtomicBoolean discovering=new AtomicBoolean();
+    private volatile long lanUnavailableUntil;
     private final ThreadPoolExecutor routes=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(3));
     private final Map<String,Estimate> timings=new HashMap<>();
     private final OnDeviceLanguageDetector localDetector=new OnDeviceLanguageDetector();
@@ -42,6 +46,9 @@ final class FastestComputeRouter implements TranslationProvider {
     static String status(){
         FastestComputeRouter router=instance;
         return status+(router==null?"":" · "+router.connection);
+    }
+    static synchronized void cancelIntelligence(){
+        if(instance!=null)instance.socket.cancelIntelligence();
     }
     static synchronized void invalidate(){
         generation.incrementAndGet();status="On-device PLaMo";
@@ -62,9 +69,11 @@ final class FastestComputeRouter implements TranslationProvider {
             catch(RuntimeException e){networkCallback=null;}
         }
         updateNetworkState();
+        maintenance=routeMaintenance.scheduleWithFixedDelay(this::maintainPairing,0,25,TimeUnit.SECONDS);
     }
     synchronized void stopBackground(){
         maintaining=false;generation.incrementAndGet();
+        if(maintenance!=null){maintenance.cancel(true);maintenance=null;}
         if(networkCallback!=null){
             try{manager().unregisterNetworkCallback(networkCallback);}catch(RuntimeException ignored){}
             networkCallback=null;
@@ -73,19 +82,97 @@ final class FastestComputeRouter implements TranslationProvider {
     }
     /** Android callbacks change the routing state; no packets sent here. */
     private synchronized void updateNetworkState(){
-        Network next=maintaining&&prefs.enabled()&&prefs.desktopTranslationEnabled()?wifi():null;
-        String fingerprint=next==null?"":familiar.fingerprint(next);
-        if(!java.util.Objects.equals(next,selectedNetwork)||!fingerprint.equals(selectedFingerprint))socket.disconnect();
+        Network next=maintaining&&pairedEnabled()?active():null;
+        String base=choose(next);
+        String fingerprint=next==null?"":base+"|"+familiar.fingerprint(next);
+        if(!java.util.Objects.equals(next,selectedNetwork)||!fingerprint.equals(selectedFingerprint)){
+            DesktopWhirlwind.networkChanged();socket.disconnect();
+            if(maintaining)routeMaintenance.execute(this::maintainPairing);
+        }
         selectedNetwork=next;selectedFingerprint=fingerprint;
         if(next==null)connection="Local compute";
-        else if(!familiar.contains(prefs.bridgeUrl(),fingerprint))connection="Unfamiliar network · local compute";
+        else if(TranslationRoutePolicy.tunneled(base))connection="External Mesh · paired desktop eligible";
+        else if(base.isEmpty())connection="Network not eligible · local compute";
         else connection="Familiar network · paired desktop eligible";
     }
+    private boolean pairedEnabled(){return prefs.enabled()&&prefs.desktopTranslationEnabled()||prefs.desktopIntelligenceEnabled();}
+    private void maintainPairing(){
+        // Only establish/refresh LAN pairing in this background lane.
+        // Internet dialing remains on demand so cold DHT setup cannot
+        // delay an unrelated model job or keep a metered link awake.
+        if(!maintaining||!pairedEnabled())return;
+        Network network=wifi();String key=OverlayTranslationKeyStore.read(app);
+        if(network==null||!key.contains(":")||!discovering.compareAndSet(false,true))return;
+        long version=generation.get();
+        try{
+            String configured=prefs.bridgeUrl(),base=configured;
+            boolean known=familiar.contains(configured,familiar.fingerprint(network));
+            if(!known||configured.startsWith("https://127.")){
+                try{base=PairedLanDiscovery.lookup(network,key);}catch(Exception e){if(configured.startsWith("https://127.")||configured.isBlank())return;}
+            }
+            if(version!=generation.get()||!maintaining||!pairedEnabled()||
+                !network.equals(wifi())||!key.equals(OverlayTranslationKeyStore.read(app)))return;
+            try{
+                if(!socket.refreshRoute(network,base,key))return;
+            }catch(Exception e){
+                // A moved desktop may have a stale LAN address even on
+                // the same remembered Wi-Fi. Resolve once, then retry.
+                String moved=PairedLanDiscovery.lookup(network,key);
+                if(moved.equals(base)||!network.equals(wifi())||!key.equals(OverlayTranslationKeyStore.read(app)))return;
+                if(!socket.refreshRoute(network,moved,key))return;
+                base=moved;
+            }
+            if(version!=generation.get()||!maintaining||!pairedEnabled()||
+                !network.equals(wifi())||!key.equals(OverlayTranslationKeyStore.read(app)))return;
+            // TLS authentication succeeded; only now remember the address
+            // and network. A discovery hint alone never changes pairing.
+            prefs.setBridgeUrl(base);familiar.remember(base,familiar.fingerprint(network));lanUnavailableUntil=0;
+            connection="Paired desktop · authenticated LAN route";
+        }catch(Exception|LinkageError unavailable){}finally{discovering.set(false);}
+    }
     private FastestComputeRouter(Context app){
-        this.app=app;prefs=new OverlayPreferences(app);local=new LocalPLaMoTranslationProvider(app);
+        this.app=app;socket=new SecureComputeSocket(app);prefs=new OverlayPreferences(app);local=new LocalComputeAxon(app);
         familiar=new FamiliarComputeNetworks(app);
     }
     private ConnectivityManager manager(){return (ConnectivityManager)app.getSystemService(Context.CONNECTIVITY_SERVICE);}
+    private Network active(){
+        ConnectivityManager cm=manager();if(cm==null)return null;
+        Network n=cm.getActiveNetwork();NetworkCapabilities c=n==null?null:cm.getNetworkCapabilities(n);
+        return c!=null&&c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)?n:null;
+    }
+    private String choose(Network n){
+        if(n==null)return "";
+        NetworkCapabilities c=manager().getNetworkCapabilities(n);if(c==null)return "";
+        boolean wifi=c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean internet=c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)&&c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        String lan=prefs.bridgeUrl();
+        boolean known=wifi&&familiar.contains(lan,familiar.fingerprint(n))&&SystemClock.elapsedRealtime()>=lanUnavailableUntil;
+        if(known)return lan;
+        return TranslationRoutePolicy.choose(wifi,false,internet,
+            prefs.externalTranslationEnabled(),PairedTranslationRoutes.available(app,OverlayTranslationKeyStore.read(app)),lan);
+    }
+    static JSONObject intelligence(Context context,JSONObject input,boolean generate)throws Exception{
+        FastestComputeRouter r=get(context);
+        if(!r.prefs.desktopIntelligenceEnabled())throw new SecureComputeSocket.Failure("Enable paired desktop intelligence first");
+        r.startBackground();
+        String key=OverlayTranslationKeyStore.read(r.app);
+        Network network=r.active();
+        if(network==null||!key.contains(":"))throw new SecureComputeSocket.Failure("No paired desktop Axon or network");
+        String base=r.choose(network);
+        if(base.isEmpty()&&r.wifi()!=null){
+            r.maintainPairing();base=r.choose(network);
+            if(base.isEmpty()&&r.discovering.get()){
+                // A background pairing may already be authenticating; use
+                // the same connect gate once the bounded LAN lookup completes.
+                long until=SystemClock.elapsedRealtime()+4500;
+                while(r.discovering.get()&&SystemClock.elapsedRealtime()<until)Thread.sleep(50);
+                base=r.choose(network);
+            }
+        }
+        if(base.isEmpty())throw new SecureComputeSocket.Failure("Paired Axon route unavailable");
+        return r.socket.intelligence(network,base,key,input,generate);
+    }
+    private boolean current(Network n,String base){return n!=null&&n.equals(active())&&base.equals(choose(n));}
     private Network wifi(){
         ConnectivityManager cm=manager();
         if(cm==null)return null;
@@ -95,8 +182,8 @@ final class FastestComputeRouter implements TranslationProvider {
     static boolean rememberCurrent(Context context){
         FastestComputeRouter r=get(context);Network n=r.wifi();
         if(n==null||!OverlayTranslationKeyStore.isConfigured(context))return false;
-        boolean remembered=r.familiar.remember(r.prefs.bridgeUrl(),r.familiar.fingerprint(n));
-        r.updateNetworkState();return remembered;
+        r.routeMaintenance.execute(r::maintainPairing);
+        return r.familiar.contains(r.prefs.bridgeUrl(),r.familiar.fingerprint(n));
     }
     static void forgetNetworks(Context context){
         FastestComputeRouter r=get(context);r.familiar.clear();r.updateNetworkState();
@@ -107,12 +194,17 @@ final class FastestComputeRouter implements TranslationProvider {
         if(!r.prefs.enabled()||!r.prefs.desktopTranslationEnabled()){
             result.completed(null,"Enable X processing and automatic paired compute first.");return;
         }
-        final String base=r.prefs.bridgeUrl(),key=OverlayTranslationKeyStore.read(r.app);
-        final Network network=r.wifi();
+        final Network network=r.active();
+        // Explicit LAN test still permits establishing a new familiar network.
+        final String key=OverlayTranslationKeyStore.read(r.app);
         if(!key.contains(":")){result.completed(null,"Run get-key.cmd and save the updated connection key first.");return;}
-        if(network==null){result.completed(null,"No active Wi-Fi. Check Wi-Fi or VPN routing.");return;}
+        if(network==null){result.completed(null,"No eligible network.");return;}
         try{r.routes.execute(()->{
-            if(!r.authorized(base,key)||!network.equals(r.wifi())){result.completed(null,"Network or desktop configuration changed.");return;}
+            if(r.wifi()!=null)r.maintainPairing();
+            String chosen=r.choose(network);
+            final String base=chosen.isEmpty()&&r.wifi()!=null?r.prefs.bridgeUrl():chosen;
+            if(base.isEmpty()||base.startsWith("https://127.")){result.completed(null,"No authenticated route yet. Pair once on home Wi-Fi or configure a reachable bootstrap.");return;}
+            if(!r.authorized(base,key)||!network.equals(r.active())){result.completed(null,"Network or desktop configuration changed.");return;}
             r.socket.disconnect(); // manual retry clears connection cooldown
             long start=SystemClock.elapsedRealtime();
             InferenceHistory.Attempt attempt=InferenceHistory.get(r.app).begin("Desktop","PLaMo","Desktop-only test","Explicit sample; no local fallback");
@@ -121,15 +213,15 @@ final class FastestComputeRouter implements TranslationProvider {
                 JSONObject reply=r.socket.translate(network,base,key,new JSONObject().put("kind","translate").put("request",input),()->attempt.running("Sent"));
                 String translated=reply.optString("translation","").trim();
                 if(translated.isEmpty())throw new SecureComputeSocket.Failure("Desktop returned empty translation");
-                if(!r.authorized(base,key)||!network.equals(r.wifi()))throw new SecureComputeSocket.Failure("Configuration or network changed during test");
+                if(!r.authorized(base,key)||!network.equals(r.active()))throw new SecureComputeSocket.Failure("Configuration or network changed during test");
                 long elapsed=SystemClock.elapsedRealtime()-start;
                 String fp=r.familiar.fingerprint(network);
-                boolean remembered=r.familiar.remember(base,fp);
+                boolean remembered=!TranslationRoutePolicy.tunneled(base)&&r.familiar.remember(base,fp);
                 r.updateNetworkState();
                 r.observe("desktop:"+base+":"+fp,15,elapsed);
-                status="Paired desktop PLaMo · TLS";
+                status=TranslationRoutePolicy.tunneled(base)?"Paired desktop PLaMo · Whirlwind TLS":"Paired desktop PLaMo · TLS";
                 r.connection="Authenticated TLS desktop response";
-                attempt.finish(true,"Authenticated desktop sample");
+                attempt.finish(true,TranslationRoutePolicy.tunneled(base)?"Authenticated Axon · Whirlwind TLS":"Authenticated Axon · LAN TLS");
                 result.completed("Desktop confirmed at "+base+": "+translated+" · "+elapsed+" ms"+(remembered?" · network remembered":" · network fingerprint unavailable"),null);
             }catch(Exception e){
                 String why=SecureComputeSocket.reason(e);
@@ -139,7 +231,8 @@ final class FastestComputeRouter implements TranslationProvider {
         });}catch(java.util.concurrent.RejectedExecutionException e){result.completed(null,"Compute routing queue busy.");}
     }
     private boolean authorized(String base,String key){
-        return prefs.enabled()&&prefs.desktopTranslationEnabled()&&base.equals(prefs.bridgeUrl())&&key.equals(OverlayTranslationKeyStore.read(app));
+        return prefs.enabled()&&prefs.desktopTranslationEnabled()&&key.equals(OverlayTranslationKeyStore.read(app))&&
+            (TranslationRoutePolicy.tunneled(base)?prefs.externalTranslationEnabled():base.equals(prefs.bridgeUrl()));
     }
     private String localProfile(){return "local:"+(prefs.localVulkanEnabled()?"vulkan:":"cpu:")+prefs.localThreads();}
     private static String bucket(String route,int chars){return route+":"+(chars<=40?0:chars<=160?1:chars<=400?2:3);}
@@ -161,24 +254,24 @@ final class FastestComputeRouter implements TranslationProvider {
         try{routes.execute(()->{
             if(!prefs.enabled()){finish(callback,finished,null,"Translation permission is off.");return;}
             String phone=localProfile();
-            Network network=prefs.desktopTranslationEnabled()?wifi():null;
-            String base=prefs.bridgeUrl(),key=network==null?"":OverlayTranslationKeyStore.read(app);
+            Network network=prefs.desktopTranslationEnabled()?active():null;
+            String base=choose(network),key=network==null?"":OverlayTranslationKeyStore.read(app);
             String fingerprint=network==null?"":familiar.fingerprint(network);
-            boolean remote=network!=null&&key.contains(":")&&familiar.contains(base,fingerprint);
+            boolean remote=network!=null&&key.contains(":")&&!base.isEmpty();
             String reason=!prefs.desktopTranslationEnabled()?"Desktop permission off":
-                network==null?"No active Wi-Fi":!key.contains(":")?"Desktop TLS connection key required":
-                !remote?"Network not remembered":"Paired desktop preferred";
+                network==null?"No eligible network":!key.contains(":")?"Desktop TLS connection key required":
+                !remote?"Network not eligible":"Paired desktop preferred";
             String desktop="desktop:"+base+":"+fingerprint;
             String language="";
             try{language=localDetector.detect(text).accepted(name);}
             catch(Exception|LinkageError unavailable){android.util.Log.d("RootsLanguage","On-device classifier unavailable");}
-            if(language.isEmpty()&&remote&&authorized(base,key)&&network.equals(wifi())&&!PostLanguage.clean(text).isBlank()){
+            if(language.isEmpty()&&remote&&authorized(base,key)&&current(network,base)&&!PostLanguage.clean(text).isBlank()){
                 long now=SystemClock.elapsedRealtime();
                 if(!desktop.equals(detectorRoute)){detectorRoute=desktop;detectorRetryAfter=0;}
                 if(now>=detectorRetryAfter){
                     try{
                         JSONObject detected=socket.detect(network,base,key,PostLanguage.clean(text));
-                        if(authorized(base,key)&&network.equals(wifi()))
+                        if(authorized(base,key)&&current(network,base))
                             language=detected.optBoolean("reliable",false)&&detected.optDouble("confidence",0)>=.70
                                 ?PostLanguage.code(detected.optString("language")):"";
                     }catch(Exception unavailable){
@@ -227,29 +320,30 @@ final class FastestComputeRouter implements TranslationProvider {
         });}catch(java.util.concurrent.RejectedExecutionException e){finish(callback,finished,null,"Compute routing queue is busy.");}
     }
     private boolean remoteTranslate(Network network,String base,String key,String route,String text,String source,String target,Result callback,AtomicBoolean finished){
-        if(!authorized(base,key)||!network.equals(wifi())||!familiar.contains(base,familiar.fingerprint(network)))return false;
+        if(!authorized(base,key)||!current(network,base))return false;
         long start=SystemClock.elapsedRealtime();
         InferenceHistory.Attempt attempt=InferenceHistory.get(app).begin("Desktop","PLaMo","Translation","Paired desktop route");
         try{
-            JSONObject input=new JSONObject().put("text",text).put("targetLang",target).put("maxTokens",768);
+            JSONObject input=new JSONObject().put("text",text).put("targetLang",target).put("maxTokens",512);
             String sourceCode=TranslationLanguages.sourceCode(source);
             if(!sourceCode.isEmpty())input.put("sourceLang",sourceCode);
-            status="Paired desktop PLaMo · TLS";
+            status=TranslationRoutePolicy.tunneled(base)?"Paired desktop PLaMo · Whirlwind TLS":"Paired desktop PLaMo · TLS";
             JSONObject reply=socket.translate(network,base,key,new JSONObject().put("kind","translate").put("request",input),()->{
                 attempt.running("Sent");callback.started();
             });
             String translated=reply.optString("translation","").trim();
             if(translated.isEmpty())throw new IllegalStateException("Empty translation");
-            attempt.finish(true,"Authenticated TLS desktop response");
+            attempt.finish(true,TranslationRoutePolicy.tunneled(base)?"Authenticated Axon · Whirlwind TLS":"Authenticated Axon · LAN TLS");
             if(!authorized(base,key)){finish(callback,finished,null,"Desktop compute permission changed.");return true;}
-            familiar.remember(base,familiar.fingerprint(network));
-            connection="Familiar network · desktop responding";
+            if(!TranslationRoutePolicy.tunneled(base))familiar.remember(base,familiar.fingerprint(network));
+            connection=TranslationRoutePolicy.tunneled(base)?"External Mesh · desktop responding":"Familiar network · desktop responding";
             observe(route,text.length(),SystemClock.elapsedRealtime()-start);
             finish(callback,finished,translated,null);return true;
         }catch(Exception e){
             String why=SecureComputeSocket.reason(e);
             attempt.finish(false,why+" · local fallback");
             connection=why;
+            if(!TranslationRoutePolicy.tunneled(base))lanUnavailableUntil=SystemClock.elapsedRealtime()+25000;
             status="Desktop route unavailable · falling back to phone";return false;
         }
     }

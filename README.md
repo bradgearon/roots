@@ -120,7 +120,7 @@ and cancels backend work when the request expires or disconnects.
 
 ## Chrome
 
-Open chrome://extensions, enable developer mode, and load unpacked chrome-extension/roots-translate. Enter the Roots desktop token in the popup. Existing automatic translation of nearby foreign posts, original text, inline results, cancellation, caching and manual translation are retained.
+Open chrome://extensions, enable developer mode, and load unpacked chrome-extension/roots-translate. Enter the Roots desktop token or the combined key from get-key.cmd in the popup. Existing automatic translation of nearby foreign posts, original text, inline results, cancellation, caching and manual translation are retained.
 
 ## Android
 
@@ -230,7 +230,7 @@ The default export copies the private Tree database, any WAL/journal sidecars, t
 The export also includes `tree-lifecycle.jsonl` and its rotated predecessor when present. By default it creates a ZIP alongside the export directory, preferring 7-Zip on PATH or in its standard Windows install locations, otherwise using .NET ZIP compression. Pass `-SevenZip C:\path\to\7z.exe` to override or `-NoZip` to retain only the directory. The archive contains private local observations; it is not encrypted.
 
 ### Desktop mobile TLS
-`launch.cmd` creates a persistent self-signed TLS identity in `%LOCALAPPDATA%/Roots`. The LAN mobile socket is `wss://YOUR-PC:8223/api/translation/v1/socket`. Run `get-key.cmd` and paste its combined token and certificate SHA-256 fingerprint into the existing Android key field once; existing bare tokens need this update. The Chrome extension uses the loopback-only HTTP bridge on port 8224 and its existing bare token. The model stays on 8081. Standard TLS protects JSON messages, no custom message encryption.
+`launch.cmd` creates a persistent self-signed TLS identity in `%LOCALAPPDATA%/Roots`. The LAN mobile socket is `wss://YOUR-PC:8223/api/translation/v1/socket`. Run `get-key.cmd` and paste its combined token and certificate SHA-256 fingerprint into the existing Android key field once; existing bare tokens need this update. The Chrome extension uses the loopback-only HTTP bridge on port 8224 when on the desktop itself. A second PC can discover the desktop by key and connect directly over the browser LAN transport. The model stays on 8081. Standard TLS protects JSON messages, no custom message encryption.
 
 ### Roots Mesh and knowledge stream
 Open **Roots Mesh** from Home to publish a shareable remembrance, start the Wi-Fi TLS listener, or receive from a `roots://mesh/v1` invitation. The ranked home feed prefers localized knowledge; tap a captured exact X status link, hold for record actions. Raw capture and originals stay private in SQLite. See [Roots Mesh v1](design/roots-mesh.md) for protocol, ranking, localization, and two-device smoke test.
@@ -243,3 +243,24 @@ explain the evidence and suggest next steps; a model is optional for testing.
 
 ### Android NDK selection
 Gradle (including Android Studio) and `build-brain.cmd` now select the newest complete stable side-by-side NDK from the configured SDK's `ndk` directory, using the numerical package revision. Set `ROOTS_NDK_VERSION` to an exact installed version to pin both builds; e.g. `$env:ROOTS_NDK_VERSION = '30.0.16248370'` in PowerShell. The brain's explicit `-Ndk` path is still supported, but its recorded revision must match Gradle's selection for reuse. A changed NDK or older cache lacking its revision requires one `build-brain.cmd` rebuild. The old implicit `ANDROID_NDK_HOME` override is no longer used. The native Android API floor (26 CPU / 28 Vulkan) is independent of the toolchain version and unchanged. No automatic NDK downloads.
+
+
+### Use the Roots extension from a Surface or another PC
+
+Start the updated desktop Roots with the usual `launch.cmd`. LAN discovery and remote browser access are enabled by default. `--local-only` disables LAN services. The launcher checks Private-profile, LocalSubnet-only firewall rules for TCP 8225 (authenticated discovery), UDP 8226 (QUIC/TLS) and UDP 5353 (mDNS), in addition to the existing compute and Mesh ports. Windows may ask for firewall approval on the desktop.
+
+On the other PC, use the existing Roots extension and saved key. Reload the updated extension, open its popup and allow browser local-network access if asked. The extension tries local Roots first; otherwise it computes the desktop's key-derived .local name and discovers it without IP entry, a companion installer, or a cloud directory. Discovery automatically follows address changes as the desktop answers mDNS on its current interfaces. Use Discover / reconnect to retry immediately. The persistent identity is remembered; Forget desktop removes that learned identity while retaining the key. The combined key from get-key.cmd explicitly pins the existing compute certificate.
+
+The plaintext discovery endpoint only accepts a fresh nonce and a domain-separated HMAC; it never receives the token or captured content. The desktop returns a signed transcript binding its stable certificate, the current short-lived ECDSA transport certificate, its name, private address and Tree capability. The extension verifies the HMAC, certificate fingerprint and RSA signature, then uses WebTransport certificate-hash validation over QUIC/TLS 1.3 before authenticating. All translation and Tree data use this TLS connection; no custom payload encryption or public HTTP Tree endpoint is introduced. Remote access grants the holder of the existing desktop key the same extension Tree/Experience/Mesh privileges as local access. Keep the key private. The original 8224 listener is still loopback-only; Android's pinned 8223 socket is unchanged. Browser transport certificates rotate every seven days without restarting the model; browser sessions reconnect on demand.
+
+The browser lane requires a recent Chrome/Edge, desktop QUIC support (Windows 11 or supported Linux with libmsquic), local mDNS resolution, and a private LAN allowing multicast and UDP. Kestrel WebTransport is experimental in .NET 9; verify live browser interoperability before release. Guest Wi-Fi isolation, disabled mDNS, browser policy or blocked QUIC can prevent discovery; no insecure fallback is used. No native installation is required on the Surface.
+
+
+### Standard desktop launch
+`launch.cmd` starts the existing Roots host with LAN discovery and the authenticated local Voice Forge adapter enabled. Enter the existing desktop key in the browser extension; no companion installation or manual IP entry is required for the browser LAN discovery path. Use `launch.cmd --local-only` to disable LAN discovery and `--no-voice-forge` (or ROOTS_VOICE_FORGE_ENABLED=0) to disable the local voice-creation adapter. The actual Six Stars ASR/TTS/Voice Forge backend still needs to be available from your existing local Six Stars setup; Roots does not download or start another model service silently.
+
+`launch-surface.cmd` uses the native binary pipe automatically. When Experience recording is enabled, the bounded private exact-byte observation sidecar is also retained automatically (64 MiB cap); `--no-retain-binary` selects Tree-only recording. Pause and exclusion rules remain authoritative. Live translation does not require Experience recording.
+
+After `build-speech.cmd`, `launch-speech.cmd --target en --interpret` automatically attempts isolated speaker discovery and Voice Forge. Missing optional dependencies retain the configured fallback voice. Use `--no-discover-voices` to opt out; durable fictional voice enrollment remains explicit and application-scoped. Existing --binary-pipe, --retain-binary, --voice-forge and --discover-voices arguments remain compatible. The legacy browser compatibility API remains JSON over authenticated transport; native Surface, speech PCM and Mesh work lanes use their existing binary profiles.
+
+Browser and paired Android translation now use the same continuous Lotus as Surface/speech. In Intelligence Explorer, enable remote translation separately for the sources you wish to share and select trusted private Axons. Local/on-device fallback, ordinary browser/mobile priority and live reserves remain in place. No new browser or Android transport flag is required.

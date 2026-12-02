@@ -29,15 +29,17 @@ public sealed class SurfaceAudioSession : IAsyncDisposable
         lifetime=Task.Run(RunAsync);
     }
     public static async Task<SurfaceAudioSession> ConnectAsync(string token,ulong epoch,
-        int leadMs=160,CancellationToken ct=default)
+        int leadMs=160,CancellationToken ct=default,Uri? endpoint=null)
     {
         if(token.Length!=64||!token.All(Uri.IsHexDigit)||epoch==0||leadMs is <0 or >1000)
             throw new ArgumentException("Invalid local audio session.");
+        if(endpoint!=null&&(endpoint.Scheme!="ws"||!endpoint.IsLoopback||endpoint.AbsolutePath!="/api/surface/v1/audio"))throw new ArgumentException("Audio endpoint must be the local renderer route.");
         var socket=new ClientWebSocket();
         try{
+            socket.Options.Proxy=null;
             socket.Options.SetRequestHeader("X-SixStars-Token",token);
             socket.Options.SetRequestHeader("X-Roots-Surface-Role","renderer");
-            await socket.ConnectAsync(new Uri("ws://127.0.0.1:8224/api/surface/v1/audio"),ct);
+            await socket.ConnectAsync(endpoint??new Uri("ws://127.0.0.1:8224/api/surface/v1/audio"),ct);
             return new(socket,epoch,leadMs,ct);
         }catch{socket.Dispose();throw;}
     }
@@ -72,9 +74,9 @@ public sealed class SurfaceAudioSession : IAsyncDisposable
     }
     private async Task ReceiveAsync(CancellationToken ct){
         while(!ct.IsCancellationRequested){
-            var bytes=await SurfaceWire.ReceiveAsync(socket,ct);
+            using var bytes=await SurfaceWire.ReceiveOwnedAsync(socket,ct);
             if(bytes==null)break;
-            var p=SurfaceWire.DecodeAudio(bytes);
+            var p=SurfaceWire.DecodeAudio(bytes.Memory.Span);
             if(p.Epoch!=Epoch)continue;
             if(!Reader.Accept(p,Environment.TickCount64))
                 throw new InvalidDataException("Audio provider sequence or backlog failed.");

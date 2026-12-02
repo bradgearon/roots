@@ -1,4 +1,4 @@
 @echo off
-setlocal
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Get-IntelligenceKey.ps1"
+rem One desktop pairing key for the shared compute Axon.
+call "%~dp0get-key.cmd" %*
 exit /b %ERRORLEVEL%

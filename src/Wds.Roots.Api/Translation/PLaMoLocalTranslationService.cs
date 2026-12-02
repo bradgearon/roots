@@ -78,7 +78,8 @@ namespace Wds.Roots.Api.Translation
                 SourceLang = source ?? "auto",
                 TargetLang = target,
                 Model = ModelName,
-                ElapsedMs = timer.ElapsedMilliseconds
+                ElapsedMs = timer.ElapsedMilliseconds,
+                BackendTiming = Wds.Roots.Api.Lotus.AstroTiming.Read(doc.RootElement)
             };
         }
 

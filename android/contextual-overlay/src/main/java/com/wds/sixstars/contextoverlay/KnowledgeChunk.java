@@ -48,7 +48,29 @@ final class KnowledgeChunk {
         }
         throw new IOException("Record exceeds compressed archive budget");
     }
+    static Packed packBinary(List<MeshItem> items,int rawLimit,int wireLimit)throws Exception{
+        limits(rawLimit,wireLimit);
+        if(items.isEmpty()||items.size()>MAX_ITEMS)throw new IOException("Invalid archive count");
+        List<byte[]> rows=new ArrayList<>();int size=24;
+        for(MeshItem item:items){
+            byte[] row=BinaryKnowledge.row(item);if(size+4+row.length>rawLimit)break;
+            rows.add(row);size+=4+row.length;
+        }
+        for(int n=rows.size();n>=1;){
+            byte[] raw=BinaryKnowledge.archive(rows,n);
+            ByteArrayOutputStream zipped=new ByteArrayOutputStream(Math.min(raw.length,1024*1024));
+            try(GZIPOutputStream gzip=new GZIPOutputStream(zipped){{def.setLevel(Deflater.BEST_SPEED);}}){gzip.write(raw);}
+            byte[] compressed=zipped.toByteArray();boolean useGzip=compressed.length<raw.length;
+            byte[] wire=useGzip?compressed:raw;
+            if(wire.length<=wireLimit)return new Packed(wire,useGzip?"gzip":"identity",hash(raw),raw.length,n);
+            if(n==1)break;n=Math.max(1,Math.min(n-1,(int)((long)n*wireLimit/wire.length*0.9)));
+        }
+        throw new IOException("Record exceeds binary archive budget");
+    }
     static List<MeshItem> unpack(byte[] wire,String codec,String sha,int rawSize,List<String> requested,int count,int rawLimit,int wireLimit)throws Exception{
+        return unpack(wire,codec,sha,rawSize,requested,count,rawLimit,wireLimit,false);
+    }
+    static List<MeshItem> unpack(byte[] wire,String codec,String sha,int rawSize,List<String> requested,int count,int rawLimit,int wireLimit,boolean binary)throws Exception{
         limits(rawLimit,wireLimit);
         if(wire.length<1||wire.length>wireLimit||rawSize<2||rawSize>rawLimit||
            !EncounterBindings.digest(sha)||count<1||count>MAX_ITEMS||count>requested.size())throw new IOException("Invalid archive header");
@@ -62,6 +84,7 @@ final class KnowledgeChunk {
             }
         }else throw new IOException("Unknown archive codec");
         if(raw.length!=rawSize||!sha.equals(hash(raw)))throw new IOException("Archive digest mismatch");
+        if(binary)return BinaryKnowledge.readArchive(raw,requested,count);
         JSONArray rows=new JSONArray(new String(raw,StandardCharsets.UTF_8));
         if(rows.length()!=count)throw new IOException("Archive member count mismatch");
         List<MeshItem> items=new ArrayList<>(count);

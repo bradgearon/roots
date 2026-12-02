@@ -32,10 +32,12 @@ public final class OverlayPreferences {
     public void setDesktopTranslationEnabled(boolean value) {
         prefs.edit().putBoolean(DESKTOP_TRANSLATION, value).apply();
     }
+    public boolean externalTranslationEnabled(){return prefs.getBoolean("external_translation_consent",true);}
+    public void setExternalTranslationEnabled(boolean value){prefs.edit().putBoolean("external_translation_consent",value).apply();}
     public boolean desktopIntelligenceEnabled() { return prefs.getBoolean(DESKTOP_INTELLIGENCE,false); }
     public void setDesktopIntelligenceEnabled(boolean enabled) {
-        DesktopIntelligenceProvider.disconnect();
         prefs.edit().putBoolean(DESKTOP_INTELLIGENCE,enabled).apply();
+        DesktopIntelligenceProvider.disconnect();
     }
     public String desktopIntelligenceUrl() { return prefs.getString(INTELLIGENCE_URL,""); }
     public void setDesktopIntelligenceUrl(String value) {

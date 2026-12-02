@@ -24,6 +24,20 @@ async fn main()->Result<()>{
             let result=roots_whirlwind::serve(&seed,args[2].clone().into(),args.get(3).map(String::as_str)).await;
             seed.zeroize();result
         }
+        Some("serve-translation") if args.len()==5=>{
+            let mut seed=load_seed(Path::new(&args[1]))?;
+            let text=fs::read_to_string(&args[4])?;
+            if text.len()>4096{bail!("External bootstrap file limit")}
+            let seeds=text.lines().map(str::trim).filter(|s|!s.is_empty()).map(|s|s.parse()).collect::<Result<Vec<libp2p::Multiaddr>,_>>()?;
+            let result=roots_whirlwind::translation::serve(&seed,args[2].clone().into(),args[3].clone().into(),seeds).await;
+            seed.zeroize();result
+        }
+        Some("external-node") if args.len()>=3=>{
+            let mut seed=load_seed(Path::new(&args[1]))?;
+            let addresses=args[3..].iter().map(|s|s.parse()).collect::<Result<Vec<libp2p::Multiaddr>,_>>()?;
+            let result=roots_whirlwind::directory::serve_node(&seed,addresses,args[2].clone().into()).await;
+            seed.zeroize();result
+        }
         Some("external-dht") if args.len()>=2=>{
             let mut seed=load_seed(Path::new(&args[1]))?;
             let addresses=args[2..].iter().map(|s|s.parse()).collect::<Result<Vec<libp2p::Multiaddr>,_>>()?;
@@ -41,6 +55,6 @@ async fn main()->Result<()>{
             let result=roots_whirlwind::directory::search(&seed,addresses,&args[2]).await;seed.zeroize();
             println!("{}",serde_json::to_string_pretty(&result?)?);Ok(())
         }
-        _=>bail!("Usage: roots-whirlwind serve <internal-key-file> <allowed-devices-file> [relay-multiaddr] OR external-dht <separate-external-key-file> [bootstrap-multiaddr...] OR external-publish <external-key> <name> <comma-tags> <seed...> OR external-search <external-key> <tag-or-*> <seed...>"),
+        _=>bail!("Usage: roots-whirlwind serve <internal-key-file> <allowed-devices-file> [relay-multiaddr] OR serve-translation <internal-key-file> <allowed-devices-file> <signed-route-file> <external-bootstrap-file> OR external-node <separate-external-key-file> <known-peers-file> [bootstrap-multiaddr...] OR external-dht <separate-external-key-file> [bootstrap-multiaddr...] OR external-publish <external-key> <name> <comma-tags> <seed...> OR external-search <external-key> <tag-or-*> <seed...>"),
     }
 }

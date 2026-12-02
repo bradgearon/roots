@@ -8,6 +8,9 @@ on:
       - 'src/Wds.Roots.Host/Surface/**'
       - 'src/Wds.Roots.Host/LocalTranslationGateway.cs'
       - 'tests/Roots.SurfaceChecks/**'
+      - 'tests/Roots.TransportChecks/**'
+      - 'src/Wds.Roots.Api/Binary/**'
+      - 'src/Wds.Roots.Api/Lotus/**'
       - 'src/Wds.Roots.Host/Tree/**'
       - 'tests/Roots.HostChecks/**'
       - 'src/Wds.Roots.Tree/**'
@@ -58,15 +61,12 @@ jobs:
         run: dotnet run --project tests/Roots.HostChecks -c Release
       - name: Run binary Surface and continuous PCM checks
         run: dotnet run --project tests/Roots.SurfaceChecks -c Release
+      - name: Exercise production translation and audio WebSocket routes
+        run: dotnet run --project tests/Roots.TransportChecks -c Release
       - name: Validate extension JavaScript
         run: |
+          node --check chrome-extension/roots-translate/lotus-explorer.js
           node --check chrome-extension/roots-translate/tree.js
           node --check chrome-extension/roots-translate/background.js
           node --check chrome-extension/roots-translate/experience-dom.js
           node --check chrome-extension/roots-translate/experience-control.js
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Model-free streaming protocol tests
-        working-directory: native/desktop-surface/audio
-        run: python -m unittest -v test_inworld_worker.py

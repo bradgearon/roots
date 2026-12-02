@@ -25,6 +25,11 @@ final class AxonRegistry {
             String label=peer.label().isEmpty()?"Axon "+id.substring(0,12):peer.label();
             entries.add(new Entry(id,label,"Bluetooth","*",peer.blocked(),id.equals(EncounterService.activePeer())&&!peer.blocked(),peer.received()));
         }
+        // The paired compute Axon is a distinct authenticated relationship,
+        // not a public Axon subscription or a private knowledge invitation.
+        String pairing=OverlayTranslationKeyStore.read(context);
+        String address=PairedTranslationRoutes.axon(context,pairing);
+        if(!address.isEmpty())entries.add(new Entry(address,"Paired desktop compute","Paired compute","language.translate, intelligence.generate",false,false,0));
         boolean unavailable=false;
         try{
             AxonSubscription lan=AxonSubscription.load(context);
@@ -38,7 +43,7 @@ final class AxonRegistry {
     }
     static String display(Context c,Entry entry){
         boolean nearby=entry.transport().equals("Bluetooth");
-        String transport=nearby?c.getString(R.string.roots_ui_nearby_short):c.getString(R.string.roots_ui_private_lan);
+        String transport=nearby?c.getString(R.string.roots_ui_nearby_short):entry.transport().equals("Paired compute")?"Paired compute":c.getString(R.string.roots_ui_private_lan);
         String state=entry.blocked()?c.getString(R.string.roots_ui_state_blocked):entry.connected()?c.getString(R.string.roots_ui_state_connected):nearby?c.getString(R.string.roots_ui_state_bound):c.getString(R.string.roots_ui_state_saved);
         String topics=entry.topics().equals("*")?c.getString(R.string.roots_ui_all_knowledge):entry.topics();
         return c.getString(R.string.roots_ui_axon_row, entry.label(), transport, state, topics)

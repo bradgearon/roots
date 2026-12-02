@@ -1,0 +1,95 @@
+name: Roots Network Contract Checks
+on:
+  pull_request:
+    paths:
+      - 'protocol/**'
+      - 'native/binary-contract/**'
+      - 'native/whirlwind/**'
+      - 'android/**'
+      - 'src/Wds.Roots.Api/Binary/**'
+      - 'src/Wds.Roots.Host/Tree/**'
+      - 'src/Wds.Roots.Host/Runtime/TranslationWhirlwind.cs'
+      - 'tests/Roots.RouteChecks/**'
+      - '.github/workflows/roots-network-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  java-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Generate and verify real certificate-signed route
+        run: dotnet run --project tests/Roots.RouteChecks -c Release -- build/route-fixture
+      - name: Verify the actual .NET route signature and Android routing policy
+        run: |
+          mkdir -p build/java-contract
+          javac -encoding UTF-8 -d build/java-contract android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/TranslationRouteRecord.java android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/TranslationRoutePolicy.java native/binary-contract/JavaTranslationRouteChecks.java
+          java -cp build/java-contract com.wds.sixstars.contextoverlay.JavaTranslationRouteChecks build/route-fixture
+      - name: Verify portable signed frame against production Java codec
+        run: |
+          mkdir -p build/java-contract
+          javac -encoding UTF-8 -d build/java-contract android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/BinaryPublicFootprint.java native/binary-contract/JavaFootprintChecks.java
+          java -cp build/java-contract com.wds.sixstars.contextoverlay.JavaFootprintChecks protocol/fixtures/public-rep-footprint.hex
+  android-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36'
+      - name: Compile actual Android encounter and archive code and run protocol tests
+        working-directory: android
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*KnowledgeArchiveTest' --tests '*EncounterChannelTest' --tests '*BinaryPublicFootprintTest' --tests '*AxonSocketProtocolTest' --no-daemon
+  rust-directory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the actual signed directory implementation
+        run: cargo test --manifest-path native/whirlwind/Cargo.toml --lib
+      - name: Compile actual desktop tunnel CLI
+        run: cargo check --manifest-path native/whirlwind/Cargo.toml --bin roots-whirlwind
+
+  android-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools ndk;27.2.12479018'
+      - name: Build the actual ARM64 Android Whirlwind JNI library
+        shell: bash
+        run: |
+          rustup target add aarch64-linux-android
+          toolchain="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$toolchain/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --manifest-path native/whirlwind/Cargo.toml --target aarch64-linux-android --lib
+          "$toolchain/llvm-nm" -D --defined-only native/whirlwind/target/aarch64-linux-android/debug/libroots_whirlwind.so > build-android-exports.txt
+          for name in nativeIdentity nativeOpen nativeClose nativeOpenTranslation nativeCloseTranslation nativeResolveTranslation nativeNetworkChanged; do
+            grep -q "Java_com_wds_sixstars_contextoverlay_DesktopWhirlwind_$name$" build-android-exports.txt
+          done

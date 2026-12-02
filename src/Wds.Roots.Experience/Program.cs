@@ -29,6 +29,11 @@ try
         return 0;
     }
     if(args[0]=="--status"&&args.Length==1)Console.WriteLine(CaptureStatusText(control.Status()));
+    if(args[0]=="--purge-binary"&&args.Length==1){
+        Directory.CreateDirectory(directory);
+        using var exclusive=new FileStream(Path.Combine(directory,"capture.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+        File.Delete(Path.Combine(directory,"experience-observations.rbin"));Console.WriteLine("Optional binary observation sidecar removed; private Tree unchanged.");return 0;
+    }
     if (args[0] is "--status" or "--search" or "--backup")
     {
         if ((args[0] is "--status" or "--backup") && args.Length != 1 || args[0] == "--search" && args.Length != 2) return Usage();
@@ -64,6 +69,7 @@ try
     if (args[0] != "--capture" || Console.IsInputRedirected || Console.IsOutputRedirected) return Usage();
     var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     bool noOcr = false, diagnostics = false, softwareOverlay = false, overlayProbe = false, overlayDebug = false, recordOverlay = false;
+    bool retainBinary=true;
     string? targetLanguage=null, ocrLanguage=null;
     for (int i = 1; i < args.Length; i++)
     {
@@ -75,6 +81,8 @@ try
         else if (args[i] is "--overlay-debug" or "--debug") {overlayDebug=true;diagnostics=true;}
         else if (args[i] == "--record-overlay") recordOverlay=true;
         else if (args[i] == "--software-overlay") softwareOverlay=true;
+        else if (args[i] == "--retain-binary") retainBinary=true; // backward compatible
+        else if (args[i] == "--no-retain-binary") retainBinary=false;
         else if (args[i] == "--diagnostics") diagnostics = true;
         else if (args[i] == "--no-ocr") noOcr = true;
         else if (args[i] == "--ocr") noOcr = false;
@@ -94,6 +102,9 @@ try
     Directory.CreateDirectory(directory);
     // Separate database, separate handle; no DesktopTreeService or Mesh catalog references.
     using var lease = new FileStream(Path.Combine(directory, "capture.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    // Open lazily inside the existing recording permission/epoch gate.
+    // A paused or translation-only watcher does not create a sidecar.
+    using var binaryLog=new LazyExperienceBinaryLog(Path.Combine(directory,"experience-observations.rbin"),retainBinary);
     var devicePath = Path.Combine(directory, "device-id.txt");
     if (!File.Exists(devicePath)) File.WriteAllText(devicePath, Guid.NewGuid().ToString("N"), Encoding.ASCII);
     var device = Guid.Parse(File.ReadAllText(devicePath));
@@ -117,6 +128,7 @@ try
     if(overlayDebug)Console.WriteLine("Roots debug overlay: retained detector boxes, live elements and discovery status.");
     if(targetLanguage!=null)Console.WriteLine("Roots overlay is recordable: display screenshots and recordings may include translations.");
     Console.WriteLine("Only semantic text and activity enter the private Tree. No media file or network upload.");
+    Console.WriteLine(retainBinary?"Private binary observations retained within the existing capture policy (64 MiB cap).":"Exact-byte observation sidecar disabled for this run.");
     Console.WriteLine("Coverage diagnostics are recorded separately. Use --status or --diagnostics to inspect them.");
     var backupTask=Task.Run(()=>MaintainBackups(database,cancellation.Token));
     long sequence=0,textEvents=0,activityEvents=0;
@@ -169,7 +181,7 @@ try
                 if(translating)StartChild();
                 else if(!control.TryCommit(policy.Epoch,StartChild))continue;
                 var active=child!;
-                var commands=new SurfaceCommandWriter(active.StandardInput);
+                var commands=new SurfaceCommandWriter(active.StandardInput,binary:true);
                 if(translating)presentation=new SurfaceTextClient(commands,targetLanguage!,
                     Path.Combine(home,"Roots","translation-token.txt"),pass.Token);
                 active.ErrorDataReceived+=(_,e)=>{
@@ -183,12 +195,13 @@ try
                 Console.WriteLine($"Surface reader active. Native agent PID {active.Id}. Live translation {(translating?"on":"off")}.");
                 monitor=WatchCapturePolicy(control,requestedEpoch,translating,commands,pass);
                 while(!pass.IsCancellationRequested){
-                    var line=await active.StandardOutput.ReadLineAsync().WaitAsync(pass.Token);
-                    if(line==null)break;
+                    var frame=await SurfaceNativePipe.ReadAsync(active.StandardOutput.BaseStream,pass.Token);
+                    if(frame==null)break;
+                    ushort type=SurfaceNativePipe.Type(frame);
                     // Native stdout is ordered: a boundary precedes every
                     // observation of that epoch. No old frame is relabeled.
-                    if(line.StartsWith("@experience\t",StringComparison.Ordinal)){
-                        var epoch=line[12..];
+                    if(type==SurfaceNativePipe.ExperienceEpoch){
+                        var epoch=SurfaceNativePipe.ReadEpoch(frame);
                         if(epoch!="-"&&!Guid.TryParseExact(epoch,"N",out _))
                             throw new InvalidDataException("Invalid native Experience epoch.");
                         appliedEpoch=epoch;run=Guid.Empty;
@@ -210,14 +223,19 @@ try
                         }
                         continue;
                     }
-                    if(presentation?.Consume(line)==true)continue;
+                    if(presentation?.ConsumeBinary(frame)==true)continue;
+                    if(type!=SurfaceNativePipe.Observation)throw new InvalidDataException("Unexpected native pipe record.");
                     if(pass.IsCancellationRequested)break;
                     // Paused content is not parsed, queued or persisted.
                     if(appliedEpoch=="-"||run==Guid.Empty)continue;
-                    var observation=SurfaceObservation.Parse(line,excluded);
+                    var observation=SurfaceObservation.FromBinary(frame,excluded);
                     if(observation.IsOwnDiagnostic())continue;
                     if(!control.TryCommit(appliedEpoch,()=>{
                         privateTree.Observe(observation.ToRows(device,run,++sequence));
+                        // The same capture permission/epoch and semantic checks
+                        // fence optional retention. Never record translation-only scenes.
+                        if(observation.Kind is "uia" or "ocr")
+                            binaryLog.Append(device,run,Guid.ParseExact(appliedEpoch,"N"),sequence,frame);
                     })){
                         if(!translating){pass.Cancel();break;}
                         // Stay alive; the next ordered boundary will install
@@ -344,90 +362,13 @@ static async Task MaintainBackups(string database,CancellationToken ct)
 static string SafeConsole(string s) => string.Concat(s.Select(c => char.IsControl(c) ? ' ' : c));
 static int Usage()
 {
-    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
+    Console.WriteLine("launch-surface.cmd [--capture [--no-ocr] [--diagnostics] [--no-retain-binary] [--ocr-lang ja|en] [--translate en [--software-overlay] [--overlay-probe] [--overlay-debug|--debug]] [--exclude app.exe]]");
     Console.WriteLine("launch-surface.cmd --status");
     Console.WriteLine("launch-surface.cmd --pause");
     Console.WriteLine("launch-surface.cmd --resume");
     Console.WriteLine("launch-surface.cmd --backup");
+    Console.WriteLine("launch-surface.cmd --purge-binary (stop Surface first)");
     Console.WriteLine("launch-surface.cmd --search \"text\"");
     return 2;
 }
 
-internal sealed record SurfaceObservation(string Kind, ulong Session, uint Pid, ulong Created, ulong Window,
-    long StartUtc, long EndUtc, long StartMono, long EndMono, string ProcessName, int[] Bounds, string Text)
-{
-    internal static bool ValidProcess(string name) =>
-        name.Length is > 4 and <= 128 && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-        !name.Any(c => char.IsControl(c) || c is '/' or '\\' or ':' or '*' or '?');
-    public static SurfaceObservation Parse(string line, IReadOnlySet<string> excluded)
-    {
-        if (line.Length > 18000) throw new InvalidDataException("Oversized Surface event.");
-        var p = line.Split('\t');
-        if (p.Length != 12 || p[0] is not ("uia" or "ocr" or "focused" or "idle"))
-            throw new InvalidDataException("Unknown Surface event.");
-        static long Signed(string s) => long.Parse(s, NumberStyles.None, CultureInfo.InvariantCulture);
-        static ulong Unsigned(string s) => ulong.Parse(s, NumberStyles.None, CultureInfo.InvariantCulture);
-        static string Decode(string s) => new UTF8Encoding(false, true).GetString(Convert.FromHexString(s));
-        var session = Unsigned(p[1]);
-        var pid = uint.Parse(p[2], NumberStyles.None, CultureInfo.InvariantCulture);
-        var created = Unsigned(p[3]);
-        var window = Unsigned(p[4]);
-        var start = Signed(p[5]); var end = Signed(p[6]);
-        var startMono = Signed(p[7]); var endMono = Signed(p[8]);
-        var process = Decode(p[9]); var text = Decode(p[11]);
-        var bounds = p[10].Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
-        bool activity = p[0] is "focused" or "idle";
-        if (session == 0 || pid == 0 || created == 0 || window == 0 || !ValidProcess(process) || excluded.Contains(process) ||
-            start < 0 || end < start || end > DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds() ||
-            startMono < 0 || endMono < startMono || endMono - startMono > 15_000_000 ||
-            bounds.Length != 4 || bounds[2] < bounds[0] || bounds[3] < bounds[1] ||
-            string.IsNullOrWhiteSpace(text) || text.Contains('\0') || Encoding.UTF8.GetByteCount(text) > 8192 ||
-            (!activity && (start != end || startMono != endMono)))
-            throw new InvalidDataException("Invalid Surface event.");
-        return new(p[0], session, pid, created, window, start, end, startMono, endMono, process, bounds, text);
-    }
-    internal bool IsOwnDiagnostic()
-    {
-        if(Kind is not ("uia" or "ocr"))return false;
-        string text=Text.Trim();
-        return text.StartsWith("Surface: process ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: overlay ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface translation:",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: Tesseract ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: Windows OCR ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: OCR backend ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: tracking ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: detector ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: activity ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: discovery ",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Roots debug |",StringComparison.OrdinalIgnoreCase)||
-            text.StartsWith("Surface: no OCR engine",StringComparison.OrdinalIgnoreCase)||
-            text.Contains("events accepted into private Tree",StringComparison.OrdinalIgnoreCase)||
-            text.Contains("activity intervals committed.",StringComparison.OrdinalIgnoreCase)||
-            text.Contains("safety-query-unavailable",StringComparison.OrdinalIgnoreCase)&&text.Contains("OCR",StringComparison.OrdinalIgnoreCase);
-    }
-    public IReadOnlyList<Observation> ToRows(Guid device, Guid run, long sequence)
-    {
-        string root = $"local:experience:{device:N}:{run:N}";
-        string id = $"{root}:event:{sequence}";
-        string parent = $"{root}:session:{Session}";
-        bool activity = Kind is "focused" or "idle";
-        var result = new List<Observation>();
-        void Add(string role, string value) => result.Add(new("record.experience." + role, id, value, "", EndUtc));
-        Add("body", activity ? $"{ProcessName}: {Kind}" : Text);
-        Add("kind", activity ? "activity.interval" : "observation");
-        Add("process", ProcessName);
-        Add("parent", parent);
-        // UIA and OCR observations emitted by one foreground read share this
-        // stable screen identity, even when wall-clock timestamps collide.
-        if (!activity) Add("screen", $"{parent}:screen:{StartMono}");
-        Add("origin", activity ? "windows.foreground" : "windows." + Kind);
-        Add("interval", JsonSerializer.Serialize(new { version = 1, startUtcMs = StartUtc, endUtcMs = EndUtc,
-            startMonotonicUs = StartMono, endMonotonicUs = EndMono, state = activity ? Kind : "observed" }));
-        Add("evidence", JsonSerializer.Serialize(new { version = 1, processInstance = $"{Pid}:{Created}",
-            windowInstance = $"{Session}:{Window}", boundsPx = Bounds,
-            coordinateSpace = Kind == "ocr" ? "capture-frame" : Kind == "uia" ? "desktop" : "none",
-            method = Kind, confidence = (double?)null }));
-        return result;
-    }
-}

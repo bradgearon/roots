@@ -120,7 +120,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         bridgeAddress.setSingleLine(true);
         bridgeAddress.setText(prefs.bridgeUrl());
         bridgeAddress.setTextColor(Color.WHITE);
-        bridgeAddress.setHint("https://192.168.1.100:8223");
+        bridgeAddress.setHint("Optional LAN address — automatically discovered from key");
         bridgeAddress.setHintTextColor(0xFF8AADB6);
         bridgeAddress.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         content.addView(bridgeAddress);
@@ -135,7 +135,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             }catch(IllegalArgumentException e){status.setText(e.getMessage());}
         });
         content.addView(remember);
-        content.addView(text(getString(R.string.roots_ui_desktop_key_help), 13, 0xFFAAC8D4));
+        content.addView(text("Desktop Axon pairing key · shared by translation and intelligence. Run get-key.cmd on the desktop.",13,0xFFAAC8D4));
         translationKey = new EditText(this);
         translationKey.setSingleLine(true);
         translationKey.setHint(OverlayTranslationKeyStore.isConfigured(this) ? getString(R.string.roots_ui_key_saved_securely_leave_blank_to) : getString(R.string.roots_ui_run_get_key_cmd_on_desktop));
@@ -154,7 +154,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         testDesktop.setOnClickListener(v->{
             // Do not silently test an older saved destination when an edit is pending.
             String entered=bridgeAddress.getText().toString().trim().replaceAll("/+$","").replaceFirst("^http://","https://");
-            if(!entered.equals(prefs.bridgeUrl())||!translationKey.getText().toString().trim().isEmpty()){
+            if(!entered.isEmpty()&&!entered.equals(prefs.bridgeUrl())&&!entered.equals("https://127.0.0.1:8223")||!translationKey.getText().toString().trim().isEmpty()){
                 desktopTestStatus.setText(getString(R.string.roots_ui_save_translation_connection_first_then_test, entered));
                 return;
             }
@@ -168,7 +168,10 @@ public final class OverlayTranslationSettingsActivity extends Activity {
 
         Button clearKey = button(getString(R.string.roots_ui_clear_key));
         clearKey.setOnClickListener(v -> {
+            PairedTranslationRoutes.clear(this);
             OverlayTranslationKeyStore.clear(this);
+            prefs.setDesktopIntelligenceEnabled(false);
+            prefs.setExternalTranslationEnabled(false);
             FastestComputeRouter.forgetNetworks(this);
             prefs.setDesktopTranslationEnabled(false);
             TranslationRuntime.disconnect();
@@ -235,6 +238,19 @@ public final class OverlayTranslationSettingsActivity extends Activity {
                     .show();
         });
         content.addView(desktopTranslation);
+        CheckBox externalTranslation=new CheckBox(this);
+        externalTranslation.setText("Allow paired desktop translation over cellular / external networks");
+        externalTranslation.setTextColor(0xFFE5EFF4);
+        externalTranslation.setChecked(prefs.externalTranslationEnabled());
+        externalTranslation.setOnCheckedChangeListener((button,checked)->{
+            if(checked&&!OverlayTranslationKeyStore.isConfigured(this)){
+                button.setChecked(false);status.setText("Save the paired desktop key first.");return;
+            }
+            prefs.setExternalTranslationEnabled(checked);TranslationRuntime.disconnect();
+            TranslationRuntime.startCompute(this);refreshStatus();
+        });
+        content.addView(externalTranslation);
+        content.addView(text("Automatically binds the paired compute Axon during authenticated LAN pairing. Saved routes work without a bootstrap; Kademlia recovers changed routes when available. No public translation port is opened.",13,0xFFAAC8D4));
 
         content.addView(text(getString(R.string.roots_ui_display_mode), 18, 0xFFFFFFFF));
         translationMode = new RadioGroup(this);
@@ -356,72 +372,26 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         intelligence.setSelection(IntelligenceModel.selected(this).ordinal());
         content.addView(intelligence);
         TextView intelligenceStatus=text(LocalIntelligenceProvider.status(this,IntelligenceModel.selected(this)),14,0xFFE5EFF4);
-        content.addView(text(getString(R.string.roots_ui_desktop_intelligence_help),13,0xFFAAC8D4));
+        content.addView(text("Use the existing paired compute identity for general intelligence.",13,0xFFAAC8D4));
         CheckBox desktopIntelligence=new CheckBox(this);
         desktopIntelligence.setText(getString(R.string.roots_ui_use_desktop_intelligence));desktopIntelligence.setTextColor(0xFFE5EFF4);
         desktopIntelligence.setChecked(prefs.desktopIntelligenceEnabled());content.addView(desktopIntelligence);
-        EditText intelligenceAddress=new EditText(this);intelligenceAddress.setSingleLine(true);
-        intelligenceAddress.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
-        intelligenceAddress.setHint(getString(R.string.roots_ui_intelligence_address_hint));intelligenceAddress.setText(prefs.desktopIntelligenceUrl());content.addView(intelligenceAddress);
-        EditText intelligenceKey=new EditText(this);intelligenceKey.setSingleLine(true);intelligenceKey.setSaveEnabled(false);
-        intelligenceKey.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        if(android.os.Build.VERSION.SDK_INT>=26)intelligenceKey.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-        intelligenceKey.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(129)});
-        intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this) ? getString(R.string.roots_ui_intelligence_key_saved_leave_blank_to) : getString(R.string.roots_ui_paste_key_from_get_intelligence_key));content.addView(intelligenceKey);
+        content.addView(text("Uses the same paired desktop Axon as translation. Run launch-intelligence.cmd on the desktop to load the optional model provider.",13,0xFFAAC8D4));
         desktopIntelligence.setOnCheckedChangeListener((button,checked)->{
-            if(checked&&(prefs.desktopIntelligenceUrl().isEmpty()||!DesktopIntelligenceKeyStore.configured(this))){
-                desktopIntelligence.setChecked(false);intelligenceStatus.setText(getString(R.string.roots_ui_save_the_pc_intelligence_address_and));return;
+            if(checked&&!OverlayTranslationKeyStore.isConfigured(this)){
+                desktopIntelligence.setChecked(false);intelligenceStatus.setText("Save the desktop pairing key above first.");return;
             }
             prefs.setDesktopIntelligenceEnabled(checked);
+            if(checked)TranslationRuntime.startCompute(this);
             intelligenceStatus.setText(LocalIntelligenceProvider.status(this,IntelligenceModel.selected(this)));
-        });
-        Button saveIntelligence=button(getString(R.string.roots_ui_save_intelligence_connection));content.addView(saveIntelligence);
-        saveIntelligence.setOnClickListener(v->{
-            try{
-                String base=DesktopIntelligenceProtocol.baseUrl(intelligenceAddress.getText().toString());
-                String typed=intelligenceKey.getText().toString().trim();
-                if(!typed.isEmpty())DesktopIntelligenceProtocol.pairedKey(typed);
-                DesktopIntelligenceProvider.disconnect();
-                if(!typed.isEmpty())DesktopIntelligenceKeyStore.save(this,typed);
-                prefs.setDesktopIntelligenceUrl(base);intelligenceAddress.setText(base);intelligenceKey.setText("");
-                intelligenceKey.setHint(DesktopIntelligenceKeyStore.configured(this) ? getString(R.string.roots_ui_intelligence_key_saved_leave_blank_to) : getString(R.string.roots_ui_paste_key_from_get_intelligence_key));
-                intelligenceStatus.setText(getString(R.string.roots_ui_intelligence_connection_saved_test_it_then));
-            }catch(Exception error){intelligenceStatus.setText(error.getMessage());}
-        });
-        Button copyInternalIdentity=button(getString(R.string.roots_ui_copy_my_internal_mesh_device_identity));content.addView(copyInternalIdentity);
-        copyInternalIdentity.setOnClickListener(v->{
-            // Public device keys only; no bearer or private key in clipboard.
-            new Thread(()->{
-                try{
-                    String identity=DesktopWhirlwind.identity(this);
-                    runOnUiThread(()->{
-                        android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                        if(clipboard!=null)clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Internal Mesh device identity",identity));
-                        intelligenceStatus.setText(getString(R.string.roots_ui_internal_device_identity_copied_on_your));
-                    });
-                }catch(Exception e){runOnUiThread(()->intelligenceStatus.setText(getString(R.string.roots_ui_could_not_create_internal_mesh_identity)));}
-            },"RootsInternalIdentity").start();
         });
         Button testIntelligenceConnection=button(getString(R.string.roots_ui_test_desktop_intelligence_connection));content.addView(testIntelligenceConnection);
         testIntelligenceConnection.setOnClickListener(v->{
-            try{
-                if(!DesktopIntelligenceProtocol.baseUrl(intelligenceAddress.getText().toString()).equals(prefs.desktopIntelligenceUrl())||
-                    !intelligenceKey.getText().toString().trim().isEmpty()){
-                    intelligenceStatus.setText(getString(R.string.roots_ui_save_intelligence_connection_first_then_test));return;
-                }
-            }catch(IllegalArgumentException error){intelligenceStatus.setText(error.getMessage());return;}
-            testIntelligenceConnection.setEnabled(false);intelligenceStatus.setText(getString(R.string.roots_ui_checking_the_intelligence_listener_on_port));
+            if(!prefs.desktopIntelligenceEnabled()){intelligenceStatus.setText("Enable paired desktop intelligence first.");return;}
+            testIntelligenceConnection.setEnabled(false);intelligenceStatus.setText("Checking the paired Axon intelligence provider…");
             DesktopIntelligenceProvider.testConnection(this,IntelligenceModel.selected(this),(message,error)->runOnUiThread(()->{
                 if(isDestroyed())return;testIntelligenceConnection.setEnabled(true);intelligenceStatus.setText(error==null?message:error);
             }));
-        });
-        Button clearIntelligence=button(getString(R.string.roots_ui_clear_intelligence_connection_key));content.addView(clearIntelligence);
-        clearIntelligence.setOnClickListener(v->{
-            prefs.setDesktopIntelligenceEnabled(false);desktopIntelligence.setChecked(false);
-            try{
-                DesktopIntelligenceKeyStore.clear(this);intelligenceKey.setText("");intelligenceKey.setHint(getString(R.string.roots_ui_paste_key_from_get_intelligence_key));
-                intelligenceStatus.setText(getString(R.string.roots_ui_desktop_intelligence_key_removed_intelligence_now));
-            }catch(Exception error){intelligenceStatus.setText(error.getMessage());}
         });
         intelligence.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
             public void onItemSelected(AdapterView<?> parent,View view,int position,long id){
@@ -567,9 +537,10 @@ public final class OverlayTranslationSettingsActivity extends Activity {
 
     private void saveTranslationConnection() {
         try {
-            prefs.setBridgeUrl(bridgeAddress.getText().toString());
+            if(!bridgeAddress.getText().toString().trim().isEmpty())prefs.setBridgeUrl(bridgeAddress.getText().toString());
             String typed = translationKey.getText().toString().trim();
             if (!typed.isEmpty()) {
+                if(!typed.equalsIgnoreCase(OverlayTranslationKeyStore.read(this)))PairedTranslationRoutes.clear(this);
                 OverlayTranslationKeyStore.save(this, typed);
                 translationKey.setText("");
                 translationKey.setHint(getString(R.string.roots_ui_key_saved_securely_leave_blank_to));
@@ -605,7 +576,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if(prefs.enabled()&&prefs.desktopTranslationEnabled())TranslationRuntime.startCompute(this);
+        if(prefs.enabled()&&prefs.desktopTranslationEnabled()||prefs.desktopIntelligenceEnabled())TranslationRuntime.startCompute(this);
         refreshStatus();
     }
 

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(roots_binary_contract LANGUAGES CXX)
+enable_testing()
+add_executable(roots_binary_contract checks.cpp)
+target_compile_features(roots_binary_contract PRIVATE cxx_std_17)
+add_test(NAME roots_binary_contract COMMAND roots_binary_contract "${CMAKE_CURRENT_SOURCE_DIR}/../../protocol/fixtures")
