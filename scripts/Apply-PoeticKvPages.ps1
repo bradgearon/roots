@@ -128,14 +128,14 @@ Edit-Source 'src/llama-graph.cpp' '#include "roots-kv-pages.h"' {
     $s=Replace-One $s '    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;' @'
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (roots_kv_pages::worker() && roots_kv_pages::has(il)) {
-        roots_kv_pages::require_layout(!use_flash_attn && v_trans && n_stream == 1 &&
+        roots_kv_pages::require_layout(!use_flash_attn && v_trans && v->type == GGML_TYPE_F16 && n_stream == 1 &&
             kq_b == nullptr && sinks == nullptr && v_mla == nullptr && n_kv_max == 0);
     }
 '@
     $s=Replace-One $s '        ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);' @'
         // Keep the graph node even before the first restore: cached graph
         // shapes must not bypass the dynamically installed page registry.
-        if (roots_kv_pages::worker() && v_trans && n_stream == 1 &&
+        if (roots_kv_pages::worker() && v_trans && v->type == GGML_TYPE_F16 && n_stream == 1 &&
                 (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_QWEN2 || arch == LLM_ARCH_QWEN3)) {
             auto * resident = ggml_cont(ctx0, v);
             ggml_tensor * inputs[] = { resident, kq };
