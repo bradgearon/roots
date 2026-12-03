@@ -100,7 +100,7 @@ final class MeshPeerAccess {
 
         Set<String> hosts=new HashSet<>(),pins=new HashSet<>();
         for(MeshPeer.Invite peer:peers){
-            if(!hosts.add(peer.host()))return fail(policy,checks,"Peer access","More than one invitation targets the same endpoint.",
+            if(!hosts.add(peer.host()+":"+peer.port()))return fail(policy,checks,"Peer access","More than one invitation targets the same endpoint.",
                 "Keep one current invitation for each peer; do not mix old and current listener sessions.",fromSaved);
             if(!pins.add(peer.pin()))return fail(policy,checks,"Peer access","More than one endpoint uses the same peer identity.",
                 "Keep the intended peer's current invitation once.",fromSaved);
@@ -117,8 +117,8 @@ final class MeshPeerAccess {
                 List<MeshPeer.Invite> old;
                 try{old=source.loadPeers(policy);}catch(Exception|LinkageError unreadable){old=Collections.emptyList();}
                 if(old!=null)for(MeshPeer.Invite peer:old){
-                    if(peer!=null&&policy.pins.contains(peer.pin())&&!pins.contains(peer.pin())&&!hosts.contains(peer.host())){
-                        merged.add(peer);pins.add(peer.pin());hosts.add(peer.host());
+                    if(peer!=null&&policy.pins.contains(peer.pin())&&!pins.contains(peer.pin())&&!hosts.contains(peer.host()+":"+peer.port())){
+                        merged.add(peer);pins.add(peer.pin());hosts.add(peer.host()+":"+peer.port());
                     }
                 }
                 source.savePeers(policy,Collections.unmodifiableList(merged));
