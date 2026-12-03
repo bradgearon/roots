@@ -30,6 +30,8 @@ internal sealed class AstroComputeRuntime
             h?.Gpus.Length>0?h.Gpus.Min(x=>x.FreeMiB):null,
             h?.Gpus.Length>0?h.Gpus.Max(x=>(double)x.UtilizationPercent):null,AstroHardwareReadings.Foreground());
     }
+    internal AstroAccessDecision Access(AstroCapability capability,bool bound,long? permit,bool revoked=false,bool reciprocalEligible=false)=>
+        AstroCapabilityAccess.Evaluate(Stopping.IsCancellationRequested?null:Budget.Policy,capability,bound,permit,revoked,reciprocalEligible);
     internal AstroRemoteCapacity Capacity()
     {
         var c=Budget.Snapshot(sample(),Now());
@@ -45,13 +47,13 @@ internal sealed class AstroComputeRuntime
     // conservatively; do not present it as a reserved GPU allocation.
     internal IDisposable? ReservePoetic(bool gpu,long modelBytes)
     {
-        if(Stopping.IsCancellationRequested||Budget.Policy.ReciprocalOnly||modelBytes<=0)return null;
+        if(Stopping.IsCancellationRequested||modelBytes<=0)return null;
         long needed=checked((modelBytes+1048575)/1048576+1024);
         var s=sample() with{GpuRequired=gpu};
         s=gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
         return Budget.TryReserve(s,Now());
     }
-    internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly&&
+    internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&
         Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
     internal AstroComputeOffer Offer(string owner,string recipient)
     {
