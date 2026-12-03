@@ -185,6 +185,13 @@ internal sealed class CognitiveLotusWindow:Form
         panel.Controls.Add(ButtonFor("Enable Astro sharing (explicit)",async()=>{
             using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/compute/policy",new AstroSharePolicy(Enabled:true,AllowHeadless:true,MaxOperations:1),lifetime.Token);result.Text="Astro sharing enabled; physical hardware checks still apply.";
         }));
+        panel.Controls.Add(ButtonFor("Allow cognitive work from bound Axons",async()=>{
+            if(MessageBox.Show(dialog,"Allow all currently and subsequently bound, unblocked Axons (including automatic Encounters) to request cognitive inference? Hardware limits and explicit per-peer revocations still apply. This does not grant translation or native-worker access.", "Astro bound-device policy",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
+            using var client=Client();await Post<JsonDocument>(client,"bound-compute",new{enabled=true},lifetime.Token);result.Text="Bound-Axon cognitive admission enabled. Translation reciprocity is unchanged.";
+        }));
+        panel.Controls.Add(ButtonFor("Require explicit cognitive grants",async()=>{
+            using var client=Client();await Post<JsonDocument>(client,"bound-compute",new{enabled=false},lifetime.Token);result.Text="Cognitive admission now requires explicit per-peer grants.";
+        }));
         panel.Controls.Add(peers);
         panel.Controls.Add(ButtonFor("Grant selected Axon compute",async()=>{
             if(peers.SelectedItem is not CognitivePeer p)throw new InvalidOperationException("Select a bound peer.");
