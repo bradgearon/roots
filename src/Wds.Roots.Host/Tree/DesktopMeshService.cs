@@ -185,7 +185,14 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         if(!MeshGraphItem.IsHash(grant))throw new InvalidDataException("Invalid member grant.");
         lock(_gate)
         {
-            if(!_peers.Contains(original))throw new IOException("Axon binding changed.");
+            // Concurrent presence and work sessions may redeem the same
+            // invitation. An identical already-installed grant is success,
+            // not a binding change; never overwrite a different route/grant.
+            if(!_peers.Contains(original)){
+                var current=_peers.FirstOrDefault(p=>p.Pin==original.Pin);
+                if(current!=null&&current.Host==original.Host&&current.Port==original.Port&&DesktopMeshIdentity.Equal(current.Token,grant))return;
+                throw new IOException("Axon binding changed.");
+            }
             var updated=_peers.Select(p=>p==original?p with {Token=grant}:p).ToList();
             SavePeers(updated);_peers=updated;
         }
