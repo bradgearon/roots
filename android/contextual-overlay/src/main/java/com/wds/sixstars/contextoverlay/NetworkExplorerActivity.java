@@ -77,7 +77,7 @@ public final class NetworkExplorerActivity extends Activity {
             String id=peer.binding().peer();
             LinearLayout row=RootsUi.card(this,nearby);
             row.addView(RootsUi.text(this,peer.label().isEmpty() ? getString(R.string.roots_ui_axon_1_s, id.substring(0,12)) : peer.label(),15,RootsUi.TEXT,true));
-            row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, (peer.blocked()?getString(R.string.roots_ui_blocked):id.equals(EncounterService.activePeer())?getString(R.string.roots_ui_connected_label):getString(R.string.roots_ui_bound_offline)), peer.received()),13,RootsUi.MUTED,false));
+            row.addView(RootsUi.text(this,getString(R.string.roots_ui_1_s_2_s_received, AxonPresence.label(id,peer.blocked()), peer.received()),13,RootsUi.MUTED,false));
             if(!peer.blocked())for(var card:footprints)if(card.owner().equals(id)){
                 row.addView(RootsUi.text(this,"Signed public Axon sample (not online status)",13,RootsUi.MUTED,false));
                 for(String link:card.links())if(!EncounterBindings.get(this).blocked(link)){
