@@ -174,7 +174,7 @@ final class MeshPeer {
     }
     private static String shortIdentity(Invite invite){return invite.pin().substring(0,12)+"…";}
     private static Trace trace(Invite invite,java.util.function.Consumer<String> progress){
-        Trace trace=new Trace(invite.host()+":"+PORT,shortIdentity(invite),progress);
+        Trace trace=new Trace(invite.host()+":"+invite.port(),shortIdentity(invite),progress);
         trace.add(check("Invitation",PASS,"Mesh v1 invitation parsed; access token present and omitted from this report.",""));
         return trace;
     }
@@ -275,7 +275,8 @@ final class MeshPeer {
         }
         return false;
     }
-    record Invite(String host,String pin,String token){
+    record Invite(String host,String pin,String token,int port){
+        Invite(String host,String pin,String token){this(host,pin,token,PORT);}
         static Invite parse(String value)throws Exception{
             if(value==null||value.length()>1024)throw new IllegalArgumentException("Invalid Roots Mesh invitation.");
             Uri uri=Uri.parse(value.trim());
@@ -284,7 +285,7 @@ final class MeshPeer {
             for(String key:new String[]{"host","port","pin","token"})if(uri.getQueryParameters(key).size()!=1)
                 throw new IllegalArgumentException("Invitation fields must occur exactly once.");
             String host=uri.getQueryParameter("host"),pin=uri.getQueryParameter("pin"),token=uri.getQueryParameter("token"),port=uri.getQueryParameter("port");
-            if(host==null||!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||!"8233".equals(port)||pin==null||!pin.matches("[0-9a-f]{64}")||token==null||!token.matches("[0-9a-f]{64}"))
+            if(host==null||!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||port==null||!port.matches("[0-9]{1,5}")||pin==null||!pin.matches("[0-9a-f]{64}")||token==null||!token.matches("[0-9a-f]{64}"))
                 throw new IllegalArgumentException("Invalid Roots Mesh invitation.");
             StringBuilder normalized=new StringBuilder();
             for(String part:host.split("\\.")){
@@ -292,11 +293,12 @@ final class MeshPeer {
                 if(normalized.length()>0)normalized.append('.');normalized.append(octet);
             }
             host=normalized.toString();
-            return new Invite(host,pin,token);
+            int number=Integer.parseInt(port);if(number<1024||number>65535)throw new IllegalArgumentException("Invalid Mesh port.");
+            return new Invite(host,pin,token,number);
         }
-        @Override public String toString(){return "Roots Mesh invitation for "+host+":"+PORT+" (credentials omitted)";}
+        @Override public String toString(){return "Roots Mesh invitation for "+host+":"+port+" (credentials omitted)";}
         String uri(){return new Uri.Builder().scheme("roots").authority("mesh").path("/v1").appendQueryParameter("host",host)
-            .appendQueryParameter("port",Integer.toString(PORT)).appendQueryParameter("pin",pin).appendQueryParameter("token",token).build().toString();}
+            .appendQueryParameter("port",Integer.toString(port)).appendQueryParameter("pin",pin).appendQueryParameter("token",token).build().toString();}
     }
     static final class PeerKeyManager extends X509ExtendedKeyManager {
         private final MeshTlsIdentity.Identity identity;
@@ -773,12 +775,12 @@ final class MeshPeer {
                 if(remaining<=0)throw new java.net.SocketTimeoutException();
                 java.util.concurrent.ScheduledFuture<?> expiry=DEADLINES.schedule(()->{try{plain.close();}catch(IOException ignored){}},remaining,TimeUnit.MILLISECONDS);
                 try{
-                    plain.connect(new InetSocketAddress(destination,PORT),Math.min(3500,remaining));plain.setSoTimeout(remaining);
-                    trace.pass("TCP","Connected to the invited peer on TCP port "+PORT+".",android.os.SystemClock.elapsedRealtime());
+                    plain.connect(new InetSocketAddress(destination,invite.port()),Math.min(3500,remaining));plain.setSoTimeout(remaining);
+                    trace.pass("TCP","Connected to the invited peer on TCP port "+invite.port()+".",android.os.SystemClock.elapsedRealtime());
                     trace.begin("TLS",android.os.SystemClock.elapsedRealtime());
                     pin=new MeshTlsPin(invite.pin());
                     SSLContext tls=SSLContext.getInstance("TLS");tls.init(null,new javax.net.ssl.TrustManager[]{pin},random);
-                    SSLSocket socket=(SSLSocket)tls.getSocketFactory().createSocket(plain,invite.host(),PORT,true);
+                    SSLSocket socket=(SSLSocket)tls.getSocketFactory().createSocket(plain,invite.host(),invite.port(),true);
                     try{
                         remaining=exchangeRemaining(stopAt,sessions);if(remaining<=0)throw new java.net.SocketTimeoutException();
                         socket.setUseClientMode(true);
