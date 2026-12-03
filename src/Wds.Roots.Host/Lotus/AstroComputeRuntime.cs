@@ -51,6 +51,12 @@ internal sealed class AstroComputeRuntime
         s=gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
         return Budget.TryReserve(s,Now());
     }
+    // A hosted model is already resident in its own service; reserve one
+    // operation in the shared physical budget, not another full model allocation.
+    internal IDisposable? ReserveHosted()=>Stopping.IsCancellationRequested||Budget.Policy.ReciprocalOnly?null:
+        Budget.TryReserve(sample() with{GpuRequired=true},Now());
+    internal bool MayContinueHosted()=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly&&
+        Budget.MayContinue(sample() with{GpuRequired=true},Now());
     internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly&&
         Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
     internal AstroComputeOffer Offer(string owner,string recipient)
