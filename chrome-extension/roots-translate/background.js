@@ -419,6 +419,7 @@ async function openSocket(token,lanConfig=null) {
     }
     function success() {
       if (settled) return;
+      if(socket!==ws||ws.readyState!==WebSocket.OPEN){fail(new Error("translation_binding_changed"));return;}
       settled = true;
       clearTimeout(timer);
       socketAuthenticated = true;
@@ -539,7 +540,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     // A delayed storage notification must not cancel a connection already
     // started for the exact newly saved key.
     const next=changes.token?.newValue?.toLowerCase();
-    if(!next||next!==routeKey||changes.hostBinding&&!changes.hostBinding.newValue)resetRoute();
+    if(changes.token&&next!==routeKey||changes.hostBinding&&!changes.hostBinding.newValue)resetRoute();
     void maintainConnection(true);
   }
 });
