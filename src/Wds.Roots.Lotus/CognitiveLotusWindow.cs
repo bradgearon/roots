@@ -187,6 +187,7 @@ internal sealed class CognitiveLotusWindow:Form
         panel.Controls.Add(peers);
         panel.Controls.Add(ButtonFor("Grant selected Axon compute",async()=>{
             if(peers.SelectedItem is not CognitivePeer p)throw new InvalidOperationException("Select a bound peer.");
+            if(!p.CanWork&&MessageBox.Show(dialog,"Allow this Encounter identity to execute its cognitive Lotuses using this node’s GPU? This is separate from public knowledge exchange and lasts until revoked or host restart.", "Grant Lotus compute",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
             using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/compute/grant",new{pin=p.Pin,enabled=true},lifetime.Token);result.Text="Compute granted to "+p.Pin[..12];
         }));
         panel.Controls.Add(ButtonFor("Revoke selected Axon compute",async()=>{
@@ -239,7 +240,7 @@ internal sealed class CognitiveLotusWindow:Form
                 (s.Busy?" · native slot busy":"")+" · Astro "+(s.AstroSharing?"on":"off")+
                 (s.ArmedOwner==null?"":" · worker armed until "+s.ArmUntil.LocalDateTime.ToString("T"));
             var old=(workers.SelectedItem as Worker)?.Pin;
-            var options=new[]{new Worker(null,"Local GPU / selected local backend")}.Concat(s.Peers.Select(p=>new Worker(p.Pin,p.ToString()))).ToArray();
+            var options=new[]{new Worker(null,"Local GPU / selected local backend")}.Concat(s.Peers.Where(p=>p.CanWork).Select(p=>new Worker(p.Pin,p.ToString()))).ToArray();
             if(!options.SequenceEqual(workers.Items.Cast<Worker>()))
             {workers.Items.Clear();workers.Items.AddRange(options);workers.SelectedIndex=Math.Max(0,Array.FindIndex(options,w=>w.Pin==old));}
             UpdateList(await client.GetFromJsonAsync<CognitiveSummary[]>("list",Json,ct)??[]);
