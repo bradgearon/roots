@@ -112,16 +112,34 @@ public final class CognitiveLotusActivity extends Activity {
             try{
                 T result=work.run();
                 main.post(()->{if(closed)return;busy=false;
-                    try{done.accept(result);}catch(Exception error){failure(error);}
+                    try{done.accept(result);}catch(Exception error){foregroundFailure(error);}
                     finally{if(!busy)schedule(1000);}
                 });
             }catch(Exception error){
-                main.post(()->{if(closed)return;busy=false;failure(error);schedule(5000);});
+                main.post(()->{if(closed)return;busy=false;foregroundFailure(error);schedule(5000);});
             }
         });
     }
     private void failure(Exception error){
         String message=error.getMessage();status.setText(message==null?"Lotus connection failed ("+error.getClass().getSimpleName()+")":message);
+    }
+    private String explain(Exception error){
+        if(error instanceof MeshConnectionDiagnostics.Failure f){
+            String next=f.check.nextStep();
+            return f.getMessage()+(next==null||next.isBlank()?"":"\n\n"+next);
+        }
+        String message=error.getMessage();
+        return message==null?"Lotus connection failed ("+error.getClass().getSimpleName()+")":message;
+    }
+    private void foregroundFailure(Exception error){
+        String message=explain(error);status.setText(message);
+        if(!closed&&!isFinishing()&&active)new AlertDialog.Builder(this)
+            .setTitle("Lotus request could not complete").setMessage(message).setPositiveButton("OK",null).show();
+    }
+    private String executionNotice(JSONObject state){
+        String code=state.optString("executionBlock","");
+        if(code.isEmpty()||"null".equals(code))return "";
+        return explain(MeshConnectionDiagnostics.protocolFailure(code));
     }
     private List<Host> hosts()throws Exception{
         List<Host> out=new ArrayList<>();
@@ -133,7 +151,7 @@ public final class CognitiveLotusActivity extends Activity {
             if(hosts.isEmpty())throw new IllegalArgumentException("Bind a desktop private Axon in Roots Mesh first.");
             String[] labels=hosts.stream().map(Host::label).toArray(String[]::new);
             new AlertDialog.Builder(this).setTitle(title).setItems(labels,(d,i)->{
-                try{selected.accept(hosts.get(i));}catch(Exception e){failure(e);}
+                try{selected.accept(hosts.get(i));}catch(Exception e){foregroundFailure(e);}
             }).setNegativeButton("Cancel",null).show();
             status.setText("Select the primary device.");
         });
@@ -141,12 +159,13 @@ public final class CognitiveLotusActivity extends Activity {
     private void createDialog(){
         chooseHost("Select Lotus leader",host->request("Checking leader intelligence and bound Axons…",()->new CreateOptions(client.catalog(host.pin(),0),hosts()),options->{
             JSONObject catalog=options.catalog();
-            if(!catalog.optBoolean("canCreate"))throw new IllegalArgumentException("Enable Astro sharing and the phone's compute grant on the primary.");
-            if(!catalog.optBoolean("configured")&&!catalog.optBoolean("ready"))
-                throw new IllegalArgumentException("Configure a trusted Lotus model on the primary once.");
+            if(!catalog.optBoolean("canCreate"))throw new IllegalArgumentException(
+                "This leader does not allow creation from the phone yet. Update the desktop host to the current branch and ensure the phone is mutually bound. Older hosts also require an Astro compute grant before creating.");
+            String waiting=executionNotice(catalog);
             LinearLayout panel=RootsUi.column(this);panel.setPadding(dp(18),dp(8),dp(18),dp(8));
             TextView info=RootsUi.text(this,"Primary: "+host.label()+"\nModel: "+(catalog.isNull("model")?"Configured primary model":catalog.optString("model")),13,RootsUi.MUTED,false);
             panel.addView(info);
+            if(!waiting.isEmpty())panel.addView(RootsUi.text(this,"You can create now. Execution will wait.\n"+waiting,13,RootsUi.MUTED,false));
             EditText title=edit("Title",160,1),objective=edit("Persistent objective",6000,4);panel.addView(title);panel.addView(objective);
             List<Worker> workers=new ArrayList<>();workers.add(new Worker("","Leader GPU / configured model"));
             java.util.Set<String> leaderPeers=new java.util.HashSet<>();
@@ -183,12 +202,13 @@ public final class CognitiveLotusActivity extends Activity {
                 if(createId.isEmpty()||!host.pin().equals(createPrimary)||!name.equals(createTitle)||!goal.equals(createObjective)||!w.equals(createWorker)||!selected.equals(createParticipants)){
                     createId=CognitiveLotusClient.id();createPrimary=host.pin();createTitle=name;createObjective=goal;createWorker=w;createParticipants=new ArrayList<>(selected);
                 }
-                String id=createId;dialog.dismiss();
+                String id=createId;
                 request("Creating Lotus on primary…",()->client.create(host.pin(),id,name,goal,w.isEmpty()?null:w,selected),result->{
-                    createId="";select(result.getJSONObject("info").getString("address"));status.setText("Lotus created.");
+                    createId="";dialog.dismiss();select(result.getJSONObject("info").getString("address"));
+                    String notice=executionNotice(result);status.setText(notice.isEmpty()?"Lotus created.":"Lotus created. "+notice);
                 });
             }));
-            dialog.show();status.setText("Ready to create.");
+            dialog.show();status.setText(waiting.isEmpty()?"Ready to create.":"Ready to create; GPU execution is waiting.");
         }));
     }
     private List<Entry> catalog(String pin)throws Exception{
@@ -338,7 +358,8 @@ public final class CognitiveLotusActivity extends Activity {
             try{JSONObject response=client.open(a,after);main.post(()->{
                 polling=false;if(closed)return;
                 if(busy||!address.equals(a)||cursor!=after){if(!busy)schedule(1000);return;}
-                try{append(response);status.setText("Connected to private primary");}
+                try{append(response);String notice=executionNotice(response.getJSONObject("summary"));
+                    status.setText(notice.isEmpty()?"Connected to private leader":notice);}
                 catch(Exception e){failure(e);schedule(5000);}
             });}
             catch(Exception error){main.post(()->{polling=false;if(!closed&&!busy){failure(error);schedule(5000);}});}
