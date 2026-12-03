@@ -104,7 +104,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
-        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment,networkProfile?.ListenPort??meshPort).Uri).ToArray();
+        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment,(networkProfile==null?meshPort:ListenerPort)).Uri).ToArray();
     }
     public void Enable(bool enabled)
     {
@@ -287,7 +287,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
                         }
-                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp){
+                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp or CognitiveJoinOp or CognitiveDecideOp){
                             await AcceptCognitiveControlAsync(tls,member,grant,enroll,request,work.Token);return;
                         }
                         if(first&&op==CognitiveWorkerOp){
