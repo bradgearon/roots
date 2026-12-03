@@ -10,6 +10,7 @@ internal sealed partial class DesktopMeshService
 {
     const string CognitiveOpenOp="lotus.cognitive.open.v1",CognitiveInstructionOp="lotus.cognitive.instruction.v1",
         CognitiveCreateOp="lotus.cognitive.create.v1",CognitiveCatalogOp="lotus.cognitive.catalog.v1",
+        CognitiveJoinOp="lotus.cognitive.join.v1",CognitiveDecideOp="lotus.cognitive.join-decision.v1",
         CognitiveWorkerOp="lotus.cognitive.worker.v2";
     CognitiveLotusStore? cognitiveStore;
     Task? cognitiveQueue;
@@ -62,14 +63,54 @@ internal sealed partial class DesktopMeshService
             if(CognitiveCreatorGrant(actor)==null)throw new InvalidOperationException("Lotus compute permission required.");
             if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))
                 throw new InvalidOperationException("Configure the primary model first.");
-            if(request.Worker!=null&&!PrivateAllowed(request.Worker))throw new ArgumentException("Private worker required.");
+            ValidateCognitiveParticipants(request);
             var result=CognitiveStore.Create(request,actor);KickCognitive();return result;
         }
+    }
+    void ValidateCognitiveParticipants(CognitiveCreate request)
+    {
+        if(request.Worker!=null&&!PrivateAllowed(request.Worker))throw new ArgumentException("Select a bound private worker.");
+        if(request.Participants is {Length:>8}||(request.Participants??[]).Any(p=>p!=_identity.Pin&&!PrivateAllowed(p)))
+            throw new ArgumentException("All participants must be bound on the leader.");
+    }
+    CognitiveJoinReceipt JoinCognitiveFor(CognitiveJoin request,string actor)
+    {
+        lock(_gate){
+            if(actor!=_identity.Pin&&!PrivateAllowed(actor))throw new ArgumentException("Private Axon required.");
+            if(request.Nodes==null||request.Nodes.Length>8||request.Nodes.Any(p=>p!=_identity.Pin&&!PrivateAllowed(p)))
+                throw new ArgumentException("Selected nodes must also be bound on the leader.");
+            return CognitiveStore.Join(request,actor);
+        }
+    }
+    CognitiveJoinReceipt DecideCognitiveFor(CognitiveJoinDecision request,string actor)
+    {
+        lock(_gate){
+            if(actor!=_identity.Pin&&!PrivateAllowed(actor))throw new ArgumentException("Private Axon required.");
+            return CognitiveStore.Decide(request,actor,p=>p==_identity.Pin||PrivateAllowed(p));
+        }
+    }
+    internal async Task<CognitiveJoinReceipt> JoinCognitiveAsync(CognitiveJoin request,CancellationToken ct)
+    {
+        var address=CognitiveLotusAddress.Parse(request.Address);
+        if(address.Primary==_identity.Pin)return JoinCognitiveFor(request,_identity.Pin);
+        var receipt=await RouteCognitiveAsync<CognitiveJoinReceipt>(address,CognitiveJoinOp,request,ct);
+        if(receipt.Address!=request.Address||receipt.RequestId==Guid.Empty||receipt.Status is not ("Pending" or "Approved" or "Declined"))
+            throw new InvalidDataException("Lotus join receipt correlation.");
+        return receipt;
+    }
+    internal async Task<CognitiveJoinReceipt> DecideCognitiveAsync(CognitiveJoinDecision request,CancellationToken ct)
+    {
+        var address=CognitiveLotusAddress.Parse(request.Address);
+        if(address.Primary==_identity.Pin)return DecideCognitiveFor(request,_identity.Pin);
+        var receipt=await RouteCognitiveAsync<CognitiveJoinReceipt>(address,CognitiveDecideOp,request,ct);
+        if(receipt.Address!=request.Address||receipt.RequestId!=request.RequestId||receipt.Status is not ("Approved" or "Declined"))
+            throw new InvalidDataException("Lotus decision receipt correlation.");
+        return receipt;
     }
     internal CognitiveSummary[] ListCognitive()=>CognitiveStore.List();
     internal CognitiveSummary CreateCognitive(CognitiveCreate request)
     {
-        if(request.Worker!=null&&!PrivateAllowed(request.Worker))throw new ArgumentException("Select a bound private worker.");
+        ValidateCognitiveParticipants(request);
         var result=CognitiveStore.Create(request);KickCognitive();return result;
     }
     internal async Task<CognitiveView> OpenCognitiveAsync(CognitiveOpen request,CancellationToken ct)
@@ -119,6 +160,16 @@ internal sealed partial class DesktopMeshService
                 {await WriteAsync(tls,Error("lotus_model_not_configured"),ct);return;}
                 var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
                 result=CreateCognitiveFor(input,member);
+            }
+            else if(op==CognitiveJoinOp)
+            {
+                var input=request["data"]?.Deserialize<CognitiveJoin>(WireOptions)??throw new ArgumentException("Missing join request.");
+                result=JoinCognitiveFor(input,member);
+            }
+            else if(op==CognitiveDecideOp)
+            {
+                var input=request["data"]?.Deserialize<CognitiveJoinDecision>(WireOptions)??throw new ArgumentException("Missing join decision.");
+                result=DecideCognitiveFor(input,member);
             }
             else if(op==CognitiveOpenOp)
             {
