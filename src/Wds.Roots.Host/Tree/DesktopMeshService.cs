@@ -68,7 +68,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             return new {ok=true,running=true};
         }
     }
-    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null,int meshPort=Port,bool privateOnly=false)
+    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null,int meshPort=Port,bool privateOnly=false,MeshNetworkProfile? encounterNetworkProfile=null)
     {
         if(tree==null&&networkProfile==null)throw new ArgumentNullException(nameof(tree));
         _tree=tree!;_directory=directory;_lan=lan;this.networkProfile=networkProfile;this.meshPort=meshPort;
@@ -82,11 +82,11 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         OpenContributionLedger();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
-        if(!privateOnly&&networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
+        if(encounterNetworkProfile!=null||!privateOnly&&networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
         {
             try{
-                _public=new DesktopPublicAxonService(_tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));
-                _public.StartCognitiveControl(_identity.Certificate,AcceptEncounterCognitive);
+                _public=new DesktopPublicAxonService(_tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"),discover:encounterNetworkProfile==null);
+                _public.StartCognitiveControl(_identity.Certificate,AcceptEncounterCognitive,encounterNetworkProfile);
             }
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
