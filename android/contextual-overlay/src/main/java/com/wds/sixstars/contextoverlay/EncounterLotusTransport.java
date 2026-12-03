@@ -72,6 +72,7 @@ final class EncounterLotusTransport {
             try(SSLSocket tls=EncounterTls.client(raw)){
                 tls.setSoTimeout(8000);
                 EncounterChannel channel=EncounterTls.authenticate(tls,EncounterService.identity(),true,id);
+                AxonPresence.observe(id);
                 if(!bound(app,id)||!route.equals(EncounterLanUpgrade.wifi(app)))throw new IOException("The bound Axon route changed.");
                 JSONObject message=new JSONObject().put("version",1).put("op",op).put("data",data);
                 channel.send(message.toString().getBytes(StandardCharsets.UTF_8));
