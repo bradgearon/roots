@@ -21,6 +21,10 @@ internal static class CognitiveLotusRoutes
         routes.MapPost("/create",(CognitiveCreate request)=>Results.Json(mesh().CreateCognitive(request)));
         routes.MapPost("/open",async (CognitiveOpen request,HttpContext ctx)=>
             Results.Json(await mesh().OpenCognitiveAsync(request,ctx.RequestAborted)));
+        routes.MapPost("/join",async (CognitiveJoin request,HttpContext ctx)=>
+            Results.Json(await mesh().JoinCognitiveAsync(request,ctx.RequestAborted)));
+        routes.MapPost("/join-decision",async (CognitiveJoinDecision request,HttpContext ctx)=>
+            Results.Json(await mesh().DecideCognitiveAsync(request,ctx.RequestAborted)));
         routes.MapPost("/instruction",async (CognitiveInstruction request,HttpContext ctx)=>
             Results.Json(await mesh().InstructCognitiveAsync(request,ctx.RequestAborted)));
     }
