@@ -5,7 +5,7 @@ public enum AstroForeground { Unknown=0, Clear=1, Busy=2 }
 // Admission estimates, not an allocation of physical VRAM or a preemption promise.
 public sealed record AstroSharePolicy(bool Enabled=false,bool AllowHeadless=false,int MaxOperations=2,
     int RamFloorMiB=2048,int VramFloorMiB=512,int MaxCpuPercent=75,int MaxGpuPercent=70,
-    bool ReciprocalOnly=false,int StarterOperations=4)
+    bool ReciprocalOnly=false,int StarterOperations=4,bool AllowBoundCognitive=false)
 {
     public void Validate()
     {
