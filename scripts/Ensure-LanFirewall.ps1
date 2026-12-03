@@ -1,6 +1,6 @@
 # Only the explicitly requested LAN bridge is opened. Never elevate the host.
 [CmdletBinding()]
-param([switch]$Apply, [ValidateSet(8221, 8223, 8225, 8226, 8233, 5353)][int]$Port = 8223, [ValidateSet('TCP','UDP')][string]$Protocol = 'TCP')
+param([switch]$Apply, [ValidateSet(8221, 8223, 8225, 8226, 8233, 8235, 8333, 8433, 8533, 8633, 8733, 8833, 8933, 9033, 5353)][int]$Port = 8223, [ValidateSet('TCP','UDP')][string]$Protocol = 'TCP')
 
 $ErrorActionPreference = 'Stop'
 $protocolLabel = if ($Protocol -eq 'TCP') { 'Tcp' } else { 'Udp' }
