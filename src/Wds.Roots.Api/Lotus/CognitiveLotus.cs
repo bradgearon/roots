@@ -40,10 +40,10 @@ public sealed record CognitiveLotusInfo(string Address,string Title,string Objec
 public sealed record CognitiveCatalog(int After=0);
 public sealed record CognitiveListEntry(string Address,string Title,string Status,int Pending);
 public sealed record CognitiveCatalogPage(string Primary,bool CanCreate,bool Configured,bool Ready,string? Model,
-    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next);
+    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next,string? ExecutionBlock=null);
 public sealed record CognitiveEvent(int Sequence,Guid RequestId,string Kind,string Actor,string Text,DateTimeOffset At,
     PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null,PoeticPageStats? PageStats=null);
-public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status);
+public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status,string? ExecutionBlock=null);
 public sealed record CognitiveView(CognitiveSummary Summary,CognitiveEvent[] Events,CognitiveJoinRecord[]? JoinRequests=null);
 public sealed record CognitivePeer(string Pin,string Host)
 {
@@ -144,7 +144,8 @@ public sealed class CognitiveLotusStore
                     throw new ArgumentException("Lotus creation ID already used.");
                 return Summary(old);
             }
-            if(documents.Count>=MaxLotuses)throw new InvalidOperationException("Lotus journal capacity.");
+            if(documents.Count>=MaxLotuses||creator!=primary&&documents.Values.Count(d=>d.Info.Owner==creator)>=32)
+                throw new InvalidOperationException("Lotus journal capacity.");
             var info=new CognitiveLotusInfo(new CognitiveLotusAddress(primary,request.Id).ToString(),request.Title,request.Objective,
                 primary,request.Worker,DateTimeOffset.UtcNow,creator,participants);
             var doc=With(new(info,[]),request.Id,"Instruction",creator,"Begin working on the objective.");
@@ -152,14 +153,14 @@ public sealed class CognitiveLotusStore
         }
     }
     public CognitiveSummary[] List(){lock(gate)return documents.Values.OrderByDescending(d=>d.Info.Created).Select(Summary).ToArray();}
-    public (CognitiveListEntry[] Items,int? Next) Catalog(string actor,int after)
+    public (CognitiveListEntry[] Items,int? Next) Catalog(string actor,int after,Func<CognitiveSummary,CognitiveSummary>? describe=null)
     {
         if(after<0||after>MaxLotuses)throw new ArgumentException("Invalid Lotus catalog cursor.");
         lock(gate)
         {
             var items=documents.Values.Where(d=>d.Info.Contains(actor))
                 .OrderByDescending(d=>d.Info.Created).ThenBy(d=>d.Info.Address,StringComparer.Ordinal)
-                .Select(d=>{var s=Summary(d);return new CognitiveListEntry(d.Info.Address,d.Info.Title,s.Status,s.Pending);}).ToArray();
+                .Select(d=>{var s=Summary(d);s=describe?.Invoke(s)??s;return new CognitiveListEntry(d.Info.Address,d.Info.Title,s.Status,s.Pending);}).ToArray();
             int next=Math.Min(items.Length,after+24);
             return (items.Skip(after).Take(24).ToArray(),next<items.Length?next:null);
         }
@@ -242,11 +243,11 @@ public sealed class CognitiveLotusStore
             Save(CognitiveLotusAddress.Parse(request.Address).Id,doc);return doc.Events[^1];
         }
     }
-    public CognitiveTurn? StartNext()
+    public CognitiveTurn? StartNext(Func<CognitiveLotusInfo,bool>? eligible=null)
     {
         lock(gate)
         {
-            var next=documents.Values.Select(d=>(Doc:d,Instruction:Pending(d).FirstOrDefault()))
+            var next=documents.Values.Where(d=>eligible==null||eligible(d.Info)).Select(d=>(Doc:d,Instruction:Pending(d).FirstOrDefault()))
                 .Where(x=>x.Instruction!=null).OrderBy(x=>x.Instruction!.At).FirstOrDefault();
             if(next.Doc==null||next.Instruction==null)return null;
             var doc=next.Doc;var instruction=next.Instruction;
