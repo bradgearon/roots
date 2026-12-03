@@ -14,6 +14,7 @@ internal sealed partial class DesktopMeshService
         CognitiveWorkerOp="lotus.cognitive.worker.v2";
     CognitiveLotusStore? cognitiveStore;
     readonly Dictionary<string,long> cognitiveEncounterGrants=new(StringComparer.Ordinal);
+    readonly HashSet<string> cognitiveRevoked=new(StringComparer.Ordinal);
     string? EncounterLeader
     {
         get{
@@ -48,23 +49,26 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             if(request.Owner!=null&&(!PrivateAllowed(request.Owner)||poeticProvider==null||
-                compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false}))
+                compute?.Budget.Policy is not {Enabled:true}))
                 throw new ArgumentException("Prepare the model, enable Astro sharing and select a bound owner.");
             cognitiveArmedOwner=request.Owner;
             cognitiveArmUntil=request.Owner==null?default:DateTimeOffset.UtcNow.AddHours(1);
             return CognitiveStatus();
         }
     }
-    // Mobile creator consent uses the existing private Axon compute grant.
-    long? CognitiveCreatorGrant(string actor)
+    // Compute permission applies to the bound identity, not the Lotus.
+    AstroAccessDecision CognitiveAccess(string actor)
     {
         lock(_gate){
-            if(compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false}||_lifetime.IsCancellationRequested)return null;
-            if(PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch))return epoch;
-            if(EncounterAllowed(actor)&&cognitiveEncounterGrants.TryGetValue(actor,out epoch))return epoch;
-            return null;
+            bool bound=CognitiveBound(actor);
+            long? permit=null;
+            if(PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch))permit=epoch;
+            if(EncounterAllowed(actor)&&cognitiveEncounterGrants.TryGetValue(actor,out epoch))permit=epoch;
+            return compute?.Access(AstroCapability.Cognitive,bound,permit,cognitiveRevoked.Contains(actor))
+                ??AstroCapabilityAccess.Evaluate(null,AstroCapability.Cognitive,bound,permit);
         }
     }
+    long? CognitiveCreatorGrant(string actor)=>CognitiveAccess(actor).Permit;
     // A private binding authorizes bounded journal creation; it does not
     // authorize GPU execution. Keep the queued objective while the leader
     // awaits the separate compute grant or a locally configured model.
@@ -73,11 +77,8 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             if(owner!=_identity.Pin){
-                if(!CognitiveBound(owner))return "lotus_private_binding_required";
-                if(compute==null)return "lotus_astro_unavailable";
-                if(!compute.Budget.Policy.Enabled)return "lotus_astro_disabled";
-                if(compute.Budget.Policy.ReciprocalOnly)return "lotus_astro_reciprocal_only";
-                if(CognitiveCreatorGrant(owner)==null)return "lotus_compute_not_granted";
+                var admission=CognitiveAccess(owner);
+                if(!admission.Allowed)return admission.Reason=="binding_required"?"lotus_private_binding_required":"lotus_"+admission.Reason;
             }
             if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))return "lotus_model_not_configured";
             if(worker!=null&&!PrivateAllowed(worker))return "lotus_worker_unbound";
