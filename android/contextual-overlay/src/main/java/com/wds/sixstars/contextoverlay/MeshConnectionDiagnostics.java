@@ -51,6 +51,8 @@ final class MeshConnectionDiagnostics {
             case "unsupported_version": return new Failure("Protocol","The peer does not support this Mesh protocol version.","Update both Roots installations to compatible versions.");
             case "unsupported_operation": return new Failure("Protocol","The peer does not support this request.","Update both Roots installations to compatible versions.");
             case "invalid_request": return new Failure("Protocol","The peer rejected the request format.","Update both Roots installations and test again.");
+            case "lotus_encounter_binding_required": return new Failure("Authorization","The leader no longer recognizes your Encounter Axon identity or has blocked it.","Check the existing Roots Encounters connection on both devices; no legacy .axon invitation is required.");
+            case "lotus_participant_unbound": return new Failure("Authorization","A selected Axon is not bound on the Lotus leader.","Choose Axons that are already bound on both devices, or reconnect the missing participant.");
             case "lotus_private_binding_required": return new Failure("Authorization","The leader has not bound this phone as a private Axon.","On the leader, open Mesh setup and bind the phone's own Mesh invitation. Do not share its private token publicly.");
             case "lotus_astro_unavailable": return new Failure("Intelligence","The leader's Astro runtime is unavailable.","Start or restart the Roots host on the leader.");
             case "lotus_astro_disabled": return new Failure("Authorization","GPU execution is waiting for Astro sharing.","On the leader, enable Astro sharing in Mesh setup.");
