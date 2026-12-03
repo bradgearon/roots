@@ -13,17 +13,33 @@ internal sealed partial class DesktopMeshService
         CognitiveJoinOp="lotus.cognitive.join.v1",CognitiveDecideOp="lotus.cognitive.join-decision.v1",
         CognitiveWorkerOp="lotus.cognitive.worker.v2";
     CognitiveLotusStore? cognitiveStore;
+    readonly Dictionary<string,long> cognitiveEncounterGrants=new(StringComparer.Ordinal);
+    string? EncounterLeader
+    {
+        get{
+            if(_public!=null)return _public.Identity;
+            string marker=Path.Combine(_directory,"External","identity.id");
+            if(!File.Exists(marker))return null;
+            string id=File.ReadAllText(marker).Trim();
+            return PoeticCache.IsDigest(id)?id:null;
+        }
+    }
+    bool LocalCognitiveLeader(string id)=>id==_identity.Pin||id==EncounterLeader;
+    bool EncounterAllowed(string id)=>_lan&&_public?.IsBound(id)==true&&!_lifetime.IsCancellationRequested;
+    bool CognitiveBound(string id)=>PrivateAllowed(id)||EncounterAllowed(id);
+    CognitivePeer[] EncounterPeers(string? exclude=null)=>_public?.Peers().Where(p=>!p.Blocked&&p.Pin!=exclude).OrderBy(p=>p.Pin,StringComparer.Ordinal)
+        .Take(64).Select(p=>new CognitivePeer(p.Pin,"Encounter · "+p.Host,false)).ToArray()??[];
     Task? cognitiveQueue;
     string? cognitiveArmedOwner;
     DateTimeOffset cognitiveArmUntil;
     CognitiveLotusStore CognitiveStore
     {
-        get{lock(_gate)return cognitiveStore??=new(Path.Combine(_directory,"Lotuses"),_identity.Pin);}
+        get{lock(_gate)return cognitiveStore??=new(Path.Combine(_directory,"Lotuses"),_identity.Pin,EncounterLeader);}
     }
     internal CognitiveStatus CognitiveStatus()
     {
         lock(_gate)return new(_identity.Pin,poeticProvider!=null,poeticActive!=null||poeticPreparing,
-            poeticProvider?.ModelName,poeticProvider?.Profile,_peers.Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),
+            poeticProvider?.ModelName,poeticProvider?.Profile,_peers.Select(p=>new CognitivePeer(p.Pin,p.Host)).Concat(EncounterPeers()).DistinctBy(p=>p.Pin).ToArray(),
             cognitiveArmUntil>DateTimeOffset.UtcNow?cognitiveArmedOwner:null,cognitiveArmUntil,compute?.Budget.Policy.Enabled??false);
     }
     internal CognitiveStatus ArmCognitive(CognitiveArm request)
@@ -41,8 +57,12 @@ internal sealed partial class DesktopMeshService
     // Mobile creator consent uses the existing private Axon compute grant.
     long? CognitiveCreatorGrant(string actor)
     {
-        lock(_gate)return PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch)&&
-            compute?.Budget.Policy is {Enabled:true,ReciprocalOnly:false}&&!_lifetime.IsCancellationRequested?epoch:null;
+        lock(_gate){
+            if(compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false}||_lifetime.IsCancellationRequested)return null;
+            if(PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch))return epoch;
+            if(EncounterAllowed(actor)&&cognitiveEncounterGrants.TryGetValue(actor,out epoch))return epoch;
+            return null;
+        }
     }
     // A private binding authorizes bounded journal creation; it does not
     // authorize GPU execution. Keep the queued objective while the leader
@@ -52,7 +72,7 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             if(owner!=_identity.Pin){
-                if(!PrivateAllowed(owner))return "lotus_private_binding_required";
+                if(!CognitiveBound(owner))return "lotus_private_binding_required";
                 if(compute==null)return "lotus_astro_unavailable";
                 if(!compute.Budget.Policy.Enabled)return "lotus_astro_disabled";
                 if(compute.Budget.Policy.ReciprocalOnly)return "lotus_astro_reciprocal_only";
@@ -83,7 +103,7 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             bool canCreate=PrivateAllowed(actor);
-            var page=CognitiveStore.Catalog(actor,request.After,DescribeCognitive);
+            var page=CognitiveStore.Catalog(actor,request.After,DescribeCognitive,_identity.Pin);
             return new(_identity.Pin,canCreate,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
                 canCreate?poeticProvider?.ModelName:null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
@@ -109,7 +129,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate){
             if(actor!=_identity.Pin&&!PrivateAllowed(actor))throw new ArgumentException("Private Axon required.");
-            if(request.Nodes==null||request.Nodes.Length>8||request.Nodes.Any(p=>p!=_identity.Pin&&!PrivateAllowed(p)))
+            if(request.Nodes==null||request.Nodes.Length>8||request.Nodes.Any(p=>!LocalCognitiveLeader(p)&&!(CognitiveLotusAddress.Parse(request.Address).Primary==EncounterLeader?EncounterAllowed(p):PrivateAllowed(p))))
                 throw new ArgumentException("Selected nodes must also be bound on the leader.");
             return CognitiveStore.Join(request,actor);
         }
@@ -118,13 +138,13 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate){
             if(actor!=_identity.Pin&&!PrivateAllowed(actor))throw new ArgumentException("Private Axon required.");
-            return CognitiveStore.Decide(request,actor,p=>p==_identity.Pin||PrivateAllowed(p));
+            return CognitiveStore.Decide(request,actor,p=>LocalCognitiveLeader(p)||(CognitiveLotusAddress.Parse(request.Address).Primary==EncounterLeader?EncounterAllowed(p):PrivateAllowed(p)));
         }
     }
     internal async Task<CognitiveJoinReceipt> JoinCognitiveAsync(CognitiveJoin request,CancellationToken ct)
     {
         var address=CognitiveLotusAddress.Parse(request.Address);
-        if(address.Primary==_identity.Pin)return JoinCognitiveFor(request,_identity.Pin);
+        if(LocalCognitiveLeader(address.Primary))return JoinCognitiveFor(request,_identity.Pin);
         var receipt=await RouteCognitiveAsync<CognitiveJoinReceipt>(address,CognitiveJoinOp,request,ct);
         if(receipt.Address!=request.Address||receipt.RequestId==Guid.Empty||receipt.Status is not ("Pending" or "Approved" or "Declined"))
             throw new InvalidDataException("Lotus join receipt correlation.");
@@ -133,7 +153,7 @@ internal sealed partial class DesktopMeshService
     internal async Task<CognitiveJoinReceipt> DecideCognitiveAsync(CognitiveJoinDecision request,CancellationToken ct)
     {
         var address=CognitiveLotusAddress.Parse(request.Address);
-        if(address.Primary==_identity.Pin)return DecideCognitiveFor(request,_identity.Pin);
+        if(LocalCognitiveLeader(address.Primary))return DecideCognitiveFor(request,_identity.Pin);
         var receipt=await RouteCognitiveAsync<CognitiveJoinReceipt>(address,CognitiveDecideOp,request,ct);
         if(receipt.Address!=request.Address||receipt.RequestId!=request.RequestId||receipt.Status is not ("Approved" or "Declined"))
             throw new InvalidDataException("Lotus decision receipt correlation.");
@@ -164,7 +184,7 @@ internal sealed partial class DesktopMeshService
     internal async Task<CognitiveView> OpenCognitiveAsync(CognitiveOpen request,CancellationToken ct)
     {
         var address=CognitiveLotusAddress.Parse(request.Address);
-        if(address.Primary==_identity.Pin)return OpenCognitiveFor(request,_identity.Pin);
+        if(LocalCognitiveLeader(address.Primary))return OpenCognitiveFor(request,_identity.Pin);
         var view=await RouteCognitiveAsync<CognitiveView>(address,CognitiveOpenOp,request,ct);
         if(view.Summary.Info.Address!=request.Address||view.Summary.Info.Primary!=address.Primary||
             view.Events.Length>2||view.Events.Where((e,i)=>e.Sequence!=request.After+i+1).Any())
@@ -174,7 +194,7 @@ internal sealed partial class DesktopMeshService
     internal async Task<CognitiveEvent> InstructCognitiveAsync(CognitiveInstruction request,CancellationToken ct)
     {
         var address=CognitiveLotusAddress.Parse(request.Address);
-        if(address.Primary==_identity.Pin)
+        if(LocalCognitiveLeader(address.Primary))
         {
             var result=CognitiveStore.Instruct(request,_identity.Pin);KickCognitive();return result;
         }
@@ -191,6 +211,58 @@ internal sealed partial class DesktopMeshService
         using var session=connected.Item1;
         if(!PrivateAllowed(address.Primary)||S(connected.Item2,"op")!=op)throw new IOException("Lotus primary route withdrawn.");
         return connected.Item2["data"]?.Deserialize<T>(WireOptions)??throw new InvalidDataException("Missing Lotus response.");
+    }
+    // The REP channel has already proven the exact persistent Encounter key.
+    // It is deliberately scoped to Lotus control: no general private grant.
+    JsonObject AcceptEncounterCognitive(string member,JsonObject request)
+    {
+        lock(_gate){
+            if(!EncounterAllowed(member)||_public==null)return Error("lotus_encounter_binding_required");
+            string leader=_public.Identity;
+            string op=S(request,"op");
+            if(N(request,"version")!=1)return Error("unsupported_version");
+            try{
+                object result;
+                if(op==CognitiveCatalogOp){
+                    var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
+                    var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
+                    result=new CognitiveCatalogPage(leader,true,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
+                        poeticProvider?.ModelName,EncounterPeers(member),page.Items,page.Next,CognitiveExecutionBlock(member));
+                }else if(op==CognitiveCreateOp){
+                    var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
+                    // Encounter identities can participate in the journal;
+                    // native worker transfer still requires private worker consent.
+                    if(input.Worker!=null)return Error("lotus_worker_unbound");
+                    if(input.Participants is {Length:>8}||(input.Participants??[]).Any(p=>p!=leader&&!EncounterAllowed(p)))
+                        return Error("lotus_participant_unbound");
+                    try{
+                        var created=CognitiveStore.Create(input,member,leader);KickCognitive();result=DescribeCognitive(created);
+                    }catch(ArgumentException){return Error("lotus_invalid_creation");}
+                    catch(InvalidOperationException){return Error("lotus_creation_capacity");}
+                }else{
+                    var payload=request["data"]??throw new ArgumentException("Missing request.");
+                    string address=payload["address"]?.GetValue<string>()??"";
+                    if(CognitiveLotusAddress.Parse(address).Primary!=leader)return Error("lotus_unavailable_or_not_authorized");
+                    if(op==CognitiveOpenOp)result=OpenCognitiveFor(payload.Deserialize<CognitiveOpen>(WireOptions)!,member);
+                    else if(op==CognitiveInstructionOp){
+                        result=CognitiveStore.Instruct(payload.Deserialize<CognitiveInstruction>(WireOptions)!,member);KickCognitive();
+                    }else if(op==CognitiveJoinOp){
+                        var input=payload.Deserialize<CognitiveJoin>(WireOptions)!;
+                        if(input.Nodes==null||input.Nodes.Length>8||input.Nodes.Any(p=>p!=leader&&!EncounterAllowed(p)))
+                            return Error("lotus_participant_unbound");
+                        result=CognitiveStore.Join(input,member);
+                    }else if(op==CognitiveDecideOp){
+                        result=CognitiveStore.Decide(payload.Deserialize<CognitiveJoinDecision>(WireOptions)!,member,
+                            p=>p==leader||EncounterAllowed(p));
+                    }else return Error("unsupported_operation");
+                }
+                if(!EncounterAllowed(member))return Error("lotus_encounter_binding_required");
+                var response=Message(op);response["session"]=true;response["data"]=JsonSerializer.SerializeToNode(result,WireOptions);
+                return response;
+            }catch(Exception e) when(e is ArgumentException or InvalidOperationException or JsonException or IOException){
+                return Error("lotus_unavailable_or_not_authorized");
+            }
+        }
     }
     async Task AcceptCognitiveControlAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,CancellationToken ct)
     {
