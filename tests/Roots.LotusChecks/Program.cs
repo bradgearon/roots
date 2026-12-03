@@ -94,6 +94,25 @@ using(var json=System.Text.Json.JsonDocument.Parse("""{"timings":{"prompt_n":20,
     Check(AstroPeerReports.Verify(signed,sender,receiver,nonce,key,now+2000)==null,"Expired report.");
 }
 CognitiveLotusChecks.Run();
+{
+    var reciprocal=new AstroSharePolicy(Enabled:true,ReciprocalOnly:true);
+    Check(AstroCapabilityAccess.Evaluate(reciprocal,AstroCapability.Cognitive,true,7).Allowed,"Cognitive grants do not depend on translation credit.");
+    Check(!AstroCapabilityAccess.Evaluate(reciprocal,AstroCapability.Translation,true,7).Allowed,"Translation reciprocity is preserved.");
+    var bound=reciprocal with{AllowBoundCognitive=true};
+    Check(AstroCapabilityAccess.Evaluate(bound,AstroCapability.Cognitive,true,null).Allowed,"Opted-in bound cognitive access.");
+    Check(!AstroCapabilityAccess.Evaluate(bound,AstroCapability.Cognitive,true,null,revoked:true).Allowed,"Explicit revocation overrides bound policy.");
+    Check(!AstroCapabilityAccess.Evaluate(bound,AstroCapability.Cognitive,false,7).Allowed,"Unbound peers never admitted.");
+    Check(!AstroCapabilityAccess.Evaluate(bound,AstroCapability.NativeWorker,true,null).Allowed,"Bound policy does not authorize native workers.");
+    Check(!AstroCapabilityAccess.Evaluate(bound with{Enabled=false},AstroCapability.Cognitive,true,7).Allowed,"Astro disabled denies work.");
+    var budget=new AstroRemoteBudget();budget.SetPolicy(reciprocal);
+    budget.UpdatePolicy(p=>p with{AllowBoundCognitive=true});
+    Check(budget.Policy.ReciprocalOnly&&budget.Policy.AllowBoundCognitive,"Scoped policy preserves translation settings.");
+    var stamp=DateTimeOffset.UtcNow;
+    var desire=AxonDesire.To(AxonCapability.Cognitive,"lotus.cognitive.open.v1",new string('a',64),stamp.AddSeconds(10));
+    desire.Validate(stamp);
+    bool expired=false;try{desire.Validate(stamp.AddSeconds(11));}catch(ArgumentException){expired=true;}
+    Check(expired,"Expired Axon desires are rejected.");
+}
 await PoeticCacheChecks.Run();
 await PoeticValuePageChecks.Run();
 TelephoneChecks.Run();
