@@ -698,7 +698,8 @@ final class MeshPeer {
     JSONObject cognitive(String primary,String operation,JSONObject data)throws Exception{
         if(!MeshNetworkAccess.validHex(primary)||!("lotus.cognitive.catalog.v1".equals(operation)||
             "lotus.cognitive.create.v1".equals(operation)||"lotus.cognitive.open.v1".equals(operation)||
-            "lotus.cognitive.instruction.v1".equals(operation)))
+            "lotus.cognitive.instruction.v1".equals(operation)||"lotus.cognitive.join.v1".equals(operation)||
+            "lotus.cognitive.join-decision.v1".equals(operation)))
             throw new IllegalArgumentException("Invalid Lotus control");
         MeshPeerAccess.Resolution access=MeshPeerAccess.resolve(app,"",true).requireReady();
         Invite chosen=null;
