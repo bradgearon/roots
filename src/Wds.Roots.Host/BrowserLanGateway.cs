@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -47,12 +48,25 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         ctx.Connection.LocalIpAddress is {} local&&BrowserLanProtocol.OnLink(remote,local);
     public async Task StartAsync(CancellationToken ct)
     {
-        if(!QuicConnection.IsSupported)throw new PlatformNotSupportedException("QUIC");
         AppContext.SetSwitch("Microsoft.AspNetCore.Server.Kestrel.Experimental.WebTransportAndH3Datagrams",true);
-        await StartListeners(ct);
-        _mdns=new BrowserMdns(_name);
-        _rotation=Rotate();
-        Console.WriteLine("ROOTS BROWSER LAN: key-based discovery active; no Surface companion required.");
+        bool transport=await StartAvailableListeners(ct);
+        // A multicast bind failure must not tear down working direct TLS.
+        try{_mdns=new BrowserMdns(_name);}
+        catch(SocketException e){Console.Error.WriteLine("Roots browser mDNS unavailable: "+e.SocketErrorCode+"; direct signed routes remain available.");}
+        _rotation=Rotate(transport);
+        Console.WriteLine(transport?"ROOTS BROWSER LAN: key-based discovery active; no Surface companion required.":
+            "ROOTS BROWSER LAN: discovery active, secure QUIC transport unavailable; check Windows QUIC support and UDP 8226.");
+    }
+    async Task<bool> StartAvailableListeners(CancellationToken ct)
+    {
+        if(QuicConnection.IsSupported){
+            try{await StartListeners(ct,true);return true;}
+            catch(Exception e) when(!ct.IsCancellationRequested){
+                Console.Error.WriteLine("Roots browser QUIC startup: "+e.GetType().Name);
+                await StopListeners();
+            }
+        }
+        await StartListeners(ct,false);return false;
     }
     X509Certificate2 Certificate()
     {
@@ -61,14 +75,16 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false,false,0,true));
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature,true));
         req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection{new Oid("1.3.6.1.5.5.7.3.1")},false));
-        var san=new SubjectAlternativeNameBuilder();san.AddDnsName(_name);req.CertificateExtensions.Add(san.Build());
+        var san=new SubjectAlternativeNameBuilder();san.AddDnsName(_name);
+        foreach(var ip in BrowserLanProtocol.Interfaces().Select(a=>a.Ip).Distinct())san.AddIpAddress(ip);
+        req.CertificateExtensions.Add(san.Build());
         using var cert=req.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1),DateTimeOffset.UtcNow.AddDays(12));
         return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx),null,
             OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet);
     }
-    async Task StartListeners(CancellationToken ct)
+    async Task StartListeners(CancellationToken ct,bool transport)
     {
-        _tls=Certificate();
+        _tls=transport?Certificate():null;
         var builder=WebApplication.CreateBuilder(new WebApplicationOptions{Args=[]});
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(o=>o.ShutdownTimeout=TimeSpan.FromSeconds(2));
@@ -76,19 +92,29 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
             o.AddServerHeader=false;
             o.Limits.MaxRequestBodySize=4096;
             o.ListenAnyIP(BrowserLanProtocol.DiscoveryPort,l=>l.Protocols=HttpProtocols.Http1);
-            o.ListenAnyIP(BrowserLanProtocol.TransportPort,l=>{l.Protocols=HttpProtocols.Http3;l.UseHttps(_tls);});
+            if(transport)o.ListenAnyIP(BrowserLanProtocol.TransportPort,l=>{l.Protocols=HttpProtocols.Http3;l.UseHttps(_tls!);});
         });
         _app=builder.Build();
-        string tlsPin=BrowserLanProtocol.Pin(_tls);
+        string tlsPin=_tls==null?"":BrowserLanProtocol.Pin(_tls);
         _app.Run(async ctx=>{
             if(!Peer(ctx)){ctx.Response.StatusCode=404;return;}
             string origin=ctx.Request.Headers.Origin.ToString();
-            if(ctx.Connection.LocalPort==BrowserLanProtocol.DiscoveryPort&&ctx.Request.Path=="/roots/browser/v2/discover"&&ctx.Request.Method=="GET")
+            if(ctx.Connection.LocalPort==BrowserLanProtocol.DiscoveryPort&&ctx.Request.Path=="/roots/browser/v2/discover")
             {
                 if(origin.Length!=0&&!ExtensionOrigin(origin)){ctx.Response.StatusCode=403;return;}
+                if(ExtensionOrigin(origin))ctx.Response.Headers.AccessControlAllowOrigin=origin;
+                // Older Chromium private-network preflight. This grants no
+                // application data or bearer credentials to the caller.
+                if(ctx.Request.Method=="OPTIONS"&&ExtensionOrigin(origin)){
+                    ctx.Response.Headers.AccessControlAllowMethods="GET, OPTIONS";
+                    ctx.Response.Headers["Access-Control-Allow-Private-Network"]="true";
+                    ctx.Response.StatusCode=204;return;
+                }
+                if(ctx.Request.Method!="GET"){ctx.Response.StatusCode=405;return;}
                 string nonce=ctx.Request.Query["nonce"].ToString(),proof=ctx.Request.Query["proof"].ToString();
                 if(!BrowserLanProtocol.Hex(nonce)||!BrowserLanProtocol.Equal(proof,BrowserLanProtocol.QueryProof(_secret,nonce)))
                 {ctx.Response.StatusCode=401;return;}
+                if(!transport){ctx.Response.StatusCode=503;return;}
                 string address=BrowserLanProtocol.Normalize(ctx.Connection.LocalIpAddress!).ToString();
                 string name=Environment.MachineName;
                 string transcript=BrowserLanProtocol.Transcript(nonce,_stablePin,tlsPin,name,_tree,address);
@@ -145,17 +171,17 @@ internal sealed class BrowserLanGateway : IAsyncDisposable
         }
         _tls?.Dispose();_tls=null;
     }
-    async Task Rotate()
+    async Task Rotate(bool transport)
     {
-        var delay=TimeSpan.FromDays(7);
+        var delay=transport?TimeSpan.FromDays(7):TimeSpan.FromMinutes(1);
         while(!_stop.IsCancellationRequested)
         {
             try
             {
                 await Task.Delay(delay,_stop.Token);
                 await StopListeners();
-                await StartListeners(_stop.Token);
-                delay=TimeSpan.FromDays(7);
+                transport=await StartAvailableListeners(_stop.Token);
+                delay=transport?TimeSpan.FromDays(7):TimeSpan.FromMinutes(1);
             }
             catch(OperationCanceledException) when(_stop.IsCancellationRequested){break;}
             catch(Exception e)
