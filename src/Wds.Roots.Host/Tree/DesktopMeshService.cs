@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Wds.Roots.Tree;
 using Wds.Roots.Api.Binary;
+using Wds.Roots.Api.Lotus;
 
 namespace Wds.Roots.Host;
 
@@ -451,7 +452,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     async Task<(JsonObject Header,KnowledgeInventory? Binary)> ExchangeAsync(string pin,Dictionary<string,Session> sessions,JsonObject request,CancellationToken ct)
     {
         request["graph"]=true;var peer=Current(pin);
-        if(!_lan||!DesktopMeshNetwork.SameSubnet(IPAddress.Parse(peer.Host)))throw new IOException("Peer no longer on local subnet.");
+        if(!_lan||!RouteAllowed(IPAddress.Parse(peer.Host),null))throw new IOException("Peer no longer on local subnet.");
         if(sessions.TryGetValue(pin,out var session))
         {
             try
@@ -466,7 +467,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             catch(Exception e) when(!ct.IsCancellationRequested&&(e is IOException or SocketException or OperationCanceledException or AuthenticationException))
             {sessions.Remove(pin);session.Dispose();}
         }
-        var connected=await ConnectAsync(Current(pin),request,ct);
+        var connected=await OpenAxonAsync(pin,AxonCapability.Knowledge,request,ct);
         try
         {
             using var deadline=Deadline(ct);
