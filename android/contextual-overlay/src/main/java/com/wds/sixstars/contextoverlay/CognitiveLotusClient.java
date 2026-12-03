@@ -11,8 +11,8 @@ import org.json.JSONArray;
 
 /** Native model state stays on the intelligence workers. */
 final class CognitiveLotusClient {
-    private final Context app;
-    CognitiveLotusClient(Context context){app=context.getApplicationContext();}
+    private final AxonDeviceService devices;
+    CognitiveLotusClient(Context context){devices=new AxonDeviceService(context);}
     static String id(){return UUID.randomUUID().toString();}
     static String primary(String address){
         if(address==null||!address.matches("root://id/[0-9a-f]{64}/lotus/[0-9a-f]{32}"))
@@ -24,31 +24,13 @@ final class CognitiveLotusClient {
     }
     record BoundAxon(String pin,String label,boolean encounter){}
     List<BoundAxon> peers(){
-        var registry=AxonRegistry.load(app);
-        var result=new LinkedHashMap<String,BoundAxon>();
-        // The same nonblocked subscriptions and names as the Roots home
-        // screen. Connected Encounter Axons precede offline ones.
-        for(var p:registry.entries())if(!p.blocked()&&p.transport().equals("Bluetooth")){
-            result.put(p.id(),new BoundAxon(p.id(),p.label()+" · "+(p.connected()?"Connected":"Bound / offline"),true));
-        }
-        // Legacy explicit invitations still work, but their absence is not
-        // a failure and never hides a valid Encounter binding.
-        try{
-            var access=MeshPeerAccess.resolve(app,"",true);
-            if(access.ready())for(var p:access.peers())result.putIfAbsent(p.pin(),
-                new BoundAxon(p.pin(),"Axon "+p.pin().substring(0,12)+" · Private LAN",false));
-        }catch(Exception ignored){}
-        return new ArrayList<>(result.values());
+        return devices.peers().stream().map(p->new BoundAxon(p.pin(),p.label(),p.encounter())).toList();
     }
-    private boolean encounter(String pin){return EncounterLotusTransport.bound(app,pin);}
-    private String ownIdentity(String leader)throws Exception{
-        return encounter(leader)?EncounterChannel.identityId(EncounterService.identity().getPublic()):
-            MeshTlsIdentity.fingerprint(MeshTlsIdentity.loadOrCreate(app));
-    }
+    private String ownIdentity(String leader)throws Exception{return devices.ownIdentity(leader);}
     private JSONObject call(String pin,String op,JSONObject input)throws Exception{
         String operation="lotus.cognitive."+op+".v1";
-        if(encounter(pin))return EncounterLotusTransport.call(app,pin,operation,input);
-        return MeshPeer.get(app).cognitive(pin,operation,input);
+        return devices.request(AxonDeviceService.Desire.to(AxonDeviceService.Capability.COGNITIVE,pin,operation,
+            android.os.SystemClock.elapsedRealtime()+25_000),input);
     }
     JSONObject catalog(String pin,int after)throws Exception{
         JSONObject result=call(pin,"catalog",new JSONObject().put("after",after));
