@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 if /i "%~1"=="--lotus" goto lotus
+if /i "%~1"=="--prebuilt" goto prebuilt
 set "ROOTS_LAN=--lan"
 for %%A in (%*) do if "%%~A"=="--local-only" set "ROOTS_LAN="
 if defined ROOTS_LAN (
@@ -42,6 +43,13 @@ if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voi
 )
 rem Run the actual host directly; do not leave dotnet run supervising it.
 dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
+exit /b %ERRORLEVEL%
+
+:prebuilt
+rem Runner deployment: the build and machine provisioning have already completed.
+rem Do not build, download prerequisites or prompt for firewall elevation here.
+if not exist "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" exit /b 1
+dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %*
 exit /b %ERRORLEVEL%
 
 :lotus

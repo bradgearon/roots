@@ -1,0 +1,60 @@
+name: Roots local build and deployment
+on:
+  push:
+    branches: ['feature/lotus-cognitive-state']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Local runner operation
+        type: choice
+        default: build-deploy
+        options: [build-deploy, build-only, status, start, stop, restart]
+      force:
+        description: Re-run incremental build even when this revision is already healthy
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: roots-local-windows-desktop
+  cancel-in-progress: false
+
+jobs:
+  local:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/lotus-cognitive-state'
+    runs-on: [self-hosted, Windows, X64, roots]
+    timeout-minutes: 240
+    env:
+      ROOTS_RUNNER_HOME: ${{ vars.ROOTS_RUNNER_HOME || 'U:\roots-runner' }}
+      ROOTS_RUNNER_OPERATION: ${{ inputs.operation || 'build-deploy' }}
+      ROOTS_RUNNER_FORCE: ${{ inputs.force || false }}
+      ROOTS_RUNNER_ANDROID_VULKAN: ${{ vars.ROOTS_RUNNER_ANDROID_VULKAN }}
+      ROOTS_RUNNER_SPEAKER: ${{ vars.ROOTS_RUNNER_SPEAKER }}
+      ROOTS_RUNNER_LOCAL_ONLY: ${{ vars.ROOTS_RUNNER_LOCAL_ONLY }}
+      ROOTS_RUNNER_NODE: ${{ vars.ROOTS_RUNNER_NODE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build inactive slot and run checks
+        if: env.ROOTS_RUNNER_OPERATION == 'build-deploy' || env.ROOTS_RUNNER_OPERATION == 'build-only'
+        shell: powershell
+        run: |
+          $force = $env:ROOTS_RUNNER_FORCE -eq 'true'
+          & .\scripts\Invoke-RootsRunner.ps1 -Phase Build -HomePath $env:ROOTS_RUNNER_HOME -Force:$force
+      - name: Deploy only successful build
+        if: success() && env.ROOTS_RUNNER_OPERATION == 'build-deploy'
+        shell: powershell
+        run: |
+          & .\scripts\Invoke-RootsRunner.ps1 -Phase Deploy -HomePath $env:ROOTS_RUNNER_HOME
+      - name: Explicit process operation
+        if: contains(fromJSON('["start","stop","restart"]'), env.ROOTS_RUNNER_OPERATION)
+        shell: powershell
+        run: |
+          & .\scripts\Invoke-RootsRunner.ps1 -Phase $env:ROOTS_RUNNER_OPERATION -HomePath $env:ROOTS_RUNNER_HOME
+      - name: Managed host status
+        if: always()
+        shell: powershell
+        run: |
+          & .\scripts\Invoke-RootsRunner.ps1 -Phase Status -HomePath $env:ROOTS_RUNNER_HOME
