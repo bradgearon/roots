@@ -69,6 +69,7 @@ internal sealed partial class DesktopMeshService
                 poeticArmUntil=peer==null?default:DateTimeOffset.UtcNow.AddMinutes(15);
             }
         }finally{lock(_gate)poeticPreparing=false;}
+        KickCognitive();
         return PoeticStatus();
     }
 
@@ -129,6 +130,7 @@ internal sealed partial class DesktopMeshService
             lease.Reservation?.Dispose();
             lock(_gate){if(ReferenceEquals(poeticActive,lease))poeticActive=null;}
             lease.Stop.Dispose();lease.Done.TrySetResult();
+            KickCognitive();
         }
     }
 
