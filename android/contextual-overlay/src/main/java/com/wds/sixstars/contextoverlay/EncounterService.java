@@ -125,7 +125,7 @@ public final class EncounterService extends Service {
     private void recover(Radio source,String reason){
         main.post(()->{if(radio==source&&running)scheduleRecovery(reason);});
     }
-    private static synchronized KeyPair identity()throws Exception{
+    static synchronized KeyPair identity()throws Exception{
         KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
         KeyStore.Entry entry=store.getEntry(KEY_ALIAS,null);
         if(entry==null){
