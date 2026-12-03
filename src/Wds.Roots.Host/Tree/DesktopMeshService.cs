@@ -157,6 +157,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     {
         if(_public==null||!_public.Contains(pin))throw new ArgumentException("Unknown public Axon.");
         _public.SetBlocked(pin,blocked);
+        if(blocked)lock(_gate)cognitiveEncounterGrants.Remove(pin);
     }
     public void Unbind(string pin)
     {
