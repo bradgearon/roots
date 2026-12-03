@@ -9,6 +9,10 @@ if defined ROOTS_LAN (
     if errorlevel 1 echo Roots LAN firewall setup was not completed. Continuing launch.
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8233
     if errorlevel 1 echo Roots Mesh firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8235
+    if errorlevel 1 echo Roots Encounter Lotus TLS firewall setup was not completed. Continuing launch.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8235 -Protocol UDP
+    if errorlevel 1 echo Roots Encounter Lotus discovery firewall setup was not completed. Continuing launch.
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8225
     if errorlevel 1 echo Roots browser discovery firewall setup was not completed. Continuing launch.
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-LanFirewall.ps1 -Port 8226 -Protocol UDP
