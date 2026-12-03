@@ -117,7 +117,7 @@ internal sealed partial class DesktopMeshService
             var request=Message("lotus.astro.status");string nonce=DesktopMeshIdentity.Nonce();
             request["nonce"]=nonce;request["binary_status_v1"]=true;
             long start=Stopwatch.GetTimestamp();
-            var connected=await ConnectAsync(peer,request,ct);
+            var connected=await OpenAxonAsync(peer.Pin,AxonCapability.Presence,request,ct);
             using var session=connected.Item1;
             var reply=connected.Item2;
             if(S(reply,"op")!="lotus.astro.status")throw new IOException("Peer does not support Astro status.");
