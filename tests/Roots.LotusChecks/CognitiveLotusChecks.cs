@@ -36,6 +36,15 @@ internal static class CognitiveLotusChecks
             var third=new CognitiveInstruction(address,Guid.NewGuid(),"Continue");
             recovered.Instruct(third,owner);
             Check(recovered.StartNext()!.Instruction.RequestId==third.RequestId,"Continue after reopening.");
+            var mobile=new CognitiveCreate(Guid.NewGuid(),"Phone-owned","Remote objective",worker);
+            var created=recovered.Create(mobile,stranger);
+            Check(created.Info.Owner==stranger&&created.Info.Primary==owner,"Creator distinct from primary.");
+            Check(recovered.Open(new(created.Info.Address),stranger).Events[0].Actor==stranger,"Authenticated mobile creator.");
+            Check(recovered.Catalog(stranger,0).Items.Single().Address==created.Info.Address,"Catalog is participant scoped.");
+            Reject(()=>recovered.Create(mobile,worker));
+            Reject(()=>recovered.Open(new(created.Info.Address),new string('d',64)));
+            var mobileAgain=new CognitiveLotusStore(dir,owner);
+            Check(mobileAgain.Open(new(created.Info.Address),stranger).Summary.Info.Owner==stranger,"Creator survives restart.");
         }
         finally{Directory.Delete(dir,true);}
     }

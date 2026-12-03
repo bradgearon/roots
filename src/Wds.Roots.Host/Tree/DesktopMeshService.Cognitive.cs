@@ -9,6 +9,7 @@ namespace Wds.Roots.Host;
 internal sealed partial class DesktopMeshService
 {
     const string CognitiveOpenOp="lotus.cognitive.open.v1",CognitiveInstructionOp="lotus.cognitive.instruction.v1",
+        CognitiveCreateOp="lotus.cognitive.create.v1",CognitiveCatalogOp="lotus.cognitive.catalog.v1",
         CognitiveWorkerOp="lotus.cognitive.worker.v2";
     CognitiveLotusStore? cognitiveStore;
     Task? cognitiveQueue;
@@ -34,6 +35,35 @@ internal sealed partial class DesktopMeshService
             cognitiveArmedOwner=request.Owner;
             cognitiveArmUntil=request.Owner==null?default:DateTimeOffset.UtcNow.AddHours(1);
             return CognitiveStatus();
+        }
+    }
+    // Mobile creator consent uses the existing private Axon compute grant.
+    long? CognitiveCreatorGrant(string actor)
+    {
+        lock(_gate)return PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch)&&
+            compute?.Budget.Policy is {Enabled:true,ReciprocalOnly:false}&&!_lifetime.IsCancellationRequested?epoch:null;
+    }
+    CognitiveCatalogPage CatalogCognitive(CognitiveCatalog request,string actor)
+    {
+        lock(_gate)
+        {
+            bool canCreate=CognitiveCreatorGrant(actor)!=null;
+            var page=CognitiveStore.Catalog(actor,request.After);
+            return new(_identity.Pin,canCreate,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
+                canCreate?poeticProvider?.ModelName:null,
+                canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
+                page.Items,page.Next);
+        }
+    }
+    CognitiveSummary CreateCognitiveFor(CognitiveCreate request,string actor)
+    {
+        lock(_gate)
+        {
+            if(CognitiveCreatorGrant(actor)==null)throw new InvalidOperationException("Lotus compute permission required.");
+            if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))
+                throw new InvalidOperationException("Configure the primary model first.");
+            if(request.Worker!=null&&!PrivateAllowed(request.Worker))throw new ArgumentException("Private worker required.");
+            var result=CognitiveStore.Create(request,actor);KickCognitive();return result;
         }
     }
     internal CognitiveSummary[] ListCognitive()=>CognitiveStore.List();
@@ -79,16 +109,36 @@ internal sealed partial class DesktopMeshService
         {
             if(!PrivateAllowed(member)||!B(request,"session"))throw new ArgumentException("Private Axon required.");
             string op=S(request,"op");object result;
-            if(op==CognitiveOpenOp)
+            if(op==CognitiveCatalogOp)
+                result=CatalogCognitive(request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new(),member);
+            else if(op==CognitiveCreateOp)
+            {
+                if(CognitiveCreatorGrant(member)==null)
+                {await WriteAsync(tls,Error("lotus_compute_not_granted"),ct);return;}
+                if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))
+                {await WriteAsync(tls,Error("lotus_model_not_configured"),ct);return;}
+                var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
+                result=CreateCognitiveFor(input,member);
+            }
+            else if(op==CognitiveOpenOp)
             {
                 var input=request["data"]?.Deserialize<CognitiveOpen>(WireOptions)??throw new ArgumentException("Missing address.");
                 result=CognitiveStore.Open(input,member);
             }
-            else
+            else if(op==CognitiveInstructionOp)
             {
                 var input=request["data"]?.Deserialize<CognitiveInstruction>(WireOptions)??throw new ArgumentException("Missing instruction.");
-                result=CognitiveStore.Instruct(input,member);KickCognitive();
+                lock(_gate)
+                {
+                    if(!PrivateAllowed(member))throw new IOException("Private Axon withdrawn.");
+                    var info=CognitiveStore.Open(new(input.Address),member).Summary.Info;
+                    if(info.Owner!=_identity.Pin&&CognitiveCreatorGrant(info.Owner)==null)
+                        result=Error("lotus_compute_not_granted");
+                    else {result=CognitiveStore.Instruct(input,member);KickCognitive();}
+                }
+                if(result is JsonObject error){await WriteAsync(tls,error,ct);return;}
             }
+            else throw new ArgumentException("Unknown Lotus control operation.");
             if(!PrivateAllowed(member))throw new IOException("Private Axon withdrawn.");
             var response=Message(op);response["session"]=true;response["data"]=JsonSerializer.SerializeToNode(result,WireOptions);
             if(enroll)response["member_token"]=grant;
@@ -163,9 +213,9 @@ internal sealed partial class DesktopMeshService
             lock(_gate)if(cognitiveArmedOwner!=lease.Peer||cognitiveArmUntil<=DateTimeOffset.UtcNow)
                 throw new IOException("Lotus worker authorization withdrawn.");
     }
-    async Task WatchCognitiveAsync(PoeticLease lease)
+    async Task WatchCognitiveAsync(PoeticLease lease,Action? requireTurn=null)
     {
-        try{while(!lease.Token.IsCancellationRequested){RequireCognitive(lease);await Task.Delay(250,lease.Token);}}
+        try{while(!lease.Token.IsCancellationRequested){RequireCognitive(lease);requireTurn?.Invoke();await Task.Delay(250,lease.Token);}}
         catch(OperationCanceledException) when(lease.Token.IsCancellationRequested){}
         catch(IOException){lease.Stop.Cancel();}
     }
@@ -213,13 +263,35 @@ internal sealed partial class DesktopMeshService
     async Task ExecuteCognitiveAsync(CognitiveTurn turn)
     {
         var peer=turn.Info.Worker??_identity.Pin;
+        string creator=turn.Info.Owner;
+        bool remoteCreator=creator!=_identity.Pin;
+        long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
+        if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
+        if(remoteCreator&&poeticProvider==null)
+        {
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the configured primary model.");
+            await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token);
+        }
         var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
             ??throw new InvalidOperationException("Prepare a compatible local model; the native slot or private route may be unavailable.");
-        var watch=WatchCognitiveAsync(lease);
+        AstroComputeRuntime? creatorRuntime=remoteCreator?Volatile.Read(ref compute):null;
+        IDisposable? creatorReservation=null;
+        void RequireCreator()
+        {
+            if(remoteCreator&&(CognitiveCreatorGrant(creator)!=creatorEpoch||creatorRuntime==null||
+                !ReferenceEquals(creatorRuntime,Volatile.Read(ref compute))||!creatorRuntime.MayContinuePoetic(lease.Provider.Gpu)))
+                throw new IOException("Lotus creator grant or Astro budget withdrawn.");
+        }
+        void RequireTurn(){RequireCognitive(lease);RequireCreator();}
+        Task watch=Task.CompletedTask;
         void Stage(string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pages=null)=>
             CognitiveStore.Record(turn,"Stage",_identity.Pin,text,metrics,transfer,pages);
         try
         {
+            if(remoteCreator)
+                creatorReservation=creatorRuntime?.ReservePoetic(lease.Provider.Gpu,lease.Provider.ModelBytes)
+                    ??throw new InvalidOperationException("Primary Astro budget does not admit this Lotus.");
+            RequireTurn();watch=WatchCognitiveAsync(lease,RequireCreator);
             var ct=lease.Token;
             Stage("Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct);
@@ -231,13 +303,13 @@ internal sealed partial class DesktopMeshService
                 catch(InvalidDataException) when(skip<exchanges){skip++;}
             }
             if(skip>0)Stage("Context window: retained objective and newest exchanges; "+skip+" older exchanges remain in the journal, outside this native prompt.");
-            RequireCognitive(lease);
+            RequireTurn();
             if(turn.Info.Worker==null)
             {
                 var prefill=await engine.CompleteAsync(tokens,0,ct);
                 Stage("Native KV prefilled.",prefill.Metrics);
                 var result=await engine.CompleteAsync(tokens,PoeticBackend.WriteTokens,ct);
-                RequireCognitive(lease);
+                RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
                 return;
             }
@@ -251,14 +323,14 @@ internal sealed partial class DesktopMeshService
             var prepared=await engine.CompleteAsync(prefix,0,ct);
             var first=await engine.SaveAsync(lease.Run,1,prefix,PoeticCache.EmptyDigest,ct);
             Stage("Native shared prefix saved.",prepared.Metrics);
-            RequireCognitive(lease);
+            RequireTurn();
             var header=PoeticMessage(CognitiveWorkerOp,lease.Run);header["profile"]=lease.Provider.Profile;
             header["retain_pages"]=lease.Provider.Settings.RetainPages;
             var connected=await ConnectAsync(Current(peer),header,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,CognitiveWorkerOp,lease.Run);
             if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
-            var wire=PoeticWireFor(session.Tls,()=>RequireCognitive(lease));
+            var wire=PoeticWireFor(session.Tls,RequireTurn);
             var initial=await PoeticCache.SendAsync(wire,first,ct);
             var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
             var ack=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
@@ -272,7 +344,7 @@ internal sealed partial class DesktopMeshService
             VerifyCheckpointAck(ack,second,delta);var updatedStats=secondPages?.Verify(ack);
             Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta,updatedStats);
             var answer=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
-            CheckPoetic(answer,"poetic.result.v1",lease.Run);RequireCognitive(lease);
+            CheckPoetic(answer,"poetic.result.v1",lease.Run);RequireTurn();
             var metrics=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
             string text=S(answer,"text");
             if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(text)||text.Length>12000||
@@ -296,6 +368,6 @@ internal sealed partial class DesktopMeshService
             catch(IOException){Console.Error.WriteLine("Lotus output retained; worker receipt disconnected.");}
             catch(OperationCanceledException){Console.Error.WriteLine("Lotus output retained; worker receipt cancelled.");}
         }
-        finally{await FinishPoeticAsync(lease,watch);}
+        finally{try{await FinishPoeticAsync(lease,watch);}finally{creatorReservation?.Dispose();}}
     }
 }
