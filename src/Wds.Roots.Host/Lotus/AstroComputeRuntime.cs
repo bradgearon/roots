@@ -45,14 +45,19 @@ internal sealed class AstroComputeRuntime
 
     // Same physical admission group as translation. Estimate model residency
     // conservatively; do not present it as a reserved GPU allocation.
-    internal IDisposable? ReservePoetic(bool gpu,long modelBytes)
+    AstroResourceObservation NativeObservation(bool gpu,long modelBytes)
     {
-        if(Stopping.IsCancellationRequested||modelBytes<=0)return null;
         long needed=checked((modelBytes+1048575)/1048576+1024);
         var s=sample() with{GpuRequired=gpu};
-        s=gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
-        return Budget.TryReserve(s,Now());
+        return gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
     }
+    internal AstroRemoteCapacity NativeCapacity(bool gpu,long modelBytes)
+    {
+        if(Stopping.IsCancellationRequested||modelBytes<=0)return new(0,0,"unverified_provider",Budget.Policy);
+        return Budget.Snapshot(NativeObservation(gpu,modelBytes),Now());
+    }
+    internal IDisposable? ReservePoetic(bool gpu,long modelBytes)=>
+        Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes),Now());
     internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&
         Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
     internal AstroComputeOffer Offer(string owner,string recipient)
