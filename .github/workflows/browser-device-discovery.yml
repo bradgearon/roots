@@ -1,0 +1,38 @@
+name: Browser device discovery checks
+on:
+  push:
+    branches: [feature/lotus-cognitive-state]
+    paths:
+      - 'chrome-extension/roots-translate/**'
+      - 'src/Wds.Roots.Host/Browser*.cs'
+      - 'tests/browser-discovery.test.cjs'
+      - 'tests/Roots.HostChecks/**'
+      - 'scripts/Get-SurfaceKey.ps1'
+      - 'get-key.cmd'
+      - '.github/workflows/browser-device-discovery.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: browser-discovery-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check chrome-extension/roots-translate/background.js
+      - run: node --check chrome-extension/roots-translate/popup.js
+      - run: node --test tests/browser-discovery.test.cjs
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet build src/Wds.Roots.Host -c Release
+      - run: dotnet run --project tests/Roots.HostChecks -c Release
