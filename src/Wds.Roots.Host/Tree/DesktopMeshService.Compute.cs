@@ -258,7 +258,7 @@ internal sealed partial class DesktopMeshService
             RequirePrivate(pin,ct);
             long start=Stopwatch.GetTimestamp();
             using var deadline=Deadline(ct,5000);
-            var connected=await ConnectAsync(Current(pin),Message("lotus.compute.offer.v1"),deadline.Token);
+            var connected=await OpenAxonAsync(pin,AxonCapability.Translation,Message("lotus.compute.offer.v1"),deadline.Token);
             using var session=connected.Item1;
             if(S(connected.Item2,"op")!="lotus.compute.offer.v1"||!B(connected.Item2,"binary_compute_v1"))return null;
             byte[] frame=await ReadBinaryAsync(session.Tls,AstroComputeOffer.MaxBytes,deadline.Token);
@@ -277,7 +277,7 @@ internal sealed partial class DesktopMeshService
         byte[] input,int maxTokens,ChunkClaim claim,LotusChunkLedger ledger,CancellationToken ct)
     {
         RequirePrivate(route.Pin,ct);
-        var connected=await ConnectAsync(Current(route.Pin),Message("lotus.translate.v1"),ct);
+        var connected=await OpenAxonAsync(route.Pin,AxonCapability.Translation,Message("lotus.translate.v1"),ct);
         using var session=connected.Item1;
         if(S(connected.Item2,"op")!="lotus.translate.v1"||!B(connected.Item2,"binary_compute_v1"))throw new IOException("Peer compute unsupported.");
         return await ExecuteWorkAsync(DirectWire(session.Tls),route.Pin,session.Challenge,session.Tls.RemoteCertificate!.GetRawCertData(),
