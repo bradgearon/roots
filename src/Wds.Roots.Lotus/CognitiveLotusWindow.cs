@@ -176,7 +176,8 @@ internal sealed class CognitiveLotusWindow:Form
         async Task Refresh(){
             using var admin=AdminClient();using var client=Client();
             var info=await client.GetFromJsonAsync<CognitiveStatus>("status",Json,lifetime.Token)??throw new IOException("No node status.");
-            identity.Text="DID: root://id/"+info.LocalPin+"\nMesh TCP "+LotusNodeInstance.MeshPort+" · admin "+LotusNodeInstance.AdminPort+" · inference "+LotusNodeInstance.InferencePort;
+            identity.Text="Private DID: root://id/"+info.LocalPin+"\nMesh TCP "+LotusNodeInstance.MeshPort+" · admin "+LotusNodeInstance.AdminPort+" · inference "+LotusNodeInstance.InferencePort+
+                (info.EncounterPin==null?"":"\nEncounter Axon: "+info.EncounterPin+" · Lotus TLS port "+info.EncounterPort);
             using var inv=await admin.GetFromJsonAsync<JsonDocument>("mesh/invitations",Json,lifetime.Token);
             invitation.Text=inv?.RootElement.GetProperty("items").EnumerateArray().Select(x=>x.GetString()).FirstOrDefault()??"Enable private Mesh listening.";
             var prior=(peers.SelectedItem as CognitivePeer)?.Pin;peers.Items.Clear();peers.Items.AddRange(info.Peers.Cast<object>().ToArray());

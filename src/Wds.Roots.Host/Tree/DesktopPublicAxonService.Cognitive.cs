@@ -23,18 +23,22 @@ internal sealed partial class DesktopPublicAxonService
     readonly SemaphoreSlim cognitiveAdmission=new(8,8);
     long cognitiveConnectionId;
     internal string Identity=>_id;
+    internal int CognitivePort=>(cognitiveListener?.LocalEndpoint as IPEndPoint)?.Port??0;
     internal bool IsBound(string id){lock(_gate)return _peers.TryGetValue(id,out var peer)&&!peer.Blocked;}
-    internal void StartCognitiveControl(X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle)
+    internal void StartCognitiveControl(X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,MeshNetworkProfile? networkProfile=null)
     {
         try{
-            var tcp=new TcpListener(IPAddress.Any,DesktopAxonDiscovery.Port);
+            var tcp=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??DesktopAxonDiscovery.Port);
             tcp.Start(8);cognitiveListener=tcp;
-            var udp=new UdpClient(AddressFamily.InterNetwork);
-            cognitiveDiscovery=udp;
-            udp.Client.Bind(new IPEndPoint(IPAddress.Any,DesktopAxonDiscovery.Port));
-            cognitiveAccept=AcceptCognitiveAsync(tcp,certificate,handle,_lifetime.Token);
-            cognitiveAdvertise=AdvertiseCognitiveAsync(udp,_lifetime.Token);
-            Console.WriteLine("ROOTS LOTUS: authenticated Encounter control on TCP "+DesktopAxonDiscovery.Port);
+            cognitiveAccept=AcceptCognitiveAsync(tcp,certificate,handle,_lifetime.Token,networkProfile);
+            if(networkProfile==null){
+                try{
+                    var udp=new UdpClient(AddressFamily.InterNetwork);cognitiveDiscovery=udp;
+                    udp.Client.Bind(new IPEndPoint(IPAddress.Any,DesktopAxonDiscovery.Port));
+                    cognitiveAdvertise=AdvertiseCognitiveAsync(udp,_lifetime.Token);
+                }catch(SocketException){cognitiveDiscovery?.Dispose();cognitiveDiscovery=null;Console.Error.WriteLine("Encounter Lotus broadcast discovery unavailable; authenticated direct route hints still work.");}
+            }
+            Console.WriteLine("ROOTS LOTUS: authenticated Encounter control on TCP "+CognitivePort);
         }catch(Exception e){
             cognitiveListener?.Stop();cognitiveDiscovery?.Dispose();
             cognitiveListener=null;cognitiveDiscovery=null;
@@ -60,13 +64,13 @@ internal sealed partial class DesktopPublicAxonService
             }
         }catch(Exception e) when(e is OperationCanceledException or ObjectDisposedException or SocketException){}
     }
-    async Task AcceptCognitiveAsync(TcpListener tcp,X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,CancellationToken ct)
+    async Task AcceptCognitiveAsync(TcpListener tcp,X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,CancellationToken ct,MeshNetworkProfile? networkProfile)
     {
         try{
             while(!ct.IsCancellationRequested){
                 var client=await tcp.AcceptTcpClientAsync(ct);
                 if(client.Client.RemoteEndPoint is not IPEndPoint remote||client.Client.LocalEndPoint is not IPEndPoint local||
-                    !LocalCognitiveRoute(remote.Address,local.Address)||!cognitiveAdmission.Wait(0)){client.Dispose();continue;}
+                    !(networkProfile?.Allow(remote.Address,local.Address)??LocalCognitiveRoute(remote.Address,local.Address))||!cognitiveAdmission.Wait(0)){client.Dispose();continue;}
                 long id=Interlocked.Increment(ref cognitiveConnectionId);
                 var task=ServeCognitiveAsync(client,certificate,handle,ct);
                 cognitiveConnections[id]=task;
