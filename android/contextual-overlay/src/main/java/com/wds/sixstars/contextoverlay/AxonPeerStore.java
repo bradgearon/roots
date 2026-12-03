@@ -91,7 +91,7 @@ final class AxonPeerStore {
                 if(!saved.pin().equals(previous.pin())||!saved.host().equals(previous.host()))continue;
                 if(MeshNetworkAccess.equal(saved.token(),derived))return true;
                 if(!MeshNetworkAccess.equal(saved.token(),previous.token()))return false;
-                current.set(i,new MeshPeer.Invite(saved.host(),saved.pin(),derived));
+                current.set(i,new MeshPeer.Invite(saved.host(),saved.pin(),derived,saved.port()));
                 save(context,policy,current);return true;
             }
             return false;
@@ -159,7 +159,7 @@ final class AxonPeerStore {
     static byte[] encode(List<MeshPeer.Invite> peers,AxonSubscription policy)throws IOException{
         try{
             List<MeshPeer.Invite> checked=validate(peers,policy);JSONArray rows=new JSONArray();
-            for(MeshPeer.Invite peer:checked)rows.put(new JSONObject().put("host",peer.host()).put("pin",peer.pin()).put("token",peer.token()));
+            for(MeshPeer.Invite peer:checked)rows.put(new JSONObject().put("host",peer.host()).put("pin",peer.pin()).put("token",peer.token()).put("port",peer.port()));
             byte[] bytes=new JSONObject().put("type",TYPE).put("version",1).put("peers",rows).toString().getBytes(StandardCharsets.UTF_8);
             if(bytes.length>MAX_BYTES-4-IV_BYTES-TAG_BITS/8)throw invalid();
             return bytes;
@@ -174,7 +174,7 @@ final class AxonPeerStore {
             List<MeshPeer.Invite> peers=new ArrayList<>();
             for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.getJSONObject(i);
-                peers.add(new MeshPeer.Invite(row.getString("host"),row.getString("pin"),row.getString("token")));
+                peers.add(new MeshPeer.Invite(row.getString("host"),row.getString("pin"),row.getString("token"),row.optInt("port",MeshPeer.PORT)));
             }
             return validate(peers,policy);
         }catch(Exception failure){throw invalid();}
@@ -185,14 +185,14 @@ final class AxonPeerStore {
         for(MeshPeer.Invite peer:peers){
             if(peer==null||peer.host()==null||!peer.host().matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||
                 peer.pin()==null||!peer.pin().matches("[0-9a-f]{64}")||peer.token()==null||!peer.token().matches("[0-9a-f]{64}")||
-                !policy.pins.contains(peer.pin()))throw invalid();
+                !policy.pins.contains(peer.pin())||peer.port()<1024||peer.port()>65535)throw invalid();
             StringBuilder host=new StringBuilder();
             for(String part:peer.host().split("\\.")){
                 int octet=Integer.parseInt(part);if(octet>255)throw invalid();
                 if(host.length()>0)host.append('.');host.append(octet);
             }
-            if(!hosts.add(host.toString())||!pins.add(peer.pin()))throw invalid();
-            checked.add(new MeshPeer.Invite(host.toString(),peer.pin(),peer.token()));
+            if(!hosts.add(host.toString()+":"+peer.port())||!pins.add(peer.pin()))throw invalid();
+            checked.add(new MeshPeer.Invite(host.toString(),peer.pin(),peer.token(),peer.port()));
         }
         return Collections.unmodifiableList(checked);
     }
