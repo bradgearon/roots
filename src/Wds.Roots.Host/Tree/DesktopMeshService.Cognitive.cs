@@ -150,6 +150,17 @@ internal sealed partial class DesktopMeshService
             var result=CognitiveStore.Create(request);KickCognitive();return DescribeCognitive(result);
         }
     }
+    internal async Task<CognitiveSummary> CreateCognitiveOnAsync(string leader,CognitiveCreate request,CancellationToken ct)
+    {
+        if(leader==_identity.Pin)return CreateCognitive(request);
+        var address=new CognitiveLotusAddress(leader,request.Id);
+        var result=await RouteCognitiveAsync<CognitiveSummary>(address,CognitiveCreateOp,request,ct);
+        if(result.Info.Address!=address.ToString()||result.Info.Owner!=_identity.Pin||
+            result.Info.Title!=request.Title||result.Info.Objective!=request.Objective||result.Info.Worker!=request.Worker||
+            (request.Participants??[]).Any(p=>!result.Info.Contains(p)))
+            throw new InvalidDataException("Lotus creation receipt correlation.");
+        return result;
+    }
     internal async Task<CognitiveView> OpenCognitiveAsync(CognitiveOpen request,CancellationToken ct)
     {
         var address=CognitiveLotusAddress.Parse(request.Address);
