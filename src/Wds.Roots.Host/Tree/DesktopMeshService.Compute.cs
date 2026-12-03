@@ -53,8 +53,12 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate)
         {
-            if(!MeshGraphItem.IsHash(pin)||!_peers.Any(p=>p.Pin==pin))throw new ArgumentException("Unknown private Axon.");
-            if(enabled)computeGrants[pin]=checked(++grantEpoch);else computeGrants.Remove(pin);
+            if(!MeshGraphItem.IsHash(pin))throw new ArgumentException("Invalid Axon identity.");
+            if(_peers.Any(p=>p.Pin==pin)){
+                if(enabled)computeGrants[pin]=checked(++grantEpoch);else computeGrants.Remove(pin);
+            }else if(EncounterAllowed(pin)||!enabled&&cognitiveEncounterGrants.ContainsKey(pin)){
+                if(enabled)cognitiveEncounterGrants[pin]=checked(++grantEpoch);else cognitiveEncounterGrants.Remove(pin);
+            }else throw new ArgumentException("Unknown bound Axon.");
         }
         if(enabled)KickCognitive();
     }
