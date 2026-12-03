@@ -9,7 +9,7 @@ namespace Wds.Roots.Lotus;
 internal sealed class PoeticLotusWindow:Form
 {
     static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
-    const string Base="http://127.0.0.1:8224/api/tree/v1/lotus/poetic/";
+    static string Base=>LotusNodeInstance.AdminBase+"lotus/poetic/";
     readonly TextBox engine=new(){Dock=DockStyle.Fill};
     readonly TextBox model=new(){Dock=DockStyle.Fill};
     readonly CheckBox pagedValues=new(){Text="Demand-page native K/V (CUDA default; CPU V-only fallback)",Checked=true,AutoSize=true};
@@ -94,8 +94,7 @@ internal sealed class PoeticLotusWindow:Form
     }
     static HttpClient Client()
     {
-        var token=File.ReadAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Roots","translation-token.txt")).Trim();
+        var token=File.ReadAllText(LotusNodeInstance.TokenPath).Trim();
         var client=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
             BaseAddress=new Uri(Base),Timeout=Timeout.InfiniteTimeSpan
         };
