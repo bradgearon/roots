@@ -5,8 +5,7 @@ namespace Wds.Roots.Api.Lotus;
 
 public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false,int PagingSchema=0)
 {
-    public static string DirectoryPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Roots","Lotuses","Poetic");
+    public static string DirectoryPath=>Path.Combine(LotusNodeInstance.Root,"Lotuses","Poetic");
     public static string SettingsPath=>Path.Combine(DirectoryPath,"provider.json");
     static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web){WriteIndented=true};
     public void Validate()
