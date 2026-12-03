@@ -13,7 +13,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     readonly string _meshError;
     DesktopRootsHost(DesktopTreeService tree,DesktopMeshService? mesh,string meshError)
     {_tree=tree;_mesh=mesh;_meshError=meshError;}
-    public static DesktopRootsHost? TryOpen(string repositoryRoot,bool lan)
+    public static DesktopRootsHost? TryOpen(string repositoryRoot,bool lan,string? dataRoot=null,int meshPort=8233,bool privateOnly=false)
     {
         if(Environment.GetEnvironmentVariable("ROOTS_TREE_DISABLED")=="1")return null;
         DesktopTreeService? tree=null;
@@ -30,12 +30,12 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
             }
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if(string.IsNullOrWhiteSpace(local))throw new InvalidOperationException("Missing user-local data directory.");
-            string directory=Path.Combine(local,"Roots","Tree");
+            string directory=Path.Combine(dataRoot??Path.Combine(local,"Roots"),"Tree");
             Directory.CreateDirectory(directory);
             if(!OperatingSystem.IsWindows())File.SetUnixFileMode(directory,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
             tree=new DesktopTreeService(directory);
             DesktopMeshService? mesh=null;string error="";
-            try{mesh=new DesktopMeshService(tree,Path.Combine(directory,"Mesh"),lan,repositoryRoot);}
+            try{mesh=new DesktopMeshService(tree,Path.Combine(directory,"Mesh"),lan,repositoryRoot,meshPort:meshPort,privateOnly:privateOnly);}
             catch(Exception e){error=e.GetType().Name;Console.Error.WriteLine("Roots Mesh unavailable: "+error);}
             Console.WriteLine("ROOTS TREE: "+directory+" · "+tree.Count+" fragments · capture "+(tree.Capture?"on":"off"));
             if(mesh!=null)Console.WriteLine("ROOTS MESH: persistent peer identity; manage listening and bindings in the browser extension.");
@@ -52,7 +52,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
     { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime); }
     internal Wds.Roots.Api.Translation.ITranslationService LiveTranslation(AstroComputeRuntime runtime,TranslationFrontend frontend=TranslationFrontend.Live)=>
         _mesh?.LiveTranslation(runtime,frontend)??(frontend==TranslationFrontend.Live?runtime.Local:runtime.Local.Standard);
-    DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
+    internal DesktopMeshService Mesh()=>_mesh??throw new InvalidOperationException("Desktop Mesh unavailable: "+_meshError);
     record CaptureSetting(bool Enabled);
     record AstroGrantRequest(string Pin,bool Enabled);
     record ComputeOfferRequest(string[] Peers);
