@@ -79,7 +79,7 @@ public sealed class CognitiveLotusStore
                 doc.Info.Participants is {Length:>MaxParticipants}||doc.Info.Members.Any(p=>!ValidPin(p))||
                 doc.Joins is {Length:>MaxJoinRequests}||doc.Events.Where((e,i)=>e.Sequence!=i+1).Any())throw new InvalidDataException("Lotus journal identity/order.");
             // Never silently replay an uncertain execution after host restart.
-            foreach(var pending in Pending(doc).ToArray())
+            foreach(var pending in Pending(doc).Where(p=>doc.Events.Any(e=>e.RequestId==p.RequestId&&e.Kind=="Started")).ToArray())
                 doc=With(doc,pending.RequestId,"Interrupted",primary,"Host restarted; submit a new instruction to continue.");
             Save(id,doc);
         }
