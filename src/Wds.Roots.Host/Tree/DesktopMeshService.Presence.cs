@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using Wds.Roots.Api.Binary;
+using Wds.Roots.Api.Lotus;
 
 namespace Wds.Roots.Host;
 
