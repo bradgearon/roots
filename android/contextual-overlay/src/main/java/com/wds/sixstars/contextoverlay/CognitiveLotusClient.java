@@ -33,8 +33,11 @@ final class CognitiveLotusClient {
         return result;
     }
     JSONObject create(String pin,String id,String title,String objective,String worker)throws Exception{
+        return create(pin,id,title,objective,worker,List.of());
+    }
+    JSONObject create(String pin,String id,String title,String objective,String worker,List<String> participants)throws Exception{
         JSONObject request=new JSONObject().put("id",id).put("title",title).put("objective",objective)
-            .put("worker",worker==null?JSONObject.NULL:worker);
+            .put("worker",worker==null?JSONObject.NULL:worker).put("participants",new JSONArray(participants));
         JSONObject response=call(pin,"create",request);
         JSONObject info=response.getJSONObject("info");
         String address=info.getString("address");
@@ -43,7 +46,23 @@ final class CognitiveLotusClient {
             !MeshTlsIdentity.fingerprint(MeshTlsIdentity.loadOrCreate(app)).equals(info.getString("creator"))||
             !(worker==null?info.isNull("worker"):worker.equals(info.optString("worker"))))
             throw new IOException("Lotus creation receipt mismatch.");
+        JSONArray members=info.getJSONArray("members");
+        java.util.Set<String> actual=new java.util.HashSet<>();
+        for(int i=0;i<members.length();i++)actual.add(members.getString(i));
+        if(!actual.containsAll(participants))throw new IOException("Lotus participant receipt mismatch.");
         return response;
+    }
+    JSONObject join(String address,String requestId,List<String> nodes)throws Exception{
+        JSONObject receipt=call(primary(address),"join",new JSONObject().put("address",address).put("requestId",requestId).put("nodes",new JSONArray(nodes)));
+        if(!address.equals(receipt.getString("address"))||!List.of("Pending","Approved","Declined").contains(receipt.getString("status")))
+            throw new IOException("Lotus join receipt mismatch.");
+        UUID.fromString(receipt.getString("requestId"));return receipt;
+    }
+    JSONObject decide(String address,String requestId,boolean approve)throws Exception{
+        JSONObject receipt=call(primary(address),"join-decision",new JSONObject().put("address",address).put("requestId",requestId).put("approve",approve));
+        if(!address.equals(receipt.getString("address"))||!requestId.equals(receipt.getString("requestId"))||!List.of("Approved","Declined").contains(receipt.getString("status")))
+            throw new IOException("Lotus membership receipt mismatch.");
+        return receipt;
     }
     JSONObject open(String address,int after)throws Exception{
         JSONObject result=call(primary(address),"open",new JSONObject().put("address",address).put("after",after));
