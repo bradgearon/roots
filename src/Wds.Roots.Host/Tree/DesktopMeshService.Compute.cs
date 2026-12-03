@@ -49,6 +49,12 @@ internal sealed partial class DesktopMeshService
         runtime.Budget.SetPolicy(policy);
         if(policy.Enabled)KickCognitive();
     }
+    internal AstroSharePolicy SetBoundCognitive(bool enabled)
+    {
+        var runtime=Volatile.Read(ref compute)??throw new InvalidOperationException("Compute provider unavailable.");
+        var policy=runtime.Budget.UpdatePolicy(p=>p with{AllowBoundCognitive=enabled,Enabled=p.Enabled||enabled});
+        KickCognitive();return policy;
+    }
     internal void SetComputeGrant(string pin,bool enabled)
     {
         lock(_gate)
