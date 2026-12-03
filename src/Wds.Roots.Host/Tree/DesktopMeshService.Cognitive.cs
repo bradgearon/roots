@@ -74,6 +74,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate){
             var view=CognitiveStore.Open(request,actor);
+            if(view.Summary.Status=="Queued")KickCognitive();
             return view with{Summary=DescribeCognitive(view.Summary)};
         }
     }
