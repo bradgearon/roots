@@ -88,7 +88,7 @@ final class AxonPeerStore {
             List<MeshPeer.Invite> current=new ArrayList<>(load(context,policy));
             for(int i=0;i<current.size();i++){
                 MeshPeer.Invite saved=current.get(i);
-                if(!saved.pin().equals(previous.pin())||!saved.host().equals(previous.host()))continue;
+                if(!saved.pin().equals(previous.pin())||!saved.host().equals(previous.host())||saved.port()!=previous.port())continue;
                 if(MeshNetworkAccess.equal(saved.token(),derived))return true;
                 if(!MeshNetworkAccess.equal(saved.token(),previous.token()))return false;
                 current.set(i,new MeshPeer.Invite(saved.host(),saved.pin(),derived,saved.port()));
