@@ -23,7 +23,7 @@ final class AxonRegistry {
         for(var peer:EncounterBindings.get(context).subscriptions()){
             String id=peer.binding().peer();
             String label=peer.label().isEmpty()?"Axon "+id.substring(0,12):peer.label();
-            entries.add(new Entry(id,label,"Bluetooth","*",peer.blocked(),id.equals(EncounterService.activePeer())&&!peer.blocked(),peer.received()));
+            entries.add(new Entry(id,label,"Bluetooth","*",peer.blocked(),AxonPresence.reachable(id,peer.blocked()),peer.received()));
         }
         boolean unavailable=false;
         try{
@@ -31,7 +31,7 @@ final class AxonRegistry {
             if(lan!=null){
                 List<String> topics=new ArrayList<>();for(var lane:lan.lanes)topics.add(lane.topic());
                 List<String> pins=new ArrayList<>(lan.pins);Collections.sort(pins);
-                for(String pin:pins)entries.add(new Entry(pin,"Axon "+pin.substring(0,12),"Private LAN",String.join(", ",topics),false,false,0));
+                for(String pin:pins)entries.add(new Entry(pin,"Axon "+pin.substring(0,12),"Private LAN",String.join(", ",topics),false,AxonPresence.reachable(pin,false),0));
             }
         }catch(Exception|LinkageError failure){unavailable=true;}
         return new Snapshot(Collections.unmodifiableList(entries),unavailable);
@@ -39,13 +39,13 @@ final class AxonRegistry {
     static String display(Context c,Entry entry){
         boolean nearby=entry.transport().equals("Bluetooth");
         String transport=nearby?c.getString(R.string.roots_ui_nearby_short):c.getString(R.string.roots_ui_private_lan);
-        String state=entry.blocked()?c.getString(R.string.roots_ui_state_blocked):entry.connected()?c.getString(R.string.roots_ui_state_connected):nearby?c.getString(R.string.roots_ui_state_bound):c.getString(R.string.roots_ui_state_saved);
+        String state=entry.blocked()?c.getString(R.string.roots_ui_state_blocked):AxonPresence.label(entry.id(),false);
         String topics=entry.topics().equals("*")?c.getString(R.string.roots_ui_all_knowledge):entry.topics();
         return c.getString(R.string.roots_ui_axon_row, entry.label(), transport, state, topics)
             +(nearby?" · "+c.getString(R.string.roots_ui_received_count, entry.received()):"");
     }
     static String display(Entry entry){
-        return entry.label()+" · "+(entry.transport().equals("Bluetooth")?"Nearby":entry.transport())+" · "+(entry.blocked()?"blocked":entry.connected()?"connected":entry.transport().equals("Bluetooth")?"bound":"saved")+
+        return entry.label()+" · "+(entry.transport().equals("Bluetooth")?"Nearby":entry.transport())+" · "+(AxonPresence.label(entry.id(),entry.blocked()))+
             " · "+(entry.topics().equals("*")?"all knowledge":entry.topics())+(entry.transport().equals("Bluetooth")?" · "+entry.received()+" received":"");
     }
 }
