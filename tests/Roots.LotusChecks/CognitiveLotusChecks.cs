@@ -72,7 +72,13 @@ internal static class CognitiveLotusChecks
             loaded.Join(denied,rejected);loaded.Decide(new(ga,denied.RequestId,false),owner,_=>true);
             Reject(()=>loaded.Open(new(ga),rejected));
             Check(loaded.Join(denied,rejected).Status=="Declined","Rejected joins remain unauthorized.");
-            Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization and persistence passed.");
+            var deferred=loaded.Create(new CognitiveCreate(Guid.NewGuid(),"Deferred","Wait for explicit authorization"),joiner);
+            Check(loaded.StartNext(_=>false)==null,"Blocked work never starts.");
+            var again=new CognitiveLotusStore(dir,owner);
+            Check(again.Open(new(deferred.Info.Address),joiner).Summary.Pending==1,"Never-started objective survives restart.");
+            var eligible=again.StartNext(info=>info.Address==deferred.Info.Address);
+            Check(eligible?.Instruction.Actor==joiner,"Explicitly eligible work starts once setup is ready.");
+            Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization, deferred execution and persistence passed.");
         }
         finally{Directory.Delete(dir,true);}
     }
