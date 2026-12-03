@@ -3,6 +3,8 @@ using System.Text.Json;
 using Wds.Roots.Host;
 using Wds.Roots.Host.Runtime;
 
+if (args.Contains("--lotus-node")) return await LotusNodeHost.RunAsync(args);
+
 if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args);
 // Voice Forge is available by default; explicit opt-out remains available.
 if (args.Contains("--no-voice-forge")) Environment.SetEnvironmentVariable("ROOTS_VOICE_FORGE_ENABLED", "0");
