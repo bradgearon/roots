@@ -1,24 +1,24 @@
 const el = id => document.getElementById(id);
 const status = message => { el("status").textContent = message; };
-function keyRoutes(key){
-  if(typeof key!=="string"||key.length>256)return null;
-  const [identity,hints,...extra]=key.toLowerCase().split("@");
-  if(extra.length||!/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/.test(identity))return null;
-  const routes=hints===undefined?[]:hints.split(",");
-  if(routes.length>4||routes.length&&!identity.includes(":"))return null;
-  for(const host of routes){
-    if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(host))return null;
-    const a=host.split(".").map(Number);
-    if(a.some((n,i)=>n>255||String(n)!==host.split(".")[i])||
-      !(a[0]===10||a[0]===172&&a[1]>=16&&a[1]<=31||a[0]===192&&a[1]===168))return null;
-  }
-  return [...new Set(routes)];
-}
-function validKey(key){return keyRoutes(key)!==null;}
-function authorizeRoutes(routes){
-  // Chrome requires an explicit click to grant optional host permissions.
+let rememberedKey="",rememberedAddress="";
+function validKey(key){return keyParts(key)!==null;}
+function authorizeRoutes(parts,key){
+  const routes=[...parts.hints];
+  if(rememberedKey.split("@")[0]===key.split("@")[0]&&privateIPv4(rememberedAddress))
+    routes.push(rememberedAddress);
   if(!routes.length)return Promise.resolve(true);
-  return chrome.permissions.request({origins:routes.map(ip=>"http://"+ip+"/*")}).catch(()=>false);
+  return chrome.permissions.request({origins:[...new Set(routes)].map(ip=>"http://"+ip+"/*")}).catch(()=>false);
+}
+async function foregroundDiscovery(key){
+  // An MV3 worker cannot reliably initiate the browser's first local
+  // network permission prompt. Use the trusted visible extension document
+  // on Save / Discover. The worker still independently verifies every route.
+  let state="unknown";
+  try{state=(await navigator.permissions.query({name:"local-network"})).state;}catch{}
+  if(state==="granted"||state==="denied")return;
+  const parts=keyParts(key),bound=await bindingFor(key);
+  status("Authorizing local-network discovery…");
+  try{await discoverHost(parts.token,parts.pin||bound?.pin||null,bound?.address,parts.hints,new AbortController().signal);}catch{}
 }
 async function refreshConnection(force=false){
   status("Finding Roots with your saved key…");
@@ -26,6 +26,7 @@ async function refreshConnection(force=false){
   try{
     const answer=await chrome.runtime.sendMessage({type:"sixStarsHealth",force});
     if(answer?.ok){
+      if(answer.address)rememberedAddress=answer.address;
       status(answer.transport==="lan-webtransport"
         ? "Bound to "+answer.host+" · secure LAN"+(answer.treeAvailable?"":" · translation only")
         : "Connected to Roots on this PC.");
@@ -47,7 +48,8 @@ async function refreshConnection(force=false){
   }catch{status("Roots connection unavailable.");}
   finally{el("ping").disabled=false;}
 }
-chrome.storage.local.get(["token","targetLang","autoTranslate"], settings => {
+chrome.storage.local.get(["token","targetLang","autoTranslate","hostBinding"], settings => {
+  rememberedKey=settings.token||"";rememberedAddress=settings.hostBinding?.address||"";
   el("token").value = settings.token || "";
   el("target").value = settings.targetLang || "en";
   el("auto").checked = settings.autoTranslate !== false;
@@ -55,26 +57,28 @@ chrome.storage.local.get(["token","targetLang","autoTranslate"], settings => {
 });
 el("save").addEventListener("click", async () => {
   const token = el("token").value.trim().toLowerCase();
-  const routes=keyRoutes(token);
-  if(routes===null)return status("Paste the Roots key from get-key.cmd (or get-key.cmd --surface).");
-  const permission=await authorizeRoutes(routes);
+  const parts=keyParts(token);
+  if(!parts)return status("Paste the Roots key from get-key.cmd (or get-key.cmd --surface).");
+  const permission=await authorizeRoutes(parts,token);
   const before=await chrome.storage.local.get("token");
   if(before.token?.toLowerCase().split("@")[0]!==token.split("@")[0])await chrome.storage.local.remove("hostBinding");
   await chrome.storage.local.set({
     token, targetLang:el("target").value, autoTranslate:el("auto").checked
   });
+  rememberedKey=token;
+  await foregroundDiscovery(token);
   await refreshConnection(true);
   if(!permission)status(el("status").textContent+" Direct-route permission was not granted; automatic name discovery remains enabled.");
   refreshTree();
 });
 el("ping").addEventListener("click", async()=>{
-  const routes=keyRoutes(el("token").value.trim());
-  if(routes)await authorizeRoutes(routes);
+  const key=rememberedKey,parts=keyParts(key);
+  if(parts){await authorizeRoutes(parts,key);await foregroundDiscovery(key);}
   await refreshConnection(true);refreshTree();
 });
 el("forget").addEventListener("click",async()=>{
   await chrome.storage.local.remove("hostBinding");
-  status("Saved desktop identity removed. Your key is retained. Select Discover / reconnect.");
+  rememberedAddress="";status("Saved desktop route removed. Your key is retained; Roots will rediscover it.");
 });
 
 async function treeCommand(operation, values={}) {
