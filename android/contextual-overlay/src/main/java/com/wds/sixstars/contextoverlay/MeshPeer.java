@@ -694,8 +694,9 @@ final class MeshPeer {
     }
     // Lotus control reuses the saved private Axon, member proof and pinned TLS.
     JSONObject cognitive(String primary,String operation,JSONObject data)throws Exception{
-        if(!MeshNetworkAccess.validHex(primary)||!java.util.Set.of("lotus.cognitive.catalog.v1","lotus.cognitive.create.v1",
-            "lotus.cognitive.open.v1","lotus.cognitive.instruction.v1").contains(operation))
+        if(!MeshNetworkAccess.validHex(primary)||!("lotus.cognitive.catalog.v1".equals(operation)||
+            "lotus.cognitive.create.v1".equals(operation)||"lotus.cognitive.open.v1".equals(operation)||
+            "lotus.cognitive.instruction.v1".equals(operation)))
             throw new IllegalArgumentException("Invalid Lotus control");
         MeshPeerAccess.Resolution access=MeshPeerAccess.resolve(app,"",true).requireReady();
         Invite chosen=null;

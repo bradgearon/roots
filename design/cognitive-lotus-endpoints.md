@@ -1,6 +1,7 @@
 # General-purpose cognitive Lotuses
 
-The Windows Lotus app now opens the general-purpose workspace by default. The
+The Android Roots app is the primary Lotus creation and conversation interface.
+The optional Windows Lotus app also opens the general-purpose workspace. The
 Telephone and Poetic experiment windows remain separate. Start with
 launch-lotus.cmd, prepare a trusted local model on the primary, then enter a
 title and persistent objective. GPU is the default when choosing a new model.
@@ -15,7 +16,7 @@ A Lotus has a stable root://id/<primary identity pin>/lotus/<guid in N format>
 address. The pin is a durable authenticated identity, not an IP or access
 token. The primary is fixed at creation and serializes journal writes and
 execution. A selected worker is an explicitly disclosed participant; only the
-primary and that participant can read or send instructions. Sharing the
+primary, the authenticated creator, and that participant can read or send instructions. Sharing the
 address alone grants nothing. Other devices use existing private Axon binding,
 pinned TLS and member proof to open the address or send an instruction. There
 is no public publishing, arbitrary peer proxying, or remote model selection.

@@ -45,6 +45,11 @@ public final class CognitiveLotusActivity extends Activity {
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);client=new CognitiveLotusClient(this);
         LinearLayout shell=RootsUi.shell(this);
+        if(android.os.Build.VERSION.SDK_INT>=30)shell.setOnApplyWindowInsetsListener((v,insets)->{
+            android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime=insets.getInsets(android.view.WindowInsets.Type.ime());
+            v.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,ime.bottom));return insets;
+        });
         shell.addView(RootsUi.header(this,"Lotuses","Persistent objectives · live work · private Axons"));
         LinearLayout body=RootsUi.column(this);body.setPadding(dp(12),0,dp(12),dp(8));
         LinearLayout row=new LinearLayout(this);
