@@ -51,6 +51,14 @@ final class MeshConnectionDiagnostics {
             case "unsupported_version": return new Failure("Protocol","The peer does not support this Mesh protocol version.","Update both Roots installations to compatible versions.");
             case "unsupported_operation": return new Failure("Protocol","The peer does not support this request.","Update both Roots installations to compatible versions.");
             case "invalid_request": return new Failure("Protocol","The peer rejected the request format.","Update both Roots installations and test again.");
+            case "lotus_private_binding_required": return new Failure("Authorization","The leader has not bound this phone as a private Axon.","On the leader, open Mesh setup and bind the phone's own Mesh invitation. Do not share its private token publicly.");
+            case "lotus_astro_unavailable": return new Failure("Intelligence","The leader's Astro runtime is unavailable.","Start or restart the Roots host on the leader.");
+            case "lotus_astro_disabled": return new Failure("Authorization","GPU execution is waiting for Astro sharing.","On the leader, enable Astro sharing in Mesh setup.");
+            case "lotus_astro_reciprocal_only": return new Failure("Authorization","The leader's Astro policy requires reciprocal translation credit.","Use an explicit cognitive compute sharing policy on the leader.");
+            case "lotus_worker_unbound": return new Failure("Authorization","The selected worker is no longer bound to the leader.","Bind the worker to the leader again before execution.");
+            case "lotus_leader_busy": return new Failure("Intelligence","The leader's native inference slot is busy.","The queued work can start when that slot becomes free.");
+            case "lotus_invalid_creation": return new Failure("Protocol","The leader rejected the Lotus details or selected participants.","Check the title, objective and mutually bound Axons; retry with the leader alone if needed.");
+            case "lotus_creation_capacity": return new Failure("Storage","The leader's Lotus creation limit was reached.","Use an existing Lotus or ask the leader to manage its local journals.");
             case "lotus_compute_not_granted": return new Failure("Authorization","The primary has not granted Lotus compute to this device.","Enable Astro sharing and the private Axon compute grant on the primary.");
             case "lotus_model_not_configured": return new Failure("Intelligence","The primary has no configured Lotus model.","Configure a trusted model on the primary once.");
             case "lotus_unavailable_or_not_authorized": return new Failure("Authorization","This Lotus is unavailable to your authenticated identity.","Check the shared address and private Axon binding.");
