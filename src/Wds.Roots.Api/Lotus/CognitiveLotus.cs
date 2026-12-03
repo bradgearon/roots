@@ -50,7 +50,7 @@ public sealed record CognitivePeer(string Pin,string Host,bool CanWork=true)
     public override string ToString()=>Host+" · "+Pin[..Math.Min(12,Pin.Length)];
 }
 public sealed record CognitiveStatus(string LocalPin,bool Ready,bool Busy,string? Model,string? Profile,
-    CognitivePeer[] Peers,string? ArmedOwner,DateTimeOffset ArmUntil,bool AstroSharing);
+    CognitivePeer[] Peers,string? ArmedOwner,DateTimeOffset ArmUntil,bool AstroSharing,string? EncounterPin=null,int EncounterPort=0);
 public sealed record CognitiveTurn(CognitiveLotusInfo Info,CognitiveEvent Instruction,CognitiveEvent[] History);
 
 // Primary-owned, private, write-before-ack journal. The journal is the
