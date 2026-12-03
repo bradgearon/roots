@@ -16,15 +16,23 @@ if not exist build\desktop-tree\Release\roots_tree.dll (
     call build-desktop-tree.cmd
     if errorlevel 1 exit /b 1
 )
-dotnet build src\Wds.Roots.Host -c Release
-if errorlevel 1 exit /b 1
-dotnet build src\Wds.Roots.Lotus -c Release
-if errorlevel 1 exit /b 1
+rem Reuse the current build when another node is running. Windows may lock
+rem assemblies; after a git pull rebuild with the existing hosts stopped.
+if not exist src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll (
+    dotnet build src\Wds.Roots.Host -c Release
+    if errorlevel 1 exit /b 1
+)
+if not exist src\Wds.Roots.Lotus\bin\Release\net9.0-windows\Wds.Roots.Lotus.exe (
+    dotnet build src\Wds.Roots.Lotus -c Release
+    if errorlevel 1 exit /b 1
+)
 start "Roots Lotus node %SLOT%" dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" --lotus-node %SLOT%
 goto open
 :ui
-dotnet build src\Wds.Roots.Lotus -c Release
-if errorlevel 1 exit /b 1
+if not exist src\Wds.Roots.Lotus\bin\Release\net9.0-windows\Wds.Roots.Lotus.exe (
+    dotnet build src\Wds.Roots.Lotus -c Release
+    if errorlevel 1 exit /b 1
+)
 :open
 start "" "%CD%\src\Wds.Roots.Lotus\bin\Release\net9.0-windows\Wds.Roots.Lotus.exe"
 exit /b 0
