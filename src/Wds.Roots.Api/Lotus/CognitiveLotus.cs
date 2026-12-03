@@ -193,7 +193,10 @@ public sealed class CognitiveLotusStore
             if(doc.Info.Contains(actor)&&selected.All(doc.Info.Contains))return new(request.Address,request.RequestId,"Approved");
             // Retries with a new request ID don't create repeated pending invitations.
             var pending=joins.FirstOrDefault(j=>j.Status=="Pending"&&j.Actor==actor);
-            if(pending!=null)return new(request.Address,pending.RequestId,"Pending");
+            if(pending!=null){
+                if(!pending.Nodes.SequenceEqual(selected))throw new ArgumentException("Resolve the existing pending join before changing its participants.");
+                return new(request.Address,pending.RequestId,"Pending");
+            }
             if(joins.Length>=MaxJoinRequests||joins.Count(j=>j.Status=="Pending")>=8)throw new InvalidOperationException("Lotus join capacity.");
             var join=new CognitiveJoinRecord(request.RequestId,actor,selected,"Pending",DateTimeOffset.UtcNow);
             Save(CognitiveLotusAddress.Parse(request.Address).Id,doc with{Joins=[..joins,join]});
