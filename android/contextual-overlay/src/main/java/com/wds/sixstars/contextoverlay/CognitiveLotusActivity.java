@@ -348,13 +348,13 @@ public final class CognitiveLotusActivity extends Activity {
             status.setText("Instruction accepted by primary.");
         });
     }
-    private void append(JSONObject response)throws Exception{
+    private void append(JSONObject response,String own,java.util.Map<String,String> peerLabels)throws Exception{
         JSONObject summary=response.getJSONObject("summary"),info=summary.getJSONObject("info");
         String title=info.getString("title")+" · "+summary.getString("status")+" · "+summary.getInt("pending")+" pending";
         title+="\nLeader: "+info.getString("primary").substring(0,12);
         if(!info.isNull("worker"))title+=" · Worker: "+info.getString("worker").substring(0,12);
         JSONArray members=info.optJSONArray("members");if(members!=null){title+=" · "+members.length()+" members";
-            StringBuilder ids=new StringBuilder("\nAxons: ");for(int i=0;i<members.length();i++){if(i>0)ids.append(", ");String pin=members.getString(i);ids.append(pin.substring(0,Math.min(12,pin.length())));}title+=ids.toString();}
+            StringBuilder ids=new StringBuilder("\nAxons:");for(int i=0;i<members.length();i++){String pin=members.getString(i);ids.append("\n").append(pin.substring(0,Math.min(12,pin.length()))).append(" · ").append(pin.equals(own)?"This device":peerLabels.getOrDefault(pin,"No local route observed"));}title+=ids.toString();}
         JSONArray joins=response.optJSONArray("joinRequests");if(joins!=null&&joins.length()>0)title+=" · "+joins.length()+" join requests";
         heading.setText(title);addressLabel.setText(address);
         StringBuilder text=new StringBuilder();
@@ -395,10 +395,13 @@ public final class CognitiveLotusActivity extends Activity {
         if(address.isEmpty())return;
         String a=address;int after=cursor;polling=true;
         io.execute(()->{
-            try{JSONObject response=client.open(a,after);main.post(()->{
+            try{JSONObject response=client.open(a,after);String own=client.ownIdentity(CognitiveLotusClient.primary(a));
+                java.util.Map<String,String> labels=new java.util.HashMap<>();
+                for(var p:client.peers())labels.put(p.pin(),AxonPresence.label(p.pin(),false));
+                main.post(()->{
                 polling=false;if(closed)return;
                 if(busy||!address.equals(a)||cursor!=after){if(!busy)schedule(1000);return;}
-                try{append(response);String notice=executionNotice(response.getJSONObject("summary"));
+                try{append(response,own,labels);String notice=executionNotice(response.getJSONObject("summary"));
                     status.setText(notice.isEmpty()?"Connected to private leader":notice);}
                 catch(Exception e){failure(e);schedule(5000);}
             });}
