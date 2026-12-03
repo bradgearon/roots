@@ -47,7 +47,7 @@ internal sealed partial class DesktopMeshService
     {
         var runtime=Volatile.Read(ref compute)??throw new InvalidOperationException("Compute provider unavailable.");
         runtime.Budget.SetPolicy(policy);
-        if(policy.Enabled&&!policy.ReciprocalOnly)KickCognitive();
+        if(policy.Enabled)KickCognitive();
     }
     internal void SetComputeGrant(string pin,bool enabled)
     {
@@ -59,10 +59,11 @@ internal sealed partial class DesktopMeshService
             }else if(EncounterAllowed(pin)||!enabled&&cognitiveEncounterGrants.ContainsKey(pin)){
                 if(enabled)cognitiveEncounterGrants[pin]=checked(++grantEpoch);else cognitiveEncounterGrants.Remove(pin);
             }else throw new ArgumentException("Unknown bound Axon.");
+            if(enabled)cognitiveRevoked.Remove(pin);else cognitiveRevoked.Add(pin);
         }
         if(enabled)KickCognitive();
     }
-    void RemoveComputeGrant(string pin)=>computeGrants.Remove(pin);
+    void RemoveComputeGrant(string pin){computeGrants.Remove(pin);cognitiveRevoked.Add(pin);}
     internal object ComputeStatus()
     {
         var runtime=Volatile.Read(ref compute);
@@ -83,10 +84,11 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             var runtime=compute;
-            if(runtime==null||runtime.Profile.Length!=32||!_enabled||!_lan||!_peers.Any(p=>p.Pin==member)||
-                !computeGrants.TryGetValue(member,out long epoch)||runtime.Stopping.IsCancellationRequested||
-                !runtime.Budget.Policy.Enabled||!ReciprocityAllows(member,runtime.Budget.Policy))return null;
-            return (runtime,epoch);
+            if(runtime==null||runtime.Profile.Length!=32||!ReciprocityAllows(member,runtime.Budget.Policy))return null;
+            long? permit=computeGrants.TryGetValue(member,out long epoch)?epoch:null;
+            var access=runtime.Access(AstroCapability.Translation,PrivateAllowed(member),permit,
+                reciprocalEligible:ReciprocityAllows(member,runtime.Budget.Policy));
+            return access.Allowed?(runtime,access.Permit!.Value):null;
         }
     }
     void RequireCompute(string member,AstroComputeRuntime runtime,long epoch,CancellationToken ct)
