@@ -38,6 +38,7 @@ public final class CognitiveLotusActivity extends Activity {
     private ArrayList<String> createParticipants=new ArrayList<>(),joinNodes=new ArrayList<>();
     private String joinAddress="",joinId="";
     private record CreateOptions(JSONObject catalog,List<Host> hosts){}
+    private record AddOptions(JSONObject view,JSONObject catalog,List<Host> hosts){}
     private int cursor;
     private final Runnable tick=this::poll;
     private record Host(String pin,String label){}
@@ -65,7 +66,7 @@ public final class CognitiveLotusActivity extends Activity {
         addressRow.addView(addressLabel,new LinearLayout.LayoutParams(0,-2,3));
         TextView share=RootsUi.action(this,"Share",this::shareAddress);addressRow.addView(share,new LinearLayout.LayoutParams(0,-2,1));body.addView(addressRow);
         LinearLayout buttons=new LinearLayout(this);
-        action(buttons,"Copy address",this::copyAddress);action(buttons,"Manage joins",this::manageJoins);body.addView(buttons);
+        action(buttons,"Copy address",this::copyAddress);action(buttons,"Add Axons",this::addAxons);action(buttons,"Manage joins",this::manageJoins);body.addView(buttons);
         scroll=new ScrollView(this);scroll.setFillViewport(true);
         transcript=RootsUi.text(this,"Create a Lotus or open a shared address.",15,RootsUi.TEXT,false);
         transcript.setTextIsSelectable(true);transcript.setPadding(0,dp(10),0,dp(12));scroll.addView(transcript);
@@ -143,12 +144,12 @@ public final class CognitiveLotusActivity extends Activity {
     }
     private List<Host> hosts()throws Exception{
         List<Host> out=new ArrayList<>();
-        for(MeshPeer.Invite p:client.peers())out.add(new Host(p.pin(),p.host()+":"+p.port()+" · "+p.pin().substring(0,12)));
+        for(CognitiveLotusClient.BoundAxon p:client.peers())out.add(new Host(p.pin(),p.label()));
         return out;
     }
     private void chooseHost(String title,Done<Host> selected){
-        request("Finding saved private Axons…",this::hosts,hosts->{
-            if(hosts.isEmpty())throw new IllegalArgumentException("Bind a desktop private Axon in Roots Mesh first.");
+        request("Finding your bound Axons…",this::hosts,hosts->{
+            if(hosts.isEmpty())throw new IllegalArgumentException("No unblocked Axons are bound in Roots. Turn on nearby exchange or bind a device in Roots Mesh.");
             String[] labels=hosts.stream().map(Host::label).toArray(String[]::new);
             new AlertDialog.Builder(this).setTitle(title).setItems(labels,(d,i)->{
                 try{selected.accept(hosts.get(i));}catch(Exception e){foregroundFailure(e);}
@@ -160,7 +161,7 @@ public final class CognitiveLotusActivity extends Activity {
         chooseHost("Select Lotus leader",host->request("Checking leader intelligence and bound Axons…",()->new CreateOptions(client.catalog(host.pin(),0),hosts()),options->{
             JSONObject catalog=options.catalog();
             if(!catalog.optBoolean("canCreate"))throw new IllegalArgumentException(
-                "This leader does not allow creation from the phone yet. Update the desktop host to the current branch and ensure the phone is mutually bound. Older hosts also require an Astro compute grant before creating.");
+                "This leader does not allow creation from the phone yet. Update and restart its Roots host and ensure its existing Axon binding is active.");
             String waiting=executionNotice(catalog);
             LinearLayout panel=RootsUi.column(this);panel.setPadding(dp(18),dp(8),dp(18),dp(8));
             TextView info=RootsUi.text(this,"Primary: "+host.label()+"\nModel: "+(catalog.isNull("model")?"Configured primary model":catalog.optString("model")),13,RootsUi.MUTED,false);
@@ -168,19 +169,22 @@ public final class CognitiveLotusActivity extends Activity {
             if(!waiting.isEmpty())panel.addView(RootsUi.text(this,"You can create now. Execution will wait.\n"+waiting,13,RootsUi.MUTED,false));
             EditText title=edit("Title",160,1),objective=edit("Persistent objective",6000,4);panel.addView(title);panel.addView(objective);
             List<Worker> workers=new ArrayList<>();workers.add(new Worker("","Leader GPU / configured model"));
-            java.util.Set<String> leaderPeers=new java.util.HashSet<>();
+            java.util.Set<String> leaderPeers=new java.util.HashSet<>(),computePeers=new java.util.HashSet<>();
             JSONArray peers=catalog.getJSONArray("workers");
             for(int i=0;i<peers.length();i++){JSONObject p=peers.getJSONObject(i);String pin=p.getString("pin");
-                if(MeshNetworkAccess.validHex(pin))leaderPeers.add(pin);}
+                if(MeshNetworkAccess.validHex(pin)){leaderPeers.add(pin);if(p.optBoolean("canWork",true))computePeers.add(pin);}}
             List<Host> eligible=new ArrayList<>();
             for(Host h:options.hosts())if(!h.pin().equals(host.pin())&&leaderPeers.contains(h.pin())){
-                eligible.add(h);workers.add(new Worker(h.pin(),h.label()));
+                eligible.add(h);if(computePeers.contains(h.pin()))workers.add(new Worker(h.pin(),h.label()));
             }
             panel.addView(RootsUi.text(this,"Add bound Axons as participants",13,RootsUi.TEXT,true));
             ArrayList<android.widget.CheckBox> checks=new ArrayList<>();
             for(Host h:eligible){android.widget.CheckBox c=new android.widget.CheckBox(this);c.setText(h.label());c.setTag(h.pin());
                 c.setChecked(host.pin().equals(createPrimary)&&createParticipants.contains(h.pin()));checks.add(c);panel.addView(c);}
-            if(eligible.isEmpty())panel.addView(RootsUi.text(this,"No additional mutually bound Axons. You can use the leader alone.",12,RootsUi.MUTED,false));
+            if(eligible.isEmpty())panel.addView(RootsUi.text(this,"No additional Axons are bound on this leader yet. Your phone is included automatically.",12,RootsUi.MUTED,false));
+            for(Host h:options.hosts())if(!h.pin().equals(host.pin())&&!leaderPeers.contains(h.pin())){
+                panel.addView(RootsUi.text(this,h.label()+" · not bound on the leader",12,RootsUi.MUTED,false));
+            }
             panel.addView(RootsUi.text(this,"Intelligence worker (optional)",13,RootsUi.TEXT,true));
             Spinner worker=new Spinner(this);android.widget.ArrayAdapter<Worker> adapter=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_item,workers);
             adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);worker.setAdapter(adapter);panel.addView(worker);
@@ -188,7 +192,7 @@ public final class CognitiveLotusActivity extends Activity {
                 title.setText(createTitle);objective.setText(createObjective);
                 for(int i=0;i<workers.size();i++)if(workers.get(i).pin().equals(createWorker))worker.setSelection(i);
             }
-            panel.addView(RootsUi.text(this,"Optional second worker must already authorize this primary. Native state may disclose your context.",12,RootsUi.MUTED,false));
+            panel.addView(RootsUi.text(this,"Participants may read and submit instructions. An optional separate intelligence worker requires its own native compute authorization.",12,RootsUi.MUTED,false));
             RootsUi.styleInputs(this,panel);
             ScrollView form=new ScrollView(this);form.addView(panel);
             AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Create Lotus").setView(form)
@@ -247,7 +251,7 @@ public final class CognitiveLotusActivity extends Activity {
         String primary=CognitiveLotusClient.primary(a);
         request("Finding your bound Axons…",this::hosts,hosts->{
             if(hosts.stream().noneMatch(h->h.pin().equals(primary)))
-                throw new IllegalArgumentException("Bind the Lotus leader in Roots Mesh first. The address is not a credential.");
+                throw new IllegalArgumentException("The Lotus leader is not in your bound Axons. The address alone is not a credential.");
             List<Host> candidates=new ArrayList<>();for(Host h:hosts)if(!h.pin().equals(primary))candidates.add(h);
             String[] labels=candidates.stream().map(Host::label).toArray(String[]::new);
             boolean[] checked=new boolean[labels.length];
@@ -259,6 +263,41 @@ public final class CognitiveLotusActivity extends Activity {
                     joinAddress=a;joinId=CognitiveLotusClient.id();joinNodes=selected;schedule(0);
                 }).setNegativeButton("Cancel",null).show();
             status.setText("Select additional participants, or join with just this phone.");
+        });
+    }
+    private void addAxons(){
+        if(address.isEmpty()){status.setText("Create or open a Lotus first.");return;}
+        String a=address,leader=CognitiveLotusClient.primary(a);
+        request("Loading bound Axons for this Lotus…",()->new AddOptions(client.open(a,0),client.catalog(leader,0),hosts()),options->{
+            JSONObject info=options.view().getJSONObject("summary").getJSONObject("info");
+            java.util.Set<String> members=new java.util.HashSet<>(),bound=new java.util.HashSet<>();
+            JSONArray existing=info.getJSONArray("members"),available=options.catalog().getJSONArray("workers");
+            for(int i=0;i<existing.length();i++)members.add(existing.getString(i));
+            for(int i=0;i<available.length();i++)bound.add(available.getJSONObject(i).getString("pin"));
+            List<Host> candidates=new ArrayList<>();
+            for(Host h:options.hosts())if(bound.contains(h.pin())&&!members.contains(h.pin()))candidates.add(h);
+            if(candidates.isEmpty()){
+                new AlertDialog.Builder(this).setTitle("Lotus Axons").setMessage("No additional Axons are currently bound on both your phone and the leader. Current members: "+members.size()+".")
+                    .setPositiveButton("OK",null).show();return;
+            }
+            boolean manager=options.view().optJSONArray("joinRequests")!=null;
+            String[] labels=candidates.stream().map(Host::label).toArray(String[]::new);
+            boolean[] selected=new boolean[labels.length];
+            new AlertDialog.Builder(this).setTitle("Add Axons to this Lotus")
+                .setMultiChoiceItems(labels,selected,(d,i,v)->selected[i]=v)
+                .setPositiveButton(manager?"Add selected":"Request addition",(d,w)->{
+                    List<String> pins=new ArrayList<>();for(int i=0;i<selected.length;i++)if(selected[i])pins.add(candidates.get(i).pin());
+                    if(pins.isEmpty())return;
+                    new AlertDialog.Builder(this).setTitle("Share this Lotus with selected Axons?")
+                        .setMessage("Approved participants can read the objective and journal and submit instructions. This does not grant their GPU or native compute.")
+                        .setPositiveButton("Continue",(confirm,button)->request("Adding Axons…",()->{
+                            JSONObject receipt=client.join(a,CognitiveLotusClient.id(),pins);
+                            if(manager&&"Pending".equals(receipt.getString("status")))
+                                receipt=client.decide(a,receipt.getString("requestId"),true);
+                            return receipt;
+                        },receipt->{status.setText("Membership "+receipt.getString("status")+".");schedule(0);}))
+                        .setNegativeButton("Cancel",null).show();
+                }).setNegativeButton("Cancel",null).show();
         });
     }
     private void manageJoins(){
@@ -314,7 +353,8 @@ public final class CognitiveLotusActivity extends Activity {
         String title=info.getString("title")+" · "+summary.getString("status")+" · "+summary.getInt("pending")+" pending";
         title+="\nLeader: "+info.getString("primary").substring(0,12);
         if(!info.isNull("worker"))title+=" · Worker: "+info.getString("worker").substring(0,12);
-        JSONArray members=info.optJSONArray("members");if(members!=null)title+=" · "+members.length()+" members";
+        JSONArray members=info.optJSONArray("members");if(members!=null){title+=" · "+members.length()+" members";
+            StringBuilder ids=new StringBuilder("\nAxons: ");for(int i=0;i<members.length();i++){if(i>0)ids.append(", ");String pin=members.getString(i);ids.append(pin.substring(0,Math.min(12,pin.length())));}title+=ids.toString();}
         JSONArray joins=response.optJSONArray("joinRequests");if(joins!=null&&joins.length()>0)title+=" · "+joins.length()+" join requests";
         heading.setText(title);addressLabel.setText(address);
         StringBuilder text=new StringBuilder();
