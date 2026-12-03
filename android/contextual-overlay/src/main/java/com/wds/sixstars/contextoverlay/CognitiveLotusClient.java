@@ -24,9 +24,11 @@ final class CognitiveLotusClient {
     }
     record BoundAxon(String pin,String label,boolean encounter){}
     List<BoundAxon> peers(){
-        return devices.peers().stream().map(p->new BoundAxon(p.pin(),p.label(),p.encounter())).toList();
+        List<BoundAxon> peers=new ArrayList<>();
+        for(var p:devices.peers())peers.add(new BoundAxon(p.pin(),p.label(),p.encounter()));
+        return peers;
     }
-    private String ownIdentity(String leader)throws Exception{return devices.ownIdentity(leader);}
+    String ownIdentity(String leader)throws Exception{return devices.ownIdentity(leader);}
     private JSONObject call(String pin,String op,JSONObject input)throws Exception{
         String operation="lotus.cognitive."+op+".v1";
         return devices.request(AxonDeviceService.Desire.to(AxonDeviceService.Capability.COGNITIVE,pin,operation,
