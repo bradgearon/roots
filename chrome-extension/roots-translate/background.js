@@ -26,13 +26,19 @@ function isAllowedXSender(sender) {
   catch { return false; }
 }
 function keyParts(value) {
-  if (typeof value !== "string" || !/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/i.test(value)) return null;
-  const [token,pin] = value.toLowerCase().split(":");
-  return {token,pin:pin||null};
+  if (typeof value !== "string" || value.length>256) return null;
+  const [identity,routeHints,...extra]=value.toLowerCase().split("@");
+  if(extra.length||!/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/.test(identity))return null;
+  const [token,pin]=identity.split(":");
+  const hints=routeHints===undefined?[]:routeHints.split(",");
+  if(hints.length>4||hints.some(h=>!privateIPv4(h)||h.split(".").some(n=>String(Number(n))!==n))||
+    (hints.length&&!pin))return null;
+  return {token,pin:pin||null,hints:[...new Set(hints)]};
 }
 function validToken(value) { return keyParts(value)!==null; }
 async function keyHash(key) {
-  const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key.toLowerCase()));
+  // Route hints can change without changing the bound identity.
+  const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key.toLowerCase().split("@")[0]));
   return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("");
 }
 async function bindingFor(key) {
@@ -79,22 +85,12 @@ function certificateSpki(bytes){
   if(spki.tag!==48||spki.end>tbs.end)throw new Error("invalid_host_certificate");
   return bytes.slice(spki.start,spki.end);
 }
-async function discoverHost(key,requiredPin,previousAddress,signal){
-  const hostname="roots-"+(await mac(key,"roots.browser.name.v2")).slice(0,32)+".local";
-  const nonce=bytesHex(crypto.getRandomValues(new Uint8Array(32)));
-  const proof=await mac(key,"roots.browser.query.v2\n"+nonce);
-  // Use the key-derived .local name, not guessed addresses or an external
-  // registry. Chrome/OS resolves the desktop's mDNS advertisement.
-  const url="http://"+hostname+":8225/roots/browser/v2/discover?nonce="+nonce+"&proof="+proof;
-  let reply;
-  try{
-    const response=await fetch(url,{cache:"no-store",credentials:"omit",redirect:"error",signal,
-      targetAddressSpace:"local"});
-    if(response.status===401)throw new Error("roots_auth_rejected");
-    if(!response.ok)throw new Error("roots_host_not_found");
-    reply=await response.json();
-  }catch(e){throw new Error(e.message==="roots_auth_rejected"?e.message:"roots_host_not_found");}
-  if(!isHex(reply.pin)||!isHex(reply.tls)||!isHex(reply.proof)||
+async function localPermissionDenied(){
+  try{return (await navigator.permissions.query({name:"local-network"})).state==="denied";}
+  catch{return false;}
+}
+async function verifyDiscovery(key,requiredPin,nonce,reply,hostname){
+  if(!reply||!isHex(reply.pin)||!isHex(reply.tls)||!isHex(reply.proof)||
     (requiredPin&&requiredPin!==reply.pin)||typeof reply.name!=="string"||
     !reply.name||reply.name.length>253||/[\r\n]/.test(reply.name)||
     typeof reply.treeAvailable!=="boolean"||!privateIPv4(reply.address)||
@@ -113,6 +109,48 @@ async function discoverHost(key,requiredPin,previousAddress,signal){
     throw new Error("invalid_host_identity");
   return {...reply,hostname};
 }
+async function discoverAt(key,requiredPin,host,hostname,signal){
+  const nonce=bytesHex(crypto.getRandomValues(new Uint8Array(32)));
+  const proof=await mac(key,"roots.browser.query.v2\n"+nonce);
+  // No bearer key or content is sent to an untrusted locator. A fresh
+  // challenge is required for every candidate, and identity is verified.
+  const url="http://"+host+":8225/roots/browser/v2/discover?nonce="+nonce+"&proof="+proof;
+  let reply;
+  try{
+    const response=await fetch(url,{cache:"no-store",credentials:"omit",redirect:"error",signal,
+      targetAddressSpace:"local"});
+    if(response.status===401)throw new Error("roots_auth_rejected");
+    if(response.status===503)throw new Error("roots_browser_quic_unavailable");
+    if(!response.ok)throw new Error("roots_host_not_found");
+    reply=await response.json();
+  }catch(e){
+    if(["roots_auth_rejected","roots_browser_quic_unavailable"].includes(e.message))throw e;
+    if(signal.aborted)throw new Error("roots_discovery_timeout");
+    throw new Error("roots_host_not_found");
+  }
+  return verifyDiscovery(key,requiredPin,nonce,reply,hostname);
+}
+async function discoverHost(key,requiredPin,previousAddress,routeHints,signal){
+  const hostname="roots-"+(await mac(key,"roots.browser.name.v2")).slice(0,32)+".local";
+  const candidates=[hostname];
+  for(const host of [...new Set([previousAddress,...(routeHints||[])])]){
+    if(!privateIPv4(host))continue;
+    // A direct bootstrap uses only a specifically granted host permission.
+    // The signed last-known address can also be used for pinned QUIC below.
+    try{if(await chrome.permissions.contains({origins:["http://"+host+"/*"]}))candidates.push(host);}catch{}
+  }
+  const stop=new AbortController();
+  const budget=AbortSignal.any([signal,stop.signal,AbortSignal.timeout(6500)]);
+  try{
+    return await Promise.any(candidates.map(host=>discoverAt(key,requiredPin,host,hostname,budget)));
+  }catch(e){
+    if(await localPermissionDenied())throw new Error("roots_local_network_denied");
+    const reasons=(e.errors||[e]).map(x=>x?.message);
+    for(const code of ["invalid_host_identity","roots_auth_rejected","roots_browser_quic_unavailable","roots_discovery_timeout"])
+      if(reasons.includes(code))throw new Error(code);
+    throw new Error("roots_host_not_found");
+  }finally{stop.abort();}
+}
 class BrowserRootsSocket {
   constructor(config) {
     this.browserLan=true;
@@ -125,21 +163,54 @@ class BrowserRootsSocket {
   async connect(){
     try{
       if(typeof WebTransport==="undefined")throw new Error("browser_transport_unavailable");
-      const host=await discoverHost(this.config.token,this.config.pin,this.config.address,
-        AbortSignal.any([this.abort.signal,AbortSignal.timeout(6000)]));
+      // Last authenticated QUIC pin is safe to reuse until rotation.
+      // No DNS dependency and no token disclosure until TLS is verified.
+      const cached=this.config.cached;
+      let stream=null,host=null;
+      if(cached&&cached.pin===this.config.pin&&privateIPv4(cached.address)&&isHex(cached.tls)){
+        try{stream=await this.dial(cached,cached.address,4000);host=cached;}catch{}
+      }
+      if(!stream){
+        host=await discoverHost(this.config.token,this.config.pin,this.config.address,this.config.hints,this.abort.signal);
+        if(this.readyState===WebSocket.CLOSED)return;
+        // The address is bound by HMAC + the stable certificate signature.
+        // A second .local lookup is unnecessary, but retain the hostname
+        // alternative for browser/network implementations that need it.
+        for(const target of [...new Set([host.address,host.hostname])]){
+          try{stream=await this.dial(host,target,4500);break;}catch{}
+        }
+        if(!stream){
+          if(await localPermissionDenied())throw new Error("roots_local_network_denied");
+          throw new Error("roots_browser_tls_unreachable");
+        }
+      }
       if(this.readyState===WebSocket.CLOSED)return;
       this.host=host;
-      this.transport=new WebTransport("https://"+host.hostname+":8226/roots/browser/v2/socket",{
-        allowPooling:false,serverCertificateHashes:[{algorithm:"sha-256",value:fromHex(host.tls)}]});
-      this.transport.closed.then(()=>this.closed(),()=>this.closed());
-      await this.transport.ready;
-      if(this.readyState===WebSocket.CLOSED)return;
-      const stream=await this.transport.createBidirectionalStream();
-      if(this.readyState===WebSocket.CLOSED)return;
       this.writer=stream.writable.getWriter();this.reader=stream.readable.getReader();
       this.readyState=WebSocket.OPEN;this.onopen?.();
       await this.read();
     }catch(e){this.error=e?.message||"roots_browser_connection_failed";this.close();}
+  }
+  async dial(host,target,timeout){
+    if(this.abort.signal.aborted)throw new Error("cancelled");
+    const transport=new WebTransport("https://"+target+":8226/roots/browser/v2/socket",{
+      allowPooling:false,serverCertificateHashes:[{algorithm:"sha-256",value:fromHex(host.tls)}]});
+    transport.closed.catch(()=>{});
+    let timer,aborted;
+    const stop=new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error("roots_browser_tls_unreachable")),timeout);
+      aborted=()=>reject(new Error("cancelled"));
+      this.abort.signal.addEventListener("abort",aborted,{once:true});
+    });
+    try{
+      await Promise.race([transport.ready,stop]);
+      const stream=await Promise.race([transport.createBidirectionalStream(),stop]);
+      if(this.abort.signal.aborted)throw new Error("cancelled");
+      this.transport=transport;
+      transport.closed.then(()=>this.closed(),()=>this.closed());
+      return stream;
+    }catch(e){try{transport.close();}catch{}throw e;}
+    finally{clearTimeout(timer);this.abort.signal.removeEventListener("abort",aborted);}
   }
   async read(){
     let buffered=new Uint8Array(0);
@@ -165,6 +236,7 @@ class BrowserRootsSocket {
           if(message?.type==="auth"&&message.ok===true){
             if(message.pin!==this.host.pin)throw new Error("invalid_host_identity");
             message.address=this.host.address;
+            message.tls=this.host.tls;
           }
           this.onmessage?.({data:JSON.stringify(message)});
         }
@@ -245,13 +317,14 @@ async function getSocket(key,force=false) {
       try {const ws=await openSocket(parts.token);current();return ws;}
       catch {current();}
     }
-    const ws=await openSocket(parts.token,{token:parts.token,pin:parts.pin||bound?.pin||null,address:bound?.address||null});
+    const ws=await openSocket(parts.token,{token:parts.token,pin:parts.pin||bound?.pin||null,address:bound?.address||null,hints:parts.hints,cached:bound});
     current();
     const info=ws.hostInfo;
     if(!info?.pin||!/^[0-9a-f]{64}$/.test(info.pin)) {closeSocket();throw new Error("invalid_host_identity");}
     const hash=await keyHash(key);
     current();
-    await chrome.storage.local.set({hostBinding:{pin:info.pin,address:info.address,host:info.host,keyHash:hash}});
+    await chrome.storage.local.set({hostBinding:{pin:info.pin,address:info.address,host:info.host,tls:info.tls,
+      treeAvailable:info.treeAvailable,keyHash:hash}});
     current();
     return ws;
   })();
@@ -263,6 +336,28 @@ async function getSocket(key,force=false) {
   }
   finally{if(routeConnection===promise)routeConnection=null;}
 }
+
+// A suspended MV3 worker must reconnect even when no tab has a pending
+// translation. Alarms survive worker suspension; never rely on a timer alone.
+let maintainingConnection=false;
+async function maintainConnection(force=false){
+  if(maintainingConnection)return;
+  maintainingConnection=true;
+  try{
+    const {token}=await chrome.storage.local.get("token");
+    if(validToken(token))await getSocket(token,force);
+  }catch{}finally{maintainingConnection=false;}
+}
+const CONNECTION_ALARM="roots-device-connect";
+async function ensureConnectionAlarm(){
+  try{
+    if(!await chrome.alarms.get(CONNECTION_ALARM))await chrome.alarms.create(CONNECTION_ALARM,{periodInMinutes:0.5});
+  }catch{}
+}
+chrome.alarms.onAlarm.addListener(a=>{if(a.name===CONNECTION_ALARM)void maintainConnection();});
+chrome.runtime.onStartup.addListener(()=>{void ensureConnectionAlarm();void maintainConnection();});
+chrome.runtime.onInstalled.addListener(()=>{void ensureConnectionAlarm();void maintainConnection();});
+void ensureConnectionAlarm();void maintainConnection();
 
 function stopHeartbeat() {
   if (heartbeat !== null) clearInterval(heartbeat);
@@ -312,7 +407,7 @@ async function openSocket(token,lanConfig=null) {
     let settled = false;
     const timer = setTimeout(() => {
       fail(new Error("websocket_handshake_timeout"));
-    }, lanConfig ? 16000 : HANDSHAKE_TIMEOUT_MS);
+    }, lanConfig ? 26000 : HANDSHAKE_TIMEOUT_MS);
 
     function fail(error) {
       if (settled) return;
@@ -427,7 +522,7 @@ async function translate(body, token, signal, operation = "translate") {
   try { ws = await getSocket(token); }
   catch (error) {
     // Never silently fall back to another machine after binding.
-    if(await bindingFor(token))throw error;
+    if(keyParts(token).pin||await bindingFor(token))throw error;
     try{return await translateOverHttp(body, token, signal, operation);}
     catch{throw error;}
   }
@@ -440,7 +535,13 @@ async function translate(body, token, signal, operation = "translate") {
 // Secret rotation invalidates the old connection. Content scripts receive
 // only booleans, never the token or arbitrary settings.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes.token||(changes.hostBinding&&!changes.hostBinding.newValue))) resetRoute();
+  if (area === "local" && (changes.token||(changes.hostBinding&&!changes.hostBinding.newValue))) {
+    // A delayed storage notification must not cancel a connection already
+    // started for the exact newly saved key.
+    const next=changes.token?.newValue?.toLowerCase();
+    if(!next||next!==routeKey||changes.hostBinding&&!changes.hostBinding.newValue)resetRoute();
+    void maintainConnection(true);
+  }
 });
 
 // The browser worker owns the existing local token. Capturing DOM data
