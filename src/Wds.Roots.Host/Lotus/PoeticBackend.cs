@@ -93,7 +93,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
 
 internal sealed class PoeticBackend : IAsyncDisposable
 {
-    const int Port=8249;
+    static int Port=>LotusNodeInstance.InferencePort;
     internal const int Context=4096,MaxPrompt=3000,WriteTokens=320;
     readonly HttpClient http;
     readonly ManagedModelProcess process;
