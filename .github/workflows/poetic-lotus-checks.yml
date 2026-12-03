@@ -13,6 +13,7 @@ jobs:
         with:
           dotnet-version: '9.0.x'
       - run: dotnet run --project tests/Roots.LotusChecks -c Release
+      - run: dotnet run --project tests/Roots.LotusMeshChecks -c Release
       - run: dotnet build src/Wds.Roots.Host -c Release
       - run: dotnet build src/Wds.Roots.Lotus -c Release
   quest-native:
