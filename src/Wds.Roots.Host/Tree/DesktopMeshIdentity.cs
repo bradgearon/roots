@@ -11,9 +11,9 @@ using Wds.Roots.Tree;
 
 namespace Wds.Roots.Host;
 
-internal sealed record MeshInvitation(string Host,string Pin,string Token)
+internal sealed record MeshInvitation(string Host,string Pin,string Token,int Port=8233)
 {
-    public string Uri => $"roots://mesh/v1?host={Host}&port=8233&pin={Pin}&token={Token}";
+    public string Uri => $"roots://mesh/v1?host={Host}&port={Port}&pin={Pin}&token={Token}";
     public static MeshInvitation Parse(string value)
     {
         if(value.Length>1024)throw new ArgumentException("Invalid Mesh invitation.");
@@ -27,12 +27,12 @@ internal sealed record MeshInvitation(string Host,string Pin,string Token)
                 throw new ArgumentException("Invalid invitation fields.");
         }
         if(fields.Count!=4||!fields.TryGetValue("host",out var host)||!fields.TryGetValue("port",out var port)||
-            !fields.TryGetValue("pin",out var pin)||!fields.TryGetValue("token",out var token)||port!="8233"||
+            !fields.TryGetValue("pin",out var pin)||!fields.TryGetValue("token",out var token)||!int.TryParse(port,out int number)||number is <1024 or >65535||
             !Regex.IsMatch(host,@"^\d{1,3}(\.\d{1,3}){3}$")||!MeshGraphItem.IsHash(pin)||!MeshGraphItem.IsHash(token))
             throw new ArgumentException("Invalid Mesh invitation.");
         var octets=host.Split('.').Select(s=>int.Parse(s,System.Globalization.CultureInfo.InvariantCulture)).ToArray();
         if(octets.Any(n=>n>255))throw new ArgumentException("Invalid IPv4 address.");
-        return new(string.Join(".",octets),pin,token);
+        return new(string.Join(".",octets),pin,token,number);
     }
     public override string ToString() => $"Mesh peer {Host} (credentials omitted)";
 }
@@ -154,7 +154,8 @@ internal static class DesktopMeshNetwork
         foreach(var a in Addresses())
         {
             if(local!=null&&!a.Address.Equals(local))continue;
-            if(a.Address.Equals(address))return false;
+            // Two separately authenticated Roots identities may share the same LAN IP.
+            if(a.Address.Equals(address))return true;
             uint own=System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(a.Address.GetAddressBytes());
             uint mask=uint.MaxValue<<(32-a.PrefixLength);
             if((own&mask)==(remote&mask))return true;
