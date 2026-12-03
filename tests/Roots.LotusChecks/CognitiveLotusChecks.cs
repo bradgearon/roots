@@ -45,6 +45,34 @@ internal static class CognitiveLotusChecks
             Reject(()=>recovered.Open(new(created.Info.Address),new string('d',64)));
             var mobileAgain=new CognitiveLotusStore(dir,owner);
             Check(mobileAgain.Open(new(created.Info.Address),stranger).Summary.Info.Owner==stranger,"Creator survives restart.");
+            string participant=new('d',64),joiner=new('e',64),extra=new('f',64);
+            var group=mobileAgain.Create(new CognitiveCreate(Guid.NewGuid(),"Group","Shared goal",worker,[participant]),stranger);
+            string ga=group.Info.Address;
+            Check(group.Info.Members.Length==4&&group.Info.Contains(participant),"Additional participant membership.");
+            Check(mobileAgain.Catalog(participant,0).Items.Single().Address==ga,"Participant catalog.");
+            var input=new CognitiveInstruction(ga,Guid.NewGuid(),"Phone/participant input");
+            Check(mobileAgain.Instruct(input,participant).Actor==participant,"Participant instructions.");
+            var join=new CognitiveJoin(ga,Guid.NewGuid(),[extra]);
+            var receipt=mobileAgain.Join(join,joiner);
+            Check(receipt.Status=="Pending"&&mobileAgain.Join(join,joiner)==receipt,"Idempotent private join.");
+            Reject(()=>mobileAgain.Open(new(ga),joiner));
+            Reject(()=>mobileAgain.Instruct(new(ga,Guid.NewGuid(),"before approval"),joiner));
+            Check(mobileAgain.Open(new(ga),participant).JoinRequests==null,"Join details restricted to managers.");
+            Check(mobileAgain.Open(new(ga),stranger).JoinRequests!.Single().Actor==joiner,"Creator may manage joins.");
+            Reject(()=>mobileAgain.Decide(new(ga,join.RequestId,true),participant,_=>true));
+            Reject(()=>mobileAgain.Decide(new(ga,join.RequestId,true),stranger,p=>p!=extra));
+            var approval=mobileAgain.Decide(new(ga,join.RequestId,true),stranger,_=>true);
+            Check(approval.Status=="Approved"&&mobileAgain.Join(join,joiner).Status=="Approved","Leader-authorized membership.");
+            Check(mobileAgain.Open(new(ga),extra).Summary.Info.Contains(joiner),"Additional approved Axon can read.");
+            Check(mobileAgain.Instruct(new(ga,Guid.NewGuid(),"New joined node input"),extra).Actor==extra,"Joined Axon can instruct.");
+            var loaded=new CognitiveLotusStore(dir,owner);
+            Check(loaded.Open(new(ga),joiner).Summary.Info.Contains(extra),"Membership survives host restart.");
+            var denied=new CognitiveJoin(ga,Guid.NewGuid(),[]);
+            string rejected=new('1',64);
+            loaded.Join(denied,rejected);loaded.Decide(new(ga,denied.RequestId,false),owner,_=>true);
+            Reject(()=>loaded.Open(new(ga),rejected));
+            Check(loaded.Join(denied,rejected).Status=="Declined","Rejected joins remain unauthorized.");
+            Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization and persistence passed.");
         }
         finally{Directory.Delete(dir,true);}
     }
