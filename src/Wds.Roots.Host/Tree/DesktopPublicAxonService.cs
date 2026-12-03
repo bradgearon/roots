@@ -39,7 +39,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
     TaskCompletionSource<MeshReceiveResult>? _manual;
     string _status="Discovering public Axons";
     bool _receiving;
-    public DesktopPublicAxonService(DesktopTreeService tree,string repositoryRoot,string directory)
+    public DesktopPublicAxonService(DesktopTreeService tree,string repositoryRoot,string directory,bool discover=true)
     {
         _tree=tree;_root=repositoryRoot;_directory=directory;
         _peerDirectory=Path.Combine(directory,"subscriptions");_receiptDirectory=Path.Combine(directory,"receipts");
@@ -89,8 +89,8 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         LoadArchiveReceipts();
         LoadBinaryFootprints();
         Console.WriteLine("ROOTS PUBLIC AXONS: "+_id[..12]+" · automatic BLE and local IP discovery; receive public knowledge into Tree.");
-        StartNetworkWatch();
-        _worker=Task.Run(()=>RunAsync(_lifetime.Token));
+        if(discover){StartNetworkWatch();_worker=Task.Run(()=>RunAsync(_lifetime.Token));}
+        else _worker=Task.CompletedTask;
     }
     ECDsa Key(){var key=ECDsa.Create();key.ImportPkcs8PrivateKey(_privateKey,out _);return key;}
     static void Atomic(string path,string text)=>Atomic(path,Encoding.UTF8.GetBytes(text));
