@@ -83,6 +83,16 @@ internal sealed partial class DesktopMeshService
             if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))return "lotus_model_not_configured";
             if(worker!=null&&!PrivateAllowed(worker))return "lotus_worker_unbound";
             if(poeticPreparing||poeticActive!=null)return "lotus_leader_busy";
+            if(owner!=_identity.Pin&&compute!=null){
+                try{
+                    var p=poeticProvider;
+                    var settings=p?.Settings??PoeticProvider.Read();
+                    var capacity=compute.NativeCapacity(settings.GpuLayers!=0,p?.ModelBytes??new FileInfo(settings.ModelPath).Length);
+                    if(capacity.Available==0)return "lotus_astro_"+(capacity.Reason==""?"resource_limit":capacity.Reason);
+                }catch(Exception e) when(e is IOException or ArgumentException or InvalidOperationException or JsonException or UnauthorizedAccessException){
+                    return "lotus_model_not_configured";
+                }
+            }
             return null;
         }
     }
@@ -341,7 +351,12 @@ internal sealed partial class DesktopMeshService
                 lock(_gate)
                 {
                     turn=CognitiveStore.StartNext(info=>CognitiveExecutionBlock(info.Owner,info.Worker)==null);
-                    if(turn==null){cognitiveQueue=null;return;}
+                    if(turn==null&&!CognitiveStore.HasPending()){cognitiveQueue=null;return;}
+                }
+                if(turn==null){
+                    try{await Task.Delay(TimeSpan.FromSeconds(3),_lifetime.Token);}
+                    catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){return;}
+                    continue;
                 }
                 try{await ExecuteCognitiveAsync(turn);}
                 catch(Exception e) when(e is not OutOfMemoryException)
