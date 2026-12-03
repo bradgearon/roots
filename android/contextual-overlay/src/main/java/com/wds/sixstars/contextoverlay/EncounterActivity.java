@@ -87,7 +87,7 @@ public final class EncounterActivity extends Activity {
             final String publicationCounts=counts;
             runOnUiThread(()->{
                 loading=false;if(!visible||isDestroyed())return;
-                String now=EncounterService.activePeer();
+                String now=next.peers().stream().map(p->p.binding().peer()+":"+AxonPresence.state(p.binding().peer(),p.blocked())).collect(java.util.stream.Collectors.joining("|"));
                 if(!next.equals(snapshot)||!active.equals(now)){snapshot=next;active=now;render();}
                 summary.setText(summary.getText().toString().split("\\n",2)[0]+"\n"+publicationCounts);
             });
@@ -108,7 +108,7 @@ public final class EncounterActivity extends Activity {
             String id=peer.binding().peer();
             LinearLayout item=RootsUi.card(this,peerList);
             item.addView(RootsUi.text(this,name(peer),16,RootsUi.TEXT,true));
-            item.addView(RootsUi.text(this,peer.blocked() ? getString(R.string.roots_ui_blocked) : id.equals(active) ? getString(R.string.roots_ui_connected_exchanging) : getString(R.string.roots_ui_bound_offline),13,RootsUi.ACCENT,true));
+            item.addView(RootsUi.text(this,AxonPresence.label(id,peer.blocked()),13,RootsUi.ACCENT,true));
             item.addView(RootsUi.text(this,getString(R.string.roots_ui_last_seen_1_s_2_s, date(peer.lastSeen()), peer.binding().encounters(), peer.sent(), peer.received(), peer.result()),13,RootsUi.MUTED,false));
             item.addView(RootsUi.action(this,getString(R.string.roots_ui_manage_connection),()->manage(peer)));
         }
