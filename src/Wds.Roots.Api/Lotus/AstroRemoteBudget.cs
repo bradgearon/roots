@@ -27,6 +27,8 @@ public sealed class AstroRemoteBudget
     int active;
     public AstroSharePolicy Policy {get{lock(gate)return policy;}}
     public void SetPolicy(AstroSharePolicy value){value.Validate();lock(gate)policy=value;}
+    public AstroSharePolicy UpdatePolicy(Func<AstroSharePolicy,AstroSharePolicy> update)
+    {lock(gate){var next=update(policy);next.Validate();return policy=next;}}
     string Reason(AstroResourceObservation s,long now,bool continuation)
     {
         if(!policy.Enabled)return "sharing_off";
