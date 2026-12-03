@@ -158,7 +158,9 @@ final class AxonRuntime {
                     if(tried++>=2||!live(app,s,deadline)||epoch!=tree.captureEpoch())break;
                     try{
                         long peerDeadline=Math.min(deadline,SystemClock.elapsedRealtime()+2000L);
-                        List<MeshItem> items=MeshPeer.get(app).need(peer,topic.name(),language,laneEnd-evidence.size(),peerDeadline);
+                        List<MeshItem> items=new AxonDeviceService(app).knowledge(
+                            AxonDeviceService.Desire.to(AxonDeviceService.Capability.KNOWLEDGE,peer.pin(),"need",peerDeadline),
+                            peer,topic.name(),language,laneEnd-evidence.size());
                         if(!live(app,s,deadline)||epoch!=tree.captureEpoch())break;
                         for(MeshItem item:items){
                             if(evidence.size()>=laneEnd)break;
