@@ -38,7 +38,7 @@ internal sealed class CognitiveLotusWindow:Form
 
     internal CognitiveLotusWindow()
     {
-        Text="Roots · Lotuses";Size=new Size(1200,900);MinimumSize=new Size(850,690);
+        Text=$"Roots · Lotuses · node {LotusNodeInstance.Slot}";Size=new Size(1200,900);MinimumSize=new Size(850,690);
         Font=new Font("Segoe UI",10);
         var split=new SplitContainer{Dock=DockStyle.Fill,Size=new Size(1100,800),SplitterDistance=300,FixedPanel=FixedPanel.Panel1};
         Controls.Add(split);
@@ -52,12 +52,15 @@ internal sealed class CognitiveLotusWindow:Form
         static Label Label(string text)=>new(){Text=text,AutoSize=true};
         static FlowLayoutPanel Bar(params Control[] items)
         {var p=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true};p.Controls.AddRange(items);return p;}
-        var open=new Button{Text="Open shared address",AutoSize=true};
+        var open=new Button{Text="Join / open shared address",AutoSize=true};
         var copy=new Button{Text="Copy selected address",AutoSize=true};
         var telephone=new Button{Text="Telephone",AutoSize=true};
         var poetic=new Button{Text="Poetic experiment",AutoSize=true};
+        var meshSetup=new Button{Text="Mesh setup / invitation",AutoSize=true};
+        var manageJoins=new Button{Text="Manage join requests",AutoSize=true};
         Add(left,Label("Owned and attached Lotuses"));Add(left,list,SizeType.Percent,100);
-        Add(left,address);Add(left,open);Add(left,copy);Add(left,Bar(telephone,poetic));
+        Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic));
+        telephone.Enabled=LotusNodeInstance.Slot==1;
         Add(right,Label("Intelligence · one compatible local model"));
         Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
         Add(right,Bar(gpu,prepare));Add(right,retain);
@@ -76,10 +79,15 @@ internal sealed class CognitiveLotusWindow:Form
         };
         open.Click+=async(_,_)=>await Guard(async()=>{
             string a=CognitiveLotusAddress.Parse(address.Text.Trim()).ToString();
-            using var client=Client();var view=await Post<CognitiveView>(client,"open",new CognitiveOpen(a),lifetime.Token);
+            using var client=Client();
+            var receipt=await Post<CognitiveJoinReceipt>(client,"join",new CognitiveJoin(a,Guid.NewGuid(),[]),lifetime.Token);
+            if(receipt.Status!="Approved"){status.Text="Join "+receipt.Status+". Open the address again after leader approval.";return;}
+            var view=await Post<CognitiveView>(client,"open",new CognitiveOpen(a),lifetime.Token);
             attached[a]=view.Summary.Info.Title;SaveAttached();SelectAddress(a);await PollAsync();
         });
         copy.Click+=(_,_)=>{if(selected!=null)Clipboard.SetText(selected);};
+        meshSetup.Click+=(_,_)=>ShowMeshSetup();
+        manageJoins.Click+=async(_,_)=>await Guard(ManageJoinsAsync);
         telephone.Click+=(_,_)=>new LotusWindow(Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"").Show(this);
         poetic.Click+=(_,_)=>new PoeticLotusWindow().Show(this);
         create.Click+=async(_,_)=>await Guard(CreateAsync);
@@ -108,12 +116,12 @@ internal sealed class CognitiveLotusWindow:Form
             if(picker.ShowDialog()==DialogResult.OK)field.Text=picker.FileName;};
         return row;
     }
-    static HttpClient Client()
+    static HttpClient Client()=>AdminClient("lotus/cognitive/");
+    static HttpClient AdminClient(string path="")
     {
-        string token=File.ReadAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Roots","translation-token.txt")).Trim();
+        string token=File.ReadAllText(LotusNodeInstance.TokenPath).Trim();
         var client=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
-            BaseAddress=new Uri("http://127.0.0.1:8224/api/tree/v1/lotus/cognitive/"),Timeout=Timeout.InfiniteTimeSpan};
+            BaseAddress=new Uri(LotusNodeInstance.AdminBase+path),Timeout=Timeout.InfiniteTimeSpan};
         client.DefaultRequestHeaders.Add("X-SixStars-Token",token);return client;
     }
     static async Task<T> Post<T>(HttpClient client,string path,object? request,CancellationToken ct) where T:class
@@ -121,6 +129,73 @@ internal sealed class CognitiveLotusWindow:Form
         using var response=await client.PostAsJsonAsync(path,request,Json,ct);
         if(!response.IsSuccessStatusCode)throw new IOException("Roots host returned "+(int)response.StatusCode+" for "+path+".");
         return await response.Content.ReadFromJsonAsync<T>(Json,ct)??throw new IOException("Missing Lotus response.");
+    }
+    async Task ManageJoinsAsync()
+    {
+        if(selected==null)return;
+        string a=selected;using var client=Client();
+        var view=await Post<CognitiveView>(client,"open",new CognitiveOpen(a),lifetime.Token);
+        var requests=view.JoinRequests??[];
+        if(requests.Length==0){MessageBox.Show(this,"No pending requests you can manage.");return;}
+        foreach(var request in requests){
+            var answer=MessageBox.Show(this,"Requesting identity:\n"+request.Actor+"\nAdditional Axons:\n"+
+                string.Join("\n",request.Nodes)+"\n\nAllow these identities to read and instruct this Lotus?",
+                "Lotus membership",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);
+            if(answer==DialogResult.Cancel)break;
+            await Post<CognitiveJoinReceipt>(client,"join-decision",new CognitiveJoinDecision(a,request.RequestId,answer==DialogResult.Yes),lifetime.Token);
+        }
+        await PollAsync();
+    }
+    void ShowMeshSetup()
+    {
+        var dialog=new Form{Text=$"Roots Mesh setup · node {LotusNodeInstance.Slot}",Width=740,Height=510,StartPosition=FormStartPosition.CenterParent};
+        var panel=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(10)};
+        dialog.Controls.Add(panel);
+        var identity=new Label{AutoSize=true,MaximumSize=new Size(680,0),Text="Loading identity…"};
+        var invitation=new TextBox{Width=660,Multiline=true,Height=65,ReadOnly=true,ScrollBars=ScrollBars.Vertical};
+        var paste=new TextBox{Width=660,Multiline=true,Height=65,PlaceholderText="Paste the other device's private Mesh invitation"};
+        var peers=new ComboBox{Width=660,DropDownStyle=ComboBoxStyle.DropDownList};
+        var result=new Label{AutoSize=true,MaximumSize=new Size(680,0)};
+        Button ButtonFor(string text,Func<Task> act){
+            var b=new Button{Text=text,AutoSize=true};b.Click+=async(_,_)=>{
+                try{b.Enabled=false;await act();}catch(Exception e){result.Text=e.Message;}finally{b.Enabled=true;}
+            };return b;
+        }
+        async Task Refresh(){
+            using var admin=AdminClient();using var client=Client();
+            var info=await client.GetFromJsonAsync<CognitiveStatus>("status",Json,lifetime.Token)??throw new IOException("No node status.");
+            identity.Text="DID: root://id/"+info.LocalPin+"\nMesh TCP "+LotusNodeInstance.MeshPort+" · admin "+LotusNodeInstance.AdminPort+" · inference "+LotusNodeInstance.InferencePort;
+            using var inv=await admin.GetFromJsonAsync<JsonDocument>("mesh/invitations",Json,lifetime.Token);
+            invitation.Text=inv?.RootElement.GetProperty("items").EnumerateArray().Select(x=>x.GetString()).FirstOrDefault()??"Enable private Mesh listening.";
+            var prior=(peers.SelectedItem as CognitivePeer)?.Pin;peers.Items.Clear();peers.Items.AddRange(info.Peers.Cast<object>().ToArray());
+            for(int i=0;i<peers.Items.Count;i++)if(((CognitivePeer)peers.Items[i]!).Pin==prior)peers.SelectedIndex=i;
+            if(peers.SelectedIndex<0&&peers.Items.Count>0)peers.SelectedIndex=0;
+        }
+        panel.Controls.Add(identity);
+        panel.Controls.Add(ButtonFor("Enable private Mesh listening",async()=>{
+            using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/listen",new{enabled=true},lifetime.Token);await Refresh();
+        }));
+        panel.Controls.Add(invitation);
+        panel.Controls.Add(ButtonFor("Copy my private invitation",()=>{if(invitation.Text.StartsWith("roots://mesh/"))Clipboard.SetText(invitation.Text);return Task.CompletedTask;}));
+        panel.Controls.Add(paste);
+        panel.Controls.Add(ButtonFor("Bind Axon",async()=>{
+            using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/bind",new{invitation=paste.Text.Trim()},lifetime.Token);paste.Clear();await Refresh();
+        }));
+        panel.Controls.Add(ButtonFor("Enable Astro sharing (explicit)",async()=>{
+            using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/compute/policy",new AstroSharePolicy(Enabled:true,AllowHeadless:true,MaxOperations:1),lifetime.Token);result.Text="Astro sharing enabled; physical hardware checks still apply.";
+        }));
+        panel.Controls.Add(peers);
+        panel.Controls.Add(ButtonFor("Grant selected Axon compute",async()=>{
+            if(peers.SelectedItem is not CognitivePeer p)throw new InvalidOperationException("Select a bound peer.");
+            using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/compute/grant",new{pin=p.Pin,enabled=true},lifetime.Token);result.Text="Compute granted to "+p.Pin[..12];
+        }));
+        panel.Controls.Add(ButtonFor("Revoke selected Axon compute",async()=>{
+            if(peers.SelectedItem is not CognitivePeer p)throw new InvalidOperationException("Select a bound peer.");
+            using var admin=AdminClient();await Post<JsonDocument>(admin,"mesh/compute/grant",new{pin=p.Pin,enabled=false},lifetime.Token);result.Text="Compute revoked.";
+        }));
+        panel.Controls.Add(result);
+        dialog.Shown+=async(_,_)=>{try{await Refresh();}catch(Exception e){result.Text=e.Message;}};
+        dialog.ShowDialog(this);dialog.Dispose();
     }
     async Task Guard(Func<Task> work)
     {try{await work();}catch(OperationCanceledException) when(lifetime.IsCancellationRequested){}catch(Exception e){if(!IsDisposed)status.Text=e.Message;}}
