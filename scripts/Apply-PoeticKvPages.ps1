@@ -7,6 +7,11 @@ $tag=git -C $Source rev-parse --verify 'refs/tags/b11960^{commit}'
 if($LASTEXITCODE -ne 0 -or $head -ne $tag){throw 'Use exactly llama.cpp b11960.'}
 $utf8=[Text.UTF8Encoding]::new($false)
 function Replace-One([string]$s,[string]$a,[string]$b){
+    # PowerShell here-strings inherit the script's checkout line endings.
+    # Match and insert against LF-normalized upstream source on every platform.
+    $s=$s.Replace([string][char]13,'')
+    $a=$a.Replace([string][char]13,'')
+    $b=$b.Replace([string][char]13,'')
     if([regex]::Matches($s,[regex]::Escape($a)).Count -ne 1){throw "Pinned page adapter anchor mismatch: $a"}
     return $s.Replace($a,$b)
 }
