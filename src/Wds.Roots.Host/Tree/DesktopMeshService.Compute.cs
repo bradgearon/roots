@@ -47,6 +47,7 @@ internal sealed partial class DesktopMeshService
     {
         var runtime=Volatile.Read(ref compute)??throw new InvalidOperationException("Compute provider unavailable.");
         runtime.Budget.SetPolicy(policy);
+        if(policy.Enabled&&!policy.ReciprocalOnly)KickCognitive();
     }
     internal void SetComputeGrant(string pin,bool enabled)
     {
@@ -55,6 +56,7 @@ internal sealed partial class DesktopMeshService
             if(!MeshGraphItem.IsHash(pin)||!_peers.Any(p=>p.Pin==pin))throw new ArgumentException("Unknown private Axon.");
             if(enabled)computeGrants[pin]=checked(++grantEpoch);else computeGrants.Remove(pin);
         }
+        if(enabled)KickCognitive();
     }
     void RemoveComputeGrant(string pin)=>computeGrants.Remove(pin);
     internal object ComputeStatus()
