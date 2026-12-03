@@ -48,9 +48,9 @@ public final class EncounterService extends Service {
     static String status(){return status;}
     static String lastResult(){return lastResult;}
     static String activePeer(){return activePeer;}
-    static void lanActive(String peer){activePeer=peer;status="Wi-Fi Axon exchange";}
+    static void lanActive(String peer){AxonPresence.observe(peer);activePeer=peer;status="Wi-Fi Axon exchange";}
     static void lanProgress(String message){status=message;}
-    static void lanFinished(String peer,String message){if(peer.equals(activePeer))activePeer="";lastResult=message;status="On · discovering Axons";}
+    static void lanFinished(String peer,String message){if(peer.equals(activePeer)){AxonPresence.observe(peer);activePeer="";}lastResult=message;status="On · discovering Axons";}
     static void noteStartDeferred(){if(!started)status="Start deferred by Android · resumes when Roots opens";}
     static boolean available(Context c){return Build.VERSION.SDK_INT>=31&&c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE);}
     static String requestReceive(Context context){
@@ -69,6 +69,7 @@ public final class EncounterService extends Service {
         if(r!=null)r.clearCooldown();
     }
     static void disconnectPeer(String id){
+        AxonPresence.forget(id);
         EncounterService service=instance;Radio r=service==null?null:service.radio;
         if(r!=null&&id.equals(activePeer))r.interruptSession(id);
         if(service!=null&&service.lanEndpoint!=null)service.lanEndpoint.disconnect(id);
@@ -345,7 +346,7 @@ public final class EncounterService extends Service {
                 peer=channel.peerId;
                 if(!active()){result="Blocked or stopped";return -1;}
                 if(EncounterBindings.get(EncounterService.this).blocked(peer)){result="Blocked or stopped";return -2;}
-                activePeer=peer;
+                AxonPresence.observe(peer);activePeer=peer;
                 status="Exchanging published Axons";
                 final String authenticatedPeer=peer;
                 sync=new EncounterSync(EncounterService.this,channel,this::active,key,
@@ -363,7 +364,7 @@ public final class EncounterService extends Service {
                     try{EncounterBindings.get(EncounterService.this).outcome(peer,result,sent,received);}
                     catch(Exception failure){result+=" · history not saved";}
                 }
-                if(radio==this){lastResult=result+" · "+sent+" sent · "+received+" received";activePeer="";}
+                if(radio==this){if(peer.equals(activePeer)&&!peer.isEmpty())AxonPresence.observe(peer);lastResult=result+" · "+sent+" sent · "+received+" received";activePeer="";}
                 if(!peer.isEmpty()&&!"Blocked or stopped".equals(result))AxonReceiveCoordinator.completed(peer,received,sent,sync!=null&&sync.completedReceive()&&!result.startsWith("Interrupted"),result);
                 sessionSocket=null;
             }
