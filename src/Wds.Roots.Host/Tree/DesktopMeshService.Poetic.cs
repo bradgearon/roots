@@ -52,8 +52,8 @@ internal sealed partial class DesktopMeshService
                 throw new InvalidOperationException("A Poetic operation is already active.");
             if(peer!=null&&(!PoeticCache.IsDigest(peer)||!PrivateAllowed(peer)))
                 throw new ArgumentException("Arm one currently bound private Axon.");
-            if(peer!=null&&compute?.Budget.Policy is not {Enabled:true,ReciprocalOnly:false})
-                throw new InvalidOperationException("Enable Astro remote sharing first; this experiment does not settle reciprocal credit.");
+            if(peer!=null&&compute?.Budget.Policy is not {Enabled:true})
+                throw new InvalidOperationException("Enable Astro remote sharing first. Native worker authorization is separate from translation credit.");
             poeticPreparing=true;poeticProvider=null;poeticArmed=null;poeticArmUntil=default;
             permit=++poeticPermit;
         }
