@@ -28,6 +28,13 @@ try{
     Check(ai.Port!=bi.Port&&bi.Port!=ci.Port&&ci.Port!=ai.Port,"Independent TCP ports.");
     Check(ai.Host==bi.Host&&bi.Host==ci.Host,"Same physical network address.");
     a.Bind(bi.Uri);b.Bind(ai.Uri);a.Bind(ci.Uri);c.Bind(ai.Uri);
+    var remoteCreated=await b.CreateCognitiveOnAsync(ai.Pin,new(Guid.NewGuid(),"Phone-created Lotus","Create before GPU setup"),deadline.Token);
+    Check(remoteCreated.Info.Owner==bi.Pin&&remoteCreated.Status=="Waiting"&&remoteCreated.ExecutionBlock=="lotus_astro_unavailable",
+        "Authenticated remote creator receives a durable address before model/compute setup.");
+    var remoteView=await b.OpenCognitiveAsync(new(remoteCreated.Info.Address),deadline.Token);
+    Check(remoteView.Summary.Pending==1&&remoteView.Events[0].Kind=="Instruction","Initial work remains queued without authorization.");
+    var queuedInput=await b.InstructCognitiveAsync(new(remoteCreated.Info.Address,Guid.NewGuid(),"Add context while waiting"),deadline.Token);
+    Check(queuedInput.Actor==bi.Pin,"Authorized member can add input without executing GPU work.");
     var created=a.CreateCognitive(new(Guid.NewGuid(),"Same-host Lotus","Model-free Mesh checks",Participants:[bi.Pin]));
     string address=created.Info.Address;
     var opened=await b.OpenCognitiveAsync(new(address),deadline.Token);
