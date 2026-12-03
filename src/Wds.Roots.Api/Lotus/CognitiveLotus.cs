@@ -254,12 +254,13 @@ public sealed class CognitiveLotusStore
             Save(CognitiveLotusAddress.Parse(request.Address).Id,doc);return doc.Events[^1];
         }
     }
+    public bool HasPending(){lock(gate)return documents.Values.Any(d=>Pending(d).Any());}
     public CognitiveTurn? StartNext(Func<CognitiveLotusInfo,bool>? eligible=null)
     {
         lock(gate)
         {
-            var next=documents.Values.Where(d=>eligible==null||eligible(d.Info)).Select(d=>(Doc:d,Instruction:Pending(d).FirstOrDefault()))
-                .Where(x=>x.Instruction!=null).OrderBy(x=>x.Instruction!.At).FirstOrDefault();
+            var next=documents.Values.Select(d=>(Doc:d,Instruction:Pending(d).FirstOrDefault()))
+                .Where(x=>x.Instruction!=null&&(eligible==null||eligible(x.Doc.Info))).OrderBy(x=>x.Instruction!.At).FirstOrDefault();
             if(next.Doc==null||next.Instruction==null)return null;
             var doc=next.Doc;var instruction=next.Instruction;
             if(doc.Events.Any(e=>e.RequestId==instruction.RequestId&&e.Kind=="Started"))
