@@ -5,6 +5,7 @@ namespace Wds.Roots.Host;
 
 internal static class CognitiveLotusRoutes
 {
+    sealed record BoundPolicy(bool Enabled);
     internal static void Map(RouteGroupBuilder group,Func<DesktopMeshService> mesh)
     {
         var routes=group.MapGroup("/lotus/cognitive");
@@ -15,6 +16,7 @@ internal static class CognitiveLotusRoutes
         });
         routes.MapGet("/status",()=>Results.Json(mesh().CognitiveStatus()));
         routes.MapGet("/list",()=>Results.Json(mesh().ListCognitive()));
+        routes.MapPost("/bound-compute",(BoundPolicy request)=>Results.Json(mesh().SetBoundCognitive(request.Enabled)));
         routes.MapPost("/prepare",async (HttpContext ctx)=>
             Results.Json(await mesh().PreparePoeticAsync(new PoeticPrepare(null),ctx.RequestAborted)));
         routes.MapPost("/arm",(CognitiveArm request)=>Results.Json(mesh().ArmCognitive(request)));
