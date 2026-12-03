@@ -73,13 +73,8 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
             var preset=VoicePreset.Load(AppContext.BaseDirectory,"astral",Environment.GetEnvironmentVariable("ROOTS_ASTRAL_VOICE_ID"),null,null);
             var voice=new ForgeVoiceRenderer(tts,preset);
             using(var connect=CancellationTokenSource.CreateLinkedTokenSource(ct)){connect.CancelAfter(TimeSpan.FromSeconds(15));await tts.ConnectAsync(connect.Token);}
-            // The same local Six Stars model adapter as Astral's text lane.
-            // No private prompt exchange logs or external model fallback.
-            using var modelHttp=Client();
-            using var model=new OpenAiCompatibleChatModelClient(new LocalChatModelOptions{
-                EndpointUrl=Loopback(Setting("ROOTS_TELEPHONE_MODEL_URL","http://127.0.0.1:8080/v1/chat/completions")),
-                Model=Setting("ROOTS_TELEPHONE_MODEL","six-stars-gemma4"),Temperature=0.25,
-                MaxTokens=768,TimeoutSeconds=30,LogExchangesToDisk=false},modelHttp);
+            // Intelligence and knowledge are resolved by the resident Roots host.
+            // The audio worker no longer connects directly to a model endpoint.
             pcm=new TelephonePcmPipe();
             var start=new ProcessStartInfo(exe){UseShellExecute=false,WorkingDirectory=root};
             foreach(string arg in new[]{"--phone",args[3],"--mode","auto","--lotus-pipe",pcm.Name})
@@ -181,8 +176,9 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
                     .Concat(state.Needs.Select(n=>TelephoneTurn.Record("NEED_STATUS",n.Topic,n.Status))).Concat(evidence));
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(35));
-                string raw=await model.CompleteTextStreamingAsync(new List<ChatMessage>{
-                    new("system",Instructions),new("user",context)},768,"telephone-lotus",null,deadline.Token);
+                var response=await AxonIntelligenceClient.GenerateAsync(new(LotusIntelligenceModels.Gemma,
+                    [new("system",Instructions),new("user",context)],768),deadline.Token);
+                string raw=response.Text;
                 var decision=TelephoneTurn.Parse(raw);
                 foreach(string topic in decision.Needs)
                 {

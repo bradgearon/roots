@@ -7,6 +7,17 @@ internal static class CognitiveLotusRoutes
 {
     internal static void Map(RouteGroupBuilder group,Func<DesktopMeshService> mesh)
     {
+        var axon=group.MapGroup("/lotus/axon");
+        axon.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||
+                invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        axon.MapGet("/models",()=>Results.Json(LotusIntelligenceModels.Catalog()));
+        axon.MapPost("/intelligence",async (AxonIntelligenceRequest request,HttpContext ctx)=>
+            Results.Json(await mesh().GenerateAxonIntelligenceAsync(request,ctx.RequestAborted)));
+        axon.MapPost("/knowledge",async (TelephoneKnowledgeRequest request,HttpContext ctx)=>
+            Results.Json(await mesh().ResolveAxonKnowledgeAsync(request,ctx.RequestAborted)));
         var routes=group.MapGroup("/lotus/cognitive");
         routes.AddEndpointFilter(async (invocation,next)=>{
             if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||

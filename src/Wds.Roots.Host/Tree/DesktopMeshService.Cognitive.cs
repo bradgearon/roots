@@ -40,7 +40,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate)return new(_identity.Pin,poeticProvider!=null,poeticActive!=null||poeticPreparing,
             poeticProvider?.ModelName,poeticProvider?.Profile,_peers.Select(p=>new CognitivePeer(p.Pin,p.Host)).Concat(EncounterPeers()).DistinctBy(p=>p.Pin).ToArray(),
-            cognitiveArmUntil>DateTimeOffset.UtcNow?cognitiveArmedOwner:null,cognitiveArmUntil,compute?.Budget.Policy.Enabled??false);
+            cognitiveArmUntil>DateTimeOffset.UtcNow?cognitiveArmedOwner:null,cognitiveArmUntil,compute?.Budget.Policy.Enabled??false,LotusIntelligenceModels.Catalog());
     }
     internal CognitiveStatus ArmCognitive(CognitiveArm request)
     {
@@ -67,7 +67,7 @@ internal sealed partial class DesktopMeshService
     // A private binding authorizes bounded journal creation; it does not
     // authorize GPU execution. Keep the queued objective while the leader
     // awaits the separate compute grant or a locally configured model.
-    string? CognitiveExecutionBlock(string owner,string? worker=null)
+    string? CognitiveExecutionBlock(string owner,string? worker=null,string? model=null)
     {
         lock(_gate)
         {
@@ -78,6 +78,7 @@ internal sealed partial class DesktopMeshService
                 if(compute.Budget.Policy.ReciprocalOnly)return "lotus_astro_reciprocal_only";
                 if(CognitiveCreatorGrant(owner)==null)return "lotus_compute_not_granted";
             }
+            if(LotusIntelligenceModels.Hosted(model))return null;
             if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))return "lotus_model_not_configured";
             if(worker!=null&&!PrivateAllowed(worker))return "lotus_worker_unbound";
             if(poeticPreparing||poeticActive!=null)return "lotus_leader_busy";
@@ -87,7 +88,7 @@ internal sealed partial class DesktopMeshService
     CognitiveSummary DescribeCognitive(CognitiveSummary summary)
     {
         if(summary.Status!="Queued")return summary;
-        string? block=CognitiveExecutionBlock(summary.Info.Owner,summary.Info.Worker);
+        string? block=CognitiveExecutionBlock(summary.Info.Owner,summary.Info.Worker,summary.Info.Model);
         return block==null?summary:summary with{Status="Waiting",ExecutionBlock=block};
     }
     CognitiveView OpenCognitiveFor(CognitiveOpen request,string actor)
@@ -107,7 +108,7 @@ internal sealed partial class DesktopMeshService
             return new(_identity.Pin,canCreate,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
                 canCreate?poeticProvider?.ModelName:null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
-                page.Items,page.Next,CognitiveExecutionBlock(actor));
+                page.Items,page.Next,CognitiveExecutionBlock(actor),LotusIntelligenceModels.Catalog());
         }
     }
     CognitiveSummary CreateCognitiveFor(CognitiveCreate request,string actor)
@@ -176,7 +177,7 @@ internal sealed partial class DesktopMeshService
         var address=new CognitiveLotusAddress(leader,request.Id);
         var result=await RouteCognitiveAsync<CognitiveSummary>(address,CognitiveCreateOp,request,ct);
         if(result.Info.Address!=address.ToString()||result.Info.Owner!=_identity.Pin||
-            result.Info.Title!=request.Title||result.Info.Objective!=request.Objective||result.Info.Worker!=request.Worker||
+            result.Info.Title!=request.Title||result.Info.Objective!=request.Objective||result.Info.Worker!=request.Worker||result.Info.Model!=request.Model||
             (request.Participants??[]).Any(p=>!result.Info.Contains(p)))
             throw new InvalidDataException("Lotus creation receipt correlation.");
         return result;
@@ -227,7 +228,7 @@ internal sealed partial class DesktopMeshService
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
                     result=new CognitiveCatalogPage(leader,true,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
-                        poeticProvider?.ModelName,EncounterPeers(member),page.Items,page.Next,CognitiveExecutionBlock(member));
+                        poeticProvider?.ModelName,EncounterPeers(member),page.Items,page.Next,CognitiveExecutionBlock(member),LotusIntelligenceModels.Catalog());
                 }else if(op==CognitiveCreateOp){
                     var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
                     // Encounter identities can participate in the journal;
@@ -338,7 +339,7 @@ internal sealed partial class DesktopMeshService
                 CognitiveTurn? turn;
                 lock(_gate)
                 {
-                    turn=CognitiveStore.StartNext(info=>CognitiveExecutionBlock(info.Owner,info.Worker)==null);
+                    turn=CognitiveStore.StartNext(info=>CognitiveExecutionBlock(info.Owner,info.Worker,info.Model)==null);
                     if(turn==null){cognitiveQueue=null;return;}
                 }
                 try{await ExecuteCognitiveAsync(turn);}
@@ -429,6 +430,7 @@ internal sealed partial class DesktopMeshService
     }
     async Task ExecuteCognitiveAsync(CognitiveTurn turn)
     {
+        if(LotusIntelligenceModels.Hosted(turn.Info.Model)){await ExecuteHostedCognitiveAsync(turn);return;}
         var peer=turn.Info.Worker??_identity.Pin;
         string creator=turn.Info.Owner;
         bool remoteCreator=creator!=_identity.Pin;

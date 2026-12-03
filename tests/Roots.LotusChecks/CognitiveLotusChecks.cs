@@ -78,6 +78,16 @@ internal static class CognitiveLotusChecks
             Check(again.Open(new(deferred.Info.Address),joiner).Summary.Pending==1,"Never-started objective survives restart.");
             var eligible=again.StartNext(info=>info.Address==deferred.Info.Address);
             Check(eligible?.Instruction.Actor==joiner,"Explicitly eligible work starts once setup is ready.");
+            var hostedRequest=new CognitiveCreate(Guid.NewGuid(),"Hosted Gemma","Backend Axon",Model:LotusIntelligenceModels.Gemma);
+            var hosted=again.Create(hostedRequest);
+            Check(hosted.Info.Model==LotusIntelligenceModels.Gemma,"Explicit backend model persisted.");
+            Check(again.Create(hostedRequest).Info.Address==hosted.Info.Address,"Hosted create retry is idempotent.");
+            Reject(()=>again.Create(hostedRequest with{Model=LotusIntelligenceModels.Native}));
+            Reject(()=>again.Create(hostedRequest with{Id=Guid.NewGuid(),Worker=worker}));
+            Reject(()=>again.Create(hostedRequest with{Id=Guid.NewGuid(),Model="unregistered-model"}));
+            var hostedReloaded=new CognitiveLotusStore(dir,owner);
+            Check(hostedReloaded.Open(new(hosted.Info.Address),owner).Summary.Info.Model==LotusIntelligenceModels.Gemma,"Hosted model survives restart.");
+            Check(LotusIntelligenceModels.Catalog().Count(m=>m.Selectable&&!m.NativeState)==1,"Only Gemma is hosted in the first backend catalog.");
             Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization, deferred execution and persistence passed.");
         }
         finally{Directory.Delete(dir,true);}
