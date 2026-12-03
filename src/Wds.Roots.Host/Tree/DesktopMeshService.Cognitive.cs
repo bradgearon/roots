@@ -108,7 +108,7 @@ internal sealed partial class DesktopMeshService
             return new(_identity.Pin,canCreate,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
                 canCreate?poeticProvider?.ModelName:null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
-                page.Items,page.Next,CognitiveExecutionBlock(actor),LotusIntelligenceModels.Catalog());
+                page.Items,page.Next,CognitiveExecutionBlock(actor,model:LotusIntelligenceModels.Gemma),LotusIntelligenceModels.Catalog());
         }
     }
     CognitiveSummary CreateCognitiveFor(CognitiveCreate request,string actor)
@@ -228,7 +228,7 @@ internal sealed partial class DesktopMeshService
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
                     result=new CognitiveCatalogPage(leader,true,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
-                        poeticProvider?.ModelName,EncounterPeers(member),page.Items,page.Next,CognitiveExecutionBlock(member),LotusIntelligenceModels.Catalog());
+                        poeticProvider?.ModelName,EncounterPeers(member),page.Items,page.Next,CognitiveExecutionBlock(member,model:LotusIntelligenceModels.Gemma),LotusIntelligenceModels.Catalog());
                 }else if(op==CognitiveCreateOp){
                     var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
                     // Encounter identities can participate in the journal;

@@ -63,6 +63,8 @@ internal sealed class CognitiveLotusWindow:Form
         Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic));
         telephone.Enabled=LotusNodeInstance.Slot==1;
         Add(right,Label("Intelligence · backend Axon model"));Add(right,models);
+        Add(right,Label("Additional catalog models (not hosted): Gemma 3 270M, Qwen3.5 0.8B, Gemma 3 1B."));
+        models.SelectedIndexChanged+=(_,_)=>RefreshWorkerChoice();
         Add(right,Label("Native KV experiment configuration (optional)"));
         Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
         Add(right,Bar(gpu,prepare));Add(right,retain);
@@ -109,6 +111,13 @@ internal sealed class CognitiveLotusWindow:Form
         Shown+=async(_,_)=>{timer.Start();await PollAsync();};
         FormClosing+=(_,_)=>{timer.Stop();lifetime.Cancel();};
         FormClosed+=(_,_)=>timer.Dispose();
+    }
+    void RefreshWorkerChoice()
+    {
+        // Worker selection is also used by the independent native authorization
+        // control. Disable only the create-time remote selection by clearing it.
+        if(models.SelectedItem is LotusModelOption {NativeState:false}&&workers.Items.Count>0)
+            workers.SelectedIndex=0;
     }
     static Control Picker(TextBox field,string filter)
     {
@@ -246,7 +255,8 @@ internal sealed class CognitiveLotusWindow:Form
                 models.Items.Clear();models.Items.AddRange(available.Cast<object>().ToArray());
                 if(available.Length>0)models.SelectedIndex=Math.Max(0,Array.FindIndex(available,m=>m.Id==modelBefore));
             }
-            if(!preparing)status.Text="Primary device: "+s.LocalPin[..12]+" · Model: "+(s.Ready?s.Model:"not prepared")+
+            if(!preparing)status.Text="Primary device: "+s.LocalPin[..12]+" · Native model: "+(s.Ready?s.Model:"not prepared")+
+                (s.Models?.Any(m=>m.Id==LotusIntelligenceModels.Gemma&&m.Selectable)==true?" · Hosted Gemma configured (health checked on request)":"")+
                 (s.Busy?" · native slot busy":"")+" · Astro "+(s.AstroSharing?"on":"off")+
                 (s.ArmedOwner==null?"":" · worker armed until "+s.ArmUntil.LocalDateTime.ToString("T"));
             var old=(workers.SelectedItem as Worker)?.Pin;
@@ -263,7 +273,8 @@ internal sealed class CognitiveLotusWindow:Form
                 if(selected!=a||IsDisposed)return;
                 var info=view.Summary.Info;
                 heading.Text=info.Title+" · "+view.Summary.Status+" · "+view.Summary.Pending+" pending\n"+
-                    "Primary: "+info.Primary[..12]+" · Worker: "+(info.Worker==null?"local":info.Worker[..12])+"\n"+info.Address;
+                    "Primary: "+info.Primary[..12]+" · Worker: "+(info.Worker==null?"local":info.Worker[..12])+
+                    " · Model: "+(info.Model??LotusIntelligenceModels.Native)+"\n"+info.Address;
                 if(cursor==0)output.AppendText("OBJECTIVE\n"+info.Objective+"\n\n");
                 foreach(var e in view.Events)
                 {

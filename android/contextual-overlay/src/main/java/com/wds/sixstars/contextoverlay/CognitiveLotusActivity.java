@@ -164,7 +164,7 @@ public final class CognitiveLotusActivity extends Activity {
                 "This leader does not allow creation from the phone yet. Update and restart its Roots host and ensure its existing Axon binding is active.");
             String waiting=executionNotice(catalog);
             LinearLayout panel=RootsUi.column(this);panel.setPadding(dp(18),dp(8),dp(18),dp(8));
-            TextView info=RootsUi.text(this,"Primary: "+host.label()+"\nModel: "+(catalog.isNull("model")?"Configured primary model":catalog.optString("model")),13,RootsUi.MUTED,false);
+            TextView info=RootsUi.text(this,"Primary: "+host.label()+"\nNative model: "+(catalog.isNull("model")?"Not prepared":catalog.optString("model")),13,RootsUi.MUTED,false);
             panel.addView(info);
             if(!waiting.isEmpty()&&!catalog.optString("executionBlock").equals("lotus_model_not_configured"))
                 panel.addView(RootsUi.text(this,"You can create now. Execution may wait.\n"+waiting,13,RootsUi.MUTED,false));
@@ -204,6 +204,13 @@ public final class CognitiveLotusActivity extends Activity {
             panel.addView(RootsUi.text(this,"Intelligence worker (optional)",13,RootsUi.TEXT,true));
             Spinner worker=new Spinner(this);android.widget.ArrayAdapter<Worker> adapter=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_item,workers);
             adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);worker.setAdapter(adapter);panel.addView(worker);
+            modelChoice.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+                public void onItemSelected(android.widget.AdapterView<?> parent,View view,int position,long id){
+                    boolean nativeModel=!models.get(position).pin().equals("six-stars-gemma4");
+                    worker.setEnabled(nativeModel);if(!nativeModel)worker.setSelection(0);
+                }
+                public void onNothingSelected(android.widget.AdapterView<?> parent){worker.setEnabled(false);}
+            });
             if(host.pin().equals(createPrimary)&&!createId.isEmpty()){
                 title.setText(createTitle);objective.setText(createObjective);
                 for(int i=0;i<workers.size();i++)if(workers.get(i).pin().equals(createWorker))worker.setSelection(i);
@@ -230,7 +237,7 @@ public final class CognitiveLotusActivity extends Activity {
                     String notice=executionNotice(result);status.setText(notice.isEmpty()?"Lotus created.":"Lotus created. "+notice);
                 });
             }));
-            dialog.show();status.setText(waiting.isEmpty()?"Ready to create.":"Ready to create; GPU execution is waiting.");
+            dialog.show();status.setText("Ready to create; the selected backend may need authorization or preparation.");
         }));
     }
     private List<Entry> catalog(String pin)throws Exception{
