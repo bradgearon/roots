@@ -129,7 +129,7 @@ internal sealed partial class DesktopMeshService
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(token,_lifetime.Token);
         using var deadline=Deadline(stop.Token,8000);var ct=deadline.Token;
         RequirePrivate(pin,ct);
-        var connected=await ConnectAsync(Current(pin),Message("mesh.presence.v1"),ct);
+        var connected=await OpenAxonAsync(pin,AxonCapability.Presence,Message("mesh.presence.v1"),ct);
         using var session=connected.Item1;
         if(S(connected.Item2,"op")!="mesh.presence.v1"||!B(connected.Item2,"binary_presence_v1"))
             throw new IOException("Peer presence not supported.");
