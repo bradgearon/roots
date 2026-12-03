@@ -233,9 +233,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         group.MapPost("/mesh/compute/offers",async (ComputeOfferRequest request,HttpContext context)=>Results.Json(new{ok=true,items=await host!.Mesh().BrowseComputeOffersAsync(request.Peers,context.RequestAborted)}));
         group.MapPost("/lotus/telephone/knowledge",async (Wds.Roots.Api.Lotus.TelephoneKnowledgeRequest request,HttpContext context)=>{
             if(request.Peers==null)throw new ArgumentException("Explicit peer selection required.");
-            var evidence=request.Peers.Length==0?
-                DesktopMeshService.TelephoneLocalEvidence(host!._tree,request.Topic):
-                await host!.Mesh().TelephoneKnowledgeAsync(request,context.RequestAborted);
+            var evidence=await host!.Mesh().ResolveAxonKnowledgeAsync(request,context.RequestAborted);
             return Results.Json(evidence);
         });
         // Native checkpoint handling is explicitly desktop-local. The LAN

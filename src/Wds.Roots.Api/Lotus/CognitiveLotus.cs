@@ -21,7 +21,7 @@ public sealed record CognitiveLotusAddress(string Primary,Guid Id)
     }
 }
 
-public sealed record CognitiveCreate(Guid Id,string Title,string Objective,string? Worker=null,string[]? Participants=null);
+public sealed record CognitiveCreate(Guid Id,string Title,string Objective,string? Worker=null,string[]? Participants=null,string? Model=null);
 public sealed record CognitiveJoin(string Address,Guid RequestId,string[] Nodes);
 public sealed record CognitiveJoinDecision(string Address,Guid RequestId,bool Approve);
 public sealed record CognitiveJoinRecord(Guid RequestId,string Actor,string[] Nodes,string Status,DateTimeOffset At);
@@ -29,7 +29,7 @@ public sealed record CognitiveJoinReceipt(string Address,Guid RequestId,string S
 public sealed record CognitiveOpen(string Address,int After=0);
 public sealed record CognitiveInstruction(string Address,Guid RequestId,string Text);
 public sealed record CognitiveArm(string? Owner);
-public sealed record CognitiveLotusInfo(string Address,string Title,string Objective,string Primary,string? Worker,DateTimeOffset Created,string? Creator=null,string[]? Participants=null)
+public sealed record CognitiveLotusInfo(string Address,string Title,string Objective,string Primary,string? Worker,DateTimeOffset Created,string? Creator=null,string[]? Participants=null,string? Model=null)
 {
     public string Owner=>Creator??Primary;
     public string[] Members=>new[]{Primary,Owner,Worker}.OfType<string>()
@@ -40,7 +40,7 @@ public sealed record CognitiveLotusInfo(string Address,string Title,string Objec
 public sealed record CognitiveCatalog(int After=0);
 public sealed record CognitiveListEntry(string Address,string Title,string Status,int Pending);
 public sealed record CognitiveCatalogPage(string Primary,bool CanCreate,bool Configured,bool Ready,string? Model,
-    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next,string? ExecutionBlock=null);
+    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next,string? ExecutionBlock=null,LotusModelOption[]? Models=null);
 public sealed record CognitiveEvent(int Sequence,Guid RequestId,string Kind,string Actor,string Text,DateTimeOffset At,
     PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null,PoeticPageStats? PageStats=null);
 public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status,string? ExecutionBlock=null);
@@ -50,7 +50,7 @@ public sealed record CognitivePeer(string Pin,string Host,bool CanWork=true)
     public override string ToString()=>Host+" · "+Pin[..Math.Min(12,Pin.Length)];
 }
 public sealed record CognitiveStatus(string LocalPin,bool Ready,bool Busy,string? Model,string? Profile,
-    CognitivePeer[] Peers,string? ArmedOwner,DateTimeOffset ArmUntil,bool AstroSharing,string? EncounterPin=null,int EncounterPort=0);
+    CognitivePeer[] Peers,string? ArmedOwner,DateTimeOffset ArmUntil,bool AstroSharing,string? EncounterPin=null,int EncounterPort=0,LotusModelOption[]? Models=null);
 public sealed record CognitiveTurn(CognitiveLotusInfo Info,CognitiveEvent Instruction,CognitiveEvent[] History);
 
 // Primary-owned, private, write-before-ack journal. The journal is the
@@ -79,6 +79,7 @@ public sealed class CognitiveLotusStore
             var doc=JsonSerializer.Deserialize<Document>(File.ReadAllText(path),Json)??throw new InvalidDataException("Lotus journal.");
             var address=CognitiveLotusAddress.Parse(doc.Info.Address);
             if(address.Id!=id||!IsLocal(address.Primary)||doc.Info.Primary!=address.Primary||!PoeticCache.IsDigest(doc.Info.Owner)||
+                !LotusIntelligenceModels.Valid(doc.Info.Model)||LotusIntelligenceModels.Hosted(doc.Info.Model)&&doc.Info.Worker!=null||
                 doc.Info.Participants is {Length:>MaxParticipants}||doc.Info.Members.Any(p=>!ValidPin(p))||
                 doc.Joins is {Length:>MaxJoinRequests}||doc.Events.Where((e,i)=>e.Sequence!=i+1).Any())throw new InvalidDataException("Lotus journal identity/order.");
             // Never silently replay an uncertain execution after host restart.
@@ -140,6 +141,8 @@ public sealed class CognitiveLotusStore
         if(!PoeticCache.IsDigest(creator)||creator==PoeticCache.EmptyDigest)
             throw new ArgumentException("Invalid creator identity.");
         Text(request.Title,160);Text(request.Objective,6000);
+        if(!LotusIntelligenceModels.Valid(request.Model)||LotusIntelligenceModels.Hosted(request.Model)&&request.Worker!=null)
+            throw new ArgumentException("Unsupported Lotus model or worker combination.");
         if(request.Id==Guid.Empty||request.Worker!=null&&(!PoeticCache.IsDigest(request.Worker)||
             IsLocal(request.Worker)||request.Worker==creator||request.Worker==PoeticCache.EmptyDigest))throw new ArgumentException("Invalid Lotus identity or worker.");
         var participants=Nodes(request.Participants).Where(p=>!IsLocal(p)&&p!=creator&&p!=request.Worker).ToArray();
@@ -147,14 +150,14 @@ public sealed class CognitiveLotusStore
         {
             if(documents.TryGetValue(request.Id,out var old))
             {
-                if(old.Info.Primary!=addressPrimary||old.Info.Owner!=creator||old.Info.Title!=request.Title||old.Info.Objective!=request.Objective||old.Info.Worker!=request.Worker||!(old.Info.Participants??[]).SequenceEqual(participants))
+                if(old.Info.Primary!=addressPrimary||old.Info.Owner!=creator||old.Info.Title!=request.Title||old.Info.Objective!=request.Objective||old.Info.Worker!=request.Worker||old.Info.Model!=request.Model||!(old.Info.Participants??[]).SequenceEqual(participants))
                     throw new ArgumentException("Lotus creation ID already used.");
                 return Summary(old);
             }
             if(documents.Count>=MaxLotuses||creator!=primary&&documents.Values.Count(d=>d.Info.Owner==creator)>=32)
                 throw new InvalidOperationException("Lotus journal capacity.");
             var info=new CognitiveLotusInfo(new CognitiveLotusAddress(addressPrimary,request.Id).ToString(),request.Title,request.Objective,
-                addressPrimary,request.Worker,DateTimeOffset.UtcNow,creator,participants);
+                addressPrimary,request.Worker,DateTimeOffset.UtcNow,creator,participants,request.Model);
             var doc=With(new(info,[]),request.Id,"Instruction",creator,"Begin working on the objective.");
             Save(request.Id,doc);return Summary(doc);
         }

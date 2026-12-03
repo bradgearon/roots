@@ -11,7 +11,8 @@ internal sealed partial class DesktopMeshService
     // Reuse the existing authenticated need/deliver graph operation.
     // No telephone notes, contact identities, transcripts or audio leave
     // the local device. The local owner explicitly approves topic + peers.
-    internal async Task<TelephoneEvidence[]> TelephoneKnowledgeAsync(TelephoneKnowledgeRequest request,CancellationToken ct)
+    internal Task<TelephoneEvidence[]> TelephoneKnowledgeAsync(TelephoneKnowledgeRequest request,CancellationToken ct)=>ResolveAxonKnowledgeAsync(request,ct);
+    internal async Task<TelephoneEvidence[]> ResolveAxonKnowledgeAsync(TelephoneKnowledgeRequest request,CancellationToken ct)
     {
         if(request.Topic==null||!MeshGraphItem.ValidTopic(request.Topic)||request.Peers==null||
             request.Peers.Length>3||request.Peers.Any(p=>!MeshGraphItem.IsHash(p))||

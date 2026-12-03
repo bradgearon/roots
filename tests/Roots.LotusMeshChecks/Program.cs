@@ -37,6 +37,10 @@ try{
     var remoteCreated=await b.CreateCognitiveOnAsync(ai.Pin,new(Guid.NewGuid(),"Phone-created Lotus","Create before GPU setup"),deadline.Token);
     Check(remoteCreated.Info.Owner==bi.Pin&&remoteCreated.Status=="Waiting"&&remoteCreated.ExecutionBlock=="lotus_astro_unavailable",
         "Authenticated remote creator receives a durable address before model/compute setup.");
+    var hostedCreated=await b.CreateCognitiveOnAsync(ai.Pin,new(Guid.NewGuid(),"Hosted Gemma","Use backend Axon",Model:LotusIntelligenceModels.Gemma),deadline.Token);
+    Check(hostedCreated.Info.Model==LotusIntelligenceModels.Gemma&&hostedCreated.Status=="Waiting","Remote hosted selection persists and waits for compute grant.");
+    var hostedView=await b.OpenCognitiveAsync(new(hostedCreated.Info.Address),deadline.Token);
+    Check(hostedView.Summary.Info.Model==LotusIntelligenceModels.Gemma,"Hosted selection round-trips over the authenticated Axon.");
     var remoteView=await b.OpenCognitiveAsync(new(remoteCreated.Info.Address),deadline.Token);
     Check(remoteView.Summary.Pending==1&&remoteView.Events[0].Kind=="Instruction","Initial work remains queued without authorization.");
     var queuedInput=await b.InstructCognitiveAsync(new(remoteCreated.Info.Address,Guid.NewGuid(),"Add context while waiting"),deadline.Token);

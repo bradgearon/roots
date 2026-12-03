@@ -19,6 +19,7 @@ internal sealed class CognitiveLotusWindow:Form
     readonly CheckBox gpu=new(){Text="GPU (default)",Checked=true,AutoSize=true};
     readonly CheckBox retain=new(){Text="Allow retained native pages on authorized worker",AutoSize=true};
     readonly ComboBox workers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly ComboBox models=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(900,0)};
     readonly Label heading=new(){AutoSize=true,MaximumSize=new Size(900,0)};
     readonly Button send=new(){Text="Send instruction",AutoSize=true};
@@ -61,13 +62,17 @@ internal sealed class CognitiveLotusWindow:Form
         Add(left,Label("Owned and attached Lotuses"));Add(left,list,SizeType.Percent,100);
         Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic));
         telephone.Enabled=LotusNodeInstance.Slot==1;
-        Add(right,Label("Intelligence · one compatible local model"));
+        Add(right,Label("Intelligence · backend Axon model"));Add(right,models);
+        Add(right,Label("Additional catalog models (not hosted): Gemma 3 270M, Qwen3.5 0.8B, Gemma 3 1B."));
+        models.SelectedIndexChanged+=(_,_)=>RefreshWorkerChoice();
+        Add(right,Label("Native KV experiment configuration (optional)"));
         Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
         Add(right,Bar(gpu,prepare));Add(right,retain);
         Add(right,Label("Worker / owner authorization · private Axons only"));Add(right,workers);
         var disarm=new Button{Text="Revoke worker authorization",AutoSize=true};
         Add(right,Bar(arm,disarm));Add(right,status);
         Add(right,Label("Create an open-ended Lotus"));Add(right,title);Add(right,objective,SizeType.Absolute,70);Add(right,create);
+        Add(right,Label("Gemma knowledge: enter knowledge: <topic> to resolve a short explicit need through selected private Axons."));
         Add(right,heading);Add(right,output,SizeType.Percent,100);Add(right,instruction,SizeType.Absolute,65);Add(right,send);
         workers.Items.Add(new Worker(null,"Local GPU / selected local backend"));workers.SelectedIndex=0;
         try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;retain.Checked=p.RetainPages;}catch{}
@@ -106,6 +111,13 @@ internal sealed class CognitiveLotusWindow:Form
         Shown+=async(_,_)=>{timer.Start();await PollAsync();};
         FormClosing+=(_,_)=>{timer.Stop();lifetime.Cancel();};
         FormClosed+=(_,_)=>timer.Dispose();
+    }
+    void RefreshWorkerChoice()
+    {
+        // Worker selection is also used by the independent native authorization
+        // control. Disable only the create-time remote selection by clearing it.
+        if(models.SelectedItem is LotusModelOption {NativeState:false}&&workers.Items.Count>0)
+            workers.SelectedIndex=0;
     }
     static Control Picker(TextBox field,string filter)
     {
@@ -237,7 +249,15 @@ internal sealed class CognitiveLotusWindow:Form
             using var client=Client();var ct=timeout.Token;
             var s=await client.GetFromJsonAsync<CognitiveStatus>("status",Json,ct)??throw new IOException("No host status.");
             runtime=s;
-            if(!preparing)status.Text="Primary device: "+s.LocalPin[..12]+" · Model: "+(s.Ready?s.Model:"not prepared")+
+            string? modelBefore=(models.SelectedItem as LotusModelOption)?.Id;
+            var available=(s.Models??[new LotusModelOption(LotusIntelligenceModels.Native,"Configured native KV model",true,true)]).Where(m=>m.Selectable).ToArray();
+            if(!available.SequenceEqual(models.Items.Cast<LotusModelOption>()))
+            {
+                models.Items.Clear();models.Items.AddRange(available.Cast<object>().ToArray());
+                if(available.Length>0)models.SelectedIndex=Math.Max(0,Array.FindIndex(available,m=>m.Id==modelBefore));
+            }
+            if(!preparing)status.Text="Primary device: "+s.LocalPin[..12]+" · Native model: "+(s.Ready?s.Model:"not prepared")+
+                (s.Models?.Any(m=>m.Id==LotusIntelligenceModels.Gemma&&m.Selectable)==true?" · Hosted Gemma configured (health checked on request)":"")+
                 (s.Busy?" · native slot busy":"")+" · Astro "+(s.AstroSharing?"on":"off")+
                 (s.ArmedOwner==null?"":" · worker armed until "+s.ArmUntil.LocalDateTime.ToString("T"));
             var old=(workers.SelectedItem as Worker)?.Pin;
@@ -254,7 +274,8 @@ internal sealed class CognitiveLotusWindow:Form
                 if(selected!=a||IsDisposed)return;
                 var info=view.Summary.Info;
                 heading.Text=info.Title+" · "+view.Summary.Status+" · "+view.Summary.Pending+" pending\n"+
-                    "Primary: "+info.Primary[..12]+" · Worker: "+(info.Worker==null?"local":info.Worker[..12])+"\n"+info.Address;
+                    "Primary: "+info.Primary[..12]+" · Worker: "+(info.Worker==null?"local":info.Worker[..12])+
+                    " · Model: "+(info.Model??LotusIntelligenceModels.Native)+"\n"+info.Address;
                 if(cursor==0)output.AppendText("OBJECTIVE\n"+info.Objective+"\n\n");
                 foreach(var e in view.Events)
                 {
@@ -296,13 +317,14 @@ internal sealed class CognitiveLotusWindow:Form
     async Task CreateAsync()
     {
         if(creating)return;
-        if(runtime?.Ready!=true)throw new InvalidOperationException("Prepare a local model first.");
-        var peer=(workers.SelectedItem as Worker)?.Pin;
+        if(runtime==null||models.SelectedItem is not LotusModelOption choice)throw new InvalidOperationException("Connect to the Roots backend first.");
+        var modelId=runtime.Models==null?null:choice.Id;
+        var peer=LotusIntelligenceModels.Hosted(modelId)?null:(workers.SelectedItem as Worker)?.Pin;
         if(peer!=null&&MessageBox.Show(this,"This private worker will receive native state and may recover the objective and instructions. It can also open and instruct this Lotus.",
             "Create shared Lotus",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
         string name=title.Text.Trim(),goal=objective.Text.Trim();
-        var request=uncertainCreate!=null&&uncertainCreate.Title==name&&uncertainCreate.Objective==goal&&uncertainCreate.Worker==peer?
-            uncertainCreate:new CognitiveCreate(Guid.NewGuid(),name,goal,peer);
+        var request=uncertainCreate!=null&&uncertainCreate.Title==name&&uncertainCreate.Objective==goal&&uncertainCreate.Worker==peer&&uncertainCreate.Model==modelId?
+            uncertainCreate:new CognitiveCreate(Guid.NewGuid(),name,goal,peer,Model:modelId);
         uncertainCreate=request;creating=true;create.Enabled=false;
         try
         {

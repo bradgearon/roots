@@ -51,6 +51,9 @@ internal sealed class AstroComputeRuntime
         s=gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
         return Budget.TryReserve(s,Now());
     }
+    // Hosted Gemma is already resident. Reserve operation headroom, not a second weight allocation.
+    internal IDisposable? ReserveHostedIntelligence()=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly?
+        Budget.TryReserve(sample() with{GpuRequired=true},Now()):null;
     internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&!Budget.Policy.ReciprocalOnly&&
         Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
     internal AstroComputeOffer Offer(string owner,string recipient)
