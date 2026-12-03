@@ -209,7 +209,7 @@ internal sealed partial class DesktopMeshService
     {
         if(!PrivateAllowed(address.Primary))throw new IOException("Lotus primary is not a bound private Axon.");
         var message=Message(op);message["data"]=JsonSerializer.SerializeToNode(payload,WireOptions);
-        var connected=await ConnectAsync(Current(address.Primary),message,ct);
+        var connected=await OpenAxonAsync(address.Primary,AxonCapability.Cognitive,message,ct);
         using var session=connected.Item1;
         if(!PrivateAllowed(address.Primary)||S(connected.Item2,"op")!=op)throw new IOException("Lotus primary route withdrawn.");
         return connected.Item2["data"]?.Deserialize<T>(WireOptions)??throw new InvalidDataException("Missing Lotus response.");
@@ -495,7 +495,7 @@ internal sealed partial class DesktopMeshService
             RequireTurn();
             var header=PoeticMessage(CognitiveWorkerOp,lease.Run);header["profile"]=lease.Provider.Profile;
             header["retain_pages"]=lease.Provider.Settings.RetainPages;
-            var connected=await ConnectAsync(Current(peer),header,ct);
+            var connected=await OpenAxonAsync(peer,AxonCapability.NativeState,header,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,CognitiveWorkerOp,lease.Run);
             if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
