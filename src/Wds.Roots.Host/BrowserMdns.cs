@@ -15,6 +15,7 @@ internal sealed class BrowserMdns : IAsyncDisposable
     readonly CancellationTokenSource _stop = new();
     Task? _task;
     readonly HashSet<IPAddress> _joined = new();
+    readonly Dictionary<IPAddress,long> _announced = new();
     public BrowserMdns(string name)
     {
         _name = name;
@@ -35,7 +36,7 @@ internal sealed class BrowserMdns : IAsyncDisposable
         foreach(var ip in _joined.Where(ip=>!current.Contains(ip)).ToArray())
         {
             try { _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.DropMembership, new MulticastOption(Group,ip)); } catch(SocketException) {}
-            _joined.Remove(ip);
+            _joined.Remove(ip);_announced.Remove(ip);
         }
         foreach(var ip in current.Where(ip=>!_joined.Contains(ip)))
         {
@@ -49,6 +50,15 @@ internal sealed class BrowserMdns : IAsyncDisposable
             try
             {
                 Join();
+                long now=Environment.TickCount64;
+                foreach(var ip in _joined.ToArray()){
+                    if(_announced.TryGetValue(ip,out long last)&&now-last<60_000)continue;
+                    try{
+                        _udp.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,ip.GetAddressBytes());
+                        await _udp.SendAsync(Announcement(_name,ip),new IPEndPoint(Group,5353),_stop.Token);
+                        _announced[ip]=now;
+                    }catch(SocketException){}
+                }
                 using var tick = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                 tick.CancelAfter(3000);
                 var request = await _udp.ReceiveAsync(tick.Token);
@@ -101,8 +111,15 @@ internal sealed class BrowserMdns : IAsyncDisposable
         using var ms=new MemoryStream();
         U16(ms,legacy?U16(query,0):0);U16(ms,0x8400);U16(ms,legacy?1:0);U16(ms,1);U16(ms,0);U16(ms,0);
         if(legacy){Name(ms,expected);U16(ms,1);U16(ms,1);}
-        Name(ms,expected);U16(ms,1);U16(ms,legacy?1:0x8001);U16(ms,0);U16(ms,legacy?10:30);U16(ms,4);ms.Write(ip.GetAddressBytes());
+        Name(ms,expected);U16(ms,1);U16(ms,legacy?1:0x8001);U16(ms,0);U16(ms,legacy?10:120);U16(ms,4);ms.Write(ip.GetAddressBytes());
         answer=ms.ToArray();return true;
+    }
+    internal static byte[] Announcement(string name,IPAddress ip)
+    {
+        using var ms=new MemoryStream();
+        U16(ms,0);U16(ms,0x8400);U16(ms,0);U16(ms,1);U16(ms,0);U16(ms,0);
+        Name(ms,name);U16(ms,1);U16(ms,0x8001);U16(ms,0);U16(ms,120);U16(ms,4);ms.Write(ip.GetAddressBytes());
+        return ms.ToArray();
     }
     public async ValueTask DisposeAsync()
     {
