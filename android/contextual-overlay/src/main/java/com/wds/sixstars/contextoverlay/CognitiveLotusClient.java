@@ -3,6 +3,8 @@ package com.wds.sixstars.contextoverlay;
 import android.content.Context;
 import java.io.IOException;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.UUID;
 import org.json.JSONObject;
 import org.json.JSONArray;
@@ -20,11 +22,33 @@ final class CognitiveLotusClient {
             throw new IllegalArgumentException("Invalid Lotus identity.");
         return fields[0];
     }
-    List<MeshPeer.Invite> peers()throws Exception{
-        return MeshPeerAccess.resolve(app,"",true).requireReady().peers();
+    record BoundAxon(String pin,String label,boolean encounter){}
+    List<BoundAxon> peers(){
+        var registry=AxonRegistry.load(app);
+        var result=new LinkedHashMap<String,BoundAxon>();
+        // The same nonblocked subscriptions and names as the Roots home
+        // screen. Connected Encounter Axons precede offline ones.
+        for(var p:registry.entries())if(!p.blocked()&&p.transport().equals("Bluetooth")){
+            result.put(p.id(),new BoundAxon(p.id(),p.label()+" · "+(p.connected()?"Connected":"Bound / offline"),true));
+        }
+        // Legacy explicit invitations still work, but their absence is not
+        // a failure and never hides a valid Encounter binding.
+        try{
+            var access=MeshPeerAccess.resolve(app,"",true);
+            if(access.ready())for(var p:access.peers())result.putIfAbsent(p.pin(),
+                new BoundAxon(p.pin(),"Axon "+p.pin().substring(0,12)+" · Private LAN",false));
+        }catch(Exception ignored){}
+        return new ArrayList<>(result.values());
+    }
+    private boolean encounter(String pin){return EncounterLotusTransport.bound(app,pin);}
+    private String ownIdentity(String leader)throws Exception{
+        return encounter(leader)?EncounterChannel.identityId(EncounterService.identity().getPublic()):
+            MeshTlsIdentity.fingerprint(MeshTlsIdentity.loadOrCreate(app));
     }
     private JSONObject call(String pin,String op,JSONObject input)throws Exception{
-        return MeshPeer.get(app).cognitive(pin,"lotus.cognitive."+op+".v1",input);
+        String operation="lotus.cognitive."+op+".v1";
+        if(encounter(pin))return EncounterLotusTransport.call(app,pin,operation,input);
+        return MeshPeer.get(app).cognitive(pin,operation,input);
     }
     JSONObject catalog(String pin,int after)throws Exception{
         JSONObject result=call(pin,"catalog",new JSONObject().put("after",after));
@@ -43,7 +67,7 @@ final class CognitiveLotusClient {
         String address=info.getString("address");
         if(!pin.equals(primary(address))||!address.endsWith("/"+id.replace("-",""))||
             !title.equals(info.getString("title"))||!objective.equals(info.getString("objective"))||
-            !MeshTlsIdentity.fingerprint(MeshTlsIdentity.loadOrCreate(app)).equals(info.getString("creator"))||
+            !ownIdentity(pin).equals(info.getString("creator"))||
             !(worker==null?info.isNull("worker"):worker.equals(info.optString("worker"))))
             throw new IOException("Lotus creation receipt mismatch.");
         JSONArray members=info.getJSONArray("members");
@@ -77,7 +101,7 @@ final class CognitiveLotusClient {
     void instruct(String address,String id,String text)throws Exception{
         JSONObject result=call(primary(address),"instruction",new JSONObject().put("address",address).put("requestId",id).put("text",text));
         if(!"Instruction".equals(result.getString("kind"))||!id.equals(result.getString("requestId"))||
-            !text.equals(result.getString("text"))||!MeshTlsIdentity.fingerprint(MeshTlsIdentity.loadOrCreate(app)).equals(result.getString("actor")))
+            !text.equals(result.getString("text"))||!ownIdentity(primary(address)).equals(result.getString("actor")))
             throw new IOException("Lotus instruction receipt mismatch.");
     }
 }
