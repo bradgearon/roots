@@ -103,6 +103,7 @@ public final class RootsStreamActivity extends Activity {
         LinearLayout.LayoutParams historyParams=new LinearLayout.LayoutParams(0,-2,1);historyParams.leftMargin=dp(8);
         network.addView(RootsUi.action(this,getString(R.string.roots_ui_inference),()->startActivity(new Intent(this,InferenceHistoryActivity.class))),historyParams);
         tools.addView(network);
+        tools.addView(RootsUi.action(this,"Lotuses",()->startActivity(new Intent(this,CognitiveLotusActivity.class))));
         axonSubscriptions=RootsUi.action(this,getString(R.string.roots_ui_axons),()->startActivity(new Intent(this,MeshActivity.class)));tools.addView(axonSubscriptions);
         axonPreview=RootsUi.text(this,"",12,RootsUi.MUTED,false);axonPreview.setMaxLines(4);tools.addView(axonPreview);
         axonPreview.setOnClickListener(v->startActivity(new Intent(this,MeshActivity.class)));

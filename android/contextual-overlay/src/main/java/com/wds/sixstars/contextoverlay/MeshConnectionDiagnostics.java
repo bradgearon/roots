@@ -51,6 +51,9 @@ final class MeshConnectionDiagnostics {
             case "unsupported_version": return new Failure("Protocol","The peer does not support this Mesh protocol version.","Update both Roots installations to compatible versions.");
             case "unsupported_operation": return new Failure("Protocol","The peer does not support this request.","Update both Roots installations to compatible versions.");
             case "invalid_request": return new Failure("Protocol","The peer rejected the request format.","Update both Roots installations and test again.");
+            case "lotus_compute_not_granted": return new Failure("Authorization","The primary has not granted Lotus compute to this device.","Enable Astro sharing and the private Axon compute grant on the primary.");
+            case "lotus_model_not_configured": return new Failure("Intelligence","The primary has no configured Lotus model.","Configure a trusted model on the primary once.");
+            case "lotus_unavailable_or_not_authorized": return new Failure("Authorization","This Lotus is unavailable to your authenticated identity.","Check the shared address and private Axon binding.");
             case "unavailable": return new Failure("Receive","The requested published item is no longer available.","Refresh the peer inventory and receive again.");
             default: return new Failure("Protocol","The peer returned an unrecognized error response.","Update both Roots installations and test again.");
         }

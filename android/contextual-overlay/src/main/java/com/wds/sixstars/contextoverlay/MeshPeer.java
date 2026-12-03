@@ -692,6 +692,24 @@ final class MeshPeer {
             server.clients.remove(socket);
         }
     }
+    // Lotus control reuses the saved private Axon, member proof and pinned TLS.
+    JSONObject cognitive(String primary,String operation,JSONObject data)throws Exception{
+        if(!MeshNetworkAccess.validHex(primary)||!java.util.Set.of("lotus.cognitive.catalog.v1","lotus.cognitive.create.v1",
+            "lotus.cognitive.open.v1","lotus.cognitive.instruction.v1").contains(operation))
+            throw new IllegalArgumentException("Invalid Lotus control");
+        MeshPeerAccess.Resolution access=MeshPeerAccess.resolve(app,"",true).requireReady();
+        Invite chosen=null;
+        for(Invite invite:access.peers())if(primary.equals(invite.pin())){chosen=invite;break;}
+        if(chosen==null)throw new IOException("Lotus primary is not a saved private Axon.");
+        Network network=wifi();
+        if(network==null)throw new IOException("Connect to the primary's Wi-Fi network.");
+        JSONObject response=exchange(network,chosen,new JSONObject().put("op",operation).put("session",true).put("data",data));
+        AxonSubscription current=AxonSubscription.load(app);
+        if(current==null||!current.pins.contains(primary))throw new IOException("Lotus Axon binding changed.");
+        if(!operation.equals(response.optString("op"))||!response.optBoolean("session"))
+            throw new IOException("Lotus control response mismatch.");
+        return response.getJSONObject("data");
+    }
     private JSONObject exchange(Network network,Invite invite,JSONObject request)throws Exception{
         return exchange(network,invite,request,0,null);
     }
@@ -786,6 +804,8 @@ final class MeshPeer {
                                 .put("certificate",certificate).put("proof",signature));
                             response=read(socket);memberVerified=true;
                         }
+                        if(request.optString("op").startsWith("lotus.cognitive.")&&!memberVerified)
+                            throw new Failure("Authentication","Lotus control requires authenticated member proof.","Update the primary Roots host.");
                         if(response.optInt("version")!=1)throw new Failure("Protocol","The peer returned an unsupported Mesh protocol version.","Update both Roots installations to compatible versions.");
                         trace.pass("Protocol","Mesh protocol version 1 accepted.",android.os.SystemClock.elapsedRealtime());
                         if(response.has("error"))throw protocolFailure(response.optString("error"));

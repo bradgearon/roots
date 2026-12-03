@@ -63,3 +63,30 @@ model; the general Intelligence catalog is intentionally deferred. Journals
 are private local files, bounded to 256 Lotuses and 256 instructions per
 Lotus, with at most 8 outstanding instructions per Lotus. No public directory
 advertisement or LAN HTTP endpoint is introduced.
+
+## Android workspace
+
+Open **Lotuses** from the Android Roots stream. New Lotus selects a saved
+private Axon as the primary, displays its configured intelligence and optional
+secondary workers, then creates the durable objective on that primary. Browse
+lists only Lotuses the authenticated phone created or participates in. Open
+address, Copy, Share and Send instruction use the same canonical address.
+The journal stays on the primary; the phone owns the creator identity, not
+its native inference process. The app follows bounded sequence pages while
+visible and reconnects when reopened. No native KV files are sent to the phone.
+
+The phone and primary must be mutually bound private Mesh Axons on the same
+Wi-Fi. On the primary, enable existing Astro compute sharing (non-reciprocal
+for this native experiment) and grant compute to the phone's identity. A
+trusted model must have been configured on the primary once; if it is not
+prepared yet, the primary prepares it when the first phone-created turn runs.
+No Windows Lotus UI must remain open. The existing per-device compute grant
+is checked during creation and execution, with an Astro native model
+reservation; revocation cancels the active turn. The phone cannot supply
+arbitrary model paths, network locators, or an identity in the request.
+
+Catalog and creation are authenticated Mesh operations, not exposed LAN
+HTTP endpoints. The creator is stored separately from the primary and
+secondary worker; old journals use the primary as their creator. Catalog
+pages are filtered by authenticated membership. The underlying GPU and
+KV transfer paths are unchanged.
