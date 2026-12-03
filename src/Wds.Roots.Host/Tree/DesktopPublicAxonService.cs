@@ -345,7 +345,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        StopNetworkWatch();_lifetime.Cancel();Wake();try{await _worker;}catch{}
+        StopNetworkWatch();_lifetime.Cancel();Wake();await StopCognitiveControlAsync();try{await _worker;}catch{}
         CryptographicOperations.ZeroMemory(_privateKey);_wake.Dispose();_lifetime.Dispose();
     }
 }
