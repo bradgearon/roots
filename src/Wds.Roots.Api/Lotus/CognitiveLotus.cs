@@ -83,7 +83,7 @@ public sealed class CognitiveLotusStore
                 doc.Joins is {Length:>MaxJoinRequests}||doc.Events.Where((e,i)=>e.Sequence!=i+1).Any())throw new InvalidDataException("Lotus journal identity/order.");
             // Never silently replay an uncertain execution after host restart.
             foreach(var pending in Pending(doc).Where(p=>doc.Events.Any(e=>e.RequestId==p.RequestId&&e.Kind=="Started")).ToArray())
-                doc=With(doc,pending.RequestId,"Interrupted",primary,"Host restarted; submit a new instruction to continue.");
+                doc=With(doc,pending.RequestId,"Interrupted",doc.Info.Primary,"Host restarted; submit a new instruction to continue.");
             Save(id,doc);
         }
     }
@@ -192,6 +192,8 @@ public sealed class CognitiveLotusStore
         lock(gate)
         {
             var doc=Find(request.Address);
+            if(actor==primary)actor=doc.Info.Primary;
+            selected=selected.Where(p=>p!=actor&&!IsLocal(p)).ToArray();
             var joins=doc.Joins??[];
             var existing=joins.FirstOrDefault(j=>j.RequestId==request.RequestId);
             if(existing!=null){
@@ -217,6 +219,7 @@ public sealed class CognitiveLotusStore
         {
             var doc=Get(request.Address,actor);
             if(!Manager(doc.Info,actor))throw new ArgumentException("Only the Lotus leader or creator can manage membership.");
+            if(actor==primary)actor=doc.Info.Primary;
             var joins=doc.Joins??[];
             var join=joins.SingleOrDefault(j=>j.RequestId==request.RequestId)??throw new ArgumentException("Unknown join request.");
             if(join.Status!="Pending")return new(request.Address,join.RequestId,join.Status);
@@ -238,6 +241,7 @@ public sealed class CognitiveLotusStore
         lock(gate)
         {
             var doc=Get(request.Address,actor);
+            if(actor==primary)actor=doc.Info.Primary;
             var old=doc.Events.FirstOrDefault(e=>e.RequestId==request.RequestId&&e.Kind=="Instruction");
             if(old!=null)
             {
@@ -262,7 +266,7 @@ public sealed class CognitiveLotusStore
                 throw new InvalidOperationException("Concurrent Lotus execution.");
             var priorIds=doc.Events.Where(e=>e.Kind=="Instruction"&&e.Sequence<instruction.Sequence).Select(e=>e.RequestId).ToHashSet();
             var history=doc.Events.Where(e=>priorIds.Contains(e.RequestId)&&(e.Kind is "Instruction" or "Output")).ToArray();
-            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,instruction.RequestId,"Started",primary,"Primary accepted execution."));
+            Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,instruction.RequestId,"Started",doc.Info.Primary,"Primary accepted execution."));
             return new(doc.Info,instruction,history);
         }
     }
@@ -277,6 +281,7 @@ public sealed class CognitiveLotusStore
             if(!doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Started")||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
                 throw new InvalidOperationException("Stale Lotus execution.");
             if(actor!=primary&&actor!=doc.Info.Worker)throw new ArgumentException("Unknown worker.");
+            if(actor==primary)actor=doc.Info.Primary;
             Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,id,kind,actor,text,metrics,transfer,pageStats));
         }
     }
