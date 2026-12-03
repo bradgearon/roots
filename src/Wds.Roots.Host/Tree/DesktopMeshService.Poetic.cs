@@ -304,7 +304,7 @@ internal sealed partial class DesktopMeshService
 
             RequirePoetic(lease);
             var requestHeader=PoeticMessage(PoeticOp,request.Run);requestHeader["profile"]=lease.Provider.Profile;requestHeader["retain_pages"]=lease.Provider.Settings.RetainPages;
-            var connected=await ConnectAsync(Current(request.Peer),requestHeader,ct);
+            var connected=await OpenAxonAsync(request.Peer,AxonCapability.NativeState,requestHeader,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,PoeticOp,request.Run);
             if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
