@@ -7,7 +7,9 @@ const os=require("node:os");
 const path=require("node:path");
 const {execFileSync}=require("node:child_process");
 const crypto=require("node:crypto");
-const source=fs.readFileSync(path.join(__dirname,"../chrome-extension/roots-translate/background.js"),"utf8");
+const base=path.join(__dirname,"../chrome-extension/roots-translate");
+const source=fs.readFileSync(path.join(base,"background.js"),"utf8");
+const discovery=fs.readFileSync(path.join(base,"browser-discovery.js"),"utf8");
 const event=()=>({addListener(){}});
 function load(fetch,allowed=[],store={}){
   const sandbox={
@@ -23,6 +25,7 @@ function load(fetch,allowed=[],store={}){
     }
   };
   vm.createContext(sandbox);
+  sandbox.importScripts=name=>{assert.equal(name,"browser-discovery.js");vm.runInContext(discovery,sandbox);};
   vm.runInContext(source+"\n;globalThis.api={keyParts,keyHash,verifyDiscovery,discoverHost,BrowserRootsSocket};",sandbox);
   return sandbox;
 }
