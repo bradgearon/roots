@@ -114,6 +114,7 @@ final class EncounterLanEndpoint implements Closeable {
             EncounterChannel channel=EncounterTls.authenticate((javax.net.ssl.SSLSocket)socket,key,false,"");
             peer=channel.peerId;sessionPeer=peer;socket.setSoTimeout(45000);
             if(!valid(s,socket.getInetAddress())||EncounterBindings.get(app).blocked(peer)){result="Blocked or stopped";return;}
+            EncounterLotusTransport.observe(peer,socket.getInetAddress());
             final String authenticated=peer;
             EncounterService.lanActive(peer);
             sync=new EncounterSync(app,channel,()->valid(s,socket.getInetAddress()),key,
