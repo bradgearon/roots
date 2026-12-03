@@ -812,6 +812,7 @@ final class MeshPeer {
                             throw new Failure("Authentication","Lotus control requires authenticated member proof.","Update the primary Roots host.");
                         if(response.optInt("version")!=1)throw new Failure("Protocol","The peer returned an unsupported Mesh protocol version.","Update both Roots installations to compatible versions.");
                         trace.pass("Protocol","Mesh protocol version 1 accepted.",android.os.SystemClock.elapsedRealtime());
+                        if(memberVerified)AxonPresence.observe(invite.pin());
                         if(response.has("error"))throw protocolFailure(response.optString("error"));
                         String grantToSave=null;
                         if(response.has("member_token")){
@@ -889,6 +890,7 @@ final class MeshPeer {
                 write(socket,request);
                 JSONObject response=read(socket);
                 if(response.optInt("version")!=1)throw new Failure("Protocol","Unsupported Mesh protocol version.","Update both Roots installations.");
+                AxonPresence.observe(invite.pin());
                 if(response.has("error"))throw protocolFailure(response.optString("error"));
                 check(invite);
                 trace.pass("Transfer session","Reused authenticated peer connection.",android.os.SystemClock.elapsedRealtime());
