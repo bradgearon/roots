@@ -78,6 +78,17 @@ internal static class CognitiveLotusChecks
             Check(again.Open(new(deferred.Info.Address),joiner).Summary.Pending==1,"Never-started objective survives restart.");
             var eligible=again.StartNext(info=>info.Address==deferred.Info.Address);
             Check(eligible?.Instruction.Actor==joiner,"Explicitly eligible work starts once setup is ready.");
+            var hosted=new CognitiveCreate(Guid.NewGuid(),"Hosted Gemma","Use the existing host intelligence",null,[participant],CognitiveModels.Gemma,"gardening");
+            var hostedSummary=again.Create(hosted);
+            Check(hostedSummary.Info.ModelId==CognitiveModels.Gemma&&hostedSummary.Info.KnowledgeTopic=="gardening","Hosted provider and knowledge scope retained.");
+            Check(again.Create(hosted).EventCount==1,"Hosted creation idempotent.");
+            Reject(()=>again.Create(hosted with{ModelId=CognitiveModels.Native,KnowledgeTopic=null}));
+            Reject(()=>again.Create(hosted with{Id=Guid.NewGuid(),Worker=worker}));
+            Reject(()=>again.Create(hosted with{Id=Guid.NewGuid(),ModelId="arbitrary-url"}));
+            Reject(()=>again.Create(hosted with{Id=Guid.NewGuid(),KnowledgeTopic="*"}));
+            var restored=new CognitiveLotusStore(dir,owner);
+            Check(restored.Open(new(hostedSummary.Info.Address),owner).Summary.Info.ModelId==CognitiveModels.Gemma,"Hosted provider survives restart.");
+            Check(restored.Open(new(address),owner).Summary.Info.ModelId==null,"Legacy journal retains native provider.");
             Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization, deferred execution and persistence passed.");
         }
         finally{Directory.Delete(dir,true);}

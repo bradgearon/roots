@@ -60,15 +60,21 @@ final class CognitiveLotusClient {
         return create(pin,id,title,objective,worker,List.of());
     }
     JSONObject create(String pin,String id,String title,String objective,String worker,List<String> participants)throws Exception{
+        return create(pin,id,title,objective,worker,participants,null,null);
+    }
+    JSONObject create(String pin,String id,String title,String objective,String worker,List<String> participants,String modelId,String knowledgeTopic)throws Exception{
         JSONObject request=new JSONObject().put("id",id).put("title",title).put("objective",objective)
-            .put("worker",worker==null?JSONObject.NULL:worker).put("participants",new JSONArray(participants));
+            .put("worker",worker==null?JSONObject.NULL:worker).put("participants",new JSONArray(participants))
+            .put("modelId",modelId==null?JSONObject.NULL:modelId).put("knowledgeTopic",knowledgeTopic==null?JSONObject.NULL:knowledgeTopic);
         JSONObject response=call(pin,"create",request);
         JSONObject info=response.getJSONObject("info");
         String address=info.getString("address");
         if(!pin.equals(primary(address))||!address.endsWith("/"+id.replace("-",""))||
             !title.equals(info.getString("title"))||!objective.equals(info.getString("objective"))||
             !ownIdentity(pin).equals(info.getString("creator"))||
-            !(worker==null?info.isNull("worker"):worker.equals(info.optString("worker"))))
+            !(worker==null?info.isNull("worker"):worker.equals(info.optString("worker")))||
+            !(modelId==null?info.isNull("modelId"):modelId.equals(info.optString("modelId")))||
+            !(knowledgeTopic==null?info.isNull("knowledgeTopic"):knowledgeTopic.equals(info.optString("knowledgeTopic"))))
             throw new IOException("Lotus creation receipt mismatch.");
         JSONArray members=info.getJSONArray("members");
         java.util.Set<String> actual=new java.util.HashSet<>();

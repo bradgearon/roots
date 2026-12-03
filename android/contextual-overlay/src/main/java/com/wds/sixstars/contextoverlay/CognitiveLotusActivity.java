@@ -34,7 +34,7 @@ public final class CognitiveLotusActivity extends Activity {
     private ScrollView scroll;
     private boolean active,closed,busy,polling;
     private String address="",pendingId="",pendingText="",pendingAddress="";
-    private String createId="",createPrimary="",createTitle="",createObjective="",createWorker="";
+    private String createId="",createPrimary="",createTitle="",createObjective="",createWorker="",createModel="",createKnowledge="";
     private ArrayList<String> createParticipants=new ArrayList<>(),joinNodes=new ArrayList<>();
     private String joinAddress="",joinId="";
     private record CreateOptions(JSONObject catalog,List<Host> hosts){}
@@ -43,6 +43,7 @@ public final class CognitiveLotusActivity extends Activity {
     private final Runnable tick=this::poll;
     private record Host(String pin,String label){}
     private record Worker(String pin,String label){@Override public String toString(){return label;}}
+    private record ModelChoice(String id,String label,String block){@Override public String toString(){return label;}}
     private record Entry(String address,String label){}
     private interface Work<T>{T run()throws Exception;}
     private interface Done<T>{void accept(T result)throws Exception;}
@@ -78,6 +79,7 @@ public final class CognitiveLotusActivity extends Activity {
             pendingId=saved.getString("pendingId","");pendingText=saved.getString("pendingText","");pendingAddress=saved.getString("pendingAddress","");
             createId=saved.getString("createId","");createPrimary=saved.getString("createPrimary","");createTitle=saved.getString("createTitle","");
             createObjective=saved.getString("createObjective","");createWorker=saved.getString("createWorker","");
+            createModel=saved.getString("createModel","");createKnowledge=saved.getString("createKnowledge","");
             ArrayList<String> cp=saved.getStringArrayList("createParticipants");if(cp!=null)createParticipants=cp;
             joinAddress=saved.getString("joinAddress","");joinId=saved.getString("joinId","");
             ArrayList<String> jn=saved.getStringArrayList("joinNodes");if(jn!=null)joinNodes=jn;
@@ -91,6 +93,7 @@ public final class CognitiveLotusActivity extends Activity {
         state.putString("pendingText",pendingText);state.putString("pendingAddress",pendingAddress);
         state.putString("createId",createId);state.putString("createPrimary",createPrimary);state.putString("createTitle",createTitle);
         state.putString("createObjective",createObjective);state.putString("createWorker",createWorker);state.putStringArrayList("createParticipants",createParticipants);
+        state.putString("createModel",createModel);state.putString("createKnowledge",createKnowledge);
         state.putString("joinAddress",joinAddress);state.putString("joinId",joinId);state.putStringArrayList("joinNodes",joinNodes);
     }
     @Override protected void onResume(){super.onResume();active=true;schedule(0);}
@@ -162,13 +165,24 @@ public final class CognitiveLotusActivity extends Activity {
             JSONObject catalog=options.catalog();
             if(!catalog.optBoolean("canCreate"))throw new IllegalArgumentException(
                 "This leader does not allow creation from the phone yet. Update and restart its Roots host and ensure its existing Axon binding is active.");
-            String waiting=executionNotice(catalog);
             LinearLayout panel=RootsUi.column(this);panel.setPadding(dp(18),dp(8),dp(18),dp(8));
-            TextView info=RootsUi.text(this,"Primary: "+host.label()+"\nModel: "+(catalog.isNull("model")?"Configured primary model":catalog.optString("model")),13,RootsUi.MUTED,false);
-            panel.addView(info);
-            if(!waiting.isEmpty())panel.addView(RootsUi.text(this,"You can create now. Execution will wait.\n"+waiting,13,RootsUi.MUTED,false));
-            EditText title=edit("Title",160,1),objective=edit("Persistent objective",6000,4);panel.addView(title);panel.addView(objective);
-            List<Worker> workers=new ArrayList<>();workers.add(new Worker("","Leader GPU / configured model"));
+            TextView info=RootsUi.text(this,"Primary: "+host.label(),13,RootsUi.MUTED,false);panel.addView(info);
+            JSONArray modelRows=catalog.optJSONArray("models");
+            List<ModelChoice> choices=new ArrayList<>();
+            if(modelRows!=null)for(int i=0;i<modelRows.length();i++){
+                JSONObject m=modelRows.getJSONObject(i);String id=m.getString("id");
+                if(!List.of("six-stars-gemma","native-kv").contains(id))continue;
+                choices.add(new ModelChoice(id,m.getString("label")+(m.optBoolean("configured")?"":" · not configured"),executionNotice(m)));
+            }
+            if(choices.isEmpty())throw new IllegalArgumentException("Update and restart the Roots host to advertise Lotus intelligence.");
+            panel.addView(RootsUi.text(this,"Intelligence · from leader Axon",13,RootsUi.TEXT,true));
+            Spinner model=new Spinner(this);
+            android.widget.ArrayAdapter<ModelChoice> modelAdapter=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_item,choices);
+            modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);model.setAdapter(modelAdapter);panel.addView(model);
+            TextView availability=RootsUi.text(this,"",13,RootsUi.MUTED,false);panel.addView(availability);
+            EditText title=edit("Title",160,1),objective=edit("Persistent objective",6000,4),knowledge=edit("Optional short knowledge topic",80,1);panel.addView(title);panel.addView(objective);panel.addView(knowledge);
+            panel.addView(RootsUi.text(this,"Knowledge topic is looked up locally and on up to three selected private members.",12,RootsUi.MUTED,false));
+            List<Worker> workers=new ArrayList<>();workers.add(new Worker("","Leader intelligence service"));
             java.util.Set<String> leaderPeers=new java.util.HashSet<>(),computePeers=new java.util.HashSet<>();
             JSONArray peers=catalog.getJSONArray("workers");
             for(int i=0;i<peers.length();i++){JSONObject p=peers.getJSONObject(i);String pin=p.getString("pin");
@@ -189,30 +203,43 @@ public final class CognitiveLotusActivity extends Activity {
             Spinner worker=new Spinner(this);android.widget.ArrayAdapter<Worker> adapter=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_item,workers);
             adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);worker.setAdapter(adapter);panel.addView(worker);
             if(host.pin().equals(createPrimary)&&!createId.isEmpty()){
-                title.setText(createTitle);objective.setText(createObjective);
+                title.setText(createTitle);objective.setText(createObjective);knowledge.setText(createKnowledge);
+                for(int i=0;i<choices.size();i++)if(choices.get(i).id().equals(createModel))model.setSelection(i);
                 for(int i=0;i<workers.size();i++)if(workers.get(i).pin().equals(createWorker))worker.setSelection(i);
             }
-            panel.addView(RootsUi.text(this,"Participants may read and submit instructions. An optional separate intelligence worker requires its own native compute authorization.",12,RootsUi.MUTED,false));
+            model.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+                @Override public void onNothingSelected(android.widget.AdapterView<?> parent){}
+                @Override public void onItemSelected(android.widget.AdapterView<?> parent,View view,int position,long id){
+                    ModelChoice choice=choices.get(position);boolean nativeModel="native-kv".equals(choice.id());
+                    worker.setEnabled(nativeModel);knowledge.setEnabled(!nativeModel);
+                    if(!nativeModel)worker.setSelection(0);
+                    availability.setText(choice.block().isEmpty()?"Provider checked by the leader at execution.":"You can create now. Execution will wait.\n"+choice.block());
+                }
+            });
+            panel.addView(RootsUi.text(this,"Participants may read and submit instructions. Separate native workers require their own compute authorization.",12,RootsUi.MUTED,false));
             RootsUi.styleInputs(this,panel);
             ScrollView form=new ScrollView(this);form.addView(panel);
             AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Create Lotus").setView(form)
                 .setPositiveButton("Create",null).setNegativeButton("Cancel",null).create();
             dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                String name=title.getText().toString().trim(),goal=objective.getText().toString().trim(),w=((Worker)worker.getSelectedItem()).pin();
+                String name=title.getText().toString().trim(),goal=objective.getText().toString().trim();
+                String modelId=((ModelChoice)model.getSelectedItem()).id();
+                String w="native-kv".equals(modelId)?((Worker)worker.getSelectedItem()).pin():"";
+                String topic="six-stars-gemma".equals(modelId)?knowledge.getText().toString().trim():"";
                 if(name.isEmpty()||goal.isEmpty()){objective.setError("Title and objective are required.");return;}
                 if(busy)return;
                 ArrayList<String> selected=new ArrayList<>();for(android.widget.CheckBox c:checks)if(c.isChecked())selected.add((String)c.getTag());
                 java.util.Collections.sort(selected);
-                if(createId.isEmpty()||!host.pin().equals(createPrimary)||!name.equals(createTitle)||!goal.equals(createObjective)||!w.equals(createWorker)||!selected.equals(createParticipants)){
-                    createId=CognitiveLotusClient.id();createPrimary=host.pin();createTitle=name;createObjective=goal;createWorker=w;createParticipants=new ArrayList<>(selected);
+                if(createId.isEmpty()||!host.pin().equals(createPrimary)||!name.equals(createTitle)||!goal.equals(createObjective)||!w.equals(createWorker)||!modelId.equals(createModel)||!topic.equals(createKnowledge)||!selected.equals(createParticipants)){
+                    createId=CognitiveLotusClient.id();createPrimary=host.pin();createTitle=name;createObjective=goal;createWorker=w;createModel=modelId;createKnowledge=topic;createParticipants=new ArrayList<>(selected);
                 }
                 String id=createId;
-                request("Creating Lotus on primary…",()->client.create(host.pin(),id,name,goal,w.isEmpty()?null:w,selected),result->{
+                request("Creating Lotus on primary…",()->client.create(host.pin(),id,name,goal,w.isEmpty()?null:w,selected,modelId,topic.isEmpty()?null:topic),result->{
                     createId="";dialog.dismiss();select(result.getJSONObject("info").getString("address"));
                     String notice=executionNotice(result);status.setText(notice.isEmpty()?"Lotus created.":"Lotus created. "+notice);
                 });
             }));
-            dialog.show();status.setText(waiting.isEmpty()?"Ready to create.":"Ready to create; GPU execution is waiting.");
+            dialog.show();status.setText("Select intelligence and create on the bound leader.");
         }));
     }
     private List<Entry> catalog(String pin)throws Exception{

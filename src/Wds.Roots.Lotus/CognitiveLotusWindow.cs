@@ -14,21 +14,24 @@ internal sealed class CognitiveLotusWindow:Form
     readonly TextBox objective=new(){Dock=DockStyle.Fill,Multiline=true,MaxLength=6000,ScrollBars=ScrollBars.Vertical,PlaceholderText="Persistent objective"};
     readonly TextBox instruction=new(){Dock=DockStyle.Fill,Multiline=true,MaxLength=6000,ScrollBars=ScrollBars.Vertical,PlaceholderText="Send an instruction to the primary worker…"};
     readonly TextBox output=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,WordWrap=true};
-    readonly TextBox engine=new(){Dock=DockStyle.Fill,PlaceholderText="Trusted llama-server.exe"};
-    readonly TextBox model=new(){Dock=DockStyle.Fill,PlaceholderText="Local GGUF model"};
-    readonly CheckBox gpu=new(){Text="GPU (default)",Checked=true,AutoSize=true};
-    readonly CheckBox retain=new(){Text="Allow retained native pages on authorized worker",AutoSize=true};
+    readonly ComboBox leaders=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly ComboBox models=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly CheckedListBox participants=new(){Dock=DockStyle.Fill,CheckOnClick=true,IntegralHeight=false};
+    readonly TextBox knowledge=new(){Dock=DockStyle.Fill,MaxLength=80,PlaceholderText="Optional short knowledge topic"};
     readonly ComboBox workers=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(900,0)};
     readonly Label heading=new(){AutoSize=true,MaximumSize=new Size(900,0)};
     readonly Button send=new(){Text="Send instruction",AutoSize=true};
     readonly Button create=new(){Text="Create Lotus",AutoSize=true};
-    readonly Button prepare=new(){Text="Prepare model",AutoSize=true};
     readonly Button arm=new(){Text="Authorize selected peer as owner",AutoSize=true};
     readonly System.Windows.Forms.Timer timer=new(){Interval=1000};
     readonly CancellationTokenSource lifetime=new();
     readonly Dictionary<string,string> attached=new(StringComparer.Ordinal);
-    string? selected;int cursor;bool polling,updatingList,sending,creating,preparing;
+    string? selected;int cursor;bool polling,updatingList,sending,creating;
+    string? loadedLeader;
+    string? uncertainLeader;
+    CognitiveCatalogPage? leaderCatalog;
+    DateTimeOffset catalogAt;
     CognitiveInstruction? uncertain;
     CognitiveCreate? uncertainCreate;
     CognitiveStatus? runtime;
@@ -61,16 +64,20 @@ internal sealed class CognitiveLotusWindow:Form
         Add(left,Label("Owned and attached Lotuses"));Add(left,list,SizeType.Percent,100);
         Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic));
         telephone.Enabled=LotusNodeInstance.Slot==1;
-        Add(right,Label("Intelligence · one compatible local model"));
-        Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
-        Add(right,Bar(gpu,prepare));Add(right,retain);
+        Add(right,Label("Lotus leader · bound Axons"));Add(right,leaders);
+        Add(right,Label("Intelligence · advertised by the leader"));Add(right,models);
+        Add(right,Label("Additional private Axons · members and scoped knowledge peers"));Add(right,participants,SizeType.Absolute,62);
+        Add(right,knowledge);
+        Add(right,Label("If supplied, the topic is looked up locally and on up to three selected private members."));
         Add(right,Label("Worker / owner authorization · private Axons only"));Add(right,workers);
         var disarm=new Button{Text="Revoke worker authorization",AutoSize=true};
         Add(right,Bar(arm,disarm));Add(right,status);
         Add(right,Label("Create an open-ended Lotus"));Add(right,title);Add(right,objective,SizeType.Absolute,70);Add(right,create);
         Add(right,heading);Add(right,output,SizeType.Percent,100);Add(right,instruction,SizeType.Absolute,65);Add(right,send);
-        workers.Items.Add(new Worker(null,"Local GPU / selected local backend"));workers.SelectedIndex=0;
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;retain.Checked=p.RetainPages;}catch{}
+        leaders.Items.Add(new Worker(null,"This Roots service"));leaders.SelectedIndex=0;
+        workers.Items.Add(new Worker(null,"Leader intelligence service"));workers.SelectedIndex=0;
+        models.SelectedIndexChanged+=(_,_)=>UpdateModelControls();
+        leaders.SelectedIndexChanged+=(_,_)=>{loadedLeader=null;leaderCatalog=null;models.Items.Clear();participants.Items.Clear();_ = PollAsync();};
         try{if(File.Exists(AttachPath)&&new FileInfo(AttachPath).Length<65536)
             foreach(var a in JsonSerializer.Deserialize<string[]>(File.ReadAllText(AttachPath),Json)??[])
                 attached[CognitiveLotusAddress.Parse(a).ToString()]=a;}catch{}
@@ -92,8 +99,8 @@ internal sealed class CognitiveLotusWindow:Form
         poetic.Click+=(_,_)=>new PoeticLotusWindow().Show(this);
         create.Click+=async(_,_)=>await Guard(CreateAsync);
         send.Click+=async(_,_)=>await Guard(SendAsync);
-        prepare.Click+=async(_,_)=>await Guard(PrepareAsync);
         arm.Click+=async(_,_)=>await Guard(async()=>{
+            if((leaders.SelectedItem as Worker)?.Pin!=null)throw new InvalidOperationException("Authorize workers on their own Roots service.");
             var peer=(workers.SelectedItem as Worker)?.Pin??throw new InvalidOperationException("Select the owner device.");
             if(MessageBox.Show(this,"Allow this private owner to send native inference state for one hour? Astro sharing must be enabled.",
                 "Authorize worker",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
@@ -106,15 +113,6 @@ internal sealed class CognitiveLotusWindow:Form
         Shown+=async(_,_)=>{timer.Start();await PollAsync();};
         FormClosing+=(_,_)=>{timer.Stop();lifetime.Cancel();};
         FormClosed+=(_,_)=>timer.Dispose();
-    }
-    static Control Picker(TextBox field,string filter)
-    {
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=2};
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var browse=new Button{Text="Browse…",AutoSize=true};row.Controls.Add(field,0,0);row.Controls.Add(browse,1,0);
-        browse.Click+=(_,_)=>{using var picker=new OpenFileDialog{Filter=filter,CheckFileExists=true};
-            if(picker.ShowDialog()==DialogResult.OK)field.Text=picker.FileName;};
-        return row;
     }
     static HttpClient Client()=>AdminClient("lotus/cognitive/");
     static HttpClient AdminClient(string path="")
@@ -237,13 +235,25 @@ internal sealed class CognitiveLotusWindow:Form
             using var client=Client();var ct=timeout.Token;
             var s=await client.GetFromJsonAsync<CognitiveStatus>("status",Json,ct)??throw new IOException("No host status.");
             runtime=s;
-            if(!preparing)status.Text="Primary device: "+s.LocalPin[..12]+" · Model: "+(s.Ready?s.Model:"not prepared")+
-                (s.Busy?" · native slot busy":"")+" · Astro "+(s.AstroSharing?"on":"off")+
-                (s.ArmedOwner==null?"":" · worker armed until "+s.ArmUntil.LocalDateTime.ToString("T"));
-            var old=(workers.SelectedItem as Worker)?.Pin;
-            var options=new[]{new Worker(null,"Local GPU / selected local backend")}.Concat(s.Peers.Where(p=>p.CanWork).Select(p=>new Worker(p.Pin,p.ToString()))).ToArray();
-            if(!options.SequenceEqual(workers.Items.Cast<Worker>()))
-            {workers.Items.Clear();workers.Items.AddRange(options);workers.SelectedIndex=Math.Max(0,Array.FindIndex(options,w=>w.Pin==old));}
+            var oldLeader=(leaders.SelectedItem as Worker)?.Pin;
+            var leaderOptions=new[]{new Worker(null,"This Roots service")}.Concat(s.Peers.Where(p=>p.CanWork).Select(p=>new Worker(p.Pin,p.ToString()))).ToArray();
+            if(!leaderOptions.SequenceEqual(leaders.Items.Cast<Worker>())){
+                leaders.Items.Clear();leaders.Items.AddRange(leaderOptions);
+                leaders.SelectedIndex=Math.Max(0,Array.FindIndex(leaderOptions,w=>w.Pin==oldLeader));
+            }
+            string leader=(leaders.SelectedItem as Worker)?.Pin??s.LocalPin;
+            if(leader==s.LocalPin){
+                ApplyCatalog(leader,s.Models??[],s.Peers.Where(p=>p.CanWork).ToArray());
+            }else if(leaderCatalog==null||leaderCatalog.Primary!=leader||DateTimeOffset.UtcNow-catalogAt>TimeSpan.FromSeconds(5)){
+                var catalog=await Post<CognitiveCatalogPage>(client,"catalog",new CognitiveCatalogOn(leader),ct);
+                if((leaders.SelectedItem as Worker)?.Pin==leader){
+                    leaderCatalog=catalog;catalogAt=DateTimeOffset.UtcNow;
+                    ApplyCatalog(leader,catalog.Models??[],catalog.Workers.Where(p=>p.CanWork&&s.Peers.Any(local=>local.Pin==p.Pin&&local.CanWork)).ToArray());
+                }
+            }
+            var choice=models.SelectedItem as CognitiveModelChoice;
+            status.Text="Roots service: "+s.LocalPin[..12]+" · Astro "+(s.AstroSharing?"on":"off")+
+                (choice==null?" · Waiting for model catalog":choice.ExecutionBlock==null?" · "+choice.Label+" (checked at execution)":" · "+choice.ExecutionBlock);
             UpdateList(await client.GetFromJsonAsync<CognitiveSummary[]>("list",Json,ct)??[]);
             string? a=selected;
             if(a==null)return;
@@ -254,7 +264,7 @@ internal sealed class CognitiveLotusWindow:Form
                 if(selected!=a||IsDisposed)return;
                 var info=view.Summary.Info;
                 heading.Text=info.Title+" · "+view.Summary.Status+" · "+view.Summary.Pending+" pending\n"+
-                    "Primary: "+info.Primary[..12]+" · Worker: "+(info.Worker==null?"local":info.Worker[..12])+"\n"+info.Address;
+                    "Primary: "+info.Primary[..12]+" · Intelligence: "+(info.ModelId??CognitiveModels.Native)+" · Worker: "+(info.Worker==null?"leader":info.Worker[..12])+"\n"+info.Address;
                 if(cursor==0)output.AppendText("OBJECTIVE\n"+info.Objective+"\n\n");
                 foreach(var e in view.Events)
                 {
@@ -274,42 +284,56 @@ internal sealed class CognitiveLotusWindow:Form
         catch(Exception e){if(!IsDisposed)status.Text="Lotus connection: "+e.Message;}
         finally{polling=false;}
     }
-    async Task PrepareAsync()
+    void ApplyCatalog(string leader,CognitiveModelChoice[] choices,CognitivePeer[] peers)
     {
-        if(preparing)return;preparing=true;prepare.Enabled=false;
-        try
-        {
-            // Preserve compatible native cache settings selected in the existing model UI.
-            PoeticProvider? existing=null;try{existing=PoeticProvider.Read();}catch{}
-            var p=existing!=null&&existing.EnginePath==engine.Text.Trim()&&existing.ModelPath==model.Text.Trim()&&
-                existing.GpuLayers==(gpu.Checked?99:0)?existing:new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0);
-            if(retain.Checked&&!p.RetainPages&&MessageBox.Show(this,"Retained numerical pages may contain private context. Allow the existing cache retention policy for mutually authorized workers?",
-                "Retain native state",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){retain.Checked=false;return;}
-            p=p with{RetainPages=retain.Checked};
-            p.Save();status.Text="Preparing trusted model and native-state fingerprint…";
-            using var client=Client();using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-            timeout.CancelAfter(TimeSpan.FromMinutes(6));
-            using var prepared=await Post<JsonDocument>(client,"prepare",new{prepare=true},timeout.Token);
+        bool same=loadedLeader==leader;
+        string? oldModel=same?(models.SelectedItem as CognitiveModelChoice)?.Id:null;
+        string? oldWorker=same?(workers.SelectedItem as Worker)?.Pin:null;
+        var checkedPins=same?participants.CheckedItems.Cast<CognitivePeer>().Select(p=>p.Pin).ToHashSet():new HashSet<string>();
+        if(!same||!choices.SequenceEqual(models.Items.Cast<CognitiveModelChoice>())){
+            models.Items.Clear();models.Items.AddRange(choices);
+            if(choices.Length>0)models.SelectedIndex=Math.Max(0,Array.FindIndex(choices,m=>m.Id==oldModel));
         }
-        finally{preparing=false;prepare.Enabled=true;await PollAsync();}
+        var options=new[]{new Worker(null,"Leader intelligence service")}.Concat(peers.Select(p=>new Worker(p.Pin,p.ToString()))).ToArray();
+        if(!same||!options.SequenceEqual(workers.Items.Cast<Worker>())){
+            workers.Items.Clear();workers.Items.AddRange(options);workers.SelectedIndex=Math.Max(0,Array.FindIndex(options,w=>w.Pin==oldWorker));
+        }
+        if(!same||!peers.SequenceEqual(participants.Items.Cast<CognitivePeer>())){
+            participants.Items.Clear();foreach(var p in peers)participants.Items.Add(p,checkedPins.Contains(p.Pin));
+        }
+        loadedLeader=leader;UpdateModelControls();
+    }
+    void UpdateModelControls()
+    {
+        bool native=(models.SelectedItem as CognitiveModelChoice)?.Id==CognitiveModels.Native;
+        workers.Enabled=native;knowledge.Enabled=!native;
+        arm.Enabled=native&&(leaders.SelectedItem as Worker)?.Pin==null;
+        if(!native&&workers.Items.Count>0)workers.SelectedIndex=0;
     }
     async Task CreateAsync()
     {
         if(creating)return;
-        if(runtime?.Ready!=true)throw new InvalidOperationException("Prepare a local model first.");
-        var peer=(workers.SelectedItem as Worker)?.Pin;
+        if(runtime==null||models.SelectedItem is not CognitiveModelChoice choice)throw new InvalidOperationException("Wait for the Roots service intelligence catalog.");
+        string leader=(leaders.SelectedItem as Worker)?.Pin??runtime.LocalPin;
+        if(loadedLeader!=leader)throw new InvalidOperationException("Wait for the selected leader catalog.");
+        var peer=choice.Id==CognitiveModels.Native?(workers.SelectedItem as Worker)?.Pin:null;
+        string[] members=participants.CheckedItems.Cast<CognitivePeer>().Select(p=>p.Pin).Order(StringComparer.Ordinal).ToArray();
+        string? topic=choice.Id==CognitiveModels.Gemma&&!string.IsNullOrWhiteSpace(knowledge.Text)?knowledge.Text.Trim():null;
         if(peer!=null&&MessageBox.Show(this,"This private worker will receive native state and may recover the objective and instructions. It can also open and instruct this Lotus.",
             "Create shared Lotus",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
         string name=title.Text.Trim(),goal=objective.Text.Trim();
-        var request=uncertainCreate!=null&&uncertainCreate.Title==name&&uncertainCreate.Objective==goal&&uncertainCreate.Worker==peer?
-            uncertainCreate:new CognitiveCreate(Guid.NewGuid(),name,goal,peer);
-        uncertainCreate=request;creating=true;create.Enabled=false;
+        var request=uncertainCreate!=null&&uncertainLeader==leader&&uncertainCreate.Title==name&&uncertainCreate.Objective==goal&&uncertainCreate.Worker==peer&&
+            uncertainCreate.ModelId==choice.Id&&uncertainCreate.KnowledgeTopic==topic&&(uncertainCreate.Participants??[]).SequenceEqual(members)?
+            uncertainCreate:new CognitiveCreate(Guid.NewGuid(),name,goal,peer,members,choice.Id,topic);
+        uncertainCreate=request;uncertainLeader=leader;creating=true;create.Enabled=false;
         try
         {
             using var client=Client();using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(12));
-            var summary=await Post<CognitiveSummary>(client,"create",request,timeout.Token);
-            uncertainCreate=null;SelectAddress(summary.Info.Address);title.Clear();objective.Clear();await PollAsync();
+            var summary=await Post<CognitiveSummary>(client,"create-on",new CognitiveCreateOn(leader,request),timeout.Token);
+            uncertainCreate=null;
+            if(leader!=runtime.LocalPin){attached[summary.Info.Address]=summary.Info.Title;SaveAttached();}
+            SelectAddress(summary.Info.Address);title.Clear();objective.Clear();knowledge.Clear();await PollAsync();
         }
         finally{creating=false;create.Enabled=true;}
     }
