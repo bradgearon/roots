@@ -21,6 +21,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     static readonly JsonSerializerOptions WireOptions=new(JsonSerializerDefaults.Web){Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
     readonly DesktopTreeService _tree;
     readonly MeshNetworkProfile? networkProfile;
+    readonly int meshPort;
     bool RouteAllowed(IPAddress address,IPAddress? local)=>networkProfile?.Allow(address,local)??DesktopMeshNetwork.SameSubnet(address,local);
     readonly DesktopMeshIdentity _identity;
     readonly DesktopPublicAxonService? _public;
@@ -67,20 +68,21 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             return new {ok=true,running=true};
         }
     }
-    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null)
+    public DesktopMeshService(DesktopTreeService tree,string directory,bool lan,string? repositoryRoot=null,MeshNetworkProfile? networkProfile=null,int meshPort=Port,bool privateOnly=false)
     {
         if(tree==null&&networkProfile==null)throw new ArgumentNullException(nameof(tree));
-        _tree=tree!;_directory=directory;_lan=lan;this.networkProfile=networkProfile;
+        _tree=tree!;_directory=directory;_lan=lan;this.networkProfile=networkProfile;this.meshPort=meshPort;
+        if(meshPort is <1024 or >65535)throw new ArgumentOutOfRangeException(nameof(meshPort));
         _identity=new DesktopMeshIdentity(directory);
         string file=Path.Combine(directory,"peers.protected");
         _peers=File.Exists(file)?JsonSerializer.Deserialize<List<MeshInvitation>>(_identity.ReadProtected(file))??[]:[];
-        if(_peers.Count>8||_peers.Any(p=>!MeshGraphItem.IsHash(p.Pin)||!MeshGraphItem.IsHash(p.Token)))
+        if(_peers.Count>8||_peers.Any(p=>!MeshGraphItem.IsHash(p.Pin)||!MeshGraphItem.IsHash(p.Token)||p.Port is <1024 or >65535))
             throw new InvalidDataException("Invalid saved Axon peers.");
         LoadAstroGrants();
         OpenContributionLedger();
         _enabled=File.Exists(Path.Combine(directory,"serving.enabled"));
         if(_enabled&&_lan)Start();
-        if(networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
+        if(!privateOnly&&networkProfile==null&&_lan&&Environment.GetEnvironmentVariable("ROOTS_PUBLIC_AXONS_DISABLED")!="1")
         {
             try{_public=new DesktopPublicAxonService(_tree,repositoryRoot??Directory.GetCurrentDirectory(),Path.Combine(directory,"External"));}
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
@@ -91,7 +93,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public object Status()
     {
         lock(_gate)return new { enabled=_enabled,lan=_lan,listening=_listener!=null,status=_status,pin=_identity.Pin,
-            peers=_peers.Select(p=>new DesktopAxonPeerView(p.Host,p.Pin,"Private LAN",false,0,"Saved"))
+            peers=_peers.Select(p=>new DesktopAxonPeerView(p.Port==Port?p.Host:p.Host+":"+p.Port,p.Pin,"Private LAN",false,0,"Saved"))
                 .Concat(_public?.Peers()??[]).ToArray(),
             publicDiscovery=_public!=null,publicStatus=_public?.Status??(_publicError==""?"Public discovery off":"Public discovery unavailable: "+_publicError),
             publicReceiving=_public?.Receiving??false,
@@ -102,7 +104,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     public PublicFootprintView[] PublicFootprints()=>_public?.BinaryFootprints()??[];
     public string[] Invitations()
     {
-        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment).Uri).ToArray();
+        lock(_gate)return _listener==null?[]:(networkProfile==null?DesktopMeshNetwork.Hosts():new[]{networkProfile.ListenAddress.ToString()}).Select(h=>new MeshInvitation(h,_identity.Pin,_identity.Enrollment,networkProfile?.ListenPort??meshPort).Uri).ToArray();
     }
     public void Enable(bool enabled)
     {
@@ -119,7 +121,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     void Start()
     {
         if(_listener!=null||!_lan||!_enabled)return;
-        var listener=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??Port);
+        var listener=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??meshPort);
         try
         {
             listener.Start(8);
@@ -408,7 +410,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     }
     async Task<(Session,JsonObject)> ConnectAsync(MeshInvitation peer,JsonObject request,CancellationToken ct)
     {
-        var endpoint=networkProfile?.Resolve(peer)??new IPEndPoint(IPAddress.Parse(peer.Host),Port);
+        var endpoint=networkProfile?.Resolve(peer)??new IPEndPoint(IPAddress.Parse(peer.Host),peer.Port);
         var ip=endpoint.Address;
         if(!_lan||!Bound(peer.Pin)||!RouteAllowed(ip,null))throw new IOException("Peer is not bound on the local subnet.");
         var client=new TcpClient(AddressFamily.InterNetwork);
