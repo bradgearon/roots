@@ -330,9 +330,11 @@ internal sealed partial class DesktopMeshService
     internal Task<DevelopmentResult> ResumeDevelopmentAsync(Guid run,CancellationToken caller)=>
         RunDevelopmentCoreAsync(SavedDevelopmentRequest(run).Request,true,caller);
 
-    async Task<DevelopmentResult> RunDevelopmentCoreAsync(DevelopmentRequest request,bool resume,CancellationToken caller)
+    async Task<DevelopmentResult> RunDevelopmentCoreAsync(DevelopmentRequest request,bool resume,CancellationToken caller,bool managedJob=false)
     {
         request.Validate();
+        if(!managedJob&&File.Exists(JobPath(request.Run)))
+            throw new ArgumentException("Use the grant job controls to resume this run.");
         var options=request.Reasoning??new DevelopmentReasoningOptions();
         if(options.AdvisorPeer!=null&&(options.AdvisorPeer==_identity.Pin||!PrivateAllowed(options.AdvisorPeer)))
             throw new ArgumentException("Select a currently bound private advisory peer.");
@@ -352,7 +354,8 @@ internal sealed partial class DesktopMeshService
         PoeticLease lease;
         lock(_gate){
             if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying||
-                developmentJobTask is {IsCompleted:false}&&developmentJobRun!=request.Run)
+                (developmentJobTask is {IsCompleted:false}&&(!managedJob||developmentJobRun!=request.Run))||
+                (managedJob&&developmentJobRun!=request.Run))
                 throw new InvalidOperationException("The native intelligence slot is busy.");
             var stop=CancellationTokenSource.CreateLinkedTokenSource(caller,_lifetime.Token);
             stop.CancelAfter(TimeSpan.FromMinutes(15));
