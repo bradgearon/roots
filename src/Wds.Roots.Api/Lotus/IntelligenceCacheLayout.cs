@@ -5,7 +5,7 @@ namespace Wds.Roots.Api.Lotus;
 // portable text. The adapter describes the format and operations that Roots
 // may use; the engine owns actual layer dimensions, positions and aliasing.
 // No guessed tensor layout may be used to restore an opaque native slot.
-public enum IntelligenceCacheTopology { FullAttention, MixedWindowAndGlobal }
+public enum IntelligenceCacheTopology { FullAttention, MixedWindowAndGlobal, Opaque }
 public enum IntelligenceCacheTransport { ExactSlot, CpuValuePages, CudaPairedPages }
 
 public sealed record IntelligenceCacheLayout(
@@ -29,13 +29,13 @@ public sealed record IntelligenceCacheLayout(
     public static bool ValidMode(string? mode)=>mode is Auto or Exact or Paged;
     public static IntelligenceCacheLayout Select(string architecture,string mode,int gpuLayers,int questPages)
     {
-        if(!Supports(architecture)||!ValidMode(mode)||gpuLayers is not (0 or 99)||
+        if(string.IsNullOrWhiteSpace(architecture)||!ValidMode(mode)||gpuLayers is not (0 or 99)||
             questPages!=0&&questPages is <2 or >256)
             throw new ArgumentException("Unsupported native cache adapter configuration.");
         bool sparse=mode==Paged||mode==Auto&&SupportsSparse(architecture);
         if(sparse&&!SupportsSparse(architecture))
             throw new InvalidOperationException("This architecture requires exact native slots; sparse paging is not supported.");
-        return new(architecture,architecture=="gemma4"?IntelligenceCacheTopology.MixedWindowAndGlobal:IntelligenceCacheTopology.FullAttention,
+        return new(architecture,architecture=="gemma4"?IntelligenceCacheTopology.MixedWindowAndGlobal:SupportsSparse(architecture)?IntelligenceCacheTopology.FullAttention:IntelligenceCacheTopology.Opaque,
             sparse?(gpuLayers!=0?IntelligenceCacheTransport.CudaPairedPages:IntelligenceCacheTransport.CpuValuePages):IntelligenceCacheTransport.ExactSlot,
             sparse?questPages:0);
     }
@@ -44,8 +44,8 @@ public sealed record IntelligenceCacheLayout(
     public static IntelligenceCacheLayout FromProvider(string architecture,PoeticProvider settings)
     {
         var layout=Select(architecture,settings.PagedValues?Paged:Exact,settings.GpuLayers,settings.QuestPages);
-        if(architecture=="gemma4"&&(settings.QuestPages!=0||settings.RetainPages))
-            throw new InvalidOperationException("Gemma 4 currently requires exact slots, zero Quest pages and no page retention.");
+        if(!SupportsSparse(architecture)&&(settings.QuestPages!=0||settings.RetainPages))
+            throw new InvalidOperationException("This cache architecture requires exact slots, zero Quest pages and no page retention.");
         return layout with{QuestPages=settings.QuestPages};
     }
     public PoeticProvider Configure(string engine,string model,int gpuLayers,bool retainPages)=>
