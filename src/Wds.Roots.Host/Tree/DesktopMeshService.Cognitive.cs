@@ -419,9 +419,10 @@ internal sealed partial class DesktopMeshService
                     catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){return;}
                     continue;
                 }
+                var diagnostic=new CognitiveExecutionDiagnostic();
                 try{
                     if(execution?.CanRun!=true){CognitiveStore.Record(turn,"Deferred",_identity.Pin,execution?.Detail??"Waiting for Astro admission.");await Task.Delay(3000,_lifetime.Token);continue;}
-                    await ExecuteCognitiveAsync(turn,execution);
+                    await ExecuteCognitiveAsync(turn,execution,diagnostic);
                 }
                 catch(CognitiveCapacityChanged e){
                     CognitiveStore.Record(turn,"Deferred",_identity.Pin,e.Message);await Task.Delay(3000,_lifetime.Token);
@@ -430,7 +431,7 @@ internal sealed partial class DesktopMeshService
                 catch(Exception e) when(e is not OutOfMemoryException)
                 {
                     CognitiveStore.Record(turn,_lifetime.IsCancellationRequested?"Interrupted":"Failed",_identity.Pin,
-                        "Execution stopped: "+e.GetType().Name+". "+(e is InvalidOperationException?"Check model preparation and worker availability.":"Review the host and worker status."));
+                        diagnostic.Report(e,turn.Instruction.RequestId));
                 }
             }
         }
@@ -497,15 +498,16 @@ internal sealed partial class DesktopMeshService
     }
     sealed class CognitiveCapacityChanged(string message):IOException(message){}
     sealed class CognitiveContextLimit():IOException("Required objective and instructions exceed the native context window."){}
-    async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution)
+    async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution,CognitiveExecutionDiagnostic diagnostic)
     {
-        if(execution.Resident!=null){await ExecuteResidentCognitiveAsync(turn,execution.Resident);return;}
+        if(execution.Resident!=null){diagnostic.Stage="Resident Six Stars inference";await ExecuteResidentCognitiveAsync(turn,execution.Resident);return;}
         var peer=turn.Info.Worker??_identity.Pin;
         string creator=turn.Info.Owner;
         bool remoteCreator=creator!=_identity.Pin;
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
+        diagnostic.Stage="Mapped engine/model validation";
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
         if(!PreparedFor(settings))
         {
@@ -514,7 +516,9 @@ internal sealed partial class DesktopMeshService
         }
         string profile;
         lock(_gate)profile=poeticProvider?.Settings==settings?poeticProvider.Profile:throw new CognitiveCapacityChanged("Mapped native provider changed; retrying.");
+        diagnostic.Stage="Worker preparation";
         if(turn.Info.Worker!=null)await CheckMappedWorkerAsync(peer,profile,_lifetime.Token);
+        diagnostic.Stage="Astro native lease";
         var lease=BeginCognitive(Guid.NewGuid(),peer,profile,false,_lifetime.Token)
             ??throw new CognitiveCapacityChanged("Native slot changed before admission; retrying.");
         AstroComputeRuntime? creatorRuntime=remoteCreator?Volatile.Read(ref compute):null;
@@ -538,8 +542,10 @@ internal sealed partial class DesktopMeshService
             var ct=lease.Token;
             if(execution.Detail!=null)Stage(execution.Detail);
             Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
+            diagnostic.Stage="Native model startup";
             bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
             await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId,localPaging:localPaged);
+            diagnostic.Stage="Context compilation";
             var context=new CognitiveContext(turn);
             var folded=new HashSet<int>();
             int[] tokens;
@@ -571,20 +577,24 @@ internal sealed partial class DesktopMeshService
             RequireTurn();
             if(turn.Info.Worker==null)
             {
+                diagnostic.Stage="Native KV prefill";
                 var prefill=await engine.CompleteAsync(tokens,0,ct);
                 Stage("Native KV prefilled.",prefill.Metrics);
                 if(localPaged){
                     // One-device experiment: export and restore the actual
                     // native page representation. Pages remain private and
                     // local; no synthetic network transfer is reported.
+                    diagnostic.Stage="Native KV export";
                     var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
                     var inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
                     RequireTurn();
+                    diagnostic.Stage="Native KV restore";
                     tokens=await engine.RestoreAsync(checkpoint,ct);
                     Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Remote page transport is not needed for this turn.");
                 }
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
                 Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
+                diagnostic.Stage="Native generation";
                 var result=await engine.CompleteAsync(tokens,generation,ct);
                 if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
@@ -592,6 +602,7 @@ internal sealed partial class DesktopMeshService
                 return;
             }
 
+            diagnostic.Stage="Distributed KV prefix preparation";
             int[] previous=await engine.TemplateAsync(Messages(false),ct,cognitive:true);
             // Export only an exact prefix of the revised model token sequence.
             // A chat template may rewrite the generation suffix on new turns.
@@ -604,6 +615,7 @@ internal sealed partial class DesktopMeshService
             RequireTurn();
             var header=PoeticMessage(CognitiveWorkerOp,lease.Run);header["profile"]=lease.Provider.Profile;
             header["retain_pages"]=lease.Provider.Settings.RetainPages;
+            diagnostic.Stage="Distributed KV transfer and worker inference";
             var connected=await OpenAxonAsync(peer,AxonCapability.NativeState,header,ct);
             using var session=connected.Item1;
             CheckPoetic(connected.Item2,CognitiveWorkerOp,lease.Run);
