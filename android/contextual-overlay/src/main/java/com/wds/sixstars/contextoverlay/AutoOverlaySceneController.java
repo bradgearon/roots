@@ -5,7 +5,6 @@ import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.PixelFormat;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -19,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.ImageView;
+import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -62,6 +62,14 @@ final class AutoOverlaySceneController {
     private final Map<String, TranslationState> partials = new HashMap<>();
     private final Map<String, Controls> controls = new HashMap<>();
     private final Set<String> activeTranslations = new HashSet<>();
+    private Map<String,EmotionVector27> emotionScores=Map.of();
+    private List<EmotionAnchor> emotionAnchors=List.of();
+    private final Map<String,EmotionControl> emotionControls=new HashMap<>();
+    private record EmotionAnchor(String id,String fingerprint,Rect bounds,String timestamp,boolean replacesTime){}
+    private static final class EmotionControl {
+        TextView view; WindowManager.LayoutParams params; EmotionAnchor anchor; EmotionVector27 score;
+        boolean showTime; int fill,foreground;
+    }
 
     void setActiveTranslations(Set<String> ids) {
         if(destroyed || activeTranslations.equals(ids))return;
@@ -118,6 +126,15 @@ final class AutoOverlaySceneController {
         }
 
         if (destroyed) return;
+        ArrayList<EmotionAnchor> anchors=new ArrayList<>();
+        if(preferences.remoteEmotionEnabled()&&preferences.enabled()&&preferences.autoPreview())
+            for(TextCandidate candidate:candidates){
+                XEmotionHeader header=candidate.emotionHeader;
+                if(candidate.emotionEligible&&header!=null)
+                    anchors.add(new EmotionAnchor(candidate.fingerprint+"@"+candidate.order,candidate.fingerprint,
+                        new Rect(header.bounds),header.timestamp,header.replacesTime));
+            }
+        if(!emotionAnchors.equals(anchors)){emotionAnchors=List.copyOf(anchors);frames.request();}
         ArrayList<AutoOverlayPositionStore.Observation> observations = new ArrayList<>();
         DisplayMetrics screen = context.getResources().getDisplayMetrics();
         long nowMs = SystemClock.uptimeMillis();
@@ -196,6 +213,7 @@ final class AutoOverlaySceneController {
     void measuredScroll(int deltaX, int deltaY) {
         if (destroyed) return;
         expanded.hide();
+        clearEmotionAnchors();
         // Accessibility scroll events are delivered asynchronously. Their
         // displacement may already be included in the last measured bounds,
         // or may belong to a nested scroller. Do not offset the painted scene.
@@ -206,6 +224,7 @@ final class AutoOverlaySceneController {
     void uncertainScroll() {
         if (destroyed) return;
         expanded.hide();
+        clearEmotionAnchors();
         if(!positions.isTrusted())return;
         positions.suspendUntilMeasured();
         // Reserved for a genuinely unverified window/geometry, not every
@@ -241,6 +260,110 @@ final class AutoOverlaySceneController {
     }
 
     /** Only the Choreographer callback enters this method. */
+    void publishEmotionScores(Map<String,EmotionVector27> scores){
+        if(destroyed||emotionScores.equals(scores))return;
+        emotionScores=Map.copyOf(scores);frames.request();
+    }
+
+    private void clearEmotionAnchors(){
+        emotionAnchors=List.of();
+        for(String id:new HashSet<>(emotionControls.keySet()))removeEmotionControl(id);
+    }
+
+    private void removeEmotionControl(String id){
+        EmotionControl old=emotionControls.remove(id);
+        if(old!=null){remove(old.view);expanded.hideIfSource("emotion:"+id);}
+    }
+
+    private static int flatTint(AutoInlineThemeService.Palette palette,boolean warm){
+        int base=palette.background,tint=warm?0xFFD87F88:0xFF789FBE;
+        boolean light=android.graphics.Color.red(base)+android.graphics.Color.green(base)+android.graphics.Color.blue(base)>500;
+        float mix=light?.32f:.58f;
+        return android.graphics.Color.rgb(
+            Math.round(android.graphics.Color.red(base)*(1-mix)+android.graphics.Color.red(tint)*mix),
+            Math.round(android.graphics.Color.green(base)*(1-mix)+android.graphics.Color.green(tint)*mix),
+            Math.round(android.graphics.Color.blue(base)*(1-mix)+android.graphics.Color.blue(tint)*mix));
+    }
+
+    private void renderEmotions(AutoInlineThemeService.Palette palette){
+        Set<String> present=new HashSet<>();
+        if(positions.isTrusted()&&preferences.enabled()&&preferences.remoteEmotionEnabled()&&preferences.autoPreview()){
+            for(EmotionAnchor anchor:emotionAnchors){
+                EmotionVector27 score=emotionScores.get(anchor.fingerprint());
+                Rect r=anchor.bounds();
+                if(score==null||r.width()<=0||r.height()<=0||r.top<statusBarHeight()||!present.add(anchor.id()))continue;
+                EmotionControl control=emotionControls.get(anchor.id());
+                int fill=flatTint(palette,false);
+                if(control==null){
+                    control=new EmotionControl();
+                    TextView view=new TextView(context);
+                    view.setGravity(Gravity.CENTER);view.setIncludeFontPadding(false);
+                    view.setPadding(dp(1),0,dp(1),0);view.setClickable(true);view.setFocusable(false);
+                    control.view=view;control.params=params(r.width(),r.height(),false);
+                    control.params.x=r.left;control.params.y=r.top;
+                    control.params.setTitle("Roots emotion estimate");
+                    final String id=anchor.id();
+                    view.setOnClickListener(v->{
+                        EmotionControl current=emotionControls.get(id);if(current==null)return;
+                        if(!current.anchor.timestamp().isEmpty()){
+                            current.showTime=!current.showTime;updateEmotionLabel(current);
+                        }else showEmotionDetail(id,current);
+                    });
+                    view.setOnLongClickListener(v->{
+                        EmotionControl current=emotionControls.get(id);
+                        if(current==null)return false;
+                        showEmotionDetail(id,current);return true;
+                    });
+                    control.anchor=anchor;control.score=score;control.fill=fill;control.foreground=palette.foreground;
+                    updateEmotionLabel(control);
+                    try{windowManager.addView(view,control.params);emotionControls.put(id,control);}
+                    catch(RuntimeException e){lastError=e.getClass().getSimpleName();remove(view);}
+                }else{
+                    boolean moved=!control.anchor.bounds().equals(r);
+                    boolean changed=moved||!control.anchor.equals(anchor)||control.score!=score||
+                        control.fill!=fill||control.foreground!=palette.foreground;
+                    control.anchor=anchor;control.score=score;control.fill=fill;control.foreground=palette.foreground;
+                    if(changed)updateEmotionLabel(control);
+                    if(moved){
+                        control.params.x=r.left;control.params.y=r.top;control.params.width=r.width();control.params.height=r.height();
+                        try{windowManager.updateViewLayout(control.view,control.params);}
+                        catch(RuntimeException e){lastError=e.getClass().getSimpleName();removeEmotionControl(anchor.id());}
+                    }
+                }
+            }
+        }
+        for(String id:new HashSet<>(emotionControls.keySet()))if(!present.contains(id))removeEmotionControl(id);
+    }
+    private void showEmotionDetail(String id,EmotionControl control){
+        String time=control.anchor.timestamp();
+        expanded.showEmotion(id,control.score.details()+(time.isEmpty()?"":"\n\nPosted: "+time));
+    }
+
+    private void updateEmotionLabel(EmotionControl control){
+        TextView view=control.view;Rect box=control.anchor.bounds();
+        String full=control.score.summary(),rating=control.score.overall();
+        List<String> names=control.score.top();
+        ArrayList<String> shortNames=new ArrayList<>();
+        for(String name:names)shortNames.add(name.substring(0,Math.min(3,name.length())));
+        String abbreviated=rating.replace("/10","")+(shortNames.isEmpty()?"":" · "+String.join(" ",shortNames));
+        int lines=Math.max(1,Math.min(4,box.height()/dp(11)));
+        view.setMaxLines(lines);view.setEllipsize(TextUtils.TruncateAt.END);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP,10);
+        float space=Math.max(1,box.width()-dp(2));
+        String label=full;
+        if(!control.anchor.replacesTime()&&lines>=4)
+            label=rating+"\n"+String.join("\n",shortNames);
+        else if(view.getPaint().measureText(full)>space){
+            if(lines>=2)label=rating+"\n"+String.join(" ",shortNames);
+            else label=view.getPaint().measureText(abbreviated)<=space?abbreviated:rating.replace("/10","");
+        }
+        if(control.showTime&&!control.anchor.timestamp().isEmpty())label=control.anchor.timestamp();
+        view.setText(label);view.setTextColor(control.foreground);view.setBackgroundColor(control.fill);
+        view.setContentDescription(control.showTime?"Posted: "+control.anchor.timestamp()+". Tap for emotion estimate.":
+            "AI reader-emotion estimate: "+full+". Tap for post time; long press for details.");
+        view.setAutoSizeTextTypeUniformWithConfiguration(8,12,1,TypedValue.COMPLEX_UNIT_SP);
+    }
+
     private void renderFrame() {
         if (destroyed) return;
         List<AutoOverlayPositionStore.Located> located =
@@ -305,6 +428,7 @@ final class AutoOverlaySceneController {
         // The scene is one touchless window-attached GPU surface (API 34+),
         // or the existing FLAG_NOT_TOUCHABLE WindowManager fallback.
         surfaces.present(painted);
+        renderEmotions(palette);
         for (String key : new HashSet<>(controls.keySet())) {
             if (!present.contains(key)) removeControls(key);
         }
@@ -325,6 +449,7 @@ final class AutoOverlaySceneController {
             AutoDetailsPlacementService.Placement placement,
             AutoInlineThemeService.Palette palette) {
         Controls action = controlsFor(id);
+        if(action.name!=null)styleDetails(action.name,palette,true);
         action.nameText = name;
         expanded.updateName(id,name);
         if (action.name == null) {
@@ -367,6 +492,7 @@ final class AutoOverlaySceneController {
             AutoDetailsPlacementService.Placement placement,
             AutoInlineThemeService.Palette palette) {
         Controls action = controlsFor(id);
+        if(action.tweet!=null)styleDetails(action.tweet,palette,false);
         if (action.tweet == null) {
             ImageView view = actionView(android.R.drawable.ic_menu_search,
                     "Read full translated tweet", palette);
@@ -405,13 +531,12 @@ final class AutoOverlaySceneController {
     private ImageView actionView(int icon, String description,
             AutoInlineThemeService.Palette palette) {
         ImageView view = new ImageView(context);
-        view.setImageResource(icon);
-        view.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        view.setPadding(dp(6), dp(6), dp(6), dp(6));
+        // Flat tinted hotspots deliberately have no tiny target glyph.
+        view.setImageDrawable(null);
         view.setContentDescription(description);
         view.setFocusable(false);
         view.setClickable(true);
-        styleDetails(view, palette);
+        styleDetails(view, palette,icon==android.R.drawable.ic_menu_info_details);
         return view;
     }
 
@@ -457,13 +582,10 @@ final class AutoOverlaySceneController {
         if (action.name == null) controls.remove(id);
     }
 
-    private void styleDetails(ImageView details, AutoInlineThemeService.Palette palette) {
-        details.setColorFilter(palette.foreground);
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(palette.background);
-        background.setCornerRadius(dp(6));
-        background.setStroke(dp(1), palette.controlForeground);
-        details.setBackground(background);
+    private void styleDetails(ImageView details,AutoInlineThemeService.Palette palette,boolean warm){
+        int color=flatTint(palette,warm);
+        if(!(details.getBackground() instanceof android.graphics.drawable.ColorDrawable old)||old.getColor()!=color)
+            details.setBackgroundColor(color);
     }
 
     private WindowManager.LayoutParams params(int width, int height, boolean touchThrough) {
@@ -516,6 +638,7 @@ final class AutoOverlaySceneController {
         main.removeCallbacks(pruneMissing);
         expanded.hide();
         positions.clear();
+        clearEmotionAnchors();emotionScores=Map.of();
         activeTranslations.clear();
         for (String id : new HashSet<>(controls.keySet())) removeControls(id);
         visibleCount = 0;
@@ -570,7 +693,7 @@ final class AutoOverlaySceneController {
                     .build();
             needsMore = full.getHeight() > p.height || full.getLineCount() > maxLines;
             // Reserve the right thumb-side control without obscuring text.
-            int displayWidth = Math.max(1, fullWidth - (needsMore && !name && !poll ? dp(41) : 0));
+            int displayWidth = Math.max(1, fullWidth - (needsMore && !name && !poll ? dp(52) : 0));
             inlineLayout = StaticLayout.Builder.obtain(
                         translation, 0, translation.length(), paint, displayWidth)
                     .setIncludePad(false)
