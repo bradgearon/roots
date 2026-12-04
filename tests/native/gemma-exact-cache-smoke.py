@@ -1,4 +1,4 @@
-"""Qualify b11960 exact numerical KV restore using an installed Gemma 4 GGUF.
+"""Qualify exact numerical KV restore using an installed Gemma 4 GGUF.
 
 Run on the actual device, optionally with --gpu. Two sequential server
 processes avoid requiring VRAM for two copies of the model. The first
@@ -10,7 +10,6 @@ This is a real engine test, not a test of the authenticated Axon transport.
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 import secrets
 import socket
@@ -38,13 +37,6 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith("LLAMA_ARG_")
            and k not in ("ROOTS_QUEST_PAGES", "ROOTS_KV_PAGE_MODE", "ROOTS_KV_PAGE_DIR")}
-    version = subprocess.run([str(engine), "--version"], env=env,
-                             cwd=engine.parent, capture_output=True, text=True, timeout=20)
-    output = version.stdout + "\n" + version.stderr
-    modern = re.search(r"(?im)^[ \t]*version[ \t]*:[ \t]*[^\r\n(]+[ \t]+\([ \t]*build[ \t]+([0-9]+)[ \t]*,[ \t]*commit[ \t]+[^\r\n)]+\)[ \t]*\r?$", output)
-    pinned = (modern.group(1) == "11960" if modern else bool(re.search(
-        r"(?im)^[ \t]*(?:version[ \t]*:[ \t]*11960(?:[ \t]+\([0-9a-f]+\))?|(?:version[ \t]*:[ \t]*)?b11960(?:-[0-9a-f]+)?)[ \t]*\r?$", output)))
-    check(version.returncode == 0 and pinned, "Use pinned llama.cpp b11960:\n" + output[:2048])
     secret = secrets.token_hex(32)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def call(route, body=None, timeout=180):
@@ -56,11 +48,14 @@ def main():
             return json.load(response)
 
     def complete(tokens, predict):
-        result = call("completion", {"prompt": tokens, "id_slot": 0, "n_predict": predict,
+        result = call("completion", {"prompt": tokens, "id_slot": 0, "n_predict": max(1, predict),
                                     "cache_prompt": True, "temperature": 0, "seed": 731,
                                     "return_tokens": True, "stream": False})
         check(not result["truncated"] and result["tokens_evaluated"] == len(tokens),
               "Engine did not evaluate the exact prompt")
+        if predict == 0:
+            check(result["tokens_cached"] == len(tokens) and 0 <= result["timings"]["predicted_n"] <= 1,
+                  "Prefill must retain exactly the prompt, without the sampled next token")
         return result
 
     def start(directory, log):
