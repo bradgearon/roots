@@ -18,6 +18,14 @@ internal static class DevelopmentLotusRoutes
         });
         routes.MapPost("/run",async (DevelopmentRequest request,HttpContext ctx)=>
             Results.Json(await mesh().RunDevelopmentAsync(request,ctx.RequestAborted)));
+        routes.MapPost("/{run:guid}/resume",async (Guid run,HttpContext ctx)=>
+            Results.Json(await mesh().ResumeDevelopmentAsync(run,ctx.RequestAborted)));
+        routes.MapGet("/{run:guid}/apply-preview",(Guid run)=>Results.Json(mesh().PreviewDevelopmentApply(run)));
+        routes.MapGet("/{run:guid}/apply-status",(Guid run)=>Results.Json(mesh().DevelopmentApplyStatus(run)));
+        routes.MapPost("/{run:guid}/apply",(Guid run,DevelopmentApplyRequest approval,HttpContext ctx)=>{
+            if(run!=approval.Run)return Results.BadRequest(new{ok=false,error="run_mismatch"});
+            return Results.Json(mesh().ApplyDevelopment(approval,ctx.RequestAborted));
+        });
         routes.MapGet("/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentStatus(run)));
         routes.MapGet("/{run:guid}/workspace",(Guid run)=>
             Results.Json(new {path=mesh().DevelopmentWorkspacePath(run)}));
