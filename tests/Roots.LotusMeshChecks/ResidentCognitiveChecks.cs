@@ -69,6 +69,11 @@ internal static class ResidentCognitiveChecks
             using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(25));
             await using var mesh=new DesktopMeshService(null!,dir,true,networkProfile:new(IPAddress.Loopback,0,
                 p=>new IPEndPoint(IPAddress.Parse(p.Host),p.Port),(remote,local)=>IPAddress.IsLoopback(remote)));
+            var mappings=mesh.GetIntelligenceMappings();
+            Check(mappings.Resolve(IntelligenceNeeds.Cognitive)?.Backend==IntelligenceModelMapping.Native,"Custom native backend is the default.");
+            mappings.Needs[IntelligenceNeeds.Cognitive]="six-stars";
+            mappings.Needs[IntelligenceNeeds.ContextRank]="six-stars";
+            mesh.SetIntelligenceMappings(mappings);
             mesh.StartResidentCognitive(new ResidentCognitiveBackend(client));
             var created=mesh.CreateCognitive(new(Guid.NewGuid(),"Five words","Select five words about the ocean"));
             async Task<CognitiveView> UntilReady()
