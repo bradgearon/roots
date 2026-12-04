@@ -381,43 +381,51 @@ internal sealed partial class DesktopMeshService
                 runner.SetPlan(selected);
             }
 
-            // Return to the exact same Spark deployment. Restore the
-            // numerical prefix when supported; subsequent calls use the
-            // same prefix and native cache_prompt reuse.
-            if(runner.Remaining.Length>0)
-            await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
-                PoeticIndex? imported=null;
-                if(retained is {} saved){
-                    try{imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);}
-                    catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException){
-                        runner.Record("context","RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
-                    }
+            // Group adjacent local operations into one Spark session.
+            // Release local model memory while a private Axon performs a
+            // granted remote design. The durable semantic context survives.
+            var grants=(request.OperationGrants??[]).ToDictionary(g=>g.Operation,StringComparer.Ordinal);
+            var pending=runner.Remaining;
+            for(int first=0;first<pending.Length;){
+                lease.Token.ThrowIfCancellationRequested();
+                string operation=pending[first];
+                if(grants.TryGetValue(operation,out var grant)){
+                    await ExecuteDevelopmentRemoteAsync(request,grant,workspace,runner,lease.Token);
+                    first++;continue;
                 }
-                foreach(string operation in runner.Remaining){
-                    ct.ThrowIfCancellationRequested();
-                    var grant=(request.OperationGrants??[]).SingleOrDefault(g=>g.Operation==operation);
-                    if(grant!=null){
-                        await ExecuteDevelopmentRemoteAsync(request,grant,workspace,runner,ct);
-                        continue;
-                    }
-                    if(imported!=null){
-                        try{
-                            await engine.ClearSlotAsync(ct);
-                            int[] tokens=await engine.RestoreAsync(imported,ct);
-                            if(retained==null||!tokens.SequenceEqual(retained.Value.Tokens))
-                                throw new InvalidDataException("Restored understanding tokens differ.");
-                            runner.Record(operation,"Restore","Restored the exact shared Spark prefix.");
-                        }catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
-                            System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
-                            imported=null;
-                            await engine.ClearSlotAsync(ct);
-                            runner.Record(operation,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
+                int end=first+1;
+                while(end<pending.Length&&!grants.ContainsKey(pending[end]))end++;
+                var local=pending[first..end];
+                await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
+                    PoeticIndex? imported=null;
+                    if(retained is {} saved){
+                        try{imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);}
+                        catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException){
+                            runner.Record("context","RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                         }
                     }
-                    await runner.ExecuteAsync(operation,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
-                }
-                return true;
-            },developmentThinking:options.NativeThinking);
+                    foreach(string stage in local){
+                        ct.ThrowIfCancellationRequested();
+                        if(imported!=null){
+                            try{
+                                await engine.ClearSlotAsync(ct);
+                                int[] tokens=await engine.RestoreAsync(imported,ct);
+                                if(retained==null||!tokens.SequenceEqual(retained.Value.Tokens))
+                                    throw new InvalidDataException("Restored understanding tokens differ.");
+                                runner.Record(stage,"Restore","Restored the exact shared Spark prefix.");
+                            }catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
+                                System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                                imported=null;
+                                await engine.ClearSlotAsync(ct);
+                                runner.Record(stage,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
+                            }
+                        }
+                        await runner.ExecuteAsync(stage,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
+                    }
+                    return true;
+                },developmentThinking:options.NativeThinking);
+                first=end;
+            }
             runner.Finish("Completed",runner.CompletionDetail);
             return runner.Result();
         }catch(OperationCanceledException) when(runner!=null){
