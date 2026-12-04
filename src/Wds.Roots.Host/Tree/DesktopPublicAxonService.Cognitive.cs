@@ -25,7 +25,7 @@ internal sealed partial class DesktopPublicAxonService
     internal string Identity=>_id;
     internal int CognitivePort=>(cognitiveListener?.LocalEndpoint as IPEndPoint)?.Port??0;
     internal bool IsBound(string id){lock(_gate)return _peers.TryGetValue(id,out var peer)&&!peer.Blocked;}
-    internal void StartCognitiveControl(X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,MeshNetworkProfile? networkProfile=null)
+    internal void StartCognitiveControl(X509Certificate2 certificate,Func<string,string,JsonObject,JsonObject> handle,MeshNetworkProfile? networkProfile=null)
     {
         try{
             var tcp=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??DesktopAxonDiscovery.Port);
@@ -64,7 +64,7 @@ internal sealed partial class DesktopPublicAxonService
             }
         }catch(Exception e) when(e is OperationCanceledException or ObjectDisposedException or SocketException){}
     }
-    async Task AcceptCognitiveAsync(TcpListener tcp,X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,CancellationToken ct,MeshNetworkProfile? networkProfile)
+    async Task AcceptCognitiveAsync(TcpListener tcp,X509Certificate2 certificate,Func<string,string,JsonObject,JsonObject> handle,CancellationToken ct,MeshNetworkProfile? networkProfile)
     {
         try{
             while(!ct.IsCancellationRequested){
@@ -79,7 +79,7 @@ internal sealed partial class DesktopPublicAxonService
             }
         }catch(Exception e) when(e is OperationCanceledException or ObjectDisposedException or SocketException){}
     }
-    async Task ServeCognitiveAsync(TcpClient client,X509Certificate2 certificate,Func<string,JsonObject,JsonObject> handle,CancellationToken stop)
+    async Task ServeCognitiveAsync(TcpClient client,X509Certificate2 certificate,Func<string,string,JsonObject,JsonObject> handle,CancellationToken stop)
     {
         using(client)
         using(var tls=new SslStream(client.GetStream(),false))
@@ -93,7 +93,7 @@ internal sealed partial class DesktopPublicAxonService
                 using var key=Key();
                 using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,false,"",ct);
                 var request=await channel.ReadAsync(ct);
-                var response=IsBound(channel.PeerId)?handle(channel.PeerId,request):
+                var response=IsBound(channel.PeerId)?handle(channel.PeerId,channel.ChannelBinding,request):
                     new JsonObject{["version"]=1,["error"]="lotus_encounter_binding_required"};
                 if(!IsBound(channel.PeerId))response=new JsonObject{["version"]=1,["error"]="lotus_encounter_binding_required"};
                 await channel.SendAsync(response,ct);
