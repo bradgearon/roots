@@ -17,11 +17,23 @@ internal sealed class DevelopmentDocumentation : IDisposable
     readonly List<string> sources;
     readonly bool discover;
     int searches;
+    internal Action? Persist {get;set;}
+    internal int Searches=>searches;
+    internal string[] Sources=>sources.ToArray();
     readonly Dictionary<int,string> cache=new();
     readonly HttpClient http;
-    internal DevelopmentDocumentation(string[] sources,bool discover=false)
+    internal DevelopmentDocumentation(string[] sources,bool discover=false,int retainedSearches=0,string[]? retainedSources=null)
     {
-        this.sources=sources.ToList();this.discover=discover;
+        if(retainedSearches is <0 or >6||retainedSources is {Length:>24}||
+            (!discover&&(retainedSearches!=0||retainedSources!=null&&!retainedSources.SequenceEqual(sources)))||
+            retainedSources!=null&&!retainedSources.Take(sources.Length).SequenceEqual(sources))
+            throw new InvalidDataException("Retained documentation state.");
+        if(retainedSources!=null)foreach(var extra in retainedSources.Skip(sources.Length))
+            if(!Uri.TryCreate(extra,UriKind.Absolute,out var uri)||uri.Scheme!=Uri.UriSchemeHttps||!uri.IsDefaultPort||
+                !string.IsNullOrEmpty(uri.UserInfo)||!uri.Host.Equals("learn.microsoft.com",StringComparison.OrdinalIgnoreCase)||
+                !uri.AbsolutePath.StartsWith("/en-us/",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Retained documentation origin.");
+        this.sources=(retainedSources??sources).ToList();this.discover=discover;searches=retainedSearches;
         var handler=new SocketsHttpHandler{
             AllowAutoRedirect=false,UseProxy=false,UseCookies=false,
             ConnectCallback=ConnectPublicAsync,
@@ -101,7 +113,7 @@ internal sealed class DevelopmentDocumentation : IDisposable
         if(!discover)throw new ArgumentException("Public documentation discovery was not authorized.");
         string terms=PublicQuery(query);
         if(searches>=6)throw new ArgumentException("Public documentation search budget exhausted.");
-        searches++;
+        searches++;Persist?.Invoke();
         var fetched=await FetchAsync("https://learn.microsoft.com/api/search?locale=en-us&%24top=4&search="+Uri.EscapeDataString(terms),ct);
         using var json=JsonDocument.Parse(fetched.Text);
         if(!json.RootElement.TryGetProperty("results",out var results)||results.ValueKind!=JsonValueKind.Array)
@@ -127,7 +139,7 @@ internal sealed class DevelopmentDocumentation : IDisposable
             hits.Add(new(index,Field(hit,"title",160),canonical,Field(hit,"description",240)));
             if(hits.Count>=4)break;
         }
-        return hits.ToArray();
+        Persist?.Invoke();return hits.ToArray();
     }
 
     internal async Task<string> FindAsync(int index,string? query,CancellationToken ct)
