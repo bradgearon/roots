@@ -5,7 +5,8 @@ namespace Wds.Roots.Api.Lotus;
 // mobile/remote start request. Null peer means local-only.
 public sealed record DevelopmentWorkspaceGrant(Guid Id,string Label,string Workspace,string[] Scope,
     string? Peer=null,bool Implement=true,string? ValidationProfile=null,bool DiscoverDocumentation=false,
-    DevelopmentReasoningOptions? Reasoning=null)
+    DevelopmentReasoningOptions? Reasoning=null,bool RetainUnderstandingCache=false,
+    DevelopmentOperationGrant[]? OperationGrants=null,bool ParallelDesigns=false)
 {
     public void Validate()
     {
@@ -13,11 +14,14 @@ public sealed record DevelopmentWorkspaceGrant(Guid Id,string Label,string Works
             Peer!=null&&(!PoeticCache.IsDigest(Peer)||Peer==PoeticCache.EmptyDigest))
             throw new ArgumentException("Invalid workspace grant.");
         new DevelopmentRequest(Guid.NewGuid(),Workspace,"Workspace grant",Implement,Scope,
-            ValidationProfile:ValidationProfile,DiscoverDocumentation:DiscoverDocumentation,Reasoning:Reasoning).Validate();
+            ValidationProfile:ValidationProfile,DiscoverDocumentation:DiscoverDocumentation,Reasoning:Reasoning,
+            OperationGrants:OperationGrants,ParallelDesigns:ParallelDesigns,RetainUnderstandingCache:RetainUnderstandingCache).Validate();
         if(Reasoning?.AdvisorPeer!=null)throw new ArgumentException("Workspace grants do not authorize forwarding questions to another peer.");
+        if(Peer!=null&&OperationGrants is {Length:>0})throw new ArgumentException("Remote callers cannot forward source to additional design workers via a grant.");
     }
     public DevelopmentRequest Request(Guid run,string objective)=>new(run,Workspace,objective,Implement,Scope,
-        ValidationProfile:ValidationProfile,DiscoverDocumentation:DiscoverDocumentation,Reasoning:Reasoning);
+        ValidationProfile:ValidationProfile,DiscoverDocumentation:DiscoverDocumentation,Reasoning:Reasoning,
+        OperationGrants:OperationGrants,ParallelDesigns:ParallelDesigns,RetainUnderstandingCache:RetainUnderstandingCache);
 }
 public sealed record DevelopmentGrantRemove(Guid Id);
 public sealed record DevelopmentGrantStart(Guid Grant,Guid Run,string Objective);
