@@ -7,13 +7,31 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class ExpressionRecipeTest {
-    @Test public void experimentWordListsAreUnpairedAndReproducible(){
-        String words=ExpressionRecipes.experimentWords(12,false);
-        assertEquals(24,words.split(" ").length);
-        assertEquals(24,new java.util.HashSet<>(java.util.List.of(words.split(" "))).size());
-        assertEquals(words,ExpressionRecipes.experimentWords(12,false));
-        assertNotEquals(words,ExpressionRecipes.experimentWords(13,false));
-        assertEquals(10,ExpressionRecipes.experimentWords(12,true).split(" ").length);
+    @Test public void experimentWordsComeFromDictionary()throws Exception{
+        String fixture="RXL1\tfixture-en/1\n"+
+            "lexeme\tn1\tcloud\tn\tclouds\t\t\tsky\t0\t0\n"+
+            "lexeme\tn2\tstar\tn\tstars\t\t\tsky\t0\t0\n"+
+            "lexeme\tv1\tcarry\tv\t\tcarries\tcarried\tmovement\t0\t0\n"+
+            "lexeme\tv2\thide\tv\t\thides\thid\tmovement\t0\t0\n"+
+            "lexeme\tn3\tcloud\tn\tclouds\t\t\tsky\t0\t0\n"+
+            "lexeme\tn4\tice cream\tn\t\t\t\tfood\t0\t0\n";
+        var vocabulary=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
+            fixture.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(2,vocabulary.nounCount());assertEquals(2,vocabulary.verbCount());
+        String words=vocabulary.sample(12,new java.security.SecureRandom());
+        assertEquals(4,words.split(" ").length);
+        assertEquals(java.util.Set.of("cloud","star","carry","hide"),
+            new java.util.HashSet<>(java.util.List.of(words.split(" "))));
+    }
+    @Test public void experimentWordsHandleOverlappingPartsOfSpeech()throws Exception{
+        String fixture="RXL1\tfixture-en/1\n"+
+            "lexeme\tn1\tlight\tn\tlights\t\t\tsky\t0\t0\n"+
+            "lexeme\tn2\tcloud\tn\tclouds\t\t\tsky\t0\t0\n"+
+            "lexeme\tv1\tlight\tv\t\tlights\tlit\tlight\t0\t0\n";
+        var vocabulary=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
+            fixture.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        for(int i=0;i<20;i++)assertEquals(java.util.Set.of("light","cloud"),
+            new java.util.HashSet<>(java.util.List.of(vocabulary.sample(12,new java.security.SecureRandom()).split(" "))));
     }
     @Test public void frameAndText(){
         assertEquals("RXF1\tcloud\thide\tsun\tpast\tplural\tsingular",

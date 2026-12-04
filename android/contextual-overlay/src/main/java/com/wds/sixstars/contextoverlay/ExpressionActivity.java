@@ -138,9 +138,23 @@ public final class ExpressionActivity extends Activity {
             recipe.setText(ExpressionRecipes.tweetOriginals(0));
             runButton.setText("Grow original works");
         }
-        boolean demo=NativeExpression.DEMO_VERSION.equals(version.getText().toString().trim());
-        writing.setText(ExpressionRecipes.experimentWords(new java.security.SecureRandom().nextLong(),demo));
-        run();
+        String resource=version.getText().toString().trim();
+        busy=true;status.setText("Sampling nouns and verbs from the installed dictionary…");
+        worker.execute(()->{
+            try{
+                String words=ExpressionResourceStore.experimentWords(getApplicationContext(),resource);
+                runOnUiThread(()->{
+                    if(!active())return;busy=false;
+                    if(!resource.equals(version.getText().toString().trim())){
+                        status.setText("Resource version changed. Generate another word list.");return;
+                    }
+                    writing.setText(words);run();
+                });
+            }catch(Exception e){runOnUiThread(()->{
+                if(!active())return;busy=false;
+                status.setText(e.getMessage()==null?"Could not sample the installed dictionary.":e.getMessage());
+            });}
+        });
     }
     private void choosePreset(){
         if(busy)return;

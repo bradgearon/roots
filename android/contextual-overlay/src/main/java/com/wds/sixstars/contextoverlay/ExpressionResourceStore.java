@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.util.AtomicFile;
 import com.wds.sixstars.contextoverlay.expression.NativeExpression;
+import com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -14,6 +15,8 @@ final class ExpressionResourceStore {
     private static final int MAGIC=0x52585031; // RXP1
     private static NativeExpression.Pack cached;
     private static boolean loaded;
+    private static ExperimentVocabulary experimentVocabulary;
+    private static final java.security.SecureRandom EXPERIMENT_RANDOM=new java.security.SecureRandom();
     private ExpressionResourceStore(){}
     private static AtomicFile file(Context app){
         return new AtomicFile(new File(app.getFilesDir(),"roots-expression-pack.bin"));
@@ -50,6 +53,33 @@ final class ExpressionResourceStore {
     static synchronized String compose(Context app,String recipe,String input,String version)throws IOException{
         ensureLoaded(app);
         return cached==null?NativeExpression.compose(recipe,input,version):cached.compose(recipe,input,version);
+    }
+    static synchronized String experimentWords(Context app,String expectedVersion)throws IOException{
+        ensureLoaded(app);
+        if(cached==null)throw new IOException("Install the WordNet resource pack or import a dictionary to generate experiment words.");
+        if(!cached.version().equals(expectedVersion))
+            throw new IOException("Select the same dictionary version on this device and the execution worker.");
+        if(experimentVocabulary==null){
+            byte[] data;
+            AtomicFile storage=file(app);
+            try(DataInputStream in=new DataInputStream(new BufferedInputStream(storage.openRead()))){
+                if(in.readInt()!=MAGIC)throw new IOException("Invalid saved expression resource.");
+                int n=in.readInt(),p=in.readInt();
+                if(n<=0||n>NativeExpression.MAX_LEXICON_BYTES||p<0||p>NativeExpression.MAX_PRONUNCIATION_BYTES)
+                    throw new IOException("Invalid saved resource size.");
+                data=new byte[n];in.readFully(data);
+            }catch(FileNotFoundException missing){
+                if(storage.getBaseFile().exists())throw missing;
+                try(InputStream lex=app.getAssets().open("expression/lexicon.tsv")){
+                    data=readBounded(lex,NativeExpression.MAX_LEXICON_BYTES);
+                }
+            }
+            ExperimentVocabulary vocabulary=ExperimentVocabulary.fromLexicon(data);
+            if(!vocabulary.version().equals(cached.version()))
+                throw new IOException("The dictionary changed. Reload the local resource.");
+            experimentVocabulary=vocabulary;
+        }
+        return experimentVocabulary.sample(12,EXPERIMENT_RANDOM);
     }
     private static byte[] read(Context app,Uri uri)throws IOException{
         try(InputStream in=app.getContentResolver().openInputStream(uri)){
@@ -99,13 +129,13 @@ final class ExpressionResourceStore {
                 out.write(lex);if(dict!=null)out.write(dict);out.flush();
                 storage.finishWrite(stream);stream=null;
             }finally{if(stream!=null)storage.failWrite(stream);}
-            if(cached!=null)cached.close();cached=next;loaded=true;installed=true;
+            if(cached!=null)cached.close();cached=next;experimentVocabulary=null;loaded=true;installed=true;
             return next.version();
         }finally{if(!installed)next.close();}
     }
     static synchronized void reset(Context app)throws IOException{
         AtomicFile storage=file(app);storage.delete();
         if(storage.getBaseFile().exists())throw new IOException("Could not remove the local resource.");
-        if(cached!=null)cached.close();cached=null;loaded=false;
+        if(cached!=null)cached.close();cached=null;experimentVocabulary=null;loaded=false;
     }
 }

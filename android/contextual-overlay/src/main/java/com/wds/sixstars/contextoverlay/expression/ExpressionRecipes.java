@@ -43,35 +43,6 @@ public final class ExpressionRecipes {
             "seq\t5\ngrow\tverb\tsynonym\t4\t"+page+"\ngrow\tsubject\timage\t3\t"+page+"\nexpress\taphorism\t"+page+"\nassess\troot_echo=4\tcreative_novelty=2\tlength:18=2\nbest\t1\n"+
             "seq\t4\ngrow\tsubject\timage\t6\t"+next+"\nexpress\twit\t"+page+"\nassess\troot_echo=2\tcreative_novelty=2\tlength:15=4\nbest\t1\n";
     }
-    // Independent vocabulary pools, not authored subject/action pairs or
-    // thematic groups. A seed makes an experiment repeatable. The native
-    // recipe determines the actual roots and all subsequent writing.
-    private static final String[] EXPERIMENT_NOUNS=(
-        "river stone window memory feather lantern ocean frost garden clock rain shadow " +
-        "harbor candle mountain silence mirror bird moon forest thread glass thunder dawn " +
-        "horizon ember leaf bridge snow dust bell meadow wave anchor branch wheel shell " +
-        "path blossom night door cloud sun star light island valley flame echo pearl " +
-        "compass book willow sky sand mist roof shore grain song breath").split(" ");
-    private static final String[] EXPERIMENT_VERBS=(
-        "carry hide swallow embrace conceal wander gather scatter drift bend listen " +
-        "whisper tremble remember forget return discover awaken descend rise unfold " +
-        "break mend follow cross dissolve reflect shelter illuminate weave linger " +
-        "bloom sing borrow surrender reveal preserve escape seek turn " +
-        "float depart arrive touch wait rest open close travel fall grow " +
-        "shine hold pull send stretch protect divide connect transform").split(" ");
-    private static void sampleWords(String[] pool,int count,java.util.Random random,List<String> output){
-        List<String> values=new ArrayList<>(new java.util.LinkedHashSet<>(List.of(pool)));
-        java.util.Collections.shuffle(values,random);
-        output.addAll(values.subList(0,Math.min(count,values.size())));
-    }
-    public static String experimentWords(long seed,boolean demo){
-        java.util.Random random=new java.util.Random(seed);
-        List<String> words=new ArrayList<>();
-        sampleWords(demo?new String[]{"sun","star","cloud","shadow","light"}:EXPERIMENT_NOUNS,12,random,words);
-        sampleWords(demo?new String[]{"carry","hide","swallow","embrace","conceal"}:EXPERIMENT_VERBS,12,random,words);
-        java.util.Collections.shuffle(words,random);
-        return String.join(" ",words);
-    }
     public static final String ASSESS="RXR1\nassess\tvariety=1\tadjacent=1\tbigrams=1\n";
     public static String frame(String agent,String action,String patient,boolean past,boolean pluralAgent,boolean pluralPatient){
         for(String id:List.of(agent,action,patient))

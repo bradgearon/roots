@@ -240,3 +240,8 @@ and ambiguous conversation titles are not post evidence. Recognized private
 message screens/roles and selected Messages navigation override any positive
 post evidence. The rule is conservative on X versions with incomplete
 accessibility semantics. 
+
+
+### Generated experimental word lists
+
+In Android Expression, **Generate word list & run** indexes the installed RXL1 dictionary (normally WordNet 3.0), selects up to 12 distinct single-word noun lemmas and up to 12 verb lemmas with Java SecureRandom, shuffles them, displays the raw input, and passes it to the existing original-works recipe. There are no authored experiment vocabulary lists, themes or fixed word pairings. Imported dictionaries are supported; the index is invalidated when the pack changes. The demo-only build requires a real dictionary import for this feature. Remote execution uses the locally installed dictionary of the selected version. The native root extraction and expression operations remain unchanged. Explore variations reuses the displayed input; custom original-works recipes are preserved.

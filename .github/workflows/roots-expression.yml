@@ -1,7 +1,7 @@
 name: Roots Expression
 on:
   push:
-    branches: ['feature/expression-composition']
+    branches: ['feature/expression-composition', 'feature/desktop-surface-inworld']
     paths: ['native/expression/**', 'native/android-runtime/**', 'android/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**', 'src/Wds.Roots.Api/**', 'scripts/Build-DesktopExpression.ps1', 'scripts/Prepare-ExpressionResources.py', 'launch.cmd']
   pull_request:
     paths: ['native/expression/**', 'native/android-runtime/**', 'android/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**', 'src/Wds.Roots.Api/**', 'scripts/Build-DesktopExpression.ps1', 'scripts/Prepare-ExpressionResources.py', 'launch.cmd']
@@ -36,6 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 scripts/Prepare-ExpressionResources.py --output build/english-resources --cache build/english-source-cache
+          java -cp build/expression-java ExpressionRecipeJavaChecks build/english-resources/lexicon.tsv
           python3 native/expression/tests/wordnet_smoke.py build/expression/libroots_expression_runtime.so build/english-resources
       - uses: actions/setup-dotnet@v4
         with:
