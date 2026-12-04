@@ -277,8 +277,12 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // scroll event. Refresh cached X geometry on structural changes as
         // well as motion. Coalescing and the refresh budget bound IPC.
         if(kind==AccessibilityEvent.TYPE_VIEW_SCROLLED||kind==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED||
-                kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED){
             geometryCacheDirty=true;
+            if(preferences.autoPreview()&&preferences.remoteEmotionEnabled()&&
+                    !geometryClock.covers(event.getEventTime()))
+                coordinator.noteEmotionGeometryChanged();
+        }
         if (kind == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             long now=SystemClock.uptimeMillis();
             long eventTime=event.getEventTime()>0?Math.min(now,event.getEventTime()):now;
@@ -409,7 +413,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         coordinator.setViewportHeight(getResources().getDisplayMetrics().heightPixels);
         coordinator.refresh(candidates,
                 readerStatus.startsWith("X active;") ? reader.lastDiscovered() : Collections.emptyList(),
-                readerStatus.startsWith("X active;") ? reader.lastEmotionCandidates() : Collections.emptyList(),
+                readerStatus.startsWith("X active;") ? (geometryCacheDirty ? null : reader.lastEmotionCandidates()) : Collections.emptyList(),
                 scrolling);
         // Mode/target changes can clear the surface inside refresh. Attach
         // AFTER publishing that scene, before the next vsync paints it.
