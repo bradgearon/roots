@@ -30,8 +30,8 @@ internal sealed class AstroComputeRuntime
             h?.Gpus.Length>0?h.Gpus.Min(x=>x.FreeMiB):null,
             h?.Gpus.Length>0?h.Gpus.Max(x=>(double)x.UtilizationPercent):null,AstroHardwareReadings.Foreground());
     }
-    internal AstroAccessDecision Access(AstroCapability capability,bool bound,long? permit,bool revoked=false,bool reciprocalEligible=false)=>
-        AstroCapabilityAccess.Evaluate(Stopping.IsCancellationRequested?null:Budget.Policy,capability,bound,permit,revoked,reciprocalEligible);
+    internal AstroAccessDecision Access(AstroCapability capability,bool bound,long? permit,bool revoked=false,bool reciprocalEligible=false,bool paired=false)=>
+        AstroCapabilityAccess.Evaluate(Stopping.IsCancellationRequested?null:Budget.Policy,capability,bound,permit,revoked,reciprocalEligible,paired);
     internal AstroRemoteCapacity Capacity()
     {
         var c=Budget.Snapshot(sample(),Now());
@@ -51,15 +51,15 @@ internal sealed class AstroComputeRuntime
         var s=sample() with{GpuRequired=gpu};
         return gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
     }
-    internal AstroRemoteCapacity NativeCapacity(bool gpu,long modelBytes)
+    internal AstroRemoteCapacity NativeCapacity(bool gpu,long modelBytes,bool paired=false)
     {
         if(Stopping.IsCancellationRequested||modelBytes<=0)return new(0,0,"unverified_provider",Budget.Policy);
-        return Budget.Snapshot(NativeObservation(gpu,modelBytes),Now());
+        return Budget.Snapshot(NativeObservation(gpu,modelBytes),Now(),paired);
     }
-    internal IDisposable? ReservePoetic(bool gpu,long modelBytes)=>
-        Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes),Now());
-    internal bool MayContinuePoetic(bool gpu)=>!Stopping.IsCancellationRequested&&
-        Budget.MayContinue(sample() with{GpuRequired=gpu},Now());
+    internal IDisposable? ReservePoetic(bool gpu,long modelBytes,bool paired=false)=>
+        Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes),Now(),paired);
+    internal bool MayContinuePoetic(bool gpu,bool paired=false)=>!Stopping.IsCancellationRequested&&
+        Budget.MayContinue(sample() with{GpuRequired=gpu},Now(),paired);
     internal AstroComputeOffer Offer(string owner,string recipient)
     {
         var c=Capacity();var p=performance.Snapshot;long now=Now();
