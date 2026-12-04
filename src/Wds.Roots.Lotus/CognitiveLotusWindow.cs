@@ -293,7 +293,7 @@ internal sealed class CognitiveLotusWindow:Form
             if(retain.Checked&&!p.RetainPages&&MessageBox.Show(this,"Retained numerical pages may contain private context. Allow the existing cache retention policy for mutually authorized workers?",
                 "Retain native state",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){retain.Checked=false;return;}
             p=p with{RetainPages=retain.Checked};
-            p.Save();status.Text="Preparing trusted model and native-state fingerprint…";
+            p.Save();status.Text="Selecting configured local engine and model…";
             using var client=Client();using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             timeout.CancelAfter(TimeSpan.FromMinutes(6));
             using var prepared=await Post<JsonDocument>(client,"prepare",new{prepare=true},timeout.Token);
