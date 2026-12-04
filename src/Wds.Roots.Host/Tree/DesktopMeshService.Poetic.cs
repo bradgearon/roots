@@ -60,7 +60,9 @@ internal sealed partial class DesktopMeshService
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromMinutes(5));
         try{
-            var p=await PoeticPrepared.PrepareAsync(selected??PoeticProvider.Read(),deadline.Token);
+            var settings=selected??PoeticProvider.Read();
+            Console.WriteLine($"Preparing native Lotus engine: {settings.EnginePath}; model: {settings.ModelPath}; GPU layers: {settings.GpuLayers}");
+            var p=await PoeticPrepared.PrepareAsync(settings,deadline.Token);
             lock(_gate){
                 deadline.Token.ThrowIfCancellationRequested();
                 if(permit!=poeticPermit||peer!=null&&!PrivateAllowed(peer))
@@ -68,6 +70,12 @@ internal sealed partial class DesktopMeshService
                 poeticProvider=p;poeticArmed=peer;
                 poeticArmUntil=peer==null?default:DateTimeOffset.UtcNow.AddMinutes(15);
             }
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested&&!_lifetime.IsCancellationRequested&&deadline.IsCancellationRequested){
+            Console.Error.WriteLine("Native Lotus preparation timed out.");
+            throw new NativePreparationException("Native model preparation timed out while validating and fingerprinting local assets.");
+        }catch(Exception e) when(e is not OutOfMemoryException){
+            Console.Error.WriteLine("Native Lotus preparation failed: "+e);
+            throw;
         }finally{lock(_gate)poeticPreparing=false;}
         KickCognitive();
         return PoeticStatus();

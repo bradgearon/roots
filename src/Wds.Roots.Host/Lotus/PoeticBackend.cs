@@ -12,6 +12,10 @@ using Wds.Roots.Host.Runtime;
 
 namespace Wds.Roots.Host;
 
+// Only fixed, operator-actionable qualification messages are retained in a
+// shared Lotus journal. Raw process output stays on the local host.
+internal sealed class NativePreparationException(string message):InvalidOperationException(message){}
+
 internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,long ModelBytes,
     IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine)
 {
@@ -33,7 +37,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         s.Validate();
         if(!OperatingSystem.IsWindows()||!BitConverter.IsLittleEndian||
             System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture!=System.Runtime.InteropServices.Architecture.X64)
-            throw new InvalidOperationException("The initial native state qualification supports Windows x64.");
+            throw new NativePreparationException("The initial native state qualification supports Windows x64.");
         var model=new FileInfo(s.ModelPath);
         if(model.Length is <1024 or >32L*1024*1024*1024||Regex.IsMatch(model.Name,@"-\d{5}-of-\d{5}\.gguf$",RegexOptions.IgnoreCase))
             throw new ArgumentException("Use one non-sharded text GGUF (at most 32 GiB).");
@@ -41,19 +45,19 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         var dlls=Directory.EnumerateFiles(dir,"*.dll").OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ToArray();
         if(dlls.Length is <1 or >128||!dlls.Any(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase))||
             !dlls.Any(p=>Path.GetFileName(p).Equals("ggml.dll",StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
+            throw new NativePreparationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
         await VerifyVersionAsync(s.EnginePath,ct);
         byte[] library=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)));
         bool questEngine=library.AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
         if(s.PagedValues&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
-            throw new InvalidOperationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.");
+            throw new NativePreparationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.");
         if(s.PagedValues&&s.GpuLayers!=0){
             string? cuda=dlls.FirstOrDefault(p=>Path.GetFileName(p).Equals("ggml-cuda.dll",StringComparison.OrdinalIgnoreCase));
             if(cuda==null||File.ReadAllBytes(cuda).AsSpan().IndexOf("roots-kv-cuda-v1 uploads="u8)<0)
-                throw new InvalidOperationException("GPU paging requires the paired CUDA engine. Run build-poetic-quest.cmd (without -Cpu).");
+                throw new NativePreparationException("GPU paging requires the paired CUDA engine. Run build-poetic-quest.cmd (without -Cpu).");
         }
         if(s.QuestPages>0&&!questEngine)
-            throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
+            throw new NativePreparationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
@@ -77,7 +81,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         foreach(string key in start.Environment.Keys.Where(x=>x.StartsWith("LLAMA_ARG_",StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(key);
         using var job=ChildProcessJob.Create();
-        using var p=Process.Start(start)??throw new InvalidOperationException("Unable to start version check.");
+        using var p=Process.Start(start)??throw new NativePreparationException("Unable to start version check.");
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);limit.CancelAfter(TimeSpan.FromSeconds(10));
         try{
             job.Attach(p);
@@ -85,8 +89,12 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             var stderr=p.StandardError.ReadToEndAsync(limit.Token);
             await p.WaitForExitAsync(limit.Token);
             string version=(await stdout)+"\n"+(await stderr);
-            if(p.ExitCode!=0||!Regex.IsMatch(version,@"(?im)(?:\bversion\s*:\s*11960\b|\bb11960\b)"))
-                throw new InvalidOperationException("Poetic Lotus requires the pinned llama.cpp b11960 build.");
+            if(p.ExitCode!=0||!Regex.IsMatch(version,@"(?im)(?:\bversion\s*:\s*11960\b|\bb11960\b)")){
+                Console.Error.WriteLine($"Native engine version check (exit {p.ExitCode}): {version[..Math.Min(version.Length,2048)]}");
+                throw new NativePreparationException("The selected engine did not report pinned llama.cpp b11960. Rebuild with build-poetic-quest.cmd and verify the local engine mapping.");
+            }
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested&&limit.IsCancellationRequested){
+            throw new NativePreparationException("Native engine version check timed out. Check local engine dependencies and rebuild if needed.");
         }finally{if(!p.HasExited){try{p.Kill(entireProcessTree:true);}catch(InvalidOperationException){}}}
     }
 }
