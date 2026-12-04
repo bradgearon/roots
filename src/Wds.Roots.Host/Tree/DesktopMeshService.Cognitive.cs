@@ -77,15 +77,49 @@ internal sealed partial class DesktopMeshService
     long? CognitiveCreatorGrant(string actor)=>CognitiveAccess(actor).Permit;
     // A knowledge-only binding does not authorize compute. Existing owner
     // pairing authority is sufficient; the host resolves its native provider.
-    CognitiveNativeProvider.Selection? nativeSelection;
-    DateTimeOffset nativeSelectionUntil;
-    CognitiveNativeProvider.Selection ResolveCognitiveProvider()
+    string IntelligenceMappingPath=>Path.Combine(_directory,"intelligence-models.json");
+    IntelligenceMappings? intelligenceMappings;
+    DateTimeOffset intelligenceMappingsUntil;
+    readonly Dictionary<string,(IntelligenceModelMapping Mapping,CognitiveNativeProvider.Selection Selection,DateTimeOffset Until)> nativeSelections=new(StringComparer.Ordinal);
+    internal IntelligenceMappings GetIntelligenceMappings()
     {
-        if(nativeSelection==null||nativeSelectionUntil<=DateTimeOffset.UtcNow){
-            nativeSelection=CognitiveNativeProvider.Resolve();
-            nativeSelectionUntil=DateTimeOffset.UtcNow.AddSeconds(10);
+        lock(_gate){
+            if(intelligenceMappings==null||intelligenceMappingsUntil<=DateTimeOffset.UtcNow){
+                intelligenceMappings=IntelligenceMappings.Read(IntelligenceMappingPath);
+                intelligenceMappingsUntil=DateTimeOffset.UtcNow.AddSeconds(5);
+            }
+            return intelligenceMappings;
         }
-        return nativeSelection;
+    }
+    internal IntelligenceMappings SetIntelligenceMappings(IntelligenceMappings mappings)
+    {
+        lock(_gate){
+            mappings.Save(IntelligenceMappingPath);
+            intelligenceMappings=mappings;intelligenceMappingsUntil=default;nativeSelections.Clear();
+        }
+        KickCognitive();return mappings;
+    }
+    internal void InitializeIntelligenceMappings()
+    {
+        // A local configuration file is optional, but expose editable defaults
+        // for each independent node. An invalid file never prevents Mesh startup.
+        if(File.Exists(IntelligenceMappingPath))return;
+        try{IntelligenceMappings.Defaults().Save(IntelligenceMappingPath);}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException){Console.Error.WriteLine("Intelligence mapping initialization: "+e.GetType().Name);}
+    }
+    IntelligenceModelMapping? ResolveIntelligenceNeed(string need)=>GetIntelligenceMappings().Resolve(need);
+    CognitiveNativeProvider.Selection ResolveCognitiveProvider(string need=IntelligenceNeeds.Cognitive)
+    {
+        try{
+            var mapping=ResolveIntelligenceNeed(need);
+            if(mapping==null||mapping.Backend!=IntelligenceModelMapping.Native)return new(null,"lotus_intelligence_need_unmapped");
+            if(nativeSelections.TryGetValue(need,out var cached)&&cached.Mapping==mapping&&cached.Until>DateTimeOffset.UtcNow)return cached.Selection;
+            var selection=CognitiveNativeProvider.Resolve(mapping);
+            nativeSelections[need]=(mapping,selection,DateTimeOffset.UtcNow.AddSeconds(10));
+            return selection;
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException){
+            return new(null,"lotus_intelligence_mapping_invalid");
+        }
     }
     sealed record CognitiveExecutionPlan(PoeticProvider? Settings,string? Block,string? Detail=null,string? GpuId=null,bool CpuFallback=false,
         ResidentCognitiveBackend.Provider? Resident=null)
@@ -103,7 +137,15 @@ internal sealed partial class DesktopMeshService
                 paired=admission.Permit==AstroCapabilityAccess.PairedCognitivePermit;
             }
             if(residentCognitiveRunning||poeticPreparing||poeticActive!=null)return new(null,"lotus_leader_busy");
-            if(worker==null&&(paired||owner==_identity.Pin)&&residentCognitive!=null){
+            IntelligenceModelMapping? mapping;
+            try{mapping=ResolveIntelligenceNeed(IntelligenceNeeds.Cognitive);}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException){
+                return new(null,"lotus_intelligence_mapping_invalid");
+            }
+            if(mapping==null)return new(null,"lotus_intelligence_need_unmapped");
+            if(mapping.Backend==IntelligenceModelMapping.Resident){
+                if(worker!=null)return new(null,"lotus_native_worker_requires_kv");
+                if(!(paired||owner==_identity.Pin)||residentCognitive==null)return new(null,"lotus_resident_unavailable");
                 var observed=Volatile.Read(ref residentObservation);
                 if(observed==null||observed.Waiting)
                     return new(null,"lotus_resident_waiting","Checking the already-running Six Stars intelligence service; no duplicate model is being launched.");
@@ -113,6 +155,7 @@ internal sealed partial class DesktopMeshService
                         return new(null,"lotus_astro_resource_limit",detail);
                     return new(null,null,detail,Resident:model);
                 }
+                return new(null,"lotus_resident_waiting","The configured Six Stars provider is not running or does not report the expected model.");
             }
             var selection=ResolveCognitiveProvider();
             var settings=selection.Settings;
@@ -129,7 +172,7 @@ internal sealed partial class DesktopMeshService
                     // A leader-only, explicitly paired request may use the
                     // SAME experimental engine/model on CPU when GPU memory
                     // cannot fit. Never substitute a different chat service.
-                    if(paired&&worker==null&&settings.GpuLayers!=0&&(admission.Capacity.Reason is "gpu_headroom" or "gpu_memory_unknown")){
+                    if(mapping.AllowCpuFallback&&paired&&worker==null&&settings.GpuLayers!=0&&(admission.Capacity.Reason is "gpu_headroom" or "gpu_memory_unknown")){
                         var cpu=compute.InspectNative(false,bytes,paired);
                         if(cpu.Capacity.Available>0)
                             return new(settings with{GpuLayers=0,PagingSchema=1},null,
@@ -447,7 +490,7 @@ internal sealed partial class DesktopMeshService
             await WriteAsync(tls,ready,handshake);
             // This existing worker restores real native checkpoints and runs
             // the resulting token sequence. It does not contain poetic prompts.
-            await ServePoeticAsync(tls,lease,retain);
+            await ServePoeticAsync(tls,lease,retain,cognitive:true);
         }
         catch(Exception e) when(e is not OutOfMemoryException){Console.Error.WriteLine("Lotus worker stopped: "+e.GetType().Name);}
         finally{await FinishPoeticAsync(lease,watch);}
@@ -499,20 +542,20 @@ internal sealed partial class DesktopMeshService
             int[] tokens;
             IReadOnlyDictionary<int,int>? scores=null;
             PoeticBackend.Chat[] Messages(bool current)=>[new("user",context.Build(folded,current))];
-            try{tokens=await engine.TemplateAsync(Messages(true),ct);}
+            try{tokens=await engine.TemplateAsync(Messages(true),ct,cognitive:true);}
             catch(InvalidDataException){
                 // First prove required input fits. Never silently drop a
                 // participant instruction just to squeeze the context.
                 var order=context.FoldOrder();
                 if(order.Length==0)throw new CognitiveContextLimit();
                 folded.UnionWith(order);
-                try{await engine.TemplateAsync(Messages(true),ct);}
+                try{await engine.TemplateAsync(Messages(true),ct,cognitive:true);}
                 catch(InvalidDataException){throw new CognitiveContextLimit();}
                 scores=await engine.RankCognitiveContextAsync(turn,context.RankingCandidates(),ct);
                 order=context.FoldOrder(scores);folded.Clear();
                 int count=0;
                 while(true){
-                    try{tokens=await engine.TemplateAsync(Messages(true),ct);break;}
+                    try{tokens=await engine.TemplateAsync(Messages(true),ct,cognitive:true);break;}
                     catch(InvalidDataException) when(count<order.Length){
                         int next=Math.Min(order.Length,count+Math.Max(1,(order.Length-count)/4));
                         for(;count<next;count++)folded.Add(order[count]);
@@ -537,13 +580,16 @@ internal sealed partial class DesktopMeshService
                     tokens=await engine.RestoreAsync(checkpoint,ct);
                     Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Remote page transport is not needed for this turn.");
                 }
-                var result=await engine.CompleteAsync(tokens,PoeticBackend.WriteTokens,ct);
+                int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
+                Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
+                var result=await engine.CompleteAsync(tokens,generation,ct);
+                if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
                 return;
             }
 
-            int[] previous=await engine.TemplateAsync(Messages(false),ct);
+            int[] previous=await engine.TemplateAsync(Messages(false),ct,cognitive:true);
             // Export only an exact prefix of the revised model token sequence.
             // A chat template may rewrite the generation suffix on new turns.
             int shared=CommonPrefix(previous,tokens);
@@ -576,10 +622,10 @@ internal sealed partial class DesktopMeshService
             CheckPoetic(answer,"poetic.result.v1",lease.Run);RequireTurn();
             var metrics=answer["metrics"]?.Deserialize<PoeticMetrics>(WireOptions);
             string text=S(answer,"text");
-            if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(text)||text.Length>12000||
+            if(S(answer,"digest")!=second.Manifest.Digest||string.IsNullOrWhiteSpace(text)||text.Length>CognitiveLotusStore.MaxOutputCharacters||
                 metrics==null||metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||
                 metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
-                metrics.GeneratedTokens is <1 or >PoeticBackend.WriteTokens+4||
+                metrics.GeneratedTokens<1||metrics.GeneratedTokens>PoeticBackend.CognitiveGenerationBudget(tokens.Length)+4||
                 !double.IsFinite(metrics.PromptMs)||metrics.PromptMs<0||!double.IsFinite(metrics.GenerationMs)||metrics.GenerationMs<0)
                 throw new InvalidDataException("Invalid Lotus worker result.");
             var finalStats=secondPages?.Verify(answer);
