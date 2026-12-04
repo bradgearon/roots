@@ -57,3 +57,55 @@ The baseline tokenizer handles ASCII letters/digits, not Unicode or multilingual
 ## Integration direction
 
 Keep this reusable library independent of Roots services. A later native host adapter can accept authorized Axon requests containing an expression graph, a versioned allowlisted operation recipe and bounded resource references. Lily can provide associations and lexicons; Astro can budget execution; Honey can supply preferences; Lotus can retain candidates and trace. Serialize the recipe and resources rather than attempting to serialize C++ callbacks. Do not execute untrusted callbacks or transmit private experience data without authorization. This change does not yet add mesh routing, learned models, resource packs, a C ABI, P/Invoke or JNI bindings.
+
+## Semantic recipes and linguistic resources (v1)
+
+The new `<roots/linguistics.hpp>` and `<roots/recipe.hpp>` layers add a typed agent–predicate–patient event frame, a versioned lexical relationship graph, explicit inflection tables, associative and figurative transformations, bounded beam search, and serializable composition trees. The original general-purpose callback API remains available for arbitrary C++ operations.
+
+### Execute a recipe
+
+```cpp
+#include <roots/recipe.hpp>
+using namespace roots::expression;
+Resources resources{sample_lexicon(), {}};
+EventFrame frame{"cloud","hide","sun"};
+Recipe recipe{"seq",{"4"},{
+    {"associate",{"action","metaphor","8"},{}},
+    {"realize",{},{}},
+    {"assess",{"imagery=4","anchors=1"},{}},
+    {"best",{"2"},{}}
+}};
+auto serialized = write_recipe(recipe);
+auto result = execute_recipe(resources, parse_recipe(serialized), frame);
+```
+
+`sample_lexicon()` contains a deliberately tiny demonstration resource, not a pretrained language model. The example produces candidates such as "The cloud swallows the sun." A figurative substitution marks the candidate as figurative, retains source roles, and leaves a transformation trace. A synonym edge is a lexical relationship, not proof that two sentences are semantically equivalent.
+
+The `RXR1` recipe format is a canonical LF-delimited prefix tree, with tab-separated fields. `seq N` and `branch N` have N child nodes; `join separator` has two children; `beam width N` has N child stages. A beam stage must produce assessed candidates. It expands each parent individually, sorts by score, eliminates duplicate semantic/text states and retains a bounded beam. Stable ordering breaks ties. A beam is a heuristic search, not a guarantee of globally optimal writing.
+
+Leaves: `identity`, `associate role relation limit`, `blend relation limit`, `invert`, `det role article`, `realize`, `literal_only`, `unique`, `assess metric=weight ...`, `best N`. The allowlisted metric IDs are `anchors`, `imagery`, `emotion:TARGET` (-1000..1000), `length:N`, `variety`, `adjacent`, `rhyme:WORD`, `alliteration`, `meter:0101...`. Rhyme, alliteration, meter require a pronunciation resource. Scores are integer permille. Frame metrics aggregate over joined leaf fragments; transform frames before joining. See `examples/poetry.rxr` and `examples/frame.rxf`.
+
+Resource packs are operator-provisioned, tab-separated `RXL1 VERSION` files. A lexeme row provides ID, lemma, POS (n/v/a/r), plural, third-person, past, domain, emotion (-1000..1000), imagery (0..1000); a link row provides from-ID, relation, to-ID. All linked IDs must exist. See `examples/lexicon.tsv`. Inflections and optional articles are explicitly supplied; this realizer supports simple English transitive declaratives in present or past tense, including subject number and irregular past forms. It does not parse arbitrary text or solve general grammar.
+
+`import_wordnet_synsets` reads Princeton WordNet data files and preserves sense IDs and within-synset synonym links. It does not import the full WordNet pointer graph, resolve word senses, or infer inflections. `set_inflections` attaches explicit forms. `read_cmudict` parses pronunciation, rhyme tail and binary stress from CMUdict text. These are importers, not bundled datasets. Users must provision appropriately licensed resources. The sample pack includes illustrative hand-authored emotion and imagery features, not trained scores.
+
+`PreferenceProfile::prefer` adjusts metric weights using an explicit preferred/rejected candidate pair with matching assessment features. It is an initial deterministic Honey learning primitive, not a trained literary critic. Persist the returned weights as an assessment recipe using `write_recipe(profile.assessment())`. There is not yet automatic feedback collection or a persistent Honey service.
+
+### Native and Axon execution
+
+CMake now builds a shared C ABI library, `roots_expression_runtime`, in addition to the header-only interface. `rx_run_v1` accepts counted UTF-8 recipe, frame and expected resource version, returns a bounded JSON result with text, slots, feature scores and traces, and must be freed with `rx_free_v1`. See `include/roots/expression_runtime.h`. The native ABI caps the input recipe at 32 KiB, the candidate batch at 32, the realized text at 2048 bytes, the abstract work budget at 20,000 units, and the output at about 64 KiB. Local operator resources may be provisioned before process startup via `ROOTS_EXPRESSION_LEXICON` and `ROOTS_EXPRESSION_CMUDICT`. The operator must version both together; the version is a declared ID, not a cryptographic hash. No network request can choose a local path.
+
+On Windows build with:
+```cmd
+cmake -S native/expression -B build/expression
+cmake --build build/expression --config Release
+ctest --test-dir build/expression -C Release --output-on-failure
+dotnet build src/Wds.Roots.Host -c Release
+copy /Y build\expression\Release\roots_expression_runtime.dll src\Wds.Roots.Host\bin\Release\net9.0\
+```
+
+On Linux place the built `libroots_expression_runtime.so` beside the host assembly. Restart the host after installing or changing its locally provisioned resources. Native and managed build checks are configured in `.github/workflows/roots-expression.yml`.
+
+The existing local host cognitive route group gains `POST /lotus/cognitive/expression` (relative to the existing route prefix) with JSON `recipe`, `frame`, `resourceVersion`, optional `target`. Example values: `frame = "RXF1\\tcloud\\thide\\tsun\\tpresent\\tsingular\\tsingular"` (actual tab characters after JSON decoding); `recipe` is the contents of poetry.rxr; `resourceVersion = "roots-demo-en/1"`. Omit target for a local execution; supply a private bound peer identity for Axon routing. The expression capability uses the existing authenticated private Axon transport and a new `lotus.expression.compose.v1` operation. Inbound remote requests require an explicit compute grant, Astro CPU admission and a final recheck before replying. Remote callers cannot forward a request to another peer. The adapter does not add a new listener, public encounter route, Android UI, automatic provider discovery or a peer marketplace. Cancelled requests are checked before and after native execution; native work is bounded but not cooperatively interrupted mid-operation.
+
+These additions are a foundation for micro-cognition compositions rather than a claim of fully autonomous writing. Future integrations should add broad lexical/semantic resource packs, sense disambiguation and semantic graphs beyond transitive frames, cross-language grammar, version/content hashes, persistent Honey feedback, Android bindings and end-to-end peer tests.

@@ -4,7 +4,7 @@ namespace Wds.Roots.Api.Lotus;
 // A desire names an operation and a bound identity, never an IP address or
 // transport credential. The device service resolves the route and the
 // receiving capability handler owns fulfillment and authorization.
-public enum AxonCapability { Presence, Knowledge, Translation, Cognitive, NativeState, Transport }
+public enum AxonCapability { Presence, Knowledge, Translation, Cognitive, NativeState, Transport, Expression }
 public sealed record AxonDesire(Guid Id,AxonCapability Capability,string Operation,string Target,DateTimeOffset Deadline)
 {
     public static AxonDesire To(AxonCapability capability,string operation,string target,DateTimeOffset deadline)=>

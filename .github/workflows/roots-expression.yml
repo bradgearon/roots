@@ -1,0 +1,25 @@
+name: Roots Expression
+on:
+  push:
+    branches: ['feature/expression-composition']
+    paths: ['native/expression/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**']
+  pull_request:
+    paths: ['native/expression/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/expression -B build/expression -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/expression --config Release --parallel
+      - run: ctest --test-dir build/expression -C Release --output-on-failure
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet build src/Wds.Roots.Host -c Release
