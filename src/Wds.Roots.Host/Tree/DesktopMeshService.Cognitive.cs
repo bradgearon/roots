@@ -146,6 +146,7 @@ internal sealed partial class DesktopMeshService
             if(mapping.Backend==IntelligenceModelMapping.Resident){
                 if(worker!=null)return new(null,"lotus_native_worker_requires_kv");
                 if(!(paired||owner==_identity.Pin)||residentCognitive==null)return new(null,"lotus_resident_unavailable");
+                if(!BrainResidency.Ready)return new(null,"lotus_resident_asleep","Astro is managing the resident model; waiting for available GPU resources.");
                 var observed=Volatile.Read(ref residentObservation);
                 if(observed==null||observed.Waiting)
                     return new(null,"lotus_resident_waiting","Checking the already-running Six Stars intelligence service; no duplicate model is being launched.");
@@ -412,7 +413,16 @@ internal sealed partial class DesktopMeshService
                 {
                     // Capture the plan again for the actual selected turn;
                     // another task may have changed resource availability.
-                    turn=CognitiveStore.StartNext(info=>PlanCognitive(info.Owner,info.Worker).CanRun);
+                    turn=CognitiveStore.StartNext(info=>{
+                        // Only actual pending, authorized resident turns may
+                        // request a warm model, not status/catalog polling.
+                        try{
+                            if(info.Worker==null&&MayUseResident(info.Owner)&&
+                                ResolveIntelligenceNeed(IntelligenceNeeds.Cognitive)?.Backend==IntelligenceModelMapping.Resident)
+                                BrainResidency.HintPending();
+                        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException){}
+                        return PlanCognitive(info.Owner,info.Worker).CanRun;
+                    });
                     if(turn!=null)execution=PlanCognitive(turn.Info.Owner,turn.Info.Worker);
                     if(turn==null&&!CognitiveStore.HasPending()){cognitiveQueue=null;return;}
                 }

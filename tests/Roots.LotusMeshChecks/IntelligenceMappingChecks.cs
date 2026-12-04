@@ -23,6 +23,12 @@ internal static class IntelligenceMappingChecks
                 "Cognitive tasks default to the native KV engine.");
             Check(defaults.Resolve(IntelligenceNeeds.NativeState)==defaults.Resolve(IntelligenceNeeds.Cognitive),
                 "Default native-state worker uses the same configured model.");
+            Check(defaults.Resolve(IntelligenceNeeds.Chat)?.Backend==IntelligenceModelMapping.Resident,
+                "Application chat defaults to the resident provider, not native checkpoint state.");
+            Check(defaults.Resolve(IntelligenceNeeds.Transcription)?.Backend==IntelligenceModelMapping.ResidentWhisper&&
+                defaults.Resolve(IntelligenceNeeds.Speech)?.Backend==IntelligenceModelMapping.ResidentTts&&
+                defaults.Resolve(IntelligenceNeeds.VoiceClone)?.Backend==IntelligenceModelMapping.ResidentTts,
+                "Speech capabilities map to the independent resident engines.");
             Check(defaults.Resolve("unmapped.need")==null,"No arbitrary provider for unmapped needs.");
             var engine=Path.Combine(root,OperatingSystem.IsWindows()?"llama-server.exe":"llama-server");
             File.WriteAllText(engine,"fixture, must not execute");

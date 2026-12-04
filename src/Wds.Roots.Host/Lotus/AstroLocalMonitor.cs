@@ -54,6 +54,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
     public AstroProfile Profile => profile;
     public AstroHardware? Hardware => Volatile.Read(ref hardware);
     public bool HistoryEnabled => historyPath != null;
+    internal event Action? HardwareChanged;
     async Task RunAsync()
     {
         try
@@ -73,6 +74,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
                     Save();
                 }
                 catch (Exception) when (!stop.IsCancellationRequested) { Volatile.Write(ref hardware,null); }
+                HardwareChanged?.Invoke();
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) {}

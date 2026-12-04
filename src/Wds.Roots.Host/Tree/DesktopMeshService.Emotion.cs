@@ -83,6 +83,8 @@ internal sealed partial class DesktopMeshService
     async Task ExecuteEmotionAsync(EmotionJob job,string post,CancellationTokenSource stop)
     {
         var ct=stop.Token;string status="failed";string? vector=null;
+        AstroBrainResidency.Lease? brainLease=null;
+        CancellationTokenSource? brainStop=null;
         ResidentCognitiveBackend? backend=null;
         ResidentCognitiveBackend.Provider? provider=null;
         AstroComputeRuntime? runtime=null;
@@ -96,6 +98,13 @@ internal sealed partial class DesktopMeshService
             catch(OperationCanceledException) when(ct.IsCancellationRequested){}
         }
         try{
+            if(!EmotionAllowed(job.Actor,job.Encounter,job.Permit))throw new IOException("Emotion grant withdrawn.");
+            // A bound and compute-authorized feed rating is a real demand,
+            // but may not override game/VRAM pressure. Retain the brain
+            // until this job ends, including its bounded queue wait.
+            brainLease=await BrainResidency.AcquireAsync(true,ct);
+            brainStop=CancellationTokenSource.CreateLinkedTokenSource(ct,brainLease?.Token??CancellationToken.None);
+            ct=brainStop.Token;
             // Queue instead of rejecting the other visible posts. Keep a
             // normal cognitive/native turn exclusive. Existing Astro policy
             // and the actual resident slot count bound parallel completions.
@@ -145,6 +154,8 @@ internal sealed partial class DesktopMeshService
                         }
                     }
                 }
+                brainStop?.Dispose();
+                brainLease?.Dispose();
                 stop.Dispose();KickCognitive();
             }
         }
