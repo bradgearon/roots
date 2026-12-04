@@ -194,13 +194,15 @@ internal sealed class PoeticBackend : IAsyncDisposable
                 throw new InvalidOperationException("Unexpected private Poetic model server.");
             using var props=await http.GetAsync("props",probe.Token);props.EnsureSuccessStatusCode();
             using var settings=JsonDocument.Parse(await props.Content.ReadAsStringAsync(probe.Token));
+            if(settings.RootElement.GetProperty("default_generation_settings").GetProperty("n_ctx").GetInt32()!=Context)
+                throw new InvalidOperationException("Native paging requires the verified 4096-token slot layout.");
             return settings.RootElement.GetProperty("total_slots").GetInt32()==1;
         }catch(HttpRequestException){return false;}
         catch(OperationCanceledException) when(!ct.IsCancellationRequested){return false;}
     }
-    async Task<JsonElement> Post(string path,object request,CancellationToken ct)
+    async Task<JsonElement> Post(string path,object request,CancellationToken ct,bool extended=false)
     {
-        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromSeconds(120));
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(extended?TimeSpan.FromMinutes(10):TimeSpan.FromSeconds(120));
         if(process.HasExited)throw new IOException("Owned Poetic inference process exited.");
         using var response=await http.PostAsJsonAsync(path,request,deadline.Token);
         if(!response.IsSuccessStatusCode)throw new IOException("Native Poetic inference/slot request rejected: "+(int)response.StatusCode);
@@ -223,7 +225,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         if(tokens.Length is <1 or >CognitivePromptLimit||tokens.Any(x=>x<0)||predict<0||predict>CognitiveGenerationBudget(tokens.Length))
             throw new ArgumentException("Poetic prompt or generation bounds.");
         var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
-            stream=false,temperature,seed=731,return_tokens=false},ct);
+            stream=false,temperature,seed=731,return_tokens=false},ct,extended:predict>WriteTokens);
         if(r.GetProperty("id_slot").GetInt32()!=0||r.GetProperty("truncated").GetBoolean()||
             r.GetProperty("tokens_evaluated").GetInt32()!=tokens.Length)
             throw new InvalidDataException("Native completion did not use the exact bounded prompt.");
