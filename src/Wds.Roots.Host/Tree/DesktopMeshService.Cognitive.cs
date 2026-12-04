@@ -329,6 +329,7 @@ internal sealed partial class DesktopMeshService
             if(N(request,"version")!=1)return Error("unsupported_version");
             string op=S(request,"op");
             try{
+                if(op==EmotionOp)return HandleEmotion(member,request,encounter);
                 object result;
                 if(op==CognitiveCatalogOp){
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
