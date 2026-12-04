@@ -29,7 +29,7 @@ public final class CognitiveLotusActivity extends Activity {
     private final Handler main=new Handler(Looper.getMainLooper());
     private final ExecutorService io=Executors.newSingleThreadExecutor();
     private CognitiveLotusClient client;
-    private TextView status,heading,transcript,addressLabel;
+    private TextView status,heading,transcript,addressLabel,leaderPresence;
     private EditText composer;
     private ScrollView scroll;
     private boolean active,closed,busy,polling;
@@ -41,6 +41,16 @@ public final class CognitiveLotusActivity extends Activity {
     private record AddOptions(JSONObject view,JSONObject catalog,List<Host> hosts){}
     private int cursor;
     private final Runnable tick=this::poll;
+    private final Runnable presenceTick=new Runnable(){public void run(){
+        if(!active||closed)return;
+        AxonDeviceService.refreshPresence(CognitiveLotusActivity.this);
+        updateLeaderPresence();main.postDelayed(this,2000);
+    }};
+    private void updateLeaderPresence(){
+        if(address.isEmpty()){leaderPresence.setText("Mesh · select a Lotus leader");return;}
+        String pin=CognitiveLotusClient.primary(address);
+        leaderPresence.setText("Mesh · "+pin.substring(0,12)+" · "+AxonPresence.label(pin,EncounterBindings.get(this).blocked(pin)));
+    }
     private record Host(String pin,String label){}
     private record Worker(String pin,String label){@Override public String toString(){return label;}}
     private record Entry(String address,String label){}
@@ -60,6 +70,7 @@ public final class CognitiveLotusActivity extends Activity {
         action(row,"New Lotus",this::createDialog);action(row,"Browse",this::browse);action(row,"Join / open",this::openDialog);
         body.addView(row);
         status=RootsUi.text(this,"Choose a bound primary device.",13,RootsUi.MUTED,false);body.addView(status);
+        leaderPresence=RootsUi.text(this,"Mesh · select a Lotus leader",13,RootsUi.ACCENT,true);body.addView(leaderPresence);
         heading=RootsUi.text(this,"No Lotus selected",16,RootsUi.TEXT,true);heading.setTextIsSelectable(true);body.addView(heading);
         LinearLayout addressRow=new LinearLayout(this);addressRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         addressLabel=RootsUi.text(this,"Lotus address",12,RootsUi.MUTED,false);addressLabel.setTextIsSelectable(true);
@@ -93,9 +104,9 @@ public final class CognitiveLotusActivity extends Activity {
         state.putString("createObjective",createObjective);state.putString("createWorker",createWorker);state.putStringArrayList("createParticipants",createParticipants);
         state.putString("joinAddress",joinAddress);state.putString("joinId",joinId);state.putStringArrayList("joinNodes",joinNodes);
     }
-    @Override protected void onResume(){super.onResume();active=true;AxonDeviceService.refreshPresence(this);schedule(0);}
-    @Override protected void onPause(){active=false;main.removeCallbacks(tick);super.onPause();}
-    @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);io.shutdownNow();super.onDestroy();}
+    @Override protected void onResume(){super.onResume();active=true;main.removeCallbacks(presenceTick);presenceTick.run();schedule(0);}
+    @Override protected void onPause(){active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);super.onPause();}
+    @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);io.shutdownNow();super.onDestroy();}
     private int dp(int n){return RootsUi.dp(this,n);}
     private void action(LinearLayout row,String label,Runnable run){
         TextView v=RootsUi.action(this,label,run);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
@@ -324,7 +335,7 @@ public final class CognitiveLotusActivity extends Activity {
     }
     private void select(String value){
         String primary=CognitiveLotusClient.primary(value);address=value;cursor=0;joinAddress="";joinId="";joinNodes.clear();
-        addressLabel.setText(value);heading.setText("Connecting to "+primary.substring(0,12)+"…");
+        addressLabel.setText(value);heading.setText("Connecting to "+primary.substring(0,12)+"…");updateLeaderPresence();
         transcript.setText("");composer.setText("");if(pendingAddress.equals(value))composer.setText(pendingText);
         getPreferences(MODE_PRIVATE).edit().putString("lastAddress",address).apply();schedule(0);
     }
