@@ -277,12 +277,19 @@ public sealed class CognitiveLotusStore
     }
     public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pageStats=null)
     {
-        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted" or "Deferred")||text==null||text.Length>(kind=="Output"?MaxOutputCharacters:12000))
+        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted" or "Deferred" or "Cache")||text==null||text.Length>(kind=="Output"?MaxOutputCharacters:12000))
             throw new ArgumentException("Invalid execution event.");
         lock(gate)
         {
             var doc=Get(turn.Info.Address,primary);var id=turn.Instruction.RequestId;
             if(doc.Events.Any(e=>e.RequestId==id&&Terminal(e))&&kind is "Failed" or "Interrupted")return; // Accepted output is final.
+            if(kind=="Cache"){
+                if(actor!=primary||!doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Output")||
+                    doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Cache"))
+                    throw new InvalidOperationException("Checkpoint publication requires one accepted output.");
+                Save(CognitiveLotusAddress.Parse(doc.Info.Address).Id,With(doc,id,kind,doc.Info.Primary,text,metrics,transfer,pageStats));
+                return;
+            }
             if(!Active(doc,id)||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
                 throw new InvalidOperationException("Stale Lotus execution.");
             if(actor!=primary&&actor!=doc.Info.Worker)throw new ArgumentException("Unknown worker.");

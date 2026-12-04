@@ -581,29 +581,95 @@ internal sealed partial class DesktopMeshService
             RequireTurn();
             if(turn.Info.Worker==null)
             {
+                var kvStore=new CognitiveKvStore(Path.Combine(_directory,"Lotuses","NativeKv"));
+                // Keep the local model-specific layout separate from the
+                // retained paged checkpoint store. Exact/windowed native
+                // caches must never be interpreted as sparse page state.
+                string? checkpointProfile=localPaged?lease.Provider.LocalCheckpointProfile():null;
+                PoeticIndex? retainedCore=null;
+                PoeticValueManifest? retainedPages=null;
                 diagnostic.Stage="Native KV prefill";
-                var prefill=await engine.CompleteAsync(tokens,0,ct);
-                Stage("Native KV prefilled; any sampled next token was discarded.",prefill.Metrics);
-                if(localPaged){
-                    // One-device experiment: export and restore the actual
-                    // native page representation. Pages remain private and
-                    // local; no synthetic network transfer is reported.
-                    diagnostic.Stage="Native KV export";
-                    var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
-                    var inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
+                if(localPaged&&checkpointProfile!=null){
+                    // Tokenize a synthetic suffix to locate a stable prefix.
+                    // The probe itself is never evaluated by the model.
+                    int stable=0;
+                    try{
+                        var probe=await engine.TemplateAsync([new("user",context.Build(folded,true,continuationProbe:true))],ct,cognitive:true);
+                        stable=CommonPrefix(tokens,probe);
+                    }catch(InvalidDataException){}
+                    bool canRetain=stable>=PoeticValuePages.PageTokens;
+                    var target=canRetain?tokens[..stable]:tokens;
+                    var staged=await kvStore.TryStageAsync(turn,checkpointProfile,lease.Run,target,engine.FileFor(1),ct);
+                    PoeticValueManifest? importedPages=null;
+                    if(staged.Index is {} imported){
+                        diagnostic.Stage="Retained native KV restore";
+                        try{
+                            // Index only the verified page files before native
+                            // restore adds process-local GPU metadata.
+                            importedPages=await PoeticValuePages.IndexAsync(imported,ct);
+                            await engine.RestoreAsync(imported,ct);
+                            RequireTurn();
+                        }catch(Exception e) when(!ct.IsCancellationRequested&&(e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException)){
+                            kvStore.Discard(turn.Info.Address);
+                            throw new CognitiveCapacityChanged("Retained native checkpoint rejected; restarting the same instruction with a fresh prefill.");
+                        }
+                        Stage($"Retained KV restored from the prior completed turn: {staged.Tokens:N0} exact-prefix tokens, {staged.Bytes:N0} verified bytes.");
+                    }else Stage("KV cache miss: "+staged.Reason);
+                    if(staged.Index==null||staged.Tokens<target.Length){
+                        diagnostic.Stage="Native KV prefix extension";
+                        var prefill=await engine.CompleteAsync(target,0,ct);
+                        Stage($"Native prefix prefilled: backend reports {prefill.Metrics.CachedTokens:N0} cached tokens and {prefill.Metrics.PromptTokens:N0} evaluated tokens; any sampled next token was discarded.",prefill.Metrics);
+                        if(canRetain||staged.Index==null){
+                            diagnostic.Stage="Native KV export";
+                            int revision=staged.Index==null?1:2;
+                            PoeticIndex checkpoint;
+                            PoeticValueManifest inventory;
+                            try{
+                                checkpoint=await engine.SaveAsync(lease.Run,revision,target,staged.Index?.Manifest.Digest??PoeticCache.EmptyDigest,ct);
+                                inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
+                            }catch(Exception e) when(staged.Index!=null&&!ct.IsCancellationRequested&&(e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException)){
+                                kvStore.Discard(turn.Info.Address);
+                                throw new CognitiveCapacityChanged("Extended checkpoint export rejected; retrying this instruction with a fresh prefill.");
+                            }
+                            if(staged.Index==null){
+                                diagnostic.Stage="Native KV restore";
+                                await engine.RestoreAsync(checkpoint,ct);
+                                Stage($"Experimental local KV restored: {inventory.Pages.Length:N0} pages, {inventory.Bytes:N0} page bytes.");
+                            }
+                            // Never restore state-2 in this same process: the
+                            // imported CUDA registry remains bound to state-1.
+                            // Verify actual imported bytes instead of scanning
+                            // the engine DLL for the new exporter marker.
+                            if(canRetain){
+                                if(importedPages==null||PoeticBackend.PreservesImportedPages(importedPages,inventory)){
+                                    retainedCore=checkpoint;retainedPages=inventory;
+                                }else Stage("Extended KV export did not preserve imported pages. Keeping the previous checkpoint; rebuild with build-poetic-quest.cmd.");
+                            }
+                        }
+                    }
                     RequireTurn();
-                    diagnostic.Stage="Native KV restore";
-                    tokens=await engine.RestoreAsync(checkpoint,ct);
-                    Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Remote page transport is not needed for this turn.");
-                }
-                else if(cache.RequiresExactLocalRestore){
-                    diagnostic.Stage="Exact native KV export";
-                    var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
-                    RequireTurn();
-                    diagnostic.Stage="Exact native KV restore";
-                    await engine.ClearSlotAsync(ct);
-                    tokens=await engine.RestoreAsync(checkpoint,ct);
-                    Stage($"Exact native slot restored: {checkpoint.Manifest.Bytes:N0} bytes. Native global/windowed cache; no sparse pages or network transfer.");
+                }else{
+                    var prefill=await engine.CompleteAsync(tokens,0,ct);
+                    Stage("Native KV prefilled; any sampled next token was discarded.",prefill.Metrics);
+                    if(localPaged){
+                        diagnostic.Stage="Native KV export";
+                        var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
+                        var inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
+                        RequireTurn();
+                        diagnostic.Stage="Native KV restore";
+                        tokens=await engine.RestoreAsync(checkpoint,ct);
+                        Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Local checkpoint identity unavailable; cross-turn retention skipped.");
+                    }else if(cache.RequiresExactLocalRestore){
+                        // Preserve HEAD's exact restore for Gemma/global and
+                        // sliding-window state. It has no sparse page inventory.
+                        diagnostic.Stage="Exact native KV export";
+                        var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
+                        RequireTurn();
+                        diagnostic.Stage="Exact native KV restore";
+                        await engine.ClearSlotAsync(ct);
+                        tokens=await engine.RestoreAsync(checkpoint,ct);
+                        Stage($"Exact native slot restored: {checkpoint.Manifest.Bytes:N0} bytes. Native global/windowed cache; no sparse pages or network transfer.");
+                    }
                 }
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
                 Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
@@ -612,6 +678,19 @@ internal sealed partial class DesktopMeshService
                 if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
+                // The answer is durable. Retention is optional and must not
+                // mark a successful answer failed. Recheck the file generation
+                // fence before publishing an extended checkpoint.
+                if(retainedCore!=null&&retainedPages!=null&&checkpointProfile!=null){
+                    try{
+                        if(lease.Provider.LocalCheckpointProfile()!=checkpointProfile)
+                            throw new InvalidDataException("Local model/engine files changed during this turn.");
+                        var saved=await kvStore.PublishAsync(turn,checkpointProfile,retainedCore,retainedPages,ct);
+                        CognitiveStore.Record(turn,"Cache",_identity.Pin,$"Retained native KV for the next instruction: {saved.Tokens:N0} prefix tokens, {saved.Pages:N0} pages, {saved.Bytes:N0} bytes.");
+                    }catch(Exception e) when(e is not OutOfMemoryException){
+                        Console.Error.WriteLine("Optional Lotus KV retention: "+e.GetType().Name);
+                    }
+                }
                 return;
             }
 

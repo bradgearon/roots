@@ -1,0 +1,65 @@
+using Wds.Roots.Api.Lotus;
+
+internal static class CognitiveKvChecks
+{
+    static void Check(bool condition,string reason){if(!condition)throw new Exception("Cognitive KV: "+reason);}
+    internal static async Task Run()
+    {
+        string root=Path.Combine(Path.GetTempPath(),"roots-cognitive-kv-"+Guid.NewGuid().ToString("N"));
+        string owner=new('a',64),profile=new('b',64);
+        try{
+            Directory.CreateDirectory(root);
+            var journal=new CognitiveLotusStore(Path.Combine(root,"journal"),owner);
+            var created=journal.Create(new(Guid.NewGuid(),"Five words","Choose five cool words."));
+            var first=journal.StartNext()!;
+            string address=created.Info.Address;
+            string slot=Path.Combine(root,"state-1.bin");
+            int[] tokens=Enumerable.Range(1,35).ToArray();
+            using(var w=new BinaryWriter(File.Create(slot))){
+                w.Write(0x67677371u);w.Write(4u);w.Write((uint)(tokens.Length+4));
+                w.Write(-1);w.Write(1u);w.Write((uint)tokens.Length);
+                foreach(int t in tokens)w.Write(t);
+                w.Write(0u);w.Write(new byte[256]);
+            }
+            var index=await PoeticCache.IndexAsync(slot,Guid.NewGuid(),1,tokens.Length,PoeticCache.EmptyDigest,default);
+            Directory.CreateDirectory(PoeticValuePages.DirectoryFor(slot));
+            for(int p=0;p<3;p++)
+                await File.WriteAllBytesAsync(Path.Combine(PoeticValuePages.DirectoryFor(slot),$"p-0-{p}.bin"),new byte[p==2?12:64]);
+            var pages=await PoeticValuePages.IndexAsync(index,default);
+            // Native runtime metadata must not travel into a later process.
+            File.WriteAllText(Path.Combine(PoeticValuePages.DirectoryFor(slot),"gpu-layer-0.meta"),"not portable");
+            string path=Path.Combine(root,"kv");var cache=new CognitiveKvStore(path);
+            journal.Record(first,"Output",owner,"Aster, ember, zephyr, aurora, onyx.");
+            await cache.PublishAsync(first,profile,index,pages,default);
+            journal.Record(first,"Cache",owner,"Retained numerical state.");
+            Check(journal.Open(new(address),owner).Summary.Status=="Ready","Cache event does not reopen finished work.");
+            journal.Instruct(new(address,Guid.NewGuid(),"Give five more."),owner);
+            var next=journal.StartNext()!;
+            Check(new CognitiveContext(next).Build().StartsWith(new CognitiveContext(first).Build(),StringComparison.Ordinal),
+                "Stable journal prefix survives a sequential instruction.");
+            string scratch=Path.Combine(root,"restore","state-1.bin");Directory.CreateDirectory(Path.GetDirectoryName(scratch)!);
+            int[] extended=[..tokens,100,101,102];
+            Check((await new CognitiveKvStore(path).TryStageAsync(next,new string('c',64),Guid.NewGuid(),extended,scratch,default)).Index==null,
+                "Different model profile misses.");
+            Check((await cache.TryStageAsync(next,profile,Guid.NewGuid(),[99,..extended],scratch,default)).Index==null,
+                "Changed tokens miss.");
+            Check((await cache.TryStageAsync(next with{History=[]},profile,Guid.NewGuid(),extended,scratch,default)).Index==null,
+                "Checkpoint without accepted history misses.");
+            Guid run=Guid.NewGuid();
+            var restored=await new CognitiveKvStore(path).TryStageAsync(next,profile,run,extended,scratch,default);
+            Check(restored.Index?.Manifest.Run==run&&restored.Index.Manifest.Parent==PoeticCache.EmptyDigest&&restored.Tokens==35,
+                "Durable numeric state restored into new run.");
+            Check(PoeticCache.ReadSlotTokens(scratch).SequenceEqual(tokens),"Exact original token prefix.");
+            Check(Directory.GetFiles(PoeticValuePages.DirectoryFor(scratch)).Length==3,"Runtime metadata excluded.");
+            File.Delete(scratch);Directory.Delete(PoeticValuePages.DirectoryFor(scratch),true);
+            string stored=Directory.GetFiles(path,"p-0-0.bin",SearchOption.AllDirectories).Single();
+            File.WriteAllBytes(stored,Enumerable.Repeat((byte)1,64).ToArray());
+            var corrupt=await cache.TryStageAsync(next,profile,Guid.NewGuid(),extended,scratch,default);
+            Check(corrupt.Index==null&&!File.Exists(scratch)&&!Directory.Exists(PoeticValuePages.DirectoryFor(scratch)),
+                "Tampered page rejected and partial scratch removed.");
+            cache.Discard(address);
+            Check(journal.Open(new(address),owner).Summary.Pending==1,"Cache discard preserves journal.");
+            Console.WriteLine("Cross-turn KV persistence, stable prefixes, isolation, restart and corruption checks passed.");
+        }finally{if(Directory.Exists(root))Directory.Delete(root,true);}
+    }
+}

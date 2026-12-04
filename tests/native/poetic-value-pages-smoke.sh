@@ -114,4 +114,42 @@ post 18350 completion "$generate" >"$tmp/local-result.json"
 grep -q 'roots-quest-v1 active pages=' "$tmp/local-paging.log"
 if $gpu_mode; then grep -q 'roots-kv-cuda-v1 uploads=' "$tmp/local-paging.log"; fi
 echo "Single-node native save, restore and selective inference passed (gpu=$gpu_mode)"
+# Cross-turn persistence: a fresh process imports the old prefix, extends
+# it, re-exports it, and a third process restores the new checkpoint.
+kill "$worker_pid"; wait "$worker_pid" || true; worker_pid=''
+mkdir -p "$tmp/retained/state-1.bin.pages"
+cp "$tmp/worker/state-1.bin" "$tmp/retained/state-1.bin"
+cp "$tmp/worker/state-1.bin.pages/"*.bin "$tmp/retained/state-1.bin.pages/"
+rm -rf "$tmp/worker";mkdir "$tmp/worker"
+cp "$tmp/retained/state-1.bin" "$tmp/worker/"
+cp -r "$tmp/retained/state-1.bin.pages" "$tmp/worker/"
+start worker 0 18350 "$tmp/worker" "$tmp/extend-paging.log" 1; worker_pid=$started
+wait_server 18350
+post 18350 'slots/0?action=restore' '{"filename":"state-1.bin"}' >"$tmp/extend-restore.json"
+extended=$(jq -c '. + .[1:21]' <<<"$tokens")
+extended_prefill=$(jq -n --argjson prompt "$extended" '{prompt:$prompt,id_slot:0,n_predict:0,cache_prompt:true,temperature:0,stream:false,seed:731}')
+post 18350 completion "$extended_prefill" >"$tmp/extend-prefill.json"
+[[ $(jq -r '.timings.cache_n' "$tmp/extend-prefill.json") -ge $(($(jq length <<<"$tokens")-1)) ]]
+post 18350 'slots/0?action=save' '{"filename":"state-2.bin"}' >"$tmp/extend-save.json"
+grep -q 'roots-kv-prefix-export-v1 materialized' "$tmp/extend-paging.log"
+# Every fully imported page must survive byte-for-byte. The final
+# page may grow or be recomputed when new tokens are appended.
+old_pages=$((($(jq length <<<"$tokens")-2)/16))
+for page in "$tmp/retained/state-1.bin.pages/"*.bin; do
+    name=$(basename "$page");n=$(basename "$name" .bin | cut -d- -f3)
+    if (( n < old_pages )); then cmp "$page" "$tmp/worker/state-2.bin.pages/$name"; fi
+done
+extended_generate=$(jq -n --argjson prompt "$extended" '{prompt:$prompt,id_slot:0,n_predict:4,cache_prompt:true,temperature:0,stream:false,seed:731,return_tokens:true}')
+post 18350 completion "$extended_generate" >"$tmp/extended-result.json"
+kill "$worker_pid"; wait "$worker_pid" || true; worker_pid=''
+mkdir -p "$tmp/restarted/state-1.bin.pages"
+cp "$tmp/worker/state-2.bin" "$tmp/restarted/state-1.bin"
+cp "$tmp/worker/state-2.bin.pages/"*.bin "$tmp/restarted/state-1.bin.pages/"
+start worker 0 18350 "$tmp/restarted" "$tmp/restarted-paging.log" 1; worker_pid=$started
+wait_server 18350
+post 18350 'slots/0?action=restore' '{"filename":"state-1.bin"}' >"$tmp/restarted-restore.json"
+post 18350 completion "$extended_generate" >"$tmp/restarted-result.json"
+[[ $(jq -r '.timings.cache_n' "$tmp/restarted-result.json") -ge $(($(jq length <<<"$extended")-1)) ]]
+diff <(jq -c '.content' "$tmp/extended-result.json") <(jq -c '.content' "$tmp/restarted-result.json")
+echo "Cross-turn native prefix restored, extended, re-exported, and restored again (gpu=$gpu_mode)."
 failed=0

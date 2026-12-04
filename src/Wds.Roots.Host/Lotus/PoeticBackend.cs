@@ -34,6 +34,36 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         return Task.FromResult(new PoeticPrepared(s,IntelligenceStateProfile.Create(s,cache),
             new FileInfo(s.ModelPath).Length,cache));
     }
+
+    // Local persisted checkpoints need a generation fence even though the
+    // configured sharing profile does not require hashing model binaries.
+    // Read only file metadata after startup, not executable/weight contents.
+    // This is a local cache identity, NOT a distributed compatibility proof.
+    internal string? LocalCheckpointProfile()
+    {
+        try{
+            string engine=Path.GetFullPath(Settings.EnginePath);
+            string model=Path.GetFullPath(Settings.ModelPath);
+            string directory=Path.GetDirectoryName(engine)!;
+            var identity=new StringBuilder("roots.cognitive.local-prefix.v2\n").Append(Profile).Append('\n');
+            void Add(string path,bool required)
+            {
+                var file=new FileInfo(path);
+                identity.Append(file.FullName).Append('\n');
+                if(!file.Exists){
+                    if(required)throw new FileNotFoundException("Local checkpoint asset changed.",path);
+                    identity.Append("missing\n");return;
+                }
+                identity.Append(FormattableString.Invariant($"{file.Length}|{file.LastWriteTimeUtc.Ticks}|{file.CreationTimeUtc.Ticks}\n"));
+            }
+            Add(engine,true);Add(model,true);
+            // Fixed dependency names only; do not scan DLL contents or the
+            // engine directory. Ordinary rebuilds change these file stamps.
+            foreach(string name in new[]{"llama.dll","llama-server-impl.dll","llama-common.dll","ggml.dll","ggml-base.dll","ggml-cpu.dll","ggml-cuda.dll"})
+                Add(Path.Combine(directory,name),false);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()))).ToLowerInvariant();
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException){return null;}
+    }
 }
 
 internal sealed class PoeticBackend : IAsyncDisposable
@@ -72,6 +102,20 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly QuestLog quest;
     PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
     {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
+    // The lazy native registry imports all pages except the last page of
+    // each layer. Do not publish a re-export unless those immutable pages
+    // survived byte-for-byte. Older patched engines may serialize zeros
+    // instead of hydrating these rows; a successful save is not proof.
+    internal static bool PreservesImportedPages(PoeticValueManifest previous,PoeticValueManifest next)
+    {
+        var updated=next.Pages.ToDictionary(p=>(p.Layer,p.Page));
+        foreach(var layer in previous.Pages.GroupBy(p=>p.Layer)){
+            int final=layer.Max(p=>p.Page);
+            foreach(var p in layer.Where(p=>p.Page<final))
+                if(!updated.TryGetValue((p.Layer,p.Page),out var actual)||actual!=p)return false;
+        }
+        return true;
+    }
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
     internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false)
     {
