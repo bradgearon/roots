@@ -35,6 +35,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
     private OverlayPreferences preferences;
     private AccessibilityOverlayRenderer renderer;
     private OverlayTranslationCoordinator coordinator;
+    private XTweetExpressionOverlay tweetOriginals;
     private boolean destroyed;
     private TreeRuntime treeRuntime;
     private String readerStatus = "Service not scanned yet";
@@ -61,6 +62,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 main.removeCallbacks(scan);main.removeCallbacks(settledScan);main.removeCallbacks(settledScanRetry);
                 scanScheduled=false;scrollSinceLastScan=false;scrollTracker.reset();lastSceneScanUptime=-1L;
                 if(coordinator!=null)coordinator.clear();
+                if(tweetOriginals!=null)tweetOriginals.clear();
                 if(treeRuntime!=null)treeRuntime.noteCaptureReaderState("Screen off; capture waiting");
             }else{
                 unknownRootChecks=0;
@@ -95,7 +97,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         return !destroyed&&preferences!=null&&preferences.enabled()&&treeRuntime!=null&&treeRuntime.enabled();
     }
     private boolean needsSettledScan(){
-        return preferences!=null&&preferences.enabled()&&(preferences.autoPreview()||captureEnabled()||XAccessibilityInspector.armed());
+        return preferences!=null&&preferences.enabled()&&(preferences.autoPreview()||preferences.tweetOriginalsEnabled()||captureEnabled()||XAccessibilityInspector.armed());
     }
     private boolean screenAllowsCapture(){
         PowerManager power=getSystemService(PowerManager.class);
@@ -201,6 +203,10 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 ? "Accessibility service connected; ready for X"
                 : "Accessibility service connected; enable consent inside Roots",
                 0, 0, 0, 0, "");
+        if(tweetOriginals!=null)tweetOriginals.destroy();
+        tweetOriginals=new XTweetExpressionOverlay(this,preferences,
+            ()->!destroyed&&screenAllowsCapture()&&isXRoot(findXApplicationWindow()),
+            coordinator::expressionSource);
         treeRuntime=NativeTree.available()?TreeRuntime.get(this):null;
         coordinator.setTree(treeRuntime);
         if(treeRuntime!=null)treeRuntime.noteCaptureReaderState("Accessibility service connected");
@@ -220,6 +226,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             main.removeCallbacks(scan);main.removeCallbacks(settledScan);main.removeCallbacks(settledScanRetry);
             scanScheduled = false;
             coordinator.clear();
+            if(tweetOriginals!=null)tweetOriginals.clear();
             TranslationRuntime.stopCompute(this);
             TranslationRuntime.disconnect();
             OverlayDiagnostics.record(this,
@@ -233,6 +240,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // Window-list changes often have no package name. They can be the only
         // signal after an app switch, unlock or a temporarily missing X root.
         if(kind==AccessibilityEvent.TYPE_WINDOWS_CHANGED){
+            if(tweetOriginals!=null&&isNonXApplicationForeground())tweetOriginals.clear();
             if(recoveryEnabled()){unknownRootChecks=0;armCaptureRecovery();}
             return;
         }
@@ -261,6 +269,11 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             return;
         }
 
+        if(kind==AccessibilityEvent.TYPE_VIEW_LONG_CLICKED){
+            if(tweetOriginals!=null)try{tweetOriginals.longClick(event);}catch(RuntimeException ignored){}
+            return;
+        }
+
         // Sample only ordinary foreground X events; never inspect keyboard
         // or editable/password sources, or retain the event itself.
         if(XAccessibilityInspector.eventDue(captureEnabled(),kind)&&screenAllowsCapture()&&!event.isPassword()){
@@ -284,6 +297,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 coordinator.noteEmotionGeometryChanged();
         }
         if (kind == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            if(tweetOriginals!=null)tweetOriginals.clear();
             long now=SystemClock.uptimeMillis();
             long eventTime=event.getEventTime()>0?Math.min(now,event.getEventTime()):now;
             lastTimelineScrollAt=Math.max(lastTimelineScrollAt,eventTime);
@@ -350,6 +364,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         lastSceneScanUptime=-1L;
         scrollTracker.reset();
         coordinator.clear();
+        if(tweetOriginals!=null)tweetOriginals.clear();
         // Keep the paired compute socket alive across foreground apps.
         OverlayDiagnostics.record(this, "Outside X; overlays hidden",
                 0, 0, 0, 0, "");
@@ -390,6 +405,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         if (destroyed || coordinator == null) return;
         if (preferences == null || !preferences.enabled()) {
             coordinator.clear();
+            if(tweetOriginals!=null)tweetOriginals.clear();
             OverlayDiagnostics.record(this, "In-app consent OFF",
                     0, 0, 0, 0, "");
             return;
@@ -418,6 +434,12 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // Mode/target changes can clear the surface inside refresh. Attach
         // AFTER publishing that scene, before the next vsync paints it.
         publishAutoWindowTarget();
+        if(tweetOriginals!=null){
+            AccessibilityWindowInfo current=foregroundApplicationWindow();
+            if(readerStatus.startsWith("X active;")&&current!=null&&isXRoot(current.getRoot()))
+                tweetOriginals.reconcile(candidates,current.getId(),scrolling);
+            else tweetOriginals.clear();
+        }
         if(readerStatus.startsWith("X active;")){
             lastSceneScanUptime=SystemClock.uptimeMillis();
             geometryClock.snapshot(readStarted);
@@ -584,6 +606,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         main.removeCallbacks(scan);main.removeCallbacks(settledScan);main.removeCallbacks(settledScanRetry);
         scanScheduled = false;
         if (coordinator != null) coordinator.clear();
+        if(tweetOriginals!=null)tweetOriginals.clear();
         scrollTracker.reset();
         TranslationRuntime.stopCompute(this);
         TranslationRuntime.disconnect();
@@ -599,6 +622,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         treeRuntime=null;
         main.removeCallbacks(scan);main.removeCallbacks(settledScan);main.removeCallbacks(settledScanRetry);
         scanScheduled = false;
+        if(tweetOriginals!=null){tweetOriginals.destroy();tweetOriginals=null;}
         if (coordinator != null) coordinator.destroy();
         if (renderer != null) renderer.destroy();
         TranslationRuntime.stopCompute(this);

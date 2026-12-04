@@ -124,6 +124,15 @@ public final class OverlayTranslationCoordinator {
         this.freshView = freshView;
     }
 
+    // Explicit creative actions reuse a previously prepared English translation,
+    // but never submit an additional translation or remote intelligence request.
+    String expressionSource(TextCandidate candidate){
+        String prepared=cache.read(candidate.text,"en");
+        if(prepared!=null&&!prepared.isBlank())return prepared;
+        String hint=TranslationLanguages.detectedCode(candidate.languageHint);
+        return hint.isEmpty()||hint.equals("en")?candidate.text:null;
+    }
+
     public void refresh(List<TextCandidate> current) {
         refresh(current, false);
     }

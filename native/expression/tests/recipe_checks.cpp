@@ -99,5 +99,21 @@ int main(){
     check(execute_recipe(words_resource,page1,natural).result.candidates[0].text==alternative.result.candidates[0].text,"exploration replay");
     try{execute_recipe(words_resource,page0,{"unknown","carry","light"});throw std::runtime_error("unknown noun accepted");}
     catch(const UnknownFrameRole& e){check(e.status==4,"role-specific error");}
+    const std::string creative_wire="RXR1\nseq\t2\nroots\nbranch\t5\nseq\t4\ngrow\tsubject\timage\t6\t0\nexpress\tmetaphor\t0\nassess\troot_echo=3\tcreative_novelty=4\tlength:16=1\nbest\t1\nseq\t4\ngrow\tsubject\timage\t6\t1\nexpress\tpersonification\t0\nassess\troot_echo=3\tcreative_sound=4\tlength:14=1\nbest\t1\nseq\t5\ngrow\tsubject\tassociated\t3\t0\ngrow\tsubject\timage\t3\t1\nexpress\tcontrast\t0\nassess\troot_echo=3\tcreative_novelty=3\tbigrams=2\nbest\t1\nseq\t5\ngrow\tverb\tsynonym\t4\t0\ngrow\tsubject\timage\t3\t0\nexpress\taphorism\t0\nassess\troot_echo=4\tcreative_novelty=2\tlength:18=2\nbest\t1\nseq\t4\ngrow\tsubject\timage\t6\t1\nexpress\twit\t0\nassess\troot_echo=2\tcreative_novelty=2\tlength:15=4\nbest\t1\n";
+    const auto creative=parse_recipe(creative_wire);
+    const std::string source="The cloud hides the sun.";
+    auto originals=execute_text_recipe(r,creative,source,{{32,2048},20000});
+    check(originals.result.candidates.size()==5,"five separate original works");
+    std::set<std::string> styles,outputs;
+    for(const auto& c:originals.result.candidates){
+        styles.insert(field(c,"expression.style"));outputs.insert(c.text);
+        check(field(c,"root.subject")=="cloud"&&field(c,"root.verb")=="hide","actual lexical roots");
+        check(c.text!=source&&field(c,"figurative")=="true","original creative work");
+        check(c.score.has_value()&&c.metrics.at("root_echo")==1000,"root echo and ranking");
+    }
+    check(styles.size()==5&&outputs.size()==5,"distinct styles and text");
+    auto replay=execute_text_recipe(r,creative,source,{{32,2048},20000});
+    for(std::size_t i=0;i<5;++i)check(replay.result.candidates[i].text==originals.result.candidates[i].text,"creative deterministic replay");
+    check(execute_text_recipe(r,creative,"123 !!!").result.candidates.empty(),"no fabricated roots");
     std::cout<<"recipe checks passed\n";
 }

@@ -38,7 +38,8 @@ public final class ExpressionActivity extends Activity {
     private CheckBox past,pluralAgent,pluralPatient;
     private LinearLayout framePanel,results;
     private TextView modeButton,targetButton,runButton,status;
-    private boolean assessOnly,busy;
+    private boolean assessOnly,creativeMode,busy;
+    private int creativeVariation;
     private static final int IMPORT_PACK=701;
     private String localVersion=NativeExpression.DEMO_VERSION;
     private String target;
@@ -83,6 +84,13 @@ public final class ExpressionActivity extends Activity {
         runButton=RootsUi.action(this,"Run composition",this::run);body.addView(runButton);
         body.addView(RootsUi.action(this,"Explore variations",()->{
             if(busy)return;
+            if(creativeMode){
+                if(!recipe.getText().toString().equals(ExpressionRecipes.tweetOriginals(creativeVariation))){
+                    tell("Choose the original-works preset, or edit the variation arguments in your custom recipe.");return;
+                }
+                creativeVariation=(creativeVariation+1)%1000000;
+                recipe.setText(ExpressionRecipes.tweetOriginals(creativeVariation));run();return;
+            }
             if(assessOnly){tell("Variations are for composition mode.");return;}
             try{recipe.setText(ExpressionRecipes.nextVariation(recipe.getText().toString()));run();}
             catch(Exception e){tell(e.getMessage());}
@@ -106,21 +114,25 @@ public final class ExpressionActivity extends Activity {
     private void tell(String text){if(active())Toast.makeText(this,text,Toast.LENGTH_SHORT).show();}
     private void chooseMode(){
         if(busy)return;
-        new AlertDialog.Builder(this).setTitle("Expression mode").setItems(new String[]{"Compose from concepts","Assess existing writing"},(d,i)->{
-            assessOnly=i==1;modeButton.setText(assessOnly?"Mode: Assess writing":"Mode: Compose");
-            framePanel.setVisibility(assessOnly?View.GONE:View.VISIBLE);writing.setVisibility(assessOnly?View.VISIBLE:View.GONE);
-            recipe.setText(assessOnly?ExpressionRecipes.ASSESS:ExpressionRecipes.WORDNET);
-            runButton.setText(assessOnly?"Assess writing":"Run composition");
+        new AlertDialog.Builder(this).setTitle("Expression mode").setItems(new String[]{"Compose from concepts","Assess existing writing","Grow five original works from text"},(d,i)->{
+            assessOnly=i==1;creativeMode=i==2;creativeVariation=0;
+            boolean textMode=assessOnly||creativeMode;
+            modeButton.setText(creativeMode?"Mode: Original works":assessOnly?"Mode: Assess writing":"Mode: Compose");
+            framePanel.setVisibility(textMode?View.GONE:View.VISIBLE);writing.setVisibility(textMode?View.VISIBLE:View.GONE);
+            writing.setHint(creativeMode?"Source writing for subject and verb roots":"Writing to assess");
+            recipe.setText(creativeMode?ExpressionRecipes.tweetOriginals(0):assessOnly?ExpressionRecipes.ASSESS:ExpressionRecipes.WORDNET);
+            runButton.setText(creativeMode?"Grow original works":assessOnly?"Assess writing":"Run composition");
             results.removeAllViews();candidates.clear();resultRecipe=null;
         }).show();
     }
     private void choosePreset(){
         if(busy)return;
+        if(creativeMode){creativeVariation=0;recipe.setText(ExpressionRecipes.tweetOriginals(0));return;}
         if(assessOnly){recipe.setText(ExpressionRecipes.ASSESS);return;}
         new AlertDialog.Builder(this).setTitle("Composition").setItems(new String[]{"WordNet lexical exploration","Literal synonym realization","Original poetic beam recipe"},(d,i)->
             recipe.setText(i==0?ExpressionRecipes.WORDNET:i==1?ExpressionRecipes.LITERAL:ExpressionRecipes.POETRY)).show();
     }
-    private String storageKey(){return assessOnly?"assessment":"composition";}
+    private String storageKey(){return creativeMode?"original-works":assessOnly?"assessment":"composition";}
     private void saveRecipe(){
         if(busy)return;
         String value=recipe.getText().toString();
@@ -208,7 +220,7 @@ public final class ExpressionActivity extends Activity {
         if(busy)return;
         try{
             final String plan=recipe.getText().toString(),resource=version.getText().toString().trim(),selected=target;
-            final boolean mode=assessOnly;
+            final boolean mode=assessOnly||creativeMode;
             final String input=mode?ExpressionRecipes.text(writing.getText().toString()):
                 ExpressionRecipes.frame(agent.getText().toString().trim(),action.getText().toString().trim(),
                     patient.getText().toString().trim(),past.isChecked(),pluralAgent.isChecked(),pluralPatient.isChecked());
@@ -238,7 +250,10 @@ public final class ExpressionActivity extends Activity {
             JSONObject metrics=c.getJSONObject("metrics");StringBuilder detail=new StringBuilder();
             if(!c.isNull("score"))detail.append("Score ").append(c.getInt("score")).append("/1000\n");
             JSONObject slots=c.getJSONObject("slots");
-            if("true".equals(slots.optString("figurative")))detail.append("Figurative expression\n");
+            if(slots.has("expression.style")){
+                detail.append(XTweetOriginals.label(slots.optString("expression.style"))).append("\n");
+                detail.append("Roots: ").append(slots.optString("root.subject")).append(" · ").append(slots.optString("root.verb")).append("\n");
+            }else if("true".equals(slots.optString("figurative")))detail.append("Figurative expression\n");
             metrics.keys().forEachRemaining(k->detail.append(k).append(": ").append(metrics.optInt(k)).append("/1000\n"));
             card.addView(RootsUi.text(this,detail.toString().trim(),13,RootsUi.MUTED,false));
             card.addView(RootsUi.action(this,"Copy",()->{
@@ -255,7 +270,7 @@ public final class ExpressionActivity extends Activity {
         for(var it=m.keys();it.hasNext();){String key=it.next();out.put(key,m.getInt(key));}return out;
     }
     private void prefer(int liked){
-        if(busy||assessOnly!=resultMode||resultRecipe==null||!resultRecipe.equals(recipe.getText().toString())){
+        if(busy||(assessOnly||creativeMode)!=resultMode||resultRecipe==null||!resultRecipe.equals(recipe.getText().toString())){
             tell("Run the current recipe before giving feedback.");return;
         }
         List<Integer> others=new ArrayList<>();List<String> labels=new ArrayList<>();
