@@ -53,16 +53,18 @@ final class EncounterLanEndpoint implements Closeable {
     synchronized void refresh(){
         if(closed)return;
         var route=active.getAsBoolean()?EncounterLanUpgrade.wifi(app):null;
-        if(state!=null&&state.route().equals(route)&&!state.listener().isClosed()&&!state.discovery().isClosed())return;
+        if(state!=null&&state.route().equals(route)&&!state.listener().isClosed())return;
         stopRoute();
         if(route==null)return;
         ServerSocket tcp=null;DatagramSocket udp=null;
         try{
             tcp=EncounterTls.listener(app);tcp.setReuseAddress(true);tcp.bind(new InetSocketAddress(route.local(),PORT),4);
-            udp=new DatagramSocket(null);udp.setReuseAddress(true);udp.setBroadcast(true);
-            route.network().bindSocket(udp);udp.bind(new InetSocketAddress(PORT));
+            try{
+                udp=new DatagramSocket(null);udp.setReuseAddress(true);udp.setBroadcast(true);
+                route.network().bindSocket(udp);udp.bind(new InetSocketAddress(PORT));
+            }catch(Exception unavailable){closeQuiet(udp);udp=null;}
             RouteState next=new RouteState(route,tcp,udp);state=next;
-            workers.execute(()->accept(next));workers.execute(()->discover(next));
+            workers.execute(()->accept(next));if(udp!=null)workers.execute(()->discover(next));
         }catch(Exception failure){closeQuiet(tcp);closeQuiet(udp);state=null;}
     }
     byte[] hint(){
