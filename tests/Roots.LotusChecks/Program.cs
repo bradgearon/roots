@@ -104,6 +104,11 @@ CognitiveLotusChecks.Run();
     Check(!AstroCapabilityAccess.Evaluate(bound,AstroCapability.Cognitive,false,7).Allowed,"Unbound peers never admitted.");
     Check(!AstroCapabilityAccess.Evaluate(bound,AstroCapability.NativeWorker,true,null).Allowed,"Bound policy does not authorize native workers.");
     Check(!AstroCapabilityAccess.Evaluate(bound with{Enabled=false},AstroCapability.Cognitive,true,7).Allowed,"Astro disabled denies work.");
+    var off=new AstroSharePolicy();
+    Check(AstroCapabilityAccess.Evaluate(off,AstroCapability.Cognitive,true,null,paired:true).Permit==AstroCapabilityAccess.PairedCognitivePermit,"Existing pairing bypasses optional public sharing.");
+    Check(!AstroCapabilityAccess.Evaluate(off,AstroCapability.Translation,true,null,paired:true).Allowed,"Cognitive pairing does not enable the translation market.");
+    Check(!AstroCapabilityAccess.Evaluate(off,AstroCapability.Cognitive,true,null,revoked:true,paired:true).Allowed,"Explicit revocation overrides pairing.");
+    Check(!AstroCapabilityAccess.Evaluate(off,AstroCapability.Cognitive,false,null,paired:true).Allowed,"Pairing cannot bypass a blocked binding.");
     var policyBudget=new AstroRemoteBudget();policyBudget.SetPolicy(reciprocal);
     policyBudget.UpdatePolicy(p=>p with{AllowBoundCognitive=true});
     Check(policyBudget.Policy.ReciprocalOnly&&policyBudget.Policy.AllowBoundCognitive,"Scoped policy preserves translation settings.");
@@ -121,6 +126,11 @@ WorkRecordChecks.Run();
 var budget=new AstroRemoteBudget();
 var healthy=new AstroResourceObservation(now,8192,12,true,4096,10,AstroForeground.Clear);
 Check(budget.TryReserve(healthy,now)==null,"Remote work is off by default.");
+using(var pairedReservation=budget.TryReserve(healthy,now,paired:true)??throw new Exception("Existing paired work was denied.")){
+    Check(!budget.Policy.Enabled&&budget.Snapshot(healthy,now).Available==0,"Paired work never opens public sharing.");
+    Check(budget.MayContinue(healthy,now,paired:true),"Paired work retains its bounded lease.");
+    Check(!budget.MayContinue(healthy with{GpuFreeMiB=100},now,paired:true),"Paired work protects GPU memory floor.");
+}
 budget.SetPolicy(new AstroSharePolicy(Enabled:true));
 using(var one=budget.TryReserve(healthy,now)??throw new Exception("First resource reservation denied."))
 using(var two=budget.TryReserve(healthy,now)??throw new Exception("Second resource reservation denied."))
