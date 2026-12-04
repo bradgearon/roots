@@ -31,7 +31,7 @@ final class EncounterChannel {
         this.in=in;this.out=out;sendKey=new SecretKeySpec(send,"AES");receiveKey=new SecretKeySpec(receive,"AES");this.peerId=peerId;tlsTransport=false;channelBinding="";
     }
     private EncounterChannel(DataInputStream in,DataOutputStream out,String peerId,byte[] transcript){
-        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;channelBinding=hex(transcript);
+        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;channelBinding=TranslationRouteRecord.hex(transcript);
     }
     boolean overTls(){return tlsTransport;}
 
