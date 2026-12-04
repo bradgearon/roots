@@ -7,7 +7,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * socket or a claim that a device can currently run inference. */
 final class AxonPresence {
     private AxonPresence(){}
-    static final long FRESH_MS=90_000;
+    static final long FRESH_MS=60_000;
     enum State { EXCHANGING, REACHABLE, NOT_RECENTLY_SEEN, BLOCKED }
     private static final ConcurrentHashMap<String,Long> seen=new ConcurrentHashMap<>();
     static void observe(String id){
@@ -32,7 +32,7 @@ final class AxonPresence {
         return switch(state(id,blocked)){
             case BLOCKED -> "Blocked";
             case EXCHANGING -> "Connected · exchanging";
-            case REACHABLE -> "Recently reachable";
+            case REACHABLE -> "Connected · verified";
             case NOT_RECENTLY_SEEN -> "Bound · not recently seen";
         };
     }
