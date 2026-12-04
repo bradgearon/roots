@@ -129,6 +129,10 @@ Check(budget.TryReserve(healthy,now)==null,"Remote work is off by default.");
 using(var pairedReservation=budget.TryReserve(healthy,now,paired:true)??throw new Exception("Existing paired work was denied.")){
     Check(!budget.Policy.Enabled&&budget.Snapshot(healthy,now).Available==0,"Paired work never opens public sharing.");
     Check(budget.MayContinue(healthy,now,paired:true),"Paired work retains its bounded lease.");
+    Check(budget.Snapshot(healthy with{GpuPercent=99,CpuPercent=95},now,paired:true).Available==1,"Paired work schedules despite unrelated utilization.");
+    Check(budget.Snapshot(healthy with{GpuPercent=null},now,paired:true).Available==1,"Valid VRAM is sufficient when utilization telemetry is unavailable.");
+    Check(budget.Snapshot(healthy with{GpuFreeMiB=null},now,paired:true).Reason=="gpu_memory_unknown","Unknown VRAM never becomes an invented capacity.");
+    Check(budget.Snapshot(healthy with{GpuFreeMiB=600},now,paired:true).Reason=="gpu_headroom","Actual memory floor remains authoritative.");
     Check(!budget.MayContinue(healthy with{GpuFreeMiB=100},now,paired:true),"Paired work protects GPU memory floor.");
 }
 budget.SetPolicy(new AstroSharePolicy(Enabled:true));
