@@ -5,7 +5,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
-/** Reader effects in canonical order, plus a separate overall quality rating. */
+/** Reader effects in canonical order; the final wire field is legacy quality. */
 final class EmotionVector27 {
     static final String SCHEMA="roots-reader27-style-v2";
     static final String[] NAMES={"Amusement","Delight","Playfulness","Curiosity","Intrigue","Wonder","Awe","Admiration","Inspiration","Contemplation","Resonance","Tenderness","Warmth","Hope","Nostalgia","Longing","Melancholy","Grief","Compassion","Concern","Unease","Anger","Disgust","Surprise","Exhilaration","Serenity","Resolve"};
@@ -23,7 +23,20 @@ final class EmotionVector27 {
         }
         return new EmotionVector27(scores);
     }
-    String overall(){return String.format(Locale.ROOT,"%.1f/10",scores[27]/10.0);}
+    // The legacy 28th field is validated for wire compatibility but never
+    // drives the UI. Use the three strongest independent reader effects;
+    // zero-valued slots count too, so adding an effect never lowers the score.
+    double overallPercent(){
+        int first=0,second=0,third=0;
+        for(int i=0;i<NAMES.length;i++){
+            int v=scores[i];
+            if(v>=first){third=second;second=first;first=v;}
+            else if(v>=second){third=second;second=v;}
+            else if(v>third)third=v;
+        }
+        return (first+second+third)/3.0;
+    }
+    String overall(){return String.format(Locale.ROOT,"%.1f/10",overallPercent()/10.0);}
     List<String> top(){
         ArrayList<Integer> ids=new ArrayList<>();
         for(int i=0;i<27;i++)if(scores[i]>0)ids.add(i);
@@ -35,7 +48,7 @@ final class EmotionVector27 {
     String summary(){List<String> names=top();return overall()+(names.isEmpty()?"":" · "+String.join(" · ",names));}
     String details(){
         List<String> top=top();ArrayList<String> rows=new ArrayList<>();
-        rows.add("Overall reading value "+overall());
+        rows.add("Overall reader-emotion intensity "+overall());
         for(String name:top)for(int i=0;i<NAMES.length;i++)if(NAMES[i].equals(name))rows.add(name+" "+scores[i]+"/100");
         return String.join("\n",rows);
     }
