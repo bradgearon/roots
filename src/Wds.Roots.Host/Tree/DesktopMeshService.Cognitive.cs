@@ -580,6 +580,7 @@ internal sealed partial class DesktopMeshService
                 var cache=new CognitiveKvStore(Path.Combine(_directory,"Lotuses","NativeKv"));
                 PoeticIndex? retainedCore=null;
                 PoeticValueManifest? retainedPages=null;
+                int nativePrefix=0;
                 diagnostic.Stage="Native KV prefill";
                 if(localPaged&&lease.Provider.PrefixReexport){
                     // Find a genuine token prefix that survives appending the
@@ -602,11 +603,21 @@ internal sealed partial class DesktopMeshService
                             cache.Discard(turn.Info.Address);
                             throw new CognitiveCapacityChanged("Retained native checkpoint rejected; restarting the same instruction with a fresh prefill.");
                         }
+                        nativePrefix=staged.Tokens;
                         Stage($"Retained KV restored from the prior completed turn: {staged.Tokens:N0} exact-prefix tokens, {staged.Bytes:N0} verified bytes.");
                     }else Stage("KV cache miss: "+staged.Reason);
                     if(staged.Index==null||staged.Tokens<target.Length){
                         diagnostic.Stage="Native KV prefix extension";
-                        var prefill=await engine.CompleteAsync(target,0,ct);
+                        (string Text,PoeticMetrics Metrics) prefill;
+                        try{
+                            prefill=await engine.CompleteAsync(target,0,ct,appendPrefix:nativePrefix);
+                        }catch(Exception e) when(nativePrefix>0&&!ct.IsCancellationRequested&&e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException){
+                            cache.Discard(turn.Info.Address);
+                            throw new CognitiveCapacityChanged("Retained prefix extension rejected; retrying with fresh prefill.");
+                        }
+                        if(engine.SupportsNativeAppend&&nativePrefix>0)
+                            Stage($"Native append: sent {target.Length-nativePrefix:N0} new token IDs; reused {nativePrefix:N0} slot tokens.");
+                        nativePrefix=target.Length;
                         Stage($"Native prefix prefilled: backend reports {prefill.Metrics.CachedTokens:N0} cached tokens and {prefill.Metrics.PromptTokens:N0} evaluated tokens.",prefill.Metrics);
                         // A worker can only safely export an extended prefix
                         // with the new materialization patch. Old imported
@@ -643,13 +654,16 @@ internal sealed partial class DesktopMeshService
                         RequireTurn();
                         diagnostic.Stage="Native KV restore";
                         tokens=await engine.RestoreAsync(checkpoint,ct);
+                        nativePrefix=tokens.Length;
                         Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Rebuild the custom engine for cross-turn KV retention.");
                     }
                 }
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
                 Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
                 diagnostic.Stage="Native generation";
-                var result=await engine.CompleteAsync(tokens,generation,ct);
+                var result=await engine.CompleteAsync(tokens,generation,ct,appendPrefix:nativePrefix<tokens.Length?nativePrefix:0);
+                if(engine.SupportsNativeAppend&&nativePrefix>0&&nativePrefix<tokens.Length)
+                    Stage($"Native generation append: sent {tokens.Length-nativePrefix:N0} new token IDs, not the retained prefix.");
                 if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
@@ -658,7 +672,7 @@ internal sealed partial class DesktopMeshService
                 if(retainedCore!=null&&retainedPages!=null){
                     try{
                         var saved=await cache.PublishAsync(turn,lease.Provider.Profile,retainedCore,retainedPages,ct);
-                        CognitiveStore.Record(turn,"Cache",_identity.Pin,$"Retained native KV for the next instruction: {saved.Tokens:N0} prefix tokens, {saved.Pages:N0} pages, {saved.Bytes:N0} bytes.");
+                        CognitiveStore.Record(turn,"Cache",_identity.Pin,$"Retained native KV for the next instruction: {saved.Tokens:N0} prefix tokens, {saved.Pages:N0} pages, {saved.Bytes:N0} logical bytes. Wrote {saved.WrittenBytes:N0} new bytes ({saved.WrittenBlobs:N0} blobs); reused {saved.ReusedBytes:N0} bytes ({saved.ReusedBlobs:N0} blobs).");
                     }catch(Exception e) when(e is not OutOfMemoryException){
                         Console.Error.WriteLine("Optional Lotus KV retention: "+e.GetType().Name);
                     }
