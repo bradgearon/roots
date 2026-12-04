@@ -24,13 +24,14 @@ final class EncounterChannel {
     private final SecretKeySpec sendKey,receiveKey;
     private final boolean tlsTransport;
     final String peerId;
+    final String channelBinding;
     private long sent,received;
 
     private EncounterChannel(DataInputStream in,DataOutputStream out,byte[] send,byte[] receive,String peerId){
-        this.in=in;this.out=out;sendKey=new SecretKeySpec(send,"AES");receiveKey=new SecretKeySpec(receive,"AES");this.peerId=peerId;tlsTransport=false;
+        this.in=in;this.out=out;sendKey=new SecretKeySpec(send,"AES");receiveKey=new SecretKeySpec(receive,"AES");this.peerId=peerId;tlsTransport=false;channelBinding="";
     }
-    private EncounterChannel(DataInputStream in,DataOutputStream out,String peerId){
-        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;
+    private EncounterChannel(DataInputStream in,DataOutputStream out,String peerId,byte[] transcript){
+        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;channelBinding=hex(transcript);
     }
     boolean overTls(){return tlsTransport;}
 
@@ -76,7 +77,7 @@ final class EncounterChannel {
             blob(out,sig);out.flush();other=blob(in,256);
             if(!proof(transcript,true,peer).verify(other))throw new GeneralSecurityException("Invalid TLS Axon client proof");
         }
-        return new EncounterChannel(in,out,id);
+        return new EncounterChannel(in,out,id,transcript);
     }
 
     static KeyPair newEcKey()throws GeneralSecurityException{
