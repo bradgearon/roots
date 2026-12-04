@@ -8,7 +8,7 @@ namespace Wds.Roots.Api.Lotus;
 // An explicit implementation grant permits staged writes, never publication.
 public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objective,
     bool Implement,string[] Scope,string[]? Documentation=null,
-    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null)
+    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null,DevelopmentOperationGrant[]? OperationGrants=null)
 {
     public void Validate()
     {
@@ -21,6 +21,7 @@ public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objecti
             (KnowledgePeers??[]).Distinct(StringComparer.Ordinal).Count()!=(KnowledgePeers??[]).Length||
             ValidationProfile!=null&&(!Implement||!DevelopmentValidationProfile.ValidId(ValidationProfile)))throw new ArgumentException("Select a workspace, scope and bounded objective.");
         Reasoning?.Validate();
+        DevelopmentOperationGrant.ValidateAll(OperationGrants??[]);
         foreach(string url in Documentation??[])
             if(url==null||url.Length>1000||!Uri.TryCreate(url,UriKind.Absolute,out var uri)||
                 uri.Scheme!=Uri.UriSchemeHttps||!string.IsNullOrEmpty(uri.UserInfo)||
@@ -77,7 +78,8 @@ public sealed record DevelopmentEvent(string Operation,string Kind,string Detail
 public sealed record DevelopmentResult(Guid Run,string Status,string[] Operations,
     Dictionary<string,string> Outcomes,DevelopmentChange[] Changes,DevelopmentEvent[] Events,
     string? CheckpointDigest=null,DevelopmentValidationReceipt[]? Validation=null,
-    DevelopmentReasoningReceipt[]? Reasoning=null);
+    DevelopmentReasoningReceipt[]? Reasoning=null,DevelopmentPersistence? Persistence=null,
+    DevelopmentRemoteOperation[]? RemoteOperations=null);
 public sealed record DevelopmentAction(string Action,string? Path=null,string? Prefix=null,string? Query=null,
     int Start=1,int Count=40,string? Revision=null,string? OldText=null,string? NewText=null,
     string? Text=null,string? Summary=null,string? Memory=null,int Source=-1,string? FocusKind=null);
