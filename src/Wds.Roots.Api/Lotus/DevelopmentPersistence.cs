@@ -20,7 +20,8 @@ public sealed record DevelopmentOperationGrant(string Operation,string Peer,stri
 }
 public sealed record DevelopmentOperationCursor(string Operation,int NextStep,int FocusCalls,
     int SuccessfulReads,int ConsecutiveErrors,string Memory,string Observation,
-    string? AssistedValidationRevision=null,bool InFlight=false);
+    string? AssistedValidationRevision=null,bool InFlight=false,
+    string[]? ExplorationKeys=null,string[]? ReadPaths=null,string? Evidence=null,bool FinishOnly=false);
 public sealed record DevelopmentPersistence(int Version,DevelopmentFile[] Baseline,
     DevelopmentFile[] Current,string Revision,int Attempts,int KnowledgeCalls,
     int DocumentationSearches,int ReservedReasoningTokens,int AdvisorCalls,int ValidationAttempts,

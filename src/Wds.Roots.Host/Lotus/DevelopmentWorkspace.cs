@@ -245,6 +245,17 @@ internal sealed class DevelopmentWorkspace
             return new(f.Path,f.Revision,start,lines.Length,result);
         }
     }
+    internal DevelopmentRead ReadUnderstandingExcerpt(string path)
+    {
+        lock(gate){
+            var f=Find(path);string text=Normalize(Text(Verified(f)));
+            var lines=text.Split('\n');
+            // Preserve complete UTF-16 surrogate pairs at the excerpt edge.
+            int count=Math.Min(text.Length,1000);
+            if(count>0&&char.IsHighSurrogate(text[count-1]))count--;
+            return new(f.Path,f.Revision,1,lines.Length,text[..count]);
+        }
+    }
     internal string[] Search(string query)
     {
         if(string.IsNullOrWhiteSpace(query)||query.Length>120)throw new ArgumentException("Search term.");
