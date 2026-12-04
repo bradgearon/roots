@@ -36,9 +36,10 @@ public final class CognitiveLotusActivity extends Activity {
     private boolean catalogRefreshing;
     private int catalogPending,catalogFailures;
     private CognitiveLotusClient client;
-    private TextView status,heading,transcript,addressLabel,leaderPresence;
+    private TextView status,heading,addressLabel,leaderPresence;
     private EditText composer;
-    private LotusTranscriptScrollView scroll;
+    private LotusTranscriptListView scroll;
+    private boolean objectiveShown;
     private boolean active,closed,busy,polling;
     private String address="",pendingId="",pendingText="",pendingAddress="";
     private String createId="",createPrimary="",createTitle="",createObjective="",createWorker="";
@@ -54,9 +55,9 @@ public final class CognitiveLotusActivity extends Activity {
         updateLeaderPresence();main.postDelayed(this,2000);
     }};
     private void updateLeaderPresence(){
-        if(address.isEmpty()){leaderPresence.setText("Mesh · select a Lotus leader");return;}
+        if(address.isEmpty()){setTextIfChanged(leaderPresence,"Mesh · select a Lotus leader");return;}
         String pin=CognitiveLotusClient.primary(address);
-        leaderPresence.setText("Mesh · "+pin.substring(0,12)+" · "+AxonPresence.label(pin,EncounterBindings.get(this).blocked(pin)));
+        setTextIfChanged(leaderPresence,"Mesh · "+pin.substring(0,12)+" · "+AxonPresence.label(pin,EncounterBindings.get(this).blocked(pin)));
     }
     private record Host(String pin,String label){}
     private record Worker(String pin,String label){@Override public String toString(){return label;}}
@@ -84,19 +85,10 @@ public final class CognitiveLotusActivity extends Activity {
         addressRow.addView(addressLabel,new LinearLayout.LayoutParams(0,-2,3));
         TextView share=RootsUi.action(this,"Share",this::shareAddress);addressRow.addView(share,new LinearLayout.LayoutParams(0,-2,1));body.addView(addressRow);
         LinearLayout buttons=new LinearLayout(this);
-        action(buttons,"Copy address",this::copyAddress);action(buttons,"Add Axons",this::addAxons);action(buttons,"Manage joins",this::manageJoins);body.addView(buttons);
-        scroll=new LotusTranscriptScrollView(this);
-        transcript=new TextView(this){
-            @Override protected void onSelectionChanged(int start,int end){
-                super.onSelectionChanged(start,end);
-                if(scroll!=null)scroll.selectionChanged();
-            }
-        };
-        transcript.setTextSize(15);transcript.setTextColor(RootsUi.TEXT);
-        transcript.setTextIsSelectable(true);
-        transcript.setText("Create a Lotus or open a shared address.",TextView.BufferType.EDITABLE);
-        transcript.setPadding(0,dp(10),0,dp(12));scroll.addView(transcript);
-        scroll.setTranscript(transcript);
+        action(buttons,"Copy address",this::copyAddress);action(buttons,"Add Axons",this::addAxons);action(buttons,"Manage joins",this::manageJoins);
+        action(buttons,"Latest ↓",()->scroll.jumpToLatest());body.addView(buttons);
+        scroll=new LotusTranscriptListView(this);
+        scroll.resetTranscript("Create a Lotus or open a shared address.");
         body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         composer=edit("Additional instruction…",6000,3);body.addView(composer);
         body.addView(RootsUi.action(this,"Send instruction",this::send));
@@ -123,6 +115,9 @@ public final class CognitiveLotusActivity extends Activity {
     @Override protected void onResume(){super.onResume();active=true;main.removeCallbacks(presenceTick);presenceTick.run();schedule(0);}
     @Override protected void onPause(){active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);super.onPause();}
     @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);io.shutdownNow();catalogIo.shutdownNow();super.onDestroy();}
+    private static void setTextIfChanged(TextView view,String text){
+        if(!android.text.TextUtils.equals(view.getText(),text))view.setText(text);
+    }
     private int dp(int n){return RootsUi.dp(this,n);}
     private void action(LinearLayout row,String label,Runnable run){
         TextView v=RootsUi.action(this,label,run);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
@@ -416,7 +411,7 @@ public final class CognitiveLotusActivity extends Activity {
     private void select(String value){
         String primary=CognitiveLotusClient.primary(value);address=value;cursor=0;joinAddress="";joinId="";joinNodes.clear();
         addressLabel.setText(value);heading.setText("Connecting to "+primary.substring(0,12)+"…");updateLeaderPresence();
-        transcript.setText("",TextView.BufferType.EDITABLE);scroll.resetTranscript();
+        objectiveShown=false;scroll.resetTranscript(null);
         composer.setText("");if(pendingAddress.equals(value))composer.setText(pendingText);
         getPreferences(MODE_PRIVATE).edit().putString("lastAddress",address).apply();schedule(0);
     }
@@ -448,12 +443,14 @@ public final class CognitiveLotusActivity extends Activity {
         JSONArray members=info.optJSONArray("members");if(members!=null){title+=" · "+members.length()+" members";
             StringBuilder ids=new StringBuilder("\nAxons:");for(int i=0;i<members.length();i++){String pin=members.getString(i);ids.append("\n").append(pin.substring(0,Math.min(12,pin.length()))).append(" · ").append(pin.equals(own)?"This device":peerLabels.getOrDefault(pin,"No local route observed"));}title+=ids.toString();}
         JSONArray joins=response.optJSONArray("joinRequests");if(joins!=null&&joins.length()>0)title+=" · "+joins.length()+" join requests";
-        heading.setText(title);addressLabel.setText(address);
-        StringBuilder text=new StringBuilder();
-        if(cursor==0)text.append("OBJECTIVE\n").append(info.getString("objective")).append("\n\n");
+        setTextIfChanged(heading,title);setTextIfChanged(addressLabel,address);
+        ArrayList<String> batch=new ArrayList<>();
+        if(!objectiveShown)batch.add("OBJECTIVE\n"+info.getString("objective"));
         JSONArray events=response.getJSONArray("events");int next=cursor;
         for(int i=0;i<events.length();i++){
             JSONObject e=events.getJSONObject(i);String actor=e.getString("actor");
+            int sequence=e.getInt("sequence");if(sequence<=next)continue;
+            StringBuilder text=new StringBuilder();
             text.append(e.getString("kind")).append(" · ").append(actor.substring(0,Math.min(actor.length(),12)))
                 .append("\n").append(e.getString("text")).append("\n");
             JSONObject m=e.optJSONObject("metrics"),t=e.optJSONObject("transfer"),p=e.optJSONObject("pageStats");
@@ -461,18 +458,9 @@ public final class CognitiveLotusActivity extends Activity {
                 if(m.optLong("gpuPageUploads")>0)text.append("GPU pages uploaded: ").append(m.optLong("gpuPageUploads")).append(" · hits: ").append(m.optLong("gpuPageHits")).append("\n");}
             if(t!=null)text.append("KV payload: ").append(t.optLong("payloadBytes")).append(" B · reused: ").append(t.optLong("reusedBytes")).append(" B\n");
             if(p!=null)text.append("Page bytes requested: ").append(p.optLong("requestedBytes")).append(" · retained: ").append(p.optLong("retainedBytes")).append("\n");
-            text.append("\n");next=e.getInt("sequence");
+            batch.add(text.toString().stripTrailing());next=sequence;
         }
-        if(next>cursor||cursor==0){
-            if(cursor==0)transcript.setText(text,TextView.BufferType.EDITABLE);else{
-                // Keep a live text selection anchored when new entries arrive.
-                int start=transcript.getSelectionStart(),end=transcript.getSelectionEnd();
-                transcript.append(text);
-                if(start>=0&&end>=0&&start!=end&&transcript.getText() instanceof android.text.Spannable spans)
-                    android.text.Selection.setSelection(spans,start,end);
-            }
-            cursor=next;scroll.contentChanged();
-        }
+        scroll.appendEntries(batch);objectiveShown=true;cursor=next;
         schedule(cursor<summary.getInt("eventCount")?0:1500);
     }
     private void poll(){
@@ -500,7 +488,7 @@ public final class CognitiveLotusActivity extends Activity {
                 polling=false;if(closed)return;
                 if(busy||!address.equals(a)||cursor!=after){if(!busy)schedule(1000);return;}
                 try{append(response,own,labels);String notice=executionNotice(response.getJSONObject("summary"));
-                    status.setText(notice.isEmpty()?"Connected to private leader":notice);}
+                    setTextIfChanged(status,notice.isEmpty()?"Connected to private leader":notice);}
                 catch(Exception e){failure(e);schedule(5000);}
             });}
             catch(Exception error){main.post(()->{polling=false;if(!closed&&!busy){failure(error);schedule(5000);}});}
