@@ -146,6 +146,7 @@ public final class AccessibilityOverlayRenderer {
         }
     }
 
+    void setAutoEmotionPositions(java.util.List<TextCandidate> candidates){autoInline.emotionPositions(candidates);}
     void setAutoEmotionScores(java.util.Map<String,EmotionVector27> scores){autoInline.emotions(scores);}
 
     public void setActiveTranslations(java.util.Set<String> ids) {
