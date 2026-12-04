@@ -120,6 +120,7 @@ CognitiveLotusChecks.Run();
 }
 await PoeticCacheChecks.Run();
 await PoeticValuePageChecks.Run();
+await CognitiveKvChecks.Run();
 TelephoneChecks.Run();
 BinaryChecks.Run();
 WorkRecordChecks.Run();
