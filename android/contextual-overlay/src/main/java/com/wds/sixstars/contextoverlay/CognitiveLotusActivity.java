@@ -93,7 +93,7 @@ public final class CognitiveLotusActivity extends Activity {
         state.putString("createObjective",createObjective);state.putString("createWorker",createWorker);state.putStringArrayList("createParticipants",createParticipants);
         state.putString("joinAddress",joinAddress);state.putString("joinId",joinId);state.putStringArrayList("joinNodes",joinNodes);
     }
-    @Override protected void onResume(){super.onResume();active=true;schedule(0);}
+    @Override protected void onResume(){super.onResume();active=true;AxonDeviceService.refreshPresence(this);schedule(0);}
     @Override protected void onPause(){active=false;main.removeCallbacks(tick);super.onPause();}
     @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);io.shutdownNow();super.onDestroy();}
     private int dp(int n){return RootsUi.dp(this,n);}
@@ -379,6 +379,7 @@ public final class CognitiveLotusActivity extends Activity {
         schedule(cursor<summary.getInt("eventCount")?0:1500);
     }
     private void poll(){
+        AxonDeviceService.refreshPresence(this);
         if(closed||!active||busy||polling)return;
         if(!joinAddress.isEmpty()){
             String a=joinAddress,id=joinId;List<String> nodes=new ArrayList<>(joinNodes);polling=true;
