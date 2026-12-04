@@ -8,7 +8,7 @@ namespace Wds.Roots.Api.Lotus;
 // An explicit implementation grant permits staged writes, never publication.
 public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objective,
     bool Implement,string[] Scope,string[]? Documentation=null,
-    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false)
+    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null)
 {
     public void Validate()
     {
@@ -20,6 +20,7 @@ public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objecti
             (KnowledgePeers??[]).Any(p=>!PoeticCache.IsDigest(p)||p==PoeticCache.EmptyDigest)||
             (KnowledgePeers??[]).Distinct(StringComparer.Ordinal).Count()!=(KnowledgePeers??[]).Length||
             ValidationProfile!=null&&(!Implement||!DevelopmentValidationProfile.ValidId(ValidationProfile)))throw new ArgumentException("Select a workspace, scope and bounded objective.");
+        Reasoning?.Validate();
         foreach(string url in Documentation??[])
             if(url==null||url.Length>1000||!Uri.TryCreate(url,UriKind.Absolute,out var uri)||
                 uri.Scheme!=Uri.UriSchemeHttps||!string.IsNullOrEmpty(uri.UserInfo)||
@@ -75,10 +76,11 @@ public sealed record DevelopmentChange(string Path,string? Before,string After);
 public sealed record DevelopmentEvent(string Operation,string Kind,string Detail,DateTimeOffset At,PoeticMetrics? Metrics=null);
 public sealed record DevelopmentResult(Guid Run,string Status,string[] Operations,
     Dictionary<string,string> Outcomes,DevelopmentChange[] Changes,DevelopmentEvent[] Events,
-    string? CheckpointDigest=null,DevelopmentValidationReceipt[]? Validation=null);
+    string? CheckpointDigest=null,DevelopmentValidationReceipt[]? Validation=null,
+    DevelopmentReasoningReceipt[]? Reasoning=null);
 public sealed record DevelopmentAction(string Action,string? Path=null,string? Prefix=null,string? Query=null,
     int Start=1,int Count=40,string? Revision=null,string? OldText=null,string? NewText=null,
-    string? Text=null,string? Summary=null,string? Memory=null,int Source=-1);
+    string? Text=null,string? Summary=null,string? Memory=null,int Source=-1,string? FocusKind=null);
 
 public static class DevelopmentActionCodec
 {
@@ -90,7 +92,8 @@ public static class DevelopmentActionCodec
         try{
             var a=JsonSerializer.Deserialize<DevelopmentAction>(value,Json);
             if(a==null||a.Action is not ("list" or "read" or "search" or "documentation" or "discover" or "knowledge" or "symbols" or "dependencies" or "validate" or "replace" or "create" or "focus" or "finish")||
-                a.Memory is {Length:>600}||a.Summary is {Length:>1600})
+                a.Memory is {Length:>600}||a.Summary is {Length:>1600}||
+                a.FocusKind!=null&&(a.Action!="focus"||a.FocusKind is not ("knowledge" or "reasoning" or "assistance")))
                 throw new InvalidDataException("Invalid development action.");
             return a;
         }catch(JsonException e){throw new InvalidDataException("Expected one JSON development action.",e);}
