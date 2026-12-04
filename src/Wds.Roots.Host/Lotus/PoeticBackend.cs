@@ -12,87 +12,27 @@ using Wds.Roots.Host.Runtime;
 
 namespace Wds.Roots.Host;
 
+// Local paths are trusted configuration. The engine, not Roots, loads the
+// executable and model and reports any startup error. No DLL scanning,
+// asset hashing, version probe, or pre-launch binary qualification.
 internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,long ModelBytes,
-    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine,IntelligenceCacheLayout Cache)
+    IntelligenceCacheLayout Cache)
 {
     public bool Gpu=>Settings.GpuLayers!=0;
     public bool PairedGpu=>Cache.Transport==IntelligenceCacheTransport.CudaPairedPages;
+    public bool QuestEngine=>Cache.UsesPages||Cache.QuestPages>0;
+    public bool CanShare=>IntelligenceStateProfile.CanShare(Settings,Cache);
     public string ModelName=>Path.GetFileName(Settings.ModelPath);
-    public void CheckUnchanged()
+
+    public static Task<PoeticPrepared> PrepareAsync(PoeticProvider s,CancellationToken ct)
     {
-        foreach(var (path,stamp) in Files){
-            var f=new FileInfo(path);
-            if(!f.Exists||f.Length!=stamp.Length||f.LastWriteTimeUtc.Ticks!=stamp.Modified)
-                throw new InvalidOperationException("Prepared engine/model changed; prepare again.");
-        }
-        if(!Directory.EnumerateFiles(Path.GetDirectoryName(Settings.EnginePath)!,"*.dll")
-            .All(p=>Files.ContainsKey(p)))throw new InvalidOperationException("Engine dependencies changed.");
-    }
-    public static async Task<PoeticPrepared> PrepareAsync(PoeticProvider s,CancellationToken ct)
-    {
+        ct.ThrowIfCancellationRequested();
         s.Validate();
-        if(!OperatingSystem.IsWindows()||!BitConverter.IsLittleEndian||
-            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture!=System.Runtime.InteropServices.Architecture.X64)
-            throw new InvalidOperationException("The initial native state qualification supports Windows x64.");
-        var model=new FileInfo(s.ModelPath);
-        if(model.Length is <1024 or >32L*1024*1024*1024||Regex.IsMatch(model.Name,@"-\d{5}-of-\d{5}\.gguf$",RegexOptions.IgnoreCase))
-            throw new ArgumentException("Use one non-sharded text GGUF (at most 32 GiB).");
-        string architecture=CognitiveNativeProvider.ReadArchitecture(s.ModelPath)??throw new InvalidOperationException("Unrecognized GGUF cache architecture.");
+        var architecture=CognitiveNativeProvider.ReadArchitecture(s.ModelPath)??"unknown";
         var cache=IntelligenceCacheLayout.FromProvider(architecture,s);
-        var dir=Path.GetDirectoryName(s.EnginePath)!;
-        var dlls=Directory.EnumerateFiles(dir,"*.dll").OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ToArray();
-        if(dlls.Length is <1 or >128||!dlls.Any(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase))||
-            !dlls.Any(p=>Path.GetFileName(p).Equals("ggml.dll",StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("Choose the extracted pinned Roots llama.cpp b11960 engine pack.");
-        await VerifyVersionAsync(s.EnginePath,ct);
-        byte[] library=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)));
-        bool questEngine=library.AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
-        if(cache.UsesPages&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
-            throw new InvalidOperationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.");
-        if(cache.Transport==IntelligenceCacheTransport.CudaPairedPages){
-            string? cuda=dlls.FirstOrDefault(p=>Path.GetFileName(p).Equals("ggml-cuda.dll",StringComparison.OrdinalIgnoreCase));
-            if(cuda==null||File.ReadAllBytes(cuda).AsSpan().IndexOf("roots-kv-cuda-v1 uploads="u8)<0)
-                throw new InvalidOperationException("GPU paging requires the paired CUDA engine. Run build-poetic-quest.cmd (without -Cpu).");
-        }
-        if(s.QuestPages>0&&!questEngine)
-            throw new InvalidOperationException("Quest requires the patched b11960 engine. Run build-poetic-quest.cmd.");
-        var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
-        using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+cache.FlashAttention(questEngine)+"|"+cache.CompatibilityKey);
-        foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
-            ct.ThrowIfCancellationRequested();
-            var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
-            using var stream=new FileStream(p,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,true);
-            byte[] hash=await SHA256.HashDataAsync(stream,ct);
-            f.Refresh();if(f.Length!=size||f.LastWriteTimeUtc.Ticks!=stamp)throw new IOException("Engine/model changed while hashing.");
-            files.Add(p,(size,stamp));
-            Add((p==s.ModelPath?"model":Path.GetFileName(p).ToLowerInvariant())+"|"+size+"|"+Convert.ToHexString(hash));
-        }
-        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine,cache);
-    }
-    static async Task VerifyVersionAsync(string exe,CancellationToken ct)
-    {
-        var start=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,
-            RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Path.GetDirectoryName(exe)!};
-        start.ArgumentList.Add("--version");
-        foreach(string key in start.Environment.Keys.Where(x=>x.StartsWith("LLAMA_ARG_",StringComparison.OrdinalIgnoreCase)).ToArray())
-            start.Environment.Remove(key);
-        using var job=ChildProcessJob.Create();
-        using var p=Process.Start(start)??throw new InvalidOperationException("Unable to start version check.");
-        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);limit.CancelAfter(TimeSpan.FromSeconds(10));
-        try{
-            job.Attach(p);
-            var stdout=p.StandardOutput.ReadToEndAsync(limit.Token);
-            var stderr=p.StandardError.ReadToEndAsync(limit.Token);
-            await p.WaitForExitAsync(limit.Token);
-            string version=(await stdout)+"\n"+(await stderr);
-            if(p.ExitCode!=0||!NativeEngineVersion.IsPinned(version)){
-                // Keep process output local; it can contain machine-specific paths.
-                Console.Error.WriteLine($"Native engine version check failed (exit {p.ExitCode}): {version[..Math.Min(version.Length,2048)]}");
-                throw new InvalidOperationException("Poetic Lotus requires the pinned llama.cpp b11960 build. See the desktop version-check output.");
-            }
-        }finally{if(!p.HasExited){try{p.Kill(entireProcessTree:true);}catch(InvalidOperationException){}}}
+        // File length is used only for Astro memory budgeting.
+        return Task.FromResult(new PoeticPrepared(s,IntelligenceStateProfile.Create(s,cache),
+            new FileInfo(s.ModelPath).Length,cache));
     }
 }
 
@@ -135,7 +75,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
     internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false)
     {
-        p.CheckUnchanged();RuntimePort.EnsureAvailable(Port);
+        RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
         PoeticProvider.EnsurePrivate(PoeticProvider.DirectoryPath);PoeticProvider.EnsurePrivate(root);
         string dir=Path.Combine(root,Guid.NewGuid().ToString("N"));PoeticProvider.EnsurePrivate(dir);
@@ -236,7 +176,11 @@ internal sealed class PoeticBackend : IAsyncDisposable
     {
         if(tokens.Length is <1 or >CognitivePromptLimit||tokens.Any(x=>x<0)||predict<0||predict>CognitiveGenerationBudget(tokens.Length))
             throw new ArgumentException("Poetic prompt or generation bounds.");
-        var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
+        // llama.cpp can sample a next token even with a zero generation limit.
+        // Request one sample explicitly for prefill, discard it, and require
+        // the slot to contain exactly the original prompt (not that sample).
+        int nativePredict=predict==0?1:predict;
+        var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=nativePredict,cache_prompt=true,
             stream=false,temperature,seed=731,return_tokens=false},ct,extended:predict>WriteTokens);
         if(r.GetProperty("id_slot").GetInt32()!=0||r.GetProperty("truncated").GetBoolean()||
             r.GetProperty("tokens_evaluated").GetInt32()!=tokens.Length)
@@ -246,11 +190,17 @@ internal sealed class PoeticBackend : IAsyncDisposable
             t.GetProperty("predicted_n").GetInt32(),t.GetProperty("prompt_ms").GetDouble(),t.GetProperty("predicted_ms").GetDouble());
         string text=r.GetProperty("content").GetString()??"";
         if(metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
-            metrics.GeneratedTokens<0||metrics.GeneratedTokens>predict+4||
+            metrics.GeneratedTokens<0||metrics.GeneratedTokens>(predict==0?1:predict+4)||
             !double.IsFinite(metrics.PromptMs)||!double.IsFinite(metrics.GenerationMs)||metrics.PromptMs<0||metrics.GenerationMs<0||
-            text.Length>CognitiveLotusStore.MaxOutputCharacters||predict==0&&(text.Length!=0||metrics.GeneratedTokens!=0)||
+            text.Length>CognitiveLotusStore.MaxOutputCharacters||
             predict>0&&string.IsNullOrWhiteSpace(text))
-            throw new InvalidDataException("Native completion metrics or result bounds.");
+            throw new InvalidDataException($"Native completion metrics or result bounds (cached={metrics.CachedTokens}, prompt={metrics.PromptTokens}, generated={metrics.GeneratedTokens}, requested={predict}, prompt_ms={metrics.PromptMs}, generation_ms={metrics.GenerationMs}, text_chars={text.Length}).");
+        if(predict==0){
+            if(!r.TryGetProperty("tokens_cached",out var cached)||!cached.TryGetInt32(out int cachedCount)||cachedCount!=tokens.Length)
+                throw new InvalidDataException("Native prefill slot does not contain exactly the requested prompt.");
+            // Preserve measured sample count and timing; sampled text is not a Lotus result.
+            return("",quest.Add(metrics));
+        }
         return(text.Trim(),quest.Add(metrics));
     }
     // A real inference pass, separate from the writing prompt. Model scores
