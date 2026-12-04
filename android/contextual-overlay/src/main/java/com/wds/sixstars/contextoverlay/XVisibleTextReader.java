@@ -20,6 +20,8 @@ import java.util.HashMap;
  */
 public final class XVisibleTextReader {
     private record ScanNode(AccessibilityNodeInfo node, boolean sourceAllowed,String path){}
+    private boolean emotionPreview;
+    void setEmotionPreview(boolean enabled){emotionPreview=enabled;}
     public static final String X_PACKAGE = "com.twitter.android";
     private static final int MAX_VISITED_NODES = 850;
     private static final int MAX_DETAIL_NODES = 1400;
@@ -111,7 +113,7 @@ public final class XVisibleTextReader {
         lastOverlayWindow=root.getWindowId();
         ArrayDeque<ScanNode> queue = new ArrayDeque<>();
         queue.add(new ScanNode(root,true,"0"));
-        boolean detailScreen = false;
+        boolean detailScreen = false, privateEmotionScene = false;
         int detailHeadingBottom=0;
 
         while (!queue.isEmpty()
@@ -127,6 +129,7 @@ public final class XVisibleTextReader {
                 if(node.getPackageName()!=null && !X_PACKAGE.contentEquals(node.getPackageName()))continue;
                 // Observe the reply editor's resource ID only, never its text.
                 if (XPostDetailContextService.isReplyContextId(node.getViewIdResourceName())) detailScreen=true;
+                if(emotionPreview&&XEmotionHeader.privateRole(node.getViewIdResourceName()))privateEmotionScene=true;
                 if(node.isEditable() || node.isPassword())continue;
                 boolean sourceAllowed=entry.sourceAllowed()&&!XKnowledgeRecords.secondarySourceRole(node.getViewIdResourceName());
                 int childCount = Math.min(node.getChildCount(), 45);
@@ -411,9 +414,6 @@ public final class XVisibleTextReader {
         // Keep recognized author roles out of the body compositor even
         // when the generic body scorer selected their text.
         selected.removeIf(body -> !body.knownPostTextId && overlapsAuthor(body,authorNames));
-        // Ratings are only for structurally identified, exposed timeline posts.
-        // Detail pages, private message UI, and heuristic text are excluded.
-        if(!detailScreen)XEmotionHeader.attach(selected,cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
         List<TextCandidate> cardTranslationBodies=new ArrayList<>();
         if(retainKnowledge){
             // A partial/recycled Compose card is not an independent post.
@@ -465,7 +465,13 @@ public final class XVisibleTextReader {
             if (!duplicateRegion && work.size() < 256)
                 work.putIfAbsent(body.fingerprint, body);
         }
-        if(!detailScreen)XEmotionHeader.attach(new ArrayList<>(work.values()),cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
+        // Ratings are only for structurally identified, exposed timeline posts.
+        // Skip all rating geometry work when the separate opt-in is off.
+        if(emotionPreview&&!detailScreen&&!privateEmotionScene){
+            java.util.LinkedHashSet<TextCandidate> ratingCandidates=new java.util.LinkedHashSet<>(selected);
+            ratingCandidates.addAll(work.values());
+            XEmotionHeader.attach(new ArrayList<>(ratingCandidates),cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
+        }
         lastDiscovered = Collections.unmodifiableList(new ArrayList<>(work.values()));
         List<TextCandidate> scene = new ArrayList<>(selected);
         scene.addAll(pollCandidates);
