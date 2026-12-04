@@ -15,7 +15,7 @@ namespace Wds.Roots.Host;
 // invitations, authorize translation, or put private Lotus data in the Tree.
 internal sealed partial class DesktopPublicAxonService
 {
-    const string CognitiveDiscoveryPrefix="ROOTS-LOTUS/1 ";
+    const string CognitiveDiscoveryPrefix="ROOTS-LOTUS/1 ",AxonDiscoveryPrefix="ROOTS-AXON/1 ";
     TcpListener? cognitiveListener;
     UdpClient? cognitiveDiscovery;
     Task? cognitiveAccept,cognitiveAdvertise;
@@ -55,11 +55,13 @@ internal sealed partial class DesktopPublicAxonService
                 var query=await udp.ReceiveAsync(ct);
                 if(query.Buffer.Length>160||!LocalCognitiveRoute(query.RemoteEndPoint.Address))continue;
                 var s=Encoding.ASCII.GetString(query.Buffer);
-                if(!s.StartsWith(CognitiveDiscoveryPrefix,StringComparison.Ordinal))continue;
-                var fields=s[CognitiveDiscoveryPrefix.Length..].Split(' ');
+                string prefix=s.StartsWith(AxonDiscoveryPrefix,StringComparison.Ordinal)?AxonDiscoveryPrefix:
+                    s.StartsWith(CognitiveDiscoveryPrefix,StringComparison.Ordinal)?CognitiveDiscoveryPrefix:"";
+                if(prefix.Length==0)continue;
+                var fields=s[prefix.Length..].Split(' ');
                 if(fields.Length!=2||fields[0].Length!=32||!fields[0].All(c=>c is >= '0' and <= '9' or >= 'a' and <= 'f')||fields[1]!=_id)continue;
                 long now=Environment.TickCount64;if(now-last<50)continue;last=now;
-                var reply=Encoding.ASCII.GetBytes(CognitiveDiscoveryPrefix+fields[0]+" "+_id+" "+DesktopAxonDiscovery.Port);
+                var reply=Encoding.ASCII.GetBytes(prefix+fields[0]+" "+_id+" "+DesktopAxonDiscovery.Port);
                 await udp.SendAsync(reply,query.RemoteEndPoint,ct);
             }
         }catch(Exception e) when(e is OperationCanceledException or ObjectDisposedException or SocketException){}
@@ -93,14 +95,35 @@ internal sealed partial class DesktopPublicAxonService
                 using var key=Key();
                 using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,false,"",ct);
                 var request=await channel.ReadAsync(ct);
-                var response=IsBound(channel.PeerId)?handle(channel.PeerId,channel.ChannelBinding,request):
+                var response=IsBound(channel.PeerId)?
+                    (S(request,"op")=="axon.presence.v1"?PresenceReply(request):handle(channel.PeerId,channel.ChannelBinding,request)):
                     new JsonObject{["version"]=1,["error"]="lotus_encounter_binding_required"};
+                if(IsBound(channel.PeerId)&&client.Client.RemoteEndPoint is IPEndPoint peerAddress)
+                    ObserveControlRoute(channel.PeerId,peerAddress.Address);
                 if(!IsBound(channel.PeerId))response=new JsonObject{["version"]=1,["error"]="lotus_encounter_binding_required"};
                 await channel.SendAsync(response,ct);
             }catch(Exception e) when(e is not OutOfMemoryException){
                 // Never log objective, instruction text or private credentials.
                 Console.Error.WriteLine("Encounter Lotus request ended: "+e.GetType().Name);
             }
+        }
+    }
+    JsonObject PresenceReply(JsonObject request)
+    {
+        string nonce=request["data"] is JsonObject data?S(data,"nonce"):"";
+        if(request["version"]?.GetValue<int>()!=1||nonce.Length!=32||!nonce.All(c=>c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            return new JsonObject{["version"]=1,["error"]="invalid_request"};
+        return new JsonObject{["version"]=1,["op"]="axon.presence.v1",["session"]=true,
+            ["data"]=new JsonObject{["identity"]=_id,["nonce"]=nonce,["cognitive"]=true}};
+    }
+    void ObserveControlRoute(string peer,IPAddress address)
+    {
+        lock(_gate){
+            if(!_peers.TryGetValue(peer,out var old)||old.Blocked)return;
+            // Preserve knowledge transfer status; throttle durable writes.
+            long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if(old.Host!=address.ToString()||now-old.LastSeen>=30_000)
+                Save(old with{Host=address.ToString(),LastSeen=now});
         }
     }
     async Task StopCognitiveControlAsync()
