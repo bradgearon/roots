@@ -8,6 +8,18 @@ internal static class CognitiveLotusRoutes
     sealed record BoundPolicy(bool Enabled);
     internal static void Map(RouteGroupBuilder group,Func<DesktopMeshService> mesh)
     {
+        var axons=group.MapGroup("/lotus/axon");
+        axons.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||
+                invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        axons.MapPost("/chat",async (HttpContext ctx)=>await mesh().ResolveChatAxonAsync(ctx));
+        axons.MapPost("/vision",async (HttpContext ctx)=>await mesh().ResolveChatAxonAsync(ctx,true));
+        axons.MapPost("/speech/transcribe",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Transcribe));
+        axons.MapGet("/speech/tts/health",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Health));
+        axons.MapPost("/speech/tts/v1/audio/voices",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.RegisterVoice));
+        axons.MapPost("/speech/tts/v1/audio/speech",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Synthesize));
         var routes=group.MapGroup("/lotus/cognitive");
         routes.AddEndpointFilter(async (invocation,next)=>{
             if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||

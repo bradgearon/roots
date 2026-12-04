@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>Wds.Roots.Client</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Local Roots service client; no mesh, engine, or native dependencies.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Roots.ClientChecks" />
+  </ItemGroup>
+</Project>

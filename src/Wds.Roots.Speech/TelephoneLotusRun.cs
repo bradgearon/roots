@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using Wds.Roots.Api.Lotus;
 using Wds.Roots.Api.Surface;
+using Wds.Roots.Client;
 using Wds.SixStars.Api.Ai;
 using Wds.SixStars.Api.Audio;
 using Wds.SixStars.Api.Forge.Contracts;
@@ -62,22 +63,27 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
             string root=Directory.GetCurrentDirectory();
             string exe=SpeechSetup.RequireFile(Path.Combine(root,"build","windows-bluetooth-telephone","roots-bt-telephone.exe"),
                 "Native telephone worker","Run build-bluetooth-telephone.cmd -WorkerOnly.");
-            using var asrHttp=Client();asrHttp.Timeout=TimeSpan.FromSeconds(15);
+            var speech=RootsSpeechClient.ForLocalNode();
+            string asrEndpoint=Loopback(Setting("ROOTS_TELEPHONE_ASR",speech.TranscriptionEndpoint.AbsoluteUri));
+            string ttsEndpoint=Loopback(Setting("ROOTS_TELEPHONE_TTS",speech.SynthesisBase.AbsoluteUri.TrimEnd('/')));
+            using var asrHttp=asrEndpoint==speech.TranscriptionEndpoint.AbsoluteUri?speech.CreateTranscriptionHttpClient():Client();
+            asrHttp.Timeout=TimeSpan.FromSeconds(15);
             using var asr=new LocalWhisperHttpSpeechStreamer(asrHttp,new WhisperStreamEndpointOptions{
-                Provider="whispercpp",EndpointUrl=Loopback(Setting("ROOTS_TELEPHONE_ASR","http://127.0.0.1:8000/inference")),
-                Language="en",TimeoutSeconds=15},false);
-            using var ttsHttp=Client();
+                Provider="whispercpp",EndpointUrl=asrEndpoint,Language="en",TimeoutSeconds=15},false);
+            using var ttsHttp=ttsEndpoint.TrimEnd('/')==speech.SynthesisBase.AbsoluteUri.TrimEnd('/')?speech.CreateSynthesisHttpClient():Client();
             using var tts=new QwenCppHttpStreamingVoiceGenerator(new QwenCppHttpTtsOptions{
-                BaseUrl=Loopback(Setting("ROOTS_TELEPHONE_TTS","http://127.0.0.1:8101")),
+                BaseUrl=ttsEndpoint,
                 ResponseFormat="pcm",PcmPacketMilliseconds=120,TimeoutSeconds=25},ttsHttp);
             var preset=VoicePreset.Load(AppContext.BaseDirectory,"astral",Environment.GetEnvironmentVariable("ROOTS_ASTRAL_VOICE_ID"),null,null);
             var voice=new ForgeVoiceRenderer(tts,preset);
             using(var connect=CancellationTokenSource.CreateLinkedTokenSource(ct)){connect.CancelAfter(TimeSpan.FromSeconds(15));await tts.ConnectAsync(connect.Token);}
             // The same local Six Stars model adapter as Astral's text lane.
             // No private prompt exchange logs or external model fallback.
-            using var modelHttp=Client();
+            var brain=RootsChatClient.ForLocalNode();
+            string brainEndpoint=Loopback(Setting("ROOTS_TELEPHONE_MODEL_URL",brain.Endpoint.AbsoluteUri));
+            using var modelHttp=brainEndpoint==brain.Endpoint.AbsoluteUri?brain.CreateHttpClient():Client();
             using var model=new OpenAiCompatibleChatModelClient(new LocalChatModelOptions{
-                EndpointUrl=Loopback(Setting("ROOTS_TELEPHONE_MODEL_URL","http://127.0.0.1:8080/v1/chat/completions")),
+                EndpointUrl=brainEndpoint,
                 Model=Setting("ROOTS_TELEPHONE_MODEL","six-stars-gemma4"),Temperature=0.25,
                 MaxTokens=768,TimeoutSeconds=30,LogExchangesToDisk=false},modelHttp);
             pcm=new TelephonePcmPipe();

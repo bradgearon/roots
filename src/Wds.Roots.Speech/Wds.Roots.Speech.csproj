@@ -9,6 +9,7 @@
   </Target>
   <ItemGroup>
     <ProjectReference Include="../Wds.Roots.Api/Wds.Roots.Api.csproj" />
+    <ProjectReference Include="../Wds.Roots.Client/Wds.Roots.Client.csproj" />
     <ProjectReference Include="../Wds.Roots.Tree/Wds.Roots.Tree.csproj" />
     <ProjectReference Include="$(SixStarsRoot)/src/Wds.SixStars.Api/Wds.SixStars.Api.csproj" />
     <PackageReference Include="NAudio" Version="3.1.1-preview.1" />

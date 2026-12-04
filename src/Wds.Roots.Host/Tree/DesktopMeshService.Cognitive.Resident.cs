@@ -18,10 +18,17 @@ internal sealed partial class DesktopMeshService
         residentMonitor=Task.Run(async()=>{
             try{
                 while(!_lifetime.IsCancellationRequested){
-                    var observation=await backend.ProbeAsync(_lifetime.Token);
+                    var residency=BrainResidency.Observation;
+                    var observation=residency.Ready?await backend.ProbeAsync(_lifetime.Token):new ResidentCognitiveBackend.Observation(null,true);
                     var previous=Interlocked.Exchange(ref residentObservation,observation);
                     if(previous!=observation)KickCognitive();
-                    await Task.Delay(TimeSpan.FromSeconds(5),_lifetime.Token);
+                    // Managed controllers announce readiness and disconnect. Only
+                    // legacy providers or an unsuccessful ready probe need retries.
+                    using var next=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    if(!residency.Managed||residency.Ready&&observation.Model==null)
+                        next.CancelAfter(TimeSpan.FromSeconds(residency.Managed?2:5));
+                    try{await BrainResidency.WaitForStateChangeAsync(residency.Version,next.Token);}
+                    catch(OperationCanceledException) when(!_lifetime.IsCancellationRequested){}
                 }
             }catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){}
         });
@@ -36,6 +43,10 @@ internal sealed partial class DesktopMeshService
     async Task ExecuteResidentCognitiveAsync(CognitiveTurn turn,ResidentCognitiveBackend.Provider provider)
     {
         var backend=residentCognitive??throw new CognitiveCapacityChanged("Six Stars intelligence is unavailable.");
+        AstroBrainResidency.Lease? lease;
+        try{lease=await BrainResidency.AcquireAsync(false,_lifetime.Token);}
+        catch(AstroResidencyBlocked){throw new CognitiveCapacityChanged("Astro is releasing or warming resident intelligence; retrying.");}
+        using var brainLease=lease;
         string creator=turn.Info.Owner;
         AstroComputeRuntime? runtime;
         IDisposable? reservation;
@@ -49,7 +60,7 @@ internal sealed partial class DesktopMeshService
                 throw new CognitiveCapacityChanged("Astro request capacity changed; retrying.");
             residentCognitiveRunning=true;
         }
-        using var stop=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        using var stop=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token,lease?.Token??CancellationToken.None);
         stop.CancelAfter(TimeSpan.FromMinutes(5));
         var ct=stop.Token;
         void Require(){
@@ -100,6 +111,9 @@ internal sealed partial class DesktopMeshService
             var result=await backend.CompleteAsync(provider,tokens,ct);
             Require();
             CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
+        }
+        catch(OperationCanceledException) when(lease?.Token.IsCancellationRequested==true&&!_lifetime.IsCancellationRequested){
+            throw new CognitiveCapacityChanged("Astro suspended resident intelligence for desktop GPU resources.");
         }
         catch(ResidentCognitiveBackend.BusyException){
             throw new CognitiveCapacityChanged("The already-loaded Six Stars model is busy; retrying.");
