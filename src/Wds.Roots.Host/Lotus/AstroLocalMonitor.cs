@@ -130,7 +130,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
         string[] candidates = OperatingSystem.IsWindows() ?
             [Path.Combine(Environment.SystemDirectory,"nvidia-smi.exe"),
              Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe"),
-             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe")] :
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"System32","nvidia-smi.exe")] :
             OperatingSystem.IsLinux()?["/usr/bin/nvidia-smi"]:[];
         string? path=candidates.FirstOrDefault(p=>Path.IsPathFullyQualified(p)&&File.Exists(p));
         if (path==null) return [];
