@@ -84,6 +84,7 @@ internal static class LotusNodeHost
             routes.MapPost("/mesh/compute/policy",(AstroSharePolicy policy)=>{mesh.SetComputePolicy(policy);return Results.Json(new{ok=true});});
             routes.MapPost("/mesh/compute/grant",(Grant g)=>{mesh.SetComputeGrant(g.Pin,g.Enabled);return Results.Json(new{ok=true});});
             CognitiveLotusRoutes.Map(routes,()=>mesh);
+            DevelopmentLotusRoutes.Map(routes,()=>mesh);
             routes.MapGet("/lotus/poetic/status",()=>Results.Json(mesh.PoeticStatus()));
             routes.MapPost("/lotus/poetic/prepare",async(PoeticPrepare p,HttpContext ctx)=>Results.Json(await mesh.PreparePoeticAsync(p,ctx.RequestAborted)));
             routes.MapPost("/lotus/poetic/stop",()=>Results.Json(mesh.StopPoetic()));

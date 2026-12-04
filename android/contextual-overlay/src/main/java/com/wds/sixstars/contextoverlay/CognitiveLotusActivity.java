@@ -77,6 +77,7 @@ public final class CognitiveLotusActivity extends Activity {
         LinearLayout row=new LinearLayout(this);
         action(row,"New Lotus",this::createDialog);action(row,"My Lotuses",this::browse);action(row,"Join / open",this::openDialog);
         body.addView(row);
+        body.addView(RootsUi.action(this,"Development",()->startActivity(new Intent(this,DevelopmentLotusActivity.class))));
         status=RootsUi.text(this,"Choose a bound primary device.",13,RootsUi.MUTED,false);body.addView(status);
         leaderPresence=RootsUi.text(this,"Mesh · select a Lotus leader",13,RootsUi.ACCENT,true);body.addView(leaderPresence);
         heading=RootsUi.text(this,"No Lotus selected",16,RootsUi.TEXT,true);heading.setTextIsSelectable(true);body.addView(heading);

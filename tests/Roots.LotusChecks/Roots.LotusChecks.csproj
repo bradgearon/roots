@@ -17,5 +17,7 @@
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentDocumentation.cs" Link="DevelopmentDocumentation.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWorkspaceIndex.cs" Link="DevelopmentWorkspaceIndex.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentContainerValidator.cs" Link="DevelopmentContainerValidator.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentNativeCache.cs" Link="DevelopmentNativeCache.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWindowsValidator.cs" Link="DevelopmentWindowsValidator.cs" />
   </ItemGroup>
 </Project>

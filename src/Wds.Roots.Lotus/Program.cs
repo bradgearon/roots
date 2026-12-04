@@ -11,6 +11,7 @@ internal static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if(args.Contains("--development",StringComparer.Ordinal)){Application.Run(new DevelopmentLotusWindow());return;}
         if(args.Contains("--poetic",StringComparer.Ordinal)){Application.Run(new PoeticLotusWindow());return;}
         string phone=Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"";
         for(int i=0;i+1<args.Length;i++)if(args[i]=="--phone")phone=args[i+1];

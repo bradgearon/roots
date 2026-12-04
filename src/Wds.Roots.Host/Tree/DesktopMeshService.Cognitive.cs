@@ -332,7 +332,8 @@ internal sealed partial class DesktopMeshService
             try{
                 if(op==EmotionOp)return HandleEmotion(member,request,encounter);
                 object result;
-                if(op==CognitiveCatalogOp){
+                if(IsDevelopmentControl(op))result=DevelopmentControl(member,op,request["data"]);
+                else if(op==CognitiveCatalogOp){
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
                     var plan=PlanCognitive(member);

@@ -103,14 +103,18 @@ internal sealed partial class DesktopMeshService
     // Save only the actually common token prefix, never the chat template's
     // operation-specific suffix. The durable textual understanding survives
     // even if the configured engine cannot export a compatible slot.
-    static async Task<(PoeticCheckpoint Manifest,int[] Tokens)> SaveUnderstandingAsync(
-        PoeticBackend engine,DevelopmentRunner runner,Guid run,string destination,CancellationToken ct)
+    static async Task<int[]> UnderstandingPrefixAsync(PoeticBackend engine,DevelopmentRunner runner,CancellationToken ct)
     {
         var a=await engine.TemplateAsync([new("user",runner.SharedPrefix+"A")],ct,cognitive:true);
         var b=await engine.TemplateAsync([new("user",runner.SharedPrefix+"Z")],ct,cognitive:true);
         int n=0;while(n<Math.Min(a.Length,b.Length)&&a[n]==b[n])n++;
         if(n<16)throw new InvalidDataException("No useful common understanding prefix.");
-        int[] prefix=a[..n];
+        return a[..n];
+    }
+    static async Task<(PoeticCheckpoint Manifest,int[] Tokens)> SaveUnderstandingAsync(
+        PoeticBackend engine,DevelopmentRunner runner,Guid run,string destination,CancellationToken ct)
+    {
+        int[] prefix=await UnderstandingPrefixAsync(engine,runner,ct);
         var prefill=await engine.CompleteAsync(prefix,0,ct,temperature:0);
         var index=await engine.SaveAsync(run,1,prefix,PoeticCache.EmptyDigest,ct);
         File.Copy(index.FilePath,destination,false);
@@ -177,8 +181,10 @@ internal sealed partial class DesktopMeshService
 
     // Selected remote design stages run through the existing authenticated
     // cognitive control path. No remote filesystem or write permission.
-    async Task ExecuteDevelopmentRemoteAsync(DevelopmentRequest request,DevelopmentOperationGrant grant,
-        DevelopmentWorkspace workspace,DevelopmentRunner runner,CancellationToken ct)
+    sealed record DevelopmentRemoteWork(DevelopmentOperationGrant Grant,DevelopmentRemoteOperation Remote,string Objective);
+    sealed record DevelopmentRemoteOutcome(DevelopmentRemoteOperation Remote,string Status,string? Summary=null);
+    DevelopmentRemoteWork PrepareDevelopmentRemote(DevelopmentRequest request,DevelopmentOperationGrant grant,
+        DevelopmentWorkspace workspace,DevelopmentRunner runner)
     {
         if(!PrivateAllowed(grant.Peer)||grant.Peer==_identity.Pin)
             throw new IOException("Design worker binding withdrawn.");
@@ -209,34 +215,74 @@ internal sealed partial class DesktopMeshService
             runner.SaveRemoteOperation(remote);
         }else if(remote.Peer!=grant.Peer||remote.PromptDigest!=digest||!remote.Evidence.SequenceEqual(evidence))
             throw new IOException("Previously delegated evidence changed.");
+        return new(grant,remote,objective);
+    }
+
+    async Task<DevelopmentRemoteOutcome> CollectDevelopmentRemoteAsync(DevelopmentRemoteWork work,CancellationToken ct)
+    {
+        var (grant,remote,objective)=work;
+        if(remote.Status=="Returned"&&!string.IsNullOrWhiteSpace(remote.Summary))return new(remote,"Returned",remote.Summary);
+        if(remote.Status is "Failed" or "Interrupted")return new(remote,remote.Status);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         var token=deadline.Token;
-        var created=await CreateCognitiveOnAsync(grant.Peer,new CognitiveCreate(remote.Job,"Development design: "+grant.Operation,objective),token);
-        if(created.Info.Address!=remote.Address||created.Info.Worker!=null)throw new InvalidDataException("Remote design identity.");
-        int after=0;
-        while(after<256){
-            token.ThrowIfCancellationRequested();
-            if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
-            var view=await OpenCognitiveAsync(new CognitiveOpen(remote.Address,after),token);
-            foreach(var e in view.Events){
-                after=e.Sequence;
-                if(e.RequestId!=remote.Job)continue;
-                if(e.Kind=="Output"){
-                    if(e.Actor!=grant.Peer||string.IsNullOrWhiteSpace(e.Text)||e.Text.Length>1600||
-                        e.Text.Contains("<think>",StringComparison.OrdinalIgnoreCase)||e.Text.Contains("</think>",StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("Remote design result bounds or identity.");
-                    if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
-                    runner.CompleteRemoteOperation(remote,e.Text);return;
+        try{
+            var created=await CreateCognitiveOnAsync(grant.Peer,new CognitiveCreate(remote.Job,"Development design: "+grant.Operation,objective),token);
+            if(created.Info.Address!=remote.Address||created.Info.Worker!=null)throw new InvalidDataException("Remote design identity.");
+            int after=0;
+            while(after<256){
+                token.ThrowIfCancellationRequested();
+                if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
+                var view=await OpenCognitiveAsync(new CognitiveOpen(remote.Address,after),token);
+                foreach(var e in view.Events){
+                    after=e.Sequence;
+                    if(e.RequestId!=remote.Job)continue;
+                    if(e.Kind=="Output"){
+                        if(e.Actor!=grant.Peer||string.IsNullOrWhiteSpace(e.Text)||e.Text.Length>1600||
+                            e.Text.Contains("<think>",StringComparison.OrdinalIgnoreCase)||e.Text.Contains("</think>",StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Remote design result bounds or identity.");
+                        if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
+                        return new(remote,"Returned",e.Text);
+                    }
+                    if(e.Kind is "Failed" or "Interrupted")return new(remote,e.Kind);
                 }
-                if(e.Kind is "Failed" or "Interrupted"){
-                    runner.SaveRemoteOperation(remote with{Status=e.Kind});
-                    throw new IOException("Remote design did not complete. Inspect its retained Lotus.");
-                }
+                if(view.Events.Length==0)await Task.Delay(750,token);
             }
-            if(view.Events.Length==0)await Task.Delay(750,token);
+            return new(remote,"Pending");
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested){return new(remote,"Pending");}
+        catch(Exception e) when(!ct.IsCancellationRequested&&e is IOException or InvalidDataException or
+            System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException or JsonException or TimeoutException or InvalidOperationException or ArgumentException)
+        {return new(remote,"Pending");}
+    }
+
+    // All dispatch identities are committed before any network call. The
+    // journal is single-writer: tasks only return results, never mutate it.
+    // Operations assigned to the same worker are kept in canonical order.
+    async Task ExecuteDevelopmentRemoteBatchAsync(DevelopmentRequest request,DevelopmentOperationGrant[] grants,
+        DevelopmentWorkspace workspace,DevelopmentRunner runner,CancellationToken ct)
+    {
+        var work=grants.Select(g=>PrepareDevelopmentRemote(request,g,workspace,runner)).ToArray();
+        async Task<DevelopmentRemoteOutcome[]> CollectPeerAsync(IEnumerable<DevelopmentRemoteWork> peerWork){
+            var outcomes=new List<DevelopmentRemoteOutcome>();
+            foreach(var item in peerWork){ct.ThrowIfCancellationRequested();outcomes.Add(await CollectDevelopmentRemoteAsync(item,ct));}
+            return outcomes.ToArray();
         }
-        throw new IOException("Remote design event cursor exhausted.");
+        var results=(await Task.WhenAll(work.GroupBy(w=>w.Grant.Peer,StringComparer.Ordinal).Select(CollectPeerAsync)))
+            .SelectMany(x=>x).ToDictionary(x=>x.Remote.Operation,StringComparer.Ordinal);
+        ct.ThrowIfCancellationRequested();
+        foreach(var item in work){
+            var outcome=results[item.Grant.Operation];
+            if(!PrivateAllowed(item.Grant.Peer))outcome=new(outcome.Remote,"Pending");
+            runner.SaveRemoteOperation(outcome.Remote with{Status=outcome.Status,Summary=outcome.Summary});
+        }
+        // Even when results arrive out of order, merge only the canonical
+        // completed prefix. Later returned designs are retained on resume.
+        foreach(var item in work){
+            var outcome=runner.RemoteOperation(item.Grant.Operation)!;
+            if(outcome.Status!="Returned"||outcome.Summary==null)
+                throw new IOException("Remote design pending or failed; retained job can be inspected or resumed.");
+            runner.CompleteRemoteOperation(outcome,outcome.Summary);
+        }
     }
 
     (DevelopmentSavedRequest Saved,DevelopmentResult Result,DevelopmentWorkspace Workspace,string ReceiptPath) OpenDevelopmentForApply(Guid run,CancellationToken ct)
@@ -268,7 +314,7 @@ internal sealed partial class DesktopMeshService
     internal DevelopmentApplyReceipt ApplyDevelopment(DevelopmentApplyRequest approval,CancellationToken caller)
     {
         lock(_gate){
-            if(developmentApplying||poeticActive!=null||_lifetime.IsCancellationRequested)
+            if(developmentApplying||poeticActive!=null||developmentJobTask is {IsCompleted:false}||_lifetime.IsCancellationRequested)
                 throw new InvalidOperationException("Development workspace is busy.");
             developmentApplying=true;
         }
@@ -284,9 +330,11 @@ internal sealed partial class DesktopMeshService
     internal Task<DevelopmentResult> ResumeDevelopmentAsync(Guid run,CancellationToken caller)=>
         RunDevelopmentCoreAsync(SavedDevelopmentRequest(run).Request,true,caller);
 
-    async Task<DevelopmentResult> RunDevelopmentCoreAsync(DevelopmentRequest request,bool resume,CancellationToken caller)
+    async Task<DevelopmentResult> RunDevelopmentCoreAsync(DevelopmentRequest request,bool resume,CancellationToken caller,bool managedJob=false)
     {
         request.Validate();
+        if(!managedJob&&File.Exists(JobPath(request.Run)))
+            throw new ArgumentException("Use the grant job controls to resume this run.");
         var options=request.Reasoning??new DevelopmentReasoningOptions();
         if(options.AdvisorPeer!=null&&(options.AdvisorPeer==_identity.Pin||!PrivateAllowed(options.AdvisorPeer)))
             throw new ArgumentException("Select a currently bound private advisory peer.");
@@ -295,9 +343,16 @@ internal sealed partial class DesktopMeshService
             throw new ArgumentException("Select only currently bound private knowledge peers.");
         foreach(var grant in request.OperationGrants??[])if(grant.Peer==_identity.Pin||!PrivateAllowed(grant.Peer))
             throw new ArgumentException("Select only currently bound private design workers.");
-        var validationProfile=request.ValidationProfile==null?null:
+        // Prefix chooses a trusted, owner-local profile registry, not a
+        // model/remote-controlled executable or arbitrary command string.
+        bool windowsValidation=request.ValidationProfile?.StartsWith("windows-",StringComparison.Ordinal)==true;
+        var validationProfile=request.ValidationProfile==null||windowsValidation?null:
             DevelopmentContainerValidator.Load(Path.Combine(_directory,"development-validation.json"),request.ValidationProfile);
-        string? validationDigest=validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
+        var windowsProfile=!windowsValidation?null:
+            DevelopmentWindowsValidator.Load(Path.Combine(_directory,"development-windows-validation.json"),request.ValidationProfile!);
+        string? validationDigest=windowsProfile!=null?
+            DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(windowsProfile,DevelopmentJson)):
+            validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
         var mappings=GetIntelligenceMappings();
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
         var selector=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
@@ -305,7 +360,9 @@ internal sealed partial class DesktopMeshService
             throw new ArgumentException("Select distinct Spark and FunctionGemma model files.");
         PoeticLease lease;
         lock(_gate){
-            if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying)
+            if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying||
+                (developmentJobTask is {IsCompleted:false}&&(!managedJob||developmentJobRun!=request.Run))||
+                (managedJob&&developmentJobRun!=request.Run))
                 throw new InvalidOperationException("The native intelligence slot is busy.");
             var stop=CancellationTokenSource.CreateLinkedTokenSource(caller,_lifetime.Token);
             stop.CancelAfter(TimeSpan.FromMinutes(15));
@@ -313,7 +370,8 @@ internal sealed partial class DesktopMeshService
             poeticActive=lease;
         }
         DevelopmentRunner? runner=null;
-        string? checkpoint=null;
+        string? checkpoint=null,checkpointMetadata=null,deployment=null;
+        bool keepCheckpoint=false,completed=false;
         Task watch=WatchCognitiveAsync(lease);
         try{
             string directory=DevelopmentDirectory(request.Run);
@@ -345,8 +403,9 @@ internal sealed partial class DesktopMeshService
                         throw new ArgumentException("Design grant must identify a retained workspace file.");
             using var docs=new DevelopmentDocumentation(request.Documentation??[],request.DiscoverDocumentation,
                 prior?.Persistence?.DocumentationSearches??0,prior?.Persistence?.DocumentationSources);
-            IDevelopmentValidator? validation=validationProfile==null?null:
-                new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
+            IDevelopmentValidator? validation=windowsProfile!=null?
+                new DevelopmentWindowsValidator(request.ValidationProfile!,windowsProfile,workspace,directory):
+                validationProfile==null?null:new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
             runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct),prior);
             DevelopmentReasoningBackend ReasoningBackend(PoeticBackend engine)=>new(
@@ -356,18 +415,50 @@ internal sealed partial class DesktopMeshService
             checkpoint=Path.Combine(directory,"understanding.bin");
             (PoeticCheckpoint Manifest,int[] Tokens)? retained=null;
 
-            // Numerical state is session-local; a resumed run reconstructs
-            // it from durable semantic state rather than restoring a possibly
-            // incompatible engine/model checkpoint after a process restart.
-            if(File.Exists(checkpoint))File.Delete(checkpoint);
+            checkpointMetadata=Path.Combine(directory,"understanding-cache.json");
+            // Retention is optional. The actual local deployment is hashed,
+            // not merely its model name or an operator-declared state profile.
+            if(request.RetainUnderstandingCache){
+                try{
+                    using var fingerprintDeadline=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
+                    fingerprintDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                    deployment=await DevelopmentNativeCache.FingerprintAsync(spark.Settings,spark.Profile,
+                        options.NativeThinking,fingerprintDeadline.Token);
+                    if(resume&&runner.Understood&&File.Exists(checkpointMetadata)){
+                        retained=await DevelopmentNativeCache.ReadAsync(checkpointMetadata,checkpoint,request.Run,deployment,lease.Token);
+                        if(retained.Value.Manifest.Digest!=prior?.CheckpointDigest)
+                            throw new InvalidDataException("Retained checkpoint does not match the development journal.");
+                        keepCheckpoint=true;
+                        runner.Record("context","RetainedCache","Verified retained exact local numerical state; template correlation required before restore.");
+                    }
+                }catch(Exception e) when(!lease.Token.IsCancellationRequested&&e is IOException or InvalidDataException or
+                    InvalidOperationException or UnauthorizedAccessException or JsonException or OperationCanceledException){
+                    retained=null;keepCheckpoint=false;
+                    runner.Record("context","RetainedCacheUnavailable","Use semantic context: "+e.GetType().Name);
+                }
+            }
+            if(retained==null){
+                if(File.Exists(checkpoint))File.Delete(checkpoint);
+                if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
+            }
             if(!runner.Understood||!runner.PlanSelected)
             await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
                 if(!runner.Understood)
                     await runner.ExecuteAsync(DevelopmentOperations.Understand,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
-                try{retained=await SaveUnderstandingAsync(engine,runner,request.Run,checkpoint,ct);}
+                try{
+                    if(retained==null){
+                        retained=await SaveUnderstandingAsync(engine,runner,request.Run,checkpoint,ct);
+                        if(deployment!=null){
+                            DevelopmentNativeCache.Commit(checkpointMetadata,deployment,retained.Value.Manifest);
+                            keepCheckpoint=true;
+                        }
+                    }
+                }
                 catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                     System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                    retained=null;keepCheckpoint=false;
                     if(File.Exists(checkpoint))File.Delete(checkpoint);
+                    if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
                     runner.Record("context","CheckpointUnavailable","Rebuild from durable understanding: "+e.GetType().Name);
                 }
                 return true;
@@ -390,8 +481,11 @@ internal sealed partial class DesktopMeshService
                 lease.Token.ThrowIfCancellationRequested();
                 string operation=pending[first];
                 if(grants.TryGetValue(operation,out var grant)){
-                    await ExecuteDevelopmentRemoteAsync(request,grant,workspace,runner,lease.Token);
-                    first++;continue;
+                    int remoteEnd=first+1;
+                    if(request.ParallelDesigns)while(remoteEnd<pending.Length&&grants.ContainsKey(pending[remoteEnd]))remoteEnd++;
+                    await ExecuteDevelopmentRemoteBatchAsync(request,pending[first..remoteEnd].Select(x=>grants[x]).ToArray(),
+                        workspace,runner,lease.Token);
+                    first=remoteEnd;continue;
                 }
                 int end=first+1;
                 while(end<pending.Length&&!grants.ContainsKey(pending[end]))end++;
@@ -399,8 +493,15 @@ internal sealed partial class DesktopMeshService
                 await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
                     PoeticIndex? imported=null;
                     if(retained is {} saved){
-                        try{imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);}
-                        catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException){
+                        try{
+                            var expected=await UnderstandingPrefixAsync(engine,runner,ct);
+                            if(!expected.SequenceEqual(saved.Tokens))
+                                throw new InvalidDataException("Current template prefix differs from retained state.");
+                            imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);
+                        }
+                        catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
+                            System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                            keepCheckpoint=false;
                             runner.Record("context","RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                         }
                     }
@@ -415,7 +516,7 @@ internal sealed partial class DesktopMeshService
                                 runner.Record(stage,"Restore","Restored the exact shared Spark prefix.");
                             }catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                                 System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
-                                imported=null;
+                                imported=null;keepCheckpoint=false;
                                 await engine.ClearSlotAsync(ct);
                                 runner.Record(stage,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                             }
@@ -426,7 +527,7 @@ internal sealed partial class DesktopMeshService
                 },developmentThinking:options.NativeThinking);
                 first=end;
             }
-            runner.Finish("Completed",runner.CompletionDetail);
+            runner.Finish("Completed",runner.CompletionDetail);completed=true;
             return runner.Result();
         }catch(OperationCanceledException) when(runner!=null){
             runner.Finish("Interrupted","Run cancelled or its time/resource budget expired. Staged files retained.");
@@ -436,10 +537,13 @@ internal sealed partial class DesktopMeshService
             return runner.Result();
         }finally{
             try{
-                if(checkpoint!=null&&File.Exists(checkpoint)){
-                    try{File.Delete(checkpoint);}
-                    catch(IOException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
-                    catch(UnauthorizedAccessException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                if(!keepCheckpoint||completed){
+                    foreach(string? path in new[]{checkpointMetadata,checkpoint}){
+                        if(path==null||!File.Exists(path))continue;
+                        try{File.Delete(path);}
+                        catch(IOException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                        catch(UnauthorizedAccessException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                    }
                 }
             }finally{await FinishPoeticAsync(lease,watch);}
         }

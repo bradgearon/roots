@@ -56,10 +56,11 @@ internal sealed class CognitiveLotusWindow:Form
         var copy=new Button{Text="Copy selected address",AutoSize=true};
         var telephone=new Button{Text="Telephone",AutoSize=true};
         var poetic=new Button{Text="Poetic experiment",AutoSize=true};
+        var development=new Button{Text="Development",AutoSize=true};
         var meshSetup=new Button{Text="Mesh setup / invitation",AutoSize=true};
         var manageJoins=new Button{Text="Manage join requests",AutoSize=true};
         Add(left,Label("Owned and attached Lotuses"));Add(left,list,SizeType.Percent,100);
-        Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic));
+        Add(left,address);Add(left,open);Add(left,copy);Add(left,manageJoins);Add(left,meshSetup);Add(left,Bar(telephone,poetic,development));
         telephone.Enabled=LotusNodeInstance.Slot==1;
         Add(right,Label("Intelligence · one compatible local model"));
         Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));Add(right,Picker(model,"GGUF model|*.gguf"));
@@ -90,6 +91,7 @@ internal sealed class CognitiveLotusWindow:Form
         manageJoins.Click+=async(_,_)=>await Guard(ManageJoinsAsync);
         telephone.Click+=(_,_)=>new LotusWindow(Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"").Show(this);
         poetic.Click+=(_,_)=>new PoeticLotusWindow().Show(this);
+        development.Click+=(_,_)=>new DevelopmentLotusWindow().Show(this);
         create.Click+=async(_,_)=>await Guard(CreateAsync);
         send.Click+=async(_,_)=>await Guard(SendAsync);
         prepare.Click+=async(_,_)=>await Guard(PrepareAsync);

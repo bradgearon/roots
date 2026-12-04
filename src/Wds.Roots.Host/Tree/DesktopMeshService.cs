@@ -304,7 +304,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                         if(first&&op==ExpressionComposeOp){
                             await AcceptExpressionAsync(tls,member,grant,enroll,request,work.Token);return;
                         }
-                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp or CognitiveJoinOp or CognitiveDecideOp or EmotionOp){
+                        if(first&&(op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp or CognitiveJoinOp or CognitiveDecideOp or EmotionOp||IsDevelopmentControl(op))){
                             await AcceptCognitiveControlAsync(tls,member,grant,enroll,request,work.Token);return;
                         }
                         if(first&&op==CognitiveWorkerPrepareOp){
@@ -610,6 +610,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         await DrainMappedWorkerPreparationAsync();
         await StopResidentCognitiveAsync();
         await DisposeBrainResidencyAsync();
+        await DrainDevelopmentJobAsync();
         await DrainPoeticAsync();
         if(presenceWorker!=null)await presenceWorker;
         WakeLive();if(liveWorker!=null)await liveWorker;

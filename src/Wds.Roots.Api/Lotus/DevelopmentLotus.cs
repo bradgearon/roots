@@ -8,7 +8,7 @@ namespace Wds.Roots.Api.Lotus;
 // An explicit implementation grant permits staged writes, never publication.
 public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objective,
     bool Implement,string[] Scope,string[]? Documentation=null,
-    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null,DevelopmentOperationGrant[]? OperationGrants=null)
+    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null,DevelopmentOperationGrant[]? OperationGrants=null,bool ParallelDesigns=false,bool RetainUnderstandingCache=false)
 {
     public void Validate()
     {
