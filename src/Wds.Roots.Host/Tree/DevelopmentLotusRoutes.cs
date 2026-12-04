@@ -1,0 +1,25 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using Wds.Roots.Api.Lotus;
+
+namespace Wds.Roots.Host;
+
+internal static class DevelopmentLotusRoutes
+{
+    internal static void Map(RouteGroupBuilder group,Func<DesktopMeshService> mesh)
+    {
+        // Inherit DesktopRootsHost's loopback + owner token authorization.
+        // Browser origins and referers are explicitly blocked, as for native
+        // cognitive control. Never register these routes on the LAN bridge.
+        var routes=group.MapGroup("/lotus/development");
+        routes.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||
+                invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        routes.MapPost("/run",async (DevelopmentRequest request,HttpContext ctx)=>
+            Results.Json(await mesh().RunDevelopmentAsync(request,ctx.RequestAborted)));
+        routes.MapGet("/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentStatus(run)));
+        routes.MapGet("/{run:guid}/workspace",(Guid run)=>
+            Results.Json(new {path=mesh().DevelopmentWorkspacePath(run)}));
+    }
+}
