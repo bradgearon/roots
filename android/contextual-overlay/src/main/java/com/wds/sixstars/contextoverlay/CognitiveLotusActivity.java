@@ -38,7 +38,7 @@ public final class CognitiveLotusActivity extends Activity {
     private CognitiveLotusClient client;
     private TextView status,heading,transcript,addressLabel,leaderPresence;
     private EditText composer;
-    private ScrollView scroll;
+    private LotusTranscriptScrollView scroll;
     private boolean active,closed,busy,polling;
     private String address="",pendingId="",pendingText="",pendingAddress="";
     private String createId="",createPrimary="",createTitle="",createObjective="",createWorker="";
@@ -85,9 +85,18 @@ public final class CognitiveLotusActivity extends Activity {
         TextView share=RootsUi.action(this,"Share",this::shareAddress);addressRow.addView(share,new LinearLayout.LayoutParams(0,-2,1));body.addView(addressRow);
         LinearLayout buttons=new LinearLayout(this);
         action(buttons,"Copy address",this::copyAddress);action(buttons,"Add Axons",this::addAxons);action(buttons,"Manage joins",this::manageJoins);body.addView(buttons);
-        scroll=new ScrollView(this);scroll.setFillViewport(true);
-        transcript=RootsUi.text(this,"Create a Lotus or open a shared address.",15,RootsUi.TEXT,false);
-        transcript.setTextIsSelectable(true);transcript.setPadding(0,dp(10),0,dp(12));scroll.addView(transcript);
+        scroll=new LotusTranscriptScrollView(this);
+        transcript=new TextView(this){
+            @Override protected void onSelectionChanged(int start,int end){
+                super.onSelectionChanged(start,end);
+                if(scroll!=null)scroll.selectionChanged();
+            }
+        };
+        transcript.setTextSize(15);transcript.setTextColor(RootsUi.TEXT);
+        transcript.setTextIsSelectable(true);
+        transcript.setText("Create a Lotus or open a shared address.",TextView.BufferType.EDITABLE);
+        transcript.setPadding(0,dp(10),0,dp(12));scroll.addView(transcript);
+        scroll.setTranscript(transcript);
         body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         composer=edit("Additional instruction…",6000,3);body.addView(composer);
         body.addView(RootsUi.action(this,"Send instruction",this::send));
@@ -407,7 +416,8 @@ public final class CognitiveLotusActivity extends Activity {
     private void select(String value){
         String primary=CognitiveLotusClient.primary(value);address=value;cursor=0;joinAddress="";joinId="";joinNodes.clear();
         addressLabel.setText(value);heading.setText("Connecting to "+primary.substring(0,12)+"…");updateLeaderPresence();
-        transcript.setText("");composer.setText("");if(pendingAddress.equals(value))composer.setText(pendingText);
+        transcript.setText("",TextView.BufferType.EDITABLE);scroll.resetTranscript();
+        composer.setText("");if(pendingAddress.equals(value))composer.setText(pendingText);
         getPreferences(MODE_PRIVATE).edit().putString("lastAddress",address).apply();schedule(0);
     }
     private void copyAddress(){
@@ -454,9 +464,14 @@ public final class CognitiveLotusActivity extends Activity {
             text.append("\n");next=e.getInt("sequence");
         }
         if(next>cursor||cursor==0){
-            boolean follow=scroll.getChildAt(0).getBottom()-scroll.getHeight()-scroll.getScrollY()<dp(80);
-            if(cursor==0)transcript.setText(text);else transcript.append(text);
-            cursor=next;if(follow)scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
+            if(cursor==0)transcript.setText(text,TextView.BufferType.EDITABLE);else{
+                // Keep a live text selection anchored when new entries arrive.
+                int start=transcript.getSelectionStart(),end=transcript.getSelectionEnd();
+                transcript.append(text);
+                if(start>=0&&end>=0&&start!=end&&transcript.getText() instanceof android.text.Spannable spans)
+                    android.text.Selection.setSelection(spans,start,end);
+            }
+            cursor=next;scroll.contentChanged();
         }
         schedule(cursor<summary.getInt("eventCount")?0:1500);
     }

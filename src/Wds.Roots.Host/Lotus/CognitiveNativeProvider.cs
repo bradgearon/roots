@@ -27,19 +27,21 @@ internal static class CognitiveNativeProvider
             string? engine=mapping.EnginePath??new[]{Path.Combine(root,"Release","llama-server.exe"),Path.Combine(root,"llama-server.exe")}
                 .FirstOrDefault(File.Exists)??legacy?.EnginePath;
             if(engine==null||!File.Exists(engine))return new(null,"lotus_experimental_engine_missing");
-            string directory=Path.GetDirectoryName(engine)!;
-            if(!File.Exists(Path.Combine(directory,"llama.dll"))||
-                mapping.GpuLayers!=0&&!File.Exists(Path.Combine(directory,"ggml-cuda.dll")))
-                return new(null,"lotus_experimental_engine_missing");
-            Selection Select(string model)
+            Selection Select(string model,bool explicitlyConfigured=false)
             {
-                if(!File.Exists(model)||ReadArchitecture(model) is not ("llama" or "qwen2" or "qwen3"))
-                    return new(null,"lotus_experimental_model_missing");
-                var provider=new PoeticProvider(engine,model,mapping.GpuLayers,mapping.QuestPages,true,mapping.RetainPages,1);
+                if(!File.Exists(model))return new(null,"lotus_experimental_model_missing");
+                // A bounded metadata hint selects the cache adapter; it is not a file verification.
+                // An explicitly configured model is trusted even if its architecture is unfamiliar.
+                string architecture=ReadArchitecture(model)??"unknown";
+                if(!explicitlyConfigured&&!IntelligenceCacheLayout.Supports(architecture))return new(null,"lotus_experimental_model_missing");
+                if(mapping.CacheMode==IntelligenceCacheLayout.Paged&&!IntelligenceCacheLayout.SupportsSparse(architecture))
+                    return new(null,"lotus_cache_mode_unsupported");
+                var layout=IntelligenceCacheLayout.Select(architecture!,mapping.CacheMode,mapping.GpuLayers,mapping.QuestPages);
+                var provider=layout.Configure(engine,model,mapping.GpuLayers,mapping.RetainPages) with{StateProfile=mapping.StateProfile};
                 provider.Validate();return new(provider,null);
             }
-            if(mapping.ModelPath!=null)return Select(mapping.ModelPath);
-            if(legacy!=null&&(ReadArchitecture(legacy.ModelPath) is "llama" or "qwen2" or "qwen3"))return Select(legacy.ModelPath);
+            if(mapping.ModelPath!=null)return Select(mapping.ModelPath,true);
+            if(legacy!=null){var previous=Select(legacy.ModelPath);if(previous.Settings!=null)return previous;}
             string models=Path.Combine(AiRuntimeRoot.Resolve(),"models","llm");
             if(!Directory.Exists(models))return new(null,"lotus_experimental_model_missing");
             var options=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=2,
@@ -51,10 +53,13 @@ internal static class CognitiveNativeProvider
                     !f.Name.Contains("-of-",StringComparison.OrdinalIgnoreCase)&&
                     !f.Name.Contains("-base",StringComparison.OrdinalIgnoreCase)&&
                     !f.Name.Contains("embedding",StringComparison.OrdinalIgnoreCase))
-                .OrderBy(f=>f.Length).ThenBy(f=>f.FullName,StringComparer.Ordinal);
+                // Prefer the installed Six Stars Gemma E4B for an unconfigured
+                // cognitive mapping; its GGUF architecture is still validated.
+                .OrderBy(f=>f.Name.Equals(ResidentCognitiveBackend.ModelFile,StringComparison.OrdinalIgnoreCase)?0:1)
+                .ThenBy(f=>f.Length).ThenBy(f=>f.FullName,StringComparer.Ordinal);
             foreach(var file in candidates){
-                if(ReadArchitecture(file.FullName) is not ("llama" or "qwen2" or "qwen3"))continue;
-                return Select(file.FullName);
+                var candidate=Select(file.FullName);
+                if(candidate.Settings!=null)return candidate;
             }
             return new(null,"lotus_experimental_model_missing");
         }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException){
@@ -62,8 +67,8 @@ internal static class CognitiveNativeProvider
         }
     }
 
-    // Bounded read of GGUF metadata, not a filename-based claim of model
-    // compatibility. The native adapter independently validates its layout.
+    // Bounded metadata hint for selecting the cache adapter, not asset verification.
+    // Actual loading is delegated to the configured engine.
     internal static string? ReadArchitecture(string path)
     {
         try{

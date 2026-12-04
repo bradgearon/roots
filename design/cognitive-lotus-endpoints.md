@@ -23,6 +23,8 @@ For example:
       "modelPath": null,
       "gpuLayers": 99,
       "questPages": 16,
+      "cacheMode": "auto",
+      "stateProfile": null,
       "allowCpuFallback": true,
       "retainPages": false
     },
@@ -39,23 +41,59 @@ For example:
 Null paths use the installed custom b11960 engine, compatible prior local
 settings or deterministic discovery of a compatible installed GGUF in the
 shared AI runtime. An explicit absolute path takes precedence. Explicitly
-missing or incompatible models are not silently substituted. The pinned
-native paging engine currently supports plain full-attention Llama,
-Qwen2 and Qwen3, not the loaded Gemma4 model. GPU remains preferred,
+missing models are not silently substituted. The local configuration is trusted;
+Roots does not hash the engine/model, scan DLLs or probe the engine version.
+A bounded GGUF metadata hint selects an architecture-specific cache adapter;
+explicitly configured unfamiliar models use the opaque native path. Plain full-attention
+Llama, Qwen2 and Qwen3 retain experimental page modes. Gemma 4 is admitted
+through the exact native slot adapter, with sparse page kernels disabled. GPU remains preferred,
 with an opt-in/out CPU fallback setting for eligible leader-only requests.
 
 The node resolves the need, checks owner authorization and Astro resources,
-prepares the model/engine fingerprint if necessary, and launches the model
-process automatically when execution is admitted. Prepared profiles are
-reused if their files remain unchanged. Native model processes and their
+selects the configured engine and model, and launches the process automatically
+when execution is admitted. The engine reports its own loading failures.
+The configured paths are not inspected for byte identity. Native model processes and their
 page registries are currently isolated by turn/lease and unloaded afterward;
 a long-lived model process with safe cross-turn KV reset is a separate
 optimization. Neither node downloads or builds unknown assets at request time.
 The optional secondary native-state worker resolves its own configured model,
-and accepts only a matching verified profile. Its preparation handshake is
+and accepts only a matching operator-declared state profile. Its preparation handshake is
 automatic for an explicitly authorized private worker; both nodes must run
 the current worker protocol. The existing one-use Poetic experiment remains
 separate from ordinary cognitive task mapping.
+
+Cache modes are owner-local: auto selects the architecture's supported
+path, exact uses the opaque native sequence slot, and paged requires an
+experimental sparse-capable model and the patched engine. Gemma 4 auto and exact use the
+llama.cpp engine's own mixed sliding-window/global cache serialization,
+including any shared-layer storage. Quest selection and Roots V/KV sidecars
+are disabled for Gemma. Its local turn explicitly saves, erases and restores
+the numerical slot before inference; a remote worker receives two exact
+revisions over the existing content-addressed Axon transfer. The native
+profile describes the operator-declared compatible deployment and cache policy.
+For numerical exchange set the same stateProfile string on both nodes, for
+example gemma4-e4b-q6-deployment-1. The operator must use compatible model
+weights and engine state formats and change the label when those change.
+No model/engine file hashes are computed. Local-only inference needs no label.
+Actual transferred checkpoint blocks still have integrity checks. Update both
+nodes before attempting state exchange. Prefill requests sample at most one
+next token and discard its text, requiring that the original prompt remains cached.
+The existing 4096-token slot and 384 MiB checkpoint bound still apply;
+exact transport is not a claim of sparse hydration or full cross-turn
+cache persistence. Actual Gemma CPU/GPU equivalence and cache hit rate must
+be qualified on the selected model and hardware.
+
+To qualify a real installed Gemma 4 model without two simultaneous model
+loads, run:
+```powershell
+python tests/native/gemma-exact-cache-smoke.py <absolute-engine> <absolute-gemma-gguf> --gpu
+```
+Omit --gpu for CPU. The test crosses a 512-token window, exports two
+revisions, clears/restores the local slot, and restores the revisions in
+a new model process. It checks exact saved/restored byte and token counts,
+deterministic output and near-full prompt reuse. A failure is not a
+qualification success. This test does not substitute for a two-device
+authenticated mesh run.
 
 The optional Six Stars resident adapter can be selected explicitly by mapping
 both intelligence.cognitive and intelligence.context-rank to six-stars on
@@ -130,8 +168,7 @@ addresses remain intact. No per-Lotus desktop grant or model selection screen
 is required. The leader resolves the saved native provider if present; otherwise
 it discovers the installed pinned experimental CUDA engine and selects the
 smallest compatible installed full-attention Llama/Qwen2/Qwen3 GGUF from the
-shared AI runtime. The native preparation path verifies engine, model and
-profile. If these assets are absent, it reports that actual prerequisite;
+shared AI runtime. Native preparation resolves the configured paths and cache mode. If these assets are absent, it reports that actual prerequisite;
 it does not silently start ordinary chat inference, download weights, or
 substitute a translation model.
 

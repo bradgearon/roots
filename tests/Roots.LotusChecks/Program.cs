@@ -11,6 +11,50 @@ static async Task Throws<T>(Task operation) where T : Exception
 }
 static TranslationRequest Input(string text) => new() { Text = text, TargetLang = "en" };
 
+// Architecture and policy are selected before a model process is launched.
+var gemmaCache=IntelligenceCacheLayout.Select("gemma4","auto",99,16);
+Check(gemmaCache.Topology==IntelligenceCacheTopology.MixedWindowAndGlobal&&gemmaCache.MayShareLayerStorage&&
+    !gemmaCache.UsesPages&&gemmaCache.QuestPages==0&&gemmaCache.RequiresExactLocalRestore&&
+    gemmaCache.Format=="llama.slot-v4"&&gemmaCache.FlashAttention(true)=="auto","Gemma exact native cache adapter.");
+var gemmaProvider=gemmaCache.Configure("engine","model",99,true);
+Check(!gemmaProvider.PagedValues&&!gemmaProvider.RetainPages&&gemmaProvider.QuestPages==0,
+    "Gemma must never activate sparse page retention or Quest.");
+Check(IntelligenceCacheLayout.FromProvider("gemma4",gemmaProvider)==gemmaCache,"Prepared Gemma layout matches selection.");
+try{IntelligenceCacheLayout.Select("gemma4","paged",99,16);throw new Exception("Expected Gemma sparse rejection.");}
+catch(InvalidOperationException){}
+var llamaCache=IntelligenceCacheLayout.Select("llama","auto",99,16);
+var qwenCache=IntelligenceCacheLayout.Select("qwen3","auto",0,16);
+Check(llamaCache.Transport==IntelligenceCacheTransport.CudaPairedPages&&llamaCache.QuestPages==16&&
+    llamaCache.FlashAttention(true)=="on","Existing CUDA cache adapter.");
+Check(qwenCache.Transport==IntelligenceCacheTransport.CpuValuePages&&qwenCache.FlashAttention(true)=="off",
+    "Existing CPU cache adapter.");
+Check(gemmaCache.CompatibilityKey!=llamaCache.CompatibilityKey&&
+    IntelligenceCacheLayout.Select("qwen3","exact",0,16).CompatibilityKey!=qwenCache.CompatibilityKey,
+    "Architecture and cache formats cannot share fingerprints.");
+Check(!IntelligenceCacheLayout.Supports("gemma4-assistant")&&!IntelligenceCacheLayout.Supports("qwen3next"),
+    "Unqualified architectures fail closed.");
+var oldMapping=System.Text.Json.JsonSerializer.Deserialize<IntelligenceModelMapping>(
+    "{\"backend\":\"native-kv\"}",new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+Check(oldMapping?.CacheMode=="auto","Existing mapping without cacheMode retains automatic selection.");
+oldMapping!.Validate();
+
+// Local engine selection requires no declared shared profile or known architecture.
+var opaque=IntelligenceCacheLayout.Select("unknown","auto",99,16);
+Check(opaque.Topology==IntelligenceCacheTopology.Opaque&&!opaque.UsesPages&&opaque.QuestPages==0,
+    "Unknown local architectures use native inference without sparse paging.");
+Check(!IntelligenceStateProfile.CanShare(gemmaProvider,gemmaCache),"No asset identity required for local use.");
+var shared=gemmaProvider with{StateProfile="gemma4-e4b-q6-deployment-1"};
+Check(IntelligenceStateProfile.CanShare(shared,gemmaCache),"Declared state sharing profile.");
+Check(IntelligenceStateProfile.Create(shared,gemmaCache)==IntelligenceStateProfile.Create(
+    shared with{EnginePath="other-engine",ModelPath="other-model"},gemmaCache),
+    "Shared state profile does not depend on paths or file contents.");
+Check(IntelligenceStateProfile.Create(shared,gemmaCache)!=IntelligenceStateProfile.Create(
+    shared with{StateProfile="other-deployment"},gemmaCache),"Different declarations must not exchange state.");
+Check(NativePrefillContract.IsComplete(120,120,0)&&NativePrefillContract.IsComplete(120,120,1),
+    "Prefill allows zero or one sampled token when the original prompt remains cached.");
+Check(!NativePrefillContract.IsComplete(120,121,1)&&!NativePrefillContract.IsComplete(120,119,0)&&
+    !NativePrefillContract.IsComplete(120,120,2),"Reject altered prompt cache and extra generation.");
+
 var fake = new ControlledTranslation();
 var lotus = new LocalTranslationLotus(fake, 4);
 using var cancelled = new CancellationTokenSource();

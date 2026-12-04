@@ -12,18 +12,18 @@ public static class IntelligenceNeeds
         Transcription="speech.transcribe",Vision="intelligence.vision";
 }
 public sealed record IntelligenceModelMapping(string Backend,string? EnginePath=null,string? ModelPath=null,
-    int GpuLayers=99,int QuestPages=16,bool AllowCpuFallback=true,bool RetainPages=false)
+    int GpuLayers=99,int QuestPages=16,bool AllowCpuFallback=true,bool RetainPages=false,string CacheMode=IntelligenceCacheLayout.Auto,string? StateProfile=null)
 {
     public const string Native="native-kv",Resident="six-stars-resident";
     public void Validate()
     {
-        if(Backend is not (Native or Resident)||GpuLayers is not (0 or 99)||
+        if(Backend is not (Native or Resident)||!IntelligenceCacheLayout.ValidMode(CacheMode)||!IntelligenceStateProfile.Valid(StateProfile)||GpuLayers is not (0 or 99)||
             (QuestPages!=0&&QuestPages is <2 or >256))
             throw new ArgumentException("Unsupported local intelligence model configuration.");
         foreach(string? path in new[]{EnginePath,ModelPath})
             if(path!=null&&(path.Length>2048||!Path.IsPathFullyQualified(path)))
                 throw new ArgumentException("Intelligence paths must be absolute local paths.");
-        if(Backend==Resident&&(EnginePath!=null||ModelPath!=null))
+        if(Backend==Resident&&(EnginePath!=null||ModelPath!=null||StateProfile!=null))
             throw new ArgumentException("Resident Six Stars is a fixed loopback provider.");
     }
 }

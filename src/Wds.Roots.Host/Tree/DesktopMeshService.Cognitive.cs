@@ -161,6 +161,7 @@ internal sealed partial class DesktopMeshService
             var settings=selection.Settings;
             if(settings==null)return new(null,selection.Block??"lotus_experimental_provider_invalid");
             if(worker!=null&&!PrivateAllowed(worker))return new(null,"lotus_worker_unbound");
+            if(worker!=null&&settings.StateProfile==null)return new(null,"lotus_state_profile_required","Set the same operator-declared stateProfile on both nodes for numerical state exchange.");
             if(owner!=_identity.Pin&&compute!=null){
                 try{
                     long bytes=new FileInfo(settings.ModelPath).Length;
@@ -445,7 +446,7 @@ internal sealed partial class DesktopMeshService
         {
             var p=poeticProvider;
             if(p==null||residentCognitiveRunning||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
-                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&!PrivateAllowed(peer))return null;
+                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&(!PrivateAllowed(peer)||!p.CanShare))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming)
             {
@@ -485,7 +486,7 @@ internal sealed partial class DesktopMeshService
         {
             RequireCognitive(lease);
             var ready=PoeticMessage(CognitiveWorkerOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
-            bool retain=lease.Provider.Settings.PagedValues&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
+            bool retain=lease.Provider.Cache.UsesPages&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
             ready["retain_pages"]=retain;
             if(enroll)ready["member_token"]=grant;
             await WriteAsync(tls,ready,handshake);
@@ -507,11 +508,11 @@ internal sealed partial class DesktopMeshService
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
-        diagnostic.Stage="Mapped engine/model validation";
+        diagnostic.Stage="Mapped engine/model selection";
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
         if(!PreparedFor(settings))
         {
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Selecting the configured local engine and model.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         string profile;
@@ -543,7 +544,10 @@ internal sealed partial class DesktopMeshService
             if(execution.Detail!=null)Stage(execution.Detail);
             Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             diagnostic.Stage="Native model startup";
-            bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
+            var cache=lease.Provider.Cache;
+            Stage("Cache adapter: "+cache.Architecture+" · "+cache.Topology+" · "+cache.Format+". "+
+                (cache.MayShareLayerStorage?"Native engine manages shared and sliding-window state; sparse paging disabled.":"Model-specific numerical state."));
+            bool localPaged=turn.Info.Worker==null&&cache.UsesPages;
             await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId,localPaging:localPaged);
             diagnostic.Stage="Context compilation";
             var context=new CognitiveContext(turn);
@@ -579,7 +583,7 @@ internal sealed partial class DesktopMeshService
             {
                 diagnostic.Stage="Native KV prefill";
                 var prefill=await engine.CompleteAsync(tokens,0,ct);
-                Stage("Native KV prefilled.",prefill.Metrics);
+                Stage("Native KV prefilled; any sampled next token was discarded.",prefill.Metrics);
                 if(localPaged){
                     // One-device experiment: export and restore the actual
                     // native page representation. Pages remain private and
@@ -591,6 +595,15 @@ internal sealed partial class DesktopMeshService
                     diagnostic.Stage="Native KV restore";
                     tokens=await engine.RestoreAsync(checkpoint,ct);
                     Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Remote page transport is not needed for this turn.");
+                }
+                else if(cache.RequiresExactLocalRestore){
+                    diagnostic.Stage="Exact native KV export";
+                    var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
+                    RequireTurn();
+                    diagnostic.Stage="Exact native KV restore";
+                    await engine.ClearSlotAsync(ct);
+                    tokens=await engine.RestoreAsync(checkpoint,ct);
+                    Stage($"Exact native slot restored: {checkpoint.Manifest.Bytes:N0} bytes. Native global/windowed cache; no sparse pages or network transfer.");
                 }
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
                 Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
@@ -622,14 +635,14 @@ internal sealed partial class DesktopMeshService
             if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
             var wire=PoeticWireFor(session.Tls,RequireTurn);
             var initial=await PoeticCache.SendAsync(wire,first,ct);
-            var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
+            var firstPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,first,ct):null;
             var ack=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
             VerifyCheckpointAck(ack,first,initial);var initialStats=firstPages?.Verify(ack);
             Stage("Worker received the shared native state.",transfer:initial,pages:initialStats);
             var prefillNew=await engine.CompleteAsync(tokens,0,ct);
             var second=await engine.SaveAsync(lease.Run,2,tokens,first.Manifest.Digest,ct);
             var delta=await PoeticCache.SendAsync(wire,second,ct,first);
-            var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
+            var secondPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,second,ct):null;
             ack=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
             VerifyCheckpointAck(ack,second,delta);var updatedStats=secondPages?.Verify(ack);
             Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta,updatedStats);
