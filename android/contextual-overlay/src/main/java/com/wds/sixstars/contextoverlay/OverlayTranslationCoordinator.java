@@ -33,6 +33,7 @@ public final class OverlayTranslationCoordinator {
     private final OverlayPreferences preferences;
     private final AccessibilityOverlayRenderer renderer;
     private final OverlayChangeReactor changeReactor;
+    private final XEmotionPrefetch emotions;
     private final FreshView freshView;
     private final TranslationCache cache = new TranslationCache();
     private com.wds.sixstars.contextoverlay.tree.TreeRuntime tree;
@@ -79,16 +80,21 @@ public final class OverlayTranslationCoordinator {
     public void setViewportHeight(int height) { viewportHeight=Math.max(1,height); }
     public void noteMeasuredScroll(int dy,long now) {
         demand.measuredScroll(dy,now);
+        emotions.measured(dy,now);
         main.removeCallbacks(motionWake);
         if(active&&preferences.autoPreview())main.postDelayed(motionWake,TranslationDemand.MOTION_IDLE_MS+1);
     }
+    public void noteEmotionScroll(long now){emotions.motion(now);}
+    void noteEmotionGeometryChanged(){emotions.invalidate();}
     public void noteUncertainScroll() {
         demand.invalidate();
+        emotions.motion(SystemClock.uptimeMillis());
         main.removeCallbacks(motionWake);
         publishActivity();
     }
     public void noteSceneChanged() {
         noteUncertainScroll();
+        emotions.clear();
         latestCandidates=Collections.emptyList();
         pool.clear();visible.clear();manualCandidate=null;manualTarget=null;
         publishActivity();
@@ -114,6 +120,7 @@ public final class OverlayTranslationCoordinator {
         this.preferences = preferences;
         this.renderer = renderer;
         this.changeReactor = new OverlayChangeReactor(renderer);
+        this.emotions = new XEmotionPrefetch(preferences,renderer);
         this.freshView = freshView;
     }
 
@@ -126,10 +133,14 @@ public final class OverlayTranslationCoordinator {
     }
 
     public void refresh(List<TextCandidate> current,List<TextCandidate> discovered,boolean scrolling) {
-        refreshSnapshot(current,discovered,scrolling);
+        refresh(current,discovered,current,scrolling);
     }
 
-    private void refreshSnapshot(List<TextCandidate> current,List<TextCandidate> discovered,boolean scrolling) {
+    public void refresh(List<TextCandidate> current,List<TextCandidate> discovered,List<TextCandidate> ratingCandidates,boolean scrolling) {
+        refreshSnapshot(current,discovered,ratingCandidates,scrolling);
+    }
+
+    private void refreshSnapshot(List<TextCandidate> current,List<TextCandidate> discovered,List<TextCandidate> ratingCandidates,boolean scrolling) {
         if(destroyed)return;
         latestCandidates = Collections.unmodifiableList(new ArrayList<>(current));
         active = preferences.enabled();
@@ -146,6 +157,13 @@ public final class OverlayTranslationCoordinator {
             changeReactor.clear();
         }
         changeReactor.observe(current, automatic, this::translateAtTap, scrolling);
+        // null means the accessibility cache is still dirty. Do not
+        // republish stale anchors or discard pending emotion results.
+        if(ratingCandidates==null)emotions.invalidate();
+        else{
+            renderer.setAutoEmotionPositions(ratingCandidates);
+            emotions.snapshot(ratingCandidates,scrolling);
+        }
         demand.snapshot(viewportHeight);
         // A new snapshot may arrive while a gesture is decelerating. Keep a
         // wake armed until the directional prediction expires.
@@ -418,6 +436,7 @@ public final class OverlayTranslationCoordinator {
         }
         manualCandidate=null;manualTarget=null;
         active = false;
+        emotions.clear();
         latestCandidates = Collections.emptyList();
         main.removeCallbacks(retryWake);
         main.removeCallbacks(motionWake);
@@ -430,6 +449,7 @@ public final class OverlayTranslationCoordinator {
     public void destroy() {
         destroyed=true;
         clear();
+        emotions.destroy();
         cache.clear();
         retryAfter.clear();
     }

@@ -112,6 +112,14 @@ public final class OverlayPreferences {
         if(n<1||n>4)throw new IllegalArgumentException("Unsupported request limit");
         prefs.edit().putInt("translation_request_limit",n).apply();
     }
+    Context appContext(){return prefsContext;}
+    public boolean remoteEmotionEnabled(){return prefs.getBoolean("x_remote_emotion_enabled",false);}
+    public void setRemoteEmotionEnabled(boolean value){prefs.edit().putBoolean("x_remote_emotion_enabled",value).apply();}
+    public String emotionDesktop(){return prefs.getString("x_emotion_desktop","");}
+    public void setEmotionDesktop(String pin){
+        if(!pin.isEmpty()&&!MeshNetworkAccess.validHex(pin))throw new IllegalArgumentException("Invalid desktop Axon");
+        prefs.edit().putString("x_emotion_desktop",pin).apply();
+    }
     public boolean showTranslationActivity() { return prefs.getBoolean("show_translation_activity", true); }
     public void setShowTranslationActivity(boolean value) { prefs.edit().putBoolean("show_translation_activity",value).apply(); }
     public boolean autoPreview() { return prefs.getBoolean(AUTO_PREVIEW, false); }

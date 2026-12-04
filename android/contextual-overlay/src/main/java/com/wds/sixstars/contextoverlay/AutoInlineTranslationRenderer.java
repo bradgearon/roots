@@ -58,6 +58,9 @@ public final class AutoInlineTranslationRenderer {
         scene.uncertainScroll();
     }
 
+    void emotionPositions(java.util.List<TextCandidate> candidates){scene.publishEmotionPositions(candidates);}
+    void emotions(java.util.Map<String,EmotionVector27> scores){scene.publishEmotionScores(scores);}
+
     public void setActiveTranslations(java.util.Set<String> ids) { scene.setActiveTranslations(ids); }
 
     public void clear() { scene.clear(); }

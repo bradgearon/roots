@@ -29,6 +29,7 @@ internal sealed partial class DesktopMeshService
     async Task StopResidentCognitiveAsync()
     {
         if(residentMonitor!=null)await residentMonitor;
+        await DrainEmotionAsync();
         residentCognitive?.Dispose();
     }
     bool MayUseResident(string actor)=>actor==_identity.Pin||CognitiveCreatorGrant(actor)==AstroCapabilityAccess.PairedCognitivePermit;

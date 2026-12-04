@@ -52,9 +52,10 @@ public final class AutoDetailsPlacementServiceTest {
                 AutoDetailsPlacementService.locateTweet(
                         130, 250, 410, 310, 440, 440, 920, 1f);
         assertNotNull(p);
-        assertEquals(369, p.x);
+        assertEquals(359, p.x);
         assertEquals(254, p.y);
-        assertEquals(38, p.width);
+        assertEquals(48, p.width);
+        assertEquals(48, p.height);
         assertTrue(p.x > 310);
     }
 
@@ -82,9 +83,42 @@ public final class AutoDetailsPlacementServiceTest {
                         true, 22, 205, 104, 283, 440, 920, 1f);
         assertNotNull(name);
         assertEquals(287, name.y);
-        assertEquals(47, name.x);
+        assertEquals(39, name.x);
+        assertEquals(48,name.height);
     }
 
+    @Test public void shortEmotionPostUsesCardGutterNotBodyHeight(){
+        var p=AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,210,8,105,56,153,440,920,1f,false);
+        assertNotNull(p);
+        assertEquals(157,p.y);
+        assertEquals(44,p.height);
+        assertTrue(p.x+p.width<65);
+        assertTrue(p.y+p.height<=208);
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,210,8,105,56,153,440,920,1f,true));
+    }
+    @Test public void emotionGutterCanFitCompactRatingButNeverSpillsPastCard(){
+        var p=AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,180,8,105,56,153,440,920,1f,false);
+        assertNotNull(p);assertEquals(21,p.height);
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,175,8,105,56,153,440,920,1f,false));
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,180,8,105,56,153,440,170,1f,false));
+    }
+    @Test public void adjacentVerificationIconDoesNotInvalidateTimeSlot(){
+        // A verified or lock badge entirely left of the timestamp is safe.
+        assertEquals(360,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,280,300,2));
+        // A menu or other badge touching the right edge cannot steal pixels
+        // from the existing timestamp; only the optional extension shrinks.
+        assertEquals(328,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,328,348,2));
+        assertEquals(328,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,329,349,2));
+        assertEquals(338,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,340,350,2));
+        // If the check mark really overlaps the time, do not cover it.
+        assertEquals(-1,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,284,305,2));
+        assertEquals(-1,AutoDetailsPlacementService.limitEmotionTimeRight(300,328,360,320,340,2));
+    }
     @Test public void measuredMovementShiftsTheActionByExactlyTheSamePixels() {
         AutoDetailsPlacementService.Placement original =
                 new AutoDetailsPlacementService.Placement(47, 289, 32, 30);

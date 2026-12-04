@@ -8,6 +8,9 @@ public final class TextCandidate {
     // Assigned by the reader before publishing the snapshot.
     String knowledgeKey="";
     long knowledgeEpoch=-1;
+    // Assigned by the verified timeline reader before publication.
+    boolean emotionEligible;
+    XEmotionHeader emotionHeader;
     public final boolean authorName;
     public final boolean pollOption;
     public final String text;

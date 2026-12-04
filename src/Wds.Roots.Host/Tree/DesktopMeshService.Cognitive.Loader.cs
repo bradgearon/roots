@@ -15,11 +15,7 @@ internal sealed partial class DesktopMeshService
 
     bool PreparedFor(PoeticProvider settings)
     {
-        lock(_gate){
-            if(poeticProvider?.Settings!=settings)return false;
-            try{poeticProvider.CheckUnchanged();return true;}
-            catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidOperationException){return false;}
-        }
+        lock(_gate)return poeticProvider?.Settings==settings;
     }
 
     bool CognitiveWorkerAllowed(string peer)
@@ -59,7 +55,9 @@ internal sealed partial class DesktopMeshService
             var selection=ResolveCognitiveProvider(IntelligenceNeeds.NativeState);
             if(selection.Settings is not {} settings){response["status"]=selection.Block??"lotus_experimental_provider_invalid";return response;}
             if(residentCognitiveRunning||poeticActive!=null||poeticPreparing){response["status"]="busy";return response;}
+            if(settings.StateProfile==null){response["status"]="state_profile_required";return response;}
             if(PreparedFor(settings)){
+                if(!poeticProvider!.CanShare){response["status"]="state_profile_unsupported";return response;}
                 if(poeticProvider!.Profile!=S(request,"profile")){response["status"]="profile_mismatch";return response;}
                 var capacity=compute?.NativeCapacity(settings.GpuLayers!=0,poeticProvider.ModelBytes);
                 response["status"]=capacity?.Available>0?"ready":"busy";
@@ -95,7 +93,9 @@ internal sealed partial class DesktopMeshService
             case "busy":case "preparing":
                 throw new CognitiveCapacityChanged("The selected worker is preparing its mapped native model or waiting for capacity.");
             case "profile_mismatch":
-                throw new InvalidOperationException("The selected worker's mapped model and engine must match the native state profile.");
+                throw new InvalidOperationException("The selected worker's declared native state profile and cache settings must match.");
+            case "state_profile_required":case "state_profile_unsupported":
+                throw new InvalidOperationException("Configure a matching shared stateProfile and supported cache adapter on the worker.");
             default:
                 throw new InvalidOperationException("Selected worker cannot prepare its mapped native intelligence: "+S(reply,"status"));
         }

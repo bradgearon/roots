@@ -161,6 +161,7 @@ internal sealed partial class DesktopMeshService
             var settings=selection.Settings;
             if(settings==null)return new(null,selection.Block??"lotus_experimental_provider_invalid");
             if(worker!=null&&!PrivateAllowed(worker))return new(null,"lotus_worker_unbound");
+            if(worker!=null&&settings.StateProfile==null)return new(null,"lotus_state_profile_required","Set the same operator-declared stateProfile on both nodes for numerical state exchange.");
             if(owner!=_identity.Pin&&compute!=null){
                 try{
                     long bytes=new FileInfo(settings.ModelPath).Length;
@@ -328,6 +329,7 @@ internal sealed partial class DesktopMeshService
             if(N(request,"version")!=1)return Error("unsupported_version");
             string op=S(request,"op");
             try{
+                if(op==EmotionOp)return HandleEmotion(member,request,encounter);
                 object result;
                 if(op==CognitiveCatalogOp){
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
@@ -446,7 +448,7 @@ internal sealed partial class DesktopMeshService
         {
             var p=poeticProvider;
             if(p==null||residentCognitiveRunning||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
-                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&!PrivateAllowed(peer))return null;
+                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&(!PrivateAllowed(peer)||!p.CanShare))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming)
             {
@@ -486,7 +488,7 @@ internal sealed partial class DesktopMeshService
         {
             RequireCognitive(lease);
             var ready=PoeticMessage(CognitiveWorkerOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
-            bool retain=lease.Provider.Settings.PagedValues&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
+            bool retain=lease.Provider.Cache.UsesPages&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
             ready["retain_pages"]=retain;
             if(enroll)ready["member_token"]=grant;
             await WriteAsync(tls,ready,handshake);
@@ -508,11 +510,11 @@ internal sealed partial class DesktopMeshService
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
-        diagnostic.Stage="Mapped engine/model validation";
+        diagnostic.Stage="Mapped engine/model selection";
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
         if(!PreparedFor(settings))
         {
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Selecting the configured local engine and model.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         string profile;
@@ -544,7 +546,10 @@ internal sealed partial class DesktopMeshService
             if(execution.Detail!=null)Stage(execution.Detail);
             Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             diagnostic.Stage="Native model startup";
-            bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
+            var cache=lease.Provider.Cache;
+            Stage("Cache adapter: "+cache.Architecture+" · "+cache.Topology+" · "+cache.Format+". "+
+                (cache.MayShareLayerStorage?"Native engine manages shared and sliding-window state; sparse paging disabled.":"Model-specific numerical state."));
+            bool localPaged=turn.Info.Worker==null&&cache.UsesPages;
             await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId,localPaging:localPaged);
             diagnostic.Stage="Context compilation";
             var context=new CognitiveContext(turn);
@@ -578,15 +583,18 @@ internal sealed partial class DesktopMeshService
             RequireTurn();
             if(turn.Info.Worker==null)
             {
-                var cache=new CognitiveKvStore(Path.Combine(_directory,"Lotuses","NativeKv"));
+                var kvStore=new CognitiveKvStore(Path.Combine(_directory,"Lotuses","NativeKv"));
+                // Keep the local model-specific layout separate from the
+                // retained paged checkpoint store. Exact/windowed native
+                // caches must never be interpreted as sparse page state.
+                string? checkpointProfile=localPaged?lease.Provider.LocalCheckpointProfile():null;
                 PoeticIndex? retainedCore=null;
                 PoeticValueManifest? retainedPages=null;
                 int nativePrefix=0;
                 diagnostic.Stage="Native KV prefill";
-                if(localPaged&&lease.Provider.PrefixReexport){
-                    // Find a genuine token prefix that survives appending the
-                    // next journal entry. The synthetic suffix is tokenized
-                    // only; it is NEVER passed to inference.
+                if(localPaged&&checkpointProfile!=null){
+                    // Tokenize a synthetic suffix to locate a stable prefix.
+                    // The probe itself is never evaluated by the model.
                     int stable=0;
                     try{
                         var probe=await engine.TemplateAsync([new("user",context.Build(folded,true,continuationProbe:true))],ct,cognitive:true);
@@ -594,14 +602,18 @@ internal sealed partial class DesktopMeshService
                     }catch(InvalidDataException){}
                     bool canRetain=stable>=PoeticValuePages.PageTokens;
                     var target=canRetain?tokens[..stable]:tokens;
-                    var staged=await cache.TryStageAsync(turn,lease.Provider.Profile,lease.Run,target,engine.FileFor(1),ct);
+                    var staged=await kvStore.TryStageAsync(turn,checkpointProfile,lease.Run,target,engine.FileFor(1),ct);
+                    PoeticValueManifest? importedPages=null;
                     if(staged.Index is {} imported){
                         diagnostic.Stage="Retained native KV restore";
                         try{
+                            // Index only the verified page files before native
+                            // restore adds process-local GPU metadata.
+                            importedPages=await PoeticValuePages.IndexAsync(imported,ct);
                             await engine.RestoreAsync(imported,ct);
                             RequireTurn();
-                        }catch(Exception e) when(!ct.IsCancellationRequested&&e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException){
-                            cache.Discard(turn.Info.Address);
+                        }catch(Exception e) when(!ct.IsCancellationRequested&&(e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException)){
+                            kvStore.Discard(turn.Info.Address);
                             throw new CognitiveCapacityChanged("Retained native checkpoint rejected; restarting the same instruction with a fresh prefill.");
                         }
                         nativePrefix=staged.Tokens;
@@ -612,18 +624,14 @@ internal sealed partial class DesktopMeshService
                         (string Text,PoeticMetrics Metrics) prefill;
                         try{
                             prefill=await engine.CompleteAsync(target,0,ct,appendPrefix:nativePrefix);
-                        }catch(Exception e) when(nativePrefix>0&&!ct.IsCancellationRequested&&e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException){
-                            cache.Discard(turn.Info.Address);
+                        }catch(Exception e) when(nativePrefix>0&&!ct.IsCancellationRequested&&(e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException)){
+                            kvStore.Discard(turn.Info.Address);
                             throw new CognitiveCapacityChanged("Retained prefix extension rejected; retrying with fresh prefill.");
                         }
                         if(engine.SupportsNativeAppend&&nativePrefix>0)
                             Stage($"Native append: sent {target.Length-nativePrefix:N0} new token IDs; reused {nativePrefix:N0} slot tokens.");
                         nativePrefix=target.Length;
-                        Stage($"Native prefix prefilled: backend reports {prefill.Metrics.CachedTokens:N0} cached tokens and {prefill.Metrics.PromptTokens:N0} evaluated tokens.",prefill.Metrics);
-                        // A worker can only safely export an extended prefix
-                        // with the new materialization patch. Old imported
-                        // pages are immutable and the CUDA registry stays
-                        // bound to state-1 for the entire process lifetime.
+                        Stage($"Native prefix prefilled: backend reports {prefill.Metrics.CachedTokens:N0} cached tokens and {prefill.Metrics.PromptTokens:N0} evaluated tokens; any sampled next token was discarded.",prefill.Metrics);
                         if(canRetain||staged.Index==null){
                             diagnostic.Stage="Native KV export";
                             int revision=staged.Index==null?1:2;
@@ -632,8 +640,8 @@ internal sealed partial class DesktopMeshService
                             try{
                                 checkpoint=await engine.SaveAsync(lease.Run,revision,target,staged.Index?.Manifest.Digest??PoeticCache.EmptyDigest,ct);
                                 inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
-                            }catch(Exception e) when(staged.Index!=null&&!ct.IsCancellationRequested&&e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException){
-                                cache.Discard(turn.Info.Address);
+                            }catch(Exception e) when(staged.Index!=null&&!ct.IsCancellationRequested&&(e is IOException or InvalidDataException or InvalidOperationException or JsonException or HttpRequestException)){
+                                kvStore.Discard(turn.Info.Address);
                                 throw new CognitiveCapacityChanged("Extended checkpoint export rejected; retrying this instruction with a fresh prefill.");
                             }
                             if(staged.Index==null){
@@ -641,13 +649,21 @@ internal sealed partial class DesktopMeshService
                                 await engine.RestoreAsync(checkpoint,ct);
                                 Stage($"Experimental local KV restored: {inventory.Pages.Length:N0} pages, {inventory.Bytes:N0} page bytes.");
                             }
-                            if(canRetain){retainedCore=checkpoint;retainedPages=inventory;}
+                            // Never restore state-2 in this same process: the
+                            // imported CUDA registry remains bound to state-1.
+                            // Verify actual imported bytes instead of scanning
+                            // the engine DLL for the new exporter marker.
+                            if(canRetain){
+                                if(importedPages==null||PoeticBackend.PreservesImportedPages(importedPages,inventory)){
+                                    retainedCore=checkpoint;retainedPages=inventory;
+                                }else Stage("Extended KV export did not preserve imported pages. Keeping the previous checkpoint; rebuild with build-poetic-quest.cmd.");
+                            }
                         }
                     }
                     RequireTurn();
                 }else{
                     var prefill=await engine.CompleteAsync(tokens,0,ct);
-                    Stage("Native KV prefilled.",prefill.Metrics);
+                    Stage("Native KV prefilled; any sampled next token was discarded.",prefill.Metrics);
                     if(localPaged){
                         diagnostic.Stage="Native KV export";
                         var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
@@ -656,7 +672,17 @@ internal sealed partial class DesktopMeshService
                         diagnostic.Stage="Native KV restore";
                         tokens=await engine.RestoreAsync(checkpoint,ct);
                         nativePrefix=tokens.Length;
-                        Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Rebuild the custom engine for cross-turn KV retention.");
+                        Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Local checkpoint identity unavailable; cross-turn retention skipped.");
+                    }else if(cache.RequiresExactLocalRestore){
+                        // Preserve HEAD's exact restore for Gemma/global and
+                        // sliding-window state. It has no sparse page inventory.
+                        diagnostic.Stage="Exact native KV export";
+                        var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
+                        RequireTurn();
+                        diagnostic.Stage="Exact native KV restore";
+                        await engine.ClearSlotAsync(ct);
+                        tokens=await engine.RestoreAsync(checkpoint,ct);
+                        Stage($"Exact native slot restored: {checkpoint.Manifest.Bytes:N0} bytes. Native global/windowed cache; no sparse pages or network transfer.");
                     }
                 }
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
@@ -668,11 +694,14 @@ internal sealed partial class DesktopMeshService
                 if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
-                // The answer is already durable. A failed optional cache
-                // publication must never mark a successful answer failed.
-                if(retainedCore!=null&&retainedPages!=null){
+                // The answer is durable. Retention is optional and must not
+                // mark a successful answer failed. Recheck the file generation
+                // fence before publishing an extended checkpoint.
+                if(retainedCore!=null&&retainedPages!=null&&checkpointProfile!=null){
                     try{
-                        var saved=await cache.PublishAsync(turn,lease.Provider.Profile,retainedCore,retainedPages,ct);
+                        if(lease.Provider.LocalCheckpointProfile()!=checkpointProfile)
+                            throw new InvalidDataException("Local model/engine files changed during this turn.");
+                        var saved=await kvStore.PublishAsync(turn,checkpointProfile,retainedCore,retainedPages,ct);
                         CognitiveStore.Record(turn,"Cache",_identity.Pin,$"Retained native KV for the next instruction: {saved.Tokens:N0} prefix tokens, {saved.Pages:N0} pages, {saved.Bytes:N0} logical bytes. Wrote {saved.WrittenBytes:N0} new bytes ({saved.WrittenBlobs:N0} blobs); reused {saved.ReusedBytes:N0} bytes ({saved.ReusedBlobs:N0} blobs).");
                     }catch(Exception e) when(e is not OutOfMemoryException){
                         Console.Error.WriteLine("Optional Lotus KV retention: "+e.GetType().Name);
@@ -701,14 +730,14 @@ internal sealed partial class DesktopMeshService
             if(S(connected.Item2,"profile")!=lease.Provider.Profile)throw new IOException("Native model state profile mismatch.");
             var wire=PoeticWireFor(session.Tls,RequireTurn);
             var initial=await PoeticCache.SendAsync(wire,first,ct);
-            var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
+            var firstPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,first,ct):null;
             var ack=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
             VerifyCheckpointAck(ack,first,initial);var initialStats=firstPages?.Verify(ack);
             Stage("Worker received the shared native state.",transfer:initial,pages:initialStats);
             var prefillNew=await engine.CompleteAsync(tokens,0,ct);
             var second=await engine.SaveAsync(lease.Run,2,tokens,first.Manifest.Digest,ct);
             var delta=await PoeticCache.SendAsync(wire,second,ct,first);
-            var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
+            var secondPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,second,ct):null;
             ack=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
             VerifyCheckpointAck(ack,second,delta);var updatedStats=secondPages?.Verify(ack);
             Stage("Worker restored the updated instruction state.",prefillNew.Metrics,delta,updatedStats);

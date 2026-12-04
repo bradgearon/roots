@@ -277,12 +277,17 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // scroll event. Refresh cached X geometry on structural changes as
         // well as motion. Coalescing and the refresh budget bound IPC.
         if(kind==AccessibilityEvent.TYPE_VIEW_SCROLLED||kind==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED||
-                kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED){
             geometryCacheDirty=true;
+            if(preferences.autoPreview()&&preferences.remoteEmotionEnabled()&&
+                    !geometryClock.covers(event.getEventTime()))
+                coordinator.noteEmotionGeometryChanged();
+        }
         if (kind == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             long now=SystemClock.uptimeMillis();
             long eventTime=event.getEventTime()>0?Math.min(now,event.getEventTime()):now;
             lastTimelineScrollAt=Math.max(lastTimelineScrollAt,eventTime);
+            coordinator.noteEmotionScroll(eventTime);
             boolean alreadyMeasured=geometryClock.covers(eventTime);
             if(!alreadyMeasured)awaitGeometry(eventTime);
             if (!alreadyMeasured&&preferences.autoPreview() && renderer != null) {
@@ -408,6 +413,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         coordinator.setViewportHeight(getResources().getDisplayMetrics().heightPixels);
         coordinator.refresh(candidates,
                 readerStatus.startsWith("X active;") ? reader.lastDiscovered() : Collections.emptyList(),
+                readerStatus.startsWith("X active;") ? (geometryCacheDirty ? null : reader.lastEmotionCandidates()) : Collections.emptyList(),
                 scrolling);
         // Mode/target changes can clear the surface inside refresh. Attach
         // AFTER publishing that scene, before the next vsync paints it.
@@ -514,6 +520,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
 
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         // All coordinates and overlay windows use screen pixels, not dp.
+        reader.setEmotionPreview(preferences.remoteEmotionEnabled()&&preferences.autoPreview());
         List<TextCandidate> found = reader.find(root, metrics.widthPixels, metrics.heightPixels, metrics.scaledDensity,retain,inspection);
         if(inspection!=null)XAccessibilityInspector.finish(inspection,preferences.enabled()&&screenAllowsCapture()&&isXRoot(findXApplicationWindow())&&(!inspection.automatic||captureEnabled()&&treeRuntime.captureEpoch()==epoch),reader.lastKnowledgeBounded());
         if(retain){

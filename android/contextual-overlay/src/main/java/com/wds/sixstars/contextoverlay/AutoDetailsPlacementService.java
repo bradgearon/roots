@@ -78,8 +78,8 @@ final class AutoDetailsPlacementService {
             int bodyBottom, int cardRight, int screenWidth, int screenHeight,
             float density) {
         if (bodyRight <= bodyLeft || bodyBottom <= bodyTop) return null;
-        int w = dp(38, density);
-        int h = dp(30, density);
+        int w = dp(48, density);
+        int h = Math.min(dp(48, density), bodyBottom-bodyTop);
         int rightEdge = Math.min(screenWidth - dp(5, density),
                 Math.min(bodyRight - dp(3, density),
                         cardRight > bodyLeft ? cardRight - dp(8, density)
@@ -107,12 +107,13 @@ final class AutoDetailsPlacementService {
             int avatarBottom, int screenWidth, int screenHeight, float density) {
         if (avatarRight <= avatarLeft || avatarBottom <= avatarTop
                 || avatarTop < dp(24, density)) return null;
-        int width = dp(32, density);
-        int height = dp(30, density);
         int gap = dp(4, density);
         int gutterRight = bodyLeft - gap;
-        int x = Math.min(avatarLeft + (avatarRight - avatarLeft - width) / 2,
-                gutterRight - width);
+        int width = Math.min(dp(48,density),gutterRight);
+        int height = dp(48,density);
+        if(width<dp(32,density))return null;
+        int x = Math.max(0,Math.min(avatarLeft + (avatarRight - avatarLeft - width) / 2,
+                gutterRight - width));
         int y = avatarBottom + gap;
         // Never float the badge over the actual PFP, username or status bar.
         // Card bounds are intentionally NOT a gate: X frequently reports
@@ -121,6 +122,35 @@ final class AutoDetailsPlacementService {
                 || x + width > screenWidth || y + height > screenHeight)
             return null;
         return new Placement(x, y, width, height);
+    }
+
+    /** Emotion fallback: a measured card's actual unused avatar gutter.
+     * A one-line body may end above the avatar, but its card can still have
+     * plenty of room. Never extend into a neighboring card or cover its body. */
+    static Placement locateEmotionGutter(int bodyLeft,int cardLeft,int cardTop,int cardBottom,
+            int avatarLeft,int avatarTop,int avatarRight,int avatarBottom,
+            int screenWidth,int screenHeight,float density,boolean reserveName) {
+        if(cardBottom<=cardTop||avatarRight<=avatarLeft||avatarBottom<=avatarTop||
+                avatarLeft<cardLeft||avatarTop<cardTop||avatarBottom>cardBottom||
+                avatarRight>bodyLeft||screenWidth<=0||screenHeight<=0)return null;
+        int left=Math.max(0,cardLeft+dp(2,density));
+        int right=Math.min(screenWidth,bodyLeft-dp(4,density));
+        int w=Math.min(dp(44,density),right-left);
+        if(w<dp(32,density))return null;
+        int x=Math.max(left,Math.min(avatarLeft+(avatarRight-avatarLeft-w)/2,right-w));
+        int top=Math.max(dp(24,density),avatarBottom+dp(4,density)+(reserveName?dp(52,density):0));
+        int bottom=Math.min(screenHeight,cardBottom-dp(2,density));
+        int h=Math.min(dp(44,density),bottom-top);
+        return h>=dp(18,density)?new Placement(x,top,w,h):null;
+    }
+
+    /** An adjacent badge/menu constrains expansion, not the measured time
+     * rectangle itself. A real overlap remains unsafe. */
+    static int limitEmotionTimeRight(int timeLeft,int timeRight,int proposedRight,
+            int otherLeft,int otherRight,int gap) {
+        if(otherRight<=otherLeft||otherRight<=timeLeft)return proposedRight;
+        if(otherLeft>=timeRight)return Math.min(proposedRight,Math.max(timeRight,otherLeft-gap));
+        return -1;
     }
 
     private static int dp(int value, float density) {

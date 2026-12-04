@@ -2,6 +2,7 @@ package com.wds.sixstars.contextoverlay;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
+import java.util.List;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
@@ -288,6 +289,31 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         activity.setOnCheckedChangeListener((button,checked)->prefs.setShowTranslationActivity(checked));
         content.addView(activity);
         content.addView(text(getString(R.string.roots_ui_scheduling_help), 12, 0xFFAAC8D4));
+        CheckBox emotionPreview=new CheckBox(this);
+        emotionPreview.setText("X emotion ratings · use paired desktop Gemma 4");
+        emotionPreview.setTextColor(0xFFE5EFF4);emotionPreview.setChecked(prefs.remoteEmotionEnabled());
+        content.addView(emotionPreview);
+        TextView emotionPeer=text(prefs.emotionDesktop().isEmpty()?"No desktop Axon selected":"Selected Axon · "+prefs.emotionDesktop().substring(0,12),13,0xFFAAC8D4);
+        content.addView(emotionPeer);
+        content.addView(text(XEmotionPrefetch.status(),12,0xFFAAC8D4));
+        Button chooseEmotionDesktop=button("Choose emotion analysis desktop");content.addView(chooseEmotionDesktop);
+        chooseEmotionDesktop.setOnClickListener(v->{
+            List<AxonDeviceService.Peer> peers=new java.util.ArrayList<>();
+            for(var peer:new AxonDeviceService(this).peers())if(peer.encounter())peers.add(peer);
+            if(peers.isEmpty()){emotionPeer.setText("Bind your desktop in Encounters/Axons and save its pairing key first.");return;}
+            String[] labels=peers.stream().map(AxonDeviceService.Peer::label).toArray(String[]::new);
+            new android.app.AlertDialog.Builder(this).setTitle("Choose your paired Gemma desktop").setItems(labels,(dialog,index)->{
+                String pin=peers.get(index).pin();prefs.setEmotionDesktop(pin);
+                emotionPeer.setText("Selected Axon · "+pin.substring(0,12));
+            }).setNegativeButton(R.string.roots_ui_cancel,null).show();
+        });
+        emotionPreview.setOnCheckedChangeListener((v,checked)->{
+            if(checked&&(!prefs.enabled()||!MeshNetworkAccess.validHex(prefs.emotionDesktop()))){
+                v.setChecked(false);emotionPeer.setText("Enable X text access and choose your desktop first.");return;
+            }
+            prefs.setRemoteEmotionEnabled(checked);
+        });
+        content.addView(text("Off by default. Sends only exposed timeline post text to your selected authorized desktop over Axons; no public publishing. In automatic mode, pauses during scrolling and rates the upcoming edge first. Tap the rating to see the original time; long-press for the full emotion summary.",12,0xFFAAC8D4));
         content=RootsUi.section(this,sections,getString(R.string.roots_ui_appearance),getString(R.string.roots_ui_appearance_detail),false);
         content.addView(text(getString(R.string.roots_ui_inline_overlay_theme), 13, 0xFFAAC8D4));
         inlineAppearance = new Spinner(this);
