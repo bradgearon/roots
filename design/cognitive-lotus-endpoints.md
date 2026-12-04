@@ -5,6 +5,44 @@ window provides local configuration, Mesh setup and model preparation.
 
 ## Create and join from the phone
 
+**My Lotuses:** the phone retains a private index of authorized address,
+title and last observed status. The list opens immediately from this index
+and refreshes up to eight bound leaders concurrently (four requests at a
+time); a separate By leader action allows additional catalogs to be browsed.
+A successful complete catalog replaces that leader's entries; a failed
+lookup does not remove saved addresses. Opening a saved Lotus still checks
+membership at its leader.
+
+**GPU-first admission:** Astro measures the selected physical NVIDIA device
+and passes its UUID to the native process when available. An existing paired
+owner does not need an idle GPU or valid utilization percentage; actual
+memory, foreground protection, fresh hardware readings and shared operation
+limits are still required. The displayed requirement is a conservative
+estimate (model file size + 1 GiB overhead + configured floors/operation
+headroom), not a guarantee of a successful allocation. The app exposes
+measured free memory and estimated required memory. A leader-only paired
+request that cannot fit on the GPU or has unavailable GPU memory telemetry
+can use the same experimental model and CPU V-page path when RAM admits
+it; this is explicitly journaled. Remote native workers retain their
+verified model/engine layout. No other model/chat service is substituted.
+A reservation race before execution defers the same durable request.
+
+**Context:** the leader compiles the objective, every preceding instruction
+(including unanswered instructions), preceding outputs, and current
+instruction in journal order. The native tokenizer checks the actual prompt
+budget. If needed, model relevance scores over a bounded shortlist and
+lexical relevance fold optional older outputs; every original remains in
+the durable journal and can be selected again on later turns. The current
+objective and instructions are required, and an explicit context-limit
+error is reported if those alone exceed the bounded model window. Context
+selection is not a guarantee of perfect model recall or compliance.
+One-node paging exports/restores revision 1 with no parent; distributed
+state uses the normal revision-1/revision-2 chain. The same experimental
+native backend produces the actual answer. The current system executes
+bounded model-generation turns, not arbitrary external tools or unlimited
+autonomous multi-step actions.
+
+
 ### Existing intelligence pairing is sufficient
 
 A normal launched Roots host recognizes the existing saved desktop connection
