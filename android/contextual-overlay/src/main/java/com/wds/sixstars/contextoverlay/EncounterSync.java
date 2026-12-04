@@ -129,6 +129,7 @@ final class EncounterSync {
             upgrade=EncounterLanUpgrade.negotiate(context,channel,identity,client,active);
             if(upgrade!=null){
                 channel=upgrade.channel();trackTransport.accept(upgrade);transport="Wi-Fi";
+                AxonLanRoutes.authenticated(context,channel.peerId,upgrade.socket().getInetAddress());
                 maxItems=4096;maxIds=65536;maxPages=2049;
             }
         }
