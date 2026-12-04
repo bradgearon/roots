@@ -46,6 +46,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly HttpClient http;
     readonly ManagedModelProcess process;
     readonly string alias,directory;
+    readonly bool developmentThinking;
     sealed class QuestLog
     {
         readonly object gate=new();
@@ -70,10 +71,10 @@ internal sealed class PoeticBackend : IAsyncDisposable
         {lock(gate)return m with{QuestEvents=events,QuestSelectedPages=selected,QuestEligiblePages=eligible,GpuPageUploads=uploads,GpuPageHits=hits,GpuPageEvictions=evictions,GpuPoolBytes=pool,PredictedPages=predictions,PredictionHits=predictionHits};}
     }
     readonly QuestLog quest;
-    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
-    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
+    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest,bool developmentThinking)
+    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;this.developmentThinking=developmentThinking;}
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false,bool developmentThinking=false)
     {
         RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
@@ -87,7 +88,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         foreach(var arg in new[]{"-m",p.Settings.ModelPath,"--host","127.0.0.1","--port",Port.ToString(),
             "--ctx-size",Context.ToString(),"-np","1","-ngl",p.PairedGpu?"all":p.Settings.GpuLayers.ToString(),
             "--cache-type-k","f16","--cache-type-v","f16","--cache-reuse","0","--no-context-shift",
-            "--cache-ram","0","--ctx-checkpoints","1","--spec-type","none","--reasoning","off",
+            "--cache-ram","0","--ctx-checkpoints","1","--spec-type","none","--reasoning",developmentThinking?"auto":"off",
             "--sleep-idle-seconds","-1","--slots","--slot-save-path",dir+Path.DirectorySeparatorChar,
             "--alias",alias,"--api-key",secret,"--jinja","--no-webui"})start.ArgumentList.Add(arg);
         start.Environment.Remove("ROOTS_QUEST_PAGES");
@@ -121,7 +122,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
                 BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
                 MaxResponseContentBufferSize=2*1024*1024};
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
-            var instance=new PoeticBackend(client,owned,alias,dir,quest);
+            var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking);
             await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
             return instance;
         }catch{
@@ -166,6 +167,8 @@ internal sealed class PoeticBackend : IAsyncDisposable
     {
         var formatted=await Post("apply-template",new {messages,chat_template_kwargs=new {enable_thinking=false}},ct);
         string prompt=formatted.GetProperty("prompt").GetString()??throw new InvalidDataException("Missing chat template.");
+        if(developmentThinking&&!prompt.TrimEnd().EndsWith("</think>",StringComparison.Ordinal))
+            throw new InvalidOperationException("Spark direct-mode template was not verified; disable native thinking or use a compatible engine/template.");
         if(prompt.Length>(cognitive?128000:32000))throw new InvalidDataException("Poetic template limit.");
         var tokenized=await Post("tokenize",new {content=prompt,add_special=true,parse_special=true},ct);
         int[] tokens=tokenized.GetProperty("tokens").EnumerateArray().Select(x=>x.GetInt32()).ToArray();
@@ -203,6 +206,58 @@ internal sealed class PoeticBackend : IAsyncDisposable
         }
         return(text.Trim(),quest.Add(metrics));
     }
+    // Glimpse only the first generated token of a bounded, natural-language
+    // continuation. Negative temperature samples greedily while exposing
+    // pre-sampling log probabilities on compatible llama.cpp builds.
+    internal async Task<DevelopmentUncertainty?> ProbeDevelopmentAsync(string prompt,CancellationToken ct)
+    {
+        var tokens=await TemplateAsync([new("user",prompt)],ct,cognitive:true);
+        var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=1,n_probs=8,
+            post_sampling_probs=false,cache_prompt=true,stream=false,temperature=-1.0,
+            seed=731,return_tokens=false},ct);
+        if(r.GetProperty("id_slot").GetInt32()!=0||r.GetProperty("truncated").GetBoolean()||
+            r.GetProperty("tokens_evaluated").GetInt32()!=tokens.Length||
+            r.GetProperty("timings").GetProperty("predicted_n").GetInt32()!=1)
+            return null;
+        return DevelopmentUncertainty.FromCompletion(r);
+    }
+
+    // Optional Spark-specific native Low mode. The installed chat template
+    // must demonstrably open its thinking channel, while TemplateAsync
+    // verifies the direct-mode closed marker. Always enforce a total cap
+    // independently of whether the engine honors thinking_budget_tokens.
+    internal async Task<(string Text,int GeneratedTokens)> ThinkDevelopmentAsync(
+        string prompt,int thinkingTokens,int answerTokens,CancellationToken ct)
+    {
+        if(!developmentThinking||thinkingTokens is <64 or >1024||answerTokens is <64 or >768)
+            throw new ArgumentException("Native development thinking bounds.");
+        var messages=new[]{new Chat("user",prompt+
+            "\nReturn only the concise final recommendation as a JSON object with exactly one string field named advice. Do not include your reasoning channel in the final answer.")};
+        var kwargs=new {enable_thinking=true,reasoning_effort="low"};
+        var formatted=await Post("apply-template",new {messages,chat_template_kwargs=kwargs},ct);
+        string rendered=formatted.GetProperty("prompt").GetString()??"";
+        if(rendered.Length>128000||!rendered.TrimEnd().EndsWith("<think>",StringComparison.Ordinal)||
+            !rendered.Contains("thinking_effort=low",StringComparison.Ordinal))
+            throw new InvalidDataException("Spark Low thinking template unavailable.");
+        var direct=await TemplateAsync(messages,ct,cognitive:true);
+        var tokenized=await Post("tokenize",new {content=rendered,add_special=true,parse_special=true},ct);
+        int count=tokenized.GetProperty("tokens").GetArrayLength();
+        int total=thinkingTokens+answerTokens;
+        if(count<1||count>Context-total-1||direct.Length<1)
+            throw new InvalidDataException("Native thinking has insufficient context for reserved final answer.");
+        var result=await Post("v1/chat/completions",new {model=alias,messages,
+            chat_template_kwargs=kwargs,thinking_budget_tokens=thinkingTokens,
+            max_tokens=total,cache_prompt=true,stream=false,temperature=0.2},ct);
+        if(!result.TryGetProperty("usage",out var usage)||
+            !usage.TryGetProperty("completion_tokens",out var used)||!used.TryGetInt32(out int actual)||
+            actual<1||actual>total)throw new InvalidDataException("Missing or over-budget native thinking token usage.");
+        var choice=result.GetProperty("choices")[0];
+        if(choice.GetProperty("finish_reason").GetString()!="stop")
+            throw new InvalidDataException("Native thinking did not produce a complete final answer within its cap.");
+        string final=choice.GetProperty("message").GetProperty("content").GetString()??"";
+        return(DevelopmentReasoningAnswer.Parse(final),actual);
+    }
+
     // FunctionGemma gets only the high-level operation catalog. Its tool
     // calls are data; no filesystem function is available to this model.
     internal async Task<string[]> SelectDevelopmentAsync(string objective,string understanding,bool implement,CancellationToken ct)
