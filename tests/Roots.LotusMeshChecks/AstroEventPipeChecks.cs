@@ -42,8 +42,10 @@ internal static class AstroEventPipeChecks
             await Send(pipe,report with{State="ready",Pid=42},ct);
             Check((await Read(pipe,ct)).Action=="load","Readiness lifecycle event.");
             using var lease=await demand??throw new Exception("Missing event-driven inference lease.");
+            var disconnected=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration=lease.Token.Register(()=>disconnected.TrySetResult(true));
             pipe.Dispose();
-            await Task.Delay(100,ct);
+            await disconnected.Task.WaitAsync(ct);
             Check(lease.Token.IsCancellationRequested,"Pipe EOF revokes the active lease.");
             Console.WriteLine("Astro persistent pipe and demand wake checks passed.");
         }finally{Directory.Delete(dir,true);}

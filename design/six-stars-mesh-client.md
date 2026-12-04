@@ -69,12 +69,13 @@ stable recovery, fullscreen priority, local learned GPU-heavy executable
 names (stored as hashes), optional Windows reclaimable file-cache prefetch.
 Recognized running applications inhibit loading even when minimized.
 The first run is detected by fullscreen/actual VRAM pressure and dedicated
-GPU-memory counters; known later runs are detected by fast process snapshots.
-Neither ETW nor shader I/O tracking is required or implemented here.
-NVML provides fast total free-memory observations; existing Astro hardware
-sampling is the fallback. WDDM counters are best effort and multiple GPUs
-use conservative minimum free VRAM. These are heuristics, not guaranteed
-preallocation interception.
+GPU-memory counters. Windows process start/stop trace events (WMI),
+foreground/fullscreen window hooks and DXGI budget-change notifications
+wake Astro. NVML measures physical free VRAM on those events; the existing
+10-second Astro hardware observation is the fallback. No new continuous
+hardware polling loop is introduced. WDDM counters are best effort and
+multiple GPUs use conservative minimum free VRAM. No shader I/O monitoring
+or guaranteed preallocation interception.
 
 Cold admission estimates GGUF/projector sizes plus runtime overhead and
 requires additional free VRAM. Observed allocation deltas refine estimates.
@@ -83,11 +84,16 @@ then stops the owned process. Normal idle eviction never interrupts a lease.
 Explicit chat, pending resident cognitive work, opening Six Stars and
 microphone activity request warming; background vision and autonomous
 initiative checks cannot wake an idle model. If Roots is unavailable the
-launcher does not initiate a new GPU allocation. Its already-loaded child
-is retained until contact resumes or the launcher shuts down.
+launcher cancels initialization and releases its owned GPU child before
+reconnecting. This fail-closed policy prevents unaccounted GPU allocation.
 
 The authenticated local control plane is /api/tree/v1/astro/residency
-(status, policy, warm, engine). Policy and learned application profiles
+(status, policy, warm). Engine enrollment, state transitions and decisions
+use the persistent same-user-only Wds.Roots.Astro.Brain.v2.<adminPort>
+named pipe. The old HTTP engine heartbeat is removed. Astro schedules
+one-shot idle, drain and recovery deadlines, and demand/lease events
+trigger immediate reevaluation. The managed readiness observer also
+waits for state transitions. Policy and learned application profiles
 are stored in the local Mesh data directory. Disable policy by setting
 Enabled=false (keeps the enrolled brain resident). No application can
 submit an executable path or command. Ordinary local inference defaults

@@ -124,7 +124,10 @@ internal sealed class AstroBrainResidency:IDisposable
                 if(connected&&session!=report.Session&&state!="stopping")
                     return new("hold","controller_already_registered",false);
                 if(active!=0)return new("hold","brain_draining",false);
-                session=report.Session;connected=true;activation=0;lastUse=t;
+                bool sameController=session==report.Session;
+                session=report.Session;connected=true;
+                if(!sameController)activation=0;
+                lastUse=t;
                 if(warmUntil<t)warmUntil=0;
                 wanted=report.State=="ready"||report.State=="loading";
                 blocked=false;recover=false;recovering=false;clearSince=0;beforeLoadMiB=null;observedModelMiB=0;

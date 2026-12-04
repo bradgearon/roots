@@ -78,7 +78,7 @@ internal sealed class AstroDesktopEvents:IDisposable
         if(watcher==null)return;
         watcher.EventArrived-=OnProcess;
         try{watcher.Stop();}catch(Exception e) when(e is not OutOfMemoryException){}
-        watcher.Dispose();
+        try{watcher.Dispose();}catch(Exception e) when(e is not OutOfMemoryException){}
     }
     public void Dispose()
     {
