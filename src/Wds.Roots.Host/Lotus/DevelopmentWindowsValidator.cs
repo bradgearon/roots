@@ -125,6 +125,8 @@ internal sealed class DevelopmentWindowsValidator:IDevelopmentValidator
             throw new InvalidOperationException("Windows Sandbox requires an interactive Windows host with the feature enabled.");
         string launcher=Path.Combine(Environment.SystemDirectory,"WindowsSandbox.exe");
         if(!File.Exists(launcher))throw new InvalidOperationException("Enable Windows Sandbox before native validation.");
+        if(Process.GetProcessesByName("WindowsSandboxClient").Any(p=>{using(p)return !p.HasExited;}))
+            throw new InvalidOperationException("Close other Windows Sandbox sessions before native validation.");
         string snapshot=Path.Combine(directory,"validation-"+Guid.NewGuid().ToString("N"));
         // Keep all mapped content within one run directory. The existing
         // resume guard blocks unresolved validation artifacts.
@@ -152,7 +154,13 @@ internal sealed class DevelopmentWindowsValidator:IDevelopmentValidator
                 await Task.Delay(250,deadline.Token);
             }
             if(!SafeOutput(output))throw new IOException("Unexpected sandbox output.");
-            var result=JsonSerializer.Deserialize<GuestResult>(File.ReadAllText(receipt),Json)
+            byte[] receiptBytes;
+            using(var stream=new FileStream(receipt,FileMode.Open,FileAccess.Read,FileShare.Read)){
+                if(stream.Length is <1 or >128*1024)throw new IOException("Sandbox receipt size.");
+                receiptBytes=new byte[(int)stream.Length];stream.ReadExactly(receiptBytes);
+                if(stream.ReadByte()!=-1)throw new IOException("Sandbox receipt changed.");
+            }
+            var result=JsonSerializer.Deserialize<GuestResult>(Encoding.UTF8.GetString(receiptBytes).TrimStart('\uFEFF'),Json)
                 ??throw new IOException("Missing sandbox result.");
             if(result.Nonce!=nonce||result.Revision!=revision||result.Steps==null||
                 result.Steps.Length!=(profile.Test==null?1:2)||result.Steps[0].Kind!="build"||
@@ -160,6 +168,7 @@ internal sealed class DevelopmentWindowsValidator:IDevelopmentValidator
                 result.Steps.Any(x=>x.Output==null||x.Output.Length>13000||x.ElapsedMs<0||
                     x.Status is not ("Passed" or "Failed" or "Unavailable" or "Skipped")||
                     (x.Status=="Passed")!=(x.ExitCode==0))||
+                result.Steps.Length==2&&result.Steps[0].Status!="Passed"&&result.Steps[1].Status!="Skipped"||
                 workspace.Revision(true)!=revision)
                 throw new IOException("Sandbox validation result correlation.");
             // The guest requests shutdown after writing its receipt. Require
