@@ -23,7 +23,11 @@ function Edit-Source([string]$relative,[string]$marker,[scriptblock]$edit){
 }
 Edit-Source 'tools/server/server-task.h' 'roots_append_count' {
     param($s)
-    Replace-One $s '    server_tokens tokens;' @'
+    Replace-One $s @'
+    task_params   params;
+    server_tokens tokens;
+'@ @'
+    task_params   params;
     server_tokens tokens;
     // Roots native append. The HTTP task carries ONLY new token IDs.
     // Resolve the existing prefix on the scheduler thread.
