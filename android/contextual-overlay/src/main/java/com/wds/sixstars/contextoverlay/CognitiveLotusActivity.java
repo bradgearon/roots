@@ -458,7 +458,7 @@ public final class CognitiveLotusActivity extends Activity {
                 if(m.optLong("gpuPageUploads")>0)text.append("GPU pages uploaded: ").append(m.optLong("gpuPageUploads")).append(" · hits: ").append(m.optLong("gpuPageHits")).append("\n");}
             if(t!=null)text.append("KV payload: ").append(t.optLong("payloadBytes")).append(" B · reused: ").append(t.optLong("reusedBytes")).append(" B\n");
             if(p!=null)text.append("Page bytes requested: ").append(p.optLong("requestedBytes")).append(" · retained: ").append(p.optLong("retainedBytes")).append("\n");
-            batch.add(text.toString().stripTrailing());next=sequence;
+            batch.add(text.toString());next=sequence;
         }
         scroll.appendEntries(batch);objectiveShown=true;cursor=next;
         schedule(cursor<summary.getInt("eventCount")?0:1500);
