@@ -2,6 +2,8 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using Wds.Roots.Api.Lotus;
 using System.Text.RegularExpressions;
 
 namespace Wds.Roots.Host;
@@ -12,12 +14,14 @@ namespace Wds.Roots.Host;
 internal sealed class DevelopmentDocumentation : IDisposable
 {
     const int ByteLimit=512*1024;
-    readonly string[] sources;
+    readonly List<string> sources;
+    readonly bool discover;
+    int searches;
     readonly Dictionary<int,string> cache=new();
     readonly HttpClient http;
-    internal DevelopmentDocumentation(string[] sources)
+    internal DevelopmentDocumentation(string[] sources,bool discover=false)
     {
-        this.sources=sources.ToArray();
+        this.sources=sources.ToList();this.discover=discover;
         var handler=new SocketsHttpHandler{
             AllowAutoRedirect=false,UseProxy=false,UseCookies=false,
             ConnectCallback=ConnectPublicAsync,
@@ -25,7 +29,16 @@ internal sealed class DevelopmentDocumentation : IDisposable
         };
         http=new HttpClient(handler){Timeout=TimeSpan.FromSeconds(15)};
     }
-    internal int Count=>sources.Length;
+    internal int Count=>sources.Count;
+    internal bool CanDiscover=>discover;
+    internal static string PublicQuery(string? value)
+    {
+        string query=value?.Trim()??"";
+        if(query.Length is <1 or >80||query.Any(c=>!char.IsAsciiLetterOrDigit(c)&&c is not (' ' or '.' or '_' or '-' or '+' or '#'))||
+            !query.Any(char.IsAsciiLetterOrDigit)||query.Split(' ',StringSplitOptions.RemoveEmptyEntries).Any(x=>x.Length>60))
+            throw new ArgumentException("Use short public technical search terms, not source code, secrets, paths or URLs.");
+        return query;
+    }
 
     // The same checked address is used for the socket (no second DNS
     // resolution). TLS still verifies the original hostname.
@@ -58,30 +71,73 @@ internal sealed class DevelopmentDocumentation : IDisposable
             !(b[0]==0x20&&b[1]==0x01)&&!(b[0]==0x20&&b[1]==0x02);
     }
 
+    async Task<(string Text,string Type)> FetchAsync(string url,CancellationToken ct)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var response=await http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,deadline.Token);
+        response.EnsureSuccessStatusCode();
+        string type=response.Content.Headers.ContentType?.MediaType??"";
+        if(!type.StartsWith("text/",StringComparison.OrdinalIgnoreCase)&&type!="application/json"&&type!="application/xml")
+            throw new IOException("Documentation must be textual.");
+        if(response.Content.Headers.ContentLength>ByteLimit)throw new IOException("Documentation response exceeds the byte limit.");
+        await using var input=await response.Content.ReadAsStreamAsync(deadline.Token);
+        using var buffer=new MemoryStream();
+        byte[] chunk=new byte[8192];
+        while(true){
+            int n=await input.ReadAsync(chunk.AsMemory(),deadline.Token);
+            if(n==0)break;
+            if(buffer.Length+n>ByteLimit)throw new IOException("Documentation response exceeds the byte limit.");
+            buffer.Write(chunk,0,n);
+        }
+        return(Encoding.UTF8.GetString(buffer.ToArray()),type);
+    }
+
+    // Opt-in adapter for Microsoft Learn's public search interface. Search
+    // hits are untrusted leads, not verified API contracts. Keep destination
+    // and origin fixed, and never follow redirects to other hosts.
+    internal async Task<DevelopmentDocumentHit[]> DiscoverAsync(string? query,CancellationToken ct)
+    {
+        if(!discover)throw new ArgumentException("Public documentation discovery was not authorized.");
+        string terms=PublicQuery(query);
+        if(searches>=6)throw new ArgumentException("Public documentation search budget exhausted.");
+        searches++;
+        var fetched=await FetchAsync("https://learn.microsoft.com/api/search?locale=en-us&%24top=4&search="+Uri.EscapeDataString(terms),ct);
+        using var json=JsonDocument.Parse(fetched.Text);
+        if(!json.RootElement.TryGetProperty("results",out var results)||results.ValueKind!=JsonValueKind.Array)
+            throw new InvalidDataException("Documentation search response format changed.");
+        var hits=new List<DevelopmentDocumentHit>();
+        static string Field(JsonElement element,string field,int max){
+            string v=element.TryGetProperty(field,out var p)&&p.ValueKind==JsonValueKind.String?p.GetString()??"":"";
+            return v.Length<=max?v:v[..max];
+        }
+        foreach(var hit in results.EnumerateArray().Take(8)){
+            if(hit.ValueKind!=JsonValueKind.Object)continue;
+            string url=Field(hit,"url",1000);
+            if(!Uri.TryCreate(url,UriKind.Absolute,out var uri)||uri.Scheme!=Uri.UriSchemeHttps||
+                !uri.IsDefaultPort||!string.IsNullOrEmpty(uri.UserInfo)||
+                !uri.Host.Equals("learn.microsoft.com",StringComparison.OrdinalIgnoreCase)||
+                !uri.AbsolutePath.StartsWith("/en-us/",StringComparison.OrdinalIgnoreCase))continue;
+            var canonical=new UriBuilder(uri){Fragment=""}.Uri.AbsoluteUri;
+            int index=sources.FindIndex(x=>x==canonical);
+            if(index<0){
+                if(sources.Count>=24)continue;
+                index=sources.Count;sources.Add(canonical);
+            }
+            hits.Add(new(index,Field(hit,"title",160),canonical,Field(hit,"description",240)));
+            if(hits.Count>=4)break;
+        }
+        return hits.ToArray();
+    }
+
     internal async Task<string> FindAsync(int index,string? query,CancellationToken ct)
     {
-        if(index<0||index>=sources.Length||query is {Length:>120})
+        if(index<0||index>=sources.Count||query is {Length:>120})
             throw new ArgumentException("Select an approved documentation index and short query.");
         if(!cache.TryGetValue(index,out string? text)){
-            using var response=await http.GetAsync(sources[index],HttpCompletionOption.ResponseHeadersRead,ct);
-            response.EnsureSuccessStatusCode();
-            string type=response.Content.Headers.ContentType?.MediaType??"";
-            if(!type.StartsWith("text/",StringComparison.OrdinalIgnoreCase)&&type!="application/json"&&type!="application/xml")
-                throw new IOException("Documentation must be textual.");
-            if(response.Content.Headers.ContentLength>ByteLimit)throw new IOException("Documentation response exceeds the byte limit.");
-            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(15));
-            await using var input=await response.Content.ReadAsStreamAsync(deadline.Token);
-            using var buffer=new MemoryStream();
-            byte[] chunk=new byte[8192];
-            while(true){
-                int n=await input.ReadAsync(chunk.AsMemory(),deadline.Token);
-                if(n==0)break;
-                if(buffer.Length+n>ByteLimit)throw new IOException("Documentation response exceeds the byte limit.");
-                buffer.Write(chunk,0,n);
-            }
-            text=Encoding.UTF8.GetString(buffer.ToArray());
-            if(type.Equals("text/html",StringComparison.OrdinalIgnoreCase)){
+            var fetched=await FetchAsync(sources[index],ct);
+            text=fetched.Text;
+            if(fetched.Type.Equals("text/html",StringComparison.OrdinalIgnoreCase)){
                 text=Regex.Replace(text,@"<(script|style|noscript)\b[^>]*>[\s\S]*?</\1\s*>"," ",
                     RegexOptions.IgnoreCase,TimeSpan.FromSeconds(1));
                 text=WebUtility.HtmlDecode(Regex.Replace(text,@"<[^>]+>"," ",RegexOptions.None,TimeSpan.FromSeconds(1)));
