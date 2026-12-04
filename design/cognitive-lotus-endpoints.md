@@ -67,6 +67,46 @@ paths for now; the catalog names are reserved for future adapter migration.
 Android submits cognitive needs to the selected bound leader; the custom
 native model loader is not yet implemented on Android.
 
+**Persistent numerical KV memory (leader-only native cognitive turns):**
+The journal compiler uses stable instruction/output labels and derives
+a cacheable token prefix by tokenizing a continuation probe (the probe is
+never sent to inference). After an accepted answer, Roots retains the
+native prefill checkpoint and its F16 page inventory under
+`Tree/Mesh/Lotuses/NativeKv/<lotus-id>/` in the node's local data
+directory. A new turn verifies the Lotus address, model/engine/layout
+profile, accepted prior request, exact token prefix and every core/page
+hash before restoring it into its own private scratch directory. The
+newly appended instruction and prior answer are evaluated on top of
+that prefix. The newest output text is journaled as usual; its generated
+KV is not yet retained in the checkpoint (the saved prefix ends before
+the chat template's closing markers). The native process still starts
+and unloads per turn.
+
+A restored sparse worker cannot re-export its ordinary dense buffers
+without materializing the imported rows. The CPU V and GPU paired K/V
+exporters now reconstruct those rows from the verified page files
+before saving an extended checkpoint. No second sparse restore is
+performed in that process; the imported page registry remains scoped
+to its immutable first revision. The extended checkpoint is published
+atomically only after output acceptance. Older generation directories
+are removed, and a local 2 GiB / 16-entry eviction policy limits retained
+snapshots. Cache failure or a prefix/profile change must not lose journal
+history. A native rejection of an imported checkpoint defers the same
+instruction for fresh prefill. Cache events and backend-reported prefill
+counts appear in the journal; bytes restored from disk are not claimed
+as network transfer or persistent VRAM allocation.
+
+Run `build-poetic-quest.cmd` to update the patched native engine. The
+host checks the new exporter marker; older patched engines retain their
+original per-turn behavior. Native profile changes invalidate prior
+snapshots. The multi-worker state-transfer path and Six Stars resident
+adapter do not yet use this cross-turn snapshot store. A retained exact
+token prefix proves scope and token identity, not equivalence to dense
+attention when Quest sparsity is enabled. The native regression runs
+with full attention to verify immutable page bytes and cross-process
+restore. Warm model residency and content-addressed incremental disk
+writes remain separate optimizations.
+
 **Generation:** ordinary native cognitive turns have no separate 320-token
 answer cap. Prompt compilation uses the actual supported native slot, and
 generation receives the remaining context tokens. The pinned page/cache
