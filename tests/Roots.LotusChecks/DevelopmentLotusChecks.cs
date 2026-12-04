@@ -78,6 +78,7 @@ internal static class DevelopmentLotusChecks
             Require(!File.Exists(Path.Combine(workspace.StagedPath,"src","MissingText.cs")),"missing content rejected");
             Require(File.ReadAllBytes(original).SequenceEqual(originalBytes),"original remains unchanged after complete run");
             await ValidationLoopAsync(root,source);
+            await AdaptiveReasoningChecks.RunAsync();
         }finally{Directory.Delete(root,true);}
     }
 
