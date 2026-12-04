@@ -80,5 +80,24 @@ int main(){
     rx_free_v1(out);rx_pack_close_v1(local_pack);
     local_pack=nullptr;
     check(rx_pack_open_v1("bad",3,nullptr,0,&local_pack)==1&&!local_pack,"invalid local resources");
+    // Natural words resolve to resource IDs, not only the sample's literal IDs.
+    auto full=std::make_shared<Lexicon>("words-test");
+    full->add({"n1","Ocean","n","oceans","","","",0,0});
+    full->add({"n2","light","n","lights","","","",0,0});
+    full->add({"v1","carry","v","","carries","carried","",0,0});
+    full->add({"v2","bear","v","","bears","bore","",0,0});
+    full->link({"v1","synonym","v2"});
+    Resources words_resource{full,{}};
+    EventFrame natural{"OCEAN","carry","Light"};
+    Recipe page0{"seq",{"4"},{{"associate",{"action","synonym","4"},{}},{"realize",{},{}},
+        {"assess",{"anchors=1"},{}},{"explore",{"1","0"},{}}}};
+    auto first=execute_recipe(words_resource,page0,natural);
+    check(first.result.candidates[0].text=="The Ocean carries the light.","lemma lookup");
+    auto page1=page0;page1.children.back().args[1]="1";
+    auto alternative=execute_recipe(words_resource,page1,natural);
+    check(alternative.result.candidates[0].text=="The Ocean bears the light.","exploration selects next candidate");
+    check(execute_recipe(words_resource,page1,natural).result.candidates[0].text==alternative.result.candidates[0].text,"exploration replay");
+    try{execute_recipe(words_resource,page0,{"unknown","carry","light"});throw std::runtime_error("unknown noun accepted");}
+    catch(const UnknownFrameRole& e){check(e.status==4,"role-specific error");}
     std::cout<<"recipe checks passed\n";
 }

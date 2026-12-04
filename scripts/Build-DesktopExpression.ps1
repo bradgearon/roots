@@ -32,7 +32,29 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
     Copy-Item -LiteralPath $dll -Destination $hostDir -Force
-    Write-Host 'Roots Expression: native provider ready.'
+    # Build and stage the same verified dictionary bundled in the Android APK.
+    $resourceScript=Join-Path $PSScriptRoot 'Prepare-ExpressionResources.py'
+    $resourceDir=Join-Path $build 'resources'
+    $cacheDir=Join-Path $root 'build\expression-resources-cache'
+    $python=$env:ROOTS_PYTHON
+    $pythonArgs=@()
+    if(-not $python){
+        $found=Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if($found){$python=$found.Source}
+        else{
+            $found=Get-Command py.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if($found){$python=$found.Source;$pythonArgs=@('-3')}
+        }
+    }
+    if(-not $python){throw 'Python 3 is required to provision the English expression resources (or set ROOTS_PYTHON).'}
+    & $python @pythonArgs $resourceScript --output $resourceDir --cache $cacheDir
+    if($LASTEXITCODE -ne 0){throw 'English expression resource provisioning failed.'}
+    $dest=Join-Path $hostDir 'expression-resources'
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    foreach($name in @('lexicon.tsv','cmudict.dict','WordNet-LICENSE.txt','CMUdict-LICENSE.txt','manifest.json')){
+        Copy-Item -LiteralPath (Join-Path $resourceDir $name) -Destination $dest -Force
+    }
+    Write-Host 'Roots Expression: native provider and English dictionary ready.'
     exit 0
 }catch{
     Write-Warning ('Roots desktop Expression: '+$_.Exception.Message)

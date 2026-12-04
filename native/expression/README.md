@@ -124,6 +124,53 @@ The workflow additionally compiles the Java workspace in the Android protocol pr
 
 ### Import local linguistic resources on Android
 
-In Expression, choose **Import local linguistic resources**. Select one RXL1 lexicon TSV (up to 16 MiB) and optionally one CMUdict pronunciation file (up to 8 MiB) together in the system picker. The native runtime validates the pack before the app atomically stores it privately; imported resources remain cached in an immutable native handle and are not transmitted to remote Axons. The application remembers the resource version and uses it for local execution. Select **Reset local resources** to restore the demonstration lexicon. No storage permission beyond access to the selected documents is needed.
+In Expression, choose **Import local linguistic resources**. Select one RXL1 lexicon TSV (up to 32 MiB) and optionally one CMUdict pronunciation file (up to 8 MiB) together in the system picker. The native runtime validates the pack before the app atomically stores it privately; imported resources remain cached in an immutable native handle and are not transmitted to remote Axons. The application remembers the resource version and uses it for local execution. Select **Reset local resources** to restore the demonstration lexicon. No storage permission beyond access to the selected documents is needed.
 
 The resource version is a caller-assigned compatibility ID and must cover the lexicon and pronunciation content together. Assign a fresh ID after changes. The built-in ID `roots-demo-en/1` is reserved. Full licensed datasets are not distributed in the APK. WordNet data files need conversion into RXL1 (using the lexical importer and explicit inflection/relationship data); CMUdict text can be supplied directly. The Android C ABI pack calls are local-only, not network operations. The JNI ABI is now 2.
+
+## Default English dictionary and variation browsing (v3)
+
+Normal Android builds and Windows `launch.cmd` now provision the same
+`roots-wordnet30-cmudict/1` resource using `scripts/Prepare-ExpressionResources.py`.
+Python 3 (standard library only) is required on the build machine; set
+`ROOTS_PYTHON` to an interpreter path if necessary. The first build downloads
+pinned SHA-256-verified WordNet 3.0 and CMUdict sources; subsequent builds use
+the verified local cache. Runtime composition is offline. Both license
+notices accompany the generated assets. Android packages the resources as
+assets and parses them once when Expression is used; the desktop host lazily
+loads the identical staged pack. Explicit custom imports still take precedence
+on Android, and reset restores the packaged English pack.
+
+The pack contains actual WordNet noun and verb index lemmas, projected onto
+bounded first-ranked-sense synonym and related-concept edges. This is not the
+complete sense-level WordNet graph: adjective/adverb entries, cross-POS
+relations and word-sense disambiguation are future work. Inflections use
+WordNet exception information plus regular rules and a common-irregular
+table; multiword expressions and less common irregular forms can still need
+correction. WordNet does not supply emotional or imagery scores, so these
+features are neutral in this pack rather than invented. CMUdict supplies real
+phonetic features. No runtime LLM or word lookup service is required.
+
+Enter ordinary base-form English nouns and verbs (or explicit IDs); lookup
+is case-insensitive and treats spaces and underscores alike. Unknown words
+now report the specific missing role. The new default recipe explores actual
+synonym and associated-concept paths independently for subject, action and
+object. Related-concept substitutions are exploratory/figurative, not
+guaranteed paraphrases. Some verb senses may not accept a direct object.
+The `explore COUNT PAGE` operation selects successive pages of the
+deterministically ranked candidate pool; **Explore variations** increments
+PAGE, wraps when exhausted, and keeps the recipe reproducible. If the pool
+contains only one page, it will repeat rather than fabricate additional
+candidates. The original demo is still available for protocol tests and
+custom recipes.
+
+The CI workflow includes a smoke test against the actual downloaded resource
+and the Android asset-generation task. On Linux the resource can be generated
+manually using:
+
+```sh
+python3 scripts/Prepare-ExpressionResources.py --output build/english-resources --cache build/expression-resources-cache
+```
+
+The resource identity names the pinned source versions and converter format;
+changing the projection or data requires a new resource version.

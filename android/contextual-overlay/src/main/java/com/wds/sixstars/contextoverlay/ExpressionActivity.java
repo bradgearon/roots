@@ -65,22 +65,28 @@ public final class ExpressionActivity extends Activity {
         setup.addView(RootsUi.action(this,"Import local linguistic resources",this::choosePack));
         setup.addView(RootsUi.action(this,"Reset local resources",this::resetPack));
         framePanel=RootsUi.column(this);setup.addView(framePanel);
-        agent=input(framePanel,"Agent concept ID","cloud",false,1);
-        action=input(framePanel,"Action concept ID","hide",false,1);
-        patient=input(framePanel,"Patient concept ID","sun",false,1);
+        agent=input(framePanel,"Subject (noun)","cloud",false,1);
+        action=input(framePanel,"Action (verb)","hide",false,1);
+        patient=input(framePanel,"Object (noun)","sun",false,1);
         past=check(framePanel,"Past tense");
         pluralAgent=check(framePanel,"Plural agent");
         pluralPatient=check(framePanel,"Plural patient");
-        framePanel.addView(RootsUi.text(this,"Built-in demo concepts: cloud, sun, star, shadow, light; hide, carry, swallow, embrace, conceal.",12,RootsUi.MUTED,false));
+        framePanel.addView(RootsUi.text(this,"Use ordinary base-form English words, e.g. ocean / carry / light. Select tense and number below. The resource's default word sense is used.",12,RootsUi.MUTED,false));
         writing=input(setup,"Writing to assess","",true,4);writing.setVisibility(View.GONE);
         LinearLayout composition=RootsUi.card(this,body);
         composition.addView(RootsUi.text(this,"Composition recipe",16,RootsUi.TEXT,true));
-        recipe=input(composition,"RXR1 recipe (tab-separated)",ExpressionRecipes.POETRY,true,8);
+        recipe=input(composition,"RXR1 recipe (tab-separated)",ExpressionRecipes.WORDNET,true,8);
         recipe.setTypeface(android.graphics.Typeface.MONOSPACE);
         composition.addView(RootsUi.action(this,"Choose preset",this::choosePreset));
         composition.addView(RootsUi.action(this,"Save reusable recipe",this::saveRecipe));
         composition.addView(RootsUi.action(this,"Load saved recipe",this::loadRecipe));
         runButton=RootsUi.action(this,"Run composition",this::run);body.addView(runButton);
+        body.addView(RootsUi.action(this,"Explore variations",()->{
+            if(busy)return;
+            if(assessOnly){tell("Variations are for composition mode.");return;}
+            try{recipe.setText(ExpressionRecipes.nextVariation(recipe.getText().toString()));run();}
+            catch(Exception e){tell(e.getMessage());}
+        }));
         status=RootsUi.text(this,NativeExpression.available()?"Local expression runtime ready.":"Local expression runtime not installed; choose an Axon.",13,RootsUi.MUTED,false);
         body.addView(status);
         results=RootsUi.column(this);body.addView(results);
@@ -103,7 +109,7 @@ public final class ExpressionActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Expression mode").setItems(new String[]{"Compose from concepts","Assess existing writing"},(d,i)->{
             assessOnly=i==1;modeButton.setText(assessOnly?"Mode: Assess writing":"Mode: Compose");
             framePanel.setVisibility(assessOnly?View.GONE:View.VISIBLE);writing.setVisibility(assessOnly?View.VISIBLE:View.GONE);
-            recipe.setText(assessOnly?ExpressionRecipes.ASSESS:ExpressionRecipes.POETRY);
+            recipe.setText(assessOnly?ExpressionRecipes.ASSESS:ExpressionRecipes.WORDNET);
             runButton.setText(assessOnly?"Assess writing":"Run composition");
             results.removeAllViews();candidates.clear();resultRecipe=null;
         }).show();
@@ -111,8 +117,8 @@ public final class ExpressionActivity extends Activity {
     private void choosePreset(){
         if(busy)return;
         if(assessOnly){recipe.setText(ExpressionRecipes.ASSESS);return;}
-        new AlertDialog.Builder(this).setTitle("Composition").setItems(new String[]{"Poetic association and beam search","Literal synonym realization"},(d,i)->
-            recipe.setText(i==0?ExpressionRecipes.POETRY:ExpressionRecipes.LITERAL)).show();
+        new AlertDialog.Builder(this).setTitle("Composition").setItems(new String[]{"WordNet lexical exploration","Literal synonym realization","Original poetic beam recipe"},(d,i)->
+            recipe.setText(i==0?ExpressionRecipes.WORDNET:i==1?ExpressionRecipes.LITERAL:ExpressionRecipes.POETRY)).show();
     }
     private String storageKey(){return assessOnly?"assessment":"composition";}
     private void saveRecipe(){
@@ -138,7 +144,7 @@ public final class ExpressionActivity extends Activity {
     private void choosePack(){
         if(busy)return;
         new AlertDialog.Builder(this).setTitle("Import local linguistic resources")
-            .setMessage("Select an RXL1 lexicon TSV (up to 16 MiB) and optionally a CMUdict pronunciation file (up to 8 MiB). Both files must share the version in the lexicon header. Files stay on this device.")
+            .setMessage("Select an RXL1 lexicon TSV (up to 32 MiB) and optionally a CMUdict pronunciation file (up to 8 MiB). Both files must share the version in the lexicon header. Files stay on this device.")
             .setPositiveButton("Choose files",(d,w)->{
                 try{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
@@ -169,11 +175,11 @@ public final class ExpressionActivity extends Activity {
     }
     private void resetPack(){
         if(busy)return;
-        new AlertDialog.Builder(this).setTitle("Reset local resources").setMessage("Remove the imported resource pack and restore the built-in demonstration vocabulary?")
+        new AlertDialog.Builder(this).setTitle("Reset local resources").setMessage("Remove the imported resource pack and restore the bundled English dictionary?")
             .setPositiveButton("Reset",(d,w)->{
                 busy=true;worker.execute(()->{
-                    try{ExpressionResourceStore.reset(getApplicationContext());runOnUiThread(()->{
-                        if(active()){busy=false;localVersion=NativeExpression.DEMO_VERSION;selectLocal();status.setText("Built-in resource restored.");}
+                    try{ExpressionResourceStore.reset(getApplicationContext());String value=ExpressionResourceStore.version(getApplicationContext());runOnUiThread(()->{
+                        if(active()){busy=false;localVersion=value;selectLocal();status.setText("Bundled resource restored: "+value);}
                     });}
                     catch(Exception e){runOnUiThread(()->{if(active()){busy=false;status.setText("Could not reset local resources.");}});}
                 });
@@ -192,7 +198,7 @@ public final class ExpressionActivity extends Activity {
                 for(int i=0;i<peers.size();i++)labels[i+1]=peers.get(i).label();
                 new AlertDialog.Builder(this).setTitle("Expression worker").setItems(labels,(d,i)->{
                     if(i==0)selectLocal();
-                    else{target=peers.get(i-1).pin();targetLabel=labels[i];targetButton.setText("Execute: "+targetLabel);version.setEnabled(true);}
+                    else{target=peers.get(i-1).pin();targetLabel=labels[i];targetButton.setText("Execute: "+targetLabel);version.setEnabled(true);version.setText(NativeExpression.ENGLISH_VERSION);}
                     status.setText(i==0?"Local execution selected.":"Explicit remote execution selected. Enter the desktop resource version.");
                 }).setNegativeButton("Cancel",null).show();
             });

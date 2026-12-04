@@ -35,7 +35,7 @@ inline LexicalResources read_lexicon(std::istream& in){
     if(h.size()!=2||h[0]!="RXL1")throw std::invalid_argument("invalid lexicon header");
     auto lex=std::make_shared<Lexicon>(h[1]);std::vector<Link> links;
     for(std::size_t n=0;std::getline(in,line);++n){
-        if(n>=500000||line.size()>4096)throw std::invalid_argument("lexicon input limit");
+        if(n>=1000000||line.size()>4096)throw std::invalid_argument("lexicon input limit");
         if(!line.empty()&&line.back()=='\r')line.pop_back();
         if(line.empty()||line[0]=='#')continue;
         auto f=fields(line);
@@ -83,6 +83,9 @@ inline std::size_t child_count(const Recipe& r){
             throw std::invalid_argument("invalid determiner");
     }else if(r.op=="assess"){
         if(r.args.empty()||r.args.size()>12)throw std::invalid_argument("invalid assessment");
+    }else if(r.op=="explore"){
+        if(r.args.size()!=2)throw std::invalid_argument("invalid exploration");
+        (void)integer(r.args[0],1,32);(void)integer(r.args[1],0,1000000);
     }else if(r.op=="best"){
         if(r.args.size()!=1)throw std::invalid_argument("invalid selection");
         (void)integer(r.args[0],1,64);
@@ -227,6 +230,23 @@ inline CompiledRecipe compile_recipe(const Resources& r,const Recipe& root){
         else if(n.op=="det")c.leaf=fill(n.args[0]+".det",{n.args[1]});
         else if(n.op=="assess")c.leaf=assess(recipe_profile(r,n));
         else if(n.op=="best")c.leaf=select_best(static_cast<std::size_t>(integer(n.args[0],1,64)));
+        else if(n.op=="explore"){
+            auto width=static_cast<std::size_t>(integer(n.args[0],1,32));
+            auto page=static_cast<std::size_t>(integer(n.args[1],0,1000000));
+            c.leaf=[width,page](Batch in,State& state){
+                // Rank the entire generated pool first. A serializable page
+                // then selects distinct candidates rather than resampling.
+                auto ranked=select_best(in.size())(std::move(in),state);
+                if(ranked.empty())return ranked;
+                const auto n=ranked.size();
+                const auto pages=(n+width-1)/width;
+                const auto start=(page%pages)*width;
+                Batch out;
+                for(std::size_t i=start;i<std::min(start+width,n);++i)
+                    if(!state.append(out,std::move(ranked[i])))break;
+                return out;
+            };
+        }
         return c;
     };
     return compile(root);
@@ -307,17 +327,27 @@ struct Execution{
         throw std::logic_error("uncompiled recipe node");
     }
 };
+struct UnknownFrameRole : std::invalid_argument {
+    int status;
+    explicit UnknownFrameRole(int code):std::invalid_argument("unknown frame concept"),status(code){}
+};
 inline RecipeResult execute_recipe(const Resources& resources,const Recipe& recipe,const EventFrame& frame,RecipeLimits limits={}){
     if(!resources.lex||!limits.output.candidates||limits.output.candidates>64||
         !limits.output.text_bytes||limits.output.text_bytes>8192||!limits.work||limits.work>100000)
         throw std::invalid_argument("invalid recipe limits");
     (void)write_frame(frame);
-    for(const auto& [id,pos]:std::vector<std::pair<std::string,std::string>>{{frame.agent,"n"},{frame.action,"v"},{frame.patient,"n"}}){
-        auto* e=resources.lex->find(id);if(!e||e->pos!=pos)throw std::invalid_argument("unknown frame concept");
-    }
+    EventFrame resolved=frame;
+    auto resolve=[&](const std::string& word,const std::string& pos,int status){
+        auto* e=resources.lex->resolve(word,pos);
+        if(!e)throw UnknownFrameRole(status);
+        return e->id;
+    };
+    resolved.agent=resolve(frame.agent,"n",4);
+    resolved.action=resolve(frame.action,"v",5);
+    resolved.patient=resolve(frame.patient,"n",6);
     auto compiled=compile_recipe(resources,recipe);
     Execution exec{{limits.output},limits.work};
-    auto out=exec.evaluate(compiled,{frame.candidate()});
+    auto out=exec.evaluate(compiled,{resolved.candidate()});
     return {{std::move(out),exec.state.truncated,exec.state.oversized},exec.used,resources.lex->version};
 }
 // Text-only analysis uses the same scoring machinery but cannot invoke semantic

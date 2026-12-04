@@ -78,7 +78,8 @@ int run(const rx::Resources& resources,const char* recipe,size_t recipe_size,con
         auto* p=static_cast<char*>(std::malloc(bytes.size()+1));
         if(!p)return 3;
         std::memcpy(p,bytes.data(),bytes.size());p[bytes.size()]='\0';*output=p;*output_size=bytes.size();return 0;
-    }catch(const std::invalid_argument&){return 1;}
+    }catch(const rx::UnknownFrameRole& e){return e.status;}
+     catch(const std::invalid_argument&){return 1;}
      catch(const std::logic_error&){return 1;}
      catch(const std::runtime_error&){return 2;}
      catch(...){return 3;}
@@ -96,7 +97,7 @@ extern "C" int rx_pack_open_v1(const char* lexicon,size_t lexicon_size,
     const char* pronunciation,size_t pronunciation_size,rx_pack** pack){
     if(!pack)return 1;
     *pack=nullptr;
-    if(!lexicon||!lexicon_size||lexicon_size>16*1024*1024||
+    if(!lexicon||!lexicon_size||lexicon_size>32*1024*1024||
         pronunciation_size>8*1024*1024||(pronunciation_size&&!pronunciation))return 1;
     try{
         std::istringstream lex_stream{std::string(lexicon,lexicon_size)};

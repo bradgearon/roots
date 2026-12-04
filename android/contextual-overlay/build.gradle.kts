@@ -52,6 +52,20 @@ if (usePrebuiltBrain) {
     }
     logger.lifecycle("Roots: reusing cached ARM64 brain (${manifest.getProperty("kleidiai")} KleidiAI, ${manifest.getProperty("vulkan")} Vulkan)")
 }
+// Generate actual linguistic data at build time, not during app execution.
+val expressionScript = rootProject.file("../scripts/Prepare-ExpressionResources.py")
+val expressionAssets = layout.buildDirectory.dir("generated/expression-assets")
+val expressionCache = rootProject.file("../build/expression-resources-cache")
+val prepareExpressionResources = tasks.register<Exec>("prepareExpressionResources") {
+    inputs.file(expressionScript)
+    outputs.dir(expressionAssets.map { it.dir("expression") })
+    val python = providers.environmentVariable("ROOTS_PYTHON").orElse(
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) "python" else "python3")
+    commandLine(python.get(), expressionScript.absolutePath, "--output",
+        expressionAssets.get().dir("expression").asFile.absolutePath, "--cache", expressionCache.absolutePath)
+}
+if (!protocolChecksOnly) tasks.matching { it.name == "preBuild" || it.name.matches(Regex("merge.*Assets")) }
+    .configureEach { dependsOn(prepareExpressionResources) }
 logger.lifecycle("Roots: native Tree ${if (rootsTreeEnabled.get().toBoolean()) "enabled" else "disabled"}")
 android {
     namespace = "com.wds.sixstars.contextoverlay"
@@ -89,6 +103,7 @@ android {
         }
     }
     if (!protocolChecksOnly) {
+        sourceSets { named("main").configure { assets.srcDir(expressionAssets) } }
         externalNativeBuild { cmake { path = file("../../native/android-runtime/CMakeLists.txt"); version = "3.22.1" } }
     }
     lint {

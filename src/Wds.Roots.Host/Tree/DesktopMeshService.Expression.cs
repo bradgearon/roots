@@ -67,6 +67,7 @@ internal sealed partial class DesktopMeshService
             if(!Allowed()||!runtime.MayContinueExpression(paired))throw new UnauthorizedAccessException();
             var response=Message(ExpressionComposeOp);response["session"]=true;response["data"]=result;return response;
         }catch(UnauthorizedAccessException){return Error("expression_compute_not_granted");}
+        catch(ExpressionWordException e){return Error(e.Code);}
         catch(Exception e) when(e is ArgumentException or JsonException){return Error("expression_invalid_request");}
         catch(InvalidOperationException){return Error("expression_unavailable_or_budget");}
         catch(OperationCanceledException){return Error("expression_unavailable_or_budget");}
@@ -97,6 +98,7 @@ internal sealed partial class DesktopMeshService
             response=Message(ExpressionComposeOp);response["session"]=true;response["data"]=result;
             if(enroll)response["member_token"]=grant;
         }catch(UnauthorizedAccessException){response=Error("expression_compute_not_granted");}
+        catch(ExpressionWordException e){response=Error(e.Code);}
         catch(Exception e) when(e is ArgumentException or JsonException){response=Error("expression_invalid_request");}
         catch(InvalidOperationException){response=Error("expression_unavailable_or_budget");}
         await WriteAsync(tls,response,ct);

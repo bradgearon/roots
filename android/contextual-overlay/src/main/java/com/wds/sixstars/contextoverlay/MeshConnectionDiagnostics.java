@@ -69,6 +69,9 @@ final class MeshConnectionDiagnostics {
             case "lotus_invalid_creation": return new Failure("Protocol","The leader rejected the Lotus details or selected participants.","Check the title, objective and mutually bound Axons; retry with the leader alone if needed.");
             case "lotus_creation_capacity": return new Failure("Storage","The leader's Lotus creation limit was reached.","Use an existing Lotus or ask the leader to manage its local journals.");
             case "expression_compute_not_granted": return new Failure("Authorization","The selected Axon has not authorized expression compute.","Use an owner-paired desktop or an explicitly granted private Axon.");
+            case "expression_subject_unknown": return new Failure("Expression","Subject not found in the selected dictionary.","Enter a base-form English noun.");
+            case "expression_action_unknown": return new Failure("Expression","Action not found in the selected dictionary.","Enter a base-form English verb.");
+            case "expression_object_unknown": return new Failure("Expression","Object not found in the selected dictionary.","Enter a base-form English noun.");
             case "expression_invalid_request": return new Failure("Expression","The peer rejected the recipe, input or resource version.","Check the recipe and use the same resource version on both devices.");
             case "expression_unavailable_or_budget": return new Failure("Expression","Expression runtime unavailable or its work budget was exceeded.","Install the expression native library beside the host, or simplify the recipe.");
             case "lotus_compute_not_granted": return new Failure("Authorization","The primary has not granted Lotus compute to this device.","Check your saved intelligence pairing. A knowledge-only binding is not a compute credential; explicitly revoked peers remain denied.");

@@ -11,12 +11,13 @@ import java.util.concurrent.Semaphore;
 public final class NativeExpression {
     private NativeExpression(){}
     public static final String DEMO_VERSION="roots-demo-en/1";
+    public static final String ENGLISH_VERSION="roots-wordnet30-cmudict/1";
     private static final boolean AVAILABLE;
     private static final Semaphore ADMISSION=new Semaphore(1);
-    public static final int MAX_LEXICON_BYTES=16*1024*1024,MAX_PRONUNCIATION_BYTES=8*1024*1024;
+    public static final int MAX_LEXICON_BYTES=32*1024*1024,MAX_PRONUNCIATION_BYTES=8*1024*1024;
     static{
         boolean ok=false;
-        try{System.loadLibrary("roots_expression_runtime");ok=nAbi()==2;}
+        try{System.loadLibrary("roots_expression_runtime");ok=nAbi()==3;}
         catch(LinkageError|RuntimeException ignored){}
         AVAILABLE=ok;
     }
@@ -52,6 +53,9 @@ public final class NativeExpression {
                 case 0:break;
                 case 1:throw new IllegalArgumentException("Invalid recipe, input or resource version.");
                 case 2:throw new IllegalStateException("Expression execution budget exceeded or execution failed.");
+                case 4:throw new IllegalArgumentException("Subject not found in the selected dictionary. Enter a base-form English noun.");
+                case 5:throw new IllegalArgumentException("Action not found in the selected dictionary. Enter a base-form English verb.");
+                case 6:throw new IllegalArgumentException("Object not found in the selected dictionary. Enter a base-form English noun.");
                 default:throw new IllegalStateException("Expression resource unavailable.");
             }
             if(reply.length==1||reply.length>65539)throw new IllegalStateException("Invalid expression response.");

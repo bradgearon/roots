@@ -15,9 +15,24 @@ struct Lexeme {
 struct Link {
     std::string from, relation, to;
 };
+// Normalize ordinary English lookup without requiring callers to know IDs.
+inline std::string lexical_key(std::string_view text){
+    std::string out;
+    bool pending_space=false;
+    for(unsigned char c:text){
+        if(c==' '||c=='_'||c=='\t'||c=='\r'||c=='\n'){
+            pending_space=!out.empty();continue;
+        }
+        if(pending_space){out+=' ';pending_space=false;}
+        out+=static_cast<char>(c>='A'&&c<='Z'?c-'A'+'a':c);
+    }
+    return out;
+}
 class Lexicon {
     std::map<std::string,Lexeme> entries_;
-    std::map<std::pair<std::string,std::string>,std::set<std::string>> edges_;
+    std::map<std::pair<std::string,std::string>,std::string> lemmas_;
+    // Vector-backed adjacency keeps the bounded mobile graph compact.
+    std::map<std::pair<std::string,std::string>,std::vector<std::string>> edges_;
 public:
     std::string version;
     explicit Lexicon(std::string v):version(std::move(v)) {
@@ -27,7 +42,11 @@ public:
         if(e.id.empty()||e.lemma.empty()||e.emotion<-1000||e.emotion>1000||e.imagery<0||e.imagery>1000)
             throw std::invalid_argument("invalid lexeme");
         auto id=e.id;
-        if(!entries_.emplace(std::move(id),std::move(e)).second) throw std::invalid_argument("duplicate lexeme");
+        auto key=std::make_pair(e.pos,lexical_key(e.lemma));
+        if(!entries_.emplace(id,std::move(e)).second) throw std::invalid_argument("duplicate lexeme");
+        // When a custom pack has several senses, its input order chooses
+        // the default. An exact explicit sense ID is always supported.
+        lemmas_.try_emplace(std::move(key),std::move(id));
     }
     void set_inflections(const std::string& id,std::string plural,std::string third,std::string past){
         auto i=entries_.find(id);if(i==entries_.end())throw std::invalid_argument("unknown lexeme");
@@ -36,9 +55,16 @@ public:
     const Lexeme* find(const std::string& id) const {
         auto i=entries_.find(id); return i==entries_.end()?nullptr:&i->second;
     }
+    const Lexeme* resolve(const std::string& text,const std::string& pos) const {
+        if(const auto* e=find(text);e&&e->pos==pos)return e;
+        auto i=lemmas_.find({pos,lexical_key(text)});
+        return i==lemmas_.end()?nullptr:find(i->second);
+    }
     void link(Link e) {
         if(e.relation.empty()||!find(e.from)||!find(e.to)) throw std::invalid_argument("invalid relation");
-        edges_[{e.from,e.relation}].insert(std::move(e.to));
+        auto& targets=edges_[{e.from,e.relation}];
+        auto at=std::lower_bound(targets.begin(),targets.end(),e.to);
+        if(at==targets.end()||*at!=e.to)targets.insert(at,std::move(e.to));
     }
     std::vector<std::string> neighbors(const std::string& id,const std::string& relation,std::size_t limit=32) const {
         std::vector<std::string> out; auto i=edges_.find({id,relation});
@@ -46,7 +72,7 @@ public:
         return out;
     }
     bool related(const std::string& a,const std::string& relation,const std::string& b) const {
-        auto i=edges_.find({a,relation});return i!=edges_.end()&&i->second.contains(b);
+        auto i=edges_.find({a,relation});return i!=edges_.end()&&std::binary_search(i->second.begin(),i->second.end(),b);
     }
     std::size_t size() const {return entries_.size();}
 };
@@ -128,6 +154,10 @@ inline Operation realize_event(LexicalResources lex){
             auto obj=noun_phrase(*p,field(c,"patient.number","singular"),field(c,"patient.det","the"));
             auto tense=field(c,"tense","present");
             auto verb=tense=="past"?v->past:tense=="present"?(an=="plural"?v->lemma:v->third):std::string{};
+            if(v->lemma=="be"&&an=="plural"){
+                if(tense=="past")verb="were";
+                else if(tense=="present")verb="are";
+            }
             if(subj.empty()||verb.empty()||obj.empty())continue;
             if(subj[0]>='a'&&subj[0]<='z')subj[0]=static_cast<char>(subj[0]-'a'+'A');
             c.text=subj+" "+verb+" "+obj+".";c.invalidate();c.trace.push_back("realize_event:"+lex->version);

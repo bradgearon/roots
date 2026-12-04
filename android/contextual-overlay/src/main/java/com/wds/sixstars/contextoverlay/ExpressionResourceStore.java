@@ -32,7 +32,16 @@ final class ExpressionResourceStore {
             cached=NativeExpression.openPack(lex,dict);loaded=true;
         }catch(FileNotFoundException e){
             if(storage.getBaseFile().exists())throw e;
-            loaded=true;
+            // The normal APK includes a real WordNet/CMUdict pack. A missing
+            // asset is permitted only for explicitly model-free developer builds.
+            try(InputStream lex=app.getAssets().open("expression/lexicon.tsv");
+                InputStream dict=app.getAssets().open("expression/cmudict.dict")){
+                cached=NativeExpression.openPack(readBounded(lex,NativeExpression.MAX_LEXICON_BYTES),
+                    readBounded(dict,NativeExpression.MAX_PRONUNCIATION_BYTES));
+                loaded=true;
+            }catch(FileNotFoundException missing){
+                loaded=true;
+            }
         }
     }
     static synchronized String version(Context app)throws IOException{
@@ -45,16 +54,19 @@ final class ExpressionResourceStore {
     private static byte[] read(Context app,Uri uri)throws IOException{
         try(InputStream in=app.getContentResolver().openInputStream(uri)){
             if(in==null)throw new IOException("Cannot open selected resource.");
-            ByteArrayOutputStream out=new ByteArrayOutputStream();
-            byte[] buf=new byte[8192];int n;
-            while((n=in.read(buf))!=-1){
-                if(n==0)continue;
-                if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
-                if(n>NativeExpression.MAX_LEXICON_BYTES-out.size())throw new IOException("Selected resource exceeds 16 MiB.");
-                out.write(buf,0,n);
-            }
-            return out.toByteArray();
+            return readBounded(in,NativeExpression.MAX_LEXICON_BYTES);
         }
+    }
+    private static byte[] readBounded(InputStream in,int limit)throws IOException{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        byte[] buf=new byte[8192];int n;
+        while((n=in.read(buf))!=-1){
+            if(n==0)continue;
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+            if(n>limit-out.size())throw new IOException("Selected resource exceeds its byte limit.");
+            out.write(buf,0,n);
+        }
+        return out.toByteArray();
     }
     private static boolean isLexicon(byte[] data){
         byte[] prefix="RXL1\t".getBytes(StandardCharsets.US_ASCII);
@@ -94,6 +106,6 @@ final class ExpressionResourceStore {
     static synchronized void reset(Context app)throws IOException{
         AtomicFile storage=file(app);storage.delete();
         if(storage.getBaseFile().exists())throw new IOException("Could not remove the local resource.");
-        if(cached!=null)cached.close();cached=null;loaded=true;
+        if(cached!=null)cached.close();cached=null;loaded=false;
     }
 }

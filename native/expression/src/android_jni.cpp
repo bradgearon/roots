@@ -24,7 +24,7 @@ jbyteArray result(JNIEnv* env,int status,const char* data=nullptr,std::size_t si
 }
 }
 extern "C" JNIEXPORT jint JNICALL
-Java_com_wds_sixstars_contextoverlay_expression_NativeExpression_nAbi(JNIEnv*,jclass){return 2;}
+Java_com_wds_sixstars_contextoverlay_expression_NativeExpression_nAbi(JNIEnv*,jclass){return 3;}
 
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_wds_sixstars_contextoverlay_expression_NativeExpression_nCompose(JNIEnv* env,jclass,jbyteArray recipe,jbyteArray frame,jbyteArray version){
@@ -45,7 +45,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_wds_sixstars_contextoverlay_expression_NativeExpression_nOpenPack(JNIEnv* env,jclass,jbyteArray lexicon,jbyteArray pronunciation){
     try{
         std::string lex,phones;
-        if(!copy(env,lexicon,16*1024*1024,lex)||(pronunciation&&!copy(env,pronunciation,8*1024*1024,phones)))
+        if(!copy(env,lexicon,32*1024*1024,lex)||(pronunciation&&!copy(env,pronunciation,8*1024*1024,phones)))
             return 0;
         rx_pack* pack=nullptr;
         if(rx_pack_open_v1(lex.data(),lex.size(),phones.empty()?nullptr:phones.data(),phones.size(),&pack)!=0)
