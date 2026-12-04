@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
 
 /** Public Axon transport, separate from private Mesh port 8233.
  * A broadcast query or GATT read supplies a route hint only. The TCP session
@@ -24,6 +25,8 @@ final class EncounterLanEndpoint implements Closeable {
     private final AtomicBoolean gate;
     private final BooleanSupplier active;
     private final ExecutorService workers=Executors.newFixedThreadPool(3);
+    private final ExecutorService controlWorkers=new ThreadPoolExecutor(4,4,0L,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(4));
+    private final java.util.Set<Socket> controls=ConcurrentHashMap.newKeySet();
     private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor();
     private final ConnectivityManager cm;
     private boolean registered,closed;
@@ -82,8 +85,11 @@ final class EncounterLanEndpoint implements Closeable {
                 if(!valid(s,query.getAddress()))continue;
                 String value=new String(query.getData(),query.getOffset(),query.getLength(),StandardCharsets.US_ASCII);
                 if(!value.startsWith(PREFIX))continue;
-                String nonce=value.substring(PREFIX.length());
-                if(!nonce.matches("[0-9a-f]{32}"))continue;
+                String queryBody=value.substring(PREFIX.length());
+                String[] fields=queryBody.split(" ");
+                if(fields.length<1||fields.length>2||!fields[0].matches("[0-9a-f]{32}")||
+                    fields.length==2&&!identity.equals(fields[1]))continue;
+                String nonce=fields[0];
                 // At most a small bounded response per query; no knowledge or secrets.
                 long now=android.os.SystemClock.elapsedRealtime();
                 if(now-last<100)continue;last=now;
@@ -96,30 +102,51 @@ final class EncounterLanEndpoint implements Closeable {
         while(state==s&&active.getAsBoolean()){
             try{
                 Socket socket=s.listener().accept();
-                if(!valid(s,socket.getInetAddress())||!gate.compareAndSet(false,true)){closeQuiet(socket);continue;}
-                session=socket;
-                try{workers.execute(()->transfer(s,socket));}
-                catch(RejectedExecutionException stopped){session=null;gate.set(false);closeQuiet(socket);}
+                if(!valid(s,socket.getInetAddress())){closeQuiet(socket);continue;}
+                controls.add(socket);
+                try{controlWorkers.execute(()->dispatch(s,socket));}
+                catch(RejectedExecutionException stopped){controls.remove(socket);closeQuiet(socket);}
             }catch(IOException e){break;}
         }
     }
-    private void transfer(RouteState s,Socket socket){
-        String peer="",result="LAN exchange interrupted";
+    private void dispatch(RouteState s,Socket socket){
+        boolean owned=false;
+        try{
+            socket.setSoTimeout(8000);socket.setTcpNoDelay(true);
+            EncounterChannel channel=EncounterTls.authenticate((javax.net.ssl.SSLSocket)socket,key,false,"");
+            String peer=channel.peerId;
+            if(!valid(s,socket.getInetAddress())||EncounterBindings.get(app).blocked(peer))return;
+            JSONObject first=new JSONObject(new String(channel.receive(),StandardCharsets.UTF_8));
+            if("axon.presence.v1".equals(first.optString("op"))){
+                String nonce=first.optJSONObject("data")==null?"":first.getJSONObject("data").optString("nonce");
+                if(first.optInt("version")!=1||!nonce.matches("[0-9a-f]{32}")||!AxonLanRoutes.bound(app,peer))return;
+                AxonLanRoutes.authenticated(app,peer,socket.getInetAddress());
+                JSONObject reply=new JSONObject().put("version",1).put("op","axon.presence.v1").put("session",true)
+                    .put("data",new JSONObject().put("identity",identity).put("nonce",nonce).put("cognitive",false));
+                channel.send(reply.toString().getBytes(StandardCharsets.UTF_8));return;
+            }
+            if(!"bind".equals(first.optString("op"))||!gate.compareAndSet(false,true))return;
+            session=socket;sessionPeer=peer;
+            try{workers.execute(()->transfer(s,socket,channel,first));owned=true;}
+            catch(RejectedExecutionException stopped){session=null;sessionPeer="";gate.set(false);}
+        }catch(Exception ignored){}finally{controls.remove(socket);if(!owned)closeQuiet(socket);}
+    }
+    private void transfer(RouteState s,Socket socket,EncounterChannel channel,JSONObject first){
+        String peer=channel.peerId,result="LAN exchange interrupted";
         EncounterSync sync=null;ScheduledFuture<?> deadline=null;android.os.PowerManager.WakeLock wake=null;
         try{
             socket.setSoTimeout(8000);socket.setTcpNoDelay(true);
             deadline=timer.schedule(()->closeQuiet(socket),120,TimeUnit.SECONDS);
             android.os.PowerManager power=app.getSystemService(android.os.PowerManager.class);
             if(power!=null)try{wake=power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"Roots:AxonLan");wake.acquire(125000L);}catch(SecurityException unavailable){wake=null;}
-            EncounterChannel channel=EncounterTls.authenticate((javax.net.ssl.SSLSocket)socket,key,false,"");
-            peer=channel.peerId;sessionPeer=peer;socket.setSoTimeout(45000);
+            socket.setSoTimeout(45000);
             if(!valid(s,socket.getInetAddress())||EncounterBindings.get(app).blocked(peer)){result="Blocked or stopped";return;}
-            EncounterLotusTransport.observe(peer,socket.getInetAddress());
+            AxonLanRoutes.authenticated(app,peer,socket.getInetAddress());
             final String authenticated=peer;
             EncounterService.lanActive(peer);
             sync=new EncounterSync(app,channel,()->valid(s,socket.getInetAddress()),key,
                 message->{EncounterService.lanProgress(message);AxonReceiveCoordinator.progress(authenticated,message);},ignored->{},true);
-            sync.exchange(false);
+            sync.exchange(false,first);
             result="Wi-Fi TLS · "+sync.summary();
         }catch(Exception|LinkageError failure){
             result="LAN interrupted · "+(sync==null?"authentication":sync.stage())+" ("+failure.getClass().getSimpleName()+")";
@@ -128,6 +155,7 @@ final class EncounterLanEndpoint implements Closeable {
             if(wake!=null&&wake.isHeld())wake.release();
             int received=sync==null?0:sync.received(),sent=sync==null?0:sync.sent();
             if(!peer.isEmpty()&&!result.equals("Blocked or stopped")){
+                AxonLanRoutes.authenticated(app,peer,socket.getInetAddress());
                 try{EncounterBindings.get(app).outcome(peer,result,sent,received);}catch(Exception ignored){}
                 AxonReceiveCoordinator.completed(peer,received,sent,sync!=null&&sync.completedReceive()&&!result.startsWith("LAN interrupted"),result);
             }
@@ -139,12 +167,12 @@ final class EncounterLanEndpoint implements Closeable {
     private void stopRoute(){
         RouteState previous=state;state=null;
         if(previous!=null){closeQuiet(previous.listener());closeQuiet(previous.discovery());}
-        closeQuiet(session);
+        closeQuiet(session);for(Socket socket:controls)closeQuiet(socket);
     }
     private static void closeQuiet(Closeable c){if(c!=null)try{c.close();}catch(IOException ignored){}}
     @Override public synchronized void close(){
         closed=true;stopRoute();
         if(registered&&cm!=null)try{cm.unregisterNetworkCallback(callback);}catch(RuntimeException ignored){}
-        timer.shutdownNow();workers.shutdown();
+        timer.shutdownNow();workers.shutdown();controlWorkers.shutdownNow();
     }
 }
