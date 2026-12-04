@@ -124,6 +124,26 @@ final class AutoDetailsPlacementService {
         return new Placement(x, y, width, height);
     }
 
+    /** Emotion fallback: a measured card's actual unused avatar gutter.
+     * A one-line body may end above the avatar, but its card can still have
+     * plenty of room. Never extend into a neighboring card or cover its body. */
+    static Placement locateEmotionGutter(int bodyLeft,int cardLeft,int cardTop,int cardBottom,
+            int avatarLeft,int avatarTop,int avatarRight,int avatarBottom,
+            int screenWidth,int screenHeight,float density,boolean reserveName) {
+        if(cardBottom<=cardTop||avatarRight<=avatarLeft||avatarBottom<=avatarTop||
+                avatarLeft<cardLeft||avatarTop<cardTop||avatarBottom>cardBottom||
+                avatarRight>bodyLeft||screenWidth<=0||screenHeight<=0)return null;
+        int left=Math.max(0,cardLeft+dp(2,density));
+        int right=Math.min(screenWidth,bodyLeft-dp(4,density));
+        int w=Math.min(dp(44,density),right-left);
+        if(w<dp(32,density))return null;
+        int x=Math.max(left,Math.min(avatarLeft+(avatarRight-avatarLeft-w)/2,right-w));
+        int top=Math.max(dp(24,density),avatarBottom+dp(4,density)+(reserveName?dp(52,density):0));
+        int bottom=Math.min(screenHeight,cardBottom-dp(2,density));
+        int h=Math.min(dp(44,density),bottom-top);
+        return h>=dp(18,density)?new Placement(x,top,w,h):null;
+    }
+
     private static int dp(int value, float density) {
         return Math.max(1, Math.round(value * Math.max(0.5f, density)));
     }
