@@ -26,7 +26,7 @@ final class XEmotionHeader {
     }
     static void attach(List<TextCandidate> candidates,List<XTimelineCardRecords.Node> nodes,
             XTimelineCardRecords.Result joined,Map<Integer,Rect> boxes,java.util.Set<Integer> clickable,
-            int width,int height,float density){
+            int width,int height,float density,List<TextCandidate> authorNames){
         if(nodes.stream().anyMatch(n->privateRole(n.id())))return;
         for(TextCandidate c:candidates){
             if(c.authorName||c.pollOption||c.fromDescription||c.text.isEmpty()||c.text.length()>1100)continue;
@@ -72,15 +72,37 @@ final class XEmotionHeader {
                     continue;
                 }
             }
-            // If X merges or hides the timestamp, use measured unused avatar
-            // gutter below the enlarged name button. Never cover body text.
-            if(c.avatarBounds.isEmpty())continue;
-            int left=Math.max(0,c.postBounds.left+dp(2,density));
-            int right=c.bounds.left-dp(3,density);
-            int top=Math.max(c.bounds.top,c.avatarBounds.bottom+dp(52,density));
-            int bottom=Math.min(height,c.bounds.bottom);
-            if(right-left>=dp(34,density)&&bottom-top>=dp(44,density)&&top>=dp(24,density))
-                c.emotionHeader=new XEmotionHeader(new Rect(left,top,right,top+dp(44,density)),timestamp,false);
+            // Merged/missing timestamp: use the measured CARD, not the body
+            // rectangle (which can end before the avatar on a one-line post).
+            // Only reserve the enlarged name button if this author needs it.
+            Rect cardBox=null;
+            for(var n:nodes)if(n.card()&&n.path().equals(card)){
+                Rect measured=boxes.get(n.order());
+                if(measured!=null&&!measured.isEmpty()){cardBox=measured;break;}
+            }
+            if(cardBox==null||!cardBox.contains(c.bounds)||c.avatarBounds.isEmpty())continue;
+            boolean reserveName=c.author!=null&&(c.author.truncated||!c.author.inlineSafe);
+            for(TextCandidate name:authorNames)
+                if(name.author!=null&&Rect.intersects(name.avatarBounds,c.avatarBounds)&&
+                    (name.author.truncated||!name.author.inlineSafe)){reserveName=true;break;}
+            var placement=AutoDetailsPlacementService.locateEmotionGutter(c.bounds.left,cardBox.left,
+                cardBox.top,cardBox.bottom,c.avatarBounds.left,c.avatarBounds.top,c.avatarBounds.right,
+                c.avatarBounds.bottom,width,height,density,reserveName);
+            if(placement==null)continue;
+            Rect gutter=new Rect(placement.x,placement.y,placement.x+placement.width,placement.y+placement.height);
+            // Do not cover another observed node or an interactive affordance.
+            // The enclosing conversation itself is clickable but is not an
+            // obstruction; its descendants and neighboring cards still are.
+            boolean occupied=false;
+            for(var n:nodes){
+                if(XTimelineCardRecords.under(card,n.path()))continue;
+                Rect other=boxes.get(n.order());
+                if(other==null||!Rect.intersects(gutter,other))continue;
+                if(!n.text().isBlank()||!n.description().isBlank()||clickable.contains(n.order())){
+                    occupied=true;break;
+                }
+            }
+            if(!occupied)c.emotionHeader=new XEmotionHeader(gutter,timestamp,false);
         }
     }
     private static int dp(int v,float density){return Math.max(1,Math.round(v*density));}
