@@ -22,6 +22,17 @@ internal sealed class AstroBrainResidency:IDisposable
     long? beforeLoadMiB;
     CancellationTokenSource epoch=new();
     TaskCompletionSource<bool> evaluated=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    TaskCompletionSource<bool> stateChanged=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    (Guid Session,bool Connected,bool Ready) previousState;
+    long stateVersion;
+    internal (bool Managed,bool Ready,long Version) Observation
+    {
+        get{lock(gate)return (session!=Guid.Empty,Ready,stateVersion);}
+    }
+    internal Task WaitForStateChangeAsync(long version,CancellationToken ct)
+    {
+        lock(gate)return stateVersion!=version?Task.CompletedTask:stateChanged.Task.WaitAsync(ct);
+    }
     // Subscriber only enqueues a wake signal, never calls back into policy.
     internal event Action? WakeRequested;
     void Wake()=>WakeRequested?.Invoke();
@@ -30,6 +41,13 @@ internal sealed class AstroBrainResidency:IDisposable
         var previous=evaluated;
         evaluated=new(TaskCreationOptions.RunContinuationsAsynchronously);
         previous.TrySetResult(true);
+        var current=(session,connected,Ready);
+        if(previousState!=current){
+            previousState=current;stateVersion++;
+            var changed=stateChanged;
+            stateChanged=new(TaskCreationOptions.RunContinuationsAsynchronously);
+            changed.TrySetResult(true);
+        }
     }
     readonly List<(CancellationTokenSource Source,Task Cancellation)> retired=new();
     internal AstroBrainResidency(string path,CancellationToken stopping,Func<long>? clock=null)
@@ -192,7 +210,7 @@ internal sealed class AstroBrainResidency:IDisposable
                         throw new AstroResidencyBlocked("brain_controller_unavailable");
                     if(blocked||recovering)throw new AstroResidencyBlocked(reason);
                     if(wanted&&state=="ready"){active++;lastUse=now();Wake();return new(this,epoch.Token);}
-                    if(!wake||evaluation!=initialEvaluation&&reason is ("insufficient_reload_headroom" or "vram_unknown"))
+                    if(!wake||(evaluation!=initialEvaluation&&reason is ("insufficient_reload_headroom" or "vram_unknown")))
                         throw new AstroResidencyBlocked(reason);
                     changed=evaluated.Task;
                 }

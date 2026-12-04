@@ -18,10 +18,17 @@ internal sealed partial class DesktopMeshService
         residentMonitor=Task.Run(async()=>{
             try{
                 while(!_lifetime.IsCancellationRequested){
-                    var observation=BrainResidency.Ready?await backend.ProbeAsync(_lifetime.Token):new ResidentCognitiveBackend.Observation(null,true);
+                    var residency=BrainResidency.Observation;
+                    var observation=residency.Ready?await backend.ProbeAsync(_lifetime.Token):new ResidentCognitiveBackend.Observation(null,true);
                     var previous=Interlocked.Exchange(ref residentObservation,observation);
                     if(previous!=observation)KickCognitive();
-                    await Task.Delay(TimeSpan.FromSeconds(5),_lifetime.Token);
+                    // Managed controllers announce readiness and disconnect. Only
+                    // legacy providers or an unsuccessful ready probe need retries.
+                    using var next=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    if(!residency.Managed||residency.Ready&&observation.Model==null)
+                        next.CancelAfter(TimeSpan.FromSeconds(residency.Managed?2:5));
+                    try{await BrainResidency.WaitForStateChangeAsync(residency.Version,next.Token);}
+                    catch(OperationCanceledException) when(!_lifetime.IsCancellationRequested){}
                 }
             }catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){}
         });

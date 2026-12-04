@@ -21,6 +21,7 @@ IntelligenceMappingChecks.Run();
 ChatAxonChecks.Run();
 SpeechAxonChecks.Run();
 await AstroResidencyChecks.RunAsync();
+await AstroEventPipeChecks.RunAsync();
 await ResidentCognitiveChecks.RunAsync();
 string dir=Path.Combine(Path.GetTempPath(),"roots-lotus-mesh-"+Guid.NewGuid().ToString("N"));
 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(45));
