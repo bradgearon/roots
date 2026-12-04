@@ -97,4 +97,21 @@ for budget in 0 2; do
     kill "$worker_pid"; wait "$worker_pid" || true; worker_pid=''
     kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" || true; broker_pid=''
 done
+# Phone-created Lotus on a single node: one native worker pre-fills,
+# exports its numerical pages, restores the same slot, then answers.
+# No other process or fake network page traffic is required.
+kill "$owner_pid"; wait "$owner_pid" || true; owner_pid=''
+rm -rf "$tmp/worker";mkdir "$tmp/worker"
+start worker 2 18350 "$tmp/worker" "$tmp/local-paging.log"; worker_pid=$started
+wait_server 18350
+post 18350 completion "$prefill" >"$tmp/local-prefill.json"
+post 18350 'slots/0?action=save' '{"filename":"state-2.bin"}' >"$tmp/local-save.json"
+[[ -s "$tmp/worker/state-2.bin" && -d "$tmp/worker/state-2.bin.pages" ]]
+post 18350 'slots/0?action=restore' '{"filename":"state-2.bin"}' >"$tmp/local-restore.json"
+post 18350 completion "$generate" >"$tmp/local-result.json"
+[[ $(jq -r '.timings.cache_n' "$tmp/local-result.json") -ge $(($(jq length <<<"$tokens")-1)) ]]
+[[ $(jq -r '.timings.predicted_n' "$tmp/local-result.json") -gt 0 ]]
+grep -q 'roots-quest-v1 active pages=' "$tmp/local-paging.log"
+if $gpu_mode; then grep -q 'roots-kv-cuda-v1 uploads=' "$tmp/local-paging.log"; fi
+echo "Single-node native save, restore and selective inference passed (gpu=$gpu_mode)"
 failed=0
