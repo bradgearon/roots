@@ -117,6 +117,13 @@ final class EncounterLanEndpoint implements Closeable {
             String peer=channel.peerId;
             if(!valid(s,socket.getInetAddress())||EncounterBindings.get(app).blocked(peer))return;
             JSONObject first=new JSONObject(new String(channel.receive(),StandardCharsets.UTF_8));
+            if(AxonReverseControl.POLL.equals(first.optString("op"))){
+                if(AxonLanRoutes.bound(app,peer)){
+                    AxonLanRoutes.authenticated(app,peer,socket.getInetAddress());
+                    AxonReverseControl.serve(app,channel,first,valid(s,socket.getInetAddress()));
+                }
+                return;
+            }
             if("axon.presence.v1".equals(first.optString("op"))){
                 String nonce=first.optJSONObject("data")==null?"":first.getJSONObject("data").optString("nonce");
                 if(first.optInt("version")!=1||!nonce.matches("[0-9a-f]{32}")||!AxonLanRoutes.bound(app,peer))return;
