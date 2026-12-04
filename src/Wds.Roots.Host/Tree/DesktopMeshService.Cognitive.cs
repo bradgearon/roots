@@ -45,7 +45,7 @@ internal sealed partial class DesktopMeshService
     }
     internal CognitiveStatus CognitiveStatus()
     {
-        lock(_gate)return new(_identity.Pin,poeticProvider!=null,poeticActive!=null||poeticPreparing,
+        lock(_gate)return new(_identity.Pin,poeticProvider!=null,residentCognitiveRunning||poeticActive!=null||poeticPreparing,
             poeticProvider?.ModelName,poeticProvider?.Profile,_peers.Select(p=>new CognitivePeer(p.Pin,p.Host)).Concat(EncounterPeers()).DistinctBy(p=>p.Pin).ToArray(),
             cognitiveArmUntil>DateTimeOffset.UtcNow?cognitiveArmedOwner:null,cognitiveArmUntil,compute?.Budget.Policy.Enabled??false,
             _public?.Identity,_public?.CognitivePort??0);
@@ -87,7 +87,11 @@ internal sealed partial class DesktopMeshService
         }
         return nativeSelection;
     }
-    sealed record CognitiveExecutionPlan(PoeticProvider? Settings,string? Block,string? Detail=null,string? GpuId=null,bool CpuFallback=false);
+    sealed record CognitiveExecutionPlan(PoeticProvider? Settings,string? Block,string? Detail=null,string? GpuId=null,bool CpuFallback=false,
+        ResidentCognitiveBackend.Provider? Resident=null)
+    {
+        internal bool CanRun=>Block==null&&(Settings!=null||Resident!=null);
+    }
     CognitiveExecutionPlan PlanCognitive(string owner,string? worker=null)
     {
         lock(_gate)
@@ -98,11 +102,22 @@ internal sealed partial class DesktopMeshService
                 if(!admission.Allowed)return new(null,admission.Reason=="binding_required"?"lotus_private_binding_required":"lotus_"+admission.Reason);
                 paired=admission.Permit==AstroCapabilityAccess.PairedCognitivePermit;
             }
+            if(residentCognitiveRunning||poeticPreparing||poeticActive!=null)return new(null,"lotus_leader_busy");
+            if(worker==null&&(paired||owner==_identity.Pin)&&residentCognitive!=null){
+                var observed=Volatile.Read(ref residentObservation);
+                if(observed==null||observed.Waiting)
+                    return new(null,"lotus_resident_waiting","Checking the already-running Six Stars intelligence service; no duplicate model is being launched.");
+                if(observed.Model is {} model){
+                    string detail=ResidentCognitiveBackend.ModelFile+" · existing Six Stars model · "+model.Context+" token slot";
+                    if(compute!=null&&compute.ResidentCapacity(true).Available==0)
+                        return new(null,"lotus_astro_resource_limit",detail);
+                    return new(null,null,detail,Resident:model);
+                }
+            }
             var selection=ResolveCognitiveProvider();
             var settings=selection.Settings;
             if(settings==null)return new(null,selection.Block??"lotus_experimental_provider_invalid");
             if(worker!=null&&!PrivateAllowed(worker))return new(null,"lotus_worker_unbound");
-            if(poeticPreparing||poeticActive!=null)return new(null,"lotus_leader_busy");
             if(owner!=_identity.Pin&&compute!=null){
                 try{
                     long bytes=new FileInfo(settings.ModelPath).Length;
@@ -150,8 +165,8 @@ internal sealed partial class DesktopMeshService
             bool canCreate=PrivateAllowed(actor);
             var page=CognitiveStore.Catalog(actor,request.After,DescribeCognitive,_identity.Pin);
             var plan=PlanCognitive(actor);
-            return new(_identity.Pin,canCreate,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
-                canCreate?(poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath)):null,
+            return new(_identity.Pin,canCreate,plan.Resident!=null||ResolveCognitiveProvider().Settings!=null,plan.Resident!=null||poeticProvider!=null,
+                canCreate?(plan.Resident!=null?ResidentCognitiveBackend.ModelFile:poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath)):null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
                 page.Items,page.Next,plan.Block,plan.Detail);
         }
@@ -275,8 +290,8 @@ internal sealed partial class DesktopMeshService
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
                     var plan=PlanCognitive(member);
-                    result=new CognitiveCatalogPage(leader,true,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
-                        poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath),encounter?EncounterPeers(member):_peers.Where(p=>p.Pin!=member)
+                    result=new CognitiveCatalogPage(leader,true,plan.Resident!=null||ResolveCognitiveProvider().Settings!=null,plan.Resident!=null||poeticProvider!=null,
+                        plan.Resident!=null?ResidentCognitiveBackend.ModelFile:poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath),encounter?EncounterPeers(member):_peers.Where(p=>p.Pin!=member)
                             .Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),page.Items,page.Next,plan.Block,plan.Detail);
                 }else if(op==CognitiveCreateOp){
                     var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
@@ -362,7 +377,7 @@ internal sealed partial class DesktopMeshService
                     continue;
                 }
                 try{
-                    if(execution?.Settings==null){CognitiveStore.Record(turn,"Deferred",_identity.Pin,execution?.Detail??"Waiting for Astro admission.");await Task.Delay(3000,_lifetime.Token);continue;}
+                    if(execution?.CanRun!=true){CognitiveStore.Record(turn,"Deferred",_identity.Pin,execution?.Detail??"Waiting for Astro admission.");await Task.Delay(3000,_lifetime.Token);continue;}
                     await ExecuteCognitiveAsync(turn,execution);
                 }
                 catch(CognitiveCapacityChanged e){
@@ -385,7 +400,7 @@ internal sealed partial class DesktopMeshService
         lock(_gate)
         {
             var p=poeticProvider;
-            if(p==null||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
+            if(p==null||residentCognitiveRunning||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
                 profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&!PrivateAllowed(peer))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming)
@@ -441,6 +456,7 @@ internal sealed partial class DesktopMeshService
     sealed class CognitiveContextLimit():IOException("Required objective and instructions exceed the native context window."){}
     async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution)
     {
+        if(execution.Resident!=null){await ExecuteResidentCognitiveAsync(turn,execution.Resident);return;}
         var peer=turn.Info.Worker??_identity.Pin;
         string creator=turn.Info.Owner;
         bool remoteCreator=creator!=_identity.Pin;
