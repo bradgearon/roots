@@ -301,7 +301,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
                             await WriteAsync(tls,ready,work.Token);
                             await ServePresenceAsync(tls,member,nonce,memberCertificate,remote.Address,work.Token);return;
                         }
-                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp or CognitiveJoinOp or CognitiveDecideOp){
+                        if(first&&op is CognitiveOpenOp or CognitiveInstructionOp or CognitiveCreateOp or CognitiveCatalogOp or CognitiveJoinOp or CognitiveDecideOp or EmotionOp){
                             await AcceptCognitiveControlAsync(tls,member,grant,enroll,request,work.Token);return;
                         }
                         if(first&&op==CognitiveWorkerPrepareOp){
