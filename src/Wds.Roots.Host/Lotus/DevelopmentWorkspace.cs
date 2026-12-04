@@ -229,6 +229,55 @@ internal sealed class DevelopmentWorkspace
             var f=new DevelopmentFile(path,Digest(data),data.Length);current.Add(path,f);bytes+=data.Length;return f;
         }
     }
+    internal DevelopmentFile[] Inventory()
+    {
+        lock(gate)return current.Values.OrderBy(f=>f.Path,StringComparer.Ordinal).ToArray();
+    }
+    internal string IndexText(DevelopmentFile file)
+    {
+        lock(gate){
+            if(Find(file.Path)!=file)throw new IOException("Workspace index revision changed.");
+            return Normalize(Text(Verified(file)));
+        }
+    }
+    internal string Revision(bool verify=false)
+    {
+        lock(gate){
+            var files=Inventory();
+            if(verify)foreach(var f in files)_=Verified(f);
+            // Canonical, length-delimited manifest via JSON. Never use file
+            // timestamps or a model assertion as the validation identity.
+            return Digest(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(files));
+        }
+    }
+    internal string MaterializeValidation(string directory,CancellationToken ct)
+    {
+        lock(gate){
+            var destination=Path.GetFullPath(directory);
+            var parent=Path.GetDirectoryName(staged)!;
+            if(!Paths.Equals(Path.GetDirectoryName(destination),parent)||
+                !Path.GetFileName(destination).StartsWith("validation-",StringComparison.Ordinal)||
+                Directory.Exists(destination)||File.Exists(destination))
+                throw new ArgumentException("Invalid validation snapshot location.");
+            RejectLinkedAncestors(parent);
+            PoeticProvider.EnsurePrivate(destination);
+            foreach(var f in Inventory()){
+                ct.ThrowIfCancellationRequested();
+                WriteNew(destination,f.Path,Verified(f));
+            }
+            // Only the disposable snapshot is readable by the non-root
+            // sandbox UID. Its parent remains private to the owner.
+            if(!OperatingSystem.IsWindows()){
+                const UnixFileMode dirs=UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute|
+                    UnixFileMode.GroupRead|UnixFileMode.GroupExecute|UnixFileMode.OtherRead|UnixFileMode.OtherExecute;
+                const UnixFileMode files=UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead|UnixFileMode.OtherRead;
+                foreach(var d in Directory.EnumerateDirectories(destination,"*",SearchOption.AllDirectories))File.SetUnixFileMode(d,dirs);
+                foreach(var f in Directory.EnumerateFiles(destination,"*",SearchOption.AllDirectories))File.SetUnixFileMode(f,files);
+                File.SetUnixFileMode(destination,dirs);
+            }
+            return Revision();
+        }
+    }
     internal DevelopmentChange[] Changes()
     {
         lock(gate)return current.Values.OrderBy(f=>f.Path,StringComparer.Ordinal)
