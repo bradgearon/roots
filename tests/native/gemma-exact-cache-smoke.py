@@ -10,6 +10,7 @@ This is a real engine test, not a test of the authenticated Axon transport.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -39,8 +40,11 @@ def main():
            and k not in ("ROOTS_QUEST_PAGES", "ROOTS_KV_PAGE_MODE", "ROOTS_KV_PAGE_DIR")}
     version = subprocess.run([str(engine), "--version"], env=env,
                              cwd=engine.parent, capture_output=True, text=True, timeout=20)
-    check(version.returncode == 0 and ("version: 11960" in version.stdout + version.stderr
-          or "b11960" in version.stdout + version.stderr), "Use pinned llama.cpp b11960")
+    output = version.stdout + "\n" + version.stderr
+    modern = re.search(r"(?im)^[ \t]*version[ \t]*:[ \t]*[^\r\n(]+[ \t]+\([ \t]*build[ \t]+([0-9]+)[ \t]*,[ \t]*commit[ \t]+[^\r\n)]+\)[ \t]*\r?$", output)
+    pinned = (modern.group(1) == "11960" if modern else bool(re.search(
+        r"(?im)^[ \t]*(?:version[ \t]*:[ \t]*11960(?:[ \t]+\([0-9a-f]+\))?|(?:version[ \t]*:[ \t]*)?b11960(?:-[0-9a-f]+)?)[ \t]*\r?$", output)))
+    check(version.returncode == 0 and pinned, "Use pinned llama.cpp b11960:\n" + output[:2048])
     secret = secrets.token_hex(32)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def call(route, body=None, timeout=180):
