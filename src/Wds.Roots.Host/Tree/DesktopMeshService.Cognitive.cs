@@ -367,6 +367,7 @@ internal sealed partial class DesktopMeshService
                 catch(CognitiveCapacityChanged e){
                     CognitiveStore.Record(turn,"Deferred",_identity.Pin,e.Message);await Task.Delay(3000,_lifetime.Token);
                 }
+                catch(CognitiveContextLimit e){CognitiveStore.Record(turn,"Failed",_identity.Pin,e.Message+" No required instruction was silently discarded.");}
                 catch(Exception e) when(e is not OutOfMemoryException)
                 {
                     CognitiveStore.Record(turn,_lifetime.IsCancellationRequested?"Interrupted":"Failed",_identity.Pin,
@@ -435,24 +436,8 @@ internal sealed partial class DesktopMeshService
         catch(Exception e) when(e is not OutOfMemoryException){Console.Error.WriteLine("Lotus worker stopped: "+e.GetType().Name);}
         finally{await FinishPoeticAsync(lease,watch);}
     }
-    static PoeticBackend.Chat[] CognitiveMessages(CognitiveTurn turn,int skip,bool includeCurrent)
-    {
-        var successful=turn.History.Where(e=>e.Kind=="Instruction").Select(e=>(Instruction:e,
-            Answer:turn.History.FirstOrDefault(a=>a.Kind=="Output"&&a.RequestId==e.RequestId)))
-            .Where(x=>x.Answer!=null).Skip(skip).ToArray();
-        var messages=new List<PoeticBackend.Chat>();
-        string objective="Persistent Lotus objective:\n"+turn.Info.Objective+"\n\n";
-        foreach(var item in successful)
-        {
-            messages.Add(new("user",(messages.Count==0?objective:"")+item.Instruction.Text));
-            messages.Add(new("assistant",item.Answer!.Text));
-        }
-        if(includeCurrent)messages.Add(new("user",(messages.Count==0?objective:"")+turn.Instruction.Text));
-        else if(messages.Count==0)messages.Add(new("user",objective));
-        else messages.RemoveAt(messages.Count-1); // previous generation prefix
-        return messages.ToArray();
-    }
     sealed class CognitiveCapacityChanged(string message):IOException(message){}
+    sealed class CognitiveContextLimit():IOException("Required objective and instructions exceed the native context window."){}
     async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution)
     {
         var peer=turn.Info.Worker??_identity.Pin;
@@ -492,14 +477,34 @@ internal sealed partial class DesktopMeshService
             Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
             await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId,localPaging:localPaged);
-            int skip=0;int[] tokens;
-            int exchanges=turn.History.Count(e=>e.Kind=="Output");
-            while(true)
-            {
-                try{tokens=await engine.TemplateAsync(CognitiveMessages(turn,skip,true),ct);break;}
-                catch(InvalidDataException) when(skip<exchanges){skip++;}
+            var context=new CognitiveContext(turn);
+            var folded=new HashSet<int>();
+            int[] tokens;
+            IReadOnlyDictionary<int,int>? scores=null;
+            PoeticBackend.Chat[] Messages(bool current)=>[new("user",context.Build(folded,current))];
+            try{tokens=await engine.TemplateAsync(Messages(true),ct);}
+            catch(InvalidDataException){
+                // First prove required input fits. Never silently drop a
+                // participant instruction just to squeeze the context.
+                var order=context.FoldOrder();
+                if(order.Length==0)throw new CognitiveContextLimit();
+                folded.UnionWith(order);
+                try{await engine.TemplateAsync(Messages(true),ct);}
+                catch(InvalidDataException){throw new CognitiveContextLimit();}
+                scores=await engine.RankCognitiveContextAsync(turn,context.RankingCandidates(),ct);
+                order=context.FoldOrder(scores);folded.Clear();
+                int count=0;
+                while(true){
+                    try{tokens=await engine.TemplateAsync(Messages(true),ct);break;}
+                    catch(InvalidDataException) when(count<order.Length){
+                        int next=Math.Min(order.Length,count+Math.Max(1,(order.Length-count)/4));
+                        for(;count<next;count++)folded.Add(order[count]);
+                    }
+                    catch(InvalidDataException){throw new CognitiveContextLimit();}
+                }
             }
-            if(skip>0)Stage("Context window: retained objective and newest exchanges; "+skip+" older exchanges remain in the journal, outside this native prompt.");
+            Stage($"Context compiled: objective, {context.PriorInstructions} prior instructions, {context.PriorOutputs-folded.Count}/{context.PriorOutputs} prior outputs, current instruction · {tokens.Length:N0} tokens. "+
+                (folded.Count==0?"All prior outputs retained.":$"{folded.Count} older outputs folded; available for recall. "+(scores==null?"Lexical relevance ranking.":"Native model relevance ranking.")));
             RequireTurn();
             if(turn.Info.Worker==null)
             {
@@ -521,7 +526,7 @@ internal sealed partial class DesktopMeshService
                 return;
             }
 
-            int[] previous=await engine.TemplateAsync(CognitiveMessages(turn,skip,false),ct);
+            int[] previous=await engine.TemplateAsync(Messages(false),ct);
             // Export only an exact prefix of the revised model token sequence.
             // A chat template may rewrite the generation suffix on new turns.
             int shared=CommonPrefix(previous,tokens);
