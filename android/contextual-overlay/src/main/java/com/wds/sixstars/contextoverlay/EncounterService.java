@@ -38,6 +38,11 @@ public final class EncounterService extends Service {
     private boolean receiverRegistered;
     private int retrySeconds=5;
     private final Runnable retry=()->ensureRadio();
+    private final Runnable presenceTick=new Runnable(){public void run(){
+        if(!running)return;
+        AxonDeviceService.refreshPresence(EncounterService.this);
+        main.postDelayed(this,15_000);
+    }};
     private final BroadcastReceiver bluetoothState=new BroadcastReceiver(){
         @Override public void onReceive(Context c,Intent intent){
             if(BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction()))ensureRadio();
@@ -72,7 +77,7 @@ public final class EncounterService extends Service {
         AxonPresence.forget(id);
         EncounterService service=instance;Radio r=service==null?null:service.radio;
         if(r!=null&&id.equals(activePeer))r.interruptSession(id);
-        if(service!=null&&service.lanEndpoint!=null)service.lanEndpoint.disconnect(id);
+        if(service!=null){AxonLanRoutes.forget(service,id);if(service.lanEndpoint!=null)service.lanEndpoint.disconnect(id);}
     }
     @Override public IBinder onBind(Intent intent){return null;}
     @Override public int onStartCommand(Intent intent,int flags,int startId){
@@ -91,6 +96,7 @@ public final class EncounterService extends Service {
                 .setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null,getString(R.string.roots_ui_turn_off),stop).build()).build();
             startForeground(NOTIFICATION,notice,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
             running=true;started=true;instance=this;
+            main.removeCallbacks(presenceTick);main.post(presenceTick);
             IntentFilter filter=new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
             if(Build.VERSION.SDK_INT>=33)registerReceiver(bluetoothState,filter,Context.RECEIVER_EXPORTED);
             else registerReceiver(bluetoothState,filter);
@@ -385,7 +391,7 @@ public final class EncounterService extends Service {
     private static void closeGattServer(BluetoothGattServer value){if(value!=null)try{value.close();}catch(Exception ignored){}}
     @Override public void onDestroy(){
         running=false;started=false;activePeer="";if(instance==this)instance=null;
-        main.removeCallbacks(retry);EncounterLanEndpoint endpoint=lanEndpoint;lanEndpoint=null;if(endpoint!=null)endpoint.close();closeRadio();
+        main.removeCallbacks(retry);main.removeCallbacks(presenceTick);EncounterLanEndpoint endpoint=lanEndpoint;lanEndpoint=null;if(endpoint!=null)endpoint.close();closeRadio();
         if(receiverRegistered)try{unregisterReceiver(bluetoothState);}catch(Exception ignored){}
         stopForeground(STOP_FOREGROUND_REMOVE);
         status=EncounterSettings.enabled(this)?"On · waiting for Android to resume service":"Off";
