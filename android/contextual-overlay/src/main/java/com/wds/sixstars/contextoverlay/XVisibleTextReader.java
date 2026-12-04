@@ -520,7 +520,7 @@ public final class XVisibleTextReader {
                     n.order(),300,card!=null,false,n.bodyRole(),avatar,author));
             }
             ArrayList<TextCandidate> ratings=new ArrayList<>(ratingCandidates.values());
-            XEmotionHeader.attach(ratings,ratingNodes,ratingJoined,ratingBounds,clickableOrders,width,height,scaledDensity);
+            XEmotionHeader.attach(ratings,ratingNodes,ratingJoined,ratingBounds,clickableOrders,width,height,scaledDensity,authorNames);
             ratings.removeIf(c->!c.emotionEligible);
             lastEmotionCandidates=Collections.unmodifiableList(ratings);
         }
