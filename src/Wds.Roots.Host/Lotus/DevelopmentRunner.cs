@@ -106,7 +106,10 @@ internal sealed class DevelopmentRunner
     internal DevelopmentRemoteOperation? RemoteOperation(string operation)=>remoteOperations.SingleOrDefault(x=>x.Operation==operation);
     internal void SaveRemoteOperation(DevelopmentRemoteOperation value)
     {
-        if(operations.FirstOrDefault(x=>!outcomes.ContainsKey(x))!=value.Operation||cursor!=null)
+        var pending=Remaining;
+        var grants=(request.OperationGrants??[]).Select(g=>g.Operation).ToHashSet(StringComparer.Ordinal);
+        var permitted=request.ParallelDesigns?pending.TakeWhile(grants.Contains):pending.Take(1);
+        if(!permitted.Contains(value.Operation)||!grants.Contains(value.Operation)||cursor!=null)
             throw new InvalidOperationException("Remote operation order.");
         var old=RemoteOperation(value.Operation);
         if(old!=null){
