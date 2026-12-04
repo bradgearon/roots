@@ -9,4 +9,15 @@
     <Compile Include="../../src/Wds.Roots.Api/Translation/TranslationContracts.cs" Link="TranslationContracts.cs" />
     <None Include="../../protocol/fixtures/*.hex" Link="fixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWorkspace.cs" Link="DevelopmentWorkspace.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentApplyTransaction.cs" Link="DevelopmentApplyTransaction.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentRunner.cs" Link="DevelopmentRunner.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentAdaptiveReasoning.cs" Link="DevelopmentAdaptiveReasoning.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentDocumentation.cs" Link="DevelopmentDocumentation.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWorkspaceIndex.cs" Link="DevelopmentWorkspaceIndex.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentContainerValidator.cs" Link="DevelopmentContainerValidator.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentNativeCache.cs" Link="DevelopmentNativeCache.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWindowsValidator.cs" Link="DevelopmentWindowsValidator.cs" />
+  </ItemGroup>
 </Project>

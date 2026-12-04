@@ -11,24 +11,29 @@ internal sealed partial class DesktopMeshService
     // Reuse the existing authenticated need/deliver graph operation.
     // No telephone notes, contact identities, transcripts or audio leave
     // the local device. The local owner explicitly approves topic + peers.
-    internal async Task<TelephoneEvidence[]> TelephoneKnowledgeAsync(TelephoneKnowledgeRequest request,CancellationToken ct)
+    internal Task<TelephoneEvidence[]> TelephoneKnowledgeAsync(TelephoneKnowledgeRequest request,CancellationToken ct)=>
+        ScopedKnowledgeAsync(request.Topic,request.Peers,ct);
+
+    // Shared by owner-authorized telephone and development knowledge needs.
+    // Keep the existing evidence wire shape for compatibility.
+    internal async Task<TelephoneEvidence[]> ScopedKnowledgeAsync(string topic,string[] peers,CancellationToken ct)
     {
-        if(request.Topic==null||!MeshGraphItem.ValidTopic(request.Topic)||request.Peers==null||
-            request.Peers.Length>3||request.Peers.Any(p=>!MeshGraphItem.IsHash(p))||
-            request.Peers.Distinct(StringComparer.Ordinal).Count()!=request.Peers.Length)
-            throw new ArgumentException("Invalid scoped telephone knowledge need.");
-        foreach(string peer in request.Peers)if(!PrivateAllowed(peer))throw new ArgumentException("Axon not bound or enabled.");
-        var result=TelephoneLocalEvidence(_tree,request.Topic).ToList();
+        if(topic==null||!MeshGraphItem.ValidTopic(topic)||peers==null||
+            peers.Length>3||peers.Any(p=>!MeshGraphItem.IsHash(p))||
+            peers.Distinct(StringComparer.Ordinal).Count()!=peers.Length)
+            throw new ArgumentException("Invalid scoped knowledge need.");
+        foreach(string peer in peers)if(!PrivateAllowed(peer))throw new ArgumentException("Axon not bound or enabled.");
+        var result=TelephoneLocalEvidence(_tree,topic).ToList();
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         var sessions=new Dictionary<string,Session>(StringComparer.Ordinal);
         try
         {
-            foreach(string pin in request.Peers)
+            foreach(string pin in peers)
             {
                 if(!PrivateAllowed(pin))throw new IOException("Axon withdrawn.");
                 string id=Guid.NewGuid().ToString("D");
-                var message=Message("need");message["request_id"]=id;message["topic"]=request.Topic;
+                var message=Message("need");message["request_id"]=id;message["topic"]=topic;
                 message["language"]="en";message["limit"]=3;
                 var (header,_)=await ExchangeAsync(pin,sessions,message,deadline.Token);
                 if(!PrivateAllowed(pin)||S(header,"op")!="deliver"||S(header,"request_id")!=id||
@@ -38,7 +43,7 @@ internal sealed partial class DesktopMeshService
                 {
                     using var doc=JsonDocument.Parse(row!.ToJsonString(WireOptions));
                     var item=MeshGraphItem.Parse(doc.RootElement);
-                    if(item.Kind=="fragment"&&item.Matches(request.Topic)&&!item.Source.StartsWith("record.experience",StringComparison.Ordinal))
+                    if(item.Kind=="fragment"&&item.Matches(topic)&&!item.Source.StartsWith("record.experience",StringComparison.Ordinal))
                         result.Add(new(pin,item.Id,item.Digest,MeshGraphItem.Safe(item.Text,500)));
                 }
             }

@@ -9,7 +9,8 @@ public static class IntelligenceNeeds
 {
     public const string Cognitive="intelligence.cognitive",NativeState="intelligence.native-state",
         ContextRank="intelligence.context-rank",Translation="language.translate",Speech="speech.synthesize",
-        Transcription="speech.transcribe",Vision="intelligence.vision";
+        Transcription="speech.transcribe",Vision="intelligence.vision",
+        DevelopmentSpark="intelligence.development.spark",DevelopmentSelector="intelligence.development.selector";
 }
 public sealed record IntelligenceModelMapping(string Backend,string? EnginePath=null,string? ModelPath=null,
     int GpuLayers=99,int QuestPages=16,bool AllowCpuFallback=true,bool RetainPages=false,string CacheMode=IntelligenceCacheLayout.Auto,string? StateProfile=null)
