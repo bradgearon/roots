@@ -295,6 +295,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         content.addView(emotionPreview);
         TextView emotionPeer=text(prefs.emotionDesktop().isEmpty()?"No desktop Axon selected":"Selected Axon · "+prefs.emotionDesktop().substring(0,12),13,0xFFAAC8D4);
         content.addView(emotionPeer);
+        content.addView(text(XEmotionPrefetch.status(),12,0xFFAAC8D4));
         Button chooseEmotionDesktop=button("Choose emotion analysis desktop");content.addView(chooseEmotionDesktop);
         chooseEmotionDesktop.setOnClickListener(v->{
             List<AxonDeviceService.Peer> peers=new AxonDeviceService(this).peers();
