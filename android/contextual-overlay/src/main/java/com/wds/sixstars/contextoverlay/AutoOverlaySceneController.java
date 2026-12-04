@@ -291,13 +291,27 @@ final class AutoOverlaySceneController {
             Math.round(android.graphics.Color.blue(base)*(1-mix)+android.graphics.Color.blue(tint)*mix));
     }
 
-    private void renderEmotions(AutoInlineThemeService.Palette palette){
+    private boolean overlapsNameAction(Rect box,Set<String> presentNameControls){
+        for(String id:presentNameControls){
+            Controls control=controls.get(id);
+            if(control==null||control.name==null||control.lastName==null)continue;
+            var p=control.lastName;
+            if(Rect.intersects(box,new Rect(p.x,p.y,p.x+p.width,p.y+p.height)))return true;
+        }
+        return false;
+    }
+
+    private void renderEmotions(AutoInlineThemeService.Palette palette,Set<String> presentNameControls){
         Set<String> present=new HashSet<>();
         if(positions.isTrusted()&&preferences.enabled()&&preferences.remoteEmotionEnabled()&&preferences.autoPreview()){
             for(EmotionAnchor anchor:emotionAnchors){
                 EmotionVector27 score=emotionScores.get(anchor.fingerprint());
                 Rect r=anchor.bounds();
-                if(score==null||r.width()<=0||r.height()<=0||r.top<statusBarHeight()||!present.add(anchor.id()))continue;
+                if(score==null||r.width()<=0||r.height()<=0||r.top<statusBarHeight())continue;
+                // Name details can also appear later when a translation
+                // overflows. Never let a gutter rating obscure that action.
+                if(!anchor.replacesTime()&&overlapsNameAction(r,presentNameControls))continue;
+                if(!present.add(anchor.id()))continue;
                 EmotionControl control=emotionControls.get(anchor.id());
                 int fill=flatTint(palette,false);
                 if(control==null){
@@ -434,7 +448,7 @@ final class AutoOverlaySceneController {
         // The scene is one touchless window-attached GPU surface (API 34+),
         // or the existing FLAG_NOT_TOUCHABLE WindowManager fallback.
         surfaces.present(painted);
-        renderEmotions(palette);
+        renderEmotions(palette,present);
         for (String key : new HashSet<>(controls.keySet())) {
             if (!present.contains(key)) removeControls(key);
         }
