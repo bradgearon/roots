@@ -10,6 +10,7 @@ public static class EmotionVector27
 {
     public const string Schema="six-stars-general27-score-v1";
     public const int Count=28;
+    public const string Grammar="root ::= score (\";\" score){27}\nscore ::= \"100\" | [1-9] [0-9]? | \"0\"";
     public static IReadOnlyList<string> Names {get;}=Array.AsReadOnly(new[]{
         "Happy","Amused","Playful","Comforted","Safe","Protected","Trusting","Respected",
         "Admiring","Affectionate","Vulnerable","Hopeful","Wondrous","Intrigued","Impassioned",
