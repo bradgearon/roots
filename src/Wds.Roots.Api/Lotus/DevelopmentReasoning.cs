@@ -77,7 +77,7 @@ public static class DevelopmentReasoningPolicy
         if(kind=="knowledge")return DevelopmentReasoningRoute.Knowledge;
         if(kind=="assistance"&&advisorAvailable)return DevelopmentReasoningRoute.Advisor;
         if(nativeAvailable&&options.NativeThinking&&
-            (recovery||kind=="assistance"||probe!=null&&probe.EntropyLowerBound>=options.EntropyThreshold))
+            (recovery||kind=="assistance"||probe==null||probe.EntropyLowerBound>=options.EntropyThreshold))
             return DevelopmentReasoningRoute.NativeThinking;
         return DevelopmentReasoningRoute.Direct;
     }
@@ -88,3 +88,24 @@ public static class DevelopmentReasoningPolicy
 public sealed record DevelopmentReasoningReceipt(string Operation,string Reason,string Route,
     DevelopmentUncertainty? Uncertainty,int ReservedTokens,int? GeneratedTokens,
     long ElapsedMs,string Status,DateTimeOffset At,string? AdvisorAddress=null);
+
+
+public static class DevelopmentReasoningAnswer
+{
+    public static string Parse(string value)
+    {
+        if(value.Length>8000)throw new InvalidDataException("Final reasoning answer too large.");
+        try{
+            using var json=JsonDocument.Parse(value);
+            var root=json.RootElement;
+            if(root.ValueKind!=JsonValueKind.Object||root.EnumerateObject().Count()!=1||
+                !root.TryGetProperty("advice",out var advice)||advice.ValueKind!=JsonValueKind.String)
+                throw new InvalidDataException("Expected final advice JSON.");
+            string answer=advice.GetString()?.Trim()??"";
+            if(answer.Length is <1 or >2400||answer.Contains("<think>",StringComparison.OrdinalIgnoreCase)||
+                answer.Contains("</think>",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Invalid final advice.");
+            return answer;
+        }catch(JsonException e){throw new InvalidDataException("No valid final advice.",e);}
+    }
+}
