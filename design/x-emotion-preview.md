@@ -8,11 +8,13 @@ Axon operation; binding for public knowledge alone is not sufficient.
 
 ## Model contract
 
-`six-stars-general27-score-v1` is the 27 general player-statement effects
-from Six Stars in their canonical order, followed by Overall. Each field is
-an independent integer 0–100. This deliberately uses score-only fields, not
-the heavier confidence:score contract or the separate writing IU vocabulary.
-Overall represents reader interest and impact, independently of positivity.
+The `roots-reader27-style-v2` wire format retains 27 independent reader
+effects in canonical order, followed by the legacy Overall quality field.
+Each field is an independent integer 0–100. Android ignores the legacy field
+when displaying the rating. It averages the three largest effect percentages
+(including zero-valued slots when fewer than three are present), then divides
+by ten. This is reader-emotion intensity, not a literary-quality judgment.
+The existing wire format stays compatible with paired desktops.
 These are subjective estimates of what the post may evoke, not verified
 facts about the author's feelings or mental state.
 
@@ -39,7 +41,9 @@ control covers the original timestamp and extends into measured free header
 space. Tap toggles the original timestamp label; long-press opens the full
 three-emotion estimate. Small safe regions abbreviate the labels or show
 only the score. If the timestamp is not individually exposed, use measured
-free avatar gutter only when it fits; otherwise omit the overlay. No exact
+free avatar gutter within the actual measured card, independent of the
+body height. Reserve space for an existing clipped-name control, allow a
+compact score where appropriate, and omit the overlay if no safe area fits. No exact
 posting date is manufactured from an absent or relative timestamp.
 
 Existing clipped-name and clipped-translation actions become flat,
