@@ -29,11 +29,11 @@ public sealed class AstroRemoteBudget
     public void SetPolicy(AstroSharePolicy value){value.Validate();lock(gate)policy=value;}
     public AstroSharePolicy UpdatePolicy(Func<AstroSharePolicy,AstroSharePolicy> update)
     {lock(gate){var next=update(policy);next.Validate();return policy=next;}}
-    string Reason(AstroResourceObservation s,long now,bool continuation)
+    string Reason(AstroResourceObservation s,long now,bool continuation,bool paired)
     {
-        if(!policy.Enabled)return "sharing_off";
+        if(!policy.Enabled&&!paired)return "sharing_off";
         if(s.Foreground==AstroForeground.Busy)return "foreground_busy";
-        if(s.Foreground==AstroForeground.Unknown&&!policy.AllowHeadless)return "foreground_unknown";
+        if(s.Foreground==AstroForeground.Unknown&&!policy.AllowHeadless&&!paired)return "foreground_unknown";
         if(s.AtUnixMs<=0||s.AtUnixMs>now+5000||now-s.AtUnixMs>25_000)return "hardware_stale";
         // Unknown or invalid measurements fail closed. Active work itself
         // contributes utilization, so the high-load cutoff is admission-only.
@@ -47,11 +47,11 @@ public sealed class AstroRemoteBudget
         if(continuation?active>policy.MaxOperations:active>=policy.MaxOperations)return "resource_limit";
         return "";
     }
-    public AstroRemoteCapacity Snapshot(AstroResourceObservation s,long now)
+    public AstroRemoteCapacity Snapshot(AstroResourceObservation s,long now,bool paired=false)
     {
         lock(gate)
         {
-            string reason=Reason(s,now,false);int available=0;
+            string reason=Reason(s,now,false,paired);int available=0;
             if(reason=="")
             {
                 long ram=Math.Max(0,(s.RamFreeMiB!.Value-policy.RamFloorMiB)/PerOperationHeadroomMiB-active);
@@ -61,12 +61,12 @@ public sealed class AstroRemoteBudget
             return new(active,available,reason,policy);
         }
     }
-    public IDisposable? TryReserve(AstroResourceObservation s,long now)
+    public IDisposable? TryReserve(AstroResourceObservation s,long now,bool paired=false)
     {
-        lock(gate){if(Reason(s,now,false)!="")return null;active++;return new Reservation(this);}
+        lock(gate){if(Reason(s,now,false,paired)!="")return null;active++;return new Reservation(this);}
     }
-    public bool MayContinue(AstroResourceObservation s,long now)
-    {lock(gate)return Reason(s,now,true)=="";}
+    public bool MayContinue(AstroResourceObservation s,long now,bool paired=false)
+    {lock(gate)return Reason(s,now,true,paired)=="";}
     sealed class Reservation(AstroRemoteBudget owner):IDisposable
     {
         AstroRemoteBudget? budget=owner;
