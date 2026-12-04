@@ -101,6 +101,10 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         var standard=translationLotus.Standard;
         var computeRuntime=new AstroComputeRuntime(translationLotus,_astro,_stopping.Token);
         _roots?.AttachAstro(_astro,computeRuntime);
+        if(_lan&&_identity!=null){
+            string pin=BrowserLanProtocol.Pin(_identity);
+            _roots?.AttachCognitivePairing(()=>CognitivePairingKeys(secret,pin));
+        }
         IResult LotusStatus(HttpContext context)
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -296,6 +300,22 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         if (provided.Length != 64 || provided.Length != secret.Length) return false;
         return CryptographicOperations.FixedTimeEquals(
             Encoding.ASCII.GetBytes(provided), Encoding.ASCII.GetBytes(secret));
+    }
+
+    static string[] CognitivePairingKeys(string secret,string pin)
+    {
+        // Only local, owner-created credentials. Never accept a key path
+        // or a claimed authorization scope from the network.
+        var keys=new List<string>{secret.ToLowerInvariant()+":"+pin};
+        try{
+            string dir=IntelligenceProtocol.DataDirectory();
+            string tokenPath=Path.Combine(dir,"intelligence-token.txt"),pinPath=Path.Combine(dir,"compute-tls-sha256.txt");
+            if(File.Exists(tokenPath)&&File.Exists(pinPath)&&new FileInfo(tokenPath).Length<=128&&new FileInfo(pinPath).Length<=128){
+                string token=File.ReadAllText(tokenPath).Trim().ToLowerInvariant(),fingerprint=File.ReadAllText(pinPath).Trim().ToLowerInvariant();
+                if(BrowserLanProtocol.Hex(token)&&BrowserLanProtocol.Hex(fingerprint))keys.Add(token+":"+fingerprint);
+            }
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException){}
+        return keys.ToArray();
     }
 
     private static string TokenPath()
