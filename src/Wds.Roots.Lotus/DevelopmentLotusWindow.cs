@@ -20,6 +20,10 @@ internal sealed class DevelopmentLotusWindow:Form
     readonly CheckBox implement=new(){Text="Allow staged implementation",Checked=true,AutoSize=true};
     readonly CheckBox discover=new(){Text="Allow public documentation search",AutoSize=true};
     readonly CheckBox thinking=new(){Text="Enable bounded Spark Low thinking",AutoSize=true};
+    readonly CheckBox retainCache=new(){Text="Retain verified understanding KV when interrupted",AutoSize=true};
+    readonly CheckBox parallel=new(){Text="Parallel independent private design workers",AutoSize=true};
+    readonly TextBox designGrants=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,
+        PlaceholderText="Optional local-only design worker grants (JSON array)",MaxLength=16000};
     readonly TextBox objective=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,MaxLength=4000};
     readonly ComboBox grants=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly ListBox runs=new(){Dock=DockStyle.Fill,IntegralHeight=false};
@@ -61,11 +65,12 @@ internal sealed class DevelopmentLotusWindow:Form
         browse.Click+=(_,_)=>{using var dialog=new FolderBrowserDialog();if(dialog.ShowDialog(this)==DialogResult.OK)workspace.Text=dialog.SelectedPath;};
         Add(right,Bar(browse));Add(right,workspace);Add(right,label);Add(right,scope);
         Add(right,peer);Add(right,validation);Add(right,implement);Add(right,discover);Add(right,thinking);
+        Add(right,retainCache);Add(right,parallel);Add(right,designGrants,SizeType.Absolute,65);
         Add(right,Bar(Button("Save grant",SaveGrantAsync),Button("Revoke selected grant",RevokeAsync)));
         Add(right,Heading("Start from workspace grant"));
         Add(right,grants);Add(right,objective,SizeType.Absolute,85);Add(right,Button("Start development",StartAsync));
         Add(right,status);Add(right,output,SizeType.Percent,100);
-        runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = RefreshAsync();}};
+        runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = Guard(RefreshAsync,true);}};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
         Shown+=async(_,_)=>{timer.Start();await Guard(async()=>{await LoadModelsAsync();await RefreshAsync();});};
         FormClosing+=(_,_)=>{closed=true;timer.Stop();lifetime.Cancel();};
@@ -151,7 +156,9 @@ internal sealed class DevelopmentLotusWindow:Form
             scope.Text.Split(';',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries),
             string.IsNullOrWhiteSpace(peer.Text)?null:peer.Text.Trim(),implement.Checked,
             string.IsNullOrWhiteSpace(validation.Text)?null:validation.Text.Trim(),discover.Checked,
-            new DevelopmentReasoningOptions(NativeThinking:thinking.Checked));
+            new DevelopmentReasoningOptions(NativeThinking:thinking.Checked),RetainUnderstandingCache:retainCache.Checked,
+            OperationGrants:string.IsNullOrWhiteSpace(designGrants.Text)?null:
+                JsonSerializer.Deserialize<DevelopmentOperationGrant[]>(designGrants.Text,Json),ParallelDesigns:parallel.Checked);
         grant.Validate();
         if(MessageBox.Show(this,"Authorize this workspace scope for "+(grant.Peer==null?"this desktop":grant.Peer)+
             "? Implementation remains staged until owner approval.","Workspace grant",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
