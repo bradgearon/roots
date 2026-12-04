@@ -14,7 +14,7 @@ public sealed record AstroSharePolicy(bool Enabled=false,bool AllowHeadless=fals
     }
 }
 public sealed record AstroResourceObservation(long AtUnixMs,long? RamFreeMiB,double? CpuPercent,
-    bool GpuRequired,long? GpuFreeMiB,double? GpuPercent,AstroForeground Foreground);
+    bool GpuRequired,long? GpuFreeMiB,double? GpuPercent,AstroForeground Foreground,string? GpuId=null);
 public sealed record AstroRemoteCapacity(int Active,int Available,string Reason,AstroSharePolicy Policy);
 
 // One shared resource group for the existing provider. Every reservation
@@ -39,11 +39,18 @@ public sealed class AstroRemoteBudget
         // contributes utilization, so the high-load cutoff is admission-only.
         long guard=continuation?0:(active+1L)*PerOperationHeadroomMiB;
         if(s.RamFreeMiB==null||s.RamFreeMiB<policy.RamFloorMiB+guard)return "ram_headroom";
+        // Explicit owner pairing is ordinary scheduled work, not opportunistic
+        // idle-compute sharing. Do not wait indefinitely on utilization alone.
+        // Physical memory floors, valid readings, foreground protection and
+        // operation caps remain in force.
         if(s.CpuPercent is not double cpu||!double.IsFinite(cpu)||cpu<0||cpu>100||
-            !continuation&&cpu>policy.MaxCpuPercent)return "cpu_headroom";
-        if(s.GpuRequired&&(s.GpuFreeMiB==null||s.GpuFreeMiB<policy.VramFloorMiB+guard||
-            s.GpuPercent is not double gpu||!double.IsFinite(gpu)||gpu<0||gpu>100||
-            !continuation&&gpu>policy.MaxGpuPercent))return "gpu_headroom";
+            !paired&&!continuation&&cpu>policy.MaxCpuPercent)return "cpu_headroom";
+        if(s.GpuRequired){
+            if(s.GpuFreeMiB==null)return "gpu_memory_unknown";
+            if(s.GpuFreeMiB<policy.VramFloorMiB+guard)return "gpu_headroom";
+            if(!paired&&!continuation&&(s.GpuPercent is not double gpu||!double.IsFinite(gpu)||gpu<0||gpu>policy.MaxGpuPercent))
+                return "gpu_utilization";
+        }
         if(continuation?active>policy.MaxOperations:active>=policy.MaxOperations)return "resource_limit";
         return "";
     }
