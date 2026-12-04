@@ -38,6 +38,25 @@ final class XEmotionHeader {
         boolean relative=value.matches("(?i)\\d+\\s+(?:second|minute|hour|day|week|month|year)s?\\s+ago");
         return compact||explicitTimeRole(n.id())&&(!n.text().isBlank()||relative)?value:"";
     }
+    /** Preserve actual badges even if X gives the image no text/click action. */
+    private static boolean headerDecoration(XTimelineCardRecords.Node n){
+        String id=n.id().toLowerCase(Locale.ROOT),description=n.description().trim().toLowerCase(Locale.ROOT);
+        return id.contains("verified")||id.contains("verification_badge")||id.contains("blue_check")||
+            id.contains("checkmark")||id.contains("protected_badge")||id.contains("lock_icon")||
+            id.contains("account_badge")||description.equals("verified")||
+            description.equals("verified account")||description.equals("verified badge")||
+            description.equals("blue checkmark")||description.equals("protected account")||
+            description.equals("protected")||n.className().toLowerCase(Locale.ROOT).endsWith("imageview");
+    }
+    private static boolean obstacle(XTimelineCardRecords.Node n,java.util.Set<Integer> clickable){
+        return headerDecoration(n)||!n.text().isBlank()||!n.description().isBlank()||clickable.contains(n.order());
+    }
+    private static boolean sameTime(XTimelineCardRecords.Node a,XTimelineCardRecords.Node b){
+        String x=timestamp(a),y=timestamp(b);
+        if(x.isEmpty()||y.isEmpty()||headerDecoration(a)||headerDecoration(b))return false;
+        return x.equalsIgnoreCase(y)||XTimelineCardRecords.under(a.path(),b.path())||
+            XTimelineCardRecords.under(b.path(),a.path());
+    }
     static void attach(List<TextCandidate> candidates,List<XTimelineCardRecords.Node> nodes,
             XTimelineCardRecords.Result joined,Map<Integer,Rect> boxes,java.util.Set<Integer> clickable,
             int width,int height,float density){
@@ -61,11 +80,24 @@ final class XEmotionHeader {
             for(var n:nodes){
                 if(!n.primary()||!XTimelineCardRecords.under(n.path(),header==null?card:header.path()))continue;
                 String label=timestamp(n);
-                if(label.isEmpty())continue;
+                if(label.isEmpty()||headerDecoration(n))continue;
                 if(header==null&&!explicitTimeRole(n.id()))continue;
                 Rect box=boxes.get(n.order());
                 if(box==null||box.width()<=0||box.height()<=0||box.bottom>c.bounds.top+dp(2,density))continue;
-                if(time!=null&&!time.equals(box)){time=null;timeOwner=null;break;}
+                if(time!=null){
+                    // Compose can expose one timestamp both as a semantic
+                    // wrapper and a precise child. Prefer the tighter
+                    // rectangle instead of rejecting the whole header.
+                    if(!sameTime(timeOwner,n)){time=null;timeOwner=null;break;}
+                    if(time.equals(box)){
+                        if(!explicitTimeRole(timeOwner.id())&&explicitTimeRole(n.id())){
+                            timestamp=label;timeOwner=n;
+                        }
+                        continue;
+                    }
+                    if(box.contains(time))continue;
+                    if(!time.contains(box)){time=null;timeOwner=null;break;}
+                }
                 time=new Rect(box);timestamp=label;timeOwner=n;
             }
             if(time!=null&&timeOwner!=null&&time.top>=dp(24,density)&&time.bottom<=height&&time.left>=c.bounds.left&&time.right<=width){
@@ -79,11 +111,17 @@ final class XEmotionHeader {
                     if(n.order()==timeOwner.order()||XTimelineCardRecords.under(timeOwner.path(),n.path()))continue;
                     Rect other=boxes.get(n.order());
                     if(other==null||other.bottom<=time.top||other.top>=time.bottom)continue;
-                    if(n.text().trim().isEmpty()&&n.description().trim().isEmpty()&&!clickable.contains(n.order()))continue;
-                    if(other.left>=time.right)right=Math.min(right,other.left-dp(2,density));
-                    else if(other.right>time.left&&other.left<time.right){overlap=true;break;}
+                    if(!obstacle(n,clickable))continue;
+                    // A second accessibility representation of the same
+                    // timestamp is not an independent visual obstacle.
+                    if(other.contains(time)&&sameTime(timeOwner,n)&&
+                        XTimelineCardRecords.under(n.path(),header==null?card:header.path()))continue;
+                    int limited=AutoDetailsPlacementService.limitEmotionTimeRight(
+                        time.left,time.right,right,other.left,other.right,dp(2,density));
+                    if(limited<0){overlap=true;break;}
+                    right=limited;
                 }
-                if(!overlap&&right>=time.right&&right-time.left>=dp(20,density)){
+                if(!overlap&&right>=time.right&&right-time.left>=dp(16,density)){
                     c.emotionHeader=new XEmotionHeader(new Rect(time.left,time.top,right,time.bottom),timestamp,true);
                     continue;
                 }
@@ -118,7 +156,7 @@ final class XEmotionHeader {
             if(XTimelineCardRecords.under(card,n.path()))continue;
             Rect other=boxes.get(n.order());
             if(other==null||!Rect.intersects(gutter,other))continue;
-            if(!n.text().isBlank()||!n.description().isBlank()||clickable.contains(n.order()))return null;
+            if(obstacle(n,clickable))return null;
         }
         return gutter;
     }
