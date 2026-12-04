@@ -38,18 +38,22 @@ var oldMapping=System.Text.Json.JsonSerializer.Deserialize<IntelligenceModelMapp
 Check(oldMapping?.CacheMode=="auto","Existing mapping without cacheMode retains automatic selection.");
 oldMapping!.Validate();
 
-// Current upstream b11960 prints a semantic version and a separate build.
-Check(NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11960, commit 8642541)\r\nbuilt with MSVC for x64\r\n"),
-    "Modern b11960 version line must qualify.");
-Check(NativeEngineVersion.IsPinned("version: 11960 (8642541)\n"),"Legacy version output.");
-Check(NativeEngineVersion.IsPinned("b11960-8642541\n"),"Legacy build tag.");
-Check(!NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11961, commit 8642541)\n"),
-    "Reject different build.");
-Check(!NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 119600, commit 8642541)\n"),
-    "Reject longer numeric build.");
-Check(!NativeEngineVersion.IsPinned("error: expected b11960\n")&&
-    !NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11961, commit 8642541)\nb11960\n"),
-    "Reject unrelated mentions of the expected tag.");
+// Local engine selection requires no declared shared profile or known architecture.
+var opaque=IntelligenceCacheLayout.Select("unknown","auto",99,16);
+Check(opaque.Topology==IntelligenceCacheTopology.Opaque&&!opaque.UsesPages&&opaque.QuestPages==0,
+    "Unknown local architectures use native inference without sparse paging.");
+Check(!IntelligenceStateProfile.CanShare(gemmaProvider,gemmaCache),"No asset identity required for local use.");
+var shared=gemmaProvider with{StateProfile="gemma4-e4b-q6-deployment-1"};
+Check(IntelligenceStateProfile.CanShare(shared,gemmaCache),"Declared state sharing profile.");
+Check(IntelligenceStateProfile.Create(shared,gemmaCache)==IntelligenceStateProfile.Create(
+    shared with{EnginePath="other-engine",ModelPath="other-model"},gemmaCache),
+    "Shared state profile does not depend on paths or file contents.");
+Check(IntelligenceStateProfile.Create(shared,gemmaCache)!=IntelligenceStateProfile.Create(
+    shared with{StateProfile="other-deployment"},gemmaCache),"Different declarations must not exchange state.");
+Check(NativePrefillContract.IsComplete(120,120,0)&&NativePrefillContract.IsComplete(120,120,1),
+    "Prefill allows zero or one sampled token when the original prompt remains cached.");
+Check(!NativePrefillContract.IsComplete(120,121,1)&&!NativePrefillContract.IsComplete(120,119,0)&&
+    !NativePrefillContract.IsComplete(120,120,2),"Reject altered prompt cache and extra generation.");
 
 var fake = new ControlledTranslation();
 var lotus = new LocalTranslationLotus(fake, 4);
