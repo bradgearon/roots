@@ -161,7 +161,12 @@ for page in "$tmp/retained/state-1.bin.pages/"*.bin; do
     if (( n < old_pages )); then cmp "$page" "$tmp/worker/state-2.bin.pages/$name"; fi
 done
 extended_generate=$(jq -n --argjson prompt "$extended" '{prompt:$prompt,id_slot:0,n_predict:4,cache_prompt:true,temperature:0,stream:false,seed:731,return_tokens:true}')
-post 18350 completion "$extended_generate" >"$tmp/extended-result.json"
+extended_count=$(jq length <<<"$extended")
+extended_tag=$(token_tag "$extended")
+generate_append=$(jq -n --argjson count "$extended_count" --arg tag "$extended_tag" '{prompt:[],id_slot:0,n_predict:4,cache_prompt:true,temperature:0,stream:false,seed:731,return_tokens:true,response_fields:["content","tokens","timings","tokens_evaluated","truncated"],roots_append:{prefix_tokens:$count,prefix_tag:$tag}}')
+post 18350 completion "$generate_append" >"$tmp/extended-result.json"
+[[ $(jq -r '.timings.cache_n' "$tmp/extended-result.json") -eq $((extended_count-1)) ]]
+jq -e 'has("prompt") | not' "$tmp/extended-result.json" >/dev/null
 kill "$worker_pid"; wait "$worker_pid" || true; worker_pid=''
 mkdir -p "$tmp/restarted/state-1.bin.pages"
 cp "$tmp/worker/state-2.bin" "$tmp/restarted/state-1.bin"
