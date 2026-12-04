@@ -5,6 +5,32 @@ window provides local configuration, Mesh setup and model preparation.
 
 ## Create and join from the phone
 
+**Temporary resident Six Stars intelligence preference:** when the regular
+Roots host is running alongside Six Stars, it checks the fixed local
+llama-server endpoint at http://127.0.0.1:8080. It verifies the reported
+loaded model path and catalog against gemma-4-E4B-it-Q6_K.gguf, and reads the
+server's actual per-slot context size. Local-owner and verified existing
+intelligence-paired, leader-only Lotuses prefer this already-loaded
+provider. No new llama-server, GPU model load, desktop preparation or public
+Astro permission is needed. Astro counts the request against its existing
+operation budget and the Six Stars server schedules its own slots. If the
+server is loading or temporarily busy, work stays queued; if it is absent
+or reports a different model, the existing native provider selection applies.
+Six Stars is not owned or stopped by Roots.
+
+Quieting still compiles all required instructions and previous outputs,
+using the resident server's chat template, tokenization and relevance
+scoring when necessary. The generated answer and actual available backend
+timings are retained in the same Lotus journal. The resident path may use
+ordinary llama.cpp prompt caching, but it does not export, restore or share
+experimental KV pages; Gemma is not a qualified paired-page model in the
+pinned experimental engine. Lotuses with a separate native worker keep
+using the compatible experimental provider. The raw resident inference
+endpoint remains loopback-only; the phone communicates through the existing
+authenticated Axon mesh. The provider is scoped to the normal desktop host,
+not the secondary independent test-node instances.
+
+
 **My Lotuses:** the phone retains a private index of authorized address,
 title and last observed status. The list opens immediately from this index
 and refreshes up to eight bound leaders concurrently (four requests at a
