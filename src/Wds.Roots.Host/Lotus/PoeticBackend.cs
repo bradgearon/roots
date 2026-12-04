@@ -102,6 +102,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly HttpClient http;
     readonly ManagedModelProcess process;
     readonly string alias,directory;
+    internal bool SupportsNativeAppend {get;private set;}
     sealed class QuestLog
     {
         readonly object gate=new();
@@ -149,6 +150,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         start.Environment.Remove("ROOTS_QUEST_PAGES");
         start.Environment.Remove("ROOTS_KV_PAGE_MODE");
         start.Environment.Remove("ROOTS_KV_PAGE_DIR");
+        start.Environment["ROOTS_KV_APPEND"]="1";
         if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?(p.PairedGpu?"worker-gpu":"worker"):(p.PairedGpu?"owner-gpu":"owner");
         if(p.Gpu&&gpuId!=null)start.Environment["CUDA_VISIBLE_DEVICES"]=gpuId;
         if(p.PairedGpu){
@@ -197,6 +199,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             using var settings=JsonDocument.Parse(await props.Content.ReadAsStringAsync(probe.Token));
             if(settings.RootElement.GetProperty("default_generation_settings").GetProperty("n_ctx").GetInt32()!=Context)
                 throw new InvalidOperationException("Native paging requires the verified 4096-token slot layout.");
+            SupportsNativeAppend=settings.RootElement.TryGetProperty("roots_kv_append_v1",out var append)&&append.ValueKind==JsonValueKind.True;
             return settings.RootElement.GetProperty("total_slots").GetInt32()==1;
         }catch(HttpRequestException){return false;}
         catch(OperationCanceledException) when(!ct.IsCancellationRequested){return false;}
@@ -215,6 +218,19 @@ internal sealed class PoeticBackend : IAsyncDisposable
         try{return await http.PostAsJsonAsync(path,request,ct);}
         catch(HttpRequestException){await process.ThrowIfExitedAsync();throw;}
     }
+    // The native scheduler uses the same unsigned FNV-1a token tag. It
+    // detects stale slot identity; SHA-256 still verifies stored bytes.
+    internal static string NativeAppendTag(ReadOnlySpan<int> tokens)
+    {
+        ulong h=14695981039346656037UL;
+        unchecked{
+            foreach(int token in tokens){
+                uint u=(uint)token;
+                for(int i=0;i<4;i++){h^=(u>>(i*8))&255u;h*=1099511628211UL;}
+            }
+        }
+        return h.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
     internal sealed record Chat(string role,string content);
     internal async Task<int[]> TemplateAsync(Chat[] messages,CancellationToken ct,bool cognitive=false)
     {
@@ -226,18 +242,26 @@ internal sealed class PoeticBackend : IAsyncDisposable
         if(tokens.Length<1||tokens.Length>(cognitive?CognitivePromptLimit:MaxPrompt)||tokens.Any(x=>x<0))throw new InvalidDataException("Poetic prompt token limit.");
         return tokens;
     }
-    internal async Task<(string Text,PoeticMetrics Metrics)> CompleteAsync(int[] tokens,int predict,CancellationToken ct,double temperature=0.75)
+    internal async Task<(string Text,PoeticMetrics Metrics)> CompleteAsync(int[] tokens,int predict,CancellationToken ct,double temperature=0.75,int appendPrefix=0)
     {
         if(tokens.Length is <1 or >CognitivePromptLimit||tokens.Any(x=>x<0)||predict<0||predict>CognitiveGenerationBudget(tokens.Length))
             throw new ArgumentException("Poetic prompt or generation bounds.");
-        var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
-            stream=false,temperature,seed=731,return_tokens=false},ct,extended:predict>WriteTokens);
+        if(appendPrefix<0||appendPrefix>=tokens.Length)throw new ArgumentException("Invalid append prefix.");
+        bool append=SupportsNativeAppend&&appendPrefix>0;
+        object payload=append?
+            new {prompt=tokens[appendPrefix..],id_slot=0,n_predict=predict,cache_prompt=true,
+                stream=false,temperature,seed=731,return_tokens=false,
+                roots_append=new {prefix_tokens=appendPrefix,prefix_tag=NativeAppendTag(tokens.AsSpan(0,appendPrefix))}}:
+            new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
+                stream=false,temperature,seed=731,return_tokens=false};
+        var r=await Post("completion",payload,ct,extended:predict>WriteTokens);
         if(r.GetProperty("id_slot").GetInt32()!=0||r.GetProperty("truncated").GetBoolean()||
             r.GetProperty("tokens_evaluated").GetInt32()!=tokens.Length)
             throw new InvalidDataException("Native completion did not use the exact bounded prompt.");
         var t=r.GetProperty("timings");
         var metrics=new PoeticMetrics(t.GetProperty("cache_n").GetInt32(),t.GetProperty("prompt_n").GetInt32(),
             t.GetProperty("predicted_n").GetInt32(),t.GetProperty("prompt_ms").GetDouble(),t.GetProperty("predicted_ms").GetDouble());
+        if(append&&metrics.CachedTokens!=appendPrefix)throw new InvalidDataException("Native append did not reuse the verified prefix.");
         string text=r.GetProperty("content").GetString()??"";
         if(metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
             metrics.GeneratedTokens<0||metrics.GeneratedTokens>predict+4||
