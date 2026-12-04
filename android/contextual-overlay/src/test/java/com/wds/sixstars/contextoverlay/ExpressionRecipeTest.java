@@ -18,7 +18,7 @@ public final class ExpressionRecipeTest {
         var vocabulary=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
             fixture.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         assertEquals(2,vocabulary.nounCount());assertEquals(2,vocabulary.verbCount());
-        String words=vocabulary.sample(12,new java.security.SecureRandom());
+        String words=vocabulary.sample(12,new java.util.Random());
         assertEquals(4,words.split(" ").length);
         assertEquals(java.util.Set.of("cloud","star","carry","hide"),
             new java.util.HashSet<>(java.util.List.of(words.split(" "))));
@@ -31,7 +31,7 @@ public final class ExpressionRecipeTest {
         var vocabulary=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
             fixture.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         for(int i=0;i<20;i++)assertEquals(java.util.Set.of("light","cloud"),
-            new java.util.HashSet<>(java.util.List.of(vocabulary.sample(12,new java.security.SecureRandom()).split(" "))));
+            new java.util.HashSet<>(java.util.List.of(vocabulary.sample(12,new java.util.Random()).split(" "))));
     }
     @Test public void frameAndText(){
         assertEquals("RXF1\tcloud\thide\tsun\tpast\tplural\tsingular",

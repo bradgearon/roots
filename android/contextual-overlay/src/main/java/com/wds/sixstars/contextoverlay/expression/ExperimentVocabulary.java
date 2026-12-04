@@ -5,7 +5,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
+import java.util.Random;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -14,7 +14,7 @@ import java.util.Locale;
 import java.util.Set;
 
 /** Runtime vocabulary index of the installed linguistic resource.
- * Cryptographic randomness selects words; no authored vocabulary, pairings,
+ * Ordinary pseudorandom sampling selects words; no authored vocabulary, pairings,
  * themes or generated sentence are part of this sampler. */
 public final class ExperimentVocabulary {
     private final String[] nouns,verbs;
@@ -54,7 +54,7 @@ public final class ExperimentVocabulary {
             throw new IOException("The dictionary must contain single-word noun and verb lemmas.");
         return new ExperimentVocabulary(version,nouns,verbs);
     }
-    private static int draw(String[] pool,int count,SecureRandom random,Set<String> chosen){
+    private static int draw(String[] pool,int count,Random random,Set<String> chosen){
         // Partial Fisher-Yates: unbiased bounded draws without replacement.
         // Only a small prefix is drawn from the full dictionary.
         String[] available=pool.clone();int added=0;
@@ -65,7 +65,7 @@ public final class ExperimentVocabulary {
         }
         return added;
     }
-    public String sample(int perRole,SecureRandom random){
+    public String sample(int perRole,Random random){
         if(perRole<1||perRole>16||random==null)throw new IllegalArgumentException("Invalid experiment sample size.");
         // Reserve one noun so a small dictionary with overlapping POS
         // spellings cannot have all its nouns consumed by the verb draw.

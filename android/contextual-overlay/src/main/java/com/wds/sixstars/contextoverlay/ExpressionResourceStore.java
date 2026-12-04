@@ -16,7 +16,7 @@ final class ExpressionResourceStore {
     private static NativeExpression.Pack cached;
     private static boolean loaded;
     private static ExperimentVocabulary experimentVocabulary;
-    private static final java.security.SecureRandom EXPERIMENT_RANDOM=new java.security.SecureRandom();
+    private static final java.util.Random EXPERIMENT_RANDOM=new java.util.Random();
     private ExpressionResourceStore(){}
     private static AtomicFile file(Context app){
         return new AtomicFile(new File(app.getFilesDir(),"roots-expression-pack.bin"));

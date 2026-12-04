@@ -18,14 +18,14 @@ public class ExpressionRecipeJavaChecks {
         var vocabulary=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
             fixture.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         if(vocabulary.nounCount()!=2||vocabulary.verbCount()!=2)throw new AssertionError("dictionary POS/dedup");
-        String words=vocabulary.sample(12,new java.security.SecureRandom());
+        String words=vocabulary.sample(12,new java.util.Random());
         if(!new java.util.HashSet<>(java.util.List.of(words.split(" "))).equals(
             java.util.Set.of("cloud","star","carry","hide")))throw new AssertionError("dictionary-only sampling");
         if(args.length>0){
             var full=com.wds.sixstars.contextoverlay.expression.ExperimentVocabulary.fromLexicon(
                 java.nio.file.Files.readAllBytes(java.nio.file.Path.of(args[0])));
             if(full.nounCount()<10000||full.verbCount()<1000)throw new AssertionError("full dictionary not indexed");
-            for(int i=0;i<20;i++)if(full.sample(12,new java.security.SecureRandom()).split(" ").length!=24)
+            for(int i=0;i<20;i++)if(full.sample(12,new java.util.Random()).split(" ").length!=24)
                 throw new AssertionError("full dictionary sample");
             System.out.println("WordNet vocabulary: "+full.nounCount()+" nouns, "+full.verbCount()+" verbs");
         }
