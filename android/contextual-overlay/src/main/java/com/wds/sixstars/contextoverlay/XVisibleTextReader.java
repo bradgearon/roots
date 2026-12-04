@@ -411,6 +411,9 @@ public final class XVisibleTextReader {
         // Keep recognized author roles out of the body compositor even
         // when the generic body scorer selected their text.
         selected.removeIf(body -> !body.knownPostTextId && overlapsAuthor(body,authorNames));
+        // Ratings are only for structurally identified, exposed timeline posts.
+        // Detail pages, private message UI, and heuristic text are excluded.
+        if(!detailScreen)XEmotionHeader.attach(selected,cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
         List<TextCandidate> cardTranslationBodies=new ArrayList<>();
         if(retainKnowledge){
             // A partial/recycled Compose card is not an independent post.
@@ -462,6 +465,7 @@ public final class XVisibleTextReader {
             if (!duplicateRegion && work.size() < 256)
                 work.putIfAbsent(body.fingerprint, body);
         }
+        if(!detailScreen)XEmotionHeader.attach(new ArrayList<>(work.values()),cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
         lastDiscovered = Collections.unmodifiableList(new ArrayList<>(work.values()));
         List<TextCandidate> scene = new ArrayList<>(selected);
         scene.addAll(pollCandidates);
