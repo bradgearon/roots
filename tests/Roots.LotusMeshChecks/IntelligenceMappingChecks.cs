@@ -52,6 +52,10 @@ internal static class IntelligenceMappingChecks
                 "Cognitive generation is not capped at 320 tokens.");
             Check(PoeticBackend.CognitiveGenerationBudget(PoeticBackend.CognitivePromptLimit)==1,
                 "Generation respects actual available native context.");
+            Check(CognitiveExecutionDiagnostic.Describe(new InvalidOperationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.")).Contains("build-poetic-quest.cmd"),"Known engine failure remains actionable.");
+            string privateText="private prompt "+new string('a',64);
+            Check(!CognitiveExecutionDiagnostic.Describe(new InvalidOperationException(privateText)).Contains("private prompt"),"Unknown exception details stay local.");
+            Check(!CognitiveExecutionDiagnostic.Redact(privateText).Contains(new string('a',64)),"Credential-shaped text is redacted from local report.");
             Console.WriteLine("Independent intelligence model mappings, native eligibility and full-context generation budget passed.");
         }finally{Directory.Delete(root,true);}
     }
