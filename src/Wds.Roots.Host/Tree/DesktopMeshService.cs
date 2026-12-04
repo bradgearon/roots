@@ -92,6 +92,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
         StartPresence();
+        if(networkProfile==null&&!privateOnly)StartResidentCognitive();
     }
     internal int ListenerPort {get{lock(_gate)return (_listener?.LocalEndpoint as IPEndPoint)?.Port??0;}}
     public object Status()
@@ -599,6 +600,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
     {
         StopPresence();_lifetime.Cancel();lock(_gate)Stop();
         await DrainCognitiveAsync();
+        await StopResidentCognitiveAsync();
         await DrainPoeticAsync();
         if(presenceWorker!=null)await presenceWorker;
         WakeLive();if(liveWorker!=null)await liveWorker;
