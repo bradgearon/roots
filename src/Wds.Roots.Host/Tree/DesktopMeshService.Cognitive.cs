@@ -427,8 +427,10 @@ internal sealed partial class DesktopMeshService
                     CognitiveStore.Record(turn,"Deferred",_identity.Pin,e.Message);await Task.Delay(3000,_lifetime.Token);
                 }
                 catch(CognitiveContextLimit e){CognitiveStore.Record(turn,"Failed",_identity.Pin,e.Message+" No required instruction was silently discarded.");}
+                catch(NativePreparationException e){CognitiveStore.Record(turn,"Failed",_identity.Pin,"Native engine preparation failed: "+e.Message);}
                 catch(Exception e) when(e is not OutOfMemoryException)
                 {
+                    Console.Error.WriteLine("Cognitive Lotus execution stopped: "+e);
                     CognitiveStore.Record(turn,_lifetime.IsCancellationRequested?"Interrupted":"Failed",_identity.Pin,
                         "Execution stopped: "+e.GetType().Name+". "+(e is InvalidOperationException?"Check model preparation and worker availability.":"Review the host and worker status."));
                 }
@@ -509,7 +511,7 @@ internal sealed partial class DesktopMeshService
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
         if(!PreparedFor(settings))
         {
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically: "+Path.GetFileName(settings.ModelPath)+" · "+(settings.GpuLayers!=0?"GPU":"CPU")+". Validating the pinned engine and local assets before loading.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         string profile;
