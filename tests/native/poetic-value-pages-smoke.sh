@@ -37,7 +37,7 @@ start(){
         role="$role-gpu"; flash=on; layers=all
         extra=(--device CUDA0 --split-mode none --main-gpu 0 --fit off --no-warmup)
     fi
-    ROOTS_KV_PAGE_MODE="$role" ROOTS_QUEST_PAGES="$2" ROOTS_KV_PAGE_DIR="$4/state-${6:-2}.bin.pages" \
+    ROOTS_KV_APPEND=1 ROOTS_KV_PAGE_MODE="$role" ROOTS_QUEST_PAGES="$2" ROOTS_KV_PAGE_DIR="$4/state-${6:-2}.bin.pages" \
       GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_GRAPH_OPT=0 "$engine" -m "$model" --host 127.0.0.1 --port "$3" \
       -c 512 -np 1 -ngl "$layers" -t 2 --cache-type-k f16 --cache-type-v f16 --flash-attn "$flash" \
       --no-context-shift --cache-reuse 0 --cache-ram 0 --spec-type none "${extra[@]}" \
@@ -127,9 +127,30 @@ start worker 0 18350 "$tmp/worker" "$tmp/extend-paging.log" 1; worker_pid=$start
 wait_server 18350
 post 18350 'slots/0?action=restore' '{"filename":"state-1.bin"}' >"$tmp/extend-restore.json"
 extended=$(jq -c '. + .[1:21]' <<<"$tokens")
-extended_prefill=$(jq -n --argjson prompt "$extended" '{prompt:$prompt,id_slot:0,n_predict:0,cache_prompt:true,temperature:0,stream:false,seed:731}')
+# The native endpoint receives only the new token IDs. Compute the
+# unsigned FNV-1a guard over little-endian int32 prefix tokens.
+token_tag(){
+    local h=14695981039346656037 t i
+    while read -r t; do
+        for i in 0 8 16 24; do
+            h=$(( (h ^ ((t >> i) & 255)) * 1099511628211 ))
+        done
+    done < <(jq -r '.[]' <<<"$1")
+    printf '%u' "$h"
+}
+curl -fsS "http://127.0.0.1:18350/props" | jq -e '.roots_kv_append_v1 == true' >/dev/null
+prefix_count=$(jq length <<<"$tokens")
+prefix_tag=$(token_tag "$tokens")
+suffix=$(jq -c '.[1:21]' <<<"$tokens")
+extended_prefill=$(jq -n --argjson prompt "$suffix" --argjson count "$prefix_count" --arg tag "$prefix_tag" '{prompt:$prompt,id_slot:0,n_predict:0,cache_prompt:true,temperature:0,stream:false,seed:731,roots_append:{prefix_tokens:$count,prefix_tag:$tag}}')
+# A wrong tag must be rejected without modifying the restored slot.
+bad=$(jq -c '.roots_append.prefix_tag="0"' <<<"$extended_prefill")
+code=$(curl -sS --max-time 120 -o "$tmp/append-rejected.json" -w '%{http_code}' -H 'Content-Type: application/json' -X POST http://127.0.0.1:18350/completion -d "$bad")
+[[ "$code" == 400 ]]
 post 18350 completion "$extended_prefill" >"$tmp/extend-prefill.json"
-[[ $(jq -r '.timings.cache_n' "$tmp/extend-prefill.json") -ge $(($(jq length <<<"$tokens")-1)) ]]
+[[ $(jq -r '.timings.cache_n' "$tmp/extend-prefill.json") -eq "$prefix_count" ]]
+[[ $(jq -r '.tokens_evaluated' "$tmp/extend-prefill.json") -eq $(jq length <<<"$extended") ]]
+[[ $(jq -r '.timings.prompt_n' "$tmp/extend-prefill.json") -eq $(jq length <<<"$suffix") ]]
 post 18350 'slots/0?action=save' '{"filename":"state-2.bin"}' >"$tmp/extend-save.json"
 grep -q 'roots-kv-prefix-export-v1 materialized' "$tmp/extend-paging.log"
 # Every fully imported page must survive byte-for-byte. The final
