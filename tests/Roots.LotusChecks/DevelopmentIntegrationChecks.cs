@@ -1,0 +1,95 @@
+// Copyright (c) 2026 We Develop Software LLC. All rights reserved.
+using System.Xml.Linq;
+using Wds.Roots.Api.Lotus;
+using Wds.Roots.Host;
+
+internal static class DevelopmentIntegrationChecks
+{
+    static void Check(bool valid,string message)
+    {if(!valid)throw new Exception("Development integration: "+message);}
+    static void Reject<T>(Action action) where T:Exception
+    {try{action();}catch(T){return;}throw new Exception("Expected "+typeof(T).Name);}
+    static async Task RejectAsync<T>(Func<Task> action) where T:Exception
+    {try{await action();}catch(T){return;}throw new Exception("Expected "+typeof(T).Name);}
+
+    internal static async Task RunAsync()
+    {
+        string root=Path.Combine(Path.GetTempPath(),"roots-dev-integration-"+Guid.NewGuid().ToString("N"));
+        string source=Path.Combine(root,"repo"),run=Path.Combine(root,"run"),tools=Path.Combine(root,"tools");
+        Directory.CreateDirectory(Path.Combine(source,"src"));Directory.CreateDirectory(tools);
+        File.WriteAllText(Path.Combine(source,"src","A.cs"),"public class A {}");
+        var ct=CancellationToken.None;
+        try{
+            string a=new('a',64),b=new('b',64);
+            var grants=new[]{
+                new DevelopmentOperationGrant(DevelopmentOperations.Architecture,a,["src/A.cs"]),
+                new DevelopmentOperationGrant(DevelopmentOperations.Experience,b,["src/A.cs"])};
+            var grant=new DevelopmentWorkspaceGrant(Guid.NewGuid(),"Fixture",source,["src"],OperationGrants:grants,
+                ParallelDesigns:true,RetainUnderstandingCache:true);
+            grant.Validate();DevelopmentWorkspace.ValidateSourceGrant(source,grant.Scope);
+            Reject<ArgumentException>(()=>(grant with{Peer=a}).Validate());
+            Reject<ArgumentException>(()=>DevelopmentWorkspace.ValidateSourceGrant(source,["../outside"]));
+            var request=grant.Request(Guid.NewGuid(),"Reusable architecture and experience");
+            Check(request.ParallelDesigns&&request.RetainUnderstandingCache&&request.OperationGrants!.Length==2,
+                "workspace grant preserves approved scheduling and cache policy");
+            var ws=new DevelopmentWorkspace(source,run,request.Scope,ct);
+            using var docs=new DevelopmentDocumentation([]);
+            var runner=new DevelopmentRunner(request,ws,docs,Path.Combine(run,"result.json"));
+            var responses=new Queue<string>([
+                """{"action":"read","path":"src/A.cs","start":1,"count":1}""",
+                """{"action":"finish","summary":"Read the class."}"""]);
+            await runner.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>
+                Task.FromResult((responses.Dequeue(),new PoeticMetrics(0,5,2,1,1))),ct);
+            runner.SetPlan([DevelopmentOperations.Architecture,DevelopmentOperations.Experience,DevelopmentOperations.Implement]);
+            DevelopmentRemoteOperation Job(DevelopmentOperationGrant g){
+                var job=Guid.NewGuid();
+                return new(g.Operation,g.Peer,job,new CognitiveLotusAddress(g.Peer,job).ToString(),
+                    new string('c',64),ws.Inventory(),"Requested");
+            }
+            var arch=Job(grants[0]);var experience=Job(grants[1]);
+            runner.SaveRemoteOperation(arch);runner.SaveRemoteOperation(experience);
+            runner.SaveRemoteOperation(experience with{Status="Returned",Summary="Use a consistent UI."});
+            Reject<InvalidOperationException>(()=>runner.CompleteRemoteOperation(
+                runner.RemoteOperation(experience.Operation)!,"Use a consistent UI."));
+            runner.SaveRemoteOperation(arch with{Status="Returned",Summary="Reuse a contract."});
+            runner.CompleteRemoteOperation(runner.RemoteOperation(arch.Operation)!,"Reuse a contract.");
+            runner.CompleteRemoteOperation(runner.RemoteOperation(experience.Operation)!,"Use a consistent UI.");
+            Check(runner.Remaining.SequenceEqual(new[]{DevelopmentOperations.Implement}),"parallel results merged in canonical order");
+
+            string engine=Path.Combine(tools,"llama-server.exe"),model=Path.Combine(tools,"model.gguf");
+            File.WriteAllText(engine,"engine fixture");File.WriteAllText(model,"model fixture");
+            var settings=new PoeticProvider(engine,model,0,0,false);
+            string deployment=await DevelopmentNativeCache.FingerprintAsync(settings,"fixture",false,ct);
+            string state=Path.Combine(root,"state.bin"),meta=Path.Combine(root,"cache.json");
+            using(var writer=new BinaryWriter(File.Create(state))){
+                writer.Write(0x67677371u);writer.Write(4u);writer.Write(6u);writer.Write(-1);
+                writer.Write(1u);writer.Write(2u);writer.Write(23);writer.Write(42);writer.Write(0u);
+                writer.Write(new byte[64]);
+            }
+            var index=await PoeticCache.IndexAsync(state,request.Run,1,2,PoeticCache.EmptyDigest,ct);
+            DevelopmentNativeCache.Commit(meta,deployment,index.Manifest);
+            var cache=await DevelopmentNativeCache.ReadAsync(meta,state,request.Run,deployment,ct);
+            Check(cache.Tokens.SequenceEqual(new[]{23,42}),"retained cache token identity");
+            File.WriteAllText(model,"different model fixture");
+            string changed=await DevelopmentNativeCache.FingerprintAsync(settings,"fixture",false,ct);
+            Check(changed!=deployment,"fingerprint detects changed model bytes");
+            await RejectAsync<InvalidDataException>(async()=>{await DevelopmentNativeCache.ReadAsync(meta,state,request.Run,changed,ct);});
+            using(var file=new FileStream(state,FileMode.Open,FileAccess.Write)){file.Seek(-1,SeekOrigin.End);file.WriteByte(1);}
+            await RejectAsync<InvalidDataException>(async()=>{await DevelopmentNativeCache.ReadAsync(meta,state,request.Run,deployment,ct);});
+
+            var command=new DevelopmentWindowsCommand("dotnet/dotnet.exe",["build","src/Fixture.csproj"]);
+            command.Validate();
+            Reject<ArgumentException>(()=>(command with{Executable="../outside.exe"}).Validate());
+            var xml=XElement.Parse(DevelopmentWindowsValidator.Configuration(
+                source,tools,run,Path.Combine(root,"output"),4096));
+            Check(xml.Element("Networking")?.Value=="Disable"&&xml.Element("ClipboardRedirection")?.Value=="Disable"&&
+                xml.Element("VGpu")?.Value=="Disable","Windows Sandbox isolation flags");
+            var mounts=xml.Element("MappedFolders")!.Elements("MappedFolder").ToArray();
+            Check(mounts.Length==4&&mounts.Count(x=>x.Element("ReadOnly")?.Value=="false")==1&&
+                mounts.Single(x=>x.Element("ReadOnly")?.Value=="false").Element("SandboxFolder")?.Value==@"C:\roots-output",
+                "only disposable output is writable");
+            Check(DevelopmentWindowsValidator.GuestScript.Contains("roots-control")&&
+                DevelopmentWindowsValidator.GuestScript.Contains("roots-work"),"guest uses fixed command data and private work copy");
+        }finally{Directory.Delete(root,true);}
+    }
+}
