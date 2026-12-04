@@ -95,6 +95,31 @@ inline void require_layout(bool ok) {
     if(!ok)throw std::runtime_error("Roots V paging requires one plain full-attention F16 transposed cache");
 }
 
+// Export must not serialize the unhydrated dense placeholders left by
+// lazy restore. Reconstruct only the immutable imported prefix from its
+// local page files. The attention graph and its protected cells remain
+// unchanged; this is an export operation, not a second native restore.
+inline void materialize_values(uint32_t layer,ggml_tensor *v,uint32_t width,uint32_t capacity) {
+    auto found=deferred.find(layer);
+    if(!cpu_worker()||found==deferred.end())return;
+    for(const auto &p:found->second){
+        require_layout(p.width==width&&!p.cells.empty()&&
+            std::all_of(p.cells.begin(),p.cells.end(),[&](uint32_t i){return i<capacity;}));
+        uint32_t count=uint32_t(p.cells.size());
+        auto data=load_page(p.path,bytes_for(width,count));
+        for(uint32_t j=0;j<width;++j){
+            for(uint32_t i=0;i<count;){
+                uint32_t n=1;
+                while(i+n<count&&p.cells[i+n]==p.cells[i]+n)++n;
+                ggml_backend_tensor_set(v,data.data()+(size_t(j)*count+i)*2,
+                    (size_t(j)*capacity+p.cells[i])*2,size_t(n)*2);
+                i+=n;
+            }
+        }
+    }
+    std::fputs("roots-kv-prefix-export-v1 materialized V\n",stderr);
+}
+
 // Value tensor pages are real native F16 components, in component-major
 // order, then in original logical token order. Page identity is layer and
 // token span; the host separately binds its contents by SHA-256.
@@ -104,6 +129,7 @@ inline void export_layer(const std::string &slot,uint32_t layer,ggml_tensor *v,u
     std::vector<uint32_t> cells;
     for(const auto &range:ranges)
         for(uint32_t i=range.first;i<range.second;++i)cells.push_back(i);
+    materialize_values(layer,v,width,capacity);
     fs::create_directories(page_dir(slot));
     for(size_t begin=0;begin<cells.size();begin+=page_tokens){
         uint32_t count=uint32_t(std::min<size_t>(page_tokens,cells.size()-begin));
