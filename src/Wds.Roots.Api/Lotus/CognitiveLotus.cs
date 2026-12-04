@@ -58,6 +58,7 @@ public sealed record CognitiveTurn(CognitiveLotusInfo Info,CognitiveEvent Instru
 public sealed class CognitiveLotusStore
 {
     const int MaxLotuses=256,MaxInstructions=256,MaxPending=8,MaxParticipants=8,MaxJoinRequests=64;
+    public const int MaxOutputCharacters=32768;
     readonly string directory,primary;
     readonly string? encounterPrimary;
     readonly object gate=new();
@@ -180,7 +181,9 @@ public sealed class CognitiveLotusStore
             var doc=Get(request.Address,actor);
             if(request.After<0||request.After>doc.Events.Length)throw new ArgumentException("Invalid event cursor.");
             // Stay inside the existing authenticated Mesh JSON frame bound.
-            return new(Summary(doc),doc.Events.Skip(request.After).Take(2).ToArray(),
+            var events=doc.Events.Skip(request.After).Take(2).ToArray();
+            if(events.Length==2&&events.Any(e=>e.Text.Length>12000))events=events[..1];
+            return new(Summary(doc),events,
                 Manager(doc.Info,actor)?(doc.Joins??[]).Where(j=>j.Status=="Pending").ToArray():null);
         }
     }
@@ -274,7 +277,7 @@ public sealed class CognitiveLotusStore
     }
     public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pageStats=null)
     {
-        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted" or "Deferred")||text==null||text.Length>12000)
+        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted" or "Deferred")||text==null||text.Length>(kind=="Output"?MaxOutputCharacters:12000))
             throw new ArgumentException("Invalid execution event.");
         lock(gate)
         {
