@@ -18,6 +18,7 @@ static async Task Reject(Func<Task> f)
     throw new Exception("Expected rejection from private Mesh.");
 }
 IntelligenceMappingChecks.Run();
+ChatAxonChecks.Run();
 await ResidentCognitiveChecks.RunAsync();
 string dir=Path.Combine(Path.GetTempPath(),"roots-lotus-mesh-"+Guid.NewGuid().ToString("N"));
 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(45));
