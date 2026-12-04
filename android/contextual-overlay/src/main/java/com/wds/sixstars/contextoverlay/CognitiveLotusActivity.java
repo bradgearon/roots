@@ -28,6 +28,13 @@ import org.json.JSONObject;
 public final class CognitiveLotusActivity extends Activity {
     private final Handler main=new Handler(Looper.getMainLooper());
     private final ExecutorService io=Executors.newSingleThreadExecutor();
+    private final ExecutorService catalogIo=Executors.newFixedThreadPool(4);
+    private AlertDialog listDialog;
+    private TextView listStatus;
+    private android.widget.ListView listRows;
+    private List<CognitiveLotusIndex.Item> listItems=List.of();
+    private boolean catalogRefreshing;
+    private int catalogPending,catalogFailures;
     private CognitiveLotusClient client;
     private TextView status,heading,transcript,addressLabel,leaderPresence;
     private EditText composer;
@@ -67,7 +74,7 @@ public final class CognitiveLotusActivity extends Activity {
         shell.addView(RootsUi.header(this,"Lotuses","Persistent objectives · live work · private Axons"));
         LinearLayout body=RootsUi.column(this);body.setPadding(dp(12),0,dp(12),dp(8));
         LinearLayout row=new LinearLayout(this);
-        action(row,"New Lotus",this::createDialog);action(row,"Browse",this::browse);action(row,"Join / open",this::openDialog);
+        action(row,"New Lotus",this::createDialog);action(row,"My Lotuses",this::browse);action(row,"Join / open",this::openDialog);
         body.addView(row);
         status=RootsUi.text(this,"Choose a bound primary device.",13,RootsUi.MUTED,false);body.addView(status);
         leaderPresence=RootsUi.text(this,"Mesh · select a Lotus leader",13,RootsUi.ACCENT,true);body.addView(leaderPresence);
@@ -106,7 +113,7 @@ public final class CognitiveLotusActivity extends Activity {
     }
     @Override protected void onResume(){super.onResume();active=true;main.removeCallbacks(presenceTick);presenceTick.run();schedule(0);}
     @Override protected void onPause(){active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);super.onPause();}
-    @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;active=false;main.removeCallbacks(tick);main.removeCallbacks(presenceTick);io.shutdownNow();catalogIo.shutdownNow();super.onDestroy();}
     private int dp(int n){return RootsUi.dp(this,n);}
     private void action(LinearLayout row,String label,Runnable run){
         TextView v=RootsUi.action(this,label,run);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
@@ -149,9 +156,11 @@ public final class CognitiveLotusActivity extends Activity {
             .setTitle("Lotus request could not complete").setMessage(message).setPositiveButton("OK",null).show();
     }
     private String executionNotice(JSONObject state){
-        String code=state.optString("executionBlock","");
-        if(code.isEmpty()||"null".equals(code))return "";
-        return explain(MeshConnectionDiagnostics.protocolFailure(code));
+        String code=state.optString("executionBlock",""),detail=state.optString("executionDetail","");
+        if("null".equals(detail))detail="";
+        if(code.isEmpty()||"null".equals(code))return detail;
+        String reason=explain(MeshConnectionDiagnostics.protocolFailure(code));
+        return detail.isEmpty()?reason:reason+"\n\n"+detail;
     }
     private List<Host> hosts()throws Exception{
         List<Host> out=new ArrayList<>();
@@ -226,22 +235,84 @@ public final class CognitiveLotusActivity extends Activity {
             dialog.show();status.setText(waiting.isEmpty()?"Ready to create.":"Ready to create; GPU execution is waiting.");
         }));
     }
-    private List<Entry> catalog(String pin)throws Exception{
-        List<Entry> entries=new ArrayList<>();int after=0;
+    private List<CognitiveLotusIndex.Item> catalog(String pin)throws Exception{
+        List<CognitiveLotusIndex.Item> entries=new ArrayList<>();int after=0;
         for(int page=0;page<12;page++){
             JSONObject r=client.catalog(pin,after);JSONArray items=r.getJSONArray("items");
             for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);String a=item.getString("address");
                 if(!pin.equals(CognitiveLotusClient.primary(a)))throw new IllegalArgumentException("Catalog address mismatch.");
-                entries.add(new Entry(a,item.getString("title")+" · "+item.getString("status")));}
-            if(r.isNull("next"))break;
+                entries.add(new CognitiveLotusIndex.Item(a,item.getString("title"),item.getString("status"),System.currentTimeMillis()));}
+            if(r.isNull("next")){client.index.replaceLeader(pin,entries);return entries;}
             int next=r.getInt("next");if(next<=after||next>256)throw new IllegalArgumentException("Invalid catalog cursor.");after=next;
         }
-        return entries;
+        throw new IllegalArgumentException("Incomplete Lotus catalog.");
+    }
+    private void renderLotusList(){
+        if(listDialog==null||!listDialog.isShowing())return;
+        listItems=client.index.items();
+        List<String> labels=new ArrayList<>();
+        for(var item:listItems){
+            String pin=CognitiveLotusClient.primary(item.address());
+            String presence=AxonPresence.label(pin,EncounterBindings.get(this).blocked(pin));
+            labels.add(item.title()+" · "+item.status()+"\n"+pin.substring(0,12)+" · "+presence);
+        }
+        listRows.setAdapter(new android.widget.ArrayAdapter<>(this,android.R.layout.simple_list_item_1,labels));
+        listStatus.setText((listItems.isEmpty()?"No saved Lotuses yet.":listItems.size()+" accessible or previously saved Lotuses.")+
+            (catalogRefreshing?"\nRefreshing bound leaders…":catalogFailures>0?"\nSome leaders did not answer. Saved addresses were retained.":""));
+    }
+    private void refreshLotusList(){
+        if(catalogRefreshing||closed)return;
+        catalogRefreshing=true;catalogFailures=0;renderLotusList();
+        catalogIo.execute(()->{
+            try{
+                List<CognitiveLotusClient.BoundAxon> peers=new ArrayList<>(client.peers());
+                String selected=address.isEmpty()?"":CognitiveLotusClient.primary(address);
+                peers.sort(java.util.Comparator.comparingInt(p->p.pin().equals(selected)?0:AxonPresence.reachable(p.pin(),false)?1:2));
+                // Bounded parallel catalog lookup; unreachable peers do not
+                // hide immediately available saved entries.
+                var targets=new ArrayList<>(peers.subList(0,Math.min(8,peers.size())));
+                main.post(()->{
+                    if(closed)return;
+                    catalogPending=targets.size();
+                    if(catalogPending==0){catalogRefreshing=false;renderLotusList();return;}
+                    for(var target:targets)catalogIo.execute(()->{
+                        boolean failed=false;
+                        try{catalog(target.pin());}catch(Exception e){failed=true;}
+                        boolean unavailable=failed;
+                        main.post(()->{
+                            if(closed)return;
+                            if(unavailable)catalogFailures++;
+                            if(--catalogPending==0)catalogRefreshing=false;
+                            renderLotusList();
+                        });
+                    });
+                });
+            }catch(Exception e){main.post(()->{catalogRefreshing=false;catalogFailures++;renderLotusList();});}
+        });
     }
     private void browse(){
-        chooseHost("Browse a primary",host->request("Loading Lotuses…",()->catalog(host.pin()),entries->{
-            if(entries.isEmpty()){status.setText("No accessible Lotuses on this primary.");return;}
-            String[] labels=entries.stream().map(Entry::label).toArray(String[]::new);
+        LinearLayout panel=RootsUi.column(this);panel.setPadding(dp(16),dp(8),dp(16),dp(8));
+        listStatus=RootsUi.text(this,"Saved Lotuses",13,RootsUi.MUTED,false);panel.addView(listStatus);
+        listRows=new android.widget.ListView(this);
+        panel.addView(listRows,new LinearLayout.LayoutParams(-1,dp(360)));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("My Lotuses").setView(panel)
+            .setPositiveButton("Refresh",null).setNeutralButton("By leader",null).setNegativeButton("Close",null).create();
+        listDialog=dialog;
+        listRows.setOnItemClickListener((parent,view,position,id)->{
+            if(position>=0&&position<listItems.size()){String a=listItems.get(position).address();dialog.dismiss();select(a);}
+        });
+        dialog.setOnDismissListener(d->{if(listDialog==dialog)listDialog=null;});
+        dialog.setOnShowListener(d->{
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->refreshLotusList());
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{dialog.dismiss();browseLeader();});
+            renderLotusList();refreshLotusList();
+        });
+        dialog.show();
+    }
+    private void browseLeader(){
+        chooseHost("Browse a leader",host->request("Loading Lotuses…",()->catalog(host.pin()),entries->{
+            if(entries.isEmpty()){status.setText("No accessible Lotuses on this leader.");return;}
+            String[] labels=entries.stream().map(e->e.title()+" · "+e.status()).toArray(String[]::new);
             new AlertDialog.Builder(this).setTitle("Lotuses").setItems(labels,(d,i)->select(entries.get(i).address())).setNegativeButton("Cancel",null).show();
             status.setText("Select a Lotus.");
         }));
