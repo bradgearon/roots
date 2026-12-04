@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Api.Lotus;
 
-public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false,int PagingSchema=0)
+public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLayers=99,int QuestPages=16,bool PagedValues=true,bool RetainPages=false,int PagingSchema=0,string? StateProfile=null)
 {
     public static string DirectoryPath=>Path.Combine(LotusNodeInstance.Root,"Lotuses","Poetic");
     public static string SettingsPath=>Path.Combine(DirectoryPath,"provider.json");
@@ -12,10 +12,9 @@ public sealed record PoeticProvider(string EnginePath,string ModelPath,int GpuLa
     {
         if(string.IsNullOrWhiteSpace(EnginePath)||string.IsNullOrWhiteSpace(ModelPath)||
             !Path.IsPathFullyQualified(EnginePath)||!Path.IsPathFullyQualified(ModelPath)||
-            !string.Equals(Path.GetFileName(EnginePath),OperatingSystem.IsWindows()?"llama-server.exe":"llama-server",StringComparison.OrdinalIgnoreCase)||
-            !string.Equals(Path.GetExtension(ModelPath),".gguf",StringComparison.OrdinalIgnoreCase)||
+            !IntelligenceStateProfile.Valid(StateProfile)||
             GpuLayers is not (0 or 99)||(QuestPages!=0&&(QuestPages is <2 or >256))||!File.Exists(EnginePath)||!File.Exists(ModelPath))
-            throw new ArgumentException("Select a trusted local llama-server and GGUF, and CPU or GPU execution.");
+            throw new ArgumentException("Select existing local engine and model paths and CPU or GPU execution.");
     }
     public static void EnsurePrivate(string directory)
     {
