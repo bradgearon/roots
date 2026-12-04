@@ -661,8 +661,8 @@ internal sealed partial class DesktopMeshService
                 int generation=PoeticBackend.CognitiveGenerationBudget(tokens.Length);
                 Stage($"Native generation uses the remaining {generation:N0} tokens in the actual context window (no fixed answer token cap).");
                 diagnostic.Stage="Native generation";
-                var result=await engine.CompleteAsync(tokens,generation,ct,appendPrefix:nativePrefix<tokens.Length?nativePrefix:0);
-                if(engine.SupportsNativeAppend&&nativePrefix>0&&nativePrefix<tokens.Length)
+                var result=await engine.CompleteAsync(tokens,generation,ct,appendPrefix:nativePrefix);
+                if(engine.SupportsNativeAppend&&nativePrefix>0)
                     Stage($"Native generation append: sent {tokens.Length-nativePrefix:N0} new token IDs, not the retained prefix.");
                 if(result.Metrics.GeneratedTokens>=generation)Stage("Generation reached the native context boundary; submit a continuation if needed.");
                 RequireTurn();
