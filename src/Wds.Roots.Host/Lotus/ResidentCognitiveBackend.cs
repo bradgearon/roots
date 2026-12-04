@@ -44,24 +44,27 @@ internal sealed class ResidentCognitiveBackend : IDisposable
         if(!r.IsSuccessStatusCode)throw new IOException("Six Stars model request rejected: "+(int)r.StatusCode);
         using var d=JsonDocument.Parse(await r.Content.ReadAsStringAsync(ct));return d.RootElement.Clone();
     }
-    internal async Task<Provider?> ProbeAsync(CancellationToken ct)
+    internal sealed record Observation(Provider? Model,bool Waiting);
+    internal async Task<Observation> ProbeAsync(CancellationToken ct)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromSeconds(3));
         try{
             var token=deadline.Token;
             var health=await Get("health",token);
-            if(String(health,"status")!="ok")return null;
+            if(String(health,"status")!="ok")return new(null,true);
             var models=await Get("v1/models",token);
             var props=await Get("props",token);
-            if(!Matches(String(props,"model_path"))||!props.TryGetProperty("default_generation_settings",out var settings))return null;
+            if(!Matches(String(props,"model_path")))return new(null,false);
+            if(!props.TryGetProperty("default_generation_settings",out var settings))return new(null,true);
             int context=Int(settings,"n_ctx"),slots=Int(props,"total_slots");
             string? alias=String(props,"model_alias");
-            if(context<1024||context>1048576||slots is <1 or >128||string.IsNullOrWhiteSpace(alias)||alias.Length>512)return null;
+            if(context<1024||context>1048576||slots is <1 or >128||string.IsNullOrWhiteSpace(alias)||alias.Length>512)return new(null,true);
             if(!models.TryGetProperty("data",out var data)||data.ValueKind!=JsonValueKind.Array||
-                !data.EnumerateArray().Any(m=>String(m,"id")==alias||Matches(String(m,"id"))))return null;
-            return new(alias,context,slots);
-        }catch(Exception e) when(e is IOException or HttpRequestException or JsonException or InvalidOperationException or FormatException){return null;}
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested){return null;}
+                !data.EnumerateArray().Any(m=>String(m,"id")==alias||Matches(String(m,"id"))))return new(null,true);
+            return new(new(alias,context,slots),false);
+        }catch(HttpRequestException e) when(e.InnerException is System.Net.Sockets.SocketException socket&&socket.SocketErrorCode==System.Net.Sockets.SocketError.ConnectionRefused){return new(null,false);}
+        catch(Exception e) when(e is IOException or HttpRequestException or JsonException or InvalidOperationException or FormatException){return new(null,true);}
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested){return new(null,true);}
     }
     internal async Task<int[]> TemplateAsync(string prompt,Provider provider,CancellationToken ct)
     {
