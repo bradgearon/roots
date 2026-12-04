@@ -13,10 +13,10 @@ using Wds.Roots.Host.Runtime;
 namespace Wds.Roots.Host;
 
 internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,long ModelBytes,
-    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine)
+    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine,IntelligenceCacheLayout Cache)
 {
     public bool Gpu=>Settings.GpuLayers!=0;
-    public bool PairedGpu=>Gpu&&Settings.PagedValues;
+    public bool PairedGpu=>Cache.Transport==IntelligenceCacheTransport.CudaPairedPages;
     public string ModelName=>Path.GetFileName(Settings.ModelPath);
     public void CheckUnchanged()
     {
@@ -37,6 +37,8 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         var model=new FileInfo(s.ModelPath);
         if(model.Length is <1024 or >32L*1024*1024*1024||Regex.IsMatch(model.Name,@"-\d{5}-of-\d{5}\.gguf$",RegexOptions.IgnoreCase))
             throw new ArgumentException("Use one non-sharded text GGUF (at most 32 GiB).");
+        string architecture=CognitiveNativeProvider.ReadArchitecture(s.ModelPath)??throw new InvalidOperationException("Unrecognized GGUF cache architecture.");
+        var cache=IntelligenceCacheLayout.FromProvider(architecture,s);
         var dir=Path.GetDirectoryName(s.EnginePath)!;
         var dlls=Directory.EnumerateFiles(dir,"*.dll").OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ToArray();
         if(dlls.Length is <1 or >128||!dlls.Any(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase))||
@@ -45,9 +47,9 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         await VerifyVersionAsync(s.EnginePath,ct);
         byte[] library=File.ReadAllBytes(dlls.Single(p=>Path.GetFileName(p).Equals("llama.dll",StringComparison.OrdinalIgnoreCase)));
         bool questEngine=library.AsSpan().IndexOf("roots-quest-v1 active pages="u8)>=0;
-        if(s.PagedValues&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
+        if(cache.UsesPages&&(!questEngine||library.AsSpan().IndexOf("roots-kv-pages: attempted overwrite"u8)<0))
             throw new InvalidOperationException("Paging requires the patched engine. Rebuild with build-poetic-quest.cmd.");
-        if(s.PagedValues&&s.GpuLayers!=0){
+        if(cache.Transport==IntelligenceCacheTransport.CudaPairedPages){
             string? cuda=dlls.FirstOrDefault(p=>Path.GetFileName(p).Equals("ggml-cuda.dll",StringComparison.OrdinalIgnoreCase));
             if(cuda==null||File.ReadAllBytes(cuda).AsSpan().IndexOf("roots-kv-cuda-v1 uploads="u8)<0)
                 throw new InvalidOperationException("GPU paging requires the paired CUDA engine. Run build-poetic-quest.cmd (without -Cpu).");
@@ -57,7 +59,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         var files=new Dictionary<string,(long,long)>(StringComparer.OrdinalIgnoreCase);
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string x)=>digest.AppendData(Encoding.UTF8.GetBytes(x+"\n"));
-        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+(s.PagedValues&&s.GpuLayers!=0?"on":questEngine?"off":"auto")+"|page-layout="+(s.PagedValues?(s.GpuLayers!=0?"paired-kv-v1":"cpu-v-v1"):"exact"));
+        Add("roots.poetic.native-slot.v1|b11960|win-x64-le|4096|1-slot|f16-f16|no-shift|no-spec|1-checkpoint|reasoning-off|ngl="+s.GpuLayers+"|quest-pages="+s.QuestPages+"|flash="+cache.FlashAttention(questEngine)+"|"+cache.CompatibilityKey);
         foreach(string p in new[]{s.ModelPath,s.EnginePath}.Concat(dlls)){
             ct.ThrowIfCancellationRequested();
             var f=new FileInfo(p);long size=f.Length,stamp=f.LastWriteTimeUtc.Ticks;
@@ -67,7 +69,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             files.Add(p,(size,stamp));
             Add((p==s.ModelPath?"model":Path.GetFileName(p).ToLowerInvariant())+"|"+size+"|"+Convert.ToHexString(hash));
         }
-        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine);
+        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine,cache);
     }
     static async Task VerifyVersionAsync(string exe,CancellationToken ct)
     {
@@ -148,7 +150,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         start.Environment.Remove("ROOTS_QUEST_PAGES");
         start.Environment.Remove("ROOTS_KV_PAGE_MODE");
         start.Environment.Remove("ROOTS_KV_PAGE_DIR");
-        if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?(p.PairedGpu?"worker-gpu":"worker"):(p.PairedGpu?"owner-gpu":"owner");
+        if(p.Cache.UsesPages)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?(p.PairedGpu?"worker-gpu":"worker"):(p.PairedGpu?"owner-gpu":"owner");
         if(p.Gpu&&gpuId!=null)start.Environment["CUDA_VISIBLE_DEVICES"]=gpuId;
         if(p.PairedGpu){
             // A dynamically faulting graph cannot be captured in a CUDA graph.
@@ -159,12 +161,14 @@ internal sealed class PoeticBackend : IAsyncDisposable
             foreach(var arg in new[]{"--device","CUDA0","--split-mode","none","--main-gpu","0","--fit","off","--no-warmup"})
                 start.ArgumentList.Add(arg);
         }
-        if(p.Settings.QuestPages>0)
-            start.Environment["ROOTS_QUEST_PAGES"]=p.Settings.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if(p.Cache.QuestPages>0)
+            start.Environment["ROOTS_QUEST_PAGES"]=p.Cache.QuestPages.ToString(System.Globalization.CultureInfo.InvariantCulture);
         // Patched exact mode uses the same non-flash graph as Quest for
         // a controlled quality comparison. Stock exact mode is unchanged.
-        if(p.QuestEngine){
-            start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add(p.PairedGpu?"on":"off");
+        // Gemma has mixed global/SWA widths and potentially aliased KV layers.
+        // Let the pinned native backend choose its own supported attention path.
+        if(p.QuestEngine||p.Cache.Architecture=="gemma4"){
+            start.ArgumentList.Add("--flash-attn");start.ArgumentList.Add(p.Cache.FlashAttention(p.QuestEngine));
         }
         var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
@@ -289,6 +293,11 @@ internal sealed class PoeticBackend : IAsyncDisposable
             !PoeticCache.ReadSlotTokens(path).SequenceEqual(tokens))
             throw new InvalidDataException("Native saved token list differs from requested prefill.");
         return await PoeticCache.IndexAsync(path,run,revision,tokens.Length,parent,ct);
+    }
+    internal async Task ClearSlotAsync(CancellationToken ct)
+    {
+        var reply=await Post("slots/0?action=erase",new{},ct);
+        if(reply.GetProperty("id_slot").GetInt32()!=0)throw new InvalidDataException("Unexpected erased slot.");
     }
     internal async Task<int[]> RestoreAsync(PoeticIndex index,CancellationToken ct)
     {
