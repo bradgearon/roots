@@ -13,12 +13,12 @@ public final class EmotionVector27Test {
     }
     @Test public void parsesAndRanksWithIndependentOverall(){
         EmotionVector27 v=EmotionVector27.parse(vector(72,5,10,0,0,0,0,0,85,40));
-        assertEquals(List.of("Admiring","Happy","Affectionate"),v.top());
+        assertEquals(List.of("Inspiration","Amusement","Contemplation"),v.top());
         assertEquals("7.8/10",v.overall());
-        assertEquals("7.8/10 · Admiring · Happy · Affectionate",v.summary());
+        assertEquals("7.8/10 · Inspiration · Amusement · Contemplation",v.summary());
     }
     @Test public void tiesAreCanonicalAndAbsentEmotionsAreNotInvented(){
-        assertEquals(List.of("Happy","Amused"),EmotionVector27.parse(vector(50,50)).top());
+        assertEquals(List.of("Amusement","Delight"),EmotionVector27.parse(vector(50,50)).top());
         assertTrue(EmotionVector27.parse(vector()).top().isEmpty());
     }
     @Test public void invalidLengthsAndOutOfRangeNeverBecomeFakeRatings(){
