@@ -77,7 +77,7 @@ internal sealed partial class DesktopMeshService
         // Background vision must not wake an idle model. Explicit chat can
         // request residency, but cannot override game or VRAM pressure.
         AstroBrainResidency.Lease? brainLease;
-        try{brainLease=await BrainResidency.AcquireAsync(!vision,ct);}
+        try{brainLease=await BrainResidency.AcquireAsync(!vision&&context.Request.Headers["X-Roots-Background"]!="1",ct);}
         catch(AstroResidencyBlocked e){return ChatError(503,e.Message);}
         using var residencyLease=brainLease;
 

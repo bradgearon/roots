@@ -18,9 +18,10 @@ internal sealed class AstroBrainResidency:IDisposable
     bool wanted,recover,recovering,blocked,disposed;
     string state="unmanaged",reason="not_enrolled";
     long? free;
-    int modelMiB,learned,active,waiters;
+    int modelMiB,observedModelMiB,learned,active,waiters;
+    long? beforeLoadMiB;
     CancellationTokenSource epoch=new();
-    readonly List<CancellationTokenSource> retired=new();
+    readonly List<(CancellationTokenSource Source,Task Cancellation)> retired=new();
     internal AstroBrainResidency(string path,CancellationToken stopping,Func<long>? clock=null)
     {
         this.path=path;this.stopping=stopping;now=clock??(()=>Environment.TickCount64);
@@ -76,10 +77,16 @@ internal sealed class AstroBrainResidency:IDisposable
                 if(active!=0)return new("hold","brain_draining",false);
                 session=report.Session;activation=0;lastUse=t;warmUntil=0;
                 wanted=report.State=="ready"||report.State=="loading";
-                blocked=false;recover=false;recovering=false;clearSince=0;
-                ResetEpoch();
+                blocked=false;recover=false;recovering=false;clearSince=0;beforeLoadMiB=null;observedModelMiB=0;
+                ResetEpoch();ReleaseRetired();
             }
-            seen=t;free=sample.FreeMiB;learned=sample.Learned;modelMiB=report.ModelMiB;
+            seen=t;free=sample.FreeMiB;learned=sample.Learned;
+            // Measure the global allocation delta conservatively; concurrent
+            // applications can inflate it, but underestimating risks reload loops.
+            if(beforeLoadMiB is long before&&sample.FreeMiB is long current&&
+                (report.State is "loading" or "ready")&&before>current)
+                observedModelMiB=Math.Max(observedModelMiB,(int)Math.Min(262144,before-current));
+            modelMiB=Math.Max(report.ModelMiB,observedModelMiB);
             if(report.Activation>activation){activation=report.Activation;WarmLocked(t);}
             if(report.State=="ready"&&state!="ready")lastUse=t;
             state=report.State;
@@ -91,6 +98,8 @@ internal sealed class AstroBrainResidency:IDisposable
             {
                 if(!blocked){
                     recover|=wanted||state is "ready" or "loading";
+                    if(pressure=="vram_pressure"&&(state is "ready" or "loading")&&beforeLoadMiB is long baseline&&sample.FreeMiB is long remaining)
+                        observedModelMiB=Math.Max(observedModelMiB,(int)Math.Min(262144,Math.Max(0,baseline-remaining)+512));
                     pressureSince=t;CancelEpoch();
                 }
                 blocked=true;recovering=true;clearSince=0;wanted=false;reason=pressure;
@@ -105,7 +114,7 @@ internal sealed class AstroBrainResidency:IDisposable
             recovering=false;
             bool need=!settings.Enabled||active>0||waiters>0||t<warmUntil||recover||
                 (state is "ready" or "loading")&&wanted&&t-lastUse<settings.IdleSeconds*1000L;
-            if(!need){wanted=false;reason="idle";return new("unload",reason,false);}
+            if(!need){wanted=false;beforeLoadMiB=null;reason="idle";return new("unload",reason,false);}
             // Only assess the full cold allocation while unloaded. During a
             // load, memory has already begun moving into the CUDA context.
             if(settings.Enabled&&(state is "unloaded" or "faulted"))
@@ -116,13 +125,19 @@ internal sealed class AstroBrainResidency:IDisposable
                 }
             }
             if(recover){recover=false;WarmLocked(t);}
+            if(state is "unloaded" or "faulted")beforeLoadMiB=sample.FreeMiB;
             wanted=true;reason=state=="ready"?"resident":"demand";
             return new("load",reason,settings.Prefetch&&sample.RamMiB is long ram&&ram>modelMiB+4096);
         }
     }
     void CancelEpoch(){if(!epoch.IsCancellationRequested)_=epoch.CancelAsync();}
-    void ResetEpoch(){var old=epoch;epoch=new();_=old.CancelAsync();retired.Add(old);}
-    void ReleaseRetired(){if(active==0){foreach(var source in retired)source.Dispose();retired.Clear();}}
+    void ResetEpoch(){var old=epoch;epoch=new();retired.Add((old,old.CancelAsync()));}
+    void ReleaseRetired(){
+        if(active!=0)return;
+        foreach(var (source,cancellation) in retired)
+            _=cancellation.ContinueWith(_=>source.Dispose(),TaskScheduler.Default);
+        retired.Clear();
+    }
     internal async Task<Lease?> AcquireAsync(bool wake,CancellationToken ct)
     {
         long until=now()+120000;
@@ -155,6 +170,6 @@ internal sealed class AstroBrainResidency:IDisposable
             if(parent!=null)lock(parent.gate){parent.active--;parent.lastUse=parent.now();parent.ReleaseRetired();}
         }
     }
-    public void Dispose(){lock(gate){disposed=true;CancelEpoch();ReleaseRetired();}}
+    public void Dispose(){lock(gate){disposed=true;retired.Add((epoch,epoch.CancelAsync()));ReleaseRetired();}}
 }
 internal sealed record AstroPressureReading(long? FreeMiB,long? RamMiB,bool Fullscreen,bool LearnedRunning,int Learned);

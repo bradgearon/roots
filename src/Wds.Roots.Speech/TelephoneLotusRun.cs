@@ -79,9 +79,11 @@ DONE only if the participant explicitly confirmed the requested outcome or suppl
             using(var connect=CancellationTokenSource.CreateLinkedTokenSource(ct)){connect.CancelAfter(TimeSpan.FromSeconds(15));await tts.ConnectAsync(connect.Token);}
             // The same local Six Stars model adapter as Astral's text lane.
             // No private prompt exchange logs or external model fallback.
-            using var modelHttp=Client();
+            var brain=RootsChatClient.ForLocalNode();
+            string brainEndpoint=Loopback(Setting("ROOTS_TELEPHONE_MODEL_URL",brain.Endpoint.AbsoluteUri));
+            using var modelHttp=brainEndpoint==brain.Endpoint.AbsoluteUri?brain.CreateHttpClient():Client();
             using var model=new OpenAiCompatibleChatModelClient(new LocalChatModelOptions{
-                EndpointUrl=Loopback(Setting("ROOTS_TELEPHONE_MODEL_URL","http://127.0.0.1:8080/v1/chat/completions")),
+                EndpointUrl=brainEndpoint,
                 Model=Setting("ROOTS_TELEPHONE_MODEL","six-stars-gemma4"),Temperature=0.25,
                 MaxTokens=768,TimeoutSeconds=30,LogExchangesToDisk=false},modelHttp);
             pcm=new TelephonePcmPipe();
