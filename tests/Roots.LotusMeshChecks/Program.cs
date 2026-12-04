@@ -82,15 +82,22 @@ try{
     Check(encounterId!=leaderStatus.LocalPin&&leaderStatus.EncounterPort>0,"Use real Encounter identity and listener.");
     Check(leaderStatus.Peers.Any(p=>p.Pin==phoneId&&!p.CanWork),"Existing Encounter appears without a private invitation.");
     var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
-    async Task<JsonObject> Call(ECDsa key,string op,object payload){
+    string pairedCredential=new string('a',64)+":"+new string('b',64);
+    string[] currentKeys=[pairedCredential];
+    leader.AttachCognitivePairing(()=>currentKeys);
+    var receipts=new CognitivePairingAuthority(Path.Combine(leaderDirectory,"paired-cognitive"),()=>currentKeys);
+    async Task<JsonObject> Call(ECDsa key,string op,object payload,bool paired=false){
         using var client=new TcpClient(AddressFamily.InterNetwork);
         await client.ConnectAsync(IPAddress.Loopback,leaderStatus.EncounterPort,deadline.Token);
         using var tls=new SslStream(client.GetStream(),false,(_,certificate,_,_)=>certificate!=null);
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions{
             TargetHost="localhost",EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},deadline.Token);
         using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,true,encounterId,deadline.Token);
-        await channel.SendAsync(new JsonObject{["version"]=1,["op"]="lotus.cognitive."+op+".v1",
-            ["data"]=JsonSerializer.SerializeToNode(payload,json)},deadline.Token);
+        string operation="lotus.cognitive."+op+".v1";
+        var request=new JsonObject{["version"]=1,["op"]=operation,["data"]=JsonSerializer.SerializeToNode(payload,json)};
+        if(paired)request["pairing_proofs"]=new JsonArray(JsonValue.Create(CognitivePairingAuthority.Proof(pairedCredential,
+            encounterId,DesktopRepChannel.Fingerprint(key),channel.ChannelBinding,operation)));
+        await channel.SendAsync(request,deadline.Token);
         return await channel.ReadAsync(deadline.Token);
     }
     T Data<T>(JsonObject reply)=>reply["data"]!.Deserialize<T>(json)!;
@@ -98,6 +105,22 @@ try{
     Check(catalog.Primary==encounterId&&catalog.CanCreate&&catalog.Workers.Any(p=>p.Pin==participantId&&!p.CanWork),
         "Leader offers existing bound Encounter participants.");
     Check(catalog.ExecutionBlock=="lotus_astro_unavailable","No public binding implicitly grants compute.");
+    Check(!receipts.Allows(encounterId,phoneId),"No pairing inferred from ordinary Encounter.");
+    _=await Call(phone,"catalog",new CognitiveCatalog(),paired:true);
+    Check(receipts.Allows(encounterId,phoneId)&&!receipts.Allows(encounterId,participantId),"Authenticated existing key authorizes only the proven device.");
+    Check(!receipts.Allows(leaderStatus.LocalPin,phoneId),"Receipt cannot be replayed under another leader identity.");
+    currentKeys=[new string('c',64)+":"+new string('b',64)];
+    Check(!receipts.Allows(encounterId,phoneId),"Rotated credential invalidates retained receipt.");
+    currentKeys=[pairedCredential];
+    var wrongProof=new JsonArray(JsonValue.Create(CognitivePairingAuthority.Proof(pairedCredential,encounterId,phoneId,new string('d',64),"lotus.cognitive.catalog.v1")));
+    Check(!receipts.Enroll(encounterId,newcomerId,new string('e',64),"lotus.cognitive.catalog.v1",wrongProof),"Proof is bound to both device and TLS session.");
+    receipts.Revoke(phoneId);
+    _=await Call(phone,"catalog",new CognitiveCatalog(),paired:true);
+    Check(!receipts.Allows(encounterId,phoneId),"Persisted revocation prevents automatic re-enrollment.");
+    receipts.AllowReenrollment(phoneId);
+    _=await Call(phone,"catalog",new CognitiveCatalog(),paired:true);
+    Check(receipts.Allows(encounterId,phoneId),"Explicit local reauthorization can restore pairing.");
+
     var createRequest=new CognitiveCreate(Guid.NewGuid(),"Encounter Lotus","Private objective",Participants:[participantId]);
     var encounterCreated=Data<CognitiveSummary>(await Call(phone,"create",createRequest));
     Check(encounterCreated.Info.Owner==phoneId&&encounterCreated.Info.Primary==encounterId&&encounterCreated.Status=="Waiting",
