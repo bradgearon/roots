@@ -12,7 +12,8 @@ import org.json.JSONArray;
 /** Native model state stays on the intelligence workers. */
 final class CognitiveLotusClient {
     private final AxonDeviceService devices;
-    CognitiveLotusClient(Context context){devices=new AxonDeviceService(context);}
+    final CognitiveLotusIndex index;
+    CognitiveLotusClient(Context context){devices=new AxonDeviceService(context);index=new CognitiveLotusIndex(context);}
     static String id(){return UUID.randomUUID().toString();}
     static String primary(String address){
         if(address==null||!address.matches("root://id/[0-9a-f]{64}/lotus/[0-9a-f]{32}"))
@@ -58,6 +59,7 @@ final class CognitiveLotusClient {
         java.util.Set<String> actual=new java.util.HashSet<>();
         for(int i=0;i<members.length();i++)actual.add(members.getString(i));
         if(!actual.containsAll(participants))throw new IOException("Lotus participant receipt mismatch.");
+        index.remember(address,title,response.optString("status","Queued"));
         return response;
     }
     JSONObject join(String address,String requestId,List<String> nodes)throws Exception{
@@ -80,6 +82,7 @@ final class CognitiveLotusClient {
             throw new IOException("Lotus stream identity mismatch.");
         for(int i=0;i<events.length();i++)if(events.getJSONObject(i).getInt("sequence")!=after+i+1)
             throw new IOException("Lotus stream sequence mismatch.");
+        index.remember(address,info.getString("title"),result.getJSONObject("summary").getString("status"));
         return result;
     }
     void instruct(String address,String id,String text)throws Exception{
