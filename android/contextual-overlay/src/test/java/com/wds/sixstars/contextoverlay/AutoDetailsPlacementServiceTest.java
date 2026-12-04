@@ -52,9 +52,10 @@ public final class AutoDetailsPlacementServiceTest {
                 AutoDetailsPlacementService.locateTweet(
                         130, 250, 410, 310, 440, 440, 920, 1f);
         assertNotNull(p);
-        assertEquals(369, p.x);
+        assertEquals(359, p.x);
         assertEquals(254, p.y);
-        assertEquals(38, p.width);
+        assertEquals(48, p.width);
+        assertEquals(48, p.height);
         assertTrue(p.x > 310);
     }
 
@@ -82,7 +83,8 @@ public final class AutoDetailsPlacementServiceTest {
                         true, 22, 205, 104, 283, 440, 920, 1f);
         assertNotNull(name);
         assertEquals(287, name.y);
-        assertEquals(47, name.x);
+        assertEquals(39, name.x);
+        assertEquals(48,name.height);
     }
 
     @Test public void measuredMovementShiftsTheActionByExactlyTheSamePixels() {
