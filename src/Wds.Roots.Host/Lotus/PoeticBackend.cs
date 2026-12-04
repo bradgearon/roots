@@ -87,8 +87,11 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             var stderr=p.StandardError.ReadToEndAsync(limit.Token);
             await p.WaitForExitAsync(limit.Token);
             string version=(await stdout)+"\n"+(await stderr);
-            if(p.ExitCode!=0||!Regex.IsMatch(version,@"(?im)(?:\bversion\s*:\s*11960\b|\bb11960\b)"))
-                throw new InvalidOperationException("Poetic Lotus requires the pinned llama.cpp b11960 build.");
+            if(p.ExitCode!=0||!NativeEngineVersion.IsPinned(version)){
+                // Keep process output local; it can contain machine-specific paths.
+                Console.Error.WriteLine($"Native engine version check failed (exit {p.ExitCode}): {version[..Math.Min(version.Length,2048)]}");
+                throw new InvalidOperationException("Poetic Lotus requires the pinned llama.cpp b11960 build. See the desktop version-check output.");
+            }
         }finally{if(!p.HasExited){try{p.Kill(entireProcessTree:true);}catch(InvalidOperationException){}}}
     }
 }
