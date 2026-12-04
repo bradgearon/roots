@@ -19,6 +19,14 @@ public final class ExpressionRecipeTest {
     @Test(expected=IllegalArgumentException.class) public void rejectOversizedText(){
         ExpressionRecipes.text("a".repeat(2049));
     }
+    @Test public void versionedResourceHeader(){
+        byte[] pack="RXL1\tlocal-en/1\r\nlexeme\tmoon\tmoon\tn\tmoons\t\t\tsky\t0\t800\n"
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals("local-en/1",NativeExpression.packVersion(pack));
+    }
+    @Test(expected=IllegalArgumentException.class) public void builtinResourceVersionReserved(){
+        NativeExpression.packVersion("RXL1\troots-demo-en/1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
     @Test public void learnsOnlyFromExplicitComparison(){
         String updated=ExpressionRecipes.prefer(ExpressionRecipes.POETRY,
             Map.of("imagery",900,"anchors",100),Map.of("imagery",100,"anchors",900),1);

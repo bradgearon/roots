@@ -12,12 +12,13 @@ import org.json.JSONObject;
 final class ExpressionClient {
     static final String OP="lotus.expression.compose.v1";
     private final AxonDeviceService devices;
-    ExpressionClient(Context context){devices=new AxonDeviceService(context);}
+    private final Context app;
+    ExpressionClient(Context context){app=context.getApplicationContext();devices=new AxonDeviceService(app);}
     List<AxonDeviceService.Peer> peers(){return devices.peers();}
     JSONObject compose(String recipe,String input,String version,String target)throws Exception{
         NativeExpression.validate(recipe,input,version);
         JSONObject result;
-        if(target==null)result=new JSONObject(NativeExpression.compose(recipe,input,version));
+        if(target==null)result=new JSONObject(ExpressionResourceStore.compose(app,recipe,input,version));
         else{
             var payload=new JSONObject().put("recipe",recipe).put("frame",input).put("resourceVersion",version);
             result=devices.request(AxonDeviceService.Desire.to(AxonDeviceService.Capability.EXPRESSION,target,OP,

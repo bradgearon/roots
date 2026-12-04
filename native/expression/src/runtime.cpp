@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 
 namespace rx=roots::expression;
 namespace {
@@ -58,14 +59,15 @@ std::string serialize(const rx::RecipeResult& r){
     out+="]}";return out;
 }
 }
-extern "C" int rx_run_v1(const char* recipe,size_t recipe_size,const char* frame,size_t frame_size,
+struct rx_pack {rx::Resources resources;};
+namespace {
+int run(const rx::Resources& resources,const char* recipe,size_t recipe_size,const char* frame,size_t frame_size,
     const char* resource_version,size_t version_size,char** output,size_t* output_size){
     if(!output||!output_size)return 1;
     *output=nullptr;*output_size=0;
     if(!recipe||!frame||!resource_version||recipe_size>32768||frame_size>4096||version_size==0||version_size>512)return 1;
-    const rx::Resources* r=nullptr;
-    try{r=&resources();}catch(...){return 3;}
-    if(r->lex->version!=std::string_view(resource_version,version_size))return 1;
+    const auto* r=&resources;
+    if(!r->lex||r->lex->version!=std::string_view(resource_version,version_size))return 1;
     try{
         auto parsed=rx::parse_recipe({recipe,recipe_size});
         std::string_view input(frame,frame_size);
@@ -81,4 +83,44 @@ extern "C" int rx_run_v1(const char* recipe,size_t recipe_size,const char* frame
      catch(const std::runtime_error&){return 2;}
      catch(...){return 3;}
 }
+}
+extern "C" int rx_run_v1(const char* recipe,size_t recipe_size,const char* frame,size_t frame_size,
+    const char* resource_version,size_t version_size,char** output,size_t* output_size){
+    if(!output||!output_size)return 1;
+    *output=nullptr;*output_size=0;
+    try{return run(resources(),recipe,recipe_size,frame,frame_size,resource_version,version_size,output,output_size);}
+    catch(...){return 3;}
+}
 extern "C" void rx_free_v1(void* output){std::free(output);}
+extern "C" int rx_pack_open_v1(const char* lexicon,size_t lexicon_size,
+    const char* pronunciation,size_t pronunciation_size,rx_pack** pack){
+    if(!pack)return 1;
+    *pack=nullptr;
+    if(!lexicon||!lexicon_size||lexicon_size>16*1024*1024||
+        pronunciation_size>8*1024*1024||(pronunciation_size&&!pronunciation))return 1;
+    try{
+        std::istringstream lex_stream{std::string(lexicon,lexicon_size)};
+        auto value=std::make_unique<rx_pack>();
+        value->resources.lex=rx::read_lexicon(lex_stream);
+        if(value->resources.lex->version=="roots-demo-en/1"||value->resources.lex->size()==0)
+            return 1; // reserve the builtin resource version
+        if(pronunciation_size){
+            std::istringstream dict{std::string(pronunciation,pronunciation_size)};
+            auto p=rx::read_cmudict(dict);
+            if(p.initial.empty())return 1;
+            value->resources.pronunciation=std::make_shared<rx::Pronunciations>(std::move(p));
+        }
+        *pack=value.release();return 0;
+    }catch(const std::invalid_argument&){return 1;}
+     catch(...){return 3;}
+}
+extern "C" int rx_pack_run_v1(const rx_pack* pack,const char* recipe,size_t recipe_size,
+    const char* frame,size_t frame_size,const char* resource_version,size_t version_size,
+    char** output,size_t* output_size){
+    if(!output||!output_size)return 1;
+    *output=nullptr;*output_size=0;
+    if(!pack)return 1;
+    try{return run(pack->resources,recipe,recipe_size,frame,frame_size,resource_version,version_size,output,output_size);}
+    catch(...){return 3;}
+}
+extern "C" void rx_pack_close_v1(rx_pack* pack){delete pack;}

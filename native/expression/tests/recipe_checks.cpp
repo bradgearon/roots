@@ -68,5 +68,17 @@ int main(){
     std::string text_input="RXT1\nA B A B";
     check(rx_run_v1(text_recipe.data(),text_recipe.size(),text_input.data(),text_input.size(),v.data(),v.size(),&out,&size)==0,"text ABI");
     rx_free_v1(out);
+    std::string pack_data="RXL1\tlocal-pack/1\nlexeme\tmoon\tmoon\tn\tmoons\t\t\tsky\t0\t800\n";
+    std::string phones_data="MOON M UW1 N\nSOON S UW1 N\n";
+    rx_pack* local_pack=nullptr;
+    check(rx_pack_open_v1(pack_data.data(),pack_data.size(),phones_data.data(),phones_data.size(),&local_pack)==0&&local_pack,"open local resources");
+    std::string rhyme_recipe="RXR1\nassess\trhyme:moon=1\n",line_input="RXT1\nsoon",local_version="local-pack/1";
+    out=nullptr;size=0;
+    check(rx_pack_run_v1(local_pack,rhyme_recipe.data(),rhyme_recipe.size(),line_input.data(),line_input.size(),
+        local_version.data(),local_version.size(),&out,&size)==0,"local resource execution");
+    check(std::string(out,size).find("\"rhyme:moon\":1000")!=std::string::npos,"local CMUdict score");
+    rx_free_v1(out);rx_pack_close_v1(local_pack);
+    local_pack=nullptr;
+    check(rx_pack_open_v1("bad",3,nullptr,0,&local_pack)==1&&!local_pack,"invalid local resources");
     std::cout<<"recipe checks passed\n";
 }

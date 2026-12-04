@@ -5,6 +5,8 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.text.InputType;
@@ -37,6 +39,8 @@ public final class ExpressionActivity extends Activity {
     private LinearLayout framePanel,results;
     private TextView modeButton,targetButton,runButton,status;
     private boolean assessOnly,busy;
+    private static final int IMPORT_PACK=701;
+    private String localVersion=NativeExpression.DEMO_VERSION;
     private String target;
     private String targetLabel="This device";
     private String resultRecipe;
@@ -57,6 +61,9 @@ public final class ExpressionActivity extends Activity {
         targetButton=RootsUi.action(this,"Execute: This device",this::chooseTarget);setup.addView(targetButton);
         setup.addView(RootsUi.text(this,"Remote execution shares the selected input and recipe with that Axon only.",12,RootsUi.MUTED,false));
         version=input(setup,"Resource version",NativeExpression.DEMO_VERSION,false,1);
+        version.setEnabled(false);
+        setup.addView(RootsUi.action(this,"Import local linguistic resources",this::choosePack));
+        setup.addView(RootsUi.action(this,"Reset local resources",this::resetPack));
         framePanel=RootsUi.column(this);setup.addView(framePanel);
         agent=input(framePanel,"Agent concept ID","cloud",false,1);
         action=input(framePanel,"Action concept ID","hide",false,1);
@@ -78,6 +85,7 @@ public final class ExpressionActivity extends Activity {
         body.addView(status);
         results=RootsUi.column(this);body.addView(results);
         RootsUi.styleInputs(this,shell);setContentView(shell);
+        refreshPack();
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private EditText input(LinearLayout box,String hint,String initial,boolean multiline,int lines){
@@ -118,19 +126,74 @@ public final class ExpressionActivity extends Activity {
         String saved=preferences.getString(storageKey(),null);
         if(saved==null){tell("No saved recipe for this mode.");return;}recipe.setText(saved);
     }
+    private void refreshPack(){
+        busy=true;
+        worker.execute(()->{
+            try{
+                String value=ExpressionResourceStore.version(getApplicationContext());
+                runOnUiThread(()->{if(active()){localVersion=value;version.setText(value);busy=false;status.setText("Local resource: "+value);}});
+            }catch(Exception e){runOnUiThread(()->{if(active()){busy=false;status.setText("Local resource could not be loaded. Import or reset it.");}});}
+        });
+    }
+    private void choosePack(){
+        if(busy)return;
+        new AlertDialog.Builder(this).setTitle("Import local linguistic resources")
+            .setMessage("Select an RXL1 lexicon TSV (up to 16 MiB) and optionally a CMUdict pronunciation file (up to 8 MiB). Both files must share the version in the lexicon header. Files stay on this device.")
+            .setPositiveButton("Choose files",(d,w)->{
+                try{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                    startActivityForResult(i,IMPORT_PACK);
+                }catch(Exception e){tell("No file picker available.");}
+            }).setNegativeButton("Cancel",null).show();
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request!=IMPORT_PACK||result!=RESULT_OK||data==null||busy)return;
+        List<Uri> uris=new ArrayList<>();
+        if(data.getClipData()!=null){
+            var clip=data.getClipData();
+            if(clip.getItemCount()>2){tell("Select at most two resource files.");return;}
+            for(int i=0;i<clip.getItemCount();i++)if(clip.getItemAt(i).getUri()!=null)uris.add(clip.getItemAt(i).getUri());
+        }else if(data.getData()!=null)uris.add(data.getData());
+        if(uris.isEmpty()){tell("No resource selected.");return;}
+        busy=true;status.setText("Validating and importing local resources…");
+        worker.execute(()->{
+            try{
+                String value=ExpressionResourceStore.install(getApplicationContext(),uris);
+                runOnUiThread(()->{if(active()){busy=false;localVersion=value;selectLocal();status.setText("Imported "+value);}});
+            }catch(Exception e){runOnUiThread(()->{if(active()){busy=false;status.setText(e.getMessage()==null?"Resource import failed.":e.getMessage());}});}
+        });
+    }
+    private void selectLocal(){
+        target=null;targetLabel="This device";targetButton.setText("Execute: This device");version.setText(localVersion);version.setEnabled(false);
+    }
+    private void resetPack(){
+        if(busy)return;
+        new AlertDialog.Builder(this).setTitle("Reset local resources").setMessage("Remove the imported resource pack and restore the built-in demonstration vocabulary?")
+            .setPositiveButton("Reset",(d,w)->{
+                busy=true;worker.execute(()->{
+                    try{ExpressionResourceStore.reset(getApplicationContext());runOnUiThread(()->{
+                        if(active()){busy=false;localVersion=NativeExpression.DEMO_VERSION;selectLocal();status.setText("Built-in resource restored.");}
+                    });}
+                    catch(Exception e){runOnUiThread(()->{if(active()){busy=false;status.setText("Could not reset local resources.");}});}
+                });
+            }).setNegativeButton("Cancel",null).show();
+    }
     private void chooseTarget(){
         if(busy)return;
         busy=true;status.setText("Looking up bound Axons…");
         worker.execute(()->{
-            List<AxonDeviceService.Peer> peers=client.peers();
+            List<AxonDeviceService.Peer> peers;
+            try{peers=client.peers();}
+            catch(Exception e){runOnUiThread(()->{if(active()){busy=false;status.setText("Bound Axons could not be listed.");}});return;}
             runOnUiThread(()->{
                 if(!active())return;busy=false;status.setText("Choose a worker.");
                 String[] labels=new String[peers.size()+1];labels[0]="This device (no network)";
                 for(int i=0;i<peers.size();i++)labels[i+1]=peers.get(i).label();
                 new AlertDialog.Builder(this).setTitle("Expression worker").setItems(labels,(d,i)->{
-                    target=i==0?null:peers.get(i-1).pin();targetLabel=i==0?"This device":labels[i];
-                    targetButton.setText("Execute: "+targetLabel);
-                    status.setText(i==0?"Local execution selected.":"Explicit remote execution selected.");
+                    if(i==0)selectLocal();
+                    else{target=peers.get(i-1).pin();targetLabel=labels[i];targetButton.setText("Execute: "+targetLabel);version.setEnabled(true);}
+                    status.setText(i==0?"Local execution selected.":"Explicit remote execution selected. Enter the desktop resource version.");
                 }).setNegativeButton("Cancel",null).show();
             });
         });
