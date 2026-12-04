@@ -75,9 +75,19 @@ internal sealed partial class DesktopMeshService
         }
     }
     long? CognitiveCreatorGrant(string actor)=>CognitiveAccess(actor).Permit;
-    // A private binding authorizes bounded journal creation; it does not
-    // authorize GPU execution. Keep the queued objective while the leader
-    // awaits the separate compute grant or a locally configured model.
+    // A knowledge-only binding does not authorize compute. Existing owner
+    // pairing authority is sufficient; the host resolves its native provider.
+    CognitiveNativeProvider.Selection? nativeSelection;
+    DateTimeOffset nativeSelectionUntil;
+    CognitiveNativeProvider.Selection ResolveCognitiveProvider()
+    {
+        if(poeticProvider!=null)return new(poeticProvider.Settings,null);
+        if(nativeSelection==null||nativeSelectionUntil<=DateTimeOffset.UtcNow){
+            nativeSelection=CognitiveNativeProvider.Resolve();
+            nativeSelectionUntil=DateTimeOffset.UtcNow.AddSeconds(10);
+        }
+        return nativeSelection;
+    }
     string? CognitiveExecutionBlock(string owner,string? worker=null)
     {
         lock(_gate)
@@ -86,13 +96,14 @@ internal sealed partial class DesktopMeshService
                 var admission=CognitiveAccess(owner);
                 if(!admission.Allowed)return admission.Reason=="binding_required"?"lotus_private_binding_required":"lotus_"+admission.Reason;
             }
-            if(poeticProvider==null&&!File.Exists(PoeticProvider.SettingsPath))return "lotus_model_not_configured";
+            var selection=ResolveCognitiveProvider();
+            if(selection.Settings==null)return selection.Block??"lotus_experimental_provider_invalid";
             if(worker!=null&&!PrivateAllowed(worker))return "lotus_worker_unbound";
             if(poeticPreparing||poeticActive!=null)return "lotus_leader_busy";
             if(owner!=_identity.Pin&&compute!=null){
                 try{
                     var p=poeticProvider;
-                    var settings=p?.Settings??PoeticProvider.Read();
+                    var settings=p?.Settings??selection.Settings;
                     var capacity=compute.NativeCapacity(settings.GpuLayers!=0,p?.ModelBytes??new FileInfo(settings.ModelPath).Length,
                         paired:CognitiveCreatorGrant(owner)==AstroCapabilityAccess.PairedCognitivePermit);
                     if(capacity.Available==0)return "lotus_astro_"+(capacity.Reason==""?"resource_limit":capacity.Reason);
@@ -123,8 +134,8 @@ internal sealed partial class DesktopMeshService
         {
             bool canCreate=PrivateAllowed(actor);
             var page=CognitiveStore.Catalog(actor,request.After,DescribeCognitive,_identity.Pin);
-            return new(_identity.Pin,canCreate,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
-                canCreate?poeticProvider?.ModelName:null,
+            return new(_identity.Pin,canCreate,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
+                canCreate?(poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath)):null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
                 page.Items,page.Next,CognitiveExecutionBlock(actor));
         }
@@ -247,8 +258,8 @@ internal sealed partial class DesktopMeshService
                 if(op==CognitiveCatalogOp){
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
-                    result=new CognitiveCatalogPage(leader,true,File.Exists(PoeticProvider.SettingsPath),poeticProvider!=null,
-                        poeticProvider?.ModelName,encounter?EncounterPeers(member):_peers.Where(p=>p.Pin!=member)
+                    result=new CognitiveCatalogPage(leader,true,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
+                        poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath),encounter?EncounterPeers(member):_peers.Where(p=>p.Pin!=member)
                             .Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),page.Items,page.Next,CognitiveExecutionBlock(member));
                 }else if(op==CognitiveCreateOp){
                     var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
@@ -425,8 +436,10 @@ internal sealed partial class DesktopMeshService
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
         if(poeticProvider==null)
         {
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the configured primary model.");
-            await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token);
+            PoeticProvider settings;
+            lock(_gate)settings=ResolveCognitiveProvider().Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
+            await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
             ??throw new InvalidOperationException("Prepare a compatible local model; the native slot or private route may be unavailable.");
@@ -450,7 +463,8 @@ internal sealed partial class DesktopMeshService
             RequireTurn();watch=WatchCognitiveAsync(lease,RequireCreator);
             var ct=lease.Token;
             Stage("Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
-            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct);
+            bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
+            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged);
             int skip=0;int[] tokens;
             int exchanges=turn.History.Count(e=>e.Kind=="Output");
             while(true)
@@ -464,6 +478,16 @@ internal sealed partial class DesktopMeshService
             {
                 var prefill=await engine.CompleteAsync(tokens,0,ct);
                 Stage("Native KV prefilled.",prefill.Metrics);
+                if(localPaged){
+                    // One-device experiment: export and restore the actual
+                    // native page representation. Pages remain private and
+                    // local; no synthetic network transfer is reported.
+                    var checkpoint=await engine.SaveAsync(lease.Run,2,tokens,PoeticCache.EmptyDigest,ct);
+                    var inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
+                    RequireTurn();
+                    tokens=await engine.RestoreAsync(checkpoint,ct);
+                    Stage($"Experimental local KV restored: {inventory.Pages.Length} pages, {inventory.Bytes:N0} bytes. Remote page transport is not needed for this turn.");
+                }
                 var result=await engine.CompleteAsync(tokens,PoeticBackend.WriteTokens,ct);
                 RequireTurn();
                 CognitiveStore.Record(turn,"Output",_identity.Pin,result.Text,result.Metrics);
