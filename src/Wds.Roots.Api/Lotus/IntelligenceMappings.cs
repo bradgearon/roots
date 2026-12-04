@@ -40,6 +40,7 @@ public sealed record IntelligenceMappings(int Version,Dictionary<string,Intellig
         [IntelligenceNeeds.NativeState]="native",
         [IntelligenceNeeds.ContextRank]="native",
         [IntelligenceNeeds.Chat]="six-stars",
+        [IntelligenceNeeds.Vision]="six-stars",
         [IntelligenceNeeds.Transcription]="six-stars-whisper",
         [IntelligenceNeeds.Speech]="six-stars-tts",
         [IntelligenceNeeds.VoiceClone]="six-stars-tts"

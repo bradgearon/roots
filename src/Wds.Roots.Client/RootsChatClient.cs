@@ -32,6 +32,9 @@ public sealed class RootsChatClient
         UseProxy=false,AllowAutoRedirect=false,UseCookies=false
     };
     public HttpClient CreateHttpClient()=>CreateHttpClient(NewTransport());
+    public Uri VisionEndpoint=>new(Endpoint,"vision");
+    public HttpClient CreateVisionHttpClient()=>CreateScopedHttpClient(NewTransport(),
+        request=>request.Method==HttpMethod.Post&&request.RequestUri?.AbsoluteUri==VisionEndpoint.AbsoluteUri&&request.Content!=null);
     internal HttpClient CreateHttpClient(HttpMessageHandler transport)=>CreateScopedHttpClient(transport,
         request=>request.Method==HttpMethod.Post&&request.RequestUri?.AbsoluteUri==Endpoint.AbsoluteUri&&request.Content!=null);
 

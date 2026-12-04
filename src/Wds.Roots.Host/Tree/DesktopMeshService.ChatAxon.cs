@@ -21,7 +21,7 @@ internal sealed partial class DesktopMeshService
     };
     static IResult ChatError(int status,string code)=>Results.Json(new{error=code},statusCode:status);
 
-    internal static JsonObject ValidateChatPayload(JsonNode? node)
+    internal static JsonObject ValidateChatPayload(JsonNode? node,bool vision=false)
     {
         if(node is not JsonObject payload||payload.Any(p=>!ChatFields.Contains(p.Key))||
             payload["messages"] is not JsonArray messages||messages.Count is <1 or >1024)
@@ -30,10 +30,28 @@ internal sealed partial class DesktopMeshService
         {
             if(item is not JsonObject message||message.Count!=2||
                 message["role"] is not JsonValue role||!role.TryGetValue<string>(out var name)||
-                name is not ("system" or "user" or "assistant")||
-                message["content"] is not JsonValue content||!content.TryGetValue<string>(out var text)||
-                text==null||text.Contains('\0'))
+                name is not ("system" or "user" or "assistant"))
                 throw new ArgumentException("Invalid Axon chat message.");
+            if(message["content"] is JsonValue content&&content.TryGetValue<string>(out var text)&&
+                text!=null&&!text.Contains('\0'))continue;
+            if(!vision||message["content"] is not JsonArray parts||parts.Count is <1 or >4)
+                throw new ArgumentException("Invalid Axon chat content.");
+            foreach(var part in parts){
+                if(part is not JsonObject obj||obj.Count!=2)throw new ArgumentException("Invalid vision content.");
+                string? type=obj["type"]?.GetValue<string>();
+                if(type=="text"&&obj["text"] is JsonValue tv&&tv.TryGetValue<string>(out var prompt)&&prompt!=null&&!prompt.Contains('\0'))continue;
+                if(type!="image_url")throw new ArgumentException("Invalid vision content type.");
+                string? url=obj["image_url"] switch{
+                    JsonValue v when v.TryGetValue<string>(out var direct)=>direct,
+                    JsonObject img when img.All(p=>p.Key is "url" or "detail")=>img["url"]?.GetValue<string>(),
+                    _=>null
+                };
+                // No file://, remote URL, or network-supplied endpoint.
+                if(url==null||!(url.StartsWith("data:image/png;base64,",StringComparison.Ordinal)||
+                    url.StartsWith("data:image/jpeg;base64,",StringComparison.Ordinal)||
+                    url.StartsWith("data:image/webp;base64,",StringComparison.Ordinal)))
+                    throw new ArgumentException("Only inline image data is accepted.");
+            }
         }
         if(payload.TryGetPropertyValue("stream",out var stream)&&
             (stream is not JsonValue value||!value.TryGetValue<bool>(out _)))
@@ -43,21 +61,29 @@ internal sealed partial class DesktopMeshService
         return payload;
     }
 
-    internal async Task<IResult> ResolveChatAxonAsync(HttpContext context)
+    internal async Task<IResult> ResolveChatAxonAsync(HttpContext context,bool vision=false)
     {
         var ct=context.RequestAborted;
-        if(context.Request.ContentLength>ChatBodyLimit)return ChatError(413,"axon_chat_body_too_large");
+        int limit=vision?16*1024*1024:ChatBodyLimit;
+        if(context.Request.ContentLength>limit)return ChatError(413,"axon_chat_body_too_large");
         var size=context.Features.Get<IHttpMaxRequestBodySizeFeature>();
-        if(size is {IsReadOnly:false})size.MaxRequestBodySize=ChatBodyLimit;
+        if(size is {IsReadOnly:false})size.MaxRequestBodySize=limit;
         JsonObject payload;
-        try{payload=ValidateChatPayload(await JsonNode.ParseAsync(context.Request.Body,cancellationToken:ct));}
+        try{payload=ValidateChatPayload(await JsonNode.ParseAsync(context.Request.Body,cancellationToken:ct),vision);}
         catch(BadHttpRequestException e) when(e.StatusCode==413){return ChatError(413,"axon_chat_body_too_large");}
         catch(JsonException){return ChatError(400,"invalid_axon_chat");}
-        catch(ArgumentException){return ChatError(400,"invalid_axon_chat");}
+        catch(Exception e) when(e is ArgumentException or InvalidOperationException){return ChatError(400,"invalid_axon_chat");}
+
+        // Background vision must not wake an idle model. Explicit chat can
+        // request residency, but cannot override game or VRAM pressure.
+        AstroBrainResidency.Lease? brainLease;
+        try{brainLease=await BrainResidency.AcquireAsync(!vision,ct);}
+        catch(AstroResidencyBlocked e){return ChatError(503,e.Message);}
+        using var residencyLease=brainLease;
 
         // Local resolution is still an Axon desire. No prompt is retained in a
         // durable cognitive journal and there is no implicit remote disclosure.
-        var desire=AxonDesire.To(AxonCapability.Intelligence,IntelligenceNeeds.Chat,_identity.Pin,DateTimeOffset.UtcNow.AddHours(24));
+        var desire=AxonDesire.To(AxonCapability.Intelligence,vision?IntelligenceNeeds.Vision:IntelligenceNeeds.Chat,_identity.Pin,DateTimeOffset.UtcNow.AddHours(24));
         desire.Validate(DateTimeOffset.UtcNow);
         AstroComputeRuntime? runtime;
         IDisposable? reservation;
@@ -77,7 +103,7 @@ internal sealed partial class DesktopMeshService
             residentCognitiveRunning=true;
         }
 
-        using var stop=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
+        using var stop=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token,brainLease?.Token??CancellationToken.None);
         bool Authorized()=>ReferenceEquals(runtime,Volatile.Read(ref compute))&&
             (runtime==null||runtime.MayContinueResident(true));
         async Task Watch()
