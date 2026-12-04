@@ -17,7 +17,8 @@ internal sealed class DesktopRepChannel : IDisposable
     static readonly byte[] Label=Encoding.ASCII.GetBytes("Roots REP/2 TLS identity");
     readonly SslStream _stream;
     public string PeerId {get;}
-    DesktopRepChannel(SslStream stream,string peer){_stream=stream;PeerId=peer;}
+    public string ChannelBinding {get;}
+    DesktopRepChannel(SslStream stream,string peer,byte[] transcript){_stream=stream;PeerId=peer;ChannelBinding=Convert.ToHexString(transcript).ToLowerInvariant();}
     static void Blob(Stream stream,byte[] value)
     {
         Span<byte> header=stackalloc byte[4];BinaryPrimitives.WriteInt32BigEndian(header,value.Length);
@@ -96,7 +97,7 @@ internal sealed class DesktopRepChannel : IDisposable
             if(!verify.VerifyData(Proof(transcript,true),other,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence))
                 throw new CryptographicException("Invalid TLS Axon client proof.");
         }
-        return new DesktopRepChannel(stream,id);
+        return new DesktopRepChannel(stream,id,transcript);
     }
     public Task SendAsync(JsonObject value,CancellationToken ct)=>
         SendPublicBytesAsync(JsonSerializer.SerializeToUtf8Bytes(value,DesktopPublicItem.WireOptions),ControlMax,ct);
