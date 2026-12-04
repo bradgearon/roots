@@ -177,8 +177,10 @@ internal sealed partial class DesktopMeshService
 
     // Selected remote design stages run through the existing authenticated
     // cognitive control path. No remote filesystem or write permission.
-    async Task ExecuteDevelopmentRemoteAsync(DevelopmentRequest request,DevelopmentOperationGrant grant,
-        DevelopmentWorkspace workspace,DevelopmentRunner runner,CancellationToken ct)
+    sealed record DevelopmentRemoteWork(DevelopmentOperationGrant Grant,DevelopmentRemoteOperation Remote,string Objective);
+    sealed record DevelopmentRemoteOutcome(DevelopmentRemoteOperation Remote,string Status,string? Summary=null);
+    DevelopmentRemoteWork PrepareDevelopmentRemote(DevelopmentRequest request,DevelopmentOperationGrant grant,
+        DevelopmentWorkspace workspace,DevelopmentRunner runner)
     {
         if(!PrivateAllowed(grant.Peer)||grant.Peer==_identity.Pin)
             throw new IOException("Design worker binding withdrawn.");
@@ -209,34 +211,74 @@ internal sealed partial class DesktopMeshService
             runner.SaveRemoteOperation(remote);
         }else if(remote.Peer!=grant.Peer||remote.PromptDigest!=digest||!remote.Evidence.SequenceEqual(evidence))
             throw new IOException("Previously delegated evidence changed.");
+        return new(grant,remote,objective);
+    }
+
+    async Task<DevelopmentRemoteOutcome> CollectDevelopmentRemoteAsync(DevelopmentRemoteWork work,CancellationToken ct)
+    {
+        var (grant,remote,objective)=work;
+        if(remote.Status=="Returned"&&!string.IsNullOrWhiteSpace(remote.Summary))return new(remote,"Returned",remote.Summary);
+        if(remote.Status is "Failed" or "Interrupted")return new(remote,remote.Status);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         var token=deadline.Token;
-        var created=await CreateCognitiveOnAsync(grant.Peer,new CognitiveCreate(remote.Job,"Development design: "+grant.Operation,objective),token);
-        if(created.Info.Address!=remote.Address||created.Info.Worker!=null)throw new InvalidDataException("Remote design identity.");
-        int after=0;
-        while(after<256){
-            token.ThrowIfCancellationRequested();
-            if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
-            var view=await OpenCognitiveAsync(new CognitiveOpen(remote.Address,after),token);
-            foreach(var e in view.Events){
-                after=e.Sequence;
-                if(e.RequestId!=remote.Job)continue;
-                if(e.Kind=="Output"){
-                    if(e.Actor!=grant.Peer||string.IsNullOrWhiteSpace(e.Text)||e.Text.Length>1600||
-                        e.Text.Contains("<think>",StringComparison.OrdinalIgnoreCase)||e.Text.Contains("</think>",StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("Remote design result bounds or identity.");
-                    if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
-                    runner.CompleteRemoteOperation(remote,e.Text);return;
+        try{
+            var created=await CreateCognitiveOnAsync(grant.Peer,new CognitiveCreate(remote.Job,"Development design: "+grant.Operation,objective),token);
+            if(created.Info.Address!=remote.Address||created.Info.Worker!=null)throw new InvalidDataException("Remote design identity.");
+            int after=0;
+            while(after<256){
+                token.ThrowIfCancellationRequested();
+                if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
+                var view=await OpenCognitiveAsync(new CognitiveOpen(remote.Address,after),token);
+                foreach(var e in view.Events){
+                    after=e.Sequence;
+                    if(e.RequestId!=remote.Job)continue;
+                    if(e.Kind=="Output"){
+                        if(e.Actor!=grant.Peer||string.IsNullOrWhiteSpace(e.Text)||e.Text.Length>1600||
+                            e.Text.Contains("<think>",StringComparison.OrdinalIgnoreCase)||e.Text.Contains("</think>",StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Remote design result bounds or identity.");
+                        if(!PrivateAllowed(grant.Peer))throw new IOException("Design worker binding withdrawn.");
+                        return new(remote,"Returned",e.Text);
+                    }
+                    if(e.Kind is "Failed" or "Interrupted")return new(remote,e.Kind);
                 }
-                if(e.Kind is "Failed" or "Interrupted"){
-                    runner.SaveRemoteOperation(remote with{Status=e.Kind});
-                    throw new IOException("Remote design did not complete. Inspect its retained Lotus.");
-                }
+                if(view.Events.Length==0)await Task.Delay(750,token);
             }
-            if(view.Events.Length==0)await Task.Delay(750,token);
+            return new(remote,"Pending");
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested){return new(remote,"Pending");}
+        catch(Exception e) when(!ct.IsCancellationRequested&&e is IOException or InvalidDataException or
+            System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException or JsonException or TimeoutException or InvalidOperationException or ArgumentException)
+        {return new(remote,"Pending");}
+    }
+
+    // All dispatch identities are committed before any network call. The
+    // journal is single-writer: tasks only return results, never mutate it.
+    // Operations assigned to the same worker are kept in canonical order.
+    async Task ExecuteDevelopmentRemoteBatchAsync(DevelopmentRequest request,DevelopmentOperationGrant[] grants,
+        DevelopmentWorkspace workspace,DevelopmentRunner runner,CancellationToken ct)
+    {
+        var work=grants.Select(g=>PrepareDevelopmentRemote(request,g,workspace,runner)).ToArray();
+        async Task<DevelopmentRemoteOutcome[]> CollectPeerAsync(IEnumerable<DevelopmentRemoteWork> peerWork){
+            var outcomes=new List<DevelopmentRemoteOutcome>();
+            foreach(var item in peerWork){ct.ThrowIfCancellationRequested();outcomes.Add(await CollectDevelopmentRemoteAsync(item,ct));}
+            return outcomes.ToArray();
         }
-        throw new IOException("Remote design event cursor exhausted.");
+        var results=(await Task.WhenAll(work.GroupBy(w=>w.Grant.Peer,StringComparer.Ordinal).Select(CollectPeerAsync)))
+            .SelectMany(x=>x).ToDictionary(x=>x.Remote.Operation,StringComparer.Ordinal);
+        ct.ThrowIfCancellationRequested();
+        foreach(var item in work){
+            var outcome=results[item.Grant.Operation];
+            if(!PrivateAllowed(item.Grant.Peer))outcome=new(outcome.Remote,"Pending");
+            runner.SaveRemoteOperation(outcome.Remote with{Status=outcome.Status,Summary=outcome.Summary});
+        }
+        // Even when results arrive out of order, merge only the canonical
+        // completed prefix. Later returned designs are retained on resume.
+        foreach(var item in work){
+            var outcome=runner.RemoteOperation(item.Grant.Operation)!;
+            if(outcome.Status!="Returned"||outcome.Summary==null)
+                throw new IOException("Remote design pending or failed; retained job can be inspected or resumed.");
+            runner.CompleteRemoteOperation(outcome,outcome.Summary);
+        }
     }
 
     (DevelopmentSavedRequest Saved,DevelopmentResult Result,DevelopmentWorkspace Workspace,string ReceiptPath) OpenDevelopmentForApply(Guid run,CancellationToken ct)
@@ -391,8 +433,11 @@ internal sealed partial class DesktopMeshService
                 lease.Token.ThrowIfCancellationRequested();
                 string operation=pending[first];
                 if(grants.TryGetValue(operation,out var grant)){
-                    await ExecuteDevelopmentRemoteAsync(request,grant,workspace,runner,lease.Token);
-                    first++;continue;
+                    int remoteEnd=first+1;
+                    if(request.ParallelDesigns)while(remoteEnd<pending.Length&&grants.ContainsKey(pending[remoteEnd]))remoteEnd++;
+                    await ExecuteDevelopmentRemoteBatchAsync(request,pending[first..remoteEnd].Select(x=>grants[x]).ToArray(),
+                        workspace,runner,lease.Token);
+                    first=remoteEnd;continue;
                 }
                 int end=first+1;
                 while(end<pending.Length&&!grants.ContainsKey(pending[end]))end++;
