@@ -86,8 +86,10 @@ internal sealed partial class DesktopMeshService
     {
         var job=ReadJob(run);
         if(actor!=_identity.Pin&&job.Actor!=actor)throw new ArgumentException("Run unavailable.");
-        var grant=RequireDevelopmentGrant(job.Grant,actor);
-        if(job.GrantDigest!=GrantDigest(grant))throw new IOException("Workspace grant changed.");
+        if(actor!=_identity.Pin){
+            var grant=RequireDevelopmentGrant(job.Grant,actor);
+            if(job.GrantDigest!=GrantDigest(grant))throw new IOException("Workspace grant changed.");
+        }
         return job;
     }
     DevelopmentJobView JobView(DevelopmentJob job)
@@ -107,7 +109,8 @@ internal sealed partial class DesktopMeshService
             // absolute paths, source text, diagnostics, or model output.
             detail=result.Events.LastOrDefault()?.Kind??"";
         }
-        if(status is "Queued" or "Running"&&developmentJobRun!=job.Run)status="Interrupted";
+        if(developmentJobRun==job.Run&&status is not ("Completed" or "Failed"))status="Running";
+        else if(status is "Queued" or "Running")status="Interrupted";
         return new(job.Run,job.Grant,status,operations,completed,changes,stage,detail);
     }
     internal DevelopmentGrantCatalog DevelopmentCatalog(string? actor=null)
@@ -123,7 +126,7 @@ internal sealed partial class DesktopMeshService
                     if(jobs.Count>=256)throw new IOException("Development job catalog limit.");
                     if(!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file),"N",out Guid run))continue;
                     var job=ReadJob(run);
-                    if((actor==_identity.Pin||job.Actor==actor)&&ids.Contains(job.Grant))jobs.Add(job);
+                    if(actor==_identity.Pin||job.Actor==actor&&ids.Contains(job.Grant))jobs.Add(job);
                 }
             }
             return new(grants.Select(g=>new DevelopmentGrantView(g.Id,g.Label,g.Implement,g.ValidationProfile!=null)).ToArray(),
@@ -164,6 +167,7 @@ internal sealed partial class DesktopMeshService
             if(view.Status is not ("Interrupted" or "Failed"))throw new ArgumentException("Run is not resumable.");
             RequireJobCapacity();
             var grant=RequireDevelopmentGrant(job.Grant,actor);
+            if(job.GrantDigest!=GrantDigest(grant))throw new IOException("Workspace grant changed.");
             string directory=DevelopmentDirectory(run);
             bool resume=Directory.Exists(directory);
             if(resume&&!File.Exists(Path.Combine(directory,"result.json")))
@@ -206,7 +210,7 @@ internal sealed partial class DesktopMeshService
             var monitor=Monitor();
             string status="Failed",detail="Run failed before execution.";
             try{
-                var result=await RunDevelopmentCoreAsync(request,resume,stop.Token);
+                var result=await RunDevelopmentCoreAsync(request,resume,stop.Token,managedJob:true);
                 status=result.Status;detail=result.Events.LastOrDefault()?.Kind??"";
             }catch(OperationCanceledException){status="Interrupted";detail="Cancelled or grant withdrawn.";}
             catch(Exception e) when(e is not OutOfMemoryException){detail=e.GetType().Name;}
