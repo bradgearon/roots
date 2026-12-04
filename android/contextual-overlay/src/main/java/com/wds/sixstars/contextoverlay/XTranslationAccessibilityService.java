@@ -44,6 +44,10 @@ public final class XTranslationAccessibilityService extends AccessibilityService
     private long lastTimelineScrollAt=-1L;
     private final XSceneGeometryClock geometryClock=new XSceneGeometryClock();
     private int sceneWindowId=-1;
+    private int verifiedPresentationWindow=-1;
+    private long presentationRetrySince=-1;
+    private boolean lastExpressionEnabled,lastAutoEnabled,lastEmotionEnabled;
+    private String lastPresentationTarget="";
     private static final long CACHE_REFRESH_INTERVAL_MS=350L;
     private long lastGeometryCacheRefresh=-1;
     private boolean geometryCacheDirty=true;
@@ -105,19 +109,32 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         return power!=null&&power.isInteractive()&&keyguard!=null&&!keyguard.isKeyguardLocked();
     }
     private boolean sceneRecoveryEnabled(){
-        return !destroyed&&preferences!=null&&preferences.enabled()&&(preferences.autoPreview()||preferences.tweetOriginalsEnabled());
+        return !destroyed&&preferences!=null&&preferences.enabled()&&preferences.autoPreview();
     }
-    private boolean recoveryEnabled(){return captureEnabled()||sceneRecoveryEnabled();}
-    private long recoveryInterval(){return sceneRecoveryEnabled()?SCENE_RECOVERY_MS:CAPTURE_RECOVERY_MS;}
+    private boolean expressionRecoveryEnabled(){
+        return !destroyed&&preferences!=null&&preferences.enabled()&&preferences.tweetOriginalsEnabled();
+    }
+    private boolean presentationRecoveryEnabled(){return sceneRecoveryEnabled()||expressionRecoveryEnabled();}
+    private boolean recoveryEnabled(){return captureEnabled()||presentationRecoveryEnabled();}
+    private long recoveryInterval(){return presentationRecoveryEnabled()?SCENE_RECOVERY_MS:CAPTURE_RECOVERY_MS;}
+    private boolean presentationSettingsChanged(){
+        return lastExpressionEnabled!=preferences.tweetOriginalsEnabled()||lastAutoEnabled!=preferences.autoPreview()||
+            lastEmotionEnabled!=preferences.remoteEmotionEnabled()||!lastPresentationTarget.equals(preferences.targetLanguage());
+    }
+    private boolean samePresentationWindow(){
+        AccessibilityWindowInfo current=foregroundApplicationWindow();
+        return current!=null&&verifiedPresentationWindow>=0&&current.getId()==verifiedPresentationWindow&&isXRoot(current.getRoot());
+    }
     private void armCaptureRecovery(){
         if(!captureRecoveryScheduled&&recoveryEnabled()&&screenAllowsCapture())
             captureRecoveryScheduled=main.postDelayed(captureRecovery,recoveryInterval());
     }
     private final Runnable staleGeometry=()->{
-        if(!sceneRecoveryEnabled()||!geometryClock.expired(SystemClock.uptimeMillis()))return;
+        if(!presentationRecoveryEnabled()||!geometryClock.expired(SystemClock.uptimeMillis()))return;
         // An actual movement still has no replacement geometry. Hide once
         // rather than allowing old text to remain over unrelated posts.
-        coordinator.noteUncertainScroll();renderer.uncertainScroll();
+        if(sceneRecoveryEnabled()){coordinator.noteUncertainScroll();renderer.uncertainScroll();}
+        if(tweetOriginals!=null)tweetOriginals.clear();
         scheduleScan();
     };
     private void awaitGeometry(long eventTime){
@@ -127,7 +144,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             main.removeCallbacks(scan);scanScheduled=false;
         }
         scrollSinceLastScan=true;
-        if(sceneRecoveryEnabled()){
+        if(presentationRecoveryEnabled()){
             main.removeCallbacks(staleGeometry);
             main.postAtTime(staleGeometry,geometryClock.deadline());
         }
@@ -135,7 +152,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
     private void stopCaptureRecovery(){
         main.removeCallbacks(captureRecovery);captureRecoveryScheduled=false;unknownRootChecks=0;
         main.removeCallbacks(staleGeometry);geometryClock.reset();sceneWindowId=-1;
-        geometryCacheDirty=true;lastGeometryCacheRefresh=-1;
+        geometryCacheDirty=true;lastGeometryCacheRefresh=-1;verifiedPresentationWindow=-1;presentationRetrySince=-1;
     }
     private void recoverCapture(){
         captureRecoveryScheduled=false;
@@ -146,11 +163,17 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             if(isXRoot(root)){
                 unknownRootChecks=0;again=true;
                 long now=SystemClock.uptimeMillis();
-                if(sceneRecoveryEnabled()){
-                    // Repair actual presentation, not merely the Tree.
-                    // No scan when normal X events have kept it fresh.
-                    if(!scanScheduled&&(lastSceneScanUptime<0||now-lastSceneScanUptime>=SCENE_RECOVERY_MS))
+                if(presentationRecoveryEnabled()){
+                    // A periodic heartbeat verifies the foreground; do not
+                    // clear the cache or rebuild an unchanged idle scene.
+                    boolean settings=presentationSettingsChanged();
+                    boolean windowChanged=root.getWindowId()!=verifiedPresentationWindow;
+                    if(windowChanged)geometryCacheDirty=true;
+                    if(!scanScheduled&&XIdleScenePolicy.rescan(geometryCacheDirty||presentationRetrySince>=0,lastSceneScanUptime<0,settings,
+                            windowChanged,lastSceneScanUptime,now,SCENE_RECOVERY_MS))
                         refreshWindowSafely();
+                    else if(captureEnabled()&&(lastCaptureScanUptime<0||now-lastCaptureScanUptime>=CAPTURE_RECOVERY_MS))
+                        captureFresh();
                 }else if(lastCaptureScanUptime<0||now-lastCaptureScanUptime>=CAPTURE_RECOVERY_MS)
                     captureFresh();
             }else if(root==null||root.getPackageName()==null){
@@ -242,7 +265,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // Window-list changes often have no package name. They can be the only
         // signal after an app switch, unlock or a temporarily missing X root.
         if(kind==AccessibilityEvent.TYPE_WINDOWS_CHANGED){
-            if(tweetOriginals!=null&&isNonXApplicationForeground())tweetOriginals.clear();
+            if(isNonXApplicationForeground()){hideOutsideX();return;}
             if(recoveryEnabled()){unknownRootChecks=0;armCaptureRecovery();}
             return;
         }
@@ -291,21 +314,38 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // A video/ad resize can reflow every post below it without a
         // scroll event. Refresh cached X geometry on structural changes as
         // well as motion. Coalescing and the refresh budget bound IPC.
-        if(kind==AccessibilityEvent.TYPE_VIEW_SCROLLED||kind==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED||
-                kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED){
+        boolean newGeometryEvent=!geometryClock.covers(event.getEventTime());
+        if(newGeometryEvent&&(kind==AccessibilityEvent.TYPE_VIEW_SCROLLED||
+                kind==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED||kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)){
             geometryCacheDirty=true;
-            if(preferences.autoPreview()&&preferences.remoteEmotionEnabled()&&
-                    !geometryClock.covers(event.getEventTime()))
+            // Content-change notifications also occur for idle likes/time
+            // updates. Do not remove all emotion anchors until a measured
+            // scene or a genuinely uncertain movement requires it.
+            if(kind==AccessibilityEvent.TYPE_VIEW_SCROLLED&&preferences.autoPreview()&&preferences.remoteEmotionEnabled())
                 coordinator.noteEmotionGeometryChanged();
         }
+        if(tweetOriginals!=null&&expressionRecoveryEnabled()&&newGeometryEvent&&
+                (kind==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED||kind==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)){
+            // Stop rendering immediately on an explicit DM role, before the
+            // full structural traversal can finish. No message text is read.
+            try{
+                AccessibilityNodeInfo source=event.getSource();
+                if(source!=null)try{
+                    if(XExpressionPostContext.privateRole(source.getViewIdResourceName()))tweetOriginals.clear();
+                }finally{source.recycle();}
+            }catch(RuntimeException ignored){}
+        }
         if (kind == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            if(tweetOriginals!=null)tweetOriginals.clear();
             long now=SystemClock.uptimeMillis();
             long eventTime=event.getEventTime()>0?Math.min(now,event.getEventTime()):now;
             lastTimelineScrollAt=Math.max(lastTimelineScrollAt,eventTime);
             coordinator.noteEmotionScroll(eventTime);
             boolean alreadyMeasured=geometryClock.covers(eventTime);
-            if(!alreadyMeasured)awaitGeometry(eventTime);
+            if(!alreadyMeasured){
+                awaitGeometry(eventTime);
+                if(tweetOriginals!=null&&Build.VERSION.SDK_INT>=28&&event.getScrollDeltaY()!=0)
+                    tweetOriginals.clear();
+            }
             if (!alreadyMeasured&&preferences.autoPreview() && renderer != null) {
                 // Direct pixel delta on API 28+, or actual scrollY offset
                 // difference from the SAME window/class as a fallback.
@@ -340,18 +380,22 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 }
             }
         } else if (kind == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                preferences.autoPreview() && renderer != null) {
+                presentationRecoveryEnabled() && renderer != null) {
             // Compose may announce a state change for the SAME application
             // window during recomposition. Do not tear down the compositor.
             AccessibilityWindowInfo window=foregroundApplicationWindow();
-            if(window!=null&&isXRoot(window.getRoot())&&sceneWindowId>=0&&window.getId()!=sceneWindowId){
+            if(window!=null&&isXRoot(window.getRoot())&&verifiedPresentationWindow>=0&&window.getId()!=verifiedPresentationWindow){
                 scrollTracker.reset();
                 coordinator.noteSceneChanged();
                 renderer.uncertainScroll();
                 renderer.resetAutoWindowAttachment();
+                if(tweetOriginals!=null)tweetOriginals.clear();
+                verifiedPresentationWindow=-1;
                 geometryClock.reset();
+                awaitGeometry(event.getEventTime());
             }
-            awaitGeometry(event.getEventTime());
+            // Same-window state events (Compose recomposition, our own
+            // accessibility controls) are not evidence of actual scrolling.
         }
         scheduleScan();
         scheduleSettledScan();
@@ -418,11 +462,21 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // Retain the verified snapshot before touching the renderer. A compositor
         // failure must not prevent Tree intake.
         long readStarted=SystemClock.uptimeMillis();
+        boolean invalidatedBeforeScan=geometryCacheDirty||presentationSettingsChanged();
         List<TextCandidate> candidates = captureFresh();
         if(!readerStatus.startsWith("X active;")){
-            // A failed/absent root cannot authorize replay of old geometry.
-            if(preferences.autoPreview()){coordinator.noteUncertainScroll();renderer.uncertainScroll();}
             if(isNonXApplicationForeground()){hideOutsideX();return;}
+            // An idle scan failure can leave existing *measured* positions
+            // in place only while the same foreground window is verified,
+            // nothing moved and no navigation/content invalidation occurred.
+            if(presentationRetrySince<0)presentationRetrySince=SystemClock.uptimeMillis();
+            if(SystemClock.uptimeMillis()-presentationRetrySince<800&&
+                XIdleScenePolicy.retainOnFailedScan(samePresentationWindow(),!screenAllowsCapture(),
+                    invalidatedBeforeScan||geometryCacheDirty,scrollSinceLastScan,reader.lastPrivateExpressionScene())){
+                scheduleScan();return;
+            }
+            geometryCacheDirty=true;
+            if(preferences.autoPreview()){coordinator.noteUncertainScroll();renderer.uncertainScroll();}
         }
         boolean scrolling = scrollSinceLastScan;
         scrollSinceLastScan = false;
@@ -430,7 +484,8 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             AccessibilityWindowInfo current=foregroundApplicationWindow();
             if(readerStatus.startsWith("X active;")&&current!=null&&current.getId()==reader.lastOverlayWindow()&&isXRoot(current.getRoot())){
                 Rect viewport=new Rect();current.getBoundsInScreen(viewport);
-                tweetOriginals.reconcile(reader.lastExpressionBodies(),current.getId(),viewport,scrolling);
+                if(reader.lastPrivateExpressionScene())tweetOriginals.clear();
+                else tweetOriginals.reconcile(reader.lastExpressionBodies(),current.getId(),viewport,scrolling);
                 OverlayDiagnostics.recordExpression(this,preferences.tweetOriginalsEnabled(),
                     reader.lastExpressionBodies().size(),tweetOriginals.visibleMarkerCount(),tweetOriginals.lastWindowError());
             }else tweetOriginals.clear();
@@ -454,6 +509,10 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         }
         if(readerStatus.startsWith("X active;")){
             lastSceneScanUptime=SystemClock.uptimeMillis();
+            verifiedPresentationWindow=reader.lastOverlayWindow();presentationRetrySince=-1;
+            lastExpressionEnabled=preferences.tweetOriginalsEnabled();
+            lastAutoEnabled=preferences.autoPreview();lastEmotionEnabled=preferences.remoteEmotionEnabled();
+            lastPresentationTarget=preferences.targetLanguage();
             geometryClock.snapshot(readStarted);
             main.removeCallbacks(staleGeometry);
         }
@@ -504,15 +563,13 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         // Retention requires a positively verified foreground application.
         // Translation can still use its existing active-root fallback.
         AccessibilityNodeInfo foreground=findXApplicationWindow();
-        if(sceneRecoveryEnabled()){
+        if(presentationRecoveryEnabled()){
             if(!screenAllowsCapture()||!isXRoot(foreground)){
                 readerStatus="No verified foreground X for overlay";
                 return Collections.emptyList();
             }
             long now=SystemClock.uptimeMillis();
-            boolean due=lastGeometryCacheRefresh<0||now-lastGeometryCacheRefresh>=CACHE_REFRESH_INTERVAL_MS;
-            boolean recovery=lastGeometryCacheRefresh<0||now-lastGeometryCacheRefresh>=SCENE_RECOVERY_MS;
-            if(due&&(geometryCacheDirty||recovery)){
+            if(XIdleScenePolicy.refreshCache(geometryCacheDirty,lastGeometryCacheRefresh,now,CACHE_REFRESH_INTERVAL_MS)){
                 // The system cache can contain the pre-reflow positions
                 // even after X's content event. Invalidate this X subtree,
                 // obtain a fresh root, and never reuse that old root object.
@@ -568,7 +625,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 for(TextCandidate candidate:reader.lastDiscovered())candidate.knowledgeEpoch=epoch;
             }
         }
-        if(sceneRecoveryEnabled()){
+        if(presentationRecoveryEnabled()){
             AccessibilityWindowInfo current=foregroundApplicationWindow();
             if(!screenAllowsCapture()||current==null||current.getId()!=reader.lastOverlayWindow()||!isXRoot(current.getRoot())){
                 readerStatus="X window changed during geometry scan";
@@ -576,6 +633,8 @@ public final class XTranslationAccessibilityService extends AccessibilityService
                 return Collections.emptyList();
             }
         }
+        // Retention-only scans must also revoke a private-screen action.
+        if(reader.lastPrivateExpressionScene()&&tweetOriginals!=null)tweetOriginals.clear();
         readerStatus = reader.lastPostDetail()
                 ? (reader.lastOpenedPostBody() ? "X active; opened post body found" : "X active; opened post body not exposed")
                 : (found.isEmpty() ? "X active; no eligible visible text found" : "X active; candidate text found");

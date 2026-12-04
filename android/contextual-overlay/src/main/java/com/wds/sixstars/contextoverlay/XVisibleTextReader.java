@@ -47,6 +47,8 @@ public final class XVisibleTextReader {
     private List<TextCandidate> lastDiscovered = Collections.emptyList();
     private List<TextCandidate> lastEmotionCandidates=Collections.emptyList();
     private List<TextCandidate> lastExpressionBodies=Collections.emptyList();
+    private boolean lastPrivateExpressionScene;
+    boolean lastPrivateExpressionScene(){return lastPrivateExpressionScene;}
     List<TextCandidate> lastExpressionBodies(){return lastExpressionBodies;}
     List<TextCandidate> lastEmotionCandidates(){return lastEmotionCandidates;}
     public List<TextCandidate> lastDiscovered() { return lastDiscovered; }
@@ -116,13 +118,14 @@ public final class XVisibleTextReader {
         lastDiscovered = Collections.emptyList();
         lastEmotionCandidates=Collections.emptyList();
         lastExpressionBodies=Collections.emptyList();
+        lastPrivateExpressionScene=false;
         if (root == null || root.getPackageName() == null
                 || !X_PACKAGE.contentEquals(root.getPackageName())) return raw;
 
         lastOverlayWindow=root.getWindowId();
         ArrayDeque<ScanNode> queue = new ArrayDeque<>();
         queue.add(new ScanNode(root,true,"0"));
-        boolean detailScreen = false, privateEmotionScene = false;
+        boolean detailScreen = false, privateEmotionScene = false, verifiedExpressionDetail=false;
         int detailHeadingBottom=0;
 
         while (!queue.isEmpty()
@@ -138,7 +141,20 @@ public final class XVisibleTextReader {
                 if(node.getPackageName()!=null && !X_PACKAGE.contentEquals(node.getPackageName()))continue;
                 // Observe the reply editor's resource ID only, never its text.
                 if (XPostDetailContextService.isReplyContextId(node.getViewIdResourceName())) detailScreen=true;
-                if(emotionPreview&&XEmotionHeader.privateRole(node.getViewIdResourceName()))privateEmotionScene=true;
+                String contextRole=node.getViewIdResourceName();
+                if(emotionPreview&&XEmotionHeader.privateRole(contextRole))privateEmotionScene=true;
+                if(expressionPreview){
+                    if(XExpressionPostContext.privateRole(contextRole))lastPrivateExpressionScene=true;
+                    if(XExpressionPostContext.detailRole(contextRole))verifiedExpressionDetail=true;
+                    if(node.isVisibleToUser()&&!node.isEditable()&&!node.isPassword()){
+                        Rect contextBounds=new Rect();node.getBoundsInScreen(contextBounds);
+                        CharSequence title=node.getText(),description=node.getContentDescription();
+                        if(XExpressionPostContext.privateChrome(contextRole,title==null?"":title.toString(),
+                            description==null?"":description.toString(),node.isSelected()||node.isChecked(),
+                            node.isClickable(),contextBounds.top,contextBounds.bottom,height))
+                            lastPrivateExpressionScene=true;
+                    }
+                }
                 if(node.isEditable() || node.isPassword())continue;
                 boolean sourceAllowed=entry.sourceAllowed()&&!XKnowledgeRecords.secondarySourceRole(node.getViewIdResourceName());
                 int childCount = Math.min(node.getChildCount(), 45);
@@ -355,6 +371,17 @@ public final class XVisibleTextReader {
         }
         int measuredHeading=XPostDetailContextService.measuredHeadingBottom(surfaces,height);
         if(measuredHeading>0){detailScreen=true;detailHeadingBottom=Math.max(detailHeadingBottom,measuredHeading);}
+        if(expressionPreview&&!verifiedExpressionDetail&&measuredHeading>0){
+            // "Conversation" / "Thread" can also be a message screen.
+            // Only a measured Post/Tweet title plus Back is strong evidence.
+            List<XPostDetailContextService.Surface> postHeading=new ArrayList<>();
+            for(var surface:surfaces){
+                String value=surface.value();
+                if(XExpressionPostContext.unambiguousPostHeading(value)||"Back".equalsIgnoreCase(value.trim()))
+                    postHeading.add(surface);
+            }
+            verifiedExpressionDetail=XPostDetailContextService.measuredHeadingBottom(postHeading,height)>0;
+        }
         List<XPollOptionReader.Option> options=XPollOptionReader.select(surfaces,width,height,detailScreen,detailHeadingBottom);
         java.util.Set<Integer> pollOrders=new java.util.HashSet<>();
         List<TextCandidate> pollCandidates=new ArrayList<>();
@@ -438,50 +465,38 @@ public final class XVisibleTextReader {
         // Keep recognized author roles out of the body compositor even
         // when the generic body scorer selected their text.
         selected.removeIf(body -> !body.knownPostTextId && overlapsAuthor(body,authorNames));
-        if(expressionPreview){
-            // Operate on the observed post bodies, not on translated text,
-            // capture consent, language eligibility, or emotion scores.
-            // The original scan is already bounded at 850/1400 nodes.
+        if(expressionPreview&&!lastPrivateExpressionScene){
+            // No generic list-row fallback: a DM conversation can have an
+            // avatar and long text, but neither proves a tweet. Accept only
+            // explicit body IDs, structurally assembled posts/quotes/replies,
+            // or the selected opened body in a verified detail context.
+            var orders=XExpressionPostContext.bodyOrders(cardNodes,pollOrders,
+                opened==null?-1:opened.order(),verifiedExpressionDetail,lastPrivateExpressionScene);
             Map<Integer,TextCandidate> expressionData=new LinkedHashMap<>();
-            java.util.Set<Integer> recognized=new java.util.HashSet<>();
-            for(var body:joined.primaryBodies().values())recognized.add(body.order());
-            for(var body:joined.quotedBodies().values())recognized.add(body.order());
-            for(TextCandidate body:selected){
-                if(!body.authorName&&!body.pollOption)expressionData.put(body.order,body);
-            }
             for(TextCandidate body:associated){
-                if(!body.knownPostTextId&&!body.hasPostContainer&&body.author==null)continue;
-                if(!body.knownPostTextId&&overlapsAuthor(body,authorNames))continue;
-                expressionData.putIfAbsent(body.order,body);
+                if(orders.contains(body.order)&&!body.authorName&&!body.pollOption)
+                    expressionData.put(body.order,body);
             }
-            // A structurally recognized long post need not satisfy the
-            // translation engine's 1100-character limit.
             for(var node:cardNodes){
-                if(!recognized.contains(node.order())&&!(node.primary()&&node.bodyRole()))continue;
+                if(!orders.contains(node.order()))continue;
                 Rect bounds=cardNodeBounds.get(node.order());
                 String text=TextFingerprint.normalized(node.text().isBlank()?node.description():node.text());
+                if(opened!=null&&node.order()==opened.order())text=opened.text();
                 if(text.isEmpty()||text.length()>4000||!XPostSpatialAnalyzer.onScreen(bounds,width,height))continue;
-                if(expressionData.containsKey(node.order()))continue;
+                TextCandidate existing=expressionData.get(node.order());
+                if(existing!=null&&existing.knownPostTextId&&existing.text.equals(text))continue;
                 String card=joined.cardByOrder().get(node.order());
                 Rect post=card==null?bounds:cardBounds.getOrDefault(card,bounds);
                 TextCandidate candidate=new TextCandidate(text,PostLanguage.hint(text,node.language()),bounds,post,
-                    node.order(),300,card!=null,false,true);
+                    node.order(),300,card!=null,node.text().isBlank(),true);
                 Rect avatar=nearestAvatar(candidate,avatars,width);
                 XAuthorInfo author=findAuthor(candidate,avatar,authorSamples,width,scaledDensity);
                 expressionData.put(node.order(),new TextCandidate(text,candidate.languageHint,bounds,post,
-                    candidate.order,300,card!=null,false,true,avatar,author));
+                    candidate.order,300,card!=null,candidate.fromDescription,true,avatar,author));
             }
             List<TextCandidate> bodies=spatial.locateExpression(new ArrayList<>(expressionData.values()),width,height,detailScreen);
-            if(opened!=null){
-                TextCandidate primary=expressionData.get(opened.order());
-                if(primary!=null){
-                    bodies.removeIf(other->other.order==primary.order||Rect.intersects(other.bounds,primary.bounds));
-                    bodies.add(0,primary);
-                }
-            }
-            bodies.removeIf(body->body.authorName||body.pollOption||
-                !XPostSpatialAnalyzer.onScreen(body.bounds,width,height)||
-                !body.knownPostTextId&&overlapsAuthor(body,authorNames));
+            bodies.removeIf(body->!orders.contains(body.order)||body.authorName||body.pollOption||
+                !XPostSpatialAnalyzer.onScreen(body.bounds,width,height));
             bodies.sort(java.util.Comparator.comparingInt((TextCandidate body)->body.bounds.top)
                 .thenComparingInt(body->body.bounds.left).thenComparingInt(body->body.order));
             lastExpressionBodies=Collections.unmodifiableList(bodies);

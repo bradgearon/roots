@@ -225,3 +225,18 @@ For a non-English body the operation reuses cached English text or requests
 local PLaMo translation of a bounded excerpt if the local model is installed.
 No remote translation is initiated by Expression. The X settings diagnostics
 report expression action and recognized-body counts and window errors.
+
+### X scene stability and post boundaries
+
+Idle recovery checks foreground/window identity and settings rather than
+periodically invalidating a healthy accessibility cache or rebuilding its
+rendered scene. Actual content changes, motion and application navigation
+still trigger measured scans. A failed stationary scan may retain the last
+verified positions briefly (under 800 ms), never across known invalidation,
+motion, lock or a different foreground application. Expression controls now
+require explicit tweet text, structural post/quote/reply evidence, or a
+verified opened-post detail context. Generic recycler rows, author matches,
+and ambiguous conversation titles are not post evidence. Recognized private
+message screens/roles and selected Messages navigation override any positive
+post evidence. The rule is conservative on X versions with incomplete
+accessibility semantics. 
