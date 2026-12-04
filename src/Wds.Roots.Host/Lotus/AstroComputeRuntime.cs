@@ -91,6 +91,12 @@ internal sealed class AstroComputeRuntime
         Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes,gpuId,out _,out _),Now(),paired);
     internal bool MayContinuePoetic(bool gpu,bool paired=false,string? gpuId=null)=>!Stopping.IsCancellationRequested&&
         Budget.MayContinue((gpu?nativeSample(gpuId):sample()) with{GpuRequired=gpu},Now(),paired);
+    internal AstroRemoteCapacity ResidentCapacity(bool ownerAuthorized)=>
+        Budget.ResidentCapacity(ownerAuthorized&&!Stopping.IsCancellationRequested);
+    internal IDisposable? ReserveResident(bool ownerAuthorized)=>
+        Budget.TryReserveResident(ownerAuthorized&&!Stopping.IsCancellationRequested);
+    internal bool MayContinueResident(bool ownerAuthorized)=>
+        Budget.MayContinueResident(ownerAuthorized&&!Stopping.IsCancellationRequested);
     internal AstroComputeOffer Offer(string owner,string recipient)
     {
         var c=Capacity();var p=performance.Snapshot;long now=Now();
