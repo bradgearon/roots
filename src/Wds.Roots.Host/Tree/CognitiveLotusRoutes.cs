@@ -15,6 +15,8 @@ internal static class CognitiveLotusRoutes
             return await next(invocation);
         });
         routes.MapGet("/status",()=>Results.Json(mesh().CognitiveStatus()));
+        routes.MapGet("/intelligence-mappings",()=>Results.Json(mesh().GetIntelligenceMappings()));
+        routes.MapPost("/intelligence-mappings",(IntelligenceMappings mappings)=>Results.Json(mesh().SetIntelligenceMappings(mappings)));
         routes.MapGet("/list",()=>Results.Json(mesh().ListCognitive()));
         routes.MapPost("/bound-compute",(BoundPolicy request)=>Results.Json(mesh().SetBoundCognitive(request.Enabled)));
         routes.MapPost("/prepare",async (HttpContext ctx)=>
