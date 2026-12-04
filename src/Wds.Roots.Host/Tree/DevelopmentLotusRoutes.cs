@@ -16,6 +16,14 @@ internal static class DevelopmentLotusRoutes
                 invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
             return await next(invocation);
         });
+        routes.MapGet("/grants",()=>Results.Json(mesh().ListDevelopmentGrants()));
+        routes.MapPost("/grants",(DevelopmentWorkspaceGrant grant)=>Results.Json(mesh().SaveDevelopmentGrant(grant)));
+        routes.MapPost("/grants/remove",(DevelopmentGrantRemove input)=>{mesh().RemoveDevelopmentGrant(input.Id);return Results.Json(new{ok=true});});
+        routes.MapGet("/catalog",()=>Results.Json(mesh().DevelopmentCatalog()));
+        routes.MapPost("/jobs",(DevelopmentGrantStart input)=>Results.Json(mesh().StartDevelopmentGrant(input)));
+        routes.MapGet("/jobs/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentJobStatus(run)));
+        routes.MapPost("/jobs/{run:guid}/resume",(Guid run)=>Results.Json(mesh().ResumeDevelopmentGrant(run)));
+        routes.MapPost("/jobs/{run:guid}/cancel",(Guid run)=>Results.Json(mesh().CancelDevelopmentGrant(run)));
         routes.MapPost("/run",async (DevelopmentRequest request,HttpContext ctx)=>
             Results.Json(await mesh().RunDevelopmentAsync(request,ctx.RequestAborted)));
         routes.MapPost("/{run:guid}/resume",async (Guid run,HttpContext ctx)=>
