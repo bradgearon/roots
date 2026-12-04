@@ -11,19 +11,20 @@ internal sealed class DevelopmentWorkspace
 {
     internal const int FileLimit=256*1024, MaxFiles=2048, MaxTotal=64*1024*1024;
     static readonly UTF8Encoding Utf8=new(false,true);
-    static readonly StringComparer Paths=StringComparer.OrdinalIgnoreCase;
-    static readonly HashSet<string> Excluded=new(Paths){
+    static readonly StringComparer Paths=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+    static readonly StringComparison PathComparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+    static readonly HashSet<string> Excluded=new(StringComparer.OrdinalIgnoreCase){
         ".git",".svn",".hg",".vs",".idea",".ssh",".aws",".azure",".gnupg",
         "node_modules","bin","obj","build","dist","target",".gradle",".cache",
         "vendor","packages","secrets","credentials","__pycache__"
     };
-    static readonly HashSet<string> Extensions=new(Paths){
+    static readonly HashSet<string> Extensions=new(StringComparer.OrdinalIgnoreCase){
         ".cs",".csproj",".sln",".slnx",".props",".targets",".cpp",".cc",".c",".h",".hpp",
         ".java",".kt",".kts",".gradle",".py",".rs",".go",".js",".jsx",".ts",".tsx",
         ".json",".xml",".xaml",".html",".css",".scss",".sql",".md",".txt",".yaml",".yml",
         ".toml",".ini",".cmake",".proto",".sh",".ps1",".cmd",".bat",".swift",".vue",".razor"
     };
-    static readonly HashSet<string> Special=new(Paths){"CMakeLists.txt","Makefile","Dockerfile","README","LICENSE"};
+    static readonly HashSet<string> Special=new(StringComparer.OrdinalIgnoreCase){"CMakeLists.txt","Makefile","Dockerfile","README","LICENSE"};
     readonly string original,staged;
     readonly string[] scope;
     readonly Dictionary<string,DevelopmentFile> initial=new(Paths),current=new(Paths);
@@ -55,7 +56,7 @@ internal sealed class DevelopmentWorkspace
             string rel=Path.GetRelativePath(source,path).Replace('\\','/');
             if(rel!="."&&!SafeRelative(rel)){Skipped++;return;}
             if((attr&FileAttributes.Directory)!=0){
-                foreach(var child in Directory.EnumerateFileSystemEntries(path).Order(StringComparer.Ordinal))
+                foreach(var child in Directory.EnumerateFileSystemEntries(path).Take(30001).Order(StringComparer.Ordinal))
                     Copy(child,depth+1);
                 return;
             }
@@ -103,7 +104,7 @@ internal sealed class DevelopmentWorkspace
     static bool AllowedFile(string path)=>SafeRelative(path)&&
         (Extensions.Contains(Path.GetExtension(path))||Special.Contains(Path.GetFileName(path)))&&
         !Path.GetFileName(path).StartsWith("appsettings",StringComparison.OrdinalIgnoreCase);
-    bool InScope(string path)=>scope.Any(s=>s=="."||Paths.Equals(path,s)||path.StartsWith(s+"/",StringComparison.OrdinalIgnoreCase));
+    bool InScope(string path)=>scope.Any(s=>s=="."||Paths.Equals(path,s)||path.StartsWith(s+"/",PathComparison));
     static void RejectLinkedAncestors(string path)
     {
         for(string? p=Path.GetFullPath(path);p!=null;p=Path.GetDirectoryName(p)){
@@ -138,7 +139,7 @@ internal sealed class DevelopmentWorkspace
         f.Write(b);f.Flush(true);
     }
     static string Normalize(string text)=>text.Replace("\r\n","\n").Replace('\r','\n');
-    static string Text(byte[] b)=>Utf8.GetString(b).TrimStart('\uFEFF');
+    static string Text(byte[] b)=>Utf8.GetString(b.AsSpan(b.AsSpan().StartsWith(new byte[]{0xef,0xbb,0xbf})?3:0));
     byte[] Verified(DevelopmentFile f)
     {
         var b=Load(Resolve(staged,f.Path,true));
@@ -152,7 +153,7 @@ internal sealed class DevelopmentWorkspace
             if(start<1||count is <1 or >80)throw new ArgumentException("List range.");
             if(!string.IsNullOrEmpty(prefix)&&prefix!=".")Relative(prefix);
             return current.Values.Where(f=>string.IsNullOrEmpty(prefix)||prefix=="."||
-                Paths.Equals(f.Path,prefix)||f.Path.StartsWith(prefix+"/",StringComparison.OrdinalIgnoreCase))
+                Paths.Equals(f.Path,prefix)||f.Path.StartsWith(prefix+"/",PathComparison))
                 .OrderBy(f=>f.Path,StringComparer.Ordinal).Skip(start-1).Take(count).ToArray();
         }
     }
