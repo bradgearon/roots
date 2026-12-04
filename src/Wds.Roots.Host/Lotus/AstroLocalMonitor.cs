@@ -9,7 +9,7 @@ namespace Wds.Roots.Host;
 
 internal sealed record AstroProfile(string Model, string? ModelSha256, string Backend, string Runtime,
     int? BackendSlots, int? ContextSize, bool Managed);
-internal sealed record AstroGpu(int Index, long TotalMiB, long FreeMiB, int UtilizationPercent);
+internal sealed record AstroGpu(int Index, long TotalMiB, long FreeMiB, int UtilizationPercent,string? Uuid=null);
 internal sealed record AstroHardware(long ObservedUnixMs, int LogicalCpuCount, long? AvailableRamBytes,
     long? TotalRamBytes, AstroGpu[] Gpus, string GpuSource,double? CpuUtilizationPercent=null);
 
@@ -129,6 +129,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
     {
         string[] candidates = OperatingSystem.IsWindows() ?
             [Path.Combine(Environment.SystemDirectory,"nvidia-smi.exe"),
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe"),
              Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe")] :
             OperatingSystem.IsLinux()?["/usr/bin/nvidia-smi"]:[];
         string? path=candidates.FirstOrDefault(p=>Path.IsPathFullyQualified(p)&&File.Exists(p));
@@ -137,7 +138,7 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
         using var process=new Process { StartInfo=new ProcessStartInfo(path) {
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,
-            ArgumentList={"--query-gpu=index,memory.total,memory.free,utilization.gpu","--format=csv,noheader,nounits"} } };
+            ArgumentList={"--query-gpu=index,memory.total,memory.free,utilization.gpu,uuid","--format=csv,noheader,nounits"} } };
         try
         {
             if (!process.Start()) return [];
@@ -160,13 +161,14 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
         foreach(var line in text.Split('\n',StringSplitOptions.RemoveEmptyEntries))
         {
             var p=line.Split(',',StringSplitOptions.TrimEntries);
-            if (p.Length!=4 || !int.TryParse(p[0],NumberStyles.None,CultureInfo.InvariantCulture,out int i) ||
+            if (p.Length is not (4 or 5) || !int.TryParse(p[0],NumberStyles.None,CultureInfo.InvariantCulture,out int i) ||
                 !long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out long total) ||
                 !long.TryParse(p[2],NumberStyles.None,CultureInfo.InvariantCulture,out long free) ||
-                !int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out int utilization) ||
-                i<0 || i>1024 || total<=0 || free<0 || free>total || utilization is <0 or >100 ||
+                i<0 || i>1024 || total<=0 || free<0 || free>total ||
                 result.Any(g=>g.Index==i) || result.Count>=16) continue;
-            result.Add(new(i,total,free,utilization));
+            int utilization=int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out int u)&&u is >=0 and <=100?u:-1;
+            string? uuid=p.Length==5&&System.Text.RegularExpressions.Regex.IsMatch(p[4],@"^GPU-[0-9a-fA-F-]{36}$")?p[4]:null;
+            result.Add(new(i,total,free,utilization,uuid));
         }
         return result.ToArray();
     }
