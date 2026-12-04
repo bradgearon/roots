@@ -114,6 +114,13 @@ public sealed class CognitiveKvStore(string root)
         }
     }
 
+    public void Discard(string address)
+    {
+        string scope=Scope(address);
+        DeleteFile(Pointer(scope));
+        DeleteDirectory(scope);
+    }
+
     // Call only after the matching output is durably recorded in the Lotus.
     // The previous committed generation stays readable until the pointer to
     // the fully verified new generation is atomically published.
@@ -133,7 +140,7 @@ public sealed class CognitiveKvStore(string root)
             PoeticProvider.Atomic(Pointer(scope),new Snapshot(turn.Info.Address,profile,turn.Instruction.RequestId,generation,
                 index.Manifest,pages,DateTimeOffset.UtcNow));
             published=true;
-            Prune(scope,generation);
+            Prune(scope);
             return new(index.Manifest.Tokens,index.Manifest.Bytes+pages.Bytes,pages.Pages.Length);
         }finally{if(!published)DeleteDirectory(dir);}
     }
@@ -141,7 +148,7 @@ public sealed class CognitiveKvStore(string root)
     // Only our GUID-named generations/scopes. Discard obsolete and
     // crash-left generations, then evict least recently published caches.
     // This never touches the Lotus journals or another node's directory.
-    void Prune(string keep,Guid generation)
+    void Prune(string keep)
     {
         try{
             var entries=new List<(string Scope,long Bytes,DateTimeOffset Stored)>();
