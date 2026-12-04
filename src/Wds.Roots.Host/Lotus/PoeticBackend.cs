@@ -125,7 +125,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
     {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false)
     {
         p.CheckUnchanged();RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
@@ -152,7 +152,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             // One GPU owns the model and page pool; do not auto-fit to CPU.
             start.Environment["GGML_CUDA_DISABLE_GRAPHS"]="1";
             start.Environment["GGML_CUDA_GRAPH_OPT"]="0";
-            start.Environment["ROOTS_KV_PAGE_DIR"]=PoeticValuePages.DirectoryFor(Path.Combine(dir,"state-2.bin"));
+            start.Environment["ROOTS_KV_PAGE_DIR"]=PoeticValuePages.DirectoryFor(Path.Combine(dir,localPaging?"state-1.bin":"state-2.bin"));
             foreach(var arg in new[]{"--device","CUDA0","--split-mode","none","--main-gpu","0","--fit","off","--no-warmup"})
                 start.ArgumentList.Add(arg);
         }
