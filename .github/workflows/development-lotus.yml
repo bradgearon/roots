@@ -8,6 +8,7 @@ on:
       - 'src/Wds.Roots.Lotus/**'
       - 'android/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.LotusMeshChecks/**'
       - '.github/workflows/development-lotus.yml'
   push:
     branches: [feature/development-lotus, feature/desktop-surface-inworld]
@@ -17,6 +18,7 @@ on:
       - 'src/Wds.Roots.Lotus/**'
       - 'android/**'
       - 'tests/Roots.LotusChecks/**'
+      - 'tests/Roots.LotusMeshChecks/**'
       - '.github/workflows/development-lotus.yml'
   workflow_dispatch:
 permissions:
@@ -35,6 +37,8 @@ jobs:
           dotnet-version: '9.0.x'
       - name: Run model-free Lotus checks
         run: dotnet run --project tests/Roots.LotusChecks/Roots.LotusChecks.csproj --configuration Release
+      - name: Run managed residency and mesh checks
+        run: dotnet run --project tests/Roots.LotusMeshChecks/Roots.LotusMeshChecks.csproj --configuration Release
       - name: Compile desktop host
         run: dotnet build src/Wds.Roots.Host/Wds.Roots.Host.csproj --configuration Release
   desktop:
@@ -47,6 +51,8 @@ jobs:
           dotnet-version: '9.0.x'
       - name: Compile Development Lotus desktop window
         run: dotnet build src/Wds.Roots.Lotus/Wds.Roots.Lotus.csproj --configuration Release
+      - name: Run managed residency and mesh checks on Windows
+        run: dotnet run --project tests/Roots.LotusMeshChecks/Roots.LotusMeshChecks.csproj --configuration Release
       - name: Run filesystem checks on Windows
         run: dotnet run --project tests/Roots.LotusChecks/Roots.LotusChecks.csproj --configuration Release
   android:

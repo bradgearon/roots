@@ -110,6 +110,11 @@ internal sealed partial class DesktopMeshService
             // and the actual resident slot count bound parallel completions.
             while(reservation==null){
                 ct.ThrowIfCancellationRequested();
+                // Queued feed ratings may have a residency lease but have
+                // not reserved a compute slot. Yield that lease rather than
+                // deadlock a Development run waiting to switch models.
+                if(BrainResidency.NativeSwitchRequested)
+                    throw new AstroResidencyBlocked("native_model_switch");
                 lock(_gate){
                     if(!EmotionAllowed(job.Actor,job.Encounter,job.Permit))throw new IOException("Emotion grant withdrawn.");
                     var first=emotionJobs.Values.Where(j=>j.Status=="queued"&&j.Stop?.IsCancellationRequested==false)

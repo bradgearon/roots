@@ -74,10 +74,14 @@ internal sealed partial class DesktopMeshService
         diagnostics.Write(stage,"Preparing native model "+provider.ModelName+"; model bytes="+provider.ModelBytes+"; GPU="+provider.Gpu);
         RequireCognitive(lease);
         var runtime=Volatile.Read(ref compute)??throw new IOException("Astro resource monitor unavailable.");
-        var admission=runtime.InspectNative(provider.Gpu,provider.ModelBytes,paired:true);
+        var admission=await runtime.InspectNativeFreshAsync(provider.Gpu,provider.ModelBytes,paired:true,ct:lease.Token);
+        RequireCognitive(lease);
+        if(!ReferenceEquals(Volatile.Read(ref compute),runtime))throw new IOException("Astro resource monitor changed.");
         diagnostics.Write(stage,$"Astro admission: {admission.Capacity.Reason}; device={admission.GpuId??"auto"}; free MiB={admission.FreeMiB}; required MiB={admission.RequiredMiB}.");
         using var reservation=runtime.ReservePoetic(provider.Gpu,provider.ModelBytes,paired:true,gpuId:admission.GpuId)
-            ??throw new IOException("Development model not admitted by Astro: "+admission.Capacity.Reason);
+            ??throw new IOException("Development model not admitted by Astro: "+
+                (admission.Capacity.Reason==""?"resource_changed":admission.Capacity.Reason)+". "+
+                admission.Detail(provider.Gpu,provider.ModelName));
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
         async Task MonitorAsync()
         {
@@ -395,6 +399,7 @@ internal sealed partial class DesktopMeshService
         DevelopmentRunner? runner=null;
         string? checkpoint=null,checkpointMetadata=null,deployment=null;
         bool keepCheckpoint=false,completed=false;
+        AstroBrainResidency.NativeSwitchLease? nativeSwitch=null;
         Task watch=WatchCognitiveAsync(lease);
         try{
             diagnostics.Write("workspace",resume?"Verifying retained source snapshots.":"Creating staged workspace snapshots.");
@@ -468,6 +473,16 @@ internal sealed partial class DesktopMeshService
             if(retained==null){
                 if(File.Exists(checkpoint))File.Delete(checkpoint);
                 if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
+            }
+            // Spark and FunctionGemma use one native slot. Keep the managed
+            // Six Stars brain unloaded across all local model transitions;
+            // otherwise it can warm again in the gap between stages.
+            if(spark.Gpu||selector.Gpu){
+                diagnostics.Write("model_switch","Requesting managed resident intelligence to yield GPU memory.");
+                nativeSwitch=await BrainResidency.AcquireNativeSwitchAsync(lease.Token);
+                diagnostics.Write("model_switch",nativeSwitch==null?
+                    "No managed resident controller enrolled; admission will use measured free memory.":
+                    "Managed resident controller confirmed unloaded; holding the native model slot.");
             }
             if(!runner.Understood||!runner.PlanSelected)
             await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
@@ -579,7 +594,10 @@ internal sealed partial class DesktopMeshService
                         catch(UnauthorizedAccessException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
                     }
                 }
-            }finally{await FinishPoeticAsync(lease,watch);}
+            }finally{
+                try{nativeSwitch?.Dispose();}
+                finally{await FinishPoeticAsync(lease,watch);}
+            }
         }
     }
 }

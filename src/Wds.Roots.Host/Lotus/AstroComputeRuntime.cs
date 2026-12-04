@@ -9,16 +9,17 @@ internal sealed class AstroComputeRuntime
     readonly Func<AstroResourceObservation> sample;
     readonly Func<string?,AstroResourceObservation> nativeSample;
     readonly AstroPerformanceIndex performance;
+    readonly Func<CancellationToken,Task>? refreshHardware;
     public LocalTranslationLotus Local {get;}
     public ReadOnlyMemory<byte> Profile {get;}
     public CancellationToken Stopping {get;}
     public AstroRemoteBudget Budget {get;}=new();
     internal AstroComputeRuntime(LocalTranslationLotus local,AstroLocalMonitor monitor,CancellationToken stopping):
-        this(local,VerifiedProfile(monitor.Profile),()=>Observe(monitor),monitor.Index,stopping,id=>ObserveNative(monitor,id)){}
+        this(local,VerifiedProfile(monitor.Profile),()=>Observe(monitor),monitor.Index,stopping,id=>ObserveNative(monitor,id),monitor.RefreshHardwareAsync){}
     internal AstroComputeRuntime(LocalTranslationLotus local,ReadOnlyMemory<byte> profile,
-        Func<AstroResourceObservation> sample,AstroPerformanceIndex performance,CancellationToken stopping,Func<string?,AstroResourceObservation>? nativeSample=null)
+        Func<AstroResourceObservation> sample,AstroPerformanceIndex performance,CancellationToken stopping,Func<string?,AstroResourceObservation>? nativeSample=null,Func<CancellationToken,Task>? refreshHardware=null)
     {
-        Local=local;Profile=profile.ToArray();this.sample=sample;this.nativeSample=nativeSample??(_=>sample());this.performance=performance;Stopping=stopping;
+        Local=local;Profile=profile.ToArray();this.sample=sample;this.nativeSample=nativeSample??(_=>sample());this.performance=performance;Stopping=stopping;this.refreshHardware=refreshHardware;
     }
     static ReadOnlyMemory<byte> VerifiedProfile(AstroProfile p)=>
         p.Managed&&p.ModelSha256 is {Length:64} digest&&digest.All(Uri.IsHexDigit)&&
@@ -80,6 +81,28 @@ internal sealed class AstroComputeRuntime
         needed=checked((modelBytes+1048575)/1048576+1024);
         raw=(gpu?nativeSample(gpuId):sample()) with{GpuRequired=gpu};
         return gpu?raw with{GpuFreeMiB=raw.GpuFreeMiB-needed}:raw with{RamFreeMiB=raw.RamFreeMiB-needed};
+    }
+    // After a controlled unload, a ten-second background reading can still
+    // describe the previous allocation. Refresh immediately, then wait a
+    // bounded interval for the driver to actually reclaim memory.
+    internal async Task<NativeAdmission> InspectNativeFreshAsync(bool gpu,long modelBytes,bool paired,CancellationToken ct)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,Stopping);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        NativeAdmission? latest=null;
+        try{
+            do{
+                deadline.Token.ThrowIfCancellationRequested();
+                if(refreshHardware!=null)await refreshHardware(deadline.Token).ConfigureAwait(false);
+                latest=InspectNative(gpu,modelBytes,paired);
+                if(latest.Capacity.Available>0||refreshHardware==null||
+                    latest.Capacity.Reason is not ("gpu_headroom" or "ram_headroom" or "gpu_memory_unknown" or "hardware_stale"))
+                    return latest;
+                await Task.Delay(500,deadline.Token).ConfigureAwait(false);
+            }while(true);
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested&&!Stopping.IsCancellationRequested){
+            return latest??InspectNative(gpu,modelBytes,paired);
+        }
     }
     internal NativeAdmission InspectNative(bool gpu,long modelBytes,bool paired=false,string? gpuId=null)
     {
