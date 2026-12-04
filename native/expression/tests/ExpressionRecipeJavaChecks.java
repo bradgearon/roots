@@ -7,6 +7,12 @@ public class ExpressionRecipeJavaChecks {
         if(!changed.contains("imagery=5\tanchors=1"))throw new AssertionError("preference update");
         try{ExpressionRecipes.frame("cloud\nbad","hide","sun",false,false,false);throw new AssertionError("invalid frame accepted");}catch(IllegalArgumentException expected){}
         try{ExpressionRecipes.text(" ".repeat(2049));throw new AssertionError("invalid text accepted");}catch(IllegalArgumentException expected){}
+        String words=ExpressionRecipes.experimentWords(12,false);
+        if(words.split(" ").length!=24||new java.util.HashSet<>(java.util.List.of(words.split(" "))).size()!=24)
+            throw new AssertionError("independent experiment word list");
+        if(!words.equals(ExpressionRecipes.experimentWords(12,false))||
+            words.equals(ExpressionRecipes.experimentWords(13,false)))throw new AssertionError("experiment seed");
+        if(ExpressionRecipes.experimentWords(12,true).split(" ").length!=10)throw new AssertionError("demo vocabulary");
         System.out.println("Expression recipe Java checks passed");
     }
 }

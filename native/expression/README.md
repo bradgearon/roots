@@ -210,3 +210,8 @@ It uses only local Expression execution; non-English posts need an already
 prepared English translation. No new remote request or automatic publication
 is performed. The Expression workspace also has a text-to-original-works
 mode for inspecting or editing the same recipes.
+
+
+### Generated experimental word lists
+
+In Android Expression, **Generate word list & run** samples 12 independent nouns and 12 independent verbs from separate vocabulary pools, shuffles them together, displays the raw input and passes it to the existing original-works recipe. The tiny demonstration lexicon uses its five nouns and five verbs instead. No subject/action group or sentence is selected by the UI. The native root extraction and expression operations remain unchanged; they still select their own lexical root hypothesis and grow five outputs. Explore variations reuses the displayed input. A custom original-works recipe is preserved. This is randomized input generation, not a learned semantic or literary model, and custom dictionaries may not recognize all sampled words.

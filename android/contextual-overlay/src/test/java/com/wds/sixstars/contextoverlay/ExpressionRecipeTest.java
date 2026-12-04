@@ -7,6 +7,14 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class ExpressionRecipeTest {
+    @Test public void experimentWordListsAreUnpairedAndReproducible(){
+        String words=ExpressionRecipes.experimentWords(12,false);
+        assertEquals(24,words.split(" ").length);
+        assertEquals(24,new java.util.HashSet<>(java.util.List.of(words.split(" "))).size());
+        assertEquals(words,ExpressionRecipes.experimentWords(12,false));
+        assertNotEquals(words,ExpressionRecipes.experimentWords(13,false));
+        assertEquals(10,ExpressionRecipes.experimentWords(12,true).split(" ").length);
+    }
     @Test public void frameAndText(){
         assertEquals("RXF1\tcloud\thide\tsun\tpast\tplural\tsingular",
             ExpressionRecipes.frame("cloud","hide","sun",true,true,false));

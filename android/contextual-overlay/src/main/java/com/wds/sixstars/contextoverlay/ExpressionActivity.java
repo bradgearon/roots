@@ -82,6 +82,7 @@ public final class ExpressionActivity extends Activity {
         composition.addView(RootsUi.action(this,"Save reusable recipe",this::saveRecipe));
         composition.addView(RootsUi.action(this,"Load saved recipe",this::loadRecipe));
         runButton=RootsUi.action(this,"Run composition",this::run);body.addView(runButton);
+        body.addView(RootsUi.action(this,"Generate word list & run",this::experimentWords));
         body.addView(RootsUi.action(this,"Explore variations",()->{
             if(busy)return;
             if(creativeMode){
@@ -124,6 +125,22 @@ public final class ExpressionActivity extends Activity {
             runButton.setText(creativeMode?"Grow original works":assessOnly?"Assess writing":"Run composition");
             results.removeAllViews();candidates.clear();resultRecipe=null;
         }).show();
+    }
+    private void experimentWords(){
+        if(busy)return;
+        // A custom original-works recipe remains selected; no precomposed
+        // sentence or chosen pair is introduced into the experiment.
+        if(!creativeMode){
+            assessOnly=false;creativeMode=true;creativeVariation=0;
+            modeButton.setText("Mode: Original works");
+            framePanel.setVisibility(View.GONE);writing.setVisibility(View.VISIBLE);
+            writing.setHint("Source writing for subject and verb roots");
+            recipe.setText(ExpressionRecipes.tweetOriginals(0));
+            runButton.setText("Grow original works");
+        }
+        boolean demo=NativeExpression.DEMO_VERSION.equals(version.getText().toString().trim());
+        writing.setText(ExpressionRecipes.experimentWords(new java.security.SecureRandom().nextLong(),demo));
+        run();
     }
     private void choosePreset(){
         if(busy)return;
