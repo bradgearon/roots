@@ -1,0 +1,35 @@
+name: Development Lotus checks
+on:
+  pull_request:
+    branches: [feature/gemma-cache-adapters, feature/lotus-cognitive-state, main]
+    paths:
+      - 'src/Wds.Roots.Api/**'
+      - 'src/Wds.Roots.Host/**'
+      - 'tests/Roots.LotusChecks/**'
+      - '.github/workflows/development-lotus.yml'
+  push:
+    branches: [feature/development-lotus]
+    paths:
+      - 'src/Wds.Roots.Api/**'
+      - 'src/Wds.Roots.Host/**'
+      - 'tests/Roots.LotusChecks/**'
+      - '.github/workflows/development-lotus.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: development-lotus-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Run model-free Lotus checks
+        run: dotnet run --project tests/Roots.LotusChecks/Roots.LotusChecks.csproj --configuration Release
+      - name: Compile desktop host
+        run: dotnet build src/Wds.Roots.Host/Wds.Roots.Host.csproj --configuration Release

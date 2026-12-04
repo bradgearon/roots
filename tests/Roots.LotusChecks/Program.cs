@@ -220,6 +220,8 @@ var verified=Wds.Roots.Api.Binary.AstroComputeOffer.Verify(offerBytes,offer.Owne
 Check(verified.Available==2&&verified.EstimateMilliseconds(64,64,10)<1000,"Signed measured-rate deadline estimate.");
 var gpu=Wds.Roots.Host.AstroLocalMonitor.ParseNvidia("0, 24576, 15000, 7\n1, 8192, 9000, 10\n0, 24576, 1, 4\n2, 4096, 1024, 90\n");
 Check(gpu.Length==2&&gpu[0].FreeMiB==15000&&gpu[1].Index==2,"GPU inventory bounds and duplicate validation.");
+await DevelopmentLotusChecks.RunAsync();
+Console.WriteLine("Development workspace and scripted operation checks passed.");
 Console.WriteLine("Lotus local concurrency, signed records, movement cursor and chunk fencing checks passed.");
 
 sealed class ControlledTranslation : ITranslationService
