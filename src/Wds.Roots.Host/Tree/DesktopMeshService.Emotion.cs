@@ -94,7 +94,7 @@ internal sealed partial class DesktopMeshService
             var tokens=await backend.TemplateAsync(EmotionVector27.Prompt(post),provider,ct);
             Require();
             // 28 numbers fit well within this small completion budget.
-            var result=await backend.CompleteAsync(provider,tokens,ct,160,0);
+            var result=await backend.CompleteAsync(provider,tokens,ct,160,0,EmotionVector27.Grammar);
             Require();
             if(EmotionVector27.TryParse(result.Text,out var values)){
                 vector=EmotionVector27.Canonical(values);status="ready";
