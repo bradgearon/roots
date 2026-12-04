@@ -25,7 +25,7 @@ internal sealed class DevelopmentWorkspace
         ".toml",".ini",".cmake",".proto",".sh",".ps1",".cmd",".bat",".swift",".vue",".razor"
     };
     static readonly HashSet<string> Special=new(StringComparer.OrdinalIgnoreCase){"CMakeLists.txt","Makefile","Dockerfile","README","LICENSE"};
-    readonly string original,staged;
+    readonly string source,original,staged;
     readonly string[] scope;
     readonly Dictionary<string,DevelopmentFile> initial=new(Paths),current=new(Paths);
     readonly object gate=new();
@@ -39,6 +39,7 @@ internal sealed class DevelopmentWorkspace
         if(Paths.Equals(source,Path.GetPathRoot(source))||!Directory.Exists(source))
             throw new ArgumentException("Select a project directory, not a drive root.");
         RejectLinkedAncestors(source);
+        this.source=source;
         original=Path.GetFullPath(Path.Combine(runDirectory,"original"));
         staged=Path.GetFullPath(Path.Combine(runDirectory,"workspace"));
         if(Within(source,staged)||Within(staged,source))throw new ArgumentException("Workspace cannot contain its own staging directory.");
@@ -78,6 +79,66 @@ internal sealed class DevelopmentWorkspace
         }
     }
 
+    // Reopen only from the committed journal manifests; do not silently
+    // absorb new/modified files from an interrupted or externally edited stage.
+    internal static DevelopmentWorkspace Restore(DevelopmentRequest request,string runDirectory,
+        DevelopmentPersistence saved,CancellationToken ct)=>new(request,runDirectory,saved,ct);
+    DevelopmentWorkspace(DevelopmentRequest request,string runDirectory,DevelopmentPersistence saved,CancellationToken ct)
+    {
+        request.Validate();
+        source=Path.TrimEndingDirectorySeparator(Path.GetFullPath(request.Workspace));
+        original=Path.GetFullPath(Path.Combine(runDirectory,"original"));
+        staged=Path.GetFullPath(Path.Combine(runDirectory,"workspace"));
+        scope=request.Scope.Select(s=>s=="."?".":Relative(s)).Distinct(Paths).ToArray();
+        if(saved.Version!=1||saved.Baseline is not {Length:<=MaxFiles}||
+            saved.Current is not {Length:<=MaxFiles}||!PoeticCache.IsDigest(saved.Revision)||
+            Paths.Equals(source,Path.GetPathRoot(source))||Within(source,staged)||Within(staged,source))
+            throw new InvalidDataException("Invalid retained workspace manifest.");
+        void ReadManifest(string root,DevelopmentFile[] manifest,Dictionary<string,DevelopmentFile> target)
+        {
+            RejectLinkedAncestors(root);
+            if(!Directory.Exists(root))throw new IOException("Retained workspace is missing.");
+            long total=0;
+            foreach(var f in manifest){
+                ct.ThrowIfCancellationRequested();
+                if(f==null||!AllowedFile(f.Path)||!InScope(f.Path)||!PoeticCache.IsDigest(f.Revision)||
+                    f.Bytes is <0 or >FileLimit||!target.TryAdd(f.Path,f))
+                    throw new InvalidDataException("Invalid retained file manifest.");
+                byte[] b=Load(Resolve(root,f.Path,true));
+                if(b.Length!=f.Bytes||Digest(b)!=f.Revision)throw new IOException("Retained source revision mismatch: "+f.Path);
+                total+=b.Length;
+                if(total>MaxTotal)throw new InvalidDataException("Retained workspace byte limit.");
+            }
+            // Reject extra files, including a write that reached disk before
+            // its journal commit. Never follow linked directories.
+            int visited=0;
+            void Scan(string directory,int depth){
+                if(depth>32)throw new IOException("Retained workspace depth limit.");
+                foreach(string entry in Directory.EnumerateFileSystemEntries(directory)){
+                    ct.ThrowIfCancellationRequested();
+                    if(++visited>30000)throw new IOException("Retained workspace entry limit.");
+                    var attr=File.GetAttributes(entry);
+                    if((attr&FileAttributes.ReparsePoint)!=0)throw new IOException("Unexpected linked retained entry.");
+                    if((attr&FileAttributes.Directory)!=0)Scan(entry,depth+1);
+                    else if(!target.ContainsKey(Path.GetRelativePath(root,entry).Replace('\\','/')))
+                        throw new IOException("Unjournaled file in retained workspace.");
+                }
+            }
+            Scan(root,0);
+        }
+        ReadManifest(original,saved.Baseline,initial);
+        ReadManifest(staged,saved.Current,current);
+        if(initial.Keys.Any(p=>!current.ContainsKey(p))||Revision()!=saved.Revision)
+            throw new IOException("Retained workspace revision mismatch; inspect before resuming.");
+        bytes=current.Values.Sum(x=>(long)x.Bytes);
+    }
+
+    internal DevelopmentFile[] Baseline()
+    {
+        lock(gate)return initial.Values.OrderBy(f=>f.Path,StringComparer.Ordinal).ToArray();
+    }
+    internal string SourcePath=>source;
+
     static bool Within(string root,string full)=>Path.GetFullPath(full).StartsWith(
         Path.TrimEndingDirectorySeparator(root)+Path.DirectorySeparatorChar,
         OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal);
@@ -108,8 +169,10 @@ internal sealed class DevelopmentWorkspace
     static void RejectLinkedAncestors(string path)
     {
         for(string? p=Path.GetFullPath(path);p!=null;p=Path.GetDirectoryName(p)){
-            if((Directory.Exists(p)||File.Exists(p))&&(File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0)
-                throw new IOException("Linked or reparse-point workspace paths are not supported.");
+            try{
+                if((File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Linked or reparse-point workspace paths are not supported.");
+            }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
         }
     }
     static string Resolve(string root,string relative,bool file)
@@ -278,6 +341,73 @@ internal sealed class DevelopmentWorkspace
             return Revision();
         }
     }
+    // Owner-only apply primitives. The model never receives these methods
+    // as tools. Check the original baseline immediately before each write.
+    internal string[] OriginalConflicts()
+    {
+        lock(gate){
+            var conflicts=new List<string>();
+            foreach(var f in initial.Values.OrderBy(f=>f.Path,StringComparer.Ordinal)){
+                try{
+                    string path=Resolve(source,f.Path,true);
+                    if(!File.Exists(path)||Digest(Load(path))!=f.Revision)conflicts.Add(f.Path);
+                }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException){
+                    conflicts.Add(f.Path);
+                }
+            }
+            foreach(var f in current.Values.Where(f=>!initial.ContainsKey(f.Path))){
+                try{
+                    string path=Resolve(source,f.Path,true);
+                    if(File.Exists(path)||Directory.Exists(path))conflicts.Add(f.Path);
+                }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException){
+                    conflicts.Add(f.Path);
+                }
+            }
+            return conflicts.ToArray();
+        }
+    }
+    internal bool OriginalMatches(DevelopmentChange change,bool after)
+    {
+        string path=Resolve(source,change.Path,true);
+        string? revision=after?change.After:change.Before;
+        return revision==null?!File.Exists(path)&&!Directory.Exists(path):
+            File.Exists(path)&&Digest(Load(path))==revision;
+    }
+    internal void ApplyOriginal(DevelopmentChange change,bool rollback=false)
+    {
+        lock(gate){
+            if(!Changes().Contains(change))throw new ArgumentException("Unknown workspace change.");
+            string full=Resolve(source,change.Path,true);
+            if(!OriginalMatches(change,after:rollback))
+                throw new IOException("Original changed: "+change.Path);
+            if(rollback&&change.Before==null){
+                // Only remove a file written by this apply attempt if the
+                // exact staged bytes are still present.
+                File.Delete(full);return;
+            }
+            byte[] data;
+            if(rollback){
+                data=Load(Resolve(original,change.Path,true));
+                if(Digest(data)!=change.Before)throw new IOException("Baseline backup changed.");
+            }else data=Verified(Find(change.Path));
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            RejectLinkedAncestors(full);
+            string temp=full+"."+Guid.NewGuid().ToString("N")+".roots-apply";
+            try{
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    stream.Write(data);stream.Flush(true);
+                }
+                if(File.Exists(full)&&!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(temp,File.GetUnixFileMode(full));
+                if(!OriginalMatches(change,after:rollback))throw new IOException("Original changed before replacement: "+change.Path);
+                // Existing file replacement is atomic on a supported local
+                // filesystem, not a cross-process compare-and-swap.
+                if(File.Exists(full)&&OperatingSystem.IsWindows())File.Replace(temp,full,null);
+                else File.Move(temp,full,overwrite:rollback||change.Before!=null);
+            }finally{if(File.Exists(temp))File.Delete(temp);}
+        }
+    }
+
     internal DevelopmentChange[] Changes()
     {
         lock(gate)return current.Values.OrderBy(f=>f.Path,StringComparer.Ordinal)
