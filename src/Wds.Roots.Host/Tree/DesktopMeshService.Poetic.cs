@@ -87,7 +87,7 @@ internal sealed partial class DesktopMeshService
             var p=poeticProvider;
             if(run==Guid.Empty||residentCognitiveRunning||poeticPreparing||poeticActive!=null||p==null||
                 _lifetime.IsCancellationRequested||!PrivateAllowed(peer))return null;
-            if(profile!=null&&!string.Equals(p.Profile,profile,StringComparison.Ordinal))return null;
+            if(!p.CanShare||profile!=null&&!string.Equals(p.Profile,profile,StringComparison.Ordinal))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming){
                 if(poeticArmed!=peer||poeticArmUntil<=DateTimeOffset.UtcNow)return null;
@@ -277,7 +277,7 @@ internal sealed partial class DesktopMeshService
     {
         request.Validate();
         var lease=BeginPoetic(request.Run,request.Peer,null,false,caller)
-            ??throw new InvalidOperationException("Prepare a local model, enable private Mesh, and select one bound peer.");
+            ??throw new InvalidOperationException("Configure a local model and a shared state profile, enable private Mesh, and select one bound peer.");
         var watch=WatchPoeticAsync(lease);
         PoeticJournal? journal=null;string stage="Preparing";
         async Task Emit(PoeticEvent e)
@@ -286,7 +286,7 @@ internal sealed partial class DesktopMeshService
         }
         try{
             journal=new PoeticJournal(request,lease.Provider.Profile);
-            await Emit(new("Preparing","Starting isolated, pinned native inference on this device."));
+            await Emit(new("Preparing","Starting configured native inference on this device."));
             var ct=lease.Token;
             await using var local=await PoeticBackend.StartAsync(lease.Provider,ct);
             var notes=PoeticContext.Parse(request.Notes);
