@@ -47,7 +47,7 @@ internal sealed partial class DesktopMeshService
     }
 
     async Task<T> WithDevelopmentEngineAsync<T>(PoeticLease lease,PoeticPrepared provider,
-        Func<PoeticBackend,CancellationToken,Task<T>> operation)
+        Func<PoeticBackend,CancellationToken,Task<T>> operation,bool developmentThinking=false)
     {
         RequireCognitive(lease);
         var runtime=Volatile.Read(ref compute)??throw new IOException("Astro resource monitor unavailable.");
@@ -70,7 +70,7 @@ internal sealed partial class DesktopMeshService
         }
         Task watch=MonitorAsync();
         try{
-            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId);
+            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking);
             return await operation(engine,stop.Token);
         }finally{stop.Cancel();await watch;}
     }
@@ -80,7 +80,7 @@ internal sealed partial class DesktopMeshService
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         var tokens=await engine.TemplateAsync([new("user",prompt)],deadline.Token,cognitive:true);
         int allowed=Math.Min(limit,PoeticBackend.CognitiveGenerationBudget(tokens.Length));
-        if(allowed<128)throw new InvalidDataException("Development action context exhausted.");
+        if(allowed<Math.Min(128,limit))throw new InvalidDataException("Development action context exhausted.");
         return await engine.CompleteAsync(tokens,allowed,deadline.Token,temperature:0.15);
     };
 
@@ -116,9 +116,55 @@ internal sealed partial class DesktopMeshService
         return index;
     }
 
+    // Separately authorized durable cognitive Lotus per bounded advisory
+    // question. No source, tool calls or workspace permissions are sent.
+    // Local timeout stops polling; the remote durable turn may continue.
+    async Task<DevelopmentAdvisorReply> AskDevelopmentAdvisorAsync(string peer,string question,
+        DevelopmentRunner runner,CancellationToken ct)
+    {
+        if(peer==_identity.Pin||!PrivateAllowed(peer))
+            throw new ArgumentException("Advisory Axon must be a currently bound private peer.");
+        if(string.IsNullOrWhiteSpace(question)||question.Length>500||
+            question.Any(char.IsControl)||question.Contains("://",StringComparison.Ordinal)||
+            question.Contains('\\')||question.Contains('/')||question.Contains('<')||question.Contains('>')||
+            question.Contains('{')||question.Contains('}'))
+            throw new ArgumentException("Use a concise technical question, not code, URLs, credentials or paths.");
+        var id=Guid.NewGuid();
+        var address=new CognitiveLotusAddress(peer,id).ToString();
+        runner.Record("advisor","AdvisorRequested",address);
+        var objective="Provide a concise technical advisory answer, at most 1800 characters. "+
+            "Do not request tools or workspace access. State assumptions and uncertainty; do not invent exact API signatures. "+
+            "Answer only this technical question: "+question;
+        var created=await CreateCognitiveOnAsync(peer,new CognitiveCreate(id,"Development advisory question",objective),ct);
+        if(created.Info.Address!=address||created.Info.Worker!=null)throw new InvalidDataException("Advisory Lotus correlation.");
+        int after=0;
+        while(after<256){
+            ct.ThrowIfCancellationRequested();
+            if(!PrivateAllowed(peer))throw new IOException("Advisory permission withdrawn.");
+            var view=await OpenCognitiveAsync(new CognitiveOpen(address,after),ct);
+            foreach(var e in view.Events){
+                after=e.Sequence;
+                if(e.RequestId!=id)continue;
+                if(e.Kind=="Output"){
+                    if(e.Actor!=peer||string.IsNullOrWhiteSpace(e.Text)||e.Text.Length>2400||
+                        e.Text.Contains("<think>",StringComparison.OrdinalIgnoreCase)||e.Text.Contains("</think>",StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Advisory answer bounds or identity.");
+                    return new(e.Text,address);
+                }
+                if(e.Kind is "Failed" or "Interrupted")
+                    throw new IOException("Advisory Lotus did not complete.");
+            }
+            if(view.Events.Length==0)await Task.Delay(750,ct);
+        }
+        throw new IOException("Advisory stream exceeded its bounded event cursor.");
+    }
+
     internal async Task<DevelopmentResult> RunDevelopmentAsync(DevelopmentRequest request,CancellationToken caller)
     {
         request.Validate();
+        var options=request.Reasoning??new DevelopmentReasoningOptions();
+        if(options.AdvisorPeer!=null&&(options.AdvisorPeer==_identity.Pin||!PrivateAllowed(options.AdvisorPeer)))
+            throw new ArgumentException("Select a currently bound private advisory peer.");
         var knowledgePeers=request.KnowledgePeers??[];
         foreach(string peer in knowledgePeers)if(!PrivateAllowed(peer))
             throw new ArgumentException("Select only currently bound private knowledge peers.");
@@ -151,12 +197,16 @@ internal sealed partial class DesktopMeshService
                 new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
             runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct));
+            DevelopmentReasoningBackend ReasoningBackend(PoeticBackend engine)=>new(
+                options.MeasureUncertainty?engine.ProbeDevelopmentAsync:null,
+                options.NativeThinking?engine.ThinkDevelopmentAsync:null,
+                options.AdvisorPeer==null?null:(question,ct)=>AskDevelopmentAdvisorAsync(options.AdvisorPeer,question,runner,ct));
             checkpoint=Path.Combine(directory,"understanding.bin");
             (PoeticCheckpoint Manifest,int[] Tokens)? retained=null;
 
             // First Spark session performs the single understanding stage.
             await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
-                await runner.ExecuteAsync(DevelopmentOperations.Understand,DevelopmentGenerator(engine),ct);
+                await runner.ExecuteAsync(DevelopmentOperations.Understand,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
                 try{retained=await SaveUnderstandingAsync(engine,runner,request.Run,checkpoint,ct);}
                 catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                     System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
@@ -164,7 +214,7 @@ internal sealed partial class DesktopMeshService
                     runner.Record("context","CheckpointUnavailable","Rebuild from durable understanding: "+e.GetType().Name);
                 }
                 return true;
-            });
+            },developmentThinking:options.NativeThinking);
 
             // Switch to FunctionGemma on the same exclusive slot. No
             // weights, KV bytes or file-system tools are sent to it.
@@ -199,10 +249,10 @@ internal sealed partial class DesktopMeshService
                             runner.Record(operation,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                         }
                     }
-                    await runner.ExecuteAsync(operation,DevelopmentGenerator(engine),ct);
+                    await runner.ExecuteAsync(operation,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
                 }
                 return true;
-            });
+            },developmentThinking:options.NativeThinking);
             runner.Finish("Completed",runner.CompletionDetail);
             return runner.Result();
         }catch(OperationCanceledException) when(runner!=null){
