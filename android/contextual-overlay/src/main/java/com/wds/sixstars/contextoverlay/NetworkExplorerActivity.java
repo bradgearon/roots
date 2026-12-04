@@ -16,7 +16,25 @@ public final class NetworkExplorerActivity extends Activity {
     private EditText query;
     private TextView status,policy,searchButton;
     private LinearLayout nearby,remote,publicSamples;
-    private boolean busy,closed,initialBrowse;
+    private boolean busy,closed,initialBrowse,visible,presenceLoading;
+    private final android.os.Handler presenceUi=new android.os.Handler(android.os.Looper.getMainLooper());
+    private String presenceFingerprint="";
+    private final Runnable presenceRefresh=new Runnable(){public void run(){
+        if(!visible||closed)return;
+        AxonDeviceService.refreshPresence(NetworkExplorerActivity.this);
+        if(!presenceLoading&&!busy&&!work.isShutdown()){
+            presenceLoading=true;
+            work.execute(()->{
+                try{
+                    var snapshot=EncounterBindings.get(NetworkExplorerActivity.this).snapshot();
+                    String state=snapshot.peers().stream().map(p->p.binding().peer()+":"+AxonPresence.label(p.binding().peer(),p.blocked())+":"+p.received()+":"+p.label()).collect(java.util.stream.Collectors.joining("|"));
+                    var footprints=BinaryFootprintStore.get(NetworkExplorerActivity.this).snapshot();
+                    runOnUiThread(()->{presenceLoading=false;if(visible&&!closed&&!state.equals(presenceFingerprint)){presenceFingerprint=state;renderNearby(snapshot,footprints);}});
+                }catch(Exception e){runOnUiThread(()->presenceLoading=false);}
+            });
+        }
+        presenceUi.postDelayed(this,2000);
+    }};
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
         LinearLayout shell=RootsUi.shell(this);shell.addView(RootsUi.header(this,getString(R.string.roots_ui_network),getString(R.string.roots_ui_network_sub)));
@@ -48,13 +66,10 @@ public final class NetworkExplorerActivity extends Activity {
     @Override protected void onResume(){
         super.onResume();
         policy.setText(EncounterSettings.enabled(this) ? getString(R.string.roots_ui_nearby_automatic_binding_enabled) : getString(R.string.roots_ui_nearby_automatic_binding_off));
-        if(!work.isShutdown())work.execute(()->{
-            var snapshot=EncounterBindings.get(this).snapshot();
-            var footprints=BinaryFootprintStore.get(this).snapshot();
-            runOnUiThread(()->{if(!closed)renderNearby(snapshot,footprints);});
-        });
+        visible=true;presenceFingerprint="initial";presenceUi.removeCallbacks(presenceRefresh);presenceUi.post(presenceRefresh);
         if(initialBrowse){initialBrowse=false;search();}
     }
+    @Override protected void onPause(){visible=false;presenceUi.removeCallbacks(presenceRefresh);super.onPause();}
     private void configure(){
         EditText field=new EditText(this);field.setText(ExternalDirectory.seeds(this));field.setHint("/ip4/…/tcp/8240/p2p/…");field.setMinLines(3);
         field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
@@ -111,5 +126,5 @@ public final class NetworkExplorerActivity extends Activity {
             row.addView(RootsUi.text(this,getString(R.string.roots_ui_signature_verified_discovered_directory_only),13,RootsUi.ACCENT,true));
         }
     }
-    @Override protected void onDestroy(){closed=true;work.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;presenceUi.removeCallbacks(presenceRefresh);work.shutdownNow();super.onDestroy();}
 }
