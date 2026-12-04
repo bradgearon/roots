@@ -37,11 +37,18 @@ internal sealed partial class DesktopPublicAxonService
     }
     async Task PollBoundPeerAsync(Peer peer,CancellationToken token)
     {
-        if(!IsBound(peer.Id)||!IPAddress.TryParse(peer.Host,out var address)||!LocalCognitiveRoute(address))return;
+        if(!IPAddress.TryParse(peer.Host,out var address)||!LocalCognitiveRoute(address))return;
+        await PollBoundAxonAsync(peer.Id,new IPEndPoint(address,DesktopAxonDiscovery.Port),token);
+    }
+    internal async Task PollBoundAxonAsync(string peer,IPEndPoint endpoint,CancellationToken token,MeshNetworkProfile? fixture=null)
+    {
+        if(!IsBound(peer)||!(fixture?.Allow(endpoint.Address,null)??(endpoint.Port==DesktopAxonDiscovery.Port&&LocalCognitiveRoute(endpoint.Address))))
+            throw new IOException("Bound Axon return route unavailable.");
+        var address=endpoint.Address;
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));var ct=deadline.Token;
         using var client=new TcpClient(AddressFamily.InterNetwork);
-        await client.ConnectAsync(address,DesktopAxonDiscovery.Port,ct);client.NoDelay=true;
+        await client.ConnectAsync(address,endpoint.Port,ct);client.NoDelay=true;
         using var tls=new SslStream(client.GetStream(),false,(_,certificate,_,_)=>{
             if(certificate==null)return false;
             using var cert=X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
@@ -52,9 +59,9 @@ internal sealed partial class DesktopPublicAxonService
             TargetHost=address.ToString(),EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
             CertificateRevocationCheckMode=X509RevocationMode.NoCheck},ct);
         using var key=Key();
-        using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,true,peer.Id,ct);
+        using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,true,peer,ct);
         await PollControlAsync(channel,ct);
-        ObserveControlRoute(peer.Id,address);
+        ObserveControlRoute(peer,address);
     }
     internal async Task PollControlAsync(DesktopRepChannel channel,CancellationToken ct)
     {
