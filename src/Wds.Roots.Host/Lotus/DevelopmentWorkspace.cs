@@ -81,6 +81,19 @@ internal sealed class DevelopmentWorkspace
 
     // Reopen only from the committed journal manifests; do not silently
     // absorb new/modified files from an interrupted or externally edited stage.
+    internal static void ValidateSourceGrant(string source,string[] scope)
+    {
+        source=Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
+        if(Paths.Equals(source,Path.GetPathRoot(source))||!Directory.Exists(source))
+            throw new ArgumentException("Choose a project directory, not a drive root.");
+        RejectLinkedAncestors(source);
+        foreach(string part in scope){
+            string full=part=="."?source:Resolve(source,part,false);
+            if(!Directory.Exists(full)&&(!File.Exists(full)||!AllowedFile(part)))
+                throw new ArgumentException("Workspace scope is missing or unsupported.");
+        }
+    }
+
     internal static DevelopmentWorkspace Restore(DevelopmentRequest request,string runDirectory,
         DevelopmentPersistence saved,CancellationToken ct)=>new(request,runDirectory,saved,ct);
     DevelopmentWorkspace(DevelopmentRequest request,string runDirectory,DevelopmentPersistence saved,CancellationToken ct)
