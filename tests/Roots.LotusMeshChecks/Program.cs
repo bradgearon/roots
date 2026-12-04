@@ -93,7 +93,7 @@ try{
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions{
             TargetHost="localhost",EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},deadline.Token);
         using var channel=await DesktopRepChannel.OpenOverTlsAsync(tls,key,true,encounterId,deadline.Token);
-        string operation="lotus.cognitive."+op+".v1";
+        string operation=op=="presence"?"axon.presence.v1":"lotus.cognitive."+op+".v1";
         var request=new JsonObject{["version"]=1,["op"]=operation,["data"]=JsonSerializer.SerializeToNode(payload,json)};
         if(paired)request["pairing_proofs"]=new JsonArray(JsonValue.Create(CognitivePairingAuthority.Proof(pairedCredential,
             encounterId,DesktopRepChannel.Fingerprint(key),channel.ChannelBinding,operation)));
@@ -101,6 +101,12 @@ try{
         return await channel.ReadAsync(deadline.Token);
     }
     T Data<T>(JsonObject reply)=>reply["data"]!.Deserialize<T>(json)!;
+    string presenceNonce=Guid.NewGuid().ToString("N");
+    var presence=await Call(phone,"presence",new{nonce=presenceNonce});
+    Check(presence["op"]?.GetValue<string>()=="axon.presence.v1"&&
+        presence["data"]?["identity"]?.GetValue<string>()==encounterId&&
+        presence["data"]?["nonce"]?.GetValue<string>()==presenceNonce,"Presence is authenticated and correlated.");
+    Check((await Call(outsider,"presence",new{nonce=presenceNonce})).ContainsKey("error"),"Unbound peers cannot probe bound control.");
     var catalog=Data<CognitiveCatalogPage>(await Call(phone,"catalog",new CognitiveCatalog()));
     Check(catalog.Primary==encounterId&&catalog.CanCreate&&catalog.Workers.Any(p=>p.Pin==participantId&&!p.CanWork),
         "Leader offers existing bound Encounter participants.");
@@ -146,4 +152,54 @@ try{
     leader.BlockPublic(participantId,true);
     Check((await Call(participant,"open",new CognitiveOpen(ea)))["error"]?.GetValue<string>()=="lotus_encounter_binding_required","Blocking existing Axon revokes access.");
     Console.WriteLine("Encounter-only TLS Lotus creation, selection, input, join and access isolation passed.");
+    // A desktop-originated session is usable even when the desktop's
+    // incoming route cannot be reached by the phone. Run the production
+    // reverse connector against an isolated phone-side TLS fixture.
+    string relayDirectory=Path.Combine(dir,"return-route");
+    Directory.CreateDirectory(Path.Combine(relayDirectory,"subscriptions"));
+    File.WriteAllText(Path.Combine(relayDirectory,"subscriptions",phoneId+".axon"),JsonSerializer.Serialize(new{
+        Id=phoneId,Root="",After="",Received=0L,Blocked=false,Host="127.0.0.1",Via="IP",Status="Bound",LastSeen=1L
+    }));
+    using var fixtureTls=new DesktopMeshIdentity(Path.Combine(dir,"return-route-tls"));
+    await using var relay=new DesktopPublicAxonService(null!,Directory.GetCurrentDirectory(),relayDirectory,discover:false);
+    int fulfilled=0;
+    relay.StartCognitiveControl(fixtureTls.Certificate,(actor,binding,request)=>{
+        Check(actor==phoneId&&binding.Length==64,"Reverse control uses authenticated caller and transcript.");
+        Check(request["op"]?.GetValue<string>()=="lotus.cognitive.open.v1","Reverse delivery preserves capability.");
+        Interlocked.Increment(ref fulfilled);
+        return new JsonObject{["version"]=1,["op"]="lotus.cognitive.open.v1",["session"]=true,["data"]=new JsonObject{["fixture"]=true}};
+    },Network());
+    var phoneListener=new TcpListener(IPAddress.Loopback,0);
+    phoneListener.Start();
+    try{
+        var endpoint=(IPEndPoint)phoneListener.LocalEndpoint;
+        string desireId=Guid.NewGuid().ToString("D");
+        var servePhone=Task.Run(async()=>{
+            using var accepted=await phoneListener.AcceptTcpClientAsync(deadline.Token);
+            using var stream=new SslStream(accepted.GetStream(),false);
+            await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{
+                ServerCertificate=fixtureTls.Certificate,EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},deadline.Token);
+            using var channel=await DesktopRepChannel.OpenOverTlsAsync(stream,phone,false,relay.Identity,deadline.Token);
+            var poll=await channel.ReadAsync(deadline.Token);
+            Check(poll["op"]?.GetValue<string>()=="axon.control.poll.v1","Desktop initiates a shared control poll.");
+            string nonce=poll["nonce"]!.GetValue<string>();
+            await channel.SendAsync(new JsonObject{
+                ["version"]=1,["op"]="axon.control.poll.v1",["nonce"]=nonce,
+                ["requests"]=new JsonArray(new JsonObject{["id"]=desireId,
+                    ["request"]=new JsonObject{["version"]=1,["op"]="lotus.cognitive.open.v1",["data"]=new JsonObject()}})
+            },deadline.Token);
+            var response=await channel.ReadAsync(deadline.Token);
+            Check(response["op"]?.GetValue<string>()=="axon.control.results.v1"&&response["nonce"]?.GetValue<string>()==nonce&&
+                response["results"]?[0]?["id"]?.GetValue<string>()==desireId&&
+                response["results"]?[0]?["response"]?["data"]?["fixture"]?.GetValue<bool>()==true,"Return route correlates the actual result.");
+        });
+        await relay.PollBoundAxonAsync(phoneId,endpoint,deadline.Token,Network());
+        await servePhone;
+        Check(fulfilled==1,"One queued request fulfilled exactly once.");
+        relay.SetBlocked(phoneId,true);
+        await Reject(()=>relay.PollBoundAxonAsync(phoneId,endpoint,deadline.Token,Network()));
+        Check(fulfilled==1,"Revoked peer cannot use return route.");
+    }finally{phoneListener.Stop();}
+    Console.WriteLine("Authenticated Axon presence and desktop-originated control route passed.");
+
 }finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
