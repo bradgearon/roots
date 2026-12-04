@@ -161,6 +161,7 @@ internal sealed partial class DesktopMeshService
             var settings=selection.Settings;
             if(settings==null)return new(null,selection.Block??"lotus_experimental_provider_invalid");
             if(worker!=null&&!PrivateAllowed(worker))return new(null,"lotus_worker_unbound");
+            if(worker!=null&&settings.StateProfile==null)return new(null,"lotus_state_profile_required","Set the same operator-declared stateProfile on both nodes for numerical state exchange.");
             if(owner!=_identity.Pin&&compute!=null){
                 try{
                     long bytes=new FileInfo(settings.ModelPath).Length;
@@ -445,7 +446,7 @@ internal sealed partial class DesktopMeshService
         {
             var p=poeticProvider;
             if(p==null||residentCognitiveRunning||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested||
-                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&!PrivateAllowed(peer))return null;
+                profile!=null&&p.Profile!=profile||peer!=_identity.Pin&&(!PrivateAllowed(peer)||!p.CanShare))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming)
             {
@@ -507,11 +508,11 @@ internal sealed partial class DesktopMeshService
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
-        diagnostic.Stage="Mapped engine/model validation";
+        diagnostic.Stage="Mapped engine/model selection";
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
         if(!PreparedFor(settings))
         {
-            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
+            CognitiveStore.Record(turn,"Stage",_identity.Pin,"Selecting the configured local engine and model.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         string profile;
@@ -582,7 +583,7 @@ internal sealed partial class DesktopMeshService
             {
                 diagnostic.Stage="Native KV prefill";
                 var prefill=await engine.CompleteAsync(tokens,0,ct);
-                Stage("Native KV prefilled.",prefill.Metrics);
+                Stage("Native KV prefilled; any sampled next token was discarded.",prefill.Metrics);
                 if(localPaged){
                     // One-device experiment: export and restore the actual
                     // native page representation. Pages remain private and
