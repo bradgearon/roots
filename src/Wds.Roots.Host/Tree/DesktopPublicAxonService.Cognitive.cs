@@ -27,6 +27,8 @@ internal sealed partial class DesktopPublicAxonService
     internal bool IsBound(string id){lock(_gate)return _peers.TryGetValue(id,out var peer)&&!peer.Blocked;}
     internal void StartCognitiveControl(X509Certificate2 certificate,Func<string,string,JsonObject,JsonObject> handle,MeshNetworkProfile? networkProfile=null)
     {
+        Volatile.Write(ref controlHandler,handle);
+        if(networkProfile==null)reverseControlWorker=Task.Run(()=>ReverseControlLoopAsync(_lifetime.Token));
         try{
             var tcp=new TcpListener(networkProfile?.ListenAddress??IPAddress.Any,networkProfile?.ListenPort??DesktopAxonDiscovery.Port);
             tcp.Start(8);cognitiveListener=tcp;
@@ -129,6 +131,7 @@ internal sealed partial class DesktopPublicAxonService
     async Task StopCognitiveControlAsync()
     {
         cognitiveListener?.Stop();cognitiveDiscovery?.Dispose();
+        if(reverseControlWorker!=null)await reverseControlWorker;
         if(cognitiveAccept!=null)await cognitiveAccept;
         if(cognitiveAdvertise!=null)await cognitiveAdvertise;
         await Task.WhenAll(cognitiveConnections.Values.ToArray());
