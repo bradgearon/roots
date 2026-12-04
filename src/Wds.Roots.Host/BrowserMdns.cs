@@ -51,12 +51,12 @@ internal sealed class BrowserMdns : IAsyncDisposable
             {
                 Join();
                 long now=Environment.TickCount64;
-                foreach(var ip in _joined.ToArray()){
-                    if(_announced.TryGetValue(ip,out long last)&&now-last<60_000)continue;
+                foreach(var interfaceIp in _joined.ToArray()){
+                    if(_announced.TryGetValue(interfaceIp,out long last)&&now-last<60_000)continue;
                     try{
-                        _udp.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,ip.GetAddressBytes());
-                        await _udp.SendAsync(Announcement(_name,ip),new IPEndPoint(Group,5353),_stop.Token);
-                        _announced[ip]=now;
+                        _udp.Client.SetSocketOption(SocketOptionLevel.IP,SocketOptionName.MulticastInterface,interfaceIp.GetAddressBytes());
+                        await _udp.SendAsync(Announcement(_name,interfaceIp),new IPEndPoint(Group,5353),_stop.Token);
+                        _announced[interfaceIp]=now;
                     }catch(SocketException){}
                 }
                 using var tick = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
