@@ -239,6 +239,46 @@ internal sealed partial class DesktopMeshService
         throw new IOException("Remote design event cursor exhausted.");
     }
 
+    (DevelopmentSavedRequest Saved,DevelopmentResult Result,DevelopmentWorkspace Workspace,string ReceiptPath) OpenDevelopmentForApply(Guid run,CancellationToken ct)
+    {
+        string directory=DevelopmentDirectory(run);
+        var saved=SavedDevelopmentRequest(run);
+        var result=ReadDevelopmentFile<DevelopmentResult>(Path.Combine(directory,"result.json"),8*1024*1024);
+        if(result.Run!=run||result.Status!="Completed")
+            throw new InvalidOperationException("Only a completed development run is eligible for apply.");
+        var workspace=DevelopmentWorkspace.Restore(saved.Request,directory,
+            result.Persistence??throw new InvalidDataException("Run predates resumable state."),ct);
+        return(saved,result,workspace,Path.Combine(directory,"apply.json"));
+    }
+    internal DevelopmentApplyPreview PreviewDevelopmentApply(Guid run)
+    {
+        lock(_gate){
+            if(developmentApplying||poeticActive?.Run==run||_lifetime.IsCancellationRequested)
+                throw new InvalidOperationException("Development workspace is busy.");
+        }
+        var open=OpenDevelopmentForApply(run,_lifetime.Token);
+        return DevelopmentApplyTransaction.Preview(open.Saved.Request,open.Result,open.Workspace,open.ReceiptPath);
+    }
+    internal DevelopmentApplyReceipt DevelopmentApplyStatus(Guid run)
+    {
+        var receipt=ReadDevelopmentFile<DevelopmentApplyReceipt>(Path.Combine(DevelopmentDirectory(run),"apply.json"),8*1024*1024);
+        if(receipt.Run!=run)throw new InvalidDataException("Apply receipt identity.");
+        return receipt;
+    }
+    internal DevelopmentApplyReceipt ApplyDevelopment(DevelopmentApplyRequest approval,CancellationToken caller)
+    {
+        lock(_gate){
+            if(developmentApplying||poeticActive!=null||_lifetime.IsCancellationRequested)
+                throw new InvalidOperationException("Development workspace is busy.");
+            developmentApplying=true;
+        }
+        try{
+            using var stop=CancellationTokenSource.CreateLinkedTokenSource(caller,_lifetime.Token);
+            var open=OpenDevelopmentForApply(approval.Run,stop.Token);
+            return DevelopmentApplyTransaction.Apply(approval,open.Saved.Request,open.Result,open.Workspace,open.ReceiptPath,stop.Token);
+        }finally{lock(_gate)developmentApplying=false;}
+    }
+
     internal Task<DevelopmentResult> RunDevelopmentAsync(DevelopmentRequest request,CancellationToken caller)=>
         RunDevelopmentCoreAsync(request,false,caller);
     internal Task<DevelopmentResult> ResumeDevelopmentAsync(Guid run,CancellationToken caller)=>
