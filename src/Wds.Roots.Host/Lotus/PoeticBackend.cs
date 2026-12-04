@@ -95,6 +95,9 @@ internal sealed class PoeticBackend : IAsyncDisposable
 {
     static int Port=>LotusNodeInstance.InferencePort;
     internal const int Context=4096,MaxPrompt=3000,WriteTokens=320;
+    internal const int CognitivePromptLimit=Context-2;
+    internal static int CognitiveGenerationBudget(int promptTokens)=>promptTokens is >=1 and <=CognitivePromptLimit?
+        Context-promptTokens-1:throw new ArgumentException("Prompt exceeds the native context window.");
     readonly HttpClient http;
     readonly ManagedModelProcess process;
     readonly string alias,directory;
@@ -169,7 +172,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             owned=ManagedModelProcess.Start(start,quest.Observe,name:"Poetic Lotus");
             client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){
                 BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
-                MaxResponseContentBufferSize=512*1024};
+                MaxResponseContentBufferSize=2*1024*1024};
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
             var instance=new PoeticBackend(client,owned,alias,dir,quest);
             await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
@@ -205,19 +208,19 @@ internal sealed class PoeticBackend : IAsyncDisposable
         return document.RootElement.Clone();
     }
     internal sealed record Chat(string role,string content);
-    internal async Task<int[]> TemplateAsync(Chat[] messages,CancellationToken ct)
+    internal async Task<int[]> TemplateAsync(Chat[] messages,CancellationToken ct,bool cognitive=false)
     {
         var formatted=await Post("apply-template",new {messages,chat_template_kwargs=new {enable_thinking=false}},ct);
         string prompt=formatted.GetProperty("prompt").GetString()??throw new InvalidDataException("Missing chat template.");
-        if(prompt.Length>32000)throw new InvalidDataException("Poetic template limit.");
+        if(prompt.Length>(cognitive?128000:32000))throw new InvalidDataException("Poetic template limit.");
         var tokenized=await Post("tokenize",new {content=prompt,add_special=true,parse_special=true},ct);
         int[] tokens=tokenized.GetProperty("tokens").EnumerateArray().Select(x=>x.GetInt32()).ToArray();
-        if(tokens.Length is <1 or >MaxPrompt||tokens.Any(x=>x<0))throw new InvalidDataException("Poetic prompt token limit.");
+        if(tokens.Length<1||tokens.Length>(cognitive?CognitivePromptLimit:MaxPrompt)||tokens.Any(x=>x<0))throw new InvalidDataException("Poetic prompt token limit.");
         return tokens;
     }
     internal async Task<(string Text,PoeticMetrics Metrics)> CompleteAsync(int[] tokens,int predict,CancellationToken ct,double temperature=0.75)
     {
-        if(tokens.Length is <1 or >MaxPrompt||tokens.Any(x=>x<0)||predict is <0 or >WriteTokens)
+        if(tokens.Length is <1 or >CognitivePromptLimit||tokens.Any(x=>x<0)||predict<0||predict>CognitiveGenerationBudget(tokens.Length))
             throw new ArgumentException("Poetic prompt or generation bounds.");
         var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
             stream=false,temperature,seed=731,return_tokens=false},ct);
@@ -231,7 +234,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         if(metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
             metrics.GeneratedTokens<0||metrics.GeneratedTokens>predict+4||
             !double.IsFinite(metrics.PromptMs)||!double.IsFinite(metrics.GenerationMs)||metrics.PromptMs<0||metrics.GenerationMs<0||
-            text.Length>12000||predict==0&&(text.Length!=0||metrics.GeneratedTokens!=0)||
+            text.Length>CognitiveLotusStore.MaxOutputCharacters||predict==0&&(text.Length!=0||metrics.GeneratedTokens!=0)||
             predict>0&&string.IsNullOrWhiteSpace(text))
             throw new InvalidDataException("Native completion metrics or result bounds.");
         return(text.Trim(),quest.Add(metrics));
@@ -286,7 +289,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         if(!string.Equals(Path.GetFullPath(index.FilePath),Path.GetFullPath(FileFor(m.Revision)),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Unexpected slot path.");
         int[] tokens=PoeticCache.ReadSlotTokens(index.FilePath);
-        if(tokens.Length!=m.Tokens||tokens.Length>MaxPrompt)throw new InvalidDataException("Native restored token count.");
+        if(tokens.Length!=m.Tokens||tokens.Length>CognitivePromptLimit)throw new InvalidDataException("Native restored token count.");
         var reply=await Post("slots/0?action=restore",new {filename=Path.GetFileName(index.FilePath)},ct);
         if(reply.GetProperty("id_slot").GetInt32()!=0||reply.GetProperty("n_restored").GetInt32()!=m.Tokens||
             reply.GetProperty("n_read").GetInt64()!=m.Bytes)
