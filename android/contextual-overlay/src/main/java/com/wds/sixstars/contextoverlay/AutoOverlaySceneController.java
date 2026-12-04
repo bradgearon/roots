@@ -65,7 +65,7 @@ final class AutoOverlaySceneController {
     private Map<String,EmotionVector27> emotionScores=Map.of();
     private List<EmotionAnchor> emotionAnchors=List.of();
     private final Map<String,EmotionControl> emotionControls=new HashMap<>();
-    private record EmotionAnchor(String id,String fingerprint,Rect bounds,String timestamp,boolean replacesTime){}
+    private record EmotionAnchor(String id,String fingerprint,Rect bounds,Rect alternateBounds,String timestamp,boolean replacesTime){}
     private static final class EmotionControl {
         TextView view; WindowManager.LayoutParams params; EmotionAnchor anchor; EmotionVector27 score;
         boolean showTime; int fill,foreground;
@@ -260,7 +260,7 @@ final class AutoOverlaySceneController {
                 XEmotionHeader header=candidate.emotionHeader;
                 if(candidate.emotionEligible&&header!=null)
                     anchors.add(new EmotionAnchor(candidate.fingerprint+"@"+candidate.order,candidate.fingerprint,
-                        new Rect(header.bounds),header.timestamp,header.replacesTime));
+                        new Rect(header.bounds),header.alternateBounds==null?null:new Rect(header.alternateBounds),header.timestamp,header.replacesTime));
             }
         if(!emotionAnchors.equals(anchors)){emotionAnchors=List.copyOf(anchors);frames.request();}
     }
@@ -304,13 +304,19 @@ final class AutoOverlaySceneController {
     private void renderEmotions(AutoInlineThemeService.Palette palette,Set<String> presentNameControls){
         Set<String> present=new HashSet<>();
         if(positions.isTrusted()&&preferences.enabled()&&preferences.remoteEmotionEnabled()&&preferences.autoPreview()){
-            for(EmotionAnchor anchor:emotionAnchors){
+            for(EmotionAnchor measured:emotionAnchors){
+                EmotionAnchor anchor=measured;
                 EmotionVector27 score=emotionScores.get(anchor.fingerprint());
                 Rect r=anchor.bounds();
                 if(score==null||r.width()<=0||r.height()<=0||r.top<statusBarHeight())continue;
                 // Name details can also appear later when a translation
                 // overflows. Never let a gutter rating obscure that action.
-                if(!anchor.replacesTime()&&overlapsNameAction(r,presentNameControls))continue;
+                if(!anchor.replacesTime()&&overlapsNameAction(r,presentNameControls)){
+                    Rect alt=anchor.alternateBounds();
+                    if(alt==null||alt.top<statusBarHeight()||overlapsNameAction(alt,presentNameControls))continue;
+                    r=alt;
+                    anchor=new EmotionAnchor(anchor.id(),anchor.fingerprint(),alt,null,anchor.timestamp(),false);
+                }
                 if(!present.add(anchor.id()))continue;
                 EmotionControl control=emotionControls.get(anchor.id());
                 int fill=flatTint(palette,false);
