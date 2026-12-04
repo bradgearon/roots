@@ -54,6 +54,7 @@ internal sealed class DevelopmentLotusWindow:Form
         Add(left,Heading("Retained development runs"));Add(left,runs,SizeType.Percent,100);
         Add(left,Bar(Button("Refresh",RefreshAsync),Button("Resume",()=>ControlAsync("resume")),Button("Cancel",()=>ControlAsync("cancel"))));
         Add(left,Button("Open staged workspace",OpenWorkspaceAsync));
+        Add(left,Button("Diagnostics",DiagnosticsAsync));
         Add(left,Button("Review / apply changes",ApplyAsync));
         Add(left,Button("Apply receipt",ApplyStatusAsync));
         Add(right,Heading("Local intelligence mapping"));
@@ -228,6 +229,27 @@ internal sealed class DevelopmentLotusWindow:Form
             foreach(var e in result.Events.TakeLast(30))b.AppendLine(e.Operation+" · "+e.Kind+" · "+e.Detail);
             if(output.Text!=b.ToString())output.Text=b.ToString();
         }catch(IOException) when(view.Status is "Queued" or "Running"){output.Text="Preparing workspace…";}
+        catch(IOException) when(view.Status is "Failed" or "Interrupted"){
+            output.Text="Run "+view.Run+"\r\n"+view.Status+": "+view.Detail+"\r\nNo current workspace journal. Open Diagnostics for the failure details.";
+        }
+    }
+    async Task DiagnosticsAsync()
+    {
+        Guid run=SelectedRun();
+        var report=await Get<JsonElement>(Prefix+run+"/diagnostics");
+        string path=report.GetProperty("path").GetString()??"";
+        string detail=report.GetProperty("text").GetString()??"";
+        using var dialog=new Form{Text="Development diagnostics · "+run.ToString("N")[..8],
+            StartPosition=FormStartPosition.CenterParent,Size=new Size(1000,700),MinimumSize=new Size(600,350)};
+        var log=new TextBox{Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false,
+            Text=path+"\r\n\r\n"+detail.Replace("\r\n","\n").Replace("\n","\r\n")};
+        var buttons=new FlowLayoutPanel{Dock=DockStyle.Bottom,AutoSize=true};
+        var copy=new Button{Text="Copy diagnostics",AutoSize=true};copy.Click+=(_,_)=>Clipboard.SetText(log.Text);
+        var open=new Button{Text="Open log folder",AutoSize=true,Enabled=Directory.Exists(Path.GetDirectoryName(path))};
+        open.Click+=(_,_)=>Process.Start(new ProcessStartInfo(Path.GetDirectoryName(path)!){UseShellExecute=true});
+        buttons.Controls.Add(copy);buttons.Controls.Add(open);
+        dialog.Controls.Add(log);dialog.Controls.Add(buttons);log.SelectionStart=log.TextLength;log.ScrollToCaret();
+        dialog.ShowDialog(this);
     }
     async Task OpenWorkspaceAsync()
     {

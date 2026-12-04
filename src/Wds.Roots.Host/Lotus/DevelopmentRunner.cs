@@ -82,6 +82,7 @@ internal sealed class DevelopmentRunner
         if(retained==null)Record(DevelopmentOperations.Understand,"Workspace",$"{workspace.Count} files snapshotted; {workspace.Skipped} entries excluded.");
         else Record("runtime","Resumed","Verified retained workspace and operation cursor. Prior steps and reservations remain charged.");
     }
+    internal DevelopmentDiagnostics? Diagnostics {get;set;}
     internal DevelopmentResult Result()=>new(request.Run,status,operations.ToArray(),
         new(outcomes,StringComparer.Ordinal),workspace.Changes(),events.ToArray(),digest,validations.ToArray(),reasoningReceipts.ToArray(),
         new DevelopmentPersistence(1,workspace.Baseline(),workspace.Inventory(),workspace.Revision(),attempts,
@@ -92,6 +93,7 @@ internal sealed class DevelopmentRunner
     {
         if(events.Count>=512)throw new InvalidOperationException("Development journal event limit.");
         events.Add(new(operation,kind,detail,DateTimeOffset.UtcNow,metrics));Save();
+        Diagnostics?.Write(operation,kind+(kind is "Started" or "Continued" or "Tool" or "ToolError" or "Failed" or "Interrupted"?": "+detail:""));
     }
     internal void SetPlan(IEnumerable<string> selected)
     {
@@ -317,15 +319,18 @@ internal sealed class DevelopmentRunner
             bool stepSettled=false;
             try{
             (string Text,PoeticMetrics Metrics) answer;
+            Diagnostics?.Write(operation,$"Action {step}/{budget.Steps}; generation allowance {budget.AnswerTokens} tokens.");
             try{answer=await generate(Prompt(operation,memory,observation,step),budget.AnswerTokens,ct);}
-            catch(InvalidDataException) when(observation.Length>256){
+            catch(InvalidDataException e) when(observation.Length>256){
+                Diagnostics?.Error(operation+"/generation",e);
                 observation="Context limit: request fewer lines or a smaller result.";
                 stepSettled=true;continue;
             }
             ct.ThrowIfCancellationRequested();
             DevelopmentAction action;
             try{action=DevelopmentActionCodec.Parse(answer.Text);}
-            catch(InvalidDataException){
+            catch(InvalidDataException e){
+                Diagnostics?.Error(operation+"/action-parse",e);
                 observation="Invalid output. Return exactly one JSON action with valid field names.";
                 Record(operation,"InvalidAction","Rejected malformed or truncated action.",answer.Metrics);
                 await RecoverAsync("Which valid structured tool action should be used next, and why?");
@@ -402,6 +407,7 @@ internal sealed class DevelopmentRunner
                 await RecoverAsync("How should the operation proceed after a tool deadline without repeating the same request?");
             }
             catch(Exception e) when(e is ArgumentException or IOException or HttpRequestException or UnauthorizedAccessException or RegexMatchTimeoutException or JsonException){
+                Diagnostics?.Error(operation+"/"+action.Action,e);
                 observation=e is ArgumentException or IOException?e.Message:"Tool unavailable: "+e.GetType().Name;
                 Record(operation,"ToolError",action.Action+": "+e.GetType().Name,answer.Metrics);
                 await RecoverAsync("Which permitted action would resolve the reported tool failure?");
