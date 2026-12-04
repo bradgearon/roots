@@ -18,7 +18,6 @@ internal sealed class AstroDesktopPressure:IDisposable
     readonly Dictionary<int,int> sustained=new();
     readonly AstroPdhGpu pdh=new();
     readonly AstroNvml nvml=new();
-    long lastScan;
     bool learnedRunning;
     static readonly HashSet<string> Excluded=new(StringComparer.OrdinalIgnoreCase){
         "dwm","explorer","system","idle","svchost","csrss","winlogon","taskmgr",
@@ -48,12 +47,8 @@ internal sealed class AstroDesktopPressure:IDisposable
             catch(ArgumentException){}
             catch(InvalidOperationException){}
         }
-        long now=Environment.TickCount64;
-        if(now-lastScan>=750||lastScan==0){
-            lastScan=now;
-            if(settings.LearnApplications)Scan((int)fg,brainPid);
-            else learnedRunning=false;
-        }
+        if(settings.LearnApplications)Scan((int)fg,brainPid);
+        else learnedRunning=false;
         long? available=nvml.FreeMiB();
         bool fresh=fallback!=null&&DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-fallback.ObservedUnixMs is >=0 and <=25000;
         if(available==null&&fresh&&fallback!.Gpus.Length>0)available=fallback.Gpus.Min(x=>x.FreeMiB);
@@ -142,7 +137,7 @@ internal sealed class AstroPdhGpu:IDisposable
 }
 
 // NVML is loaded only from Windows/NVIDIA install directories. Native
-// polling avoids starting nvidia-smi on every 500 ms controller heartbeat.
+// reads avoid starting nvidia-smi on every resource event.
 internal sealed class AstroNvml:IDisposable
 {
     IntPtr library;

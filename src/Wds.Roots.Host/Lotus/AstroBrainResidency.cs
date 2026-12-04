@@ -14,13 +14,23 @@ internal sealed class AstroBrainResidency:IDisposable
     readonly CancellationToken stopping;
     AstroResidencySettings settings;
     Guid session;
-    long seen,activation,lastUse,warmUntil,clearSince,pressureSince;
-    bool wanted,recover,recovering,blocked,disposed;
+    long activation,lastUse,warmUntil,clearSince,pressureSince,evaluation;
+    bool wanted,recover,recovering,blocked,disposed,connected;
     string state="unmanaged",reason="not_enrolled";
     long? free;
     int modelMiB,observedModelMiB,learned,active,waiters;
     long? beforeLoadMiB;
     CancellationTokenSource epoch=new();
+    TaskCompletionSource<bool> evaluated=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Subscriber only enqueues a wake signal, never calls back into policy.
+    internal event Action? WakeRequested;
+    void Wake()=>WakeRequested?.Invoke();
+    void Pulse(){
+        evaluation++;
+        var previous=evaluated;
+        evaluated=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        previous.TrySetResult(true);
+    }
     readonly List<(CancellationTokenSource Source,Task Cancellation)> retired=new();
     internal AstroBrainResidency(string path,CancellationToken stopping,Func<long>? clock=null)
     {
@@ -37,9 +47,29 @@ internal sealed class AstroBrainResidency:IDisposable
     internal bool Managed{get{lock(gate)return session!=Guid.Empty;}}
     internal bool Ready
     {
-        get{lock(gate)return session==Guid.Empty||(!disposed&&Fresh(now())&&!blocked&&wanted&&state=="ready");}
+        get{lock(gate)return session==Guid.Empty||(!disposed&&connected&&!blocked&&!recovering&&wanted&&state=="ready");}
     }
-    bool Fresh(long t)=>t-seen<=5000;
+    // A live same-user pipe, not periodic reports, defines presence.
+    internal void Disconnect(Guid id)
+    {
+        lock(gate){
+            if(!connected||session!=id)return;
+            connected=false;wanted=false;state="disconnected";reason="brain_controller_unavailable";
+            CancelEpoch();Pulse();
+        }
+    }
+    internal int? NextDeadlineMilliseconds()
+    {
+        lock(gate){
+            if(!connected||disposed)return null;
+            long t=now(),due=long.MaxValue;
+            if(blocked&&active>0&&t-pressureSince<2000)due=pressureSince+2000;
+            else if(recovering&&!blocked)due=clearSince+settings.RecoverySeconds*1000L;
+            else if(!blocked&&settings.Enabled&&wanted&&active==0&&waiters==0&&(state is "ready" or "loading"))
+                due=Math.Max(warmUntil,lastUse+settings.IdleSeconds*1000L);
+            return due==long.MaxValue?null:(int)Math.Clamp(due-t,1,int.MaxValue);
+        }
+    }
     internal AstroResidencyStatus Status()
     {
         lock(gate)return new(session!=Guid.Empty,state,wanted?"resident":"unloaded",reason,active,free,modelMiB,settings,learned);
@@ -50,17 +80,17 @@ internal sealed class AstroBrainResidency:IDisposable
         lock(gate){
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             PoeticProvider.Atomic(path,value);
-            settings=value;return settings;
+            settings=value;Wake();return settings;
         }
     }
     void WarmLocked(long t){warmUntil=Math.Max(warmUntil,t+settings.IdleSeconds*1000L);lastUse=t;}
     internal AstroResidencyStatus Warm()
     {
-        lock(gate){if(!disposed)WarmLocked(now());return Status();}
+        lock(gate){if(!disposed){WarmLocked(now());Wake();}return Status();}
     }
     internal void HintPending()
     {
-        lock(gate){if(session!=Guid.Empty&&!disposed&&!blocked)WarmLocked(now());}
+        lock(gate){if(connected&&!disposed&&!blocked&&!recovering&&!wanted&&now()>=warmUntil){WarmLocked(now());Wake();}}
     }
     internal AstroBrainDecision Exchange(AstroBrainReport report,AstroPressureReading sample)
     {
@@ -70,17 +100,19 @@ internal sealed class AstroBrainResidency:IDisposable
         lock(gate)
         {
             if(disposed||stopping.IsCancellationRequested)return new("hold","astro_stopping",false);
+            try{
             long t=now();
-            if(session!=report.Session){
-                if(session!=Guid.Empty&&Fresh(t)&&state!="stopping")
+            if(!connected||session!=report.Session){
+                if(connected&&session!=report.Session&&state!="stopping")
                     return new("hold","controller_already_registered",false);
                 if(active!=0)return new("hold","brain_draining",false);
-                session=report.Session;activation=0;lastUse=t;warmUntil=0;
+                session=report.Session;connected=true;activation=0;lastUse=t;
+                if(warmUntil<t)warmUntil=0;
                 wanted=report.State=="ready"||report.State=="loading";
                 blocked=false;recover=false;recovering=false;clearSince=0;beforeLoadMiB=null;observedModelMiB=0;
                 ResetEpoch();ReleaseRetired();
             }
-            seen=t;free=sample.FreeMiB;learned=sample.Learned;
+            free=sample.FreeMiB;learned=sample.Learned;
             // Measure the global allocation delta conservatively; concurrent
             // applications can inflate it, but underestimating risks reload loops.
             if(beforeLoadMiB is long before&&sample.FreeMiB is long current&&
@@ -128,6 +160,7 @@ internal sealed class AstroBrainResidency:IDisposable
             if(state is "unloaded" or "faulted")beforeLoadMiB=sample.FreeMiB;
             wanted=true;reason=state=="ready"?"resident":"demand";
             return new("load",reason,settings.Prefetch&&sample.RamMiB is long ram&&ram>modelMiB+4096);
+            }finally{Pulse();}
         }
     }
     void CancelEpoch(){if(!epoch.IsCancellationRequested)_=epoch.CancelAsync();}
@@ -140,26 +173,36 @@ internal sealed class AstroBrainResidency:IDisposable
     }
     internal async Task<Lease?> AcquireAsync(bool wake,CancellationToken ct)
     {
-        long until=now()+120000;
+        long initialEvaluation;
         lock(gate){
             if(session==Guid.Empty)return null; // existing non-managed installations
-            if(disposed)throw new AstroResidencyBlocked("astro_stopping");
-            if(wake){waiters++;WarmLocked(now());}
+            if(disposed||!connected)throw new AstroResidencyBlocked("brain_controller_unavailable");
+            if(blocked||recovering)throw new AstroResidencyBlocked(reason);
+            initialEvaluation=evaluation;
+            if(wake){waiters++;WarmLocked(now());Wake();}
         }
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,stopping);
+        deadline.CancelAfter(TimeSpan.FromSeconds(120));
         try{
             while(true){
-                ct.ThrowIfCancellationRequested();
+                Task changed;
+                deadline.Token.ThrowIfCancellationRequested();
                 lock(gate){
-                    long t=now();
-                    if(disposed||stopping.IsCancellationRequested||!Fresh(t))throw new AstroResidencyBlocked("brain_controller_unavailable");
+                    if(disposed||!connected||stopping.IsCancellationRequested)
+                        throw new AstroResidencyBlocked("brain_controller_unavailable");
                     if(blocked||recovering)throw new AstroResidencyBlocked(reason);
-                    if(wanted&&state=="ready"){active++;lastUse=t;return new(this,epoch.Token);}
-                    if(!wake||reason is "insufficient_reload_headroom" or "vram_unknown"||t>=until)
+                    if(wanted&&state=="ready"){active++;lastUse=now();Wake();return new(this,epoch.Token);}
+                    if(!wake||evaluation!=initialEvaluation&&reason is ("insufficient_reload_headroom" or "vram_unknown"))
                         throw new AstroResidencyBlocked(reason);
+                    changed=evaluated.Task;
                 }
-                await Task.Delay(100,ct);
+                await changed.WaitAsync(deadline.Token).ConfigureAwait(false);
             }
-        }finally{if(wake)lock(gate)waiters--;}
+        }
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested&&!stopping.IsCancellationRequested){
+            throw new AstroResidencyBlocked("brain_load_timeout");
+        }
+        finally{if(wake)lock(gate){waiters--;Wake();}}
     }
     internal sealed class Lease(AstroBrainResidency owner,CancellationToken token):IDisposable
     {
@@ -167,9 +210,9 @@ internal sealed class AstroBrainResidency:IDisposable
         internal CancellationToken Token{get;}=token;
         public void Dispose(){
             var parent=Interlocked.Exchange(ref current,null);
-            if(parent!=null)lock(parent.gate){parent.active--;parent.lastUse=parent.now();parent.ReleaseRetired();}
+            if(parent!=null)lock(parent.gate){parent.active--;parent.lastUse=parent.now();parent.ReleaseRetired();parent.Wake();}
         }
     }
-    public void Dispose(){lock(gate){disposed=true;retired.Add((epoch,epoch.CancelAsync()));ReleaseRetired();}}
+    public void Dispose(){lock(gate){disposed=true;connected=false;retired.Add((epoch,epoch.CancelAsync()));ReleaseRetired();Pulse();}}
 }
 internal sealed record AstroPressureReading(long? FreeMiB,long? RamMiB,bool Fullscreen,bool LearnedRunning,int Learned);

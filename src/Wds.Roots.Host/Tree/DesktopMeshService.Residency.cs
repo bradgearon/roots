@@ -1,5 +1,6 @@
 // Copyright (c) 2026 We Develop Software LLC. All rights reserved.
 using Wds.Roots.Api.Lotus;
+using Wds.Roots.Client;
 
 namespace Wds.Roots.Host;
 
@@ -8,22 +9,28 @@ internal sealed partial class DesktopMeshService
     readonly object residencyGate=new();
     AstroBrainResidency? brainResidency;
     AstroDesktopPressure? brainPressure;
+    AstroBrainEventServer? brainEvents;
     internal AstroBrainResidency BrainResidency
     {
         get{lock(residencyGate)return brainResidency??=new(Path.Combine(_directory,"astro-residency.json"),_lifetime.Token);}
     }
-    internal AstroBrainDecision BrainHeartbeat(AstroBrainReport report)
+    internal void StartBrainEvents(AstroLocalMonitor monitor)
     {
-        if(!OperatingSystem.IsWindows())throw new ArgumentException("Desktop brain control requires Windows.");
+        if(!OperatingSystem.IsWindows())return;
         lock(residencyGate){
+            if(brainEvents!=null)return;
             var manager=BrainResidency;
-            brainPressure??=new(Path.Combine(_directory,"astro-gpu-applications.json"));
-            var sample=brainPressure.Sample(manager.Settings,Volatile.Read(ref astro)?.Hardware,report.Pid);
-            return manager.Exchange(report,sample);
+            var pressure=brainPressure=new(Path.Combine(_directory,"astro-gpu-applications.json"));
+            brainEvents=new(BrainPipeWire.Name(LotusNodeInstance.AdminPort),manager,
+                report=>pressure.Sample(manager.Settings,monitor.Hardware,report.Pid),
+                _lifetime.Token,monitor);
         }
     }
-    void DisposeBrainResidency()
+    async Task DisposeBrainResidencyAsync()
     {
+        AstroBrainEventServer? events;
+        lock(residencyGate){events=brainEvents;brainEvents=null;}
+        if(events!=null)await events.DisposeAsync();
         lock(residencyGate){brainResidency?.Dispose();brainPressure?.Dispose();}
     }
 }

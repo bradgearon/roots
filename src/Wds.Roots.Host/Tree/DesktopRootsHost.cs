@@ -50,7 +50,7 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         }
     }
     internal void AttachAstro(AstroLocalMonitor monitor,AstroComputeRuntime runtime)
-    { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime); }
+    { _mesh?.AttachAstro(monitor);_mesh?.AttachCompute(runtime);_mesh?.StartBrainEvents(monitor); }
     internal void AttachCognitivePairing(Func<string[]> credentials)=>_mesh?.AttachCognitivePairing(credentials);
     internal Wds.Roots.Api.Translation.ITranslationService LiveTranslation(AstroComputeRuntime runtime,TranslationFrontend frontend=TranslationFrontend.Live)=>
         _mesh?.LiveTranslation(runtime,frontend)??(frontend==TranslationFrontend.Live?runtime.Local:runtime.Local.Standard);
@@ -281,7 +281,6 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         residency.MapGet("/status",()=>Results.Json(host!.Mesh().BrainResidency.Status()));
         residency.MapPost("/policy",(AstroResidencySettings settings)=>Results.Json(host!.Mesh().BrainResidency.SetPolicy(settings)));
         residency.MapPost("/warm",()=>Results.Json(host!.Mesh().BrainResidency.Warm()));
-        residency.MapPost("/engine",(AstroBrainReport report)=>Results.Json(host!.Mesh().BrainHeartbeat(report)));
         group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));
         group.MapPost("/mesh/astro/grant",(AstroGrantRequest request)=>{
             host!.Mesh().SetAstroGrant(request.Pin,request.Enabled);
