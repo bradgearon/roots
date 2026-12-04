@@ -37,7 +37,7 @@ start(){
         role="$role-gpu"; flash=on; layers=all
         extra=(--device CUDA0 --split-mode none --main-gpu 0 --fit off --no-warmup)
     fi
-    ROOTS_KV_PAGE_MODE="$role" ROOTS_QUEST_PAGES="$2" ROOTS_KV_PAGE_DIR="$4/state-2.bin.pages" \
+    ROOTS_KV_PAGE_MODE="$role" ROOTS_QUEST_PAGES="$2" ROOTS_KV_PAGE_DIR="$4/state-${6:-2}.bin.pages" \
       GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_GRAPH_OPT=0 "$engine" -m "$model" --host 127.0.0.1 --port "$3" \
       -c 512 -np 1 -ngl "$layers" -t 2 --cache-type-k f16 --cache-type-v f16 --flash-attn "$flash" \
       --no-context-shift --cache-reuse 0 --cache-ram 0 --spec-type none "${extra[@]}" \
@@ -102,12 +102,12 @@ done
 # No other process or fake network page traffic is required.
 kill "$owner_pid"; wait "$owner_pid" || true; owner_pid=''
 rm -rf "$tmp/worker";mkdir "$tmp/worker"
-start worker 2 18350 "$tmp/worker" "$tmp/local-paging.log"; worker_pid=$started
+start worker 2 18350 "$tmp/worker" "$tmp/local-paging.log" 1; worker_pid=$started
 wait_server 18350
 post 18350 completion "$prefill" >"$tmp/local-prefill.json"
-post 18350 'slots/0?action=save' '{"filename":"state-2.bin"}' >"$tmp/local-save.json"
-[[ -s "$tmp/worker/state-2.bin" && -d "$tmp/worker/state-2.bin.pages" ]]
-post 18350 'slots/0?action=restore' '{"filename":"state-2.bin"}' >"$tmp/local-restore.json"
+post 18350 'slots/0?action=save' '{"filename":"state-1.bin"}' >"$tmp/local-save.json"
+[[ -s "$tmp/worker/state-1.bin" && -d "$tmp/worker/state-1.bin.pages" ]]
+post 18350 'slots/0?action=restore' '{"filename":"state-1.bin"}' >"$tmp/local-restore.json"
 post 18350 completion "$generate" >"$tmp/local-result.json"
 [[ $(jq -r '.timings.cache_n' "$tmp/local-result.json") -ge $(($(jq length <<<"$tokens")-1)) ]]
 [[ $(jq -r '.timings.predicted_n' "$tmp/local-result.json") -gt 0 ]]
