@@ -20,6 +20,8 @@ import org.json.JSONObject;
  */
 final class XEmotionPrefetch {
     private static final String OP="lotus.cognitive.emotion.v1";
+    private static volatile String lastStatus="Waiting for X emotion analysis";
+    static String status(){return lastStatus;}
     private static final long IDLE=TranslationDemand.MOTION_IDLE_MS;
     private final Context app;
     private final OverlayPreferences prefs;
@@ -92,20 +94,26 @@ final class XEmotionPrefetch {
         }
         if(chosen==null)return;
         final String body=chosen.text,id=chosen.fingerprint,pin=target;
-        final long generation=epoch;running=true;
+        final long generation=epoch;running=true;lastStatus="Requesting paired Gemma 4";
         worker.execute(()->{
             EmotionVector27 vector=null;
-            try{vector=analyze(pin,body,generation);}catch(Exception ignored){}
+            String failure="No valid emotion vector returned";
+            try{vector=analyze(pin,body,generation);}
+            catch(MeshConnectionDiagnostics.Failure e){failure=e.check.detail();}
+            catch(Exception e){failure="Emotion Axon unavailable ("+e.getClass().getSimpleName()+")";}
+            final String diagnostic=failure;
             final EmotionVector27 result=vector;
             main.post(()->{
                 running=false;
                 if(destroyed)return;
                 if(active&&epoch==generation&&enabled()&&pin.equals(prefs.emotionDesktop())){
                     if(result!=null){
+                        lastStatus="Gemma 4 emotion vector received";
                         cache.put(id,result);
                         while(cache.size()>256)cache.remove(cache.keySet().iterator().next());
                         renderer.setAutoEmotionScores(new LinkedHashMap<>(cache));
-                    }else retryAt=SystemClock.uptimeMillis()+6000;
+                    }else{lastStatus=diagnostic;retryAt=SystemClock.uptimeMillis()+6000;
+                        android.util.Log.d("RootsXEmotion",diagnostic);}
                 }
                 schedule(0);
             });
