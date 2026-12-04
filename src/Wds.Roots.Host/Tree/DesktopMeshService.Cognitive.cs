@@ -81,44 +81,60 @@ internal sealed partial class DesktopMeshService
     DateTimeOffset nativeSelectionUntil;
     CognitiveNativeProvider.Selection ResolveCognitiveProvider()
     {
-        if(poeticProvider!=null)return new(poeticProvider.Settings,null);
         if(nativeSelection==null||nativeSelectionUntil<=DateTimeOffset.UtcNow){
             nativeSelection=CognitiveNativeProvider.Resolve();
             nativeSelectionUntil=DateTimeOffset.UtcNow.AddSeconds(10);
         }
         return nativeSelection;
     }
-    string? CognitiveExecutionBlock(string owner,string? worker=null)
+    sealed record CognitiveExecutionPlan(PoeticProvider? Settings,string? Block,string? Detail=null,string? GpuId=null,bool CpuFallback=false);
+    CognitiveExecutionPlan PlanCognitive(string owner,string? worker=null)
     {
         lock(_gate)
         {
+            bool paired=false;
             if(owner!=_identity.Pin){
                 var admission=CognitiveAccess(owner);
-                if(!admission.Allowed)return admission.Reason=="binding_required"?"lotus_private_binding_required":"lotus_"+admission.Reason;
+                if(!admission.Allowed)return new(null,admission.Reason=="binding_required"?"lotus_private_binding_required":"lotus_"+admission.Reason);
+                paired=admission.Permit==AstroCapabilityAccess.PairedCognitivePermit;
             }
             var selection=ResolveCognitiveProvider();
-            if(selection.Settings==null)return selection.Block??"lotus_experimental_provider_invalid";
-            if(worker!=null&&!PrivateAllowed(worker))return "lotus_worker_unbound";
-            if(poeticPreparing||poeticActive!=null)return "lotus_leader_busy";
+            var settings=selection.Settings;
+            if(settings==null)return new(null,selection.Block??"lotus_experimental_provider_invalid");
+            if(worker!=null&&!PrivateAllowed(worker))return new(null,"lotus_worker_unbound");
+            if(poeticPreparing||poeticActive!=null)return new(null,"lotus_leader_busy");
             if(owner!=_identity.Pin&&compute!=null){
                 try{
-                    var p=poeticProvider;
-                    var settings=p?.Settings??selection.Settings;
-                    var capacity=compute.NativeCapacity(settings.GpuLayers!=0,p?.ModelBytes??new FileInfo(settings.ModelPath).Length,
-                        paired:CognitiveCreatorGrant(owner)==AstroCapabilityAccess.PairedCognitivePermit);
-                    if(capacity.Available==0)return "lotus_astro_"+(capacity.Reason==""?"resource_limit":capacity.Reason);
+                    long bytes=new FileInfo(settings.ModelPath).Length;
+                    string model=Path.GetFileName(settings.ModelPath);
+                    var admission=compute.InspectNative(settings.GpuLayers!=0,bytes,paired);
+                    string detail=admission.Detail(settings.GpuLayers!=0,model);
+                    if(admission.Capacity.Available>0)return new(settings,null,detail,admission.GpuId);
+                    // Preserve GPU-first execution and remote worker profile.
+                    // A leader-only, explicitly paired request may use the
+                    // SAME experimental engine/model on CPU when GPU memory
+                    // cannot fit. Never substitute a different chat service.
+                    if(paired&&worker==null&&settings.GpuLayers!=0&&admission.Capacity.Reason is "gpu_headroom" or "gpu_memory_unknown"){
+                        var cpu=compute.InspectNative(false,bytes,paired);
+                        if(cpu.Capacity.Available>0)
+                            return new(settings with{GpuLayers=0,PagingSchema=1},null,
+                                "GPU fallback: "+detail+" "+cpu.Detail(false,model),CpuFallback:true);
+                        detail+=" CPU fallback: "+cpu.Detail(false,model)+" ("+cpu.Capacity.Reason+").";
+                    }
+                    return new(null,"lotus_astro_"+(admission.Capacity.Reason==""?"resource_limit":admission.Capacity.Reason),detail);
                 }catch(Exception e) when(e is IOException or ArgumentException or InvalidOperationException or JsonException or UnauthorizedAccessException){
-                    return "lotus_model_not_configured";
+                    return new(null,"lotus_model_not_configured");
                 }
             }
-            return null;
+            return new(settings,null);
         }
     }
+    string? CognitiveExecutionBlock(string owner,string? worker=null)=>PlanCognitive(owner,worker).Block;
     CognitiveSummary DescribeCognitive(CognitiveSummary summary)
     {
         if(summary.Status!="Queued")return summary;
-        string? block=CognitiveExecutionBlock(summary.Info.Owner,summary.Info.Worker);
-        return block==null?summary:summary with{Status="Waiting",ExecutionBlock=block};
+        var plan=PlanCognitive(summary.Info.Owner,summary.Info.Worker);
+        return plan.Block==null?summary with{ExecutionDetail=plan.Detail}:summary with{Status="Waiting",ExecutionBlock=plan.Block,ExecutionDetail=plan.Detail};
     }
     CognitiveView OpenCognitiveFor(CognitiveOpen request,string actor)
     {
@@ -330,9 +346,13 @@ internal sealed partial class DesktopMeshService
             while(!_lifetime.IsCancellationRequested)
             {
                 CognitiveTurn? turn;
+                CognitiveExecutionPlan? execution=null;
                 lock(_gate)
                 {
-                    turn=CognitiveStore.StartNext(info=>CognitiveExecutionBlock(info.Owner,info.Worker)==null);
+                    // Capture the plan again for the actual selected turn;
+                    // another task may have changed resource availability.
+                    turn=CognitiveStore.StartNext(info=>PlanCognitive(info.Owner,info.Worker).Block==null);
+                    if(turn!=null)execution=PlanCognitive(turn.Info.Owner,turn.Info.Worker);
                     if(turn==null&&!CognitiveStore.HasPending()){cognitiveQueue=null;return;}
                 }
                 if(turn==null){
@@ -340,7 +360,13 @@ internal sealed partial class DesktopMeshService
                     catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){return;}
                     continue;
                 }
-                try{await ExecuteCognitiveAsync(turn);}
+                try{
+                    if(execution?.Settings==null){CognitiveStore.Record(turn,"Deferred",_identity.Pin,execution?.Detail??"Waiting for Astro admission.");await Task.Delay(3000,_lifetime.Token);continue;}
+                    await ExecuteCognitiveAsync(turn,execution);
+                }
+                catch(CognitiveCapacityChanged e){
+                    CognitiveStore.Record(turn,"Deferred",_identity.Pin,e.Message);await Task.Delay(3000,_lifetime.Token);
+                }
                 catch(Exception e) when(e is not OutOfMemoryException)
                 {
                     CognitiveStore.Record(turn,_lifetime.IsCancellationRequested?"Interrupted":"Failed",_identity.Pin,
@@ -426,7 +452,8 @@ internal sealed partial class DesktopMeshService
         else messages.RemoveAt(messages.Count-1); // previous generation prefix
         return messages.ToArray();
     }
-    async Task ExecuteCognitiveAsync(CognitiveTurn turn)
+    sealed class CognitiveCapacityChanged(string message):IOException(message);
+    async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution)
     {
         var peer=turn.Info.Worker??_identity.Pin;
         string creator=turn.Info.Owner;
@@ -434,21 +461,20 @@ internal sealed partial class DesktopMeshService
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
-        if(poeticProvider==null)
+        var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
+        if(poeticProvider?.Settings!=settings)
         {
-            PoeticProvider settings;
-            lock(_gate)settings=ResolveCognitiveProvider().Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
             CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
         var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
-            ??throw new InvalidOperationException("Prepare a compatible local model; the native slot or private route may be unavailable.");
+            ??throw new CognitiveCapacityChanged("Native slot changed before admission; retrying.");
         AstroComputeRuntime? creatorRuntime=remoteCreator?Volatile.Read(ref compute):null;
         IDisposable? creatorReservation=null;
         void RequireCreator()
         {
             if(remoteCreator&&(CognitiveCreatorGrant(creator)!=creatorEpoch||creatorRuntime==null||
-                !ReferenceEquals(creatorRuntime,Volatile.Read(ref compute))||!creatorRuntime.MayContinuePoetic(lease.Provider.Gpu,pairedCreator)))
+                !ReferenceEquals(creatorRuntime,Volatile.Read(ref compute))||!creatorRuntime.MayContinuePoetic(lease.Provider.Gpu,pairedCreator,execution.GpuId)))
                 throw new IOException("Lotus creator grant or Astro budget withdrawn.");
         }
         void RequireTurn(){RequireCognitive(lease);RequireCreator();}
@@ -458,13 +484,14 @@ internal sealed partial class DesktopMeshService
         try
         {
             if(remoteCreator)
-                creatorReservation=creatorRuntime?.ReservePoetic(lease.Provider.Gpu,lease.Provider.ModelBytes,pairedCreator)
-                    ??throw new InvalidOperationException("Primary Astro budget does not admit this Lotus.");
+                creatorReservation=creatorRuntime?.ReservePoetic(lease.Provider.Gpu,lease.Provider.ModelBytes,pairedCreator,execution.GpuId)
+                    ??throw new CognitiveCapacityChanged("Astro resources changed before reservation; retrying.");
             RequireTurn();watch=WatchCognitiveAsync(lease,RequireCreator);
             var ct=lease.Token;
-            Stage("Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
+            if(execution.Detail!=null)Stage(execution.Detail);
+            Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
-            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged);
+            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId);
             int skip=0;int[] tokens;
             int exchanges=turn.History.Count(e=>e.Kind=="Output");
             while(true)
