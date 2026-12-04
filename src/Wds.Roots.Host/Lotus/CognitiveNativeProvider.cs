@@ -33,13 +33,16 @@ internal static class CognitiveNativeProvider
                 return new(null,"lotus_experimental_engine_missing");
             Selection Select(string model)
             {
-                if(!File.Exists(model)||ReadArchitecture(model) is not ("llama" or "qwen2" or "qwen3"))
-                    return new(null,"lotus_experimental_model_missing");
-                var provider=new PoeticProvider(engine,model,mapping.GpuLayers,mapping.QuestPages,true,mapping.RetainPages,1);
+                string? architecture=ReadArchitecture(model);
+                if(!IntelligenceCacheLayout.Supports(architecture))return new(null,"lotus_experimental_model_missing");
+                if(mapping.CacheMode==IntelligenceCacheLayout.Paged&&!IntelligenceCacheLayout.SupportsSparse(architecture))
+                    return new(null,"lotus_cache_mode_unsupported");
+                var layout=IntelligenceCacheLayout.Select(architecture!,mapping.CacheMode,mapping.GpuLayers,mapping.QuestPages);
+                var provider=layout.Configure(engine,model,mapping.GpuLayers,mapping.RetainPages);
                 provider.Validate();return new(provider,null);
             }
             if(mapping.ModelPath!=null)return Select(mapping.ModelPath);
-            if(legacy!=null&&(ReadArchitecture(legacy.ModelPath) is "llama" or "qwen2" or "qwen3"))return Select(legacy.ModelPath);
+            if(legacy!=null){var previous=Select(legacy.ModelPath);if(previous.Settings!=null)return previous;}
             string models=Path.Combine(AiRuntimeRoot.Resolve(),"models","llm");
             if(!Directory.Exists(models))return new(null,"lotus_experimental_model_missing");
             var options=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=2,
@@ -51,10 +54,13 @@ internal static class CognitiveNativeProvider
                     !f.Name.Contains("-of-",StringComparison.OrdinalIgnoreCase)&&
                     !f.Name.Contains("-base",StringComparison.OrdinalIgnoreCase)&&
                     !f.Name.Contains("embedding",StringComparison.OrdinalIgnoreCase))
-                .OrderBy(f=>f.Length).ThenBy(f=>f.FullName,StringComparer.Ordinal);
+                // Prefer the installed Six Stars Gemma E4B for an unconfigured
+                // cognitive mapping; its GGUF architecture is still validated.
+                .OrderBy(f=>f.Name.Equals(ResidentCognitiveBackend.ModelFile,StringComparison.OrdinalIgnoreCase)?0:1)
+                .ThenBy(f=>f.Length).ThenBy(f=>f.FullName,StringComparer.Ordinal);
             foreach(var file in candidates){
-                if(ReadArchitecture(file.FullName) is not ("llama" or "qwen2" or "qwen3"))continue;
-                return Select(file.FullName);
+                var candidate=Select(file.FullName);
+                if(candidate.Settings!=null)return candidate;
             }
             return new(null,"lotus_experimental_model_missing");
         }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException){
