@@ -28,7 +28,7 @@ final class LotusTranscriptListView extends ListView {
     private final int nearEnd;
     private final LogAdapter logAdapter=new LogAdapter();
     private final Runnable publishFrame=this::publish;
-    private boolean publishing,layingOut,resetting,jumpPending,keyNavigation;
+    private boolean publishing,layingOut,resetting,jumpPending,explicitJump,keyNavigation;
     private int observedFirst=-1,observedTop;
     private AlertDialog entryDialog;
 
@@ -47,14 +47,14 @@ final class LotusTranscriptListView extends ListView {
                 boolean wasMoving=follow.scrolling();
                 follow.scroll(state!=SCROLL_STATE_IDLE);
                 if(state==SCROLL_STATE_IDLE){
-                    if(wasMoving&&!publishing&&getChildCount()>0)follow.userViewport(atTail());
+                    if(wasMoving&&!publishing&&!explicitJump&&getChildCount()>0)follow.userViewport(atTail());
                     schedulePublish();
                 }
             }
             @Override public void onScroll(AbsListView view,int first,int visible,int count){
                 if(!publishing&&!layingOut&&!resetting&&getChildCount()>0){
                     int top=getChildAt(0).getTop();
-                    if(first!=observedFirst||top!=observedTop)follow.userViewport(atTail());
+                    if(!explicitJump&&(first!=observedFirst||top!=observedTop))follow.userViewport(atTail());
                 }
                 rememberViewport();
             }
@@ -75,7 +75,7 @@ final class LotusTranscriptListView extends ListView {
             follow.reset();
             pending.clear();entries.clear();
             if(initial!=null&&!initial.isEmpty())entries.add(initial);
-            jumpPending=!entries.isEmpty();
+            jumpPending=!entries.isEmpty();explicitJump=false;
             publishing=true;
             keyNavigation=false;
             setTranscriptMode(TRANSCRIPT_MODE_DISABLED);
@@ -94,7 +94,7 @@ final class LotusTranscriptListView extends ListView {
     }
 
     void jumpToLatest(){
-        follow.latest();jumpPending=true;schedulePublish();
+        follow.latest();explicitJump=true;jumpPending=true;schedulePublish();
     }
 
     private void schedulePublish(){
@@ -117,8 +117,8 @@ final class LotusTranscriptListView extends ListView {
     private void publish(){
         if(!follow.canPublish()||publishing||getHeight()==0)return;
         if(pending.isEmpty()&&!jumpPending)return;
-        boolean atEnd=follow.follows();
-        if(pending.isEmpty()&&!atEnd){jumpPending=false;return;}
+        boolean atEnd=explicitJump||follow.follows();
+        if(pending.isEmpty()&&(!atEnd||atTail())){jumpPending=false;explicitJump=false;return;}
         int first=getFirstVisiblePosition();
         int top=getChildCount()==0?0:getChildAt(0).getTop()-getListPaddingTop();
         boolean preserve=!atEnd&&getChildCount()>0;
@@ -126,7 +126,7 @@ final class LotusTranscriptListView extends ListView {
         // Use native transcript mode to lay out the newest row from the
         // bottom, even when that row is taller than the visible viewport.
         setTranscriptMode(atEnd?TRANSCRIPT_MODE_ALWAYS_SCROLL:TRANSCRIPT_MODE_DISABLED);
-        entries.addAll(pending);pending.clear();jumpPending=false;
+        entries.addAll(pending);pending.clear();jumpPending=false;explicitJump=false;
         logAdapter.notifyDataSetChanged();
         if(preserve)setSelectionFromTop(first,top);
         requestLayout();
@@ -136,6 +136,7 @@ final class LotusTranscriptListView extends ListView {
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
             follow.touch(true);
+            explicitJump=false;
             removeCallbacks(publishFrame);
             // Never force a tail layout once a reader has touched the list.
             setTranscriptMode(TRANSCRIPT_MODE_DISABLED);
