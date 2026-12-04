@@ -1,3 +1,4 @@
+using Wds.Roots.Api.Lotus;
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
@@ -271,6 +272,16 @@ internal sealed class DesktopRootsHost : IAsyncDisposable
         group.MapGet("/mesh/presence",()=>Results.Json(new {ok=true,items=host!.Mesh().PresencePeers()}));
         group.MapGet("/mesh/public-footprints",()=>Results.Json(new {ok=true,items=host!.Mesh().PublicFootprints(),relayEnabled=host.Mesh().PublicDirectoryRelay}));
         group.MapPost("/mesh/public-footprints/relay",(CaptureSetting setting)=>{host!.Mesh().SetPublicDirectoryRelay(setting.Enabled);return Results.Json(new{ok=true});});
+        var residency=group.MapGroup("/astro/residency");
+        residency.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||invocation.HttpContext.Request.Headers.ContainsKey("Referer"))
+                return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        residency.MapGet("/status",()=>Results.Json(host!.Mesh().BrainResidency.Status()));
+        residency.MapPost("/policy",(AstroResidencySettings settings)=>Results.Json(host!.Mesh().BrainResidency.SetPolicy(settings)));
+        residency.MapPost("/warm",()=>Results.Json(host!.Mesh().BrainResidency.Warm()));
+        residency.MapPost("/engine",(AstroBrainReport report)=>Results.Json(host!.Mesh().BrainHeartbeat(report)));
         group.MapGet("/mesh/astro",()=>Results.Json(new {ok=true,items=host!.Mesh().AstroPeers()}));
         group.MapPost("/mesh/astro/grant",(AstroGrantRequest request)=>{
             host!.Mesh().SetAstroGrant(request.Pin,request.Enabled);

@@ -606,6 +606,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
         await DrainCognitiveAsync();
         await DrainMappedWorkerPreparationAsync();
         await StopResidentCognitiveAsync();
+        DisposeBrainResidency();
         await DrainPoeticAsync();
         if(presenceWorker!=null)await presenceWorker;
         WakeLive();if(liveWorker!=null)await liveWorker;
