@@ -210,3 +210,18 @@ It uses only local Expression execution; non-English posts need an already
 prepared English translation. No new remote request or automatic publication
 is performed. The Expression workspace also has a text-to-original-works
 mode for inspecting or editing the same recipes.
+
+### X post operations independent of translation presentation
+
+Expression now consumes its own foreground post-body snapshot, including
+already-localized, quoted, short, and structurally recognized longer posts.
+It does not use the translation compositor's eight-body limit, translation
+language ranking, emotion eligibility, or knowledge retention setting.
+Every recognized visible text body gets a conspicuous ✦ action: a gutter or
+free card strip when possible, otherwise a small corner action at the body.
+Only the action consumes touches; the rest of the post remains interactive.
+The same original-work recipes execute only after a user selects a post.
+For a non-English body the operation reuses cached English text or requests
+local PLaMo translation of a bounded excerpt if the local model is installed.
+No remote translation is initiated by Expression. The X settings diagnostics
+report expression action and recognized-body counts and window errors.

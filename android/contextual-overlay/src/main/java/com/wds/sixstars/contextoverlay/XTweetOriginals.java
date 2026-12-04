@@ -25,8 +25,33 @@ final class XTweetOriginals {
             default -> "Original expression";
         };
     }
+    // Bound the selected excerpt by UTF-8 bytes, never split a code point.
+    static String excerpt(String source,int bytes,int chars){
+        StringBuilder out=new StringBuilder();
+        int used=0;
+        for(int i=0;i<source.length();){
+            int cp=source.codePointAt(i),n=Character.charCount(cp);
+            int count=cp<=0x7F?1:cp<=0x7FF?2:cp<=0xFFFF?3:4;
+            if(used+count>bytes||out.length()+n>chars)break;
+            out.appendCodePoint(cp);used+=count;i+=n;
+        }
+        return out.toString().trim();
+    }
+    static String translationExcerpt(String source){return excerpt(source,4800,1200);}
+    static boolean needsEnglish(String text,String hint){
+        String lang=TranslationLanguages.detectedCode(hint);
+        if(!lang.isEmpty())return !lang.equals("en");
+        int letters=0,nonLatin=0;
+        for(int i=0;i<text.length();){
+            int cp=text.codePointAt(i);i+=Character.charCount(cp);
+            if(!Character.isLetter(cp))continue;
+            letters++;
+            if(Character.UnicodeScript.of(cp)!=Character.UnicodeScript.LATIN)nonLatin++;
+        }
+        return letters>0&&nonLatin*2>=letters;
+    }
     static List<Work> generate(Context context,String source,int variation)throws Exception{
-        String cleaned=PostLanguage.clean(source);
+        String cleaned=excerpt(PostLanguage.clean(source),2048,2048);
         if(cleaned.isBlank())throw new IllegalArgumentException("No English words available to grow.");
         String version=ExpressionResourceStore.version(context);
         if(NativeExpression.DEMO_VERSION.equals(version))
