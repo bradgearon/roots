@@ -47,6 +47,8 @@ final class AutoTranslationExpansionRenderer {
                 && fingerprint.equals(sourceFingerprint);
     }
 
+    void showEmotion(String fingerprint,String detail){show("emotion:"+fingerprint,detail,"AI reader-emotion estimate");}
+
     void toggleTweet(String fingerprint, String translation) {
         toggle("tweet:" + fingerprint, translation, "Full tweet translation");
     }
