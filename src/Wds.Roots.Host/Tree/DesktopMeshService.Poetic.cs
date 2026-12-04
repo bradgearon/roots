@@ -196,7 +196,7 @@ internal sealed partial class DesktopMeshService
         }finally{await FinishPoeticAsync(lease,watch);}
     }
 
-    async Task ServePoeticAsync(SslStream tls,PoeticLease lease,bool retain)
+    async Task ServePoeticAsync(SslStream tls,PoeticLease lease,bool retain,bool cognitive=false)
     {
         var ct=lease.Token;var wire=PoeticWireFor(tls,()=>RequirePoetic(lease));
         await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:true);
@@ -222,7 +222,7 @@ internal sealed partial class DesktopMeshService
             int[] pagedTokens=await pages.WithBrokerAsync(()=>engine.RestoreAsync(updated.Index,ct),lease);
             var ready=ReadyCheckpoint(updated.Index,updated.Transfer);pages.Attach(ready);
             RequirePoetic(lease);await WriteAsync(tls,ready,ct);
-            var generated=await pages.WithBrokerAsync(()=>engine.CompleteAsync(pagedTokens,PoeticBackend.WriteTokens,ct),lease);
+            var generated=await pages.WithBrokerAsync(()=>engine.CompleteAsync(pagedTokens,cognitive?PoeticBackend.CognitiveGenerationBudget(pagedTokens.Length):PoeticBackend.WriteTokens,ct),lease);
             RequirePoetic(lease);
             var result=PoeticMessage("poetic.result.v1",lease.Run);
             result["digest"]=updated.Index.Manifest.Digest;result["text"]=generated.Text;
@@ -239,7 +239,7 @@ internal sealed partial class DesktopMeshService
         // The owner may disconnect while the model is running. Observe that
         // independently so generation cannot outlive the authorized session.
         Task<JsonObject> acknowledgement=ReadAsync(tls,ct);
-        Task<(string Text,PoeticMetrics Metrics)> inference=engine.CompleteAsync(continuation,PoeticBackend.WriteTokens,ct);
+        Task<(string Text,PoeticMetrics Metrics)> inference=engine.CompleteAsync(continuation,cognitive?PoeticBackend.CognitiveGenerationBudget(continuation.Length):PoeticBackend.WriteTokens,ct);
         try{
             if(await Task.WhenAny(inference,acknowledgement)!=inference){
                 lease.Stop.Cancel();throw new IOException("Poetic owner disconnected or acknowledged early.");
