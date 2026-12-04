@@ -74,6 +74,24 @@ public sealed class AstroRemoteBudget
     }
     public bool MayContinue(AstroResourceObservation s,long now,bool paired=false)
     {lock(gate)return Reason(s,now,true,paired)=="";}
+    // Already-running, owner-paired inference uses the model server's own
+    // slot scheduler and allocations. Astro still counts the request in
+    // the same shared operation budget. This is not public GPU admission.
+    public AstroRemoteCapacity ResidentCapacity(bool ownerAuthorized)
+    {
+        lock(gate){
+            string reason=!ownerAuthorized?"compute_not_granted":active>=policy.MaxOperations?"resource_limit":"";
+            return new(active,reason==""?policy.MaxOperations-active:0,reason,policy);
+        }
+    }
+    public IDisposable? TryReserveResident(bool ownerAuthorized)
+    {
+        lock(gate){if(!ownerAuthorized||active>=policy.MaxOperations)return null;active++;return new Reservation(this);}
+    }
+    public bool MayContinueResident(bool ownerAuthorized)
+    {
+        lock(gate)return ownerAuthorized&&active<=policy.MaxOperations;
+    }
     sealed class Reservation(AstroRemoteBudget owner):IDisposable
     {
         AstroRemoteBudget? budget=owner;
