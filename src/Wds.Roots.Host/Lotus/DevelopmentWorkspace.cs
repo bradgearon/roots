@@ -347,6 +347,8 @@ internal sealed class DevelopmentWorkspace
     {
         lock(gate){
             var conflicts=new List<string>();
+            if(!Directory.Exists(source))return ["."];
+            RejectLinkedAncestors(source);
             foreach(var f in initial.Values.OrderBy(f=>f.Path,StringComparer.Ordinal)){
                 try{
                     string path=Resolve(source,f.Path,true);
