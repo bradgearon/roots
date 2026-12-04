@@ -144,6 +144,15 @@ final class AutoDetailsPlacementService {
         return h>=dp(18,density)?new Placement(x,top,w,h):null;
     }
 
+    /** An adjacent badge/menu constrains expansion, not the measured time
+     * rectangle itself. A real overlap remains unsafe. */
+    static int limitEmotionTimeRight(int timeLeft,int timeRight,int proposedRight,
+            int otherLeft,int otherRight,int gap) {
+        if(otherRight<=otherLeft||otherRight<=timeLeft)return proposedRight;
+        if(otherLeft>=timeRight)return Math.min(proposedRight,Math.max(timeRight,otherLeft-gap));
+        return -1;
+    }
+
     private static int dp(int value, float density) {
         return Math.max(1, Math.round(value * Math.max(0.5f, density)));
     }
