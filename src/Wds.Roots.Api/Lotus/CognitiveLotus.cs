@@ -40,10 +40,10 @@ public sealed record CognitiveLotusInfo(string Address,string Title,string Objec
 public sealed record CognitiveCatalog(int After=0);
 public sealed record CognitiveListEntry(string Address,string Title,string Status,int Pending);
 public sealed record CognitiveCatalogPage(string Primary,bool CanCreate,bool Configured,bool Ready,string? Model,
-    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next,string? ExecutionBlock=null);
+    CognitivePeer[] Workers,CognitiveListEntry[] Items,int? Next,string? ExecutionBlock=null,string? ExecutionDetail=null);
 public sealed record CognitiveEvent(int Sequence,Guid RequestId,string Kind,string Actor,string Text,DateTimeOffset At,
     PoeticMetrics? Metrics=null,PoeticTransfer? Transfer=null,PoeticPageStats? PageStats=null);
-public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status,string? ExecutionBlock=null);
+public sealed record CognitiveSummary(CognitiveLotusInfo Info,int EventCount,int Pending,string Status,string? ExecutionBlock=null,string? ExecutionDetail=null);
 public sealed record CognitiveView(CognitiveSummary Summary,CognitiveEvent[] Events,CognitiveJoinRecord[]? JoinRequests=null);
 public sealed record CognitivePeer(string Pin,string Host,bool CanWork=true)
 {
@@ -82,12 +82,13 @@ public sealed class CognitiveLotusStore
                 doc.Info.Participants is {Length:>MaxParticipants}||doc.Info.Members.Any(p=>!ValidPin(p))||
                 doc.Joins is {Length:>MaxJoinRequests}||doc.Events.Where((e,i)=>e.Sequence!=i+1).Any())throw new InvalidDataException("Lotus journal identity/order.");
             // Never silently replay an uncertain execution after host restart.
-            foreach(var pending in Pending(doc).Where(p=>doc.Events.Any(e=>e.RequestId==p.RequestId&&e.Kind=="Started")).ToArray())
+            foreach(var pending in Pending(doc).Where(p=>Active(doc,p.RequestId)).ToArray())
                 doc=With(doc,pending.RequestId,"Interrupted",doc.Info.Primary,"Host restarted; submit a new instruction to continue.");
             Save(id,doc);
         }
     }
     static bool Terminal(CognitiveEvent e)=>e.Kind is "Output" or "Failed" or "Interrupted";
+    static bool Active(Document d,Guid id)=>d.Events.LastOrDefault(e=>e.RequestId==id&&e.Kind is "Started" or "Deferred")?.Kind=="Started";
     static IEnumerable<CognitiveEvent> Pending(Document d)
     {
         var done=d.Events.Where(Terminal).Select(e=>e.RequestId).ToHashSet();
@@ -96,7 +97,7 @@ public sealed class CognitiveLotusStore
     static CognitiveSummary Summary(Document d)
     {
         var pending=Pending(d).ToArray();
-        string status=pending.Length>0?(d.Events.Any(e=>e.RequestId==pending[0].RequestId&&e.Kind=="Started")?"Running":"Queued"):
+        string status=pending.Length>0?(Active(d,pending[0].RequestId)?"Running":"Queued"):
             d.Events.LastOrDefault(Terminal)?.Kind switch{"Failed"=>"Failed","Interrupted"=>"Interrupted",_=>"Ready"};
         return new(d.Info,d.Events.Length,pending.Length,status);
     }
@@ -263,7 +264,7 @@ public sealed class CognitiveLotusStore
                 .Where(x=>x.Instruction!=null&&(eligible==null||eligible(x.Doc.Info))).OrderBy(x=>x.Instruction!.At).FirstOrDefault();
             if(next.Doc==null||next.Instruction==null)return null;
             var doc=next.Doc;var instruction=next.Instruction;
-            if(doc.Events.Any(e=>e.RequestId==instruction.RequestId&&e.Kind=="Started"))
+            if(Active(doc,instruction.RequestId))
                 throw new InvalidOperationException("Concurrent Lotus execution.");
             var priorIds=doc.Events.Where(e=>e.Kind=="Instruction"&&e.Sequence<instruction.Sequence).Select(e=>e.RequestId).ToHashSet();
             var history=doc.Events.Where(e=>priorIds.Contains(e.RequestId)&&(e.Kind is "Instruction" or "Output")).ToArray();
@@ -273,13 +274,13 @@ public sealed class CognitiveLotusStore
     }
     public void Record(CognitiveTurn turn,string kind,string actor,string text,PoeticMetrics? metrics=null,PoeticTransfer? transfer=null,PoeticPageStats? pageStats=null)
     {
-        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted")||text==null||text.Length>12000)
+        if(kind is not ("Stage" or "Output" or "Failed" or "Interrupted" or "Deferred")||text==null||text.Length>12000)
             throw new ArgumentException("Invalid execution event.");
         lock(gate)
         {
             var doc=Get(turn.Info.Address,primary);var id=turn.Instruction.RequestId;
             if(doc.Events.Any(e=>e.RequestId==id&&Terminal(e))&&kind is "Failed" or "Interrupted")return; // Accepted output is final.
-            if(!doc.Events.Any(e=>e.RequestId==id&&e.Kind=="Started")||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
+            if(!Active(doc,id)||doc.Events.Any(e=>e.RequestId==id&&Terminal(e)))
                 throw new InvalidOperationException("Stale Lotus execution.");
             if(actor!=primary&&actor!=doc.Info.Worker)throw new ArgumentException("Unknown worker.");
             if(actor==primary)actor=doc.Info.Primary;
