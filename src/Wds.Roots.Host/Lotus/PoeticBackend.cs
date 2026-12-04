@@ -13,7 +13,7 @@ using Wds.Roots.Host.Runtime;
 namespace Wds.Roots.Host;
 
 internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,long ModelBytes,
-    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine)
+    IReadOnlyDictionary<string,(long Length,long Modified)> Files,bool QuestEngine,bool PrefixReexport=false)
 {
     public bool Gpu=>Settings.GpuLayers!=0;
     public bool PairedGpu=>Gpu&&Settings.PagedValues;
@@ -67,7 +67,8 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             files.Add(p,(size,stamp));
             Add((p==s.ModelPath?"model":Path.GetFileName(p).ToLowerInvariant())+"|"+size+"|"+Convert.ToHexString(hash));
         }
-        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine);
+        return new(s,Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant(),model.Length,files,questEngine,
+            library.AsSpan().IndexOf("roots-kv-prefix-export-v1"u8)>=0);
     }
     static async Task VerifyVersionAsync(string exe,CancellationToken ct)
     {
