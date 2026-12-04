@@ -18,13 +18,22 @@ internal sealed class DevelopmentAdaptiveReasoning
     readonly DevelopmentReasoningOptions options;
     readonly Action<DevelopmentReasoningReceipt> record;
     int reserved,advisorCalls;
-    internal DevelopmentAdaptiveReasoning(DevelopmentReasoningOptions options,Action<DevelopmentReasoningReceipt> record)
-    {options.Validate();this.options=options;this.record=record;}
+    readonly Action? persist;
+    internal DevelopmentAdaptiveReasoning(DevelopmentReasoningOptions options,Action<DevelopmentReasoningReceipt> record,
+        int reserved=0,int advisorCalls=0,Action? persist=null)
+    {
+        options.Validate();
+        if(reserved<0||reserved>options.ExtraTokenBudget||advisorCalls<0||advisorCalls>options.AdvisorCalls)
+            throw new InvalidDataException("Retained reasoning budget.");
+        this.options=options;this.record=record;this.reserved=reserved;this.advisorCalls=advisorCalls;this.persist=persist;
+    }
+    internal int Reserved=>reserved;
+    internal int AdvisorCalls=>advisorCalls;
     internal int Remaining=>options.ExtraTokenBudget-reserved;
     bool Reserve(int count)
     {
         if(count<1||count>Remaining)return false;
-        reserved+=count;return true;
+        reserved+=count;persist?.Invoke();return true;
     }
     static string Clip(string value,int max)=>value.Length<=max?value:value[..max];
     void Receipt(string operation,string reason,string route,DevelopmentUncertainty? uncertainty,int allocation,
@@ -65,7 +74,7 @@ internal sealed class DevelopmentAdaptiveReasoning
         var route=DevelopmentReasoningPolicy.Choose(kind,uncertainty,options,backend?.Think!=null,
             backend?.Advisor!=null&&options.AdvisorPeer!=null&&advisorCalls<options.AdvisorCalls,recovery);
         if(route==DevelopmentReasoningRoute.Advisor){
-            advisorCalls++;
+            advisorCalls++;persist?.Invoke();
             var watch=Stopwatch.StartNew();
             try{
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
