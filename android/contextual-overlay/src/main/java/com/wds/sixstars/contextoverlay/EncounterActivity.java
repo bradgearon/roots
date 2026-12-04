@@ -67,6 +67,7 @@ public final class EncounterActivity extends Activity {
         super.onRequestPermissionsResult(request,permissions,results);EncounterSettings.permissionResult(this,request);update();
     }
     private void update(){
+        AxonDeviceService.refreshPresence(this);
         boolean supported=EncounterService.available(this),enabled=EncounterSettings.enabled(this),eligible=EncounterSettings.eligible(this);
         updating=true;toggle.setChecked(enabled);toggle.setEnabled(supported);
         automaticPublication.setChecked(EncounterSettings.automaticPublication(this));automaticPublication.setEnabled(supported&&!EncounterSettings.fullRootGraph(this));
