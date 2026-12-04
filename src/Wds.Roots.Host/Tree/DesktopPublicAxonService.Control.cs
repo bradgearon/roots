@@ -56,7 +56,7 @@ internal sealed partial class DesktopPublicAxonService
         await PollControlAsync(channel,ct);
         ObserveControlRoute(peer.Id,address);
     }
-    async Task PollControlAsync(DesktopRepChannel channel,CancellationToken ct)
+    internal async Task PollControlAsync(DesktopRepChannel channel,CancellationToken ct)
     {
         if(!IsBound(channel.PeerId))throw new IOException("Axon binding withdrawn.");
         var handle=Volatile.Read(ref controlHandler)??throw new IOException("Axon control not ready.");
