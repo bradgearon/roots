@@ -91,6 +91,7 @@ internal sealed partial class DesktopMeshService : IAsyncDisposable
             }
             catch(Exception e){_publicError=e.GetType().Name;Console.Error.WriteLine("Public Axon discovery unavailable: "+_publicError);}
         }
+        InitializeIntelligenceMappings();
         StartPresence();
         if(networkProfile==null&&!privateOnly)StartResidentCognitive();
     }
