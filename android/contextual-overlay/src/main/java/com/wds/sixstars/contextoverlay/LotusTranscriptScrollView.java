@@ -17,7 +17,8 @@ final class LotusTranscriptScrollView extends ScrollView {
     private TextView transcript;
     // Native fling frames keep rescheduling this callback. This is not
     // scrolling physics or a timeout that re-enables a detached reader.
-    private final Runnable settle=()->{tail.motionSettled();followIfIdle();};
+    private final Runnable settle=()->{tail.motionSettled();scheduleFollow();};
+    private final Runnable followFrame=this::followIfIdle;
 
     LotusTranscriptScrollView(Context context){
         super(context);
@@ -31,6 +32,7 @@ final class LotusTranscriptScrollView extends ScrollView {
 
     void resetTranscript(){
         removeCallbacks(settle);
+        removeCallbacks(followFrame);
         applyingTail=true;
         try{
             super.fling(0);
@@ -44,10 +46,15 @@ final class LotusTranscriptScrollView extends ScrollView {
     void contentChanged(){
         tail.contentChanged();
         requestLayout();
-        followIfIdle();
+        scheduleFollow();
     }
 
-    void selectionChanged(){followIfIdle();}
+    void selectionChanged(){scheduleFollow();}
+
+    private void scheduleFollow(){
+        removeCallbacks(followFrame);
+        postOnAnimation(followFrame);
+    }
 
     private int bottom(){
         if(getChildCount()==0)return 0;
@@ -79,9 +86,10 @@ final class LotusTranscriptScrollView extends ScrollView {
             removeCallbacks(settle);
             tail.touchStarted();
         }
-        try{return super.dispatchTouchEvent(event);}
+        boolean handled=false;
+        try{handled=super.dispatchTouchEvent(event);return handled;}
         finally{
-            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_DOWN&&!handled){
                 tail.touchEnded();
                 scheduleSettled();
             }
@@ -114,11 +122,12 @@ final class LotusTranscriptScrollView extends ScrollView {
         finally{layingOut=false;}
         // Child height is now current. Do not measure tail proximity using
         // the new height to decide whether the reader was following before.
-        followIfIdle();
+        scheduleFollow();
     }
 
     @Override protected void onDetachedFromWindow(){
         removeCallbacks(settle);
+        removeCallbacks(followFrame);
         tail.touchEnded();tail.motionSettled();
         super.onDetachedFromWindow();
     }
