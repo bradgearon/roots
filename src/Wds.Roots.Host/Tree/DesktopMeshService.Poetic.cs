@@ -33,7 +33,7 @@ internal sealed partial class DesktopMeshService
     internal object PoeticStatus()
     {
         lock(_gate)return new {
-            ready=poeticProvider!=null,preparing=poeticPreparing,busy=poeticActive!=null,
+            ready=poeticProvider!=null,preparing=poeticPreparing,busy=poeticActive!=null||residentCognitiveRunning,
             model=poeticProvider?.ModelName,profile=poeticProvider?.Profile,localPin=_identity.Pin,
             peers=_peers.Select(p=>new {pin=p.Pin,host=p.Host}).ToArray(),
             listening=_enabled&&_lan&&_listener!=null,
@@ -48,7 +48,7 @@ internal sealed partial class DesktopMeshService
         string? peer=string.IsNullOrWhiteSpace(request.ArmPeer)?null:request.ArmPeer;
         long permit;
         lock(_gate){
-            if(poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested)
+            if(residentCognitiveRunning||poeticPreparing||poeticActive!=null||_lifetime.IsCancellationRequested)
                 throw new InvalidOperationException("A Poetic operation is already active.");
             if(peer!=null&&(!PoeticCache.IsDigest(peer)||!PrivateAllowed(peer)))
                 throw new ArgumentException("Arm one currently bound private Axon.");
@@ -85,7 +85,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate){
             var p=poeticProvider;
-            if(run==Guid.Empty||poeticPreparing||poeticActive!=null||p==null||
+            if(run==Guid.Empty||residentCognitiveRunning||poeticPreparing||poeticActive!=null||p==null||
                 _lifetime.IsCancellationRequested||!PrivateAllowed(peer))return null;
             if(profile!=null&&!string.Equals(p.Profile,profile,StringComparison.Ordinal))return null;
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
