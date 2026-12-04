@@ -5,6 +5,38 @@ window provides local configuration, Mesh setup and model preparation.
 
 ## Create and join from the phone
 
+### Existing intelligence pairing is sufficient
+
+A normal launched Roots host recognizes the existing saved desktop connection
+key (or its separate intelligence key) on the bound Encounter control route.
+The phone proves possession using a domain-separated HMAC over the authenticated
+REP/2 TLS transcript, leader identity, device identity and operation. No raw
+key is transmitted. The host retains only a credential-bound, locally scoped
+authorization receipt; key rotation, blocking or explicit revocation invalidates
+it. The receipt allows cognitive execution for that bound device without turning
+on public Astro sharing, granting translation-market access, or arming a remote
+native worker. Resource capacity and limits are still checked by Astro.
+
+When the phone creates or opens a Lotus, authorization is established
+automatically using its saved credentials. Existing queued objectives and
+addresses remain intact. No per-Lotus desktop grant or model selection screen
+is required. The leader resolves the saved native provider if present; otherwise
+it discovers the installed pinned experimental CUDA engine and selects the
+smallest compatible installed full-attention Llama/Qwen2/Qwen3 GGUF from the
+shared AI runtime. The native preparation path verifies engine, model and
+profile. If these assets are absent, it reports that actual prerequisite;
+it does not silently start ordinary chat inference, download weights, or
+substitute a translation model.
+
+For a leader-only paged run the same native process prefills, saves a
+checkpoint, indexes the numerical page inventory, restores the slot and
+generates using that page representation. This is a local experimental
+paging run, not a claim of inter-device KV transfer. Remote worker runs
+continue to use the existing authorized Axon native state protocol.
+The local restore path has native smoke coverage but requires real runtime
+and CUDA qualification.
+
+
 **Encounter Axon support:** the Android leader/participant picker uses the
 same AxonRegistry as Roots Home and Encounters. An existing unblocked
 Encounter subscription is sufficient; a legacy private .axon subscription
@@ -56,15 +88,15 @@ worker; otherwise the leader's configured GPU executes the work.
 Creating a Lotus and authorizing intelligence are separate operations. A
 mutually recognized phone can create a bounded, durable journal and obtain its
 address before model setup or Astro compute consent. The initial objective
-and subsequent instructions remain queued until the leader has a configured
-model, an available native slot, and explicit Astro compute permission from
-the creator's binding. The queue skips ineligible Lotuses. Model preparation,
+and subsequent instructions remain queued until the leader has a resolved
+native model, an available native slot, and compute permission from the
+creator's binding or existing verified pairing. The queue skips ineligible Lotuses. Model preparation,
 granting compute, or releasing the native slot wakes eligible work. Never
 started instructions survive a restart; interrupted inference is not replayed.
 Compute sharing grants remain session-local, as before.
 
-The phone displays the waiting reason (Astro disabled, missing grant, missing
-model, busy leader, etc.) and the next setup step. Foreground request failures
+The phone displays the waiting reason (unrecognized pairing, missing
+experimental engine or model, busy leader, etc.) and the next setup step. Foreground request failures
 open a diagnostic dialog, and a failed creation leaves the form intact.
 
 The address is root://id/<leader pin>/lotus/<GUID in N format>. The phone
@@ -120,8 +152,10 @@ Keep private invitations private; the shareable Lotus address is a different
 value. A second machine is not required for address, membership and input
 testing.
 
-For GPU execution, prepare a trusted local model on the leader, enable Astro
-sharing, and grant compute to the phone's identity. When selecting a remote
+For GPU execution, the normal leader automatically prepares the installed
+experimental provider and accepts the phone's verified saved pairing. For
+knowledge-only devices without an existing compute pairing, use explicit
+Astro authorization. When selecting a remote
 worker, prepare the matching engine/model profile on both hosts and authorize
 the leader on the worker. These are existing explicit permissions; a join
 request never grants compute. Two independent processes on one physical GPU
