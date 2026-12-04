@@ -30,6 +30,12 @@ internal sealed partial class DesktopMeshService
     bool CognitiveBound(string id)=>PrivateAllowed(id)||EncounterAllowed(id);
     CognitivePeer[] EncounterPeers(string? exclude=null)=>_public?.Peers().Where(p=>!p.Blocked&&p.Pin!=exclude).OrderBy(p=>p.Pin,StringComparer.Ordinal)
         .Take(64).Select(p=>new CognitivePeer(p.Pin,"Encounter · "+p.Host,false)).ToArray()??[];
+    CognitivePairingAuthority? cognitivePairing;
+    internal void AttachCognitivePairing(Func<string[]> credentials)
+    {
+        lock(_gate)cognitivePairing=new(Path.Combine(_directory,"paired-cognitive"),credentials);
+    }
+    bool PairedCognitive(string actor)=>EncounterAllowed(actor)&&EncounterLeader is string leader&&cognitivePairing?.Allows(leader,actor)==true;
     Task? cognitiveQueue;
     string? cognitiveArmedOwner;
     DateTimeOffset cognitiveArmUntil;
@@ -64,7 +70,7 @@ internal sealed partial class DesktopMeshService
             long? permit=null;
             if(PrivateAllowed(actor)&&computeGrants.TryGetValue(actor,out long epoch))permit=epoch;
             if(EncounterAllowed(actor)&&cognitiveEncounterGrants.TryGetValue(actor,out epoch))permit=epoch;
-            return compute?.Access(AstroCapability.Cognitive,bound,permit,cognitiveRevoked.Contains(actor))
+            return compute?.Access(AstroCapability.Cognitive,bound,permit,cognitiveRevoked.Contains(actor),paired:PairedCognitive(actor))
                 ??AstroCapabilityAccess.Evaluate(null,AstroCapability.Cognitive,bound,permit);
         }
     }
@@ -87,7 +93,8 @@ internal sealed partial class DesktopMeshService
                 try{
                     var p=poeticProvider;
                     var settings=p?.Settings??PoeticProvider.Read();
-                    var capacity=compute.NativeCapacity(settings.GpuLayers!=0,p?.ModelBytes??new FileInfo(settings.ModelPath).Length);
+                    var capacity=compute.NativeCapacity(settings.GpuLayers!=0,p?.ModelBytes??new FileInfo(settings.ModelPath).Length,
+                        paired:CognitiveCreatorGrant(owner)==AstroCapabilityAccess.PairedCognitivePermit);
                     if(capacity.Available==0)return "lotus_astro_"+(capacity.Reason==""?"resource_limit":capacity.Reason);
                 }catch(Exception e) when(e is IOException or ArgumentException or InvalidOperationException or JsonException or UnauthorizedAccessException){
                     return "lotus_model_not_configured";
@@ -277,7 +284,15 @@ internal sealed partial class DesktopMeshService
             }
         }
     }
-    JsonObject AcceptEncounterCognitive(string member,JsonObject request)=>HandleCognitiveControl(member,request,true);
+    JsonObject AcceptEncounterCognitive(string member,string binding,JsonObject request)
+    {
+        lock(_gate){
+            if(N(request,"version")==1&&EncounterAllowed(member)&&!cognitiveRevoked.Contains(member)&&
+                EncounterLeader is string leader&&S(request,"op").StartsWith("lotus.cognitive.",StringComparison.Ordinal)&&
+                cognitivePairing?.Enroll(leader,member,binding,S(request,"op"),request["pairing_proofs"])==true)KickCognitive();
+            return HandleCognitiveControl(member,request,true);
+        }
+    }
     async Task AcceptCognitiveControlAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,CancellationToken ct)
     {
         var response=B(request,"session")?HandleCognitiveControl(member,request,false):Error("lotus_private_binding_required");
@@ -406,6 +421,7 @@ internal sealed partial class DesktopMeshService
         string creator=turn.Info.Owner;
         bool remoteCreator=creator!=_identity.Pin;
         long? creatorEpoch=remoteCreator?CognitiveCreatorGrant(creator):null;
+        bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
         if(poeticProvider==null)
         {
@@ -419,7 +435,7 @@ internal sealed partial class DesktopMeshService
         void RequireCreator()
         {
             if(remoteCreator&&(CognitiveCreatorGrant(creator)!=creatorEpoch||creatorRuntime==null||
-                !ReferenceEquals(creatorRuntime,Volatile.Read(ref compute))||!creatorRuntime.MayContinuePoetic(lease.Provider.Gpu)))
+                !ReferenceEquals(creatorRuntime,Volatile.Read(ref compute))||!creatorRuntime.MayContinuePoetic(lease.Provider.Gpu,pairedCreator)))
                 throw new IOException("Lotus creator grant or Astro budget withdrawn.");
         }
         void RequireTurn(){RequireCognitive(lease);RequireCreator();}
@@ -429,7 +445,7 @@ internal sealed partial class DesktopMeshService
         try
         {
             if(remoteCreator)
-                creatorReservation=creatorRuntime?.ReservePoetic(lease.Provider.Gpu,lease.Provider.ModelBytes)
+                creatorReservation=creatorRuntime?.ReservePoetic(lease.Provider.Gpu,lease.Provider.ModelBytes,pairedCreator)
                     ??throw new InvalidOperationException("Primary Astro budget does not admit this Lotus.");
             RequireTurn();watch=WatchCognitiveAsync(lease,RequireCreator);
             var ct=lease.Token;
