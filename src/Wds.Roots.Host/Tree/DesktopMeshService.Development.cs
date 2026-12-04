@@ -119,6 +119,11 @@ internal sealed partial class DesktopMeshService
     internal async Task<DevelopmentResult> RunDevelopmentAsync(DevelopmentRequest request,CancellationToken caller)
     {
         request.Validate();
+        var knowledgePeers=request.KnowledgePeers??[];
+        foreach(string peer in knowledgePeers)if(!PrivateAllowed(peer))
+            throw new ArgumentException("Select only currently bound private knowledge peers.");
+        var validationProfile=request.ValidationProfile==null?null:
+            DevelopmentContainerValidator.Load(Path.Combine(_directory,"development-validation.json"),request.ValidationProfile);
         var mappings=GetIntelligenceMappings();
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
         var selector=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
@@ -141,8 +146,11 @@ internal sealed partial class DesktopMeshService
             if(Directory.Exists(directory))throw new IOException("Run identity already exists; select a new one.");
             PoeticProvider.EnsurePrivate(directory);
             var workspace=new DevelopmentWorkspace(request.Workspace,directory,request.Scope,lease.Token);
-            using var docs=new DevelopmentDocumentation(request.Documentation??[]);
-            runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"));
+            using var docs=new DevelopmentDocumentation(request.Documentation??[],request.DiscoverDocumentation);
+            IDevelopmentValidator? validation=validationProfile==null?null:
+                new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
+            runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
+                (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct));
             checkpoint=Path.Combine(directory,"understanding.bin");
             (PoeticCheckpoint Manifest,int[] Tokens)? retained=null;
 
@@ -195,7 +203,7 @@ internal sealed partial class DesktopMeshService
                 }
                 return true;
             });
-            runner.Finish("Completed","Selected operations completed. Edits are staged; build and test have not run.");
+            runner.Finish("Completed",runner.CompletionDetail);
             return runner.Result();
         }catch(OperationCanceledException) when(runner!=null){
             runner.Finish("Interrupted","Run cancelled or its time/resource budget expired. Staged files retained.");
