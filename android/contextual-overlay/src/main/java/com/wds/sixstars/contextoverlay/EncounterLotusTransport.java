@@ -18,55 +18,31 @@ import javax.crypto.spec.SecretKeySpec;
  * the saved peer key before any private Lotus data can be sent. */
 final class EncounterLotusTransport {
     private EncounterLotusTransport(){}
-    static final String PREFIX="ROOTS-LOTUS/1 ";
-    private record Hint(String host,long at){}
-    private static final ConcurrentHashMap<String,Hint> hints=new ConcurrentHashMap<>();
-    static boolean bound(Context app,String id){
-        return EncounterBindings.get(app).subscriptions().stream().anyMatch(p->!p.blocked()&&id.equals(p.binding().peer()));
-    }
-    static void observe(String id,InetAddress address){
-        if(!EncounterBindings.digest(id)||!(address instanceof Inet4Address)||!address.isSiteLocalAddress())return;
-        if(hints.size()>=64&&!hints.containsKey(id))hints.clear();
-        hints.put(id,new Hint(address.getHostAddress(),SystemClock.elapsedRealtime()));
-    }
-    private static InetAddress discover(EncounterLanUpgrade.Route route,String id)throws Exception{
-        byte[] address=route.local().getAddress(),broadcast=address.clone();
-        for(int bit=route.prefix();bit<32;bit++)broadcast[bit/8]|=(byte)(1<<(7-bit%8));
-        String nonce=UUID.randomUUID().toString().replace("-","");
-        byte[] query=(PREFIX+nonce+" "+id).getBytes(StandardCharsets.US_ASCII);
-        String expected=PREFIX+nonce+" "+id+" "+EncounterLanEndpoint.PORT;
-        try(DatagramSocket socket=new DatagramSocket(null)){
-            route.network().bindSocket(socket);socket.bind(new InetSocketAddress(route.local(),0));socket.setBroadcast(true);
-            socket.send(new DatagramPacket(query,query.length,InetAddress.getByAddress(broadcast),EncounterLanEndpoint.PORT));
-            long end=SystemClock.elapsedRealtime()+2500;
-            while(SystemClock.elapsedRealtime()<end){
-                socket.setSoTimeout((int)Math.max(1,end-SystemClock.elapsedRealtime()));
-                byte[] data=new byte[160];DatagramPacket packet=new DatagramPacket(data,data.length);
-                try{socket.receive(packet);}catch(SocketTimeoutException timeout){break;}
-                if(packet.getPort()!=EncounterLanEndpoint.PORT||!expected.equals(new String(data,0,packet.getLength(),StandardCharsets.US_ASCII)))continue;
-                InetAddress ip=packet.getAddress();
-                try{return EncounterLanUpgrade.target(route,ip.getHostAddress());}catch(IOException ignored){}
-            }
-        }
-        throw new IOException("The bound Axon is not answering Lotus control on this Wi-Fi. Update and restart its Roots host; check TCP/UDP 8235.");
-    }
+    static boolean bound(Context app,String id){return AxonLanRoutes.bound(app,id);}
     static JSONObject call(Context app,String id,String op,JSONObject data)throws Exception{
         if(!bound(app,id))throw new IOException("This Encounter Axon is not bound or is blocked.");
         var route=EncounterLanUpgrade.wifi(app);
-        if(route==null)throw new IOException("Connect to the bound leader's private Wi-Fi for Encounter Lotus control.");
-        InetAddress address=null;
-        Hint hint=hints.get(id);
-        if(hint!=null&&SystemClock.elapsedRealtime()-hint.at()<120000){
-            try{address=EncounterLanUpgrade.target(route,hint.host());}catch(IOException ignored){}
-        }
-        if(address!=null){
-            try{return exchange(app,route,id,address,op,data);}
+        if(route==null)throw new IOException("No private Wi-Fi route to this bound Axon.");
+        InetAddress cached=AxonLanRoutes.cached(app,route,id);
+        Exception last=null;
+        if(cached!=null){
+            try{return exchange(app,route,id,cached,op,data);}
             catch(MeshConnectionDiagnostics.Failure failure){throw failure;}
-            catch(IOException failure){hints.remove(id,hint);}
+            catch(RequestDispatched failure){throw failure;}
+            catch(Exception failure){last=failure;}
         }
-        address=discover(route,id);
-        JSONObject response=exchange(app,route,id,address,op,data);
-        observe(id,address);return response;
+        InetAddress address;
+        try{address=AxonLanRoutes.discover(route,id);}
+        catch(IOException unavailable){
+            if(last!=null)throw new IOException("Bound Axon route known, but authenticated control is unavailable ("+last.getClass().getSimpleName()+"). Tree exchange may still be active.",last);
+            throw unavailable;
+        }
+        if(cached!=null&&address.equals(cached)&&last!=null)
+            throw new IOException("Bound Axon discovered, but its control session failed ("+last.getClass().getSimpleName()+").",last);
+        return exchange(app,route,id,address,op,data);
+    }
+    private static final class RequestDispatched extends IOException{
+        RequestDispatched(Exception cause){super("Axon request was sent but its reply was interrupted. Retry the same operation.",cause);}
     }
     private static JSONArray pairingProofs(Context app,String leader,String actor,String binding,String op)throws Exception{
         JSONArray result=new JSONArray();
@@ -91,12 +67,16 @@ final class EncounterLotusTransport {
                 tls.setSoTimeout(8000);
                 var identity=EncounterService.identity();
                 EncounterChannel channel=EncounterTls.authenticate(tls,identity,true,id);
-                AxonPresence.observe(id);
+                AxonLanRoutes.authenticated(app,id,address);
                 if(!bound(app,id)||!route.equals(EncounterLanUpgrade.wifi(app)))throw new IOException("The bound Axon route changed.");
                 JSONObject message=new JSONObject().put("version",1).put("op",op).put("data",data)
-                    .put("pairing_proofs",pairingProofs(app,id,EncounterChannel.identityId(identity.getPublic()),channel.channelBinding,op));
-                channel.send(message.toString().getBytes(StandardCharsets.UTF_8));
-                JSONObject reply=new JSONObject(new String(channel.receive(),StandardCharsets.UTF_8));
+                    ;
+                if(op.startsWith("lotus.cognitive."))message.put("pairing_proofs",pairingProofs(app,id,EncounterChannel.identityId(identity.getPublic()),channel.channelBinding,op));
+                JSONObject reply;
+                try{channel.send(message.toString().getBytes(StandardCharsets.UTF_8));
+                    reply=new JSONObject(new String(channel.receive(),StandardCharsets.UTF_8));}
+                catch(Exception e){throw new RequestDispatched(e);}
+                AxonLanRoutes.authenticated(app,id,address);
                 if(!bound(app,id))throw new IOException("The Axon binding was removed or blocked.");
                 if(reply.optInt("version")!=1)throw new IOException("The leader returned an unsupported Lotus protocol.");
                 if(reply.has("error"))throw MeshConnectionDiagnostics.protocolFailure(reply.optString("error"));
