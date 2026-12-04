@@ -58,7 +58,7 @@ jobs:
           packages: 'platform-tools platforms;android-36 ndk;27.2.12479018 cmake;3.22.1'
       - name: Compile Android Java and run expression tests
         working-directory: android
-        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*ExpressionRecipeTest' --tests '*XTweetExpressionPlacementTest' --tests '*XTweetOriginalsInputTest' --no-daemon
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*ExpressionRecipeTest' --tests '*XTweetExpressionPlacementTest' --tests '*XTweetOriginalsInputTest' --tests '*XIdleScenePolicyTest' --tests '*XExpressionPostContextTest' --no-daemon
       - name: Verify normal Android variant asset generation and merging
         working-directory: android
         env:
