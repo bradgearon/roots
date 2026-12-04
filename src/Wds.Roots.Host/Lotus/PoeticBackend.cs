@@ -203,11 +203,16 @@ internal sealed class PoeticBackend : IAsyncDisposable
     async Task<JsonElement> Post(string path,object request,CancellationToken ct,bool extended=false)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(extended?TimeSpan.FromMinutes(10):TimeSpan.FromSeconds(120));
-        if(process.HasExited)throw new IOException("Owned Poetic inference process exited.");
-        using var response=await http.PostAsJsonAsync(path,request,deadline.Token);
+        await process.ThrowIfExitedAsync();
+        using var response=await PostNativeAsync(path,request,deadline.Token);
         if(!response.IsSuccessStatusCode)throw new IOException("Native Poetic inference/slot request rejected: "+(int)response.StatusCode);
         using var document=JsonDocument.Parse(await response.Content.ReadAsStringAsync(deadline.Token));
         return document.RootElement.Clone();
+    }
+    async Task<HttpResponseMessage> PostNativeAsync(string path,object request,CancellationToken ct)
+    {
+        try{return await http.PostAsJsonAsync(path,request,ct);}
+        catch(HttpRequestException){await process.ThrowIfExitedAsync();throw;}
     }
     internal sealed record Chat(string role,string content);
     internal async Task<int[]> TemplateAsync(Chat[] messages,CancellationToken ct,bool cognitive=false)
