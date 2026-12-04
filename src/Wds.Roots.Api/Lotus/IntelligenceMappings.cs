@@ -9,21 +9,21 @@ public static class IntelligenceNeeds
 {
     public const string Cognitive="intelligence.cognitive",NativeState="intelligence.native-state",
         ContextRank="intelligence.context-rank",Chat="intelligence.chat",Translation="language.translate",Speech="speech.synthesize",
-        Transcription="speech.transcribe",Vision="intelligence.vision";
+        Transcription="speech.transcribe",VoiceClone="speech.voice-clone",Vision="intelligence.vision";
 }
 public sealed record IntelligenceModelMapping(string Backend,string? EnginePath=null,string? ModelPath=null,
     int GpuLayers=99,int QuestPages=16,bool AllowCpuFallback=true,bool RetainPages=false)
 {
-    public const string Native="native-kv",Resident="six-stars-resident";
+    public const string Native="native-kv",Resident="six-stars-resident",ResidentWhisper="whispercpp-resident",ResidentTts="qwentts-resident";
     public void Validate()
     {
-        if(Backend is not (Native or Resident)||GpuLayers is not (0 or 99)||
+        if(Backend is not (Native or Resident or ResidentWhisper or ResidentTts)||GpuLayers is not (0 or 99)||
             (QuestPages!=0&&QuestPages is <2 or >256))
             throw new ArgumentException("Unsupported local intelligence model configuration.");
         foreach(string? path in new[]{EnginePath,ModelPath})
             if(path!=null&&(path.Length>2048||!Path.IsPathFullyQualified(path)))
                 throw new ArgumentException("Intelligence paths must be absolute local paths.");
-        if(Backend==Resident&&(EnginePath!=null||ModelPath!=null))
+        if(Backend!=Native&&(EnginePath!=null||ModelPath!=null))
             throw new ArgumentException("Resident Six Stars is a fixed loopback provider.");
     }
 }
@@ -32,12 +32,17 @@ public sealed record IntelligenceMappings(int Version,Dictionary<string,Intellig
     static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web){WriteIndented=true};
     public static IntelligenceMappings Defaults()=>new(1,new(StringComparer.Ordinal){
         ["native"]=new(IntelligenceModelMapping.Native),
-        ["six-stars"]=new(IntelligenceModelMapping.Resident)
+        ["six-stars"]=new(IntelligenceModelMapping.Resident),
+        ["six-stars-whisper"]=new(IntelligenceModelMapping.ResidentWhisper),
+        ["six-stars-tts"]=new(IntelligenceModelMapping.ResidentTts)
     },new(StringComparer.Ordinal){
         [IntelligenceNeeds.Cognitive]="native",
         [IntelligenceNeeds.NativeState]="native",
         [IntelligenceNeeds.ContextRank]="native",
-        [IntelligenceNeeds.Chat]="six-stars"
+        [IntelligenceNeeds.Chat]="six-stars",
+        [IntelligenceNeeds.Transcription]="six-stars-whisper",
+        [IntelligenceNeeds.Speech]="six-stars-tts",
+        [IntelligenceNeeds.VoiceClone]="six-stars-tts"
     });
     public void Validate()
     {

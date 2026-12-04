@@ -15,6 +15,10 @@ internal static class CognitiveLotusRoutes
             return await next(invocation);
         });
         axons.MapPost("/chat",async (HttpContext ctx)=>await mesh().ResolveChatAxonAsync(ctx));
+        axons.MapPost("/speech/transcribe",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Transcribe));
+        axons.MapGet("/speech/tts/health",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Health));
+        axons.MapPost("/speech/tts/v1/audio/voices",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.RegisterVoice));
+        axons.MapPost("/speech/tts/v1/audio/speech",async (HttpContext ctx)=>await mesh().ResolveSpeechAxonAsync(ctx,SpeechAxonOperation.Synthesize));
         var routes=group.MapGroup("/lotus/cognitive");
         routes.AddEndpointFilter(async (invocation,next)=>{
             if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||

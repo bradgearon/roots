@@ -28,18 +28,22 @@ public sealed class RootsChatClient
         return new(slot,root);
     }
 
-    public HttpClient CreateHttpClient()=>CreateHttpClient(new HttpClientHandler{
+    internal static HttpMessageHandler NewTransport()=>new HttpClientHandler{
         UseProxy=false,AllowAutoRedirect=false,UseCookies=false
-    });
+    };
+    public HttpClient CreateHttpClient()=>CreateHttpClient(NewTransport());
+    internal HttpClient CreateHttpClient(HttpMessageHandler transport)=>CreateScopedHttpClient(transport,
+        request=>request.Method==HttpMethod.Post&&request.RequestUri?.AbsoluteUri==Endpoint.AbsoluteUri&&request.Content!=null);
 
-    internal HttpClient CreateHttpClient(HttpMessageHandler transport)=>new(new ChatHandler(this,transport));
+    internal HttpClient CreateScopedHttpClient(HttpMessageHandler transport,Func<HttpRequestMessage,bool> allowed)=>
+        new(new LocalAxonHandler(this,transport,allowed));
 
-    sealed class ChatHandler(RootsChatClient owner,HttpMessageHandler transport):DelegatingHandler(transport)
+    sealed class LocalAxonHandler(RootsChatClient owner,HttpMessageHandler transport,Func<HttpRequestMessage,bool> allowed):DelegatingHandler(transport)
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken)
         {
-            if(request.Method!=HttpMethod.Post||request.RequestUri!=owner.Endpoint||request.Content==null)
-                throw new InvalidOperationException("Roots chat client only accepts POST to its local Axon chat endpoint.");
+            if(request.RequestUri is not {IsAbsoluteUri:true}||!allowed(request))
+                throw new InvalidOperationException("Request is outside this local Roots Axon capability.");
             if(request.Headers.Contains("Origin")||request.Headers.Contains("Referer"))
                 throw new InvalidOperationException("Browser-originated requests are not supported.");
             string token;
