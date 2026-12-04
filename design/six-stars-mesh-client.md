@@ -25,3 +25,33 @@ correlated chunk sequence and final status over the existing authenticated
 transport; it must not expose the local control plane or route conversation
 content to unrelated nodes. Native chat and other capabilities should be added
 as separately typed provider adapters and routed by Astro/Intelligence.
+
+## Resident speech increment
+
+The independent `RootsSpeechClient` reuses the same local identity/credential
+resolution and exposes three typed needs: `speech.transcribe`,
+`speech.synthesize`, and `speech.voice-clone`. The local speech adapter
+validates bounded WAV/JSON inputs, uses fixed loopback provider addresses,
+and shares Astro's existing resident operation budget. ASR and TTS have
+independent provider gates; each request retains its admission through the
+final response byte. TTS uses a single open response stream per synthesis
+part without intermediate WAV buffering or per-packet requests. Existing
+voice registration/recovery and complete-WAV output are preserved.
+Whisper still processes one completed WAV per utterance, not partial
+transcripts. Older mapping files default to the new resident speech
+backends if no speech mapping exists. No audio, text, or clone samples
+are sent to remote peers or retained in the cognitive journal.
+
+The Six Stars resident launcher opts in with `--roots-mesh`. Roots'
+desktop speech and telephone workers use the SDK by default; explicitly
+configured local provider endpoints remain available for diagnostics.
+Dedicated VoiceDesign, vision, telephone intelligence, remote speech
+session transfer, and relocating engine ownership remain outside this
+increment. The Six Stars launcher still provisions and starts the
+resident engines. The client does not run another model or mesh.
+
+Model-free checks:
+```cmd
+dotnet run --project tests/Roots.ClientChecks -c Release
+dotnet run --project tests/Roots.LotusMeshChecks -c Release
+```

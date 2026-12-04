@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Wds.Roots.Api.LanguageDetection;
 using Wds.Roots.Api.Surface;
+using Wds.Roots.Client;
 using Wds.Roots.Host.Runtime;
 using Wds.Roots.Speech;
 using Wds.Roots.Tree;
@@ -68,8 +69,9 @@ namespace Wds.Roots.Speech
             if(!interpret&&!record)throw new ArgumentException("Enable recording or interpretation.");
             if(interpret&&!VoiceLanguageNormalizer.IsSupported(target))throw new ArgumentException("Target is unsupported by the existing Qwen voice service.");
             string root=Path.GetFullPath(Environment.CurrentDirectory);
-            string asr=SpeechEndpoint.Loopback(Get("--asr")??"http://127.0.0.1:8000/inference");
-            string tts=SpeechEndpoint.Loopback(Get("--tts")??"http://127.0.0.1:8101");
+            var speech=RootsSpeechClient.ForLocalNode();
+            string asr=SpeechEndpoint.Loopback(Get("--asr")??speech.TranscriptionEndpoint.AbsoluteUri);
+            string tts=SpeechEndpoint.Loopback(Get("--tts")??speech.SynthesisBase.AbsoluteUri.TrimEnd('/'));
             var preset=interpret?VoicePreset.Load(AppContext.BaseDirectory,Get("--voice")??"elusiaa",Get("--voice-id"),Get("--voice-reference"),Get("--reference-text")):null;
             bool remember=flags.Contains("--remember-fictional-voices");
             bool explicitDiscovery=flags.Contains("--discover-voices")||remember;
@@ -166,14 +168,19 @@ namespace Wds.Roots.Speech
                 string dir=Path.Combine(local,"Experience");Directory.CreateDirectory(dir);
                 tree=new NativeTree(Path.Combine(dir,"experience.db"));
             }
-            using var asrClient=LocalClient();
+            var speech=RootsSpeechClient.ForLocalNode();
+            bool asrAxon=options.Asr==speech.TranscriptionEndpoint.AbsoluteUri;
+            bool ttsAxon=options.Tts.TrimEnd('/')==speech.SynthesisBase.AbsoluteUri.TrimEnd('/');
+            Console.WriteLine("Roots speech routes: ASR="+(asrAxon?"speech.transcribe Axon":"explicit local provider")+
+                "; TTS="+(ttsAxon?"speech.synthesize Axon":"explicit local provider"));
+            using var asrClient=asrAxon?speech.CreateTranscriptionHttpClient():LocalClient();
             asrClient.Timeout=TimeSpan.FromSeconds(8);
             using var asr=new LocalWhisperHttpSpeechStreamer(asrClient,new WhisperStreamEndpointOptions{
                 Provider="whispercpp",EndpointUrl=options.Asr,Language="auto",TimeoutSeconds=8},false);
-            using var ttsClient=LocalClient();
+            using var ttsClient=ttsAxon?speech.CreateSynthesisHttpClient():LocalClient();
             using var generator=options.Interpret?new QwenCppHttpStreamingVoiceGenerator(new QwenCppHttpTtsOptions{
                 BaseUrl=options.Tts,ResponseFormat="pcm",PcmPacketMilliseconds=120,TimeoutSeconds=15},ttsClient):null;
-            if(generator!=null){Console.WriteLine("Roots speech: connecting to local Six Stars Qwen TTS.");
+            if(generator!=null){Console.WriteLine("Roots speech: connecting to Qwen TTS.");
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));await generator.ConnectAsync(deadline.Token);}
             // Native worker owns one warm model; no Python or silent raw fallback.

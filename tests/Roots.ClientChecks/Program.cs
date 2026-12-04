@@ -21,7 +21,36 @@ try
         throw new Exception("Direct provider access accepted.");
     }catch(InvalidOperationException){}
     if(transport.Count!=1)throw new Exception("Credential escaped the Axon route.");
-    Console.WriteLine("Roots client checks passed.");
+
+    var speech=new RootsSpeechClient(sdk);
+    if(speech.TranscriptionEndpoint.AbsoluteUri!="http://127.0.0.1:8324/api/tree/v1/lotus/axon/speech/transcribe"||
+        speech.SynthesisBase.AbsoluteUri!="http://127.0.0.1:8324/api/tree/v1/lotus/axon/speech/tts/")
+        throw new Exception("Speech SDK did not preserve the local node slot.");
+    using var asrTransport=new Fake();
+    using var asr=speech.CreateTranscriptionHttpClient(asrTransport);
+    using var utterance=await asr.PostAsync(speech.TranscriptionEndpoint,new StringContent("fixture"));
+    if(asrTransport.Count!=1)throw new Exception("Whisper was not routed.");
+    using var ttsTransport=new Fake();
+    using var tts=speech.CreateSynthesisHttpClient(ttsTransport);
+    using var health=await tts.GetAsync(new Uri(speech.SynthesisBase,"health"));
+    using var voice=await tts.PostAsync(new Uri(speech.SynthesisBase,"v1/audio/voices"),new StringContent("{}"));
+    using var speechRequest=new HttpRequestMessage(HttpMethod.Post,new Uri(speech.SynthesisBase,"v1/audio/speech")){Content=new StringContent("{}")};
+    using var audio=await tts.SendAsync(speechRequest,HttpCompletionOption.ResponseHeadersRead);
+    if(ttsTransport.Count!=3||await audio.Content.ReadAsStringAsync()!="data: [DONE]\n\n")
+        throw new Exception("Speech SDK modified the streamed response.");
+
+    async Task Reject(Func<Task> request)
+    {
+        try{await request();}
+        catch(InvalidOperationException){return;}
+        throw new Exception("Out-of-scope speech request accepted.");
+    }
+    await Reject(async()=>{using var r=await asr.PostAsync(new Uri(speech.SynthesisBase,"v1/audio/speech"),new StringContent("{}"));});
+    await Reject(async()=>{using var r=await tts.PostAsync("http://127.0.0.1:8101/v1/audio/speech",new StringContent("{}"));});
+    await Reject(async()=>{using var r=await tts.GetAsync(new Uri(speech.SynthesisBase,"health?unexpected=1"));});
+    await Reject(async()=>{using var r=await tts.DeleteAsync(new Uri(speech.SynthesisBase,"v1/audio/voices"));});
+    if(asrTransport.Count!=1||ttsTransport.Count!=3)throw new Exception("Speech credential escaped its capability.");
+    Console.WriteLine("Roots chat and speech client checks passed.");
 }
 finally{Directory.Delete(root,true);}
 
