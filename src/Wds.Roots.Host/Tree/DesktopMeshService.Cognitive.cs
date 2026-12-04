@@ -11,7 +11,7 @@ internal sealed partial class DesktopMeshService
     const string CognitiveOpenOp="lotus.cognitive.open.v1",CognitiveInstructionOp="lotus.cognitive.instruction.v1",
         CognitiveCreateOp="lotus.cognitive.create.v1",CognitiveCatalogOp="lotus.cognitive.catalog.v1",
         CognitiveJoinOp="lotus.cognitive.join.v1",CognitiveDecideOp="lotus.cognitive.join-decision.v1",
-        CognitiveWorkerOp="lotus.cognitive.worker.v2";
+        CognitiveWorkerOp="lotus.cognitive.worker.v3",CognitiveWorkerPrepareOp="lotus.cognitive.worker.prepare.v1";
     CognitiveLotusStore? cognitiveStore;
     readonly Dictionary<string,long> cognitiveEncounterGrants=new(StringComparer.Ordinal);
     readonly HashSet<string> cognitiveRevoked=new(StringComparer.Ordinal);
@@ -54,9 +54,9 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate)
         {
-            if(request.Owner!=null&&(!PrivateAllowed(request.Owner)||poeticProvider==null||
+            if(request.Owner!=null&&(!PrivateAllowed(request.Owner)||
                 compute?.Budget.Policy is not {Enabled:true}))
-                throw new ArgumentException("Prepare the model, enable Astro sharing and select a bound owner.");
+                throw new ArgumentException("Enable Astro sharing and select a bound owner. The worker loads its mapped model on demand.");
             cognitiveArmedOwner=request.Owner;
             cognitiveArmUntil=request.Owner==null?default:DateTimeOffset.UtcNow.AddHours(1);
             return CognitiveStatus();
@@ -448,7 +448,7 @@ internal sealed partial class DesktopMeshService
             AstroComputeRuntime? runtime=null;IDisposable? reservation=null;
             if(incoming)
             {
-                if(cognitiveArmedOwner!=peer||cognitiveArmUntil<=DateTimeOffset.UtcNow)return null;
+                if(!CognitiveWorkerAllowed(peer)||ResolveCognitiveProvider(IntelligenceNeeds.NativeState).Settings!=p.Settings)return null;
                 runtime=compute;reservation=runtime?.ReservePoetic(p.Gpu,p.ModelBytes);
                 if(reservation==null)return null;
             }
@@ -462,7 +462,7 @@ internal sealed partial class DesktopMeshService
         lease.Token.ThrowIfCancellationRequested();
         if(lease.Peer!=_identity.Pin)RequirePoetic(lease);
         if(lease.Incoming)
-            lock(_gate)if(cognitiveArmedOwner!=lease.Peer||cognitiveArmUntil<=DateTimeOffset.UtcNow)
+            lock(_gate)if(!CognitiveWorkerAllowed(lease.Peer))
                 throw new IOException("Lotus worker authorization withdrawn.");
     }
     async Task WatchCognitiveAsync(PoeticLease lease,Action? requireTurn=null)
@@ -507,12 +507,15 @@ internal sealed partial class DesktopMeshService
         bool pairedCreator=creatorEpoch==AstroCapabilityAccess.PairedCognitivePermit;
         if(remoteCreator&&creatorEpoch==null)throw new IOException("Lotus creator compute permission withdrawn.");
         var settings=execution.Settings??throw new InvalidOperationException("Experimental native provider unavailable.");
-        if(poeticProvider?.Settings!=settings)
+        if(!PreparedFor(settings))
         {
             CognitiveStore.Record(turn,"Stage",_identity.Pin,"Preparing the experimental native intelligence provider automatically.");
             await PreparePoeticAsync(new PoeticPrepare(null),_lifetime.Token,settings);
         }
-        var lease=BeginCognitive(Guid.NewGuid(),peer,null,false,_lifetime.Token)
+        string profile;
+        lock(_gate)profile=poeticProvider?.Settings==settings?poeticProvider.Profile:throw new CognitiveCapacityChanged("Mapped native provider changed; retrying.");
+        if(turn.Info.Worker!=null)await CheckMappedWorkerAsync(peer,profile,_lifetime.Token);
+        var lease=BeginCognitive(Guid.NewGuid(),peer,profile,false,_lifetime.Token)
             ??throw new CognitiveCapacityChanged("Native slot changed before admission; retrying.");
         AstroComputeRuntime? creatorRuntime=remoteCreator?Volatile.Read(ref compute):null;
         IDisposable? creatorReservation=null;
