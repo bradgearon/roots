@@ -343,9 +343,16 @@ internal sealed partial class DesktopMeshService
             throw new ArgumentException("Select only currently bound private knowledge peers.");
         foreach(var grant in request.OperationGrants??[])if(grant.Peer==_identity.Pin||!PrivateAllowed(grant.Peer))
             throw new ArgumentException("Select only currently bound private design workers.");
-        var validationProfile=request.ValidationProfile==null?null:
+        // Prefix chooses a trusted, owner-local profile registry, not a
+        // model/remote-controlled executable or arbitrary command string.
+        bool windowsValidation=request.ValidationProfile?.StartsWith("windows-",StringComparison.Ordinal)==true;
+        var validationProfile=request.ValidationProfile==null||windowsValidation?null:
             DevelopmentContainerValidator.Load(Path.Combine(_directory,"development-validation.json"),request.ValidationProfile);
-        string? validationDigest=validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
+        var windowsProfile=!windowsValidation?null:
+            DevelopmentWindowsValidator.Load(Path.Combine(_directory,"development-windows-validation.json"),request.ValidationProfile!);
+        string? validationDigest=windowsProfile!=null?
+            DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(windowsProfile,DevelopmentJson)):
+            validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
         var mappings=GetIntelligenceMappings();
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
         var selector=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
@@ -396,8 +403,9 @@ internal sealed partial class DesktopMeshService
                         throw new ArgumentException("Design grant must identify a retained workspace file.");
             using var docs=new DevelopmentDocumentation(request.Documentation??[],request.DiscoverDocumentation,
                 prior?.Persistence?.DocumentationSearches??0,prior?.Persistence?.DocumentationSources);
-            IDevelopmentValidator? validation=validationProfile==null?null:
-                new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
+            IDevelopmentValidator? validation=windowsProfile!=null?
+                new DevelopmentWindowsValidator(request.ValidationProfile!,windowsProfile,workspace,directory):
+                validationProfile==null?null:new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
             runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct),prior);
             DevelopmentReasoningBackend ReasoningBackend(PoeticBackend engine)=>new(
