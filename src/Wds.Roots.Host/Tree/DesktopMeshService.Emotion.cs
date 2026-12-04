@@ -22,6 +22,7 @@ internal sealed partial class DesktopMeshService
         internal CancellationTokenSource? Stop;
     }
     readonly Dictionary<(string Actor,string Id),EmotionJob> emotionJobs=new();
+    Task? emotionExecution;
     bool EmotionAllowed(string member,bool encounter,long permit)=>
         (encounter?EncounterAllowed(member):PrivateAllowed(member))&&
         CognitiveCreatorGrant(member)==permit&&
@@ -53,7 +54,7 @@ internal sealed partial class DesktopMeshService
         if(action!="start")return Error("emotion_job_expired");
         string post=S(data,"text");
         if(post.Length is <1 or >1100||string.IsNullOrWhiteSpace(post))return Error("invalid_request");
-        if(emotionJobs.Count>=64||residentCognitiveRunning||poeticPreparing||poeticActive!=null)
+        if(_lifetime.IsCancellationRequested||emotionJobs.Count>=64||residentCognitiveRunning||poeticPreparing||poeticActive!=null||cognitiveStore?.HasPending()==true)
             return Error("lotus_leader_busy");
         var backend=residentCognitive;
         var provider=Volatile.Read(ref residentObservation)?.Model;
@@ -65,7 +66,7 @@ internal sealed partial class DesktopMeshService
         stop.CancelAfter(TimeSpan.FromSeconds(45));
         var job=new EmotionJob(member,jobId,encounter,access.Permit.Value){Stop=stop};
         emotionJobs.Add(k,job);residentCognitiveRunning=true;
-        _=Task.Run(()=>ExecuteEmotionAsync(job,post,backend,provider,runtime,reservation,stop));
+        emotionExecution=Task.Run(()=>ExecuteEmotionAsync(job,post,backend,provider,runtime,reservation,stop));
         return EmotionReply(job);
     }
     JsonObject EmotionReply(EmotionJob job)
