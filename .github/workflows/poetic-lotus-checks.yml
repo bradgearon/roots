@@ -61,7 +61,9 @@ jobs:
           pwsh -NoProfile -File scripts/Apply-PoeticQuest.ps1 -Source /tmp/roots-llama
           pwsh -NoProfile -File scripts/Apply-PoeticKvPages.ps1 -Source /tmp/roots-llama
           pwsh -NoProfile -File scripts/Apply-PoeticGpuPages.ps1 -Source /tmp/roots-llama
-          cmake -S /tmp/roots-llama -B /tmp/roots-cuda-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
+          mkdir -p /tmp/roots-cuda-link
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/roots-cuda-link/libcuda.so.1
+          cmake -S /tmp/roots-llama -B /tmp/roots-cuda-build -G Ninja -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/tmp/roots-cuda-link -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
           cmake --build /tmp/roots-cuda-build --target llama-server --parallel 2
       - name: Qualify GPU execution when an actual CUDA device is available
         shell: bash
