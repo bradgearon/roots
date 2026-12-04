@@ -15,7 +15,8 @@ internal sealed class AstroBrainResidency:IDisposable
     AstroResidencySettings settings;
     Guid session;
     long activation,lastUse,warmUntil,clearSince,pressureSince,evaluation;
-    bool wanted,recover,recovering,blocked,disposed,connected;
+    bool wanted,recover,recovering,blocked,disposed,connected,nativeSwitch;
+    internal bool NativeSwitchRequested{get{lock(gate)return nativeSwitch;}}
     string state="unmanaged",reason="not_enrolled";
     long? free;
     int modelMiB,observedModelMiB,learned,active,waiters;
@@ -65,7 +66,7 @@ internal sealed class AstroBrainResidency:IDisposable
     internal bool Managed{get{lock(gate)return session!=Guid.Empty;}}
     internal bool Ready
     {
-        get{lock(gate)return session==Guid.Empty||(!disposed&&connected&&!blocked&&!recovering&&wanted&&state=="ready");}
+        get{lock(gate)return session==Guid.Empty||(!disposed&&connected&&!nativeSwitch&&!blocked&&!recovering&&wanted&&state=="ready");}
     }
     // A live same-user pipe, not periodic reports, defines presence.
     internal void Disconnect(Guid id)
@@ -83,7 +84,7 @@ internal sealed class AstroBrainResidency:IDisposable
             long t=now(),due=long.MaxValue;
             if(blocked&&active>0&&t-pressureSince<2000)due=pressureSince+2000;
             else if(recovering&&!blocked)due=clearSince+settings.RecoverySeconds*1000L;
-            else if(!blocked&&settings.Enabled&&wanted&&active==0&&waiters==0&&(state is "ready" or "loading"))
+            else if(!nativeSwitch&&!blocked&&settings.Enabled&&wanted&&active==0&&waiters==0&&(state is "ready" or "loading"))
                 due=Math.Max(warmUntil,lastUse+settings.IdleSeconds*1000L);
             return due==long.MaxValue?null:(int)Math.Clamp(due-t,1,int.MaxValue);
         }
@@ -108,7 +109,7 @@ internal sealed class AstroBrainResidency:IDisposable
     }
     internal void HintPending()
     {
-        lock(gate){if(connected&&!disposed&&!blocked&&!recovering&&!wanted&&now()>=warmUntil){WarmLocked(now());Wake();}}
+        lock(gate){if(connected&&!disposed&&!nativeSwitch&&!blocked&&!recovering&&!wanted&&now()>=warmUntil){WarmLocked(now());Wake();}}
     }
     internal AstroBrainDecision Exchange(AstroBrainReport report,AstroPressureReading sample)
     {
@@ -162,6 +163,13 @@ internal sealed class AstroBrainResidency:IDisposable
                 return new(active>0&&t-pressureSince<2000?"hold":"unload",reason,false);
             }
             if(blocked){blocked=false;clearSince=t;ResetEpoch();ReleaseRetired();}
+            // Owner-requested native model switching is not game-pressure
+            // cancellation. Drain the actual resident leases before unloading;
+            // do not let idle warming or feed ratings reload during the switch.
+            if(nativeSwitch){
+                wanted=false;recover=false;beforeLoadMiB=null;reason="native_model_switch";
+                return new(active>0?"hold":"unload",reason,false);
+            }
             if(recovering&&settings.Enabled&&t-clearSince<settings.RecoverySeconds*1000L)
             {wanted=false;reason="recovery_delay";return new("unload",reason,false);}
             recovering=false;
@@ -192,12 +200,62 @@ internal sealed class AstroBrainResidency:IDisposable
             _=cancellation.ContinueWith(_=>source.Dispose(),TaskScheduler.Default);
         retired.Clear();
     }
+    // Exclusive inhibition of the managed resident model. No arbitrary
+    // process termination, and no cancellation of active resident leases.
+    // The controller must explicitly report the unloaded lifecycle state.
+    internal async Task<NativeSwitchLease?> AcquireNativeSwitchAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        NativeSwitchLease lease;
+        lock(gate){
+            if(session==Guid.Empty)return null; // no enrolled controller to command
+            if(disposed||!connected||stopping.IsCancellationRequested)
+                throw new AstroResidencyBlocked("brain_controller_unavailable");
+            if(nativeSwitch)throw new AstroResidencyBlocked("native_model_switch_busy");
+            nativeSwitch=true;wanted=false;warmUntil=0;recover=false;
+            reason="native_model_switch";
+            lease=new(this,session);Pulse();Wake();
+        }
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,stopping);
+        deadline.CancelAfter(TimeSpan.FromSeconds(45));
+        try{
+            while(true){
+                deadline.Token.ThrowIfCancellationRequested();
+                Task changed;
+                lock(gate){
+                    if(disposed||!connected||session!=lease.Session)
+                        throw new AstroResidencyBlocked("brain_controller_unavailable");
+                    if(active==0&&state=="unloaded")return lease;
+                    changed=evaluated.Task;
+                }
+                await changed.WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+        }catch(OperationCanceledException) when(!ct.IsCancellationRequested&&!stopping.IsCancellationRequested){
+            lease.Dispose();throw new AstroResidencyBlocked("native_model_unload_timeout");
+        }catch{lease.Dispose();throw;}
+    }
+    internal sealed class NativeSwitchLease(AstroBrainResidency owner,Guid session):IDisposable
+    {
+        AstroBrainResidency? current=owner;
+        internal Guid Session{get;}=session;
+        public void Dispose(){
+            var parent=Interlocked.Exchange(ref current,null);
+            if(parent==null)return;
+            lock(parent.gate){
+                parent.nativeSwitch=false;
+                // Do not automatically restore an old idle allocation.
+                // A new user activation or queued demand can warm it again.
+                parent.Pulse();parent.Wake();
+            }
+        }
+    }
     internal async Task<Lease?> AcquireAsync(bool wake,CancellationToken ct)
     {
         long initialEvaluation;
         lock(gate){
             if(session==Guid.Empty)return null; // existing non-managed installations
             if(disposed||!connected)throw new AstroResidencyBlocked("brain_controller_unavailable");
+            if(nativeSwitch)throw new AstroResidencyBlocked("native_model_switch");
             if(blocked||recovering)throw new AstroResidencyBlocked(reason);
             initialEvaluation=evaluation;
             if(wake){waiters++;WarmLocked(now());Wake();}
@@ -211,6 +269,7 @@ internal sealed class AstroBrainResidency:IDisposable
                 lock(gate){
                     if(disposed||!connected||stopping.IsCancellationRequested)
                         throw new AstroResidencyBlocked("brain_controller_unavailable");
+                    if(nativeSwitch)throw new AstroResidencyBlocked("native_model_switch");
                     if(blocked||recovering)throw new AstroResidencyBlocked(reason);
                     if(wanted&&state=="ready"){active++;lastUse=now();Wake();return new(this,epoch.Token);}
                     if(!wake||(evaluation!=initialEvaluation&&reason is ("insufficient_reload_headroom" or "vram_unknown")))
@@ -231,7 +290,7 @@ internal sealed class AstroBrainResidency:IDisposable
         internal CancellationToken Token{get;}=token;
         public void Dispose(){
             var parent=Interlocked.Exchange(ref current,null);
-            if(parent!=null)lock(parent.gate){parent.active--;parent.lastUse=parent.now();parent.ReleaseRetired();parent.Wake();}
+            if(parent!=null)lock(parent.gate){parent.active--;parent.lastUse=parent.now();parent.ReleaseRetired();parent.Pulse();parent.Wake();}
         }
     }
     public void Dispose(){lock(gate){disposed=true;connected=false;retired.Add((epoch,epoch.CancelAsync()));ReleaseRetired();Pulse();}}

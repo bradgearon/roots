@@ -24,6 +24,8 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
     readonly AstroProfile profile;
     readonly AstroPerformanceIndex index;
     AstroHardware? hardware;
+    readonly SemaphoreSlim sampling=new(1,1);
+    (ulong Idle,ulong Total)? previousCpu=AstroHardwareReadings.CpuTimes();
     public AstroLocalMonitor(AstroProfile profile, string directory)
     {
         this.profile = profile;
@@ -55,29 +57,38 @@ internal sealed class AstroLocalMonitor : IAsyncDisposable
     public AstroHardware? Hardware => Volatile.Read(ref hardware);
     public bool HistoryEnabled => historyPath != null;
     internal event Action? HardwareChanged;
+    // All demand-triggered and background readings use the same serialized
+    // sampler. Native switching awaits real fresh readings after model exit.
+    internal async Task RefreshHardwareAsync(CancellationToken ct)
+    {
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct,stop.Token);
+        await sampling.WaitAsync(linked.Token).ConfigureAwait(false);
+        try{
+            var (available,total)=Memory();
+            var gpus=await NvidiaAsync(linked.Token).ConfigureAwait(false);
+            var cpu=AstroHardwareReadings.CpuTimes();
+            double? utilization=AstroHardwareReadings.CpuPercent(previousCpu,cpu);
+            previousCpu=cpu;
+            var old=Hardware;
+            long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if(utilization==null&&old!=null&&now-old.ObservedUnixMs is >=0 and <=25000)
+                utilization=old.CpuUtilizationPercent;
+            Volatile.Write(ref hardware,new AstroHardware(now,Environment.ProcessorCount,
+                available,total,gpus,gpus.Length>0?"nvidia-smi":"unavailable",utilization));
+        }finally{sampling.Release();}
+        HardwareChanged?.Invoke();
+    }
     async Task RunAsync()
     {
-        try
-        {
-            var previousCpu=AstroHardwareReadings.CpuTimes();
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
-            do
-            {
-                try
-                {
-                    var (available,total) = Memory();
-                    var gpus = await NvidiaAsync(stop.Token);
-                    var cpu=AstroHardwareReadings.CpuTimes();
-                    double? utilization=AstroHardwareReadings.CpuPercent(previousCpu,cpu);previousCpu=cpu;
-                    Volatile.Write(ref hardware,new AstroHardware(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Environment.ProcessorCount,available,total,gpus,gpus.Length>0?"nvidia-smi":"unavailable",utilization));
-                    Save();
+        try{
+            using var timer=new PeriodicTimer(TimeSpan.FromSeconds(10));
+            do{
+                try{await RefreshHardwareAsync(stop.Token);Save();}
+                catch(Exception) when(!stop.IsCancellationRequested){
+                    Volatile.Write(ref hardware,null);HardwareChanged?.Invoke();
                 }
-                catch (Exception) when (!stop.IsCancellationRequested) { Volatile.Write(ref hardware,null); }
-                HardwareChanged?.Invoke();
-            } while (await timer.WaitForNextTickAsync(stop.Token));
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) {}
+            }while(await timer.WaitForNextTickAsync(stop.Token));
+        }catch(OperationCanceledException) when(stop.IsCancellationRequested){}
     }
     long persistedAt;
     void Save()
