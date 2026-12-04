@@ -62,6 +62,7 @@ final class XEmotionPrefetch {
     }
     void invalidate(){
         sceneValid=false;candidates=List.of();main.removeCallbacks(wake);
+        renderer.setAutoEmotionPositions(List.of());
     }
     void snapshot(List<TextCandidate> observed,boolean scrolling){
         if(destroyed)return;
