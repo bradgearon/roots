@@ -18,8 +18,7 @@ final class AxonLanRoutes {
     private static final long MAX_AGE=30L*24*60*60*1000;
     private static final ConcurrentHashMap<String,String> transientHints=new ConcurrentHashMap<>();
     static boolean bound(Context app,String id){
-        return EncounterBindings.get(app).subscriptions().stream()
-            .anyMatch(p->!p.blocked()&&id.equals(p.binding().peer()));
+        return EncounterBindings.get(app).bound(id);
     }
     static void authenticated(Context app,String id,InetAddress address){
         if(!EncounterBindings.digest(id)||!(address instanceof Inet4Address)||!address.isSiteLocalAddress()||
