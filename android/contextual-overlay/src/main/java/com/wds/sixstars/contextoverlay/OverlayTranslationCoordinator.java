@@ -84,6 +84,7 @@ public final class OverlayTranslationCoordinator {
         main.removeCallbacks(motionWake);
         if(active&&preferences.autoPreview())main.postDelayed(motionWake,TranslationDemand.MOTION_IDLE_MS+1);
     }
+    public void noteEmotionScroll(long now){emotions.motion(now);}
     public void noteUncertainScroll() {
         demand.invalidate();
         emotions.motion(SystemClock.uptimeMillis());
@@ -92,6 +93,7 @@ public final class OverlayTranslationCoordinator {
     }
     public void noteSceneChanged() {
         noteUncertainScroll();
+        emotions.clear();
         latestCandidates=Collections.emptyList();
         pool.clear();visible.clear();manualCandidate=null;manualTarget=null;
         publishActivity();
@@ -130,10 +132,14 @@ public final class OverlayTranslationCoordinator {
     }
 
     public void refresh(List<TextCandidate> current,List<TextCandidate> discovered,boolean scrolling) {
-        refreshSnapshot(current,discovered,scrolling);
+        refresh(current,discovered,current,scrolling);
     }
 
-    private void refreshSnapshot(List<TextCandidate> current,List<TextCandidate> discovered,boolean scrolling) {
+    public void refresh(List<TextCandidate> current,List<TextCandidate> discovered,List<TextCandidate> ratingCandidates,boolean scrolling) {
+        refreshSnapshot(current,discovered,ratingCandidates,scrolling);
+    }
+
+    private void refreshSnapshot(List<TextCandidate> current,List<TextCandidate> discovered,List<TextCandidate> ratingCandidates,boolean scrolling) {
         if(destroyed)return;
         latestCandidates = Collections.unmodifiableList(new ArrayList<>(current));
         active = preferences.enabled();
@@ -150,7 +156,8 @@ public final class OverlayTranslationCoordinator {
             changeReactor.clear();
         }
         changeReactor.observe(current, automatic, this::translateAtTap, scrolling);
-        emotions.snapshot(current,discovered,scrolling);
+        renderer.setAutoEmotionPositions(ratingCandidates);
+        emotions.snapshot(ratingCandidates,scrolling);
         demand.snapshot(viewportHeight);
         // A new snapshot may arrive while a gesture is decelerating. Keep a
         // wake armed until the directional prediction expires.
