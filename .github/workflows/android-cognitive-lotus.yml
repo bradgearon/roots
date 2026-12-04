@@ -5,6 +5,11 @@ on:
     paths:
       - 'android/**'
       - '.github/workflows/android-cognitive-lotus.yml'
+  pull_request:
+    branches: [feature/lotus-cognitive-state]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-cognitive-lotus.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +29,6 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-36'
-      - name: Compile Android workspace and test canonical address routing
+      - name: Compile Android workspace and test address routing and transcript following
         working-directory: android
-        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --no-daemon
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --tests '*LotusTailFollowTest' --no-daemon
