@@ -114,7 +114,7 @@ internal sealed partial class DesktopMeshService
                     // A leader-only, explicitly paired request may use the
                     // SAME experimental engine/model on CPU when GPU memory
                     // cannot fit. Never substitute a different chat service.
-                    if(paired&&worker==null&&settings.GpuLayers!=0&&admission.Capacity.Reason is "gpu_headroom" or "gpu_memory_unknown"){
+                    if(paired&&worker==null&&settings.GpuLayers!=0&&(admission.Capacity.Reason is "gpu_headroom" or "gpu_memory_unknown")){
                         var cpu=compute.InspectNative(false,bytes,paired);
                         if(cpu.Capacity.Available>0)
                             return new(settings with{GpuLayers=0,PagingSchema=1},null,
@@ -452,7 +452,7 @@ internal sealed partial class DesktopMeshService
         else messages.RemoveAt(messages.Count-1); // previous generation prefix
         return messages.ToArray();
     }
-    sealed class CognitiveCapacityChanged(string message):IOException(message);
+    sealed class CognitiveCapacityChanged(string message):IOException(message){}
     async Task ExecuteCognitiveAsync(CognitiveTurn turn,CognitiveExecutionPlan execution)
     {
         var peer=turn.Info.Worker??_identity.Pin;
@@ -491,7 +491,7 @@ internal sealed partial class DesktopMeshService
             if(execution.Detail!=null)Stage(execution.Detail);
             Stage((execution.CpuFallback?"Experimental CPU fallback. ":"")+"Starting "+lease.Provider.ModelName+" on the "+(lease.Provider.Gpu?"GPU":"CPU")+".");
             bool localPaged=turn.Info.Worker==null&&lease.Provider.Settings.PagedValues;
-            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId);
+            await using var engine=await PoeticBackend.StartAsync(lease.Provider,ct,worker:localPaged,gpuId:execution.GpuId,localPaging:localPaged);
             int skip=0;int[] tokens;
             int exchanges=turn.History.Count(e=>e.Kind=="Output");
             while(true)
@@ -509,7 +509,7 @@ internal sealed partial class DesktopMeshService
                     // One-device experiment: export and restore the actual
                     // native page representation. Pages remain private and
                     // local; no synthetic network transfer is reported.
-                    var checkpoint=await engine.SaveAsync(lease.Run,2,tokens,PoeticCache.EmptyDigest,ct);
+                    var checkpoint=await engine.SaveAsync(lease.Run,1,tokens,PoeticCache.EmptyDigest,ct);
                     var inventory=await PoeticValuePages.IndexAsync(checkpoint,ct);
                     RequireTurn();
                     tokens=await engine.RestoreAsync(checkpoint,ct);
