@@ -29,6 +29,20 @@ public final class ExpressionRecipes {
         if(count<1||count>32)throw new IllegalArgumentException("Explore supports 1–32 candidates.");
         return clean.substring(0,last+1)+"explore\t"+count+"\t"+page+"\n";
     }
+    // Five distinct compositions of the same subject/action roots. Each
+    // branch grows its own candidates, applies its own scoring, and selects
+    // one original expression; no branch can consume another's quota.
+    public static String tweetOriginals(int variation){
+        if(variation<0||variation>999999)throw new IllegalArgumentException("Invalid creative variation.");
+        String page=Integer.toString(variation);
+        String next=Integer.toString(variation+1);
+        return "RXR1\nseq\t2\nroots\nbranch\t5\n"+
+            "seq\t4\ngrow\tsubject\timage\t6\t"+page+"\nexpress\tmetaphor\t"+page+"\nassess\troot_echo=3\tcreative_novelty=4\tlength:16=1\nbest\t1\n"+
+            "seq\t4\ngrow\tsubject\timage\t6\t"+next+"\nexpress\tpersonification\t"+page+"\nassess\troot_echo=3\tcreative_sound=4\tlength:14=1\nbest\t1\n"+
+            "seq\t5\ngrow\tsubject\tassociated\t3\t"+page+"\ngrow\tsubject\timage\t3\t"+next+"\nexpress\tcontrast\t"+page+"\nassess\troot_echo=3\tcreative_novelty=3\tbigrams=2\nbest\t1\n"+
+            "seq\t5\ngrow\tverb\tsynonym\t4\t"+page+"\ngrow\tsubject\timage\t3\t"+page+"\nexpress\taphorism\t"+page+"\nassess\troot_echo=4\tcreative_novelty=2\tlength:18=2\nbest\t1\n"+
+            "seq\t4\ngrow\tsubject\timage\t6\t"+next+"\nexpress\twit\t"+page+"\nassess\troot_echo=2\tcreative_novelty=2\tlength:15=4\nbest\t1\n";
+    }
     public static final String ASSESS="RXR1\nassess\tvariety=1\tadjacent=1\tbigrams=1\n";
     public static String frame(String agent,String action,String patient,boolean past,boolean pluralAgent,boolean pluralPatient){
         for(String id:List.of(agent,action,patient))

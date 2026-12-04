@@ -113,6 +113,8 @@ public final class OverlayPreferences {
         prefs.edit().putInt("translation_request_limit",n).apply();
     }
     Context appContext(){return prefsContext;}
+    public boolean tweetOriginalsEnabled(){return prefs.getBoolean("x_tweet_originals_enabled",true);}
+    public void setTweetOriginalsEnabled(boolean value){prefs.edit().putBoolean("x_tweet_originals_enabled",value).apply();}
     public boolean remoteEmotionEnabled(){return prefs.getBoolean("x_remote_emotion_enabled",false);}
     public void setRemoteEmotionEnabled(boolean value){prefs.edit().putBoolean("x_remote_emotion_enabled",value).apply();}
     public String emotionDesktop(){return prefs.getString("x_emotion_desktop","");}

@@ -53,6 +53,18 @@ try:
     second = run(next_recipe, frame)
     assert first["candidates"] != second["candidates"]
     assert second == run(next_recipe, frame)
+    creative = (Path(__file__).resolve().parents[1] / "examples" / "tweet-originals.rxr").read_text(encoding="utf-8")
+    source = "The ocean carries the light."
+    original = run(creative, "RXT1\n" + source)
+    assert len(original["candidates"]) == 5, original
+    assert len({x["text"] for x in original["candidates"]}) == 5
+    assert {x["slots"]["expression.style"] for x in original["candidates"]} == {"metaphor","personification","contrast","aphorism","wit"}
+    for item in original["candidates"]:
+        assert item["slots"]["root.subject"] == "ocean"
+        assert item["slots"]["root.verb"] == "carry"
+        assert item["text"] != source
+        print(item["slots"]["expression.style"], ":", item["text"])
+    assert original == run(creative, "RXT1\n" + source)
     print("Actual English resource checks passed.")
 finally:
     lib.rx_pack_close_v1(handle)

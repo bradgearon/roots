@@ -1,0 +1,31 @@
+RXR1
+seq	2
+roots
+branch	5
+seq	4
+grow	subject	image	6	0
+express	metaphor	0
+assess	root_echo=3	creative_novelty=4	length:16=1
+best	1
+seq	4
+grow	subject	image	6	1
+express	personification	0
+assess	root_echo=3	creative_sound=4	length:14=1
+best	1
+seq	5
+grow	subject	associated	3	0
+grow	subject	image	3	1
+express	contrast	0
+assess	root_echo=3	creative_novelty=3	bigrams=2
+best	1
+seq	5
+grow	verb	synonym	4	0
+grow	subject	image	3	0
+express	aphorism	0
+assess	root_echo=4	creative_novelty=2	length:18=2
+best	1
+seq	4
+grow	subject	image	6	1
+express	wit	0
+assess	root_echo=2	creative_novelty=2	length:15=4
+best	1

@@ -174,3 +174,39 @@ python3 scripts/Prepare-ExpressionResources.py --output build/english-resources 
 
 The resource identity names the pinned source versions and converter format;
 changing the projection or data requires a new resource version.
+
+## Original works from lexical roots (v4)
+
+The original-work recipe in `examples/tweet-originals.rxr` accepts `RXT1`
+text. It is deliberately not a paraphrase generator. New reusable operations:
+
+- `roots` finds a primary noun/verb lexical hypothesis and optional object,
+  using WordNet noun/verb lookup, inflections and local word-order evidence.
+  It does not claim to be a full dependency parser or sense disambiguator.
+- `grow ROLE RELATION COUNT VARIATION` expands a root independently with
+  bounded WordNet associated/synonym links or an authored cross-domain image
+  palette. The trace distinguishes actual lexical relationships from palette
+  choices. COUNT is 1–6 and VARIATION is 0–1,000,000.
+- `express STYLE VARIATION` realizes a new figurative work from the roots
+  and grown concepts. Styles are metaphor, personification, contrast,
+  aphorism and wit; each has alternative rhetorical constructions.
+- `assess` can use `root_echo`, `creative_novelty`, and `creative_sound`
+  (phonetic echoes from CMUdict when present) alongside existing metrics.
+
+The five-branch composition applies different growth and assessment paths,
+then selects one work per branch. Its input, resource pack and variation
+produce deterministic replay. These are creative candidates, not assertions
+about the post's author or verified measurements of artistic quality. Inputs
+without identifiable noun/verb roots return no candidates instead of invented
+roots. The first version is English-only and uses limited rhetorical forms.
+
+In Android, long-press a structurally recognized X post body when X emits
+its accessibility long-click event, or tap/hold the small ✦ beside the post
+when the available margin permits. The feature can be disabled in X overlay
+settings. The panel presents five original works, their roots and grown
+concepts, individual copy actions and a new variation action. It dismisses
+on scroll, loss of the foreground X window or consent, and screen lock/off.
+It uses only local Expression execution; non-English posts need an already
+prepared English translation. No new remote request or automatic publication
+is performed. The Expression workspace also has a text-to-original-works
+mode for inspecting or editing the same recipes.

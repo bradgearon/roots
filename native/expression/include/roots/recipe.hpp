@@ -1,5 +1,6 @@
 #pragma once
 #include "linguistics.hpp"
+#include "creative.hpp"
 
 namespace roots::expression {
 inline std::vector<std::string> fields(std::string_view line){
@@ -71,6 +72,17 @@ inline std::size_t child_count(const Recipe& r){
     }
     if(r.op=="identity"||r.op=="invert"||r.op=="realize"||r.op=="unique"||r.op=="literal_only"){
         if(!r.args.empty())throw std::invalid_argument("unexpected arguments");
+    }else if(r.op=="roots"){
+        if(!r.args.empty())throw std::invalid_argument("unexpected root extraction arguments");
+    }else if(r.op=="grow"){
+        if(r.args.size()!=4||(r.args[0]!="subject"&&r.args[0]!="verb"&&r.args[0]!="object")||
+            (r.args[1]!="image"&&r.args[1]!="synonym"&&r.args[1]!="associated")||
+            (r.args[0]=="verb"&&r.args[1]=="image"))throw std::invalid_argument("invalid creative growth");
+        (void)integer(r.args[2],1,6);(void)integer(r.args[3],0,1000000);
+    }else if(r.op=="express"){
+        if(r.args.size()!=2||(r.args[0]!="metaphor"&&r.args[0]!="personification"&&
+            r.args[0]!="contrast"&&r.args[0]!="aphorism"&&r.args[0]!="wit"))throw std::invalid_argument("invalid creative expression");
+        (void)integer(r.args[1],0,1000000);
     }else if(r.op=="associate"){
         if(r.args.size()!=3||!is_role(r.args[0])||r.args[1].empty())throw std::invalid_argument("invalid association");
         (void)integer(r.args[2],1,16);
@@ -161,6 +173,9 @@ inline int bigram_variety(const Candidate& c){
 }
 inline Metric recipe_metric(const Resources& r,const std::string& id){
     if(id=="bigrams")return bigram_variety;
+    if(id=="creative_novelty")return creative_novelty;
+    if(id=="root_echo")return creative_echo;
+    if(id=="creative_sound")return [p=r.pronunciation](const Candidate& c){return creative_sound(c,p.get());};
     if(id=="anchors")return per_fragment(frame_anchors(r.lex));
     if(id=="imagery")return per_fragment(imagery_score(r.lex));
     if(id=="variety")return lexical_diversity;
@@ -221,6 +236,10 @@ inline CompiledRecipe compile_recipe(const Resources& r,const Recipe& root){
         CompiledRecipe c{n.op,n.args,{},{}};
         for(const auto& child:n.children)c.children.push_back(compile(child));
         if(n.op=="identity")c.leaf=identity();
+        else if(n.op=="roots")c.leaf=extract_creative_roots(r.lex);
+        else if(n.op=="grow")c.leaf=grow_creative_root(r.lex,n.args[0],n.args[1],
+            static_cast<std::size_t>(integer(n.args[2],1,6)),static_cast<unsigned>(integer(n.args[3],0,1000000)));
+        else if(n.op=="express")c.leaf=express_creative_root(n.args[0],static_cast<unsigned>(integer(n.args[1],0,1000000)));
         else if(n.op=="invert")c.leaf=invert_roles();
         else if(n.op=="realize")c.leaf=realize_event(r.lex);
         else if(n.op=="unique")c.leaf=unique_text();
@@ -350,8 +369,9 @@ inline RecipeResult execute_recipe(const Resources& resources,const Recipe& reci
     auto out=exec.evaluate(compiled,{resolved.candidate()});
     return {{std::move(out),exec.state.truncated,exec.state.oversized},exec.used,resources.lex->version};
 }
-// Text-only analysis uses the same scoring machinery but cannot invoke semantic
-// transformations or pretend that arbitrary text was parsed into a frame.
+// Text input may be assessed directly or grown into creative lexical roots.
+// Frame-only operations remain forbidden; root extraction is a lexical
+// hypothesis and does not pretend to be a complete semantic parser.
 inline void validate_text_recipe(const Recipe& node){
     if(node.op=="assess"){
         for(const auto& arg:node.args){
@@ -360,7 +380,8 @@ inline void validate_text_recipe(const Recipe& node){
             if(id=="anchors"||id=="imagery"||id.starts_with("emotion:"))
                 throw std::invalid_argument("semantic metric requires a frame");
         }
-    }else if(node.op!="seq"&&node.op!="branch"&&node.op!="identity"&&node.op!="unique"&&node.op!="best")
+    }else if(node.op!="seq"&&node.op!="branch"&&node.op!="identity"&&node.op!="unique"&&node.op!="best"&&
+             node.op!="roots"&&node.op!="grow"&&node.op!="express")
         throw std::invalid_argument("operation requires a frame");
     for(const auto& child:node.children)validate_text_recipe(child);
 }

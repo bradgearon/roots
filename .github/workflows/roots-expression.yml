@@ -67,8 +67,10 @@ jobs:
           gradle :contextual-overlay:mergeDebugAssets -ProotsProtocolChecksOnly=false -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --no-daemon
           python3 - <<'PY'
           from pathlib import Path
-          root = Path("contextual-overlay/build/intermediates/merged_assets")
-          matches = list(root.rglob("expression/lexicon.tsv"))
+          root = Path("contextual-overlay/build/intermediates")
+          matches = [p for p in root.rglob("expression/lexicon.tsv")
+                     if any("asset" in part.lower() for part in p.relative_to(root).parts[:-2])]
+          print("Merged asset paths:", matches)
           assert matches, "WordNet pack did not reach merged debug assets"
           for lexicon in matches:
               assert lexicon.open("rb").readline() == b"RXL1\troots-wordnet30-cmudict/1\n"

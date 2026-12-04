@@ -289,6 +289,13 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         activity.setOnCheckedChangeListener((button,checked)->prefs.setShowTranslationActivity(checked));
         content.addView(activity);
         content.addView(text(getString(R.string.roots_ui_scheduling_help), 12, 0xFFAAC8D4));
+        CheckBox originals=new CheckBox(this);
+        originals.setText("Hold X post text · grow five original expressions");
+        originals.setTextColor(0xFFE5EFF4);
+        originals.setChecked(prefs.tweetOriginalsEnabled());
+        originals.setOnCheckedChangeListener((button,checked)->prefs.setTweetOriginalsEnabled(checked));
+        content.addView(originals);
+        content.addView(text("Creates new writing from a post's noun and verb roots on this device using the Expression library. Hold the original text, or use the small ✦ beside a post when space permits. Uses English text or an existing English translation. Never posts automatically.",12,0xFFAAC8D4));
         CheckBox emotionPreview=new CheckBox(this);
         emotionPreview.setText("X emotion ratings · use paired desktop Gemma 4");
         emotionPreview.setTextColor(0xFFE5EFF4);emotionPreview.setChecked(prefs.remoteEmotionEnabled());

@@ -34,6 +34,17 @@ public final class ExpressionRecipeTest {
         assertTrue(ExpressionRecipes.nextVariation(next).endsWith("explore\t4\t2\n"));
         assertTrue(ExpressionRecipes.nextVariation(ExpressionRecipes.LITERAL).endsWith("explore\t4\t1\n"));
     }
+    @Test public void fiveCreativeBranchesUseDifferentElements(){
+        String first=ExpressionRecipes.tweetOriginals(0),next=ExpressionRecipes.tweetOriginals(1);
+        assertTrue(first.startsWith("RXR1\nseq\t2\nroots\nbranch\t5\n"));
+        for(String style:new String[]{"metaphor","personification","contrast","aphorism","wit"})
+            assertTrue(first.contains("express\t"+style+"\t0\n"));
+        assertTrue(first.contains("grow\tsubject\tassociated\t3\t0\n"));
+        assertTrue(first.contains("grow\tverb\tsynonym\t4\t0\n"));
+        assertTrue(first.contains("creative_sound=4"));
+        assertNotEquals(first,next);
+        assertTrue(next.contains("express\twit\t1\n"));
+    }
     @Test public void learnsOnlyFromExplicitComparison(){
         String updated=ExpressionRecipes.prefer(ExpressionRecipes.POETRY,
             Map.of("imagery",900,"anchors",100),Map.of("imagery",100,"anchors",900),1);
