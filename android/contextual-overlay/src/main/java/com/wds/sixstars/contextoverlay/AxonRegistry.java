@@ -10,15 +10,17 @@ final class AxonRegistry {
     record Entry(String id,String label,String transport,String topics,boolean blocked,boolean connected,long received){}
     record Snapshot(List<Entry> entries,boolean privateUnavailable){
         int count(){int n=0;for(Entry entry:entries)if(!entry.blocked())n++;return n;}
+        int connectedCount(){int n=0;for(Entry entry:entries)if(!entry.blocked()&&entry.connected())n++;return n;}
         int nearbyCount(){int n=0;for(Entry entry:entries)if(!entry.blocked()&&entry.transport().equals("Bluetooth"))n++;return n;}
         int privateCount(){int n=0;for(Entry entry:entries)if(!entry.blocked()&&entry.transport().equals("Private LAN"))n++;return n;}
         String summary(){return count()+" Axon subscription"+(count()==1?"":"s")+" · "+nearbyCount()+" nearby · "+privateCount()+" private LAN"+(privateUnavailable?" · LAN policy unavailable":"");}
         String summary(Context c){
             return c.getString(R.string.roots_ui_axon_subscription_summary, count(), nearbyCount(), privateCount())
-                +(privateUnavailable?" · "+c.getString(R.string.roots_ui_lan_policy_unavailable):"");
+                +" · "+connectedCount()+" connected"+(privateUnavailable?" · "+c.getString(R.string.roots_ui_lan_policy_unavailable):"");
         }
     }
     static Snapshot load(Context context){
+        AxonDeviceService.refreshPresence(context);
         List<Entry> entries=new ArrayList<>();
         for(var peer:EncounterBindings.get(context).subscriptions()){
             String id=peer.binding().peer();
