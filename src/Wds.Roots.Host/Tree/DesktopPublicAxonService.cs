@@ -257,6 +257,8 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
         string peer=channel.PeerId;Require(peer,ct);
         bool firstBinding=!Contains(peer);
         var bind=Message("bind");bind["root_graph"]=true;bind["bulk_receive_v1"]=true;bind["knowledge_archives_v1"]=true;bind["archive_channel_v2"]=true;bind["lan_tls_v1"]=false;bind["binary_footprint_v1"]=true;bind["binary_directory_v1"]=true;
+        bool control=Volatile.Read(ref controlHandler)!=null;
+        if(control)bind["axon_control_v1"]=true;
         await channel.SendAsync(bind,ct);var response=await channel.ReadAsync(ct);Expect(response,"bound");
         if(!B(response,"root_graph")||!B(response,"bulk_receive_v1"))throw new IOException("Phone needs current public Axon protocol.");
         lock(_gate)
@@ -265,6 +267,7 @@ internal sealed partial class DesktopPublicAxonService : IAsyncDisposable
             if(existing.Blocked)throw new IOException("Public Axon blocked.");
             Save(existing with{Host=route.Address.ToString(),Via=route.Via,Status="Receiving",LastSeen=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()});
         }
+        if(control&&B(response,"axon_control_v1"))await PollControlAsync(channel,ct);
         if(B(response,"binary_footprint_v1"))await ExchangeBinaryFootprintsAsync(channel,key,ct,B(response,"binary_directory_v1"));
         if(firstBinding)Console.WriteLine("ROOTS PUBLIC AXON: bound "+peer[..12]+" via "+route.Via+" · "+route.Address);
         if(B(response,"knowledge_archives_v1")&&B(response,"archive_channel_v2"))
