@@ -78,8 +78,8 @@ final class AutoDetailsPlacementService {
             int bodyBottom, int cardRight, int screenWidth, int screenHeight,
             float density) {
         if (bodyRight <= bodyLeft || bodyBottom <= bodyTop) return null;
-        int w = dp(38, density);
-        int h = dp(30, density);
+        int w = dp(48, density);
+        int h = Math.min(dp(48, density), bodyBottom-bodyTop);
         int rightEdge = Math.min(screenWidth - dp(5, density),
                 Math.min(bodyRight - dp(3, density),
                         cardRight > bodyLeft ? cardRight - dp(8, density)
@@ -107,12 +107,13 @@ final class AutoDetailsPlacementService {
             int avatarBottom, int screenWidth, int screenHeight, float density) {
         if (avatarRight <= avatarLeft || avatarBottom <= avatarTop
                 || avatarTop < dp(24, density)) return null;
-        int width = dp(32, density);
-        int height = dp(30, density);
         int gap = dp(4, density);
         int gutterRight = bodyLeft - gap;
-        int x = Math.min(avatarLeft + (avatarRight - avatarLeft - width) / 2,
-                gutterRight - width);
+        int width = Math.min(dp(48,density),gutterRight);
+        int height = dp(48,density);
+        if(width<dp(32,density))return null;
+        int x = Math.max(0,Math.min(avatarLeft + (avatarRight - avatarLeft - width) / 2,
+                gutterRight - width));
         int y = avatarBottom + gap;
         // Never float the badge over the actual PFP, username or status bar.
         // Card bounds are intentionally NOT a gate: X frequently reports
