@@ -62,10 +62,10 @@ internal sealed class AstroComputeRuntime
     }
     internal IDisposable? Reserve()=>Profile.Length==32&&!Stopping.IsCancellationRequested&&Local.Capacity.RemoteAvailable>0?
         Budget.TryReserve(sample(),Now()):null;
-    internal IDisposable? ReserveExpression()=>Stopping.IsCancellationRequested?null:
-        Budget.TryReserve(sample() with{GpuRequired=false},Now());
-    internal bool MayContinueExpression()=>!Stopping.IsCancellationRequested&&
-        Budget.MayContinue(sample() with{GpuRequired=false},Now());
+    internal IDisposable? ReserveExpression(bool paired=false)=>Stopping.IsCancellationRequested?null:
+        Budget.TryReserve(sample() with{GpuRequired=false},Now(),paired);
+    internal bool MayContinueExpression(bool paired=false)=>!Stopping.IsCancellationRequested&&
+        Budget.MayContinue(sample() with{GpuRequired=false},Now(),paired);
     internal bool MayContinue()=>!Stopping.IsCancellationRequested&&Budget.MayContinue(sample(),Now());
 
     // Estimate weights + context/engine overhead; physical allocation is

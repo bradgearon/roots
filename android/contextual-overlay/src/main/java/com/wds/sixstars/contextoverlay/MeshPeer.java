@@ -699,7 +699,7 @@ final class MeshPeer {
         if(!MeshNetworkAccess.validHex(primary)||!("lotus.cognitive.catalog.v1".equals(operation)||
             "lotus.cognitive.create.v1".equals(operation)||"lotus.cognitive.open.v1".equals(operation)||
             "lotus.cognitive.instruction.v1".equals(operation)||"lotus.cognitive.join.v1".equals(operation)||
-            "lotus.cognitive.join-decision.v1".equals(operation)))
+            "lotus.cognitive.join-decision.v1".equals(operation)||"lotus.expression.compose.v1".equals(operation)))
             throw new IllegalArgumentException("Invalid Lotus control");
         MeshPeerAccess.Resolution access=MeshPeerAccess.resolve(app,"",true).requireReady();
         Invite chosen=null;
@@ -808,7 +808,8 @@ final class MeshPeer {
                                 .put("certificate",certificate).put("proof",signature));
                             response=read(socket);memberVerified=true;
                         }
-                        if(request.optString("op").startsWith("lotus.cognitive.")&&!memberVerified)
+                        if((request.optString("op").startsWith("lotus.cognitive.")||
+                            request.optString("op").equals("lotus.expression.compose.v1"))&&!memberVerified)
                             throw new Failure("Authentication","Lotus control requires authenticated member proof.","Update the primary Roots host.");
                         if(response.optInt("version")!=1)throw new Failure("Protocol","The peer returned an unsupported Mesh protocol version.","Update both Roots installations to compatible versions.");
                         trace.pass("Protocol","Mesh protocol version 1 accepted.",android.os.SystemClock.elapsedRealtime());

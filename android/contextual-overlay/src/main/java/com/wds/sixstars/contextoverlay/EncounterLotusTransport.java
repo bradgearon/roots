@@ -61,7 +61,7 @@ final class EncounterLotusTransport {
     }
     static JSONObject message(Context app,String id,String own,String binding,String op,JSONObject data)throws Exception{
         JSONObject message=new JSONObject().put("version",1).put("op",op).put("data",data);
-        if(op.startsWith("lotus.cognitive."))message.put("pairing_proofs",pairingProofs(app,id,own,binding,op));
+        if(op.startsWith("lotus.cognitive.")||op.equals("lotus.expression.compose.v1"))message.put("pairing_proofs",pairingProofs(app,id,own,binding,op));
         return message;
     }
     static JSONObject response(String op,JSONObject reply)throws Exception{

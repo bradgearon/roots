@@ -149,7 +149,15 @@ inline Metric per_fragment(Metric measure){
         visit("",0);return sum/count;
     };
 }
+// Penalize repeated adjacent two-word phrases without requiring a language model.
+inline int bigram_variety(const Candidate& c){
+    const auto w=words(c.text);if(w.size()<2)return w.empty()?0:1000;
+    std::set<std::pair<std::string,std::string>> unique;
+    for(std::size_t i=1;i<w.size();++i)unique.emplace(w[i-1],w[i]);
+    return static_cast<int>(1000ULL*unique.size()/(w.size()-1));
+}
 inline Metric recipe_metric(const Resources& r,const std::string& id){
+    if(id=="bigrams")return bigram_variety;
     if(id=="anchors")return per_fragment(frame_anchors(r.lex));
     if(id=="imagery")return per_fragment(imagery_score(r.lex));
     if(id=="variety")return lexical_diversity;
@@ -310,6 +318,32 @@ inline RecipeResult execute_recipe(const Resources& resources,const Recipe& reci
     auto compiled=compile_recipe(resources,recipe);
     Execution exec{{limits.output},limits.work};
     auto out=exec.evaluate(compiled,{frame.candidate()});
+    return {{std::move(out),exec.state.truncated,exec.state.oversized},exec.used,resources.lex->version};
+}
+// Text-only analysis uses the same scoring machinery but cannot invoke semantic
+// transformations or pretend that arbitrary text was parsed into a frame.
+inline void validate_text_recipe(const Recipe& node){
+    if(node.op=="assess"){
+        for(const auto& arg:node.args){
+            auto i=arg.rfind('=');
+            auto id=arg.substr(0,i);
+            if(id=="anchors"||id=="imagery"||id.starts_with("emotion:"))
+                throw std::invalid_argument("semantic metric requires a frame");
+        }
+    }else if(node.op!="seq"&&node.op!="branch"&&node.op!="identity"&&node.op!="unique"&&node.op!="best")
+        throw std::invalid_argument("operation requires a frame");
+    for(const auto& child:node.children)validate_text_recipe(child);
+}
+inline RecipeResult execute_text_recipe(const Resources& resources,const Recipe& recipe,std::string_view text,RecipeLimits limits={}){
+    if(!resources.lex||!limits.output.candidates||limits.output.candidates>64||
+        !limits.output.text_bytes||limits.output.text_bytes>8192||!limits.work||limits.work>100000||
+        text.empty()||text.size()>limits.output.text_bytes||text.find('\0')!=std::string_view::npos)
+        throw std::invalid_argument("invalid text analysis");
+    (void)write_recipe(recipe);validate_text_recipe(recipe);
+    auto compiled=compile_recipe(resources,recipe);
+    Candidate c;c.text=std::string(text);c.trace.push_back("text_input");
+    Execution exec{{limits.output},limits.work};
+    auto out=exec.evaluate(compiled,{std::move(c)});
     return {{std::move(out),exec.state.truncated,exec.state.oversized},exec.used,resources.lex->version};
 }
 // An explicit pairwise preference update. This is a small deterministic

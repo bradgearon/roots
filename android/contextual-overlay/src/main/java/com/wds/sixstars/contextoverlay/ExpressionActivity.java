@@ -1,0 +1,203 @@
+package com.wds.sixstars.contextoverlay;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.View;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import com.wds.sixstars.contextoverlay.expression.ExpressionRecipes;
+import com.wds.sixstars.contextoverlay.expression.NativeExpression;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Local-first reusable writing laboratory, reachable from the Roots stream.
+ * Recipes and feedback are private app data; inputs/results are not retained. */
+public final class ExpressionActivity extends Activity {
+    private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private ExpressionClient client;
+    private SharedPreferences preferences;
+    private EditText agent,action,patient,writing,recipe,version;
+    private CheckBox past,pluralAgent,pluralPatient;
+    private LinearLayout framePanel,results;
+    private TextView modeButton,targetButton,runButton,status;
+    private boolean assessOnly,busy;
+    private String target;
+    private String targetLabel="This device";
+    private String resultRecipe;
+    private boolean resultMode;
+    private final List<JSONObject> candidates=new ArrayList<>();
+
+    @Override protected void onCreate(Bundle state){
+        super.onCreate(state);
+        client=new ExpressionClient(this);
+        preferences=getSharedPreferences("roots-expression-recipes",MODE_PRIVATE);
+        LinearLayout shell=RootsUi.shell(this);
+        shell.addView(RootsUi.header(this,"Expression","Compose and assess writing · deterministic local cognition"));
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout body=RootsUi.column(this);body.setPadding(dp(12),0,dp(12),dp(12));scroll.addView(body);
+        shell.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout setup=RootsUi.card(this,body);
+        modeButton=RootsUi.action(this,"Mode: Compose",()->chooseMode());setup.addView(modeButton);
+        targetButton=RootsUi.action(this,"Execute: This device",this::chooseTarget);setup.addView(targetButton);
+        setup.addView(RootsUi.text(this,"Remote execution shares the selected input and recipe with that Axon only.",12,RootsUi.MUTED,false));
+        version=input(setup,"Resource version",NativeExpression.DEMO_VERSION,false,1);
+        framePanel=RootsUi.column(this);setup.addView(framePanel);
+        agent=input(framePanel,"Agent concept ID","cloud",false,1);
+        action=input(framePanel,"Action concept ID","hide",false,1);
+        patient=input(framePanel,"Patient concept ID","sun",false,1);
+        past=check(framePanel,"Past tense");
+        pluralAgent=check(framePanel,"Plural agent");
+        pluralPatient=check(framePanel,"Plural patient");
+        framePanel.addView(RootsUi.text(this,"Built-in demo concepts: cloud, sun, star, shadow, light; hide, carry, swallow, embrace, conceal.",12,RootsUi.MUTED,false));
+        writing=input(setup,"Writing to assess","",true,4);writing.setVisibility(View.GONE);
+        LinearLayout composition=RootsUi.card(this,body);
+        composition.addView(RootsUi.text(this,"Composition recipe",16,RootsUi.TEXT,true));
+        recipe=input(composition,"RXR1 recipe (tab-separated)",ExpressionRecipes.POETRY,true,8);
+        recipe.setTypeface(android.graphics.Typeface.MONOSPACE);
+        composition.addView(RootsUi.action(this,"Choose preset",this::choosePreset));
+        composition.addView(RootsUi.action(this,"Save reusable recipe",this::saveRecipe));
+        composition.addView(RootsUi.action(this,"Load saved recipe",this::loadRecipe));
+        runButton=RootsUi.action(this,"Run composition",this::run);body.addView(runButton);
+        status=RootsUi.text(this,NativeExpression.available()?"Local expression runtime ready.":"Local expression runtime not installed; choose an Axon.",13,RootsUi.MUTED,false);
+        body.addView(status);
+        results=RootsUi.column(this);body.addView(results);
+        RootsUi.styleInputs(this,shell);setContentView(shell);
+    }
+    private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+    private EditText input(LinearLayout box,String hint,String initial,boolean multiline,int lines){
+        EditText e=new EditText(this);e.setHint(hint);e.setText(initial);
+        e.setInputType(InputType.TYPE_CLASS_TEXT|(multiline?InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS:InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+        e.setSingleLine(!multiline);e.setMinLines(lines);
+        if(multiline){e.setGravity(android.view.Gravity.TOP);e.setMaxLines(16);}
+        box.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;
+    }
+    private CheckBox check(LinearLayout box,String label){CheckBox b=new CheckBox(this);b.setText(label);box.addView(b);return b;}
+    private boolean active(){return !isFinishing()&&!isDestroyed();}
+    private void tell(String text){if(active())Toast.makeText(this,text,Toast.LENGTH_SHORT).show();}
+    private void chooseMode(){
+        if(busy)return;
+        new AlertDialog.Builder(this).setTitle("Expression mode").setItems(new String[]{"Compose from concepts","Assess existing writing"},(d,i)->{
+            assessOnly=i==1;modeButton.setText(assessOnly?"Mode: Assess writing":"Mode: Compose");
+            framePanel.setVisibility(assessOnly?View.GONE:View.VISIBLE);writing.setVisibility(assessOnly?View.VISIBLE:View.GONE);
+            recipe.setText(assessOnly?ExpressionRecipes.ASSESS:ExpressionRecipes.POETRY);
+            runButton.setText(assessOnly?"Assess writing":"Run composition");
+            results.removeAllViews();candidates.clear();resultRecipe=null;
+        }).show();
+    }
+    private void choosePreset(){
+        if(busy)return;
+        if(assessOnly){recipe.setText(ExpressionRecipes.ASSESS);return;}
+        new AlertDialog.Builder(this).setTitle("Composition").setItems(new String[]{"Poetic association and beam search","Literal synonym realization"},(d,i)->
+            recipe.setText(i==0?ExpressionRecipes.POETRY:ExpressionRecipes.LITERAL)).show();
+    }
+    private String storageKey(){return assessOnly?"assessment":"composition";}
+    private void saveRecipe(){
+        if(busy)return;
+        String value=recipe.getText().toString();
+        if(!value.startsWith("RXR1\n")||value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>32768){tell("Invalid recipe.");return;}
+        preferences.edit().putString(storageKey(),value).apply();tell("Saved locally.");
+    }
+    private void loadRecipe(){
+        if(busy)return;
+        String saved=preferences.getString(storageKey(),null);
+        if(saved==null){tell("No saved recipe for this mode.");return;}recipe.setText(saved);
+    }
+    private void chooseTarget(){
+        if(busy)return;
+        busy=true;status.setText("Looking up bound Axons…");
+        worker.execute(()->{
+            List<AxonDeviceService.Peer> peers=client.peers();
+            runOnUiThread(()->{
+                if(!active())return;busy=false;status.setText("Choose a worker.");
+                String[] labels=new String[peers.size()+1];labels[0]="This device (no network)";
+                for(int i=0;i<peers.size();i++)labels[i+1]=peers.get(i).label();
+                new AlertDialog.Builder(this).setTitle("Expression worker").setItems(labels,(d,i)->{
+                    target=i==0?null:peers.get(i-1).pin();targetLabel=i==0?"This device":labels[i];
+                    targetButton.setText("Execute: "+targetLabel);
+                    status.setText(i==0?"Local execution selected.":"Explicit remote execution selected.");
+                }).setNegativeButton("Cancel",null).show();
+            });
+        });
+    }
+    private void run(){
+        if(busy)return;
+        try{
+            final String plan=recipe.getText().toString(),resource=version.getText().toString().trim(),selected=target;
+            final boolean mode=assessOnly;
+            final String input=mode?ExpressionRecipes.text(writing.getText().toString()):
+                ExpressionRecipes.frame(agent.getText().toString().trim(),action.getText().toString().trim(),
+                    patient.getText().toString().trim(),past.isChecked(),pluralAgent.isChecked(),pluralPatient.isChecked());
+            NativeExpression.validate(plan,input,resource);
+            busy=true;results.removeAllViews();candidates.clear();resultRecipe=null;status.setText("Executing on "+targetLabel+"…");
+            worker.execute(()->{
+                try{
+                    JSONObject response=client.compose(plan,input,resource,selected);
+                    runOnUiThread(()->{
+                        if(!active())return;busy=false;
+                        try{render(response,plan,mode);}catch(Exception e){status.setText("Invalid expression result.");}
+                    });
+                }catch(Exception e){runOnUiThread(()->{
+                    if(!active())return;busy=false;status.setText(e.getMessage()==null?"Expression execution failed.":e.getMessage());
+                });}
+            });
+        }catch(Exception e){tell(e.getMessage());}
+    }
+    private void render(JSONObject response,String plan,boolean mode)throws Exception{
+        JSONArray rows=response.getJSONArray("candidates");resultRecipe=plan;resultMode=mode;
+        status.setText(rows.length()+" candidate(s) · "+response.optInt("workUsed")+" work units"+
+            (response.optBoolean("truncated")?" · candidate budget truncated":""));
+        for(int i=0;i<rows.length();i++)candidates.add(rows.getJSONObject(i));
+        for(int i=0;i<candidates.size();i++){
+            final int index=i;JSONObject c=candidates.get(i);LinearLayout card=RootsUi.card(this,results);
+            String text=c.getString("text");card.addView(RootsUi.text(this,text,19,RootsUi.TEXT,false));
+            JSONObject metrics=c.getJSONObject("metrics");StringBuilder detail=new StringBuilder();
+            if(!c.isNull("score"))detail.append("Score ").append(c.getInt("score")).append("/1000\n");
+            JSONObject slots=c.getJSONObject("slots");
+            if("true".equals(slots.optString("figurative")))detail.append("Figurative expression\n");
+            metrics.keys().forEachRemaining(k->detail.append(k).append(": ").append(metrics.optInt(k)).append("/1000\n"));
+            card.addView(RootsUi.text(this,detail.toString().trim(),13,RootsUi.MUTED,false));
+            card.addView(RootsUi.action(this,"Copy",()->{
+                ClipboardManager clipboard=(ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(ClipData.newPlainText("Expression",text));tell("Copied.");
+            }));
+            card.addView(RootsUi.action(this,"Transformation history",()->new AlertDialog.Builder(this).setTitle("Transformation history")
+                .setMessage(c.optJSONArray("trace").toString()).setPositiveButton("OK",null).show()));
+            if(!mode&&candidates.size()>1)card.addView(RootsUi.action(this,"Prefer this expression…",()->prefer(index)));
+        }
+    }
+    private Map<String,Integer> features(JSONObject c)throws Exception{
+        JSONObject m=c.getJSONObject("metrics");Map<String,Integer> out=new LinkedHashMap<>();
+        for(var it=m.keys();it.hasNext();){String key=it.next();out.put(key,m.getInt(key));}return out;
+    }
+    private void prefer(int liked){
+        if(busy||assessOnly!=resultMode||resultRecipe==null||!resultRecipe.equals(recipe.getText().toString())){
+            tell("Run the current recipe before giving feedback.");return;
+        }
+        List<Integer> others=new ArrayList<>();List<String> labels=new ArrayList<>();
+        for(int i=0;i<candidates.size();i++)if(i!=liked){others.add(i);labels.add(candidates.get(i).optString("text"));}
+        new AlertDialog.Builder(this).setTitle("Prefer this expression over…").setItems(labels.toArray(new String[0]),(d,i)->{
+            try{
+                String updated=ExpressionRecipes.prefer(resultRecipe,features(candidates.get(liked)),features(candidates.get(others.get(i))),1);
+                recipe.setText(updated);preferences.edit().putString(storageKey(),updated).apply();
+                tell("Preference updated and saved locally. Run again to compare.");
+            }catch(Exception e){tell(e.getMessage());}
+        }).setNegativeButton("Cancel",null).show();
+    }
+    @Override protected void onDestroy(){worker.shutdownNow();super.onDestroy();}
+}

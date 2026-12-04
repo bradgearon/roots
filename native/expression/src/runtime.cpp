@@ -67,7 +67,11 @@ extern "C" int rx_run_v1(const char* recipe,size_t recipe_size,const char* frame
     try{r=&resources();}catch(...){return 3;}
     if(r->lex->version!=std::string_view(resource_version,version_size))return 1;
     try{
-        auto result=rx::execute_recipe(*r,rx::parse_recipe({recipe,recipe_size}),rx::parse_frame({frame,frame_size}),{{32,2048},20000});
+        auto parsed=rx::parse_recipe({recipe,recipe_size});
+        std::string_view input(frame,frame_size);
+        auto result=input.starts_with("RXT1\n")?
+            rx::execute_text_recipe(*r,parsed,input.substr(5),{{32,2048},20000}):
+            rx::execute_recipe(*r,parsed,rx::parse_frame(input),{{32,2048},20000});
         auto bytes=serialize(result);
         auto* p=static_cast<char*>(std::malloc(bytes.size()+1));
         if(!p)return 3;

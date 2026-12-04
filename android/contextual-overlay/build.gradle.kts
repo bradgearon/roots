@@ -60,7 +60,7 @@ android {
     defaultConfig {
         minSdk = nativeMinSdk
         if (!protocolChecksOnly) ndk { abiFilters += listOf("arm64-v8a") }
-        if (!protocolChecksOnly && (!usePrebuiltBrain || rootsTreeEnabled.get().toBoolean())) externalNativeBuild {
+        if (!protocolChecksOnly) externalNativeBuild {
             cmake {
                 arguments += "-DROOTS_ENABLE_KLEIDIAI=${if (rootsKleidiAI.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_ENABLE_VULKAN=${if (rootsVulkan.get().toBoolean()) "ON" else "OFF"}"
@@ -69,6 +69,7 @@ android {
                 rootsVulkanHostToolchain.orNull?.let { arguments += "-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=${file(it).absolutePath}" }
                 arguments += "-DROOTS_ENABLE_TREE=${if (rootsTreeEnabled.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_TREE_TESTS=OFF"
+                arguments += "-DROOTS_USE_PREBUILT_BRAIN=${if (usePrebuiltBrain) "ON" else "OFF"}"
                 rootsSqliteDir.orNull?.let { arguments += "-DROOTS_SQLITE_AMALGAMATION_DIR=${file(it).absolutePath}" }
             }
         }
@@ -86,11 +87,9 @@ android {
                 jniLibs.srcDir(brainJniDir)
             }
         }
-        if (rootsTreeEnabled.get().toBoolean()) {
-            externalNativeBuild { cmake { path = file("../../native/tree-core/CMakeLists.txt"); version = "3.22.1" } }
-        }
-    } else if (!protocolChecksOnly) {
-        externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    }
+    if (!protocolChecksOnly) {
+        externalNativeBuild { cmake { path = file("../../native/android-runtime/CMakeLists.txt"); version = "3.22.1" } }
     }
     lint {
         abortOnError = true

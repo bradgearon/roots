@@ -59,5 +59,14 @@ int main(){
     std::string json(out,size);rx_free_v1(out);out=nullptr;
     check(json.find("The cloud swallows the sun.")!=std::string::npos,"native output");
     check(rx_run_v1(wire.data(),wire.size(),f.data(),f.size(),"wrong",5,&out,&size)==1&&!out&&size==0,"resource mismatch");
+    auto text_result=execute_text_recipe(r,{"assess",{"bigrams=1","variety=1"},{}},"a b a b");
+    check(text_result.result.candidates[0].metrics.at("bigrams")==666,"text bigrams");
+    check(text_result.result.candidates[0].metrics.at("variety")==500,"text vocabulary");
+    rejects([&]{execute_text_recipe(r,{"assess",{"anchors=1"},{}},"a b");},"text semantic metric rejected");
+    rejects([&]{execute_text_recipe(r,{"invert",{},{}},"a b");},"text transformation rejected");
+    auto text_recipe=write_recipe({"assess",{"variety=1"},{}});
+    std::string text_input="RXT1\nA B A B";
+    check(rx_run_v1(text_recipe.data(),text_recipe.size(),text_input.data(),text_input.size(),v.data(),v.size(),&out,&size)==0,"text ABI");
+    rx_free_v1(out);
     std::cout<<"recipe checks passed\n";
 }

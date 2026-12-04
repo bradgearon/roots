@@ -29,6 +29,49 @@ internal sealed partial class DesktopMeshService
         return (JsonObject)result.DeepClone();
     }
 
+    // Encounter phones use the same transcript-bound owner pairing as
+    // cognitive Lotuses. A knowledge-only encounter never grants compute.
+    JsonObject AcceptEncounterExpression(string member,string binding,JsonObject request)
+    {
+        try{
+            if(N(request,"version")!=1)return Error("unsupported_version");
+            var input=request["data"]?.Deserialize<ExpressionCompose>(WireOptions)??throw new ArgumentException();
+            input.Validate();
+            if(input.Target!=null)throw new ArgumentException("Expression forwarding forbidden.");
+            AstroComputeRuntime runtime;long permit;bool paired;
+            lock(_gate){
+                if(!EncounterAllowed(member)||cognitiveRevoked.Contains(member)||EncounterLeader is not string leader)
+                    throw new UnauthorizedAccessException();
+                runtime=compute??throw new UnauthorizedAccessException();
+                cognitivePairing?.Enroll(leader,member,binding,ExpressionComposeOp,request["pairing_proofs"]);
+                paired=PairedCognitive(member);
+                long? explicitGrant=cognitiveEncounterGrants.TryGetValue(member,out var epoch)?epoch:null;
+                if(!paired&&!explicitGrant.HasValue)throw new UnauthorizedAccessException();
+                // Paired owner requests use the existing cognitive grant;
+                // explicit grants retain NativeWorker sharing policy.
+                var access=runtime.Access(paired?AstroCapability.Cognitive:AstroCapability.NativeWorker,true,explicitGrant,paired:paired);
+                if(!access.Allowed||access.Permit is not long value)throw new UnauthorizedAccessException();
+                permit=value;
+            }
+            bool Allowed(){
+                lock(_gate){
+                    if(!EncounterAllowed(member)||cognitiveRevoked.Contains(member)||!ReferenceEquals(compute,runtime)||runtime.Stopping.IsCancellationRequested)return false;
+                    if(paired)return PairedCognitive(member);
+                    return cognitiveEncounterGrants.TryGetValue(member,out var epoch)&&epoch==permit&&
+                        runtime.Access(AstroCapability.NativeWorker,true,epoch).Allowed;
+                }
+            }
+            using var lease=runtime.ReserveExpression(paired)??throw new InvalidOperationException("expression_busy");
+            if(!Allowed()||!runtime.MayContinueExpression(paired))throw new UnauthorizedAccessException();
+            var result=NativeExpressionProvider.Compose(input,_lifetime.Token);
+            if(!Allowed()||!runtime.MayContinueExpression(paired))throw new UnauthorizedAccessException();
+            var response=Message(ExpressionComposeOp);response["session"]=true;response["data"]=result;return response;
+        }catch(UnauthorizedAccessException){return Error("expression_compute_not_granted");}
+        catch(Exception e) when(e is ArgumentException or JsonException){return Error("expression_invalid_request");}
+        catch(InvalidOperationException){return Error("expression_unavailable_or_budget");}
+        catch(OperationCanceledException){return Error("expression_unavailable_or_budget");}
+    }
+
     async Task AcceptExpressionAsync(SslStream tls,string member,string grant,bool enroll,JsonObject request,CancellationToken ct)
     {
         JsonObject response;

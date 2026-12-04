@@ -372,6 +372,7 @@ internal sealed partial class DesktopMeshService
     }
     JsonObject AcceptEncounterCognitive(string member,string binding,JsonObject request)
     {
+        if(S(request,"op")==ExpressionComposeOp)return AcceptEncounterExpression(member,binding,request);
         lock(_gate){
             if(N(request,"version")==1&&EncounterAllowed(member)&&!cognitiveRevoked.Contains(member)&&
                 EncounterLeader is string leader&&S(request,"op").StartsWith("lotus.cognitive.",StringComparison.Ordinal)&&

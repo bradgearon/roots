@@ -29,6 +29,16 @@ struct State {
     std::size_t oversized = 0;
     bool append(Batch& out, Candidate c) {
         if (c.text.size() > limits.text_bytes) { ++oversized; return true; }
+        // Bound retained semantic and provenance data as well as surface text.
+        if(c.slots.size()>256||c.trace.size()>256){++oversized;return true;}
+        std::size_t metadata=0;
+        for(const auto& [k,v]:c.slots){
+            if(k.size()>32768-metadata){++oversized;return true;}metadata+=k.size();
+            if(v.size()>32768-metadata){++oversized;return true;}metadata+=v.size();
+        }
+        for(const auto& t:c.trace){
+            if(t.size()>32768-metadata){++oversized;return true;}metadata+=t.size();
+        }
         if (out.size() >= limits.candidates) { truncated = true; return false; }
         out.push_back(std::move(c)); return true;
     }
