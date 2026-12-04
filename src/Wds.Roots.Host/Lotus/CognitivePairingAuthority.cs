@@ -60,8 +60,10 @@ internal sealed class CognitivePairingAuthority(string directory,Func<string[]> 
     }
     internal void Revoke(string actor)
     {
+        if(!Digest(actor))return;
         var prior=Read(actor);
-        if(prior!=null)PoeticProvider.Atomic(FileFor(actor),prior with{Revoked=true});
+        PoeticProvider.EnsurePrivate(directory);
+        PoeticProvider.Atomic(FileFor(actor),(prior??new Grant("","")) with{Revoked=true});
     }
     internal void AllowReenrollment(string actor)
     {
