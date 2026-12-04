@@ -78,7 +78,29 @@ internal static class CognitiveLotusChecks
             Check(again.Open(new(deferred.Info.Address),joiner).Summary.Pending==1,"Never-started objective survives restart.");
             var eligible=again.StartNext(info=>info.Address==deferred.Info.Address);
             Check(eligible?.Instruction.Actor==joiner,"Explicitly eligible work starts once setup is ready.");
-            Console.WriteLine("Cognitive Lotus multi-Axon membership, authorization, deferred execution and persistence passed.");
+            var task=again.Create(new CognitiveCreate(Guid.NewGuid(),"Context test","Choose five words"));
+            string ca=task.Info.Address;
+            var ct1=again.StartNext(i=>i.Address==ca)!;
+            again.Record(ct1,"Failed",owner,"Transient engine failed.");
+            var input2=again.Instruct(new(ca,Guid.NewGuid(),"All words must be about the ocean."),owner);
+            var ct2=again.StartNext(i=>i.Address==ca)!;
+            again.Record(ct2,"Output",owner,"ocean tide wave coral shell");
+            var input3=again.Instruct(new(ca,Guid.NewGuid(),"Make them all uppercase."),owner);
+            var ct3=again.StartNext(i=>i.Address==ca)!;
+            var context=new CognitiveContext(ct3);
+            var full=context.Build();
+            Check(full.Contains("Choose five words")&&full.Contains("Begin working on the objective.")&&
+                full.Contains(input2.Text)&&full.Contains("ocean tide wave coral shell")&&full.Contains(input3.Text),"Complete prior instructions and output context.");
+            var folded=context.Build(context.FoldOrder().ToHashSet());
+            Check(folded.Contains(input2.Text)&&folded.Contains(input3.Text)&&!folded.Contains("ocean tide wave coral shell"),"Only outputs may be folded.");
+            Check(context.Build().Contains("ocean tide wave coral shell"),"Folded outputs remain recallable from journal.");
+            again.Record(ct3,"Deferred",owner,"Temporary reservation race.");
+            Check(again.Open(new(ca),owner).Summary.Status=="Queued","Deferred task is queued, not running or terminal.");
+            var restarted=new CognitiveLotusStore(dir,owner);
+            var resumed=restarted.StartNext(i=>i.Address==ca)!;
+            Check(resumed.Instruction.RequestId==input3.RequestId,"Deferred instruction resumes after restart.");
+            restarted.Record(resumed,"Output",owner,"OCEAN TIDE WAVE CORAL SHELL");
+            Console.WriteLine("Cognitive Lotus membership, durable context, recall and deferred execution passed.");
         }
         finally{Directory.Delete(dir,true);}
     }
