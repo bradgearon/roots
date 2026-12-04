@@ -179,7 +179,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         // llama.cpp can sample a next token even with a zero generation limit.
         // Request one sample explicitly for prefill, discard it, and require
         // the slot to contain exactly the original prompt (not that sample).
-        int nativePredict=predict==0?1:predict;
+        int nativePredict=predict==0?NativePrefillContract.SampleLimit:predict;
         var r=await Post("completion",new {prompt=tokens,id_slot=0,n_predict=nativePredict,cache_prompt=true,
             stream=false,temperature,seed=731,return_tokens=false},ct,extended:predict>WriteTokens);
         if(r.GetProperty("id_slot").GetInt32()!=0||r.GetProperty("truncated").GetBoolean()||
@@ -190,13 +190,13 @@ internal sealed class PoeticBackend : IAsyncDisposable
             t.GetProperty("predicted_n").GetInt32(),t.GetProperty("prompt_ms").GetDouble(),t.GetProperty("predicted_ms").GetDouble());
         string text=r.GetProperty("content").GetString()??"";
         if(metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
-            metrics.GeneratedTokens<0||metrics.GeneratedTokens>(predict==0?1:predict+4)||
+            metrics.GeneratedTokens<0||metrics.GeneratedTokens>(predict==0?NativePrefillContract.SampleLimit:predict+4)||
             !double.IsFinite(metrics.PromptMs)||!double.IsFinite(metrics.GenerationMs)||metrics.PromptMs<0||metrics.GenerationMs<0||
             text.Length>CognitiveLotusStore.MaxOutputCharacters||
             predict>0&&string.IsNullOrWhiteSpace(text))
             throw new InvalidDataException($"Native completion metrics or result bounds (cached={metrics.CachedTokens}, prompt={metrics.PromptTokens}, generated={metrics.GeneratedTokens}, requested={predict}, prompt_ms={metrics.PromptMs}, generation_ms={metrics.GenerationMs}, text_chars={text.Length}).");
         if(predict==0){
-            if(!r.TryGetProperty("tokens_cached",out var cached)||!cached.TryGetInt32(out int cachedCount)||cachedCount!=tokens.Length)
+            if(!r.TryGetProperty("tokens_cached",out var cached)||!cached.TryGetInt32(out int cachedCount)||!NativePrefillContract.IsComplete(tokens.Length,cachedCount,metrics.GeneratedTokens))
                 throw new InvalidDataException("Native prefill slot does not contain exactly the requested prompt.");
             // Preserve measured sample count and timing; sampled text is not a Lotus result.
             return("",quest.Add(metrics));
