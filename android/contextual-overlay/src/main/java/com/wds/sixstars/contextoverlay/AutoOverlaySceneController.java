@@ -126,15 +126,6 @@ final class AutoOverlaySceneController {
         }
 
         if (destroyed) return;
-        ArrayList<EmotionAnchor> anchors=new ArrayList<>();
-        if(preferences.remoteEmotionEnabled()&&preferences.enabled()&&preferences.autoPreview())
-            for(TextCandidate candidate:candidates){
-                XEmotionHeader header=candidate.emotionHeader;
-                if(candidate.emotionEligible&&header!=null)
-                    anchors.add(new EmotionAnchor(candidate.fingerprint+"@"+candidate.order,candidate.fingerprint,
-                        new Rect(header.bounds),header.timestamp,header.replacesTime));
-            }
-        if(!emotionAnchors.equals(anchors)){emotionAnchors=List.copyOf(anchors);frames.request();}
         ArrayList<AutoOverlayPositionStore.Observation> observations = new ArrayList<>();
         DisplayMetrics screen = context.getResources().getDisplayMetrics();
         long nowMs = SystemClock.uptimeMillis();
@@ -259,6 +250,19 @@ final class AutoOverlaySceneController {
             state.invalidateLayout();
             frames.request();
         }
+    }
+
+    void publishEmotionPositions(List<TextCandidate> candidates){
+        if(destroyed)return;
+        ArrayList<EmotionAnchor> anchors=new ArrayList<>();
+        if(preferences.remoteEmotionEnabled()&&preferences.enabled()&&preferences.autoPreview())
+            for(TextCandidate candidate:candidates){
+                XEmotionHeader header=candidate.emotionHeader;
+                if(candidate.emotionEligible&&header!=null)
+                    anchors.add(new EmotionAnchor(candidate.fingerprint+"@"+candidate.order,candidate.fingerprint,
+                        new Rect(header.bounds),header.timestamp,header.replacesTime));
+            }
+        if(!emotionAnchors.equals(anchors)){emotionAnchors=List.copyOf(anchors);frames.request();}
     }
 
     /** Result callbacks supply scores only; the frame owns rendering. */
