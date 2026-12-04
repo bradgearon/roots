@@ -5,12 +5,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
-/** Exactly the score-only Six Stars general emotion order plus Overall. */
+/** Reader effects in canonical order, plus a separate overall quality rating. */
 final class EmotionVector27 {
-    static final String SCHEMA="six-stars-general27-score-v1";
-    static final String[] NAMES={"Happy","Amused","Playful","Comforted","Safe","Protected","Trusting","Respected",
-        "Admiring","Affectionate","Vulnerable","Hopeful","Wondrous","Intrigued","Impassioned","Determined",
-        "Concerned","Confused","Unsure","Frustrated","Angry","Hurt","Sad","Melancholy","Lonely","Guilty","Suspicious"};
+    static final String SCHEMA="roots-reader27-style-v2";
+    static final String[] NAMES={"Amusement","Delight","Playfulness","Curiosity","Intrigue","Wonder","Awe","Admiration","Inspiration","Contemplation","Resonance","Tenderness","Warmth","Hope","Nostalgia","Longing","Melancholy","Grief","Compassion","Concern","Unease","Anger","Disgust","Surprise","Exhilaration","Serenity","Resolve"};
     private final int[] scores;
     private EmotionVector27(int[] scores){this.scores=scores;}
     static EmotionVector27 parse(String raw){
@@ -37,7 +35,7 @@ final class EmotionVector27 {
     String summary(){List<String> names=top();return overall()+(names.isEmpty()?"":" · "+String.join(" · ",names));}
     String details(){
         List<String> top=top();ArrayList<String> rows=new ArrayList<>();
-        rows.add("Overall "+overall());
+        rows.add("Overall reading value "+overall());
         for(String name:top)for(int i=0;i<NAMES.length;i++)if(NAMES[i].equals(name))rows.add(name+" "+scores[i]+"/100");
         return String.join("\n",rows);
     }
