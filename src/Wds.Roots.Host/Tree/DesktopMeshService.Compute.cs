@@ -65,7 +65,8 @@ internal sealed partial class DesktopMeshService
             }else if(EncounterAllowed(pin)||!enabled&&cognitiveEncounterGrants.ContainsKey(pin)){
                 if(enabled)cognitiveEncounterGrants[pin]=checked(++grantEpoch);else cognitiveEncounterGrants.Remove(pin);
             }else throw new ArgumentException("Unknown bound Axon.");
-            if(enabled)cognitiveRevoked.Remove(pin);else cognitiveRevoked.Add(pin);
+            if(enabled){cognitiveRevoked.Remove(pin);cognitivePairing?.AllowReenrollment(pin);}
+            else{cognitiveRevoked.Add(pin);cognitivePairing?.Revoke(pin);}
         }
         if(enabled)KickCognitive();
     }
