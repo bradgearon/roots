@@ -259,7 +259,7 @@ final class AutoOverlaySceneController {
         }
     }
 
-    /** Only the Choreographer callback enters this method. */
+    /** Result callbacks supply scores only; the frame owns rendering. */
     void publishEmotionScores(Map<String,EmotionVector27> scores){
         if(destroyed||emotionScores.equals(scores))return;
         emotionScores=Map.copyOf(scores);frames.request();
