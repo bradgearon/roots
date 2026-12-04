@@ -81,12 +81,14 @@ internal sealed class ResidentCognitiveBackend : IDisposable
         if(tokens.Any(t=>t<0))throw new InvalidDataException("Invalid Six Stars token IDs.");
         return tokens;
     }
-    internal async Task<(string Text,PoeticMetrics Metrics)> CompleteAsync(Provider provider,int[] tokens,CancellationToken ct,int predict=OutputLimit,double temperature=0.35)
+    internal async Task<(string Text,PoeticMetrics Metrics)> CompleteAsync(Provider provider,int[] tokens,CancellationToken ct,int predict=OutputLimit,double temperature=0.35,string? grammar=null)
     {
         if(tokens.Length<1||tokens.Length>provider.PromptLimit||predict is <1 or >OutputLimit)throw new ArgumentException("Resident inference bounds.");
         // Do not select, erase or restore any Six Stars slot. Let the
         // existing llama server schedule the request and retain its own KV.
-        var r=await Post("completion",new{prompt=tokens,n_predict=predict,cache_prompt=true,stream=false,temperature,return_tokens=false},ct);
+        var payload=new Dictionary<string,object>{["prompt"]=tokens,["n_predict"]=predict,["cache_prompt"]=true,["stream"]=false,["temperature"]=temperature,["return_tokens"]=false};
+        if(grammar!=null)payload["grammar"]=grammar;
+        var r=await Post("completion",payload,ct);
         if(r.TryGetProperty("model",out var model)&&model.ValueKind==JsonValueKind.String&&model.GetString()!=provider.Alias&&!Matches(model.GetString()))
             throw new InvalidDataException("Six Stars model changed during inference.");
         if(!r.TryGetProperty("truncated",out var truncated)||truncated.ValueKind!=JsonValueKind.False||Int(r,"tokens_evaluated")!=tokens.Length)
