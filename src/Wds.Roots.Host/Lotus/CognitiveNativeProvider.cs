@@ -24,8 +24,8 @@ internal static class CognitiveNativeProvider
             }
             string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Roots","engines","llama-quest-b11960-build","bin");
-            string? engine=mapping.EnginePath??legacy?.EnginePath??new[]{Path.Combine(root,"Release","llama-server.exe"),Path.Combine(root,"llama-server.exe")}
-                .FirstOrDefault(File.Exists);
+            string? engine=mapping.EnginePath??new[]{Path.Combine(root,"Release","llama-server.exe"),Path.Combine(root,"llama-server.exe")}
+                .FirstOrDefault(File.Exists)??legacy?.EnginePath;
             if(engine==null||!File.Exists(engine))return new(null,"lotus_experimental_engine_missing");
             string directory=Path.GetDirectoryName(engine)!;
             if(!File.Exists(Path.Combine(directory,"llama.dll"))||
@@ -39,7 +39,7 @@ internal static class CognitiveNativeProvider
                 provider.Validate();return new(provider,null);
             }
             if(mapping.ModelPath!=null)return Select(mapping.ModelPath);
-            if(legacy!=null&&ReadArchitecture(legacy.ModelPath) is "llama" or "qwen2" or "qwen3")return Select(legacy.ModelPath);
+            if(legacy!=null&&(ReadArchitecture(legacy.ModelPath) is "llama" or "qwen2" or "qwen3"))return Select(legacy.ModelPath);
             string models=Path.Combine(AiRuntimeRoot.Resolve(),"models","llm");
             if(!Directory.Exists(models))return new(null,"lotus_experimental_model_missing");
             var options=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=2,
