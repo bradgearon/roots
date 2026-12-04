@@ -24,6 +24,44 @@ final class AxonDeviceService {
         }
     }
     record Peer(String pin,String label,boolean encounter){}
+    private static final java.util.concurrent.ExecutorService PRESENCE_SWEEP=java.util.concurrent.Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"RootsAxonPresence");t.setDaemon(true);return t;});
+    private static final java.util.concurrent.ExecutorService PRESENCE_WORK=java.util.concurrent.Executors.newFixedThreadPool(4,r->{Thread t=new Thread(r,"RootsAxonProbe");t.setDaemon(true);return t;});
+    private static final java.util.concurrent.atomic.AtomicBoolean sweeping=new java.util.concurrent.atomic.AtomicBoolean();
+    private static volatile long lastSweep=-30_000;
+    private static int offset;
+    static void refreshPresence(Context context){
+        Context app=context.getApplicationContext();
+        long now=SystemClock.elapsedRealtime();
+        if(now-lastSweep<15_000||!sweeping.compareAndSet(false,true))return;
+        lastSweep=now;
+        PRESENCE_SWEEP.execute(()->{
+            try{
+                var all=EncounterBindings.get(app).subscriptions().stream().filter(p->!p.blocked()).collect(java.util.stream.Collectors.toList());
+                if(all.isEmpty()||EncounterLanUpgrade.wifi(app)==null)return;
+                // One bounded round, rotated across larger registries.
+                List<java.util.concurrent.Future<?>> tasks=new ArrayList<>();
+                int count=Math.min(12,all.size());
+                for(int i=0;i<count;i++){
+                    var p=all.get((offset+i)%all.size());
+                    String id=p.binding().peer();
+                    tasks.add(PRESENCE_WORK.submit(()->{
+                        try{new AxonDeviceService(app).probe(id);}
+                        catch(Exception ignored){}
+                    }));
+                }
+                offset=(offset+count)%all.size();
+                for(var task:tasks)try{task.get();}catch(Exception ignored){}
+            }finally{sweeping.set(false);}
+        });
+    }
+    private void probe(String id)throws Exception{
+        if(!AxonLanRoutes.bound(app,id))return;
+        String nonce=UUID.randomUUID().toString().replace("-","");
+        var response=request(Desire.to(Capability.PRESENCE,id,"axon.presence.v1",SystemClock.elapsedRealtime()+25_000),
+            new JSONObject().put("nonce",nonce));
+        if(!id.equals(response.optString("identity"))||!nonce.equals(response.optString("nonce")))
+            throw new IOException("Axon presence correlation failed.");
+    }
     private final Context app;
     AxonDeviceService(Context app){this.app=app.getApplicationContext();}
     List<Peer> peers(){
@@ -45,14 +83,15 @@ final class AxonDeviceService {
     }
     JSONObject request(Desire desire,JSONObject data)throws Exception{
         desire.validate();
-        if(desire.capability()!=Capability.COGNITIVE||!desire.operation().startsWith("lotus.cognitive."))
+        if(!(desire.capability()==Capability.COGNITIVE&&desire.operation().startsWith("lotus.cognitive.")||
+            desire.capability()==Capability.PRESENCE&&desire.operation().equals("axon.presence.v1")&&encounter(desire.target())))
             throw new IOException("Unsupported Axon control capability.");
         // Never retry a mutation through another identity domain.
         JSONObject reply=encounter(desire.target())?
             EncounterLotusTransport.call(app,desire.target(),desire.operation(),data):
             MeshPeer.get(app).cognitive(desire.target(),desire.operation(),data);
         desire.validate();
-        AxonPresence.observe(desire.target());return reply;
+        if(desire.capability()!=Capability.PRESENCE)AxonPresence.observe(desire.target());return reply;
     }
     List<MeshItem> knowledge(Desire desire,MeshPeer.Invite authorized,String topic,String language,int limit)throws Exception{
         desire.validate();
