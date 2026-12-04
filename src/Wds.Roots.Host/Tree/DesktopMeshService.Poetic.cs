@@ -43,7 +43,7 @@ internal sealed partial class DesktopMeshService
         };
     }
 
-    internal async Task<object> PreparePoeticAsync(PoeticPrepare request,CancellationToken ct)
+    internal async Task<object> PreparePoeticAsync(PoeticPrepare request,CancellationToken ct,PoeticProvider? selected=null)
     {
         string? peer=string.IsNullOrWhiteSpace(request.ArmPeer)?null:request.ArmPeer;
         long permit;
@@ -60,7 +60,7 @@ internal sealed partial class DesktopMeshService
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,_lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromMinutes(5));
         try{
-            var p=await PoeticPrepared.PrepareAsync(PoeticProvider.Read(),deadline.Token);
+            var p=await PoeticPrepared.PrepareAsync(selected??PoeticProvider.Read(),deadline.Token);
             lock(_gate){
                 deadline.Token.ThrowIfCancellationRequested();
                 if(permit!=poeticPermit||peer!=null&&!PrivateAllowed(peer))
