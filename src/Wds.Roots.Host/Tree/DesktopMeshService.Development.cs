@@ -268,7 +268,7 @@ internal sealed partial class DesktopMeshService
     internal DevelopmentApplyReceipt ApplyDevelopment(DevelopmentApplyRequest approval,CancellationToken caller)
     {
         lock(_gate){
-            if(developmentApplying||poeticActive!=null||_lifetime.IsCancellationRequested)
+            if(developmentApplying||poeticActive!=null||developmentJobTask is {IsCompleted:false}||_lifetime.IsCancellationRequested)
                 throw new InvalidOperationException("Development workspace is busy.");
             developmentApplying=true;
         }
@@ -305,7 +305,8 @@ internal sealed partial class DesktopMeshService
             throw new ArgumentException("Select distinct Spark and FunctionGemma model files.");
         PoeticLease lease;
         lock(_gate){
-            if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying)
+            if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying||
+                developmentJobTask is {IsCompleted:false}&&developmentJobRun!=request.Run)
                 throw new InvalidOperationException("The native intelligence slot is busy.");
             var stop=CancellationTokenSource.CreateLinkedTokenSource(caller,_lifetime.Token);
             stop.CancelAfter(TimeSpan.FromMinutes(15));
