@@ -44,6 +44,8 @@ public final class XVisibleTextReader {
     int lastOverlayWindow(){return lastOverlayWindow;}
     // In-memory discovery snapshot, independent of the chosen render layout.
     private List<TextCandidate> lastDiscovered = Collections.emptyList();
+    private List<TextCandidate> lastEmotionCandidates=Collections.emptyList();
+    List<TextCandidate> lastEmotionCandidates(){return lastEmotionCandidates;}
     public List<TextCandidate> lastDiscovered() { return lastDiscovered; }
     private List<com.wds.sixstars.contextoverlay.tree.NativeTree.Observation> lastKnowledge=Collections.emptyList();
     private boolean lastKnowledgeBounded;
@@ -82,6 +84,8 @@ public final class XVisibleTextReader {
         Map<String,com.wds.sixstars.contextoverlay.tree.NativeTree.Observation> observations=new LinkedHashMap<>();
         Map<Integer,List<XKnowledgeRecords.Sample>> samplesByOrder=new LinkedHashMap<>();
         List<XTimelineCardRecords.Node> cardNodes=new ArrayList<>();
+        List<XTimelineCardRecords.Node> emotionEdgeNodes=new ArrayList<>();
+        Map<Integer,Rect> emotionEdgeBounds=new HashMap<>();
         Map<Integer,Rect> cardNodeBounds=new HashMap<>();
         java.util.Set<Integer> clickableOrders=new java.util.HashSet<>();
         Map<Rect,Rect> windowTextBounds=new HashMap<>();
@@ -107,6 +111,7 @@ public final class XVisibleTextReader {
         lastPostDetail = false;
         lastOpenedPostBody=false;lastPollOptionCount=0;
         lastDiscovered = Collections.emptyList();
+        lastEmotionCandidates=Collections.emptyList();
         if (root == null || root.getPackageName() == null
                 || !X_PACKAGE.contentEquals(root.getPackageName())) return raw;
 
@@ -162,7 +167,22 @@ public final class XVisibleTextReader {
                 if(node.getPackageName()!=null && X_PACKAGE.contentEquals(node.getPackageName())){
                     Rect observedBounds=new Rect();
                     node.getBoundsInScreen(observedBounds);
-                    if(XPostSpatialAnalyzer.onScreen(observedBounds,width,height)){
+                    boolean onScreen=XPostSpatialAnalyzer.onScreen(observedBounds,width,height);
+                    // Only exposed nodes within a narrow measured edge margin.
+                    // Do not add these to translation or retained knowledge.
+                    if(emotionPreview&&!onScreen&&observedBounds.right>0&&observedBounds.left<width&&
+                        XEmotionPriority.nearViewport(observedBounds.top,observedBounds.bottom,height,Math.min(height/8,Math.round(96*scaledDensity)))){
+                        String role=node.getViewIdResourceName();
+                        boolean card=XPostMetadata.conversationCard(node),header=XPostMetadata.timelineHeader(role),body=PostTextHeuristics.isPostTextId(role);
+                        if(sourceAllowed&&(card||header||body)){
+                            CharSequence value=body?node.getText():null;
+                            emotionEdgeNodes.add(new XTimelineCardRecords.Node(order,entry.path(),role,
+                                node.getClassName()==null?"":node.getClassName().toString(),value==null?"":value.toString(),"",
+                                card,header,body,false,true,List.of(),""));
+                            emotionEdgeBounds.put(order,new Rect(observedBounds));
+                        }
+                    }
+                    if(onScreen){
                         CharSequence value=node.getText(),descriptionValue=node.getContentDescription();
                         String resource=node.getViewIdResourceName();
                         boolean conversation=XPostMetadata.conversationCard(node);
@@ -467,10 +487,42 @@ public final class XVisibleTextReader {
         }
         // Ratings are only for structurally identified, exposed timeline posts.
         // Skip all rating geometry work when the separate opt-in is off.
-        if(emotionPreview&&!detailScreen&&!privateEmotionScene){
-            java.util.LinkedHashSet<TextCandidate> ratingCandidates=new java.util.LinkedHashSet<>(selected);
-            ratingCandidates.addAll(work.values());
-            XEmotionHeader.attach(new ArrayList<>(ratingCandidates),cardNodes,joined,cardNodeBounds,clickableOrders,width,height,scaledDensity);
+        if(emotionPreview&&!privateEmotionScene){
+            // Rating recognition is independent of translation's language
+            // filters, maximum eight painted translations and text dedup.
+            Map<Integer,TextCandidate> ratingCandidates=new LinkedHashMap<>();
+            for(TextCandidate c:selected)ratingCandidates.put(c.order,c);
+            for(TextCandidate c:associated)ratingCandidates.putIfAbsent(c.order,c);
+            List<XTimelineCardRecords.Node> ratingNodes=new ArrayList<>(cardNodes);
+            ratingNodes.addAll(emotionEdgeNodes);
+            Map<Integer,Rect> ratingBounds=new HashMap<>(cardNodeBounds);
+            ratingBounds.putAll(emotionEdgeBounds);
+            XTimelineCardRecords.Result ratingJoined=emotionEdgeNodes.isEmpty()?joined:XTimelineCardRecords.assemble(ratingNodes);
+            java.util.Set<Integer> structural=new java.util.HashSet<>();
+            for(var n:ratingJoined.primaryBodies().values())structural.add(n.order());
+            for(var n:ratingJoined.quotedBodies().values())structural.add(n.order());
+            for(var n:ratingNodes){
+                // An explicit post-text role is positive evidence even when X
+                // omitted the card/header wrapper. Do not rate arbitrary text.
+                if(!n.primary()||!(n.bodyRole()||structural.contains(n.order())))continue;
+                Rect b=ratingBounds.get(n.order());
+                String text=TextFingerprint.normalized(n.text());
+                if(b==null||text.isEmpty()||text.length()>MAX_SOURCE_CHARS)continue;
+                String card=ratingJoined.cardByOrder().get(n.order());
+                Rect cardBox=card==null?b:cardBounds.getOrDefault(card,b);
+                TextCandidate existing=ratingCandidates.get(n.order());
+                if(existing!=null&&existing.text.equals(text))continue;
+                TextCandidate body=new TextCandidate(text,PostLanguage.hint(text,n.language()),b,cardBox,
+                    n.order(),300,card!=null,false,n.bodyRole());
+                Rect avatar=nearestAvatar(body,avatars,width);
+                XAuthorInfo author=findAuthor(body,avatar,authorSamples,width,scaledDensity);
+                ratingCandidates.put(n.order(),new TextCandidate(text,body.languageHint,b,cardBox,
+                    n.order(),300,card!=null,false,n.bodyRole(),avatar,author));
+            }
+            ArrayList<TextCandidate> ratings=new ArrayList<>(ratingCandidates.values());
+            XEmotionHeader.attach(ratings,ratingNodes,ratingJoined,ratingBounds,clickableOrders,width,height,scaledDensity);
+            ratings.removeIf(c->!c.emotionEligible);
+            lastEmotionCandidates=Collections.unmodifiableList(ratings);
         }
         lastDiscovered = Collections.unmodifiableList(new ArrayList<>(work.values()));
         List<TextCandidate> scene = new ArrayList<>(selected);
