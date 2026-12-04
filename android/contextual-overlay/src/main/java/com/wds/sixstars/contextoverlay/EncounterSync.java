@@ -105,7 +105,12 @@ final class EncounterSync {
             binding=bindings.bind(channel.peerId);negotiate(reply,true);exchangeFootprints(reply,true);pull();serve();
         }else{
             JSONObject request=first==null?read():first;expect(request,"bind");binding=bindings.bind(channel.peerId);
-            send(capabilities("bound"));negotiate(request,false);exchangeFootprints(request,false);serve();pull();
+            JSONObject bound=capabilities("bound");
+            boolean control=directLan&&channel.overTls()&&request.optBoolean("axon_control_v1",false);
+            if(control)bound.put("axon_control_v1",true);
+            send(bound);
+            if(control&&!AxonReverseControl.serve(context,channel,read(),active.getAsBoolean()))throw new IOException("Invalid Axon control negotiation");
+            negotiate(request,false);exchangeFootprints(request,false);serve();pull();
         }
         return received;
     }
