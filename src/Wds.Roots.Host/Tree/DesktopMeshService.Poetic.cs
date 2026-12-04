@@ -61,6 +61,7 @@ internal sealed partial class DesktopMeshService
         deadline.CancelAfter(TimeSpan.FromMinutes(5));
         try{
             var p=await PoeticPrepared.PrepareAsync(selected??PoeticProvider.Read(),deadline.Token);
+            if(peer!=null&&!p.CanShare)throw new InvalidOperationException("Set a shared state profile and supported cache mode before arming a remote worker.");
             lock(_gate){
                 deadline.Token.ThrowIfCancellationRequested();
                 if(permit!=poeticPermit||peer!=null&&!PrivateAllowed(peer))
