@@ -20,11 +20,12 @@ public sealed record DevelopmentOperationGrant(string Operation,string Peer,stri
 }
 public sealed record DevelopmentOperationCursor(string Operation,int NextStep,int FocusCalls,
     int SuccessfulReads,int ConsecutiveErrors,string Memory,string Observation,
-    string? AssistedValidationRevision=null);
+    string? AssistedValidationRevision=null,bool InFlight=false);
 public sealed record DevelopmentPersistence(int Version,DevelopmentFile[] Baseline,
     DevelopmentFile[] Current,string Revision,int Attempts,int KnowledgeCalls,
     int DocumentationSearches,int ReservedReasoningTokens,int AdvisorCalls,int ValidationAttempts,
-    DevelopmentOperationCursor? Cursor=null);
+    DevelopmentOperationCursor? Cursor=null,string[]? DocumentationSources=null);
+public sealed record DevelopmentSavedRequest(DevelopmentRequest Request,string? ValidationProfileDigest);
 public sealed record DevelopmentRemoteOperation(string Operation,string Peer,Guid Job,
     string Address,string PromptDigest,DevelopmentFile[] Evidence,string Status,string? Summary=null);
 public sealed record DevelopmentApplyRequest(Guid Run,string Revision);
