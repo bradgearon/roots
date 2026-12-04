@@ -37,6 +37,7 @@ Edit-Source 'tools/server/server-task.h' 'roots_append_count' {
 }
 Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
     param($s)
+    $s=Replace-One $s '#include <cinttypes>' ('#include <cinttypes>'+[char]10+'#include <cstdlib>'+[char]10+'#include <cstdint>')
     $s=Replace-One $s '    bool process_single_task(server_task && task, bool is_yielding) {' @'
     // roots-kv-append-v1: identity tag is a stale-state guard, not a
     // cryptographic authorization mechanism. The private server's API key
@@ -70,13 +71,17 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
                     if (task.roots_append_count > 0) {
                         // Check the real idle slot after scheduling, before
                         // changing any token or KV state.
+                        if (slot->prompt.tokens.has_mtmd || task.tokens.has_mtmd) {
+                            send_error(task, "Roots append requires text-only tokens", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
                         const auto prefix = slot->prompt.tokens.get_text_tokens();
                         const auto suffix = task.tokens.get_text_tokens();
                         const auto count = task.roots_append_count;
                         const auto memory = llama_get_memory(ctx_tgt);
-                        if (slot->prompt.tokens.has_mtmd || task.tokens.has_mtmd ||
-                            slot->prompt.tokens.size() != size_t(count) || prefix.size() != size_t(count) ||
-                            roots_token_tag(prefix) != task.roots_append_tag || suffix.empty() ||
+                        if (slot->prompt.tokens.size() != size_t(count) || prefix.size() != size_t(count) ||
+                            roots_token_tag(prefix) != task.roots_append_tag ||
+                            (suffix.empty() && task.params.n_predict <= 0) ||
                             params_base.ctx_shift || !task.params.cache_prompt || task.params.n_cache_reuse != 0 ||
                             !task.params.lora.empty() || !params_base.lora_adapters.empty() ||
                             task.params.n_predict < 0 ||
@@ -98,7 +103,11 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
 '@ @'
                         // An append must never silently fall back to a full
                         // prefill (which can overwrite protected sparse rows).
-                        if (slot.task->roots_append_count > 0 && n_past != slot.task->roots_append_count) {
+                        // For generation with an empty suffix, llama.cpp
+                        // re-evaluates the final token to obtain logits.
+                        if (slot.task->roots_append_count > 0 &&
+                            n_past != slot.task->roots_append_count -
+                                (slot.task->n_tokens() == slot.task->roots_append_count ? 1 : 0)) {
                             send_error(slot, "Roots append lost its verified cached prefix", ERROR_TYPE_INVALID_REQUEST);
                             slot.release();
                             return;
@@ -116,7 +125,7 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
             if (!enabled || std::string(enabled) != "1" ||
                 type != SERVER_TASK_TYPE_COMPLETION || res_type != TASK_RESPONSE_TYPE_NONE ||
                 params.n_parallel != 1 || ctx_server.mctx != nullptr ||
-                !data.at("roots_append").is_object() || !prompt.is_array() || prompt.empty() || prompt.size() > 4096 ||
+                !data.at("roots_append").is_object() || !prompt.is_array() || prompt.size() > 4096 ||
                 !json_value(data, "cache_prompt", true) || json_value(data, "stream", false) ||
                 json_value(data, "id_slot", -1) != 0 ||
                 !std::all_of(prompt.begin(), prompt.end(), [](const json & t){return t.is_number_integer() && t >= 0 && t <= INT32_MAX;})) {
@@ -140,11 +149,13 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
             task.id_slot = json_value(data, "id_slot", -1);
             if (roots_append) {
                 const auto & append = data.at("roots_append");
+                if (!append.at("prefix_tokens").is_number_integer() ||
+                    append.at("prefix_tokens") <= 0 || append.at("prefix_tokens") >= 4096) {
+                    throw std::runtime_error("Invalid Roots append prefix length");
+                }
                 task.roots_append_count = append.at("prefix_tokens").get<int32_t>();
                 task.roots_append_tag = append.at("prefix_tag").get<std::string>();
-                if (!append.at("prefix_tokens").is_number_integer() ||
-                    task.roots_append_count <= 0 || task.roots_append_count >= 4096 ||
-                    task.roots_append_tag.empty() || task.roots_append_tag.size() > 20 ||
+                if (task.roots_append_tag.empty() || task.roots_append_tag.size() > 20 ||
                     !std::all_of(task.roots_append_tag.begin(), task.roots_append_tag.end(), [](char c){return c >= '0' && c <= '9';}) ||
                     task.params.n_cmpl != 1 || task.is_stateless()) {
                     throw std::runtime_error("Invalid Roots append identity or task settings");
