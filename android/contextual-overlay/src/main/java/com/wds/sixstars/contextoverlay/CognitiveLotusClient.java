@@ -32,7 +32,7 @@ final class CognitiveLotusClient {
     private JSONObject call(String pin,String op,JSONObject input)throws Exception{
         String operation="lotus.cognitive."+op+".v1";
         return devices.request(AxonDeviceService.Desire.to(AxonDeviceService.Capability.COGNITIVE,pin,operation,
-            android.os.SystemClock.elapsedRealtime()+25_000),input);
+            android.os.SystemClock.elapsedRealtime()+65_000),input);
     }
     JSONObject catalog(String pin,int after)throws Exception{
         JSONObject result=call(pin,"catalog",new JSONObject().put("after",after));
