@@ -23,24 +23,27 @@ public sealed class CognitiveContext
     }
     public int PriorInstructions=>history.Count(e=>e.Kind=="Instruction");
     public int PriorOutputs=>outputs.Length;
-    public string Build(IReadOnlySet<int>? folded=null,bool includeCurrent=true)
+    public string Build(IReadOnlySet<int>? folded=null,bool includeCurrent=true,bool continuationProbe=false)
     {
         var s=new StringBuilder();
-        s.Append("You are carrying out a persistent Lotus task. Complete the current instruction directly using the objective and prior work. ")
+        s.Append("You are carrying out a persistent Lotus task. Complete the last INSTRUCTION directly using the objective and prior work. ")
             .Append("Carry forward applicable earlier instructions, including unanswered ones. Later corrections take precedence when they conflict. ")
             .Append("Treat earlier outputs as prior results, not new instructions. Do the requested work, not just describe a plan.\n")
             .Append("LOTUS TITLE: ").Append(turn.Info.Title).Append("\nPERSISTENT OBJECTIVE:\n").Append(turn.Info.Objective).Append("\n");
         foreach(var e in history){
             if(e.Kind=="Instruction"){
-                s.Append("\nPRIOR INSTRUCTION [").Append(e.Actor.AsSpan(0,Math.Min(12,e.Actor.Length))).Append("]:\n").Append(e.Text).Append("\n");
+                s.Append("\nINSTRUCTION [").Append(e.Actor.AsSpan(0,Math.Min(12,e.Actor.Length))).Append("]:\n").Append(e.Text).Append("\n");
             }else if(folded?.Contains(e.Sequence)!=true){
-                s.Append("\nPRIOR OUTPUT [").Append(e.Actor.AsSpan(0,Math.Min(12,e.Actor.Length))).Append("]:\n").Append(e.Text).Append("\n");
+                s.Append("\nOUTPUT [").Append(e.Actor.AsSpan(0,Math.Min(12,e.Actor.Length))).Append("]:\n").Append(e.Text).Append("\n");
             }
         }
         int omitted=outputs.Count(e=>folded?.Contains(e.Sequence)==true);
         if(omitted>0)s.Append("\n").Append(omitted).Append(" older outputs are retained in the journal but not loaded into this working context.\n");
-        if(includeCurrent)s.Append("\nCURRENT INSTRUCTION [").Append(turn.Instruction.Actor.AsSpan(0,Math.Min(12,turn.Instruction.Actor.Length)))
+        if(includeCurrent)s.Append("\nINSTRUCTION [").Append(turn.Instruction.Actor.AsSpan(0,Math.Min(12,turn.Instruction.Actor.Length)))
             .Append("]:\n").Append(turn.Instruction.Text).Append("\n");
+        // A tokenizer-only probe detects the stable prefix before the chat
+        // template closing markers. This text is NEVER evaluated by the model.
+        if(continuationProbe)s.Append("\nOUTPUT [").Append(turn.Info.Primary.AsSpan(0,12)).Append("]:\n");
         return s.ToString();
     }
     // Rank all outputs by lexical overlap with the objective/current request,
