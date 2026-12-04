@@ -5,31 +5,74 @@ window provides local configuration, Mesh setup and model preparation.
 
 ## Create and join from the phone
 
-**Temporary resident Six Stars intelligence preference:** when the regular
-Roots host is running alongside Six Stars, it checks the fixed local
-llama-server endpoint at http://127.0.0.1:8080. It verifies the reported
-loaded model path and catalog against gemma-4-E4B-it-Q6_K.gguf, and reads the
-server's actual per-slot context size. Local-owner and verified existing
-intelligence-paired, leader-only Lotuses prefer this already-loaded
-provider. No new llama-server, GPU model load, desktop preparation or public
-Astro permission is needed. Astro counts the request against its existing
-operation budget and the Six Stars server schedules its own slots. If the
-server is loading or temporarily busy, work stays queued; if it is absent
-or reports a different model, the existing native provider selection applies.
-Six Stars is not owned or stopped by Roots.
+**Node-local intelligence mapping and on-demand loading:** the main node
+can host the experimental model; a second node is optional. Each desktop
+node creates its own intelligence-models.json in its Tree/Mesh directory.
+The main node uses %LOCALAPPDATA%\Roots\Tree\Mesh\intelligence-models.json;
+node 2 uses %LOCALAPPDATA%\Roots\Nodes\2\Tree\Mesh\intelligence-models.json.
+This owner-local configuration maps stable need names to model profiles.
+For example:
 
-Quieting still compiles all required instructions and previous outputs,
-using the resident server's chat template, tokenization and relevance
-scoring when necessary. The generated answer and actual available backend
-timings are retained in the same Lotus journal. The resident path may use
-ordinary llama.cpp prompt caching, but it does not export, restore or share
-experimental KV pages; Gemma is not a qualified paired-page model in the
-pinned experimental engine. Lotuses with a separate native worker keep
-using the compatible experimental provider. The raw resident inference
-endpoint remains loopback-only; the phone communicates through the existing
-authenticated Axon mesh. The provider is scoped to the normal desktop host,
-not the secondary independent test-node instances.
+```json
+{
+  "version": 1,
+  "models": {
+    "native": {
+      "backend": "native-kv",
+      "enginePath": null,
+      "modelPath": null,
+      "gpuLayers": 99,
+      "questPages": 16,
+      "allowCpuFallback": true,
+      "retainPages": false
+    },
+    "six-stars": { "backend": "six-stars-resident" }
+  },
+  "needs": {
+    "intelligence.cognitive": "native",
+    "intelligence.context-rank": "native",
+    "intelligence.native-state": "native"
+  }
+}
+```
 
+Null paths use the installed custom b11960 engine, compatible prior local
+settings or deterministic discovery of a compatible installed GGUF in the
+shared AI runtime. An explicit absolute path takes precedence. Explicitly
+missing or incompatible models are not silently substituted. The pinned
+native paging engine currently supports plain full-attention Llama,
+Qwen2 and Qwen3, not the loaded Gemma4 model. GPU remains preferred,
+with an opt-in/out CPU fallback setting for eligible leader-only requests.
+
+The node resolves the need, checks owner authorization and Astro resources,
+prepares the model/engine fingerprint if necessary, and launches the model
+process automatically when execution is admitted. Prepared profiles are
+reused if their files remain unchanged. Native model processes and their
+page registries are currently isolated by turn/lease and unloaded afterward;
+a long-lived model process with safe cross-turn KV reset is a separate
+optimization. Neither node downloads or builds unknown assets at request time.
+The optional secondary native-state worker resolves its own configured model,
+and accepts only a matching verified profile. Its preparation handshake is
+automatic for an explicitly authorized private worker; both nodes must run
+the current worker protocol. The existing one-use Poetic experiment remains
+separate from ordinary cognitive task mapping.
+
+The optional Six Stars resident adapter can be selected explicitly by mapping
+both intelligence.cognitive and intelligence.context-rank to six-stars on
+the normal desktop node. It uses the fixed loopback model endpoint; it does
+not transfer experimental native pages. No arbitrary local executable path,
+model path or inference endpoint is accepted from remote Axons. Other needs
+(translation, speech, transcription and vision) retain their current provider
+paths for now; the catalog names are reserved for future adapter migration.
+Android submits cognitive needs to the selected bound leader; the custom
+native model loader is not yet implemented on Android.
+
+**Generation:** ordinary native cognitive turns have no separate 320-token
+answer cap. Prompt compilation uses the actual supported native slot, and
+generation receives the remaining context tokens. The pinned page/cache
+layout still supports a 4096-token context, not unlimited sequence length.
+Existing journal/transport bounds and lease timeouts remain. A context
+boundary is reported rather than promising unlimited inference.
 
 **My Lotuses:** the phone retains a private index of authorized address,
 title and last observed status. The list opens immediately from this index
