@@ -283,6 +283,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             long now=SystemClock.uptimeMillis();
             long eventTime=event.getEventTime()>0?Math.min(now,event.getEventTime()):now;
             lastTimelineScrollAt=Math.max(lastTimelineScrollAt,eventTime);
+            coordinator.noteEmotionScroll(eventTime);
             boolean alreadyMeasured=geometryClock.covers(eventTime);
             if(!alreadyMeasured)awaitGeometry(eventTime);
             if (!alreadyMeasured&&preferences.autoPreview() && renderer != null) {
@@ -408,6 +409,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         coordinator.setViewportHeight(getResources().getDisplayMetrics().heightPixels);
         coordinator.refresh(candidates,
                 readerStatus.startsWith("X active;") ? reader.lastDiscovered() : Collections.emptyList(),
+                readerStatus.startsWith("X active;") ? reader.lastEmotionCandidates() : Collections.emptyList(),
                 scrolling);
         // Mode/target changes can clear the surface inside refresh. Attach
         // AFTER publishing that scene, before the next vsync paints it.
