@@ -10,9 +10,10 @@ internal sealed partial class DesktopMeshService
     Task? residentMonitor;
     bool residentCognitiveRunning;
 
-    void StartResidentCognitive()
+    internal void StartResidentCognitive(ResidentCognitiveBackend? supplied=null)
     {
-        var backend=new ResidentCognitiveBackend();
+        if(residentCognitive!=null)throw new InvalidOperationException("Resident intelligence already started.");
+        var backend=supplied??new ResidentCognitiveBackend();
         residentCognitive=backend;
         residentMonitor=Task.Run(async()=>{
             try{
