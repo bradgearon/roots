@@ -96,14 +96,15 @@ final class EncounterSync {
     private static void expect(JSONObject message,String op)throws IOException{
         if(!op.equals(message.optString("op")))throw new IOException("Unexpected encounter operation");
     }
-    int exchange(boolean client)throws Exception{
+    int exchange(boolean client)throws Exception{return exchange(client,null);}
+    int exchange(boolean client,JSONObject first)throws Exception{
         // Both peers have proved their key and persisted a binding before exchange.
         stage="Binding handshake";
         if(client){
             send(capabilities("bind"));JSONObject reply=read();expect(reply,"bound");
             binding=bindings.bind(channel.peerId);negotiate(reply,true);exchangeFootprints(reply,true);pull();serve();
         }else{
-            JSONObject request=read();expect(request,"bind");binding=bindings.bind(channel.peerId);
+            JSONObject request=first==null?read():first;expect(request,"bind");binding=bindings.bind(channel.peerId);
             send(capabilities("bound"));negotiate(request,false);exchangeFootprints(request,false);serve();pull();
         }
         return received;
