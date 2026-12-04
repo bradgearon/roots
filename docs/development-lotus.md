@@ -231,3 +231,8 @@ For Android, use a provisioned offline Gradle/JDK/Android SDK in a trusted Linux
 ## Verification
 
 The Development Lotus checks workflow includes model-free .NET checks, desktop host compilation, Windows desktop UI compilation and filesystem tests, and Android compilation and Lotus protocol unit tests. The new tests cover immutable scope policy, parallel result ordering, model/deployment fingerprint changes, cache corruption and Windows Sandbox mapping configuration. These checks do not load the actual GGUFs, launch a real Windows Sandbox, provision native SDKs or establish a live peer/device connection. See the workflow results for the exact commit tested.
+
+
+## Local failure diagnostics
+
+Select a run in the desktop Development window and click Diagnostics. The owner-local log includes UTC timestamps, preflight/model admission, native stdout/stderr, inference endpoint statuses, bounded error responses and exception details. It is stored under the host Mesh directory in `DevelopmentDiagnostics/<run-id-without-dashes>/diagnostics.log` (and one rotated `.previous` file). Logs are created independently of source snapshot creation, so startup failures are retained even if no workspace journal exists. Native authentication-shaped hex values are redacted; logs may still contain private model output or local paths. Do not publish them. No diagnostics endpoint is exposed through remote Axon controls. Previously failed runs need a new attempt to capture the error; resume preserves the existing staged files.

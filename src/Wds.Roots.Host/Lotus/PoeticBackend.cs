@@ -77,6 +77,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly ManagedModelProcess process;
     readonly string alias,directory;
     readonly bool developmentThinking;
+    readonly Action<string>? diagnostic;
     internal bool SupportsNativeAppend {get;private set;}
     sealed class QuestLog
     {
@@ -102,8 +103,8 @@ internal sealed class PoeticBackend : IAsyncDisposable
         {lock(gate)return m with{QuestEvents=events,QuestSelectedPages=selected,QuestEligiblePages=eligible,GpuPageUploads=uploads,GpuPageHits=hits,GpuPageEvictions=evictions,GpuPoolBytes=pool,PredictedPages=predictions,PredictionHits=predictionHits};}
     }
     readonly QuestLog quest;
-    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest,bool developmentThinking)
-    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;this.developmentThinking=developmentThinking;}
+    PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest,bool developmentThinking,Action<string>? diagnostic)
+    {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;this.developmentThinking=developmentThinking;this.diagnostic=diagnostic;}
     // The lazy native registry imports all pages except the last page of
     // each layer. Do not publish a re-export unless those immutable pages
     // survived byte-for-byte. Older patched engines may serialize zeros
@@ -119,8 +120,9 @@ internal sealed class PoeticBackend : IAsyncDisposable
         return true;
     }
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false,bool developmentThinking=false)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false,bool developmentThinking=false,Action<string>? diagnostic=null)
     {
+        diagnostic?.Invoke($"Checking native port {Port}; engine={p.Settings.EnginePath}; model={p.Settings.ModelPath}; GPU layers={p.Settings.GpuLayers}; device={gpuId??"auto"}; context={Context}; thinking={developmentThinking}.");
         RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
         PoeticProvider.EnsurePrivate(PoeticProvider.DirectoryPath);PoeticProvider.EnsurePrivate(root);
@@ -163,13 +165,18 @@ internal sealed class PoeticBackend : IAsyncDisposable
         var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
         try{
-            owned=ManagedModelProcess.Start(start,quest.Observe,name:"Poetic Lotus");
+            owned=ManagedModelProcess.Start(start,line=>{
+                quest.Observe(line);
+                diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
+            },name:"Poetic Lotus");
+            diagnostic?.Invoke("Native process started; PID="+owned.ProcessId+". Waiting for health/model/slot readiness.");
             client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){
                 BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
                 MaxResponseContentBufferSize=2*1024*1024};
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
-            var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking);
+            var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic);
             await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
+            diagnostic?.Invoke("Native server ready.");
             return instance;
         }catch{
             client?.Dispose();if(owned!=null)await owned.DisposeAsync();DeleteScratch(dir);throw;
@@ -198,9 +205,18 @@ internal sealed class PoeticBackend : IAsyncDisposable
     async Task<JsonElement> Post(string path,object request,CancellationToken ct,bool extended=false)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(extended?TimeSpan.FromMinutes(10):TimeSpan.FromSeconds(120));
+        diagnostic?.Invoke("POST "+path);
+        var watch=Stopwatch.StartNew();
         await process.ThrowIfExitedAsync();
         using var response=await PostNativeAsync(path,request,deadline.Token);
-        if(!response.IsSuccessStatusCode)throw new IOException("Native Poetic inference/slot request rejected: "+(int)response.StatusCode);
+        diagnostic?.Invoke($"POST {path}: HTTP {(int)response.StatusCode} after {watch.ElapsedMilliseconds}ms.");
+        if(!response.IsSuccessStatusCode){
+            if(diagnostic!=null){
+                string body=await response.Content.ReadAsStringAsync(deadline.Token);
+                diagnostic("Rejected response: "+(body.Length<=4096?body:body[..4096]));
+            }
+            throw new IOException("Native Poetic "+path+" request rejected: HTTP "+(int)response.StatusCode);
+        }
         using var document=JsonDocument.Parse(await response.Content.ReadAsStringAsync(deadline.Token));
         return document.RootElement.Clone();
     }

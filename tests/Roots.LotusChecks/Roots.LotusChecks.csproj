@@ -13,6 +13,7 @@
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWorkspace.cs" Link="DevelopmentWorkspace.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentApplyTransaction.cs" Link="DevelopmentApplyTransaction.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentRunner.cs" Link="DevelopmentRunner.cs" />
+    <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentDiagnostics.cs" Link="DevelopmentDiagnostics.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentAdaptiveReasoning.cs" Link="DevelopmentAdaptiveReasoning.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentDocumentation.cs" Link="DevelopmentDocumentation.cs" />
     <Compile Include="../../src/Wds.Roots.Host/Lotus/DevelopmentWorkspaceIndex.cs" Link="DevelopmentWorkspaceIndex.cs" />

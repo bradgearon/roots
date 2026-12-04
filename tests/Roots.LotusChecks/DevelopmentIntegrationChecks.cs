@@ -20,6 +20,12 @@ internal static class DevelopmentIntegrationChecks
         File.WriteAllText(Path.Combine(source,"src","A.cs"),"public class A {}");
         var ct=CancellationToken.None;
         try{
+            var diagnostic=new DevelopmentDiagnostics(root,Guid.NewGuid());
+            diagnostic.Write("startup","native server credential "+new string('a',64));
+            diagnostic.Error("startup",new IOException("fixture failure"));
+            Check(diagnostic.Read().Contains("fixture failure")&&!diagnostic.Read().Contains(new string('a',64)),
+                "local diagnostics retain failures and redact native bearer-shaped values");
+            Check(!Directory.Exists(Path.Combine(root,"Development")),"diagnostics do not create a workspace");
             string a=new('a',64),b=new('b',64);
             var grants=new[]{
                 new DevelopmentOperationGrant(DevelopmentOperations.Architecture,a,["src/A.cs"]),

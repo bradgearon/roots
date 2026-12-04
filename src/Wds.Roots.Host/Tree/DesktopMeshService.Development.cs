@@ -62,12 +62,20 @@ internal sealed partial class DesktopMeshService
         return await PoeticPrepared.PrepareAsync(selection.Settings,ct);
     }
 
-    async Task<T> WithDevelopmentEngineAsync<T>(PoeticLease lease,PoeticPrepared provider,
-        Func<PoeticBackend,CancellationToken,Task<T>> operation,bool developmentThinking=false)
+    internal object DevelopmentDiagnosticReport(Guid run)
     {
+        var log=new DevelopmentDiagnostics(_directory,run);
+        return new {path=log.PathName,text=log.Read()};
+    }
+
+    async Task<T> WithDevelopmentEngineAsync<T>(PoeticLease lease,PoeticPrepared provider,
+        Func<PoeticBackend,CancellationToken,Task<T>> operation,DevelopmentDiagnostics diagnostics,string stage,bool developmentThinking=false)
+    {
+        diagnostics.Write(stage,"Preparing native model "+provider.ModelName+"; model bytes="+provider.ModelBytes+"; GPU="+provider.Gpu);
         RequireCognitive(lease);
         var runtime=Volatile.Read(ref compute)??throw new IOException("Astro resource monitor unavailable.");
         var admission=runtime.InspectNative(provider.Gpu,provider.ModelBytes,paired:true);
+        diagnostics.Write(stage,$"Astro admission: {admission.Capacity.Reason}; device={admission.GpuId??"auto"}; free MiB={admission.FreeMiB}; required MiB={admission.RequiredMiB}.");
         using var reservation=runtime.ReservePoetic(provider.Gpu,provider.ModelBytes,paired:true,gpuId:admission.GpuId)
             ??throw new IOException("Development model not admitted by Astro: "+admission.Capacity.Reason);
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
@@ -78,6 +86,7 @@ internal sealed partial class DesktopMeshService
                     RequireCognitive(lease);
                     if(!ReferenceEquals(Volatile.Read(ref compute),runtime)||
                         !runtime.MayContinuePoetic(provider.Gpu,paired:true,gpuId:admission.GpuId)){
+                        diagnostics.Write(stage,"Astro resource admission withdrawn; cancelling native operation.");
                         stop.Cancel();break;
                     }
                     await Task.Delay(500,stop.Token);
@@ -86,7 +95,9 @@ internal sealed partial class DesktopMeshService
         }
         Task watch=MonitorAsync();
         try{
-            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking);
+            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking,
+                diagnostic:line=>diagnostics.Write(stage,line));
+            diagnostics.Write(stage,"Executing operation.");
             return await operation(engine,stop.Token);
         }finally{stop.Cancel();await watch;}
     }
@@ -332,6 +343,16 @@ internal sealed partial class DesktopMeshService
 
     async Task<DevelopmentResult> RunDevelopmentCoreAsync(DevelopmentRequest request,bool resume,CancellationToken caller,bool managedJob=false)
     {
+        var diagnostics=new DevelopmentDiagnostics(_directory,request.Run);
+        diagnostics.Write("runtime",resume?"Resuming development run.":"Starting development run.");
+        try{return await RunDevelopmentTrackedAsync(request,resume,caller,managedJob,diagnostics);}
+        catch(Exception e) when(e is not OutOfMemoryException){
+            diagnostics.Error("runtime/preflight-or-cleanup",e);throw;
+        }
+    }
+
+    async Task<DevelopmentResult> RunDevelopmentTrackedAsync(DevelopmentRequest request,bool resume,CancellationToken caller,bool managedJob,DevelopmentDiagnostics diagnostics)
+    {
         request.Validate();
         if(!managedJob&&File.Exists(JobPath(request.Run)))
             throw new ArgumentException("Use the grant job controls to resume this run.");
@@ -354,7 +375,9 @@ internal sealed partial class DesktopMeshService
             DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(windowsProfile,DevelopmentJson)):
             validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
         var mappings=GetIntelligenceMappings();
+        diagnostics.Write("preflight","Resolving Spark mapping.");
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
+        diagnostics.Write("preflight","Resolving FunctionGemma mapping.");
         var selector=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
         if(string.Equals(spark.Settings.ModelPath,selector.Settings.ModelPath,StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Select distinct Spark and FunctionGemma model files.");
@@ -374,6 +397,7 @@ internal sealed partial class DesktopMeshService
         bool keepCheckpoint=false,completed=false;
         Task watch=WatchCognitiveAsync(lease);
         try{
+            diagnostics.Write("workspace",resume?"Verifying retained source snapshots.":"Creating staged workspace snapshots.");
             string directory=DevelopmentDirectory(request.Run);
             DevelopmentResult? prior=null;
             DevelopmentWorkspace workspace;
@@ -408,6 +432,8 @@ internal sealed partial class DesktopMeshService
                 validationProfile==null?null:new DevelopmentContainerValidator(request.ValidationProfile!,validationProfile,workspace,directory);
             runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct),prior);
+            runner.Diagnostics=diagnostics;
+            diagnostics.Write("workspace",$"Workspace ready: {workspace.Count} files.");
             DevelopmentReasoningBackend ReasoningBackend(PoeticBackend engine)=>new(
                 options.MeasureUncertainty?engine.ProbeDevelopmentAsync:null,
                 options.NativeThinking?engine.ThinkDevelopmentAsync:null,
@@ -419,6 +445,7 @@ internal sealed partial class DesktopMeshService
             // Retention is optional. The actual local deployment is hashed,
             // not merely its model name or an operator-declared state profile.
             if(request.RetainUnderstandingCache){
+                diagnostics.Write("context","Fingerprinting retained-cache deployment.");
                 try{
                     using var fingerprintDeadline=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
                     fingerprintDeadline.CancelAfter(TimeSpan.FromSeconds(90));
@@ -433,6 +460,7 @@ internal sealed partial class DesktopMeshService
                     }
                 }catch(Exception e) when(!lease.Token.IsCancellationRequested&&e is IOException or InvalidDataException or
                     InvalidOperationException or UnauthorizedAccessException or JsonException or OperationCanceledException){
+                    diagnostics.Error("context/fingerprint",e);
                     retained=null;keepCheckpoint=false;
                     runner.Record("context","RetainedCacheUnavailable","Use semantic context: "+e.GetType().Name);
                 }
@@ -456,19 +484,20 @@ internal sealed partial class DesktopMeshService
                 }
                 catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                     System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                    diagnostics.Error("context/checkpoint",e);
                     retained=null;keepCheckpoint=false;
                     if(File.Exists(checkpoint))File.Delete(checkpoint);
                     if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
                     runner.Record("context","CheckpointUnavailable","Rebuild from durable understanding: "+e.GetType().Name);
                 }
                 return true;
-            },developmentThinking:options.NativeThinking);
+            },diagnostics,"build_understanding",developmentThinking:options.NativeThinking);
 
             // Switch to FunctionGemma on the same exclusive slot. No
             // weights, KV bytes or file-system tools are sent to it.
             if(!runner.PlanSelected){
                 string[] selected=await WithDevelopmentEngineAsync(lease,selector,(engine,ct)=>
-                    engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct));
+                    engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct),diagnostics,"FunctionGemma selection");
                 runner.SetPlan(selected);
             }
 
@@ -501,6 +530,7 @@ internal sealed partial class DesktopMeshService
                         }
                         catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                             System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                            diagnostics.Error("context/import",e);
                             keepCheckpoint=false;
                             runner.Record("context","RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                         }
@@ -516,6 +546,7 @@ internal sealed partial class DesktopMeshService
                                 runner.Record(stage,"Restore","Restored the exact shared Spark prefix.");
                             }catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                                 System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                                diagnostics.Error(stage+"/restore",e);
                                 imported=null;keepCheckpoint=false;
                                 await engine.ClearSlotAsync(ct);
                                 runner.Record(stage,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
@@ -524,16 +555,19 @@ internal sealed partial class DesktopMeshService
                         await runner.ExecuteAsync(stage,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
                     }
                     return true;
-                },developmentThinking:options.NativeThinking);
+                },diagnostics,string.Join(", ",local),developmentThinking:options.NativeThinking);
                 first=end;
             }
             runner.Finish("Completed",runner.CompletionDetail);completed=true;
+            diagnostics.Write("runtime",runner.CompletionDetail);
             return runner.Result();
-        }catch(OperationCanceledException) when(runner!=null){
+        }catch(OperationCanceledException e) when(runner!=null){
+            diagnostics.Error("runtime/cancellation",e);
             runner.Finish("Interrupted","Run cancelled or its time/resource budget expired. Staged files retained.");
             return runner.Result();
         }catch(Exception e) when(runner!=null&&e is not OutOfMemoryException){
-            runner.Finish("Failed","Stopped: "+e.GetType().Name+". Staged files retained; source untouched.");
+            diagnostics.Error("runtime/failure",e);
+            runner.Finish("Failed","Stopped: "+DevelopmentDiagnostics.Summary(e)+". See Diagnostics. Staged files retained; source untouched.");
             return runner.Result();
         }finally{
             try{

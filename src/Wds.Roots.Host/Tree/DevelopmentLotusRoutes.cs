@@ -35,6 +35,7 @@ internal static class DevelopmentLotusRoutes
             return Results.Json(mesh().ApplyDevelopment(approval,ctx.RequestAborted));
         });
         routes.MapGet("/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentStatus(run)));
+        routes.MapGet("/{run:guid}/diagnostics",(Guid run)=>Results.Json(mesh().DevelopmentDiagnosticReport(run)));
         routes.MapGet("/{run:guid}/workspace",(Guid run)=>
             Results.Json(new {path=mesh().DevelopmentWorkspacePath(run)}));
     }
