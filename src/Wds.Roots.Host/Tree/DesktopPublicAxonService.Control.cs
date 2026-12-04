@@ -80,7 +80,8 @@ internal sealed partial class DesktopPublicAxonService
                 item["request"] is not JsonObject request)throw new InvalidDataException("Invalid Axon control request.");
             // Only the existing cognitive dispatcher may fulfill this scope.
             // Presence is established by the authenticated poll itself.
-            var response=IsBound(channel.PeerId)&&S(request,"op").StartsWith("lotus.cognitive.",StringComparison.Ordinal)?
+            var response=IsBound(channel.PeerId)&&(S(request,"op").StartsWith("lotus.cognitive.",StringComparison.Ordinal)||
+                S(request,"op")=="lotus.expression.compose.v1")?
                 handle(channel.PeerId,channel.ChannelBinding,request):
                 new JsonObject{["version"]=1,["error"]="unsupported_operation"};
             if(!IsBound(channel.PeerId))throw new IOException("Axon binding withdrawn.");

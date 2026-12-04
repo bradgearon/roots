@@ -1,0 +1,82 @@
+name: Roots Expression
+on:
+  push:
+    branches: ['feature/expression-composition']
+    paths: ['native/expression/**', 'native/android-runtime/**', 'android/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**', 'src/Wds.Roots.Api/**', 'scripts/Build-DesktopExpression.ps1', 'scripts/Prepare-ExpressionResources.py', 'launch.cmd']
+  pull_request:
+    paths: ['native/expression/**', 'native/android-runtime/**', 'android/**', '.github/workflows/roots-expression.yml', 'src/Wds.Roots.Host/**', 'src/Wds.Roots.Api/**', 'scripts/Build-DesktopExpression.ps1', 'scripts/Prepare-ExpressionResources.py', 'launch.cmd']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: cmake -S native/expression -B build/expression -DCMAKE_BUILD_TYPE=Release -DROOTS_EXPRESSION_HOST_JNI=ON
+      - run: cmake --build build/expression --config Release --parallel
+      - run: ctest --test-dir build/expression -C Release --output-on-failure
+      - name: Java/JNI checks
+        shell: bash
+        run: |
+          mkdir -p build/expression-java
+          javac -encoding UTF-8 -d build/expression-java android/contextual-overlay/src/main/java/com/wds/sixstars/contextoverlay/expression/*.java native/expression/tests/ExpressionJniChecks.java native/expression/tests/ExpressionRecipeJavaChecks.java
+          java -cp build/expression-java ExpressionRecipeJavaChecks
+          lib="$PWD/build/expression"
+          if [ "$RUNNER_OS" = Windows ]; then lib="$lib/Release"; fi
+          java -Djava.library.path="$lib" -cp build/expression-java ExpressionJniChecks
+      - name: Verify real WordNet and CMUdict resource
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/Prepare-ExpressionResources.py --output build/english-resources --cache build/english-source-cache
+          python3 native/expression/tests/wordnet_smoke.py build/expression/libroots_expression_runtime.so build/english-resources
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet build src/Wds.Roots.Host -c Release
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Compile Android Java and run expression tests
+        working-directory: android
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*ExpressionRecipeTest' --no-daemon
+      - name: Verify normal Android variant asset generation and merging
+        working-directory: android
+        env:
+          ROOTS_NDK_VERSION: '27.2.12479018'
+        run: |
+          gradle :contextual-overlay:mergeDebugAssets -ProotsProtocolChecksOnly=false -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --no-daemon
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("contextual-overlay/build/intermediates/merged_assets")
+          matches = list(root.rglob("expression/lexicon.tsv"))
+          assert matches, "WordNet pack did not reach merged debug assets"
+          for lexicon in matches:
+              assert lexicon.open("rb").readline() == b"RXL1\troots-wordnet30-cmudict/1\n"
+              for name in ("cmudict.dict", "WordNet-LICENSE.txt", "CMUdict-LICENSE.txt"):
+                  assert (lexicon.parent / name).stat().st_size > 0, name
+          PY
+      - name: Build independent ARM64 JNI runtime (cached brain mode)
+        run: |
+          cmake -S native/android-runtime -B build/expression-android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DROOTS_USE_PREBUILT_BRAIN=ON -DROOTS_ENABLE_TREE=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/expression-android --parallel --target roots_expression_runtime
+          test -f build/expression-android/expression/libroots_expression_runtime.so

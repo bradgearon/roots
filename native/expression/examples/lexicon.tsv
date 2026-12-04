@@ -1,0 +1,11 @@
+RXL1	roots-example-en/1
+# lexeme: id, lemma, POS, plural, third-person, past, domain, emotion, imagery
+lexeme	cloud	cloud	n	clouds			sky	-50	800
+lexeme	sun	sun	n	suns			sky	250	900
+lexeme	star	star	n	stars			sky	300	900
+lexeme	hide	hide	v		hides	hid	movement	-100	500
+lexeme	swallow	swallow	v		swallows	swallowed	body	-300	900
+lexeme	embrace	embrace	v		embraces	embraced	human	550	800
+link	hide	metaphor	swallow
+link	hide	metaphor	embrace
+link	sun	associated	star

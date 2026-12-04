@@ -1,5 +1,18 @@
 import java.security.MessageDigest
 import java.util.Properties
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.library")
@@ -52,6 +65,50 @@ if (usePrebuiltBrain) {
     }
     logger.lifecycle("Roots: reusing cached ARM64 brain (${manifest.getProperty("kleidiai")} KleidiAI, ${manifest.getProperty("vulkan")} Vulkan)")
 }
+// Generate actual linguistic data at build time, not during app execution.
+// AGP 9.2 rejects providers in legacy SourceSets. Expose the generated
+// asset root as a typed task output for the variant Sources API instead.
+abstract class PrepareExpressionResourcesTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val converter: RegularFileProperty
+
+    @get:Input
+    abstract val pythonExecutable: Property<String>
+
+    // Shared verified download cache is only an implementation detail, not
+    // an asset or an input that changes the generated pack's contents.
+    @get:Internal
+    abstract val sourceCache: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @TaskAction
+    fun generate() {
+        execOperations.exec {
+            commandLine(
+                pythonExecutable.get(),
+                converter.get().asFile.absolutePath,
+                "--output", outputDirectory.dir("expression").get().asFile.absolutePath,
+                "--cache", sourceCache.get().asFile.absolutePath
+            )
+        }
+    }
+}
+
+val prepareExpressionResources = tasks.register<PrepareExpressionResourcesTask>("prepareExpressionResources") {
+    converter.set(rootProject.file("../scripts/Prepare-ExpressionResources.py"))
+    sourceCache.set(rootProject.file("../build/expression-resources-cache"))
+    // Set explicitly so every variant consumes the same immutable resource
+    // pack rather than letting AGP assign different per-variant conventions.
+    outputDirectory.set(layout.buildDirectory.dir("generated/expression-assets"))
+    pythonExecutable.set(providers.environmentVariable("ROOTS_PYTHON").orElse(
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) "python" else "python3"))
+}
 logger.lifecycle("Roots: native Tree ${if (rootsTreeEnabled.get().toBoolean()) "enabled" else "disabled"}")
 android {
     namespace = "com.wds.sixstars.contextoverlay"
@@ -60,7 +117,7 @@ android {
     defaultConfig {
         minSdk = nativeMinSdk
         if (!protocolChecksOnly) ndk { abiFilters += listOf("arm64-v8a") }
-        if (!protocolChecksOnly && (!usePrebuiltBrain || rootsTreeEnabled.get().toBoolean())) externalNativeBuild {
+        if (!protocolChecksOnly) externalNativeBuild {
             cmake {
                 arguments += "-DROOTS_ENABLE_KLEIDIAI=${if (rootsKleidiAI.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_ENABLE_VULKAN=${if (rootsVulkan.get().toBoolean()) "ON" else "OFF"}"
@@ -69,6 +126,7 @@ android {
                 rootsVulkanHostToolchain.orNull?.let { arguments += "-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=${file(it).absolutePath}" }
                 arguments += "-DROOTS_ENABLE_TREE=${if (rootsTreeEnabled.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_TREE_TESTS=OFF"
+                arguments += "-DROOTS_USE_PREBUILT_BRAIN=${if (usePrebuiltBrain) "ON" else "OFF"}"
                 rootsSqliteDir.orNull?.let { arguments += "-DROOTS_SQLITE_AMALGAMATION_DIR=${file(it).absolutePath}" }
             }
         }
@@ -86,16 +144,28 @@ android {
                 jniLibs.srcDir(brainJniDir)
             }
         }
-        if (rootsTreeEnabled.get().toBoolean()) {
-            externalNativeBuild { cmake { path = file("../../native/tree-core/CMakeLists.txt"); version = "3.22.1" } }
-        }
-    } else if (!protocolChecksOnly) {
-        externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    }
+    if (!protocolChecksOnly) {
+        externalNativeBuild { cmake { path = file("../../native/android-runtime/CMakeLists.txt"); version = "3.22.1" } }
     }
     lint {
         abortOnError = true
     }
 }
+
+// The variant API carries the producer task dependency into asset merging.
+// Leave the model-free protocol profile free of generated Android assets.
+androidComponents {
+    if (!protocolChecksOnly) {
+        onVariants(selector().all()) { variant ->
+            variant.sources.assets?.addGeneratedSourceDirectory(
+                prepareExpressionResources,
+                PrepareExpressionResourcesTask::outputDirectory
+            )
+        }
+    }
+}
+
 dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("com.samskivert:jmustache:1.16")

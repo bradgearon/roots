@@ -12,7 +12,7 @@ import org.json.JSONObject;
 /** Shared device resolver. Feature clients name a bound identity and a
  * capability, not a socket or a choice of authentication protocol. */
 final class AxonDeviceService {
-    enum Capability { PRESENCE, KNOWLEDGE, COGNITIVE, TRANSLATION, NATIVE_STATE }
+    enum Capability { PRESENCE, KNOWLEDGE, COGNITIVE, TRANSLATION, NATIVE_STATE, EXPRESSION }
     record Desire(UUID id,Capability capability,String target,String operation,long deadline){
         static Desire to(Capability capability,String target,String operation,long deadline){
             return new Desire(UUID.randomUUID(),capability,target,operation,deadline);
@@ -84,6 +84,7 @@ final class AxonDeviceService {
     JSONObject request(Desire desire,JSONObject data)throws Exception{
         desire.validate();
         if(!(desire.capability()==Capability.COGNITIVE&&desire.operation().startsWith("lotus.cognitive.")||
+            desire.capability()==Capability.EXPRESSION&&desire.operation().equals("lotus.expression.compose.v1")||
             desire.capability()==Capability.PRESENCE&&desire.operation().equals("axon.presence.v1")&&encounter(desire.target())))
             throw new IOException("Unsupported Axon control capability.");
         // Never retry a mutation through another identity domain.
@@ -92,7 +93,7 @@ final class AxonDeviceService {
             try{reply=EncounterLotusTransport.call(app,desire.target(),desire.operation(),data);}
             catch(MeshConnectionDiagnostics.Failure|EncounterLotusTransport.RequestDispatched e){throw e;}
             catch(Exception unavailable){
-                if(desire.capability()!=Capability.COGNITIVE)throw unavailable;
+                if(desire.capability()!=Capability.COGNITIVE&&desire.capability()!=Capability.EXPRESSION)throw unavailable;
                 reply=AxonReverseControl.request(app,desire,data);
             }
         }else reply=MeshPeer.get(app).cognitive(desire.target(),desire.operation(),data);

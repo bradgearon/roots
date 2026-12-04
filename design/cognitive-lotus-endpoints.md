@@ -126,9 +126,8 @@ exporters now reconstruct those rows from the verified page files
 before saving an extended checkpoint. No second sparse restore is
 performed in that process; the imported page registry remains scoped
 to its immutable first revision. The extended checkpoint is published
-atomically only after output acceptance. Older generation directories
-are removed, and a local 2 GiB / 16-entry eviction policy limits retained
-snapshots. Cache failure or a prefix/profile change must not lose journal
+atomically only after output acceptance. The content-addressed store below
+retains immutable revision manifests and removes unreferenced numerical blobs. Cache failure or a prefix/profile change must not lose journal
 history. A native rejection of an imported checkpoint defers the same
 instruction for fresh prefill. Cache events and backend-reported prefill
 counts appear in the journal; bytes restored from disk are not claimed
@@ -142,8 +141,48 @@ adapter do not yet use this cross-turn snapshot store. A retained exact
 token prefix proves scope and token identity, not equivalence to dense
 attention when Quest sparsity is enabled. The native regression runs
 with full attention to verify immutable page bytes and cross-process
-restore. Warm model residency and content-addressed incremental disk
-writes remain separate optimizations.
+restore. Warm model residency remains a separate optimization.
+
+**Incremental numerical storage:** the retained prefix store has a versioned
+content-addressed format. Each Lotus has a private blob namespace under
+`NativeKv/<lotus-id>/blobs/`. Both content-defined core chunks and
+native F16 numerical pages are identified by SHA-256 and byte count.
+Each immutable `rev-<generation>.json` manifest references those blobs;
+`current.json` is published atomically after all new bytes are verified
+and the answer is durable. Identical blobs are verified and referenced
+without rewriting them. Current and up to seven older revisions are
+retained, subject to the existing 2 GiB and 16-Lotus limits on actual
+local disk use. Eviction removes older manifests first, then unreferenced
+blobs. Legacy whole-checkpoint generations remain readable and migrate
+on their next publication. Restoring a current revision reconstructs the
+private scratch slot and verifies the core digest and each page digest.
+The journal reports logical bytes, new bytes written, and reused bytes.
+Native export still produces scratch files; this is incremental permanent
+storage, not a zero-copy native export or cross-Lotus deduplication scheme.
+
+**Native suffix append:** rebuild the pinned engine with
+`build-poetic-quest.cmd`, which now applies `Apply-PoeticAppend.ps1`.
+The authenticated private single-slot server advertises
+`roots_kv_append_v1` in its props when `ROOTS_KV_APPEND=1`.
+The host may send a native completion with `prompt` containing only
+the appended token IDs and `roots_append` carrying `prefix_tokens` and
+`prefix_tag`. The scheduler validates the actual idle slot length and
+token tag, native memory position range, context budget, and unchanged
+cache settings before combining the old in-process token vector with
+the suffix. It rejects a lost cache prefix rather than silently
+reprocessing or overwriting protected sparse pages. An empty suffix can
+generate from the already loaded prompt, re-evaluating its final token
+for logits. The host verifies reported cached token counts and requests
+only needed response fields, not a prompt echo. The token tag is a
+stale-state guard, not an authorization credential; SHA-256 verification
+of persisted state, model compatibility and private server API-key
+authorization remain separate. Older engines use the original complete
+prompt request. The host still compiles and tokenizes the transcript
+to prove exact prefix compatibility; it does not yet append journal
+text directly without retokenization. The first implementation covers
+the leader-only native paged path. Distributed worker protocol,
+Gemma exact/hybrid checkpoint retention, warm model residency, direct
+historical revision selection and branching remain separate work.
 
 **Generation:** ordinary native cognitive turns have no separate 320-token
 answer cap. Prompt compilation uses the actual supported native slot, and

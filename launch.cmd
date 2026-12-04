@@ -36,6 +36,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-LanguageDete
 if errorlevel 1 exit /b %ERRORLEVEL%
 dotnet build src\Wds.Roots.Host -c Release
 if errorlevel 1 exit /b %ERRORLEVEL%
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Build-DesktopExpression.ps1
+if errorlevel 1 echo Optional Roots Expression provider unavailable. Continuing host.
 rem Voice Forge is available automatically; prepare its cached native runtime.
 set "ROOTS_PREPARE_VOICE_RUNTIME=1"
 if "%ROOTS_VOICE_FORGE_ENABLED%"=="0" set "ROOTS_PREPARE_VOICE_RUNTIME="

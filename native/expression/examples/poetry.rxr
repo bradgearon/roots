@@ -1,0 +1,13 @@
+RXR1
+seq	3
+beam	3	2
+seq	3
+associate	action	metaphor	8
+realize
+assess	imagery=4	anchors=1
+seq	3
+associate	patient	associated	8
+realize
+assess	imagery=4	anchors=1
+unique
+best	2
