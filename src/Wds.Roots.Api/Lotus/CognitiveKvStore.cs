@@ -12,19 +12,20 @@ public sealed class CognitiveKvStore(string root)
     public const long StorageLimit=2L*1024*1024*1024;
     public const int EntryLimit=16;
     const int ManifestLimit=16*1024*1024;
+    const int RevisionLimit=8;
     static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
     sealed record Snapshot(string Address,string Profile,Guid RequestId,Guid Generation,
-        PoeticCheckpoint Core,PoeticValueManifest Pages,DateTimeOffset Stored);
+        PoeticCheckpoint Core,PoeticValueManifest Pages,DateTimeOffset Stored,int Format=0,int[]? TokenIds=null);
     public sealed record Staged(PoeticIndex? Index,int Tokens,long Bytes,string Reason);
-    public sealed record Retained(int Tokens,long Bytes,int Pages);
+    public sealed record Retained(int Tokens,long Bytes,int Pages,long WrittenBytes=0,long ReusedBytes=0,int WrittenBlobs=0,int ReusedBlobs=0);
     string Scope(string address)=>Path.Combine(root,CognitiveLotusAddress.Parse(address).Id.ToString("N"));
     static string GenerationPath(string scope,Guid generation)=>Path.Combine(scope,generation.ToString("N"));
     static string Pointer(string scope)=>Path.Combine(scope,"current.json");
     static string CorePath(string generation)=>Path.Combine(generation,"state-1.bin");
 
-    static Snapshot? Read(string scope)
+    static Snapshot? Read(string scope)=>ReadManifest(Pointer(scope));
+    static Snapshot? ReadManifest(string file)
     {
-        string file=Pointer(scope);
         if(!File.Exists(file))return null;
         if(new FileInfo(file).Length>ManifestLimit)throw new InvalidDataException("Retained KV manifest limit.");
         var m=JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(file),Json)
@@ -32,6 +33,8 @@ public sealed class CognitiveKvStore(string root)
         if(m.Generation==Guid.Empty||m.RequestId==Guid.Empty||!PoeticCache.IsDigest(m.Profile)||
             m.Core==null||m.Pages==null)throw new InvalidDataException("Retained KV identity.");
         PoeticCache.Validate(m.Core);PoeticValuePages.Validate(m.Pages,m.Core);
+        if(m.Format is not (0 or 1)||m.Format==1&&(m.TokenIds==null||m.TokenIds.Length!=m.Core.Tokens||m.TokenIds.Any(t=>t<0)))
+            throw new InvalidDataException("Retained KV storage format.");
         return m;
     }
     public static bool ExactPrefix(ReadOnlySpan<int> previous,ReadOnlySpan<int> next)=>
@@ -65,6 +68,91 @@ public sealed class CognitiveKvStore(string root)
             await CopyVerified(PoeticValuePages.PathFor(source,p),PoeticValuePages.PathFor(target,p),p.Bytes,p.Hash,ct);
         }
     }
+    // Each Lotus owns its private content-addressed blob namespace. The
+    // numerical core is split at the existing content-defined boundaries;
+    // K/V pages are stored by exact SHA-256 and length, independently of
+    // their revision, layer or position. Only manifests carry those roles.
+    static string BlobDir(string scope)=>Path.Combine(scope,"blobs");
+    static string BlobPath(string scope,string hash,int bytes)
+    {
+        if(!PoeticCache.IsDigest(hash)||bytes<=0||bytes>PoeticValuePages.MaxPageBytes)
+            throw new InvalidDataException("Invalid retained blob identity.");
+        return Path.Combine(BlobDir(scope),hash+"-"+bytes.ToString(System.Globalization.CultureInfo.InvariantCulture)+".blob");
+    }
+    static IEnumerable<(string Hash,int Bytes)> BlobRefs(Snapshot m)=>
+        m.Core.Blocks.Select(b=>(b.Hash,b.Length)).Concat(m.Pages.Pages.Select(p=>(p.Hash,p.Bytes)));
+    static string RevisionFile(string scope,Guid generation)=>Path.Combine(scope,"rev-"+generation.ToString("N")+".json");
+    static string HashBytes(byte[] bytes)=>Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    static async Task<byte[]> ReadBlob(string path,int bytes,string hash,CancellationToken ct)
+    {
+        using var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,128*1024,true);
+        if(f.Length!=bytes)throw new InvalidDataException("Retained blob size mismatch.");
+        var data=new byte[bytes];await f.ReadExactlyAsync(data,ct);
+        if(HashBytes(data)!=hash)throw new InvalidDataException("Retained blob digest mismatch.");
+        return data;
+    }
+    sealed class WriteStats
+    {
+        public long Written,Reused;
+        public int NewBlobs,ReusedBlobs;
+    }
+    static async Task StoreBlob(string scope,byte[] data,string hash,WriteStats stats,CancellationToken ct)
+    {
+        if(HashBytes(data)!=hash)throw new InvalidDataException("Native export blob digest mismatch.");
+        string path=BlobPath(scope,hash,data.Length);
+        if(File.Exists(path)){
+            try{
+                await ReadBlob(path,data.Length,hash,ct);
+                stats.Reused+=data.Length;stats.ReusedBlobs++;return;
+            }catch(InvalidDataException){
+                // Repair a damaged local blob only with freshly verified
+                // bytes of the same identity. Publish atomically below.
+            }
+        }
+        string temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try{
+            using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None,128*1024,true)){
+                await output.WriteAsync(data,ct);output.Flush(true);
+            }
+            File.Move(temporary,path,true);
+            stats.Written+=data.Length;stats.NewBlobs++;
+        }finally{DeleteFile(temporary);}
+    }
+    static async Task StoreState(string scope,PoeticIndex index,PoeticValueManifest pages,WriteStats stats,CancellationToken ct)
+    {
+        PoeticProvider.EnsurePrivate(BlobDir(scope));
+        using var input=new FileStream(index.FilePath,FileMode.Open,FileAccess.Read,FileShare.Read,128*1024,true);
+        if(input.Length!=index.Manifest.Bytes)throw new InvalidDataException("Native core changed.");
+        using var full=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach(var block in index.Manifest.Blocks){
+            var data=new byte[block.Length];await input.ReadExactlyAsync(data,ct);
+            full.AppendData(data);await StoreBlob(scope,data,block.Hash,stats,ct);
+        }
+        if(Convert.ToHexString(full.GetHashAndReset()).ToLowerInvariant()!=index.Manifest.Digest)
+            throw new InvalidDataException("Native core digest mismatch.");
+        foreach(var page in pages.Pages){
+            var data=await ReadBlob(PoeticValuePages.PathFor(index.FilePath,page),page.Bytes,page.Hash,ct);
+            await StoreBlob(scope,data,page.Hash,stats,ct);
+        }
+    }
+    static async Task AssembleState(string scope,Snapshot m,string target,CancellationToken ct)
+    {
+        using(var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None,128*1024,true)){
+            using var full=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach(var block in m.Core.Blocks){
+                byte[] data=await ReadBlob(BlobPath(scope,block.Hash,block.Length),block.Length,block.Hash,ct);
+                full.AppendData(data);await output.WriteAsync(data,ct);
+            }
+            if(Convert.ToHexString(full.GetHashAndReset()).ToLowerInvariant()!=m.Core.Digest)
+                throw new InvalidDataException("Reassembled core digest mismatch.");
+            await output.FlushAsync(ct);
+        }
+        PoeticProvider.EnsurePrivate(PoeticValuePages.DirectoryFor(target));
+        foreach(var page in m.Pages.Pages){
+            var data=await ReadBlob(BlobPath(scope,page.Hash,page.Bytes),page.Bytes,page.Hash,ct);
+            await File.WriteAllBytesAsync(PoeticValuePages.PathFor(target,page),data,ct);
+        }
+    }
     static void DeleteDirectory(string path)
     {
         try{if(Directory.Exists(path))Directory.Delete(path,true);}
@@ -91,13 +179,14 @@ public sealed class CognitiveKvStore(string root)
             if(!turn.History.Any(e=>e.Kind=="Output"&&e.RequestId==m.RequestId))
                 return new(null,0,0,"Retained checkpoint has no accepted prior output in this journal.");
             string source=CorePath(GenerationPath(scope,m.Generation));
-            int[] old=PoeticCache.ReadSlotTokens(source);
+            int[] old=m.Format==1?m.TokenIds!:PoeticCache.ReadSlotTokens(source);
             if(old.Length!=m.Core.Tokens||!ExactPrefix(old,prefix))
                 return new(null,0,0,"Retained tokens are not an exact prefix of the new working context.");
             if(File.Exists(destination)||Directory.Exists(PoeticValuePages.DirectoryFor(destination)))
                 throw new InvalidOperationException("Native scratch destination already exists.");
             copying=true;
-            await CopyState(source,destination,m.Core,m.Pages,ct);
+            if(m.Format==1)await AssembleState(scope,m,destination,ct);
+            else await CopyState(source,destination,m.Core,m.Pages,ct);
             if(!PoeticCache.ReadSlotTokens(destination).SequenceEqual(old))
                 throw new InvalidDataException("Retained native tokens changed.");
             // A checkpoint's serialized bytes are independent of the outer
@@ -132,41 +221,96 @@ public sealed class CognitiveKvStore(string root)
         string scope=Scope(turn.Info.Address);
         PoeticProvider.EnsurePrivate(root);PoeticProvider.EnsurePrivate(scope);
         Guid generation=Guid.NewGuid();
-        string dir=GenerationPath(scope,generation);PoeticProvider.EnsurePrivate(dir);
-        bool published=false;
-        try{
-            await CopyState(index.FilePath,CorePath(dir),index.Manifest,pages,ct);
-            ct.ThrowIfCancellationRequested();
-            PoeticProvider.Atomic(Pointer(scope),new Snapshot(turn.Info.Address,profile,turn.Instruction.RequestId,generation,
-                index.Manifest,pages,DateTimeOffset.UtcNow));
-            published=true;
-            Prune(scope);
-            return new(index.Manifest.Tokens,index.Manifest.Bytes+pages.Bytes,pages.Pages.Length);
-        }finally{if(!published)DeleteDirectory(dir);}
+        int[] tokens=PoeticCache.ReadSlotTokens(index.FilePath);
+        var stats=new WriteStats();
+        await StoreState(scope,index,pages,stats,ct);
+        ct.ThrowIfCancellationRequested();
+        var snapshot=new Snapshot(turn.Info.Address,profile,turn.Instruction.RequestId,generation,index.Manifest,pages,DateTimeOffset.UtcNow,1,tokens);
+        // The revision is immutable; publish current only once all blobs
+        // are verified. A failed publication leaves the prior head usable.
+        PoeticProvider.Atomic(RevisionFile(scope,generation),snapshot);
+        PoeticProvider.Atomic(Pointer(scope),snapshot);
+        Prune(scope);
+        return new(index.Manifest.Tokens,index.Manifest.Bytes+pages.Bytes,pages.Pages.Length,
+            stats.Written,stats.Reused,stats.NewBlobs,stats.ReusedBlobs);
     }
 
-    // Only our GUID-named generations/scopes. Discard obsolete and
-    // crash-left generations, then evict least recently published caches.
-    // This never touches the Lotus journals or another node's directory.
+    static IEnumerable<string> ScopeDirectories(string root)=>Directory.EnumerateDirectories(root)
+        .Where(p=>Guid.TryParseExact(Path.GetFileName(p),"N",out _));
+    static long DiskBytes(string scope)=>new DirectoryInfo(scope).EnumerateFiles("*",new EnumerationOptions{
+        RecurseSubdirectories=true,AttributesToSkip=FileAttributes.ReparsePoint
+    }).Sum(f=>f.Length);
+    static List<(string Path,Snapshot State)> Revisions(string scope)
+    {
+        var result=new List<(string Path,Snapshot State)>();
+        foreach(string file in Directory.EnumerateFiles(scope,"rev-*.json")){
+            string name=Path.GetFileNameWithoutExtension(file);
+            if(!Guid.TryParseExact(name[4..],"N",out var id))continue;
+            try{
+                var m=ReadManifest(file);
+                if(m!=null&&m.Format==1&&m.Generation==id)result.Add((file,m));
+                else DeleteFile(file);
+            }catch(Exception e) when(CacheError(e)){DeleteFile(file);}
+        }
+        return result.OrderByDescending(x=>x.State.Stored).ToList();
+    }
+    static void Collect(string scope,Snapshot current,int retain)
+    {
+        var revisions=Revisions(scope);
+        int historical=0;
+        var live=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Mark(Snapshot m){
+            if(m.Format==1)foreach(var (hash,bytes) in BlobRefs(m))live.Add(BlobPath(scope,hash,bytes));
+        }
+        Mark(current);
+        foreach(var rev in revisions){
+            if(rev.State.Generation==current.Generation){Mark(rev.State);continue;}
+            if(historical++<retain){Mark(rev.State);continue;}
+            DeleteFile(rev.Path);
+            // If deletion failed, preserve the referenced blobs.
+            if(File.Exists(rev.Path))Mark(rev.State);
+        }
+        string dir=BlobDir(scope);
+        if(Directory.Exists(dir))foreach(string file in Directory.EnumerateFiles(dir)){
+            if(file.EndsWith(".tmp",StringComparison.OrdinalIgnoreCase)||
+                file.EndsWith(".blob",StringComparison.OrdinalIgnoreCase)&&!live.Contains(file))DeleteFile(file);
+        }
+        // Legacy generations are removed only after a new manifest has
+        // become current. Keep the active legacy checkpoint during upgrade.
+        foreach(string child in Directory.EnumerateDirectories(scope)){
+            if(Guid.TryParseExact(Path.GetFileName(child),"N",out var id)&&(current.Format!=0||id!=current.Generation))
+                DeleteDirectory(child);
+        }
+    }
+
+    // Count actual stored bytes (not summed logical revision sizes). Keep
+    // the current head, remove older manifests and unreferenced blobs
+    // first, then evict least recently published Lotus caches.
     void Prune(string keep)
     {
         try{
-            var entries=new List<(string Scope,long Bytes,DateTimeOffset Stored)>();
-            foreach(string scope in Directory.EnumerateDirectories(root)){
-                if(!Guid.TryParseExact(Path.GetFileName(scope),"N",out _))continue;
+            var entries=new List<(string Scope,Snapshot State)>();
+            foreach(string scope in ScopeDirectories(root)){
                 Snapshot? m=null;
                 try{m=Read(scope);}catch(Exception e) when(CacheError(e)){}
-                foreach(string dir in Directory.EnumerateDirectories(scope)){
-                    if(Guid.TryParseExact(Path.GetFileName(dir),"N",out var id)&&id!=(m?.Generation??Guid.Empty))
-                        DeleteDirectory(dir);
-                }
-                if(m!=null)entries.Add((scope,m.Core.Bytes+m.Pages.Bytes,m.Stored));
+                if(m==null){DeleteDirectory(scope);continue;}
+                Collect(scope,m,RevisionLimit-1);
+                entries.Add((scope,m));
             }
-            long bytes=entries.Sum(e=>e.Bytes);int count=entries.Count;
-            foreach(var e in entries.OrderBy(e=>e.Stored)){
+            long bytes=entries.Sum(e=>DiskBytes(e.Scope));int count=entries.Count;
+            if(bytes>StorageLimit){
+                foreach(var entry in entries.OrderBy(e=>e.State.Stored)){
+                    long before=DiskBytes(entry.Scope);
+                    Collect(entry.Scope,entry.State,0);
+                    bytes-=before-DiskBytes(entry.Scope);
+                    if(bytes<=StorageLimit)break;
+                }
+            }
+            foreach(var e in entries.OrderBy(e=>e.State.Stored)){
                 if(bytes<=StorageLimit&&count<=EntryLimit)break;
                 if(string.Equals(e.Scope,keep,StringComparison.OrdinalIgnoreCase))continue;
-                DeleteFile(Pointer(e.Scope));DeleteDirectory(e.Scope);bytes-=e.Bytes;count--;
+                long before=DiskBytes(e.Scope);DeleteDirectory(e.Scope);
+                if(!Directory.Exists(e.Scope)){bytes-=before;count--;}
             }
         }catch(Exception e) when(CacheError(e)){}
     }
