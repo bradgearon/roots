@@ -41,7 +41,7 @@ final class EncounterLotusTransport {
             throw new IOException("Bound Axon discovered, but its control session failed ("+last.getClass().getSimpleName()+").",last);
         return exchange(app,route,id,address,op,data);
     }
-    private static final class RequestDispatched extends IOException{
+    static final class RequestDispatched extends IOException{
         RequestDispatched(Exception cause){super("Axon request was sent but its reply was interrupted. Retry the same operation.",cause);}
     }
     private static JSONArray pairingProofs(Context app,String leader,String actor,String binding,String op)throws Exception{
@@ -59,6 +59,17 @@ final class EncounterLotusTransport {
         }
         return result;
     }
+    static JSONObject message(Context app,String id,String own,String binding,String op,JSONObject data)throws Exception{
+        JSONObject message=new JSONObject().put("version",1).put("op",op).put("data",data);
+        if(op.startsWith("lotus.cognitive."))message.put("pairing_proofs",pairingProofs(app,id,own,binding,op));
+        return message;
+    }
+    static JSONObject response(String op,JSONObject reply)throws Exception{
+        if(reply.optInt("version")!=1)throw new IOException("The leader returned an unsupported Axon protocol.");
+        if(reply.has("error"))throw MeshConnectionDiagnostics.protocolFailure(reply.optString("error"));
+        if(!op.equals(reply.optString("op"))||!reply.optBoolean("session"))throw new IOException("Axon response correlation failed.");
+        return reply.getJSONObject("data");
+    }
     private static JSONObject exchange(Context app,EncounterLanUpgrade.Route route,String id,InetAddress address,String op,JSONObject data)throws Exception{
         if(!bound(app,id))throw new IOException("The Axon binding was removed or blocked.");
         try(Socket raw=route.network().getSocketFactory().createSocket()){
@@ -69,19 +80,16 @@ final class EncounterLotusTransport {
                 EncounterChannel channel=EncounterTls.authenticate(tls,identity,true,id);
                 AxonLanRoutes.authenticated(app,id,address);
                 if(!bound(app,id)||!route.equals(EncounterLanUpgrade.wifi(app)))throw new IOException("The bound Axon route changed.");
-                JSONObject message=new JSONObject().put("version",1).put("op",op).put("data",data)
-                    ;
-                if(op.startsWith("lotus.cognitive."))message.put("pairing_proofs",pairingProofs(app,id,EncounterChannel.identityId(identity.getPublic()),channel.channelBinding,op));
+                JSONObject message=message(app,id,EncounterChannel.identityId(identity.getPublic()),channel.channelBinding,op,data);
                 JSONObject reply;
                 try{channel.send(message.toString().getBytes(StandardCharsets.UTF_8));
                     reply=new JSONObject(new String(channel.receive(),StandardCharsets.UTF_8));}
                 catch(Exception e){throw new RequestDispatched(e);}
                 AxonLanRoutes.authenticated(app,id,address);
                 if(!bound(app,id))throw new IOException("The Axon binding was removed or blocked.");
-                if(reply.optInt("version")!=1)throw new IOException("The leader returned an unsupported Lotus protocol.");
-                if(reply.has("error"))throw MeshConnectionDiagnostics.protocolFailure(reply.optString("error"));
-                if(!op.equals(reply.optString("op"))||!reply.optBoolean("session"))throw new IOException("Lotus response correlation failed.");
-                return reply.getJSONObject("data");
+                try{return response(op,reply);}
+                catch(MeshConnectionDiagnostics.Failure e){throw e;}
+                catch(Exception e){throw new RequestDispatched(e);}
             }
         }
     }
