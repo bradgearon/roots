@@ -31,7 +31,7 @@ final class EncounterChannel {
         this.in=in;this.out=out;sendKey=new SecretKeySpec(send,"AES");receiveKey=new SecretKeySpec(receive,"AES");this.peerId=peerId;tlsTransport=false;channelBinding="";
     }
     private EncounterChannel(DataInputStream in,DataOutputStream out,String peerId,byte[] transcript){
-        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;channelBinding=TranslationRouteRecord.hex(transcript);
+        this.in=in;this.out=out;sendKey=null;receiveKey=null;this.peerId=peerId;tlsTransport=true;channelBinding=hex(transcript);
     }
     boolean overTls(){return tlsTransport;}
 
@@ -134,10 +134,13 @@ final class EncounterChannel {
         byte[] label=context.getBytes(StandardCharsets.US_ASCII),info=Arrays.copyOf(label,label.length+1);
         info[info.length-1]=1;return hmac(prk,info);
     }
-    static String identityId(PublicKey key)throws GeneralSecurityException{
-        byte[] digest=MessageDigest.getInstance("SHA-256").digest(key.getEncoded());StringBuilder hex=new StringBuilder(64);
-        for(byte b:digest)hex.append(Character.forDigit((b>>>4)&15,16)).append(Character.forDigit(b&15,16));
+    static String hex(byte[] bytes){
+        StringBuilder hex=new StringBuilder(bytes.length*2);
+        for(byte b:bytes)hex.append(Character.forDigit((b>>>4)&15,16)).append(Character.forDigit(b&15,16));
         return hex.toString();
+    }
+    static String identityId(PublicKey key)throws GeneralSecurityException{
+        return hex(MessageDigest.getInstance("SHA-256").digest(key.getEncoded()));
     }
     static EncounterChannel open(InputStream input,OutputStream output,KeyPair identity,boolean client)throws Exception{
         DataInputStream in=new DataInputStream(input);DataOutputStream out=new DataOutputStream(output);
