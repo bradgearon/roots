@@ -12,6 +12,7 @@ internal sealed class PoeticLotusWindow:Form
     static string Base=>LotusNodeInstance.AdminBase+"lotus/poetic/";
     readonly TextBox engine=new(){Dock=DockStyle.Fill};
     readonly TextBox model=new(){Dock=DockStyle.Fill};
+    readonly TextBox stateProfile=new(){Dock=DockStyle.Fill,MaxLength=128};
     readonly CheckBox pagedValues=new(){Text="Demand-page native K/V (CUDA default; CPU V-only fallback)",Checked=true,AutoSize=true};
     readonly NumericUpDown questPages=new(){Minimum=0,Maximum=256,Value=16,Width=100};
     readonly CheckBox gpu=new(){Text="CUDA GPU inference (uncheck for CPU fallback)",Checked=true,AutoSize=true};
@@ -51,9 +52,10 @@ internal sealed class PoeticLotusWindow:Form
         }
         Label Caption(string s)=>new(){Text=s,AutoSize=true,MaximumSize=new Size(940,0)};
         Add(Caption("Two devices · one compatible native model · a shared background, then the first writer's changed state."));
-        Add(Caption("Trusted llama.cpp b11960 engine and identical GGUF on both devices"));
-        Add(PathPicker(engine,"llama-server.exe|llama-server.exe"));
-        Add(PathPicker(model,"GGUF models|*.gguf"));
+        Add(Caption("Locally selected llama-server and model; use compatible deployments for state exchange."));
+        Add(PathPicker(engine,"Engine executable|*.exe|All files|*.*"));
+        Add(PathPicker(model,"Model files|*.gguf|All files|*.*"));
+        Add(Caption("Shared state profile (same deployment label on both devices; assets are not verified)."));Add(stateProfile);
         Add(gpu);Add(pagedValues);
         Add(retainPages);
         Add(Caption("Native Quest pages per attention head (0 = full attention; 2–256 = selective). Default 16."));Add(questPages);
@@ -69,7 +71,7 @@ internal sealed class PoeticLotusWindow:Form
         Add(transcript,SizeType.Percent,58);
         Add(Caption("Stages · measured state bytes, cache reuse, and native inference timings"));
         Add(telemetry,SizeType.Percent,42);
-        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;pagedValues.Checked=p.PagedValues;retainPages.Checked=p.RetainPages;}catch{}
+        try{var p=PoeticProvider.Read();engine.Text=p.EnginePath;model.Text=p.ModelPath;stateProfile.Text=p.StateProfile??"";gpu.Checked=p.GpuLayers!=0;questPages.Value=p.QuestPages;pagedValues.Checked=p.PagedValues;retainPages.Checked=p.RetainPages;}catch{}
         refresh.Click+=async(_,_)=>await Guard(RefreshAsync);
         prepare.Click+=async(_,_)=>await Guard(()=>PrepareAsync(false));
         arm.Click+=async(_,_)=>await Guard(()=>PrepareAsync(true));
@@ -136,13 +138,13 @@ internal sealed class PoeticLotusWindow:Form
             "Only arm for a device you control and trust. Native state can contain private notes. Astro sharing must already be enabled. "+
             (retainPages.Checked?"Both devices may authorize verified page retention for 24 hours.":"No cross-run page retention authorized."),
             "Authorize Poetic worker",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
-        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value,pagedValues.Checked,retainPages.Checked).Save();
+        new PoeticProvider(engine.Text.Trim(),model.Text.Trim(),gpu.Checked?99:0,(int)questPages.Value,pagedValues.Checked,retainPages.Checked,StateProfile:string.IsNullOrWhiteSpace(stateProfile.Text)?null:stateProfile.Text.Trim()).Save();
         using var ct=new CancellationTokenSource(TimeSpan.FromMinutes(6));operation=ct;preparing=true;SetBusy(true);
         try{
-            Append(worker?"Preparing and arming receiver…":"Preparing local engine/model fingerprint…");
+            Append(worker?"Preparing and arming receiver…":"Selecting local engine and model…");
             using var client=Client();using var response=await client.PostAsJsonAsync("prepare",new PoeticPrepare(peer),Json,ct.Token);
             response.EnsureSuccessStatusCode();
-            Append(worker?"One-use worker authorization ready. Keep Roots host running.":"Prepared. Compare the state profile on both devices.");
+            Append(worker?"One-use worker authorization ready. Keep Roots host running.":"Configured. Use the same state profile and compatible model/engine on both devices.");
             await RefreshAsync();
         }finally{operation=null;preparing=false;if(!IsDisposed)SetBusy(false);}
     }
