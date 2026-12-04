@@ -367,7 +367,7 @@ internal sealed partial class DesktopMeshService
                 {
                     // Capture the plan again for the actual selected turn;
                     // another task may have changed resource availability.
-                    turn=CognitiveStore.StartNext(info=>PlanCognitive(info.Owner,info.Worker).Block==null);
+                    turn=CognitiveStore.StartNext(info=>PlanCognitive(info.Owner,info.Worker).CanRun);
                     if(turn!=null)execution=PlanCognitive(turn.Info.Owner,turn.Info.Worker);
                     if(turn==null&&!CognitiveStore.HasPending()){cognitiveQueue=null;return;}
                 }
