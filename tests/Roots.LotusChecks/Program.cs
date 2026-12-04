@@ -38,6 +38,19 @@ var oldMapping=System.Text.Json.JsonSerializer.Deserialize<IntelligenceModelMapp
 Check(oldMapping?.CacheMode=="auto","Existing mapping without cacheMode retains automatic selection.");
 oldMapping!.Validate();
 
+// Current upstream b11960 prints a semantic version and a separate build.
+Check(NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11960, commit 8642541)\r\nbuilt with MSVC for x64\r\n"),
+    "Modern b11960 version line must qualify.");
+Check(NativeEngineVersion.IsPinned("version: 11960 (8642541)\n"),"Legacy version output.");
+Check(NativeEngineVersion.IsPinned("b11960-8642541\n"),"Legacy build tag.");
+Check(!NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11961, commit 8642541)\n"),
+    "Reject different build.");
+Check(!NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 119600, commit 8642541)\n"),
+    "Reject longer numeric build.");
+Check(!NativeEngineVersion.IsPinned("error: expected b11960\n")&&
+    !NativeEngineVersion.IsPinned("version: 0.8.0-dev (build 11961, commit 8642541)\nb11960\n"),
+    "Reject unrelated mentions of the expected tag.");
+
 var fake = new ControlledTranslation();
 var lotus = new LocalTranslationLotus(fake, 4);
 using var cancelled = new CancellationTokenSource();
