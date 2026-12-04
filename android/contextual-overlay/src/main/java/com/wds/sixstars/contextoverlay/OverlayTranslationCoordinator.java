@@ -85,6 +85,7 @@ public final class OverlayTranslationCoordinator {
         if(active&&preferences.autoPreview())main.postDelayed(motionWake,TranslationDemand.MOTION_IDLE_MS+1);
     }
     public void noteEmotionScroll(long now){emotions.motion(now);}
+    void noteEmotionGeometryChanged(){emotions.invalidate();}
     public void noteUncertainScroll() {
         demand.invalidate();
         emotions.motion(SystemClock.uptimeMillis());
@@ -156,8 +157,13 @@ public final class OverlayTranslationCoordinator {
             changeReactor.clear();
         }
         changeReactor.observe(current, automatic, this::translateAtTap, scrolling);
-        renderer.setAutoEmotionPositions(ratingCandidates);
-        emotions.snapshot(ratingCandidates,scrolling);
+        // null means the accessibility cache is still dirty. Do not
+        // republish stale anchors or discard pending emotion results.
+        if(ratingCandidates==null)emotions.invalidate();
+        else{
+            renderer.setAutoEmotionPositions(ratingCandidates);
+            emotions.snapshot(ratingCandidates,scrolling);
+        }
         demand.snapshot(viewportHeight);
         // A new snapshot may arrive while a gesture is decelerating. Keep a
         // wake armed until the directional prediction expires.
