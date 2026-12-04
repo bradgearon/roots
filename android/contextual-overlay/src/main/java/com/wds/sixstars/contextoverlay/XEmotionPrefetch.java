@@ -32,6 +32,7 @@ final class XEmotionPrefetch {
     });
     private final AxonDeviceService devices;
     private final LinkedHashMap<String,EmotionVector27> cache=new LinkedHashMap<>(32,.75f,true);
+    private final LinkedHashMap<String,Long> failedUntil=new LinkedHashMap<>();
     private List<TextCandidate> candidates=List.of();
     private String target="";
     private long lastMotion=-1,retryAt,sceneAt;
@@ -63,7 +64,7 @@ final class XEmotionPrefetch {
         if(!enabled()){clear();return;}
         String pin=prefs.emotionDesktop();
         if(!target.equals(pin)){
-            ++epoch;target=pin;cache.clear();retryAt=0;
+            ++epoch;target=pin;cache.clear();failedUntil.clear();retryAt=0;
         }
         active=true;
         if(scrolling)lastMotion=SystemClock.uptimeMillis();
@@ -88,7 +89,7 @@ final class XEmotionPrefetch {
         if(now-sceneAt>1800||candidates.isEmpty())return;
         TextCandidate chosen=null;
         for(TextCandidate c:candidates){
-            if(cache.containsKey(c.fingerprint)||c.text.isEmpty()||c.text.length()>1100)continue;
+            if(cache.containsKey(c.fingerprint)||failedUntil.getOrDefault(c.fingerprint,0L)>now||c.text.isEmpty()||c.text.length()>1100)continue;
             if(chosen==null||XEmotionPriority.before(c.bounds.top,c.bounds.bottom,c.order,
                     chosen.bounds.top,chosen.bounds.bottom,chosen.order,direction))chosen=c;
         }
@@ -109,10 +110,12 @@ final class XEmotionPrefetch {
                 if(active&&epoch==generation&&enabled()&&pin.equals(prefs.emotionDesktop())){
                     if(result!=null){
                         lastStatus="Gemma 4 emotion vector received";
-                        cache.put(id,result);
+                        failedUntil.remove(id);cache.put(id,result);
                         while(cache.size()>256)cache.remove(cache.keySet().iterator().next());
                         renderer.setAutoEmotionScores(new LinkedHashMap<>(cache));
                     }else{lastStatus=diagnostic;retryAt=SystemClock.uptimeMillis()+6000;
+                        failedUntil.put(id,SystemClock.uptimeMillis()+30_000);
+                        while(failedUntil.size()>256)failedUntil.remove(failedUntil.keySet().iterator().next());
                         android.util.Log.d("RootsXEmotion",diagnostic);}
                 }
                 schedule(0);
@@ -154,7 +157,7 @@ final class XEmotionPrefetch {
     }
     void clear(){
         if(active||!cache.isEmpty())++epoch;
-        active=false;candidates=List.of();cache.clear();retryAt=0;lastMotion=-1;direction=1;
+        active=false;candidates=List.of();cache.clear();failedUntil.clear();retryAt=0;lastMotion=-1;direction=1;
         main.removeCallbacks(wake);
         renderer.setAutoEmotionScores(Map.of());
     }
