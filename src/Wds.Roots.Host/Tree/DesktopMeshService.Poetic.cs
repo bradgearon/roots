@@ -34,7 +34,7 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate)return new {
             ready=poeticProvider!=null,preparing=poeticPreparing,busy=poeticActive!=null||residentCognitiveRunning,
-            model=poeticProvider?.ModelName,profile=poeticProvider?.Profile,localPin=_identity.Pin,
+            model=poeticProvider?.ModelName,profile=poeticProvider?.Profile,cache=poeticProvider?.Cache,localPin=_identity.Pin,
             peers=_peers.Select(p=>new {pin=p.Pin,host=p.Host}).ToArray(),
             listening=_enabled&&_lan&&_listener!=null,
             armedPeer=poeticArmUntil>DateTimeOffset.UtcNow?poeticArmed:null,armUntil=poeticArmUntil,
@@ -185,7 +185,7 @@ internal sealed partial class DesktopMeshService
         try{
             RequirePoetic(lease);
             var ready=PoeticMessage(PoeticOp,run);ready["session"]=true;ready["profile"]=lease.Provider.Profile;
-            bool retain=lease.Provider.Settings.PagedValues&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
+            bool retain=lease.Provider.Cache.UsesPages&&lease.Provider.Settings.RetainPages&&B(request,"retain_pages");
             ready["retain_pages"]=retain;
             if(enroll)ready["member_token"]=grant;
             await WriteAsync(tls,ready,handshake);
@@ -205,7 +205,7 @@ internal sealed partial class DesktopMeshService
         var retention=retain?new PoeticPageRetention(PoeticPageRetention.Root,lease.Provider.Profile,lease.Peer):null;
         int[] baseTokens;
         var initialAck=ReadyCheckpoint(initial.Index,initial.Transfer);
-        if(lease.Provider.Settings.PagedValues){
+        if(lease.Provider.Cache.UsesPages){
             basePages=await ValuePageReceiver.ReceiveAsync(wire,tls,initial.Index,null,ct,retention);
             baseTokens=PoeticCache.ReadSlotTokens(initial.Index.FilePath);
             if(baseTokens.Length!=initial.Index.Manifest.Tokens)throw new InvalidDataException("Initial core token count.");
@@ -311,7 +311,7 @@ internal sealed partial class DesktopMeshService
             var wire=PoeticWireFor(session.Tls,()=>RequirePoetic(lease));
             await Emit(new("SharingBackground","Selected peer authorized. Sending initial state inventory and requested binary blocks."));
             var baseTransfer=await PoeticCache.SendAsync(wire,first,ct);
-            var firstPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,first,ct):null;
+            var firstPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,first,ct):null;
             var initialAck=await ReadWithValuePagesAsync(session.Tls,wire,firstPages,ct);
             VerifyCheckpointAck(initialAck,first,baseTransfer);
             var baseStats=firstPages?.Verify(initialAck);
@@ -345,7 +345,7 @@ internal sealed partial class DesktopMeshService
             var second=await local.SaveAsync(request.Run,2,tokens,first.Manifest.Digest,ct);
             await Emit(new("SharingDelta","Publishing revision 2; peer requests missing content hashes only.",Metrics:extended.Metrics));
             var delta=await PoeticCache.SendAsync(wire,second,ct,first);
-            var secondPages=lease.Provider.Settings.PagedValues?await SendValueInventoryAsync(wire,second,ct):null;
+            var secondPages=lease.Provider.Cache.UsesPages?await SendValueInventoryAsync(wire,second,ct):null;
             var deltaAck=await ReadWithValuePagesAsync(session.Tls,wire,secondPages,ct);
             VerifyCheckpointAck(deltaAck,second,delta);
             var restoredStats=secondPages?.Verify(deltaAck);
