@@ -20,7 +20,7 @@ internal static class CognitiveLotusRoutes
         routes.MapGet("/list",()=>Results.Json(mesh().ListCognitive()));
         routes.MapPost("/bound-compute",(BoundPolicy request)=>Results.Json(mesh().SetBoundCognitive(request.Enabled)));
         routes.MapPost("/prepare",async (HttpContext ctx)=>
-            Results.Json(await mesh().PreparePoeticAsync(new PoeticPrepare(null),ctx.RequestAborted)));
+            Results.Json(await mesh().PrepareMappedCognitiveAsync(ctx.RequestAborted)));
         routes.MapPost("/arm",(CognitiveArm request)=>Results.Json(mesh().ArmCognitive(request)));
         routes.MapPost("/create",(CognitiveCreate request)=>Results.Json(mesh().CreateCognitive(request)));
         routes.MapPost("/open",async (CognitiveOpen request,HttpContext ctx)=>
