@@ -15,8 +15,8 @@ static TranslationRequest Input(string text) => new() { Text = text, TargetLang 
 var emotionScores=Enumerable.Repeat(0,28).ToArray();
 emotionScores[0]=85;emotionScores[8]=72;emotionScores[13]=34;emotionScores[27]=78;
 string emotionWire=EmotionVector27.Canonical(emotionScores);
-Check(EmotionVector27.Names.Count==27&&EmotionVector27.Names[0]=="Happy"&&
-    EmotionVector27.Names[26]=="Suspicious","Six Stars general emotion order.");
+Check(EmotionVector27.Names.Count==27&&EmotionVector27.Names[0]=="Amusement"&&
+    EmotionVector27.Names[26]=="Resolve","Reader emotion order.");
 Check(EmotionVector27.TryParse(emotionWire,out var parsedEmotion)&&parsedEmotion.SequenceEqual(emotionScores),
     "Exact bare vector roundtrip.");
 Check(!EmotionVector27.TryParse(emotionWire+";0",out _)&&
@@ -24,6 +24,7 @@ Check(!EmotionVector27.TryParse(emotionWire+";0",out _)&&
     !EmotionVector27.TryParse("101"+emotionWire[2..],out _),
     "Malformed vectors cannot produce a rating.");
 Check(EmotionVector27.Prompt("example").Contains("Return only 28 integers")&&
+    EmotionVector27.Prompt("example").Contains("Do not compute Overall from the emotion vector")&&
     EmotionVector27.Grammar.Contains("{27}"),"Score-only generation contract.");
 
 // Architecture and policy are selected before a model process is launched.
