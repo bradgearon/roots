@@ -23,6 +23,17 @@ public final class XPostSpatialAnalyzer {
 
     public List<TextCandidate> locate(List<TextCandidate> raw, int width, int height,
             boolean detailScreen) {
+        return locate(raw,width,height,detailScreen,MAX_VISIBLE_POSTS,true);
+    }
+
+    // The data-operation lane uses the same structural deduplication, not
+    // the eight-item translation compositor budget or its language ranking.
+    List<TextCandidate> locateExpression(List<TextCandidate> raw,int width,int height,boolean detailScreen) {
+        return locate(raw,width,height,detailScreen,Integer.MAX_VALUE,false);
+    }
+
+    private List<TextCandidate> locate(List<TextCandidate> raw,int width,int height,
+            boolean detailScreen,int limit,boolean prioritizeLanguage) {
         Map<String, TextCandidate> best = new HashMap<>();
         for (TextCandidate candidate : raw) {
             // X can expose the displayed author header as an ordinary TextView
@@ -84,7 +95,7 @@ public final class XPostSpatialAnalyzer {
                     .thenComparingInt(c -> c.order));
         } else {
             selected.sort(Comparator
-                    .comparingInt((TextCandidate c) -> c.languageHint.isEmpty() ? 1 : 0)
+                    .comparingInt((TextCandidate c) -> prioritizeLanguage && c.languageHint.isEmpty() ? 1 : 0)
                     .thenComparingInt((TextCandidate c) -> c.knownPostTextId ? 0 : 1)
                     .thenComparingInt(c -> c.fromDescription ? 1 : 0)
                     .thenComparingInt((TextCandidate c) -> -c.bodyScore)
@@ -114,7 +125,7 @@ public final class XPostSpatialAnalyzer {
                 }
             }
             if (!overlapping) distinct.add(candidate);
-            if (distinct.size() == MAX_VISIBLE_POSTS) break;
+            if (distinct.size() == limit) break;
         }
         // The selected text node can be different from the node exposing
         // the same card's author. Merge this independent semantic role at the

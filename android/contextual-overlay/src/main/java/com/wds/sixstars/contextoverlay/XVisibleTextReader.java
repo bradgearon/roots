@@ -20,7 +20,8 @@ import java.util.HashMap;
  */
 public final class XVisibleTextReader {
     private record ScanNode(AccessibilityNodeInfo node, boolean sourceAllowed,String path){}
-    private boolean emotionPreview;
+    private boolean emotionPreview,expressionPreview;
+    void setExpressionPreview(boolean enabled){expressionPreview=enabled;}
     void setEmotionPreview(boolean enabled){emotionPreview=enabled;}
     public static final String X_PACKAGE = "com.twitter.android";
     private static final int MAX_VISITED_NODES = 850;
@@ -45,6 +46,8 @@ public final class XVisibleTextReader {
     // In-memory discovery snapshot, independent of the chosen render layout.
     private List<TextCandidate> lastDiscovered = Collections.emptyList();
     private List<TextCandidate> lastEmotionCandidates=Collections.emptyList();
+    private List<TextCandidate> lastExpressionBodies=Collections.emptyList();
+    List<TextCandidate> lastExpressionBodies(){return lastExpressionBodies;}
     List<TextCandidate> lastEmotionCandidates(){return lastEmotionCandidates;}
     public List<TextCandidate> lastDiscovered() { return lastDiscovered; }
     private List<com.wds.sixstars.contextoverlay.tree.NativeTree.Observation> lastKnowledge=Collections.emptyList();
@@ -112,6 +115,7 @@ public final class XVisibleTextReader {
         lastOpenedPostBody=false;lastPollOptionCount=0;
         lastDiscovered = Collections.emptyList();
         lastEmotionCandidates=Collections.emptyList();
+        lastExpressionBodies=Collections.emptyList();
         if (root == null || root.getPackageName() == null
                 || !X_PACKAGE.contentEquals(root.getPackageName())) return raw;
 
@@ -434,6 +438,54 @@ public final class XVisibleTextReader {
         // Keep recognized author roles out of the body compositor even
         // when the generic body scorer selected their text.
         selected.removeIf(body -> !body.knownPostTextId && overlapsAuthor(body,authorNames));
+        if(expressionPreview){
+            // Operate on the observed post bodies, not on translated text,
+            // capture consent, language eligibility, or emotion scores.
+            // The original scan is already bounded at 850/1400 nodes.
+            Map<Integer,TextCandidate> expressionData=new LinkedHashMap<>();
+            java.util.Set<Integer> recognized=new java.util.HashSet<>();
+            for(var body:joined.primaryBodies().values())recognized.add(body.order());
+            for(var body:joined.quotedBodies().values())recognized.add(body.order());
+            for(TextCandidate body:selected){
+                if(!body.authorName&&!body.pollOption)expressionData.put(body.order,body);
+            }
+            for(TextCandidate body:associated){
+                if(!body.knownPostTextId&&!body.hasPostContainer&&body.author==null)continue;
+                if(!body.knownPostTextId&&overlapsAuthor(body,authorNames))continue;
+                expressionData.putIfAbsent(body.order,body);
+            }
+            // A structurally recognized long post need not satisfy the
+            // translation engine's 1100-character limit.
+            for(var node:cardNodes){
+                if(!recognized.contains(node.order())&&!(node.primary()&&node.bodyRole()))continue;
+                Rect bounds=cardNodeBounds.get(node.order());
+                String text=TextFingerprint.normalized(node.text().isBlank()?node.description():node.text());
+                if(text.isEmpty()||text.length()>4000||!XPostSpatialAnalyzer.onScreen(bounds,width,height))continue;
+                if(expressionData.containsKey(node.order()))continue;
+                String card=joined.cardByOrder().get(node.order());
+                Rect post=card==null?bounds:cardBounds.getOrDefault(card,bounds);
+                TextCandidate candidate=new TextCandidate(text,PostLanguage.hint(text,node.language()),bounds,post,
+                    node.order(),300,card!=null,false,true);
+                Rect avatar=nearestAvatar(candidate,avatars,width);
+                XAuthorInfo author=findAuthor(candidate,avatar,authorSamples,width,scaledDensity);
+                expressionData.put(node.order(),new TextCandidate(text,candidate.languageHint,bounds,post,
+                    candidate.order,300,card!=null,false,true,avatar,author));
+            }
+            List<TextCandidate> bodies=spatial.locateExpression(new ArrayList<>(expressionData.values()),width,height,detailScreen);
+            if(opened!=null){
+                TextCandidate primary=expressionData.get(opened.order());
+                if(primary!=null){
+                    bodies.removeIf(other->other.order==primary.order||Rect.intersects(other.bounds,primary.bounds));
+                    bodies.add(0,primary);
+                }
+            }
+            bodies.removeIf(body->body.authorName||body.pollOption||
+                !XPostSpatialAnalyzer.onScreen(body.bounds,width,height)||
+                !body.knownPostTextId&&overlapsAuthor(body,authorNames));
+            bodies.sort(java.util.Comparator.comparingInt((TextCandidate body)->body.bounds.top)
+                .thenComparingInt(body->body.bounds.left).thenComparingInt(body->body.order));
+            lastExpressionBodies=Collections.unmodifiableList(bodies);
+        }
         List<TextCandidate> cardTranslationBodies=new ArrayList<>();
         if(retainKnowledge){
             // A partial/recycled Compose card is not an independent post.

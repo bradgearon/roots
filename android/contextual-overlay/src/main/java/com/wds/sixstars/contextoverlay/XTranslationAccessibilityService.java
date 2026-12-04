@@ -105,7 +105,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         return power!=null&&power.isInteractive()&&keyguard!=null&&!keyguard.isKeyguardLocked();
     }
     private boolean sceneRecoveryEnabled(){
-        return !destroyed&&preferences!=null&&preferences.enabled()&&preferences.autoPreview();
+        return !destroyed&&preferences!=null&&preferences.enabled()&&(preferences.autoPreview()||preferences.tweetOriginalsEnabled());
     }
     private boolean recoveryEnabled(){return captureEnabled()||sceneRecoveryEnabled();}
     private long recoveryInterval(){return sceneRecoveryEnabled()?SCENE_RECOVERY_MS:CAPTURE_RECOVERY_MS;}
@@ -156,6 +156,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             }else if(root==null||root.getPackageName()==null){
                 if(treeRuntime!=null)treeRuntime.noteCaptureReaderState("Foreground root unavailable; waiting for X");
                 if(sceneRecoveryEnabled()&&renderer!=null){coordinator.noteUncertainScroll();renderer.uncertainScroll();}
+                if(tweetOriginals!=null)tweetOriginals.clear();
                 again=++unknownRootChecks<=MAX_UNKNOWN_ROOT_RETRIES;
             }else{
                 hideOutsideX();
@@ -175,6 +176,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         try{refreshWindow();}
         catch(RuntimeException error){
             noteCaptureFailure("Window scan",error);
+            if(tweetOriginals!=null)tweetOriginals.clear();
             if(sceneRecoveryEnabled()&&renderer!=null){coordinator.noteUncertainScroll();renderer.uncertainScroll();}
             armCaptureRecovery();
         }
@@ -424,21 +426,31 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         }
         boolean scrolling = scrollSinceLastScan;
         scrollSinceLastScan = false;
-        // Never treat a single empty accessibility snapshot as app exit.
-        // A reply composer may briefly make X's virtual text tree empty.
-        coordinator.setViewportHeight(getResources().getDisplayMetrics().heightPixels);
-        coordinator.refresh(candidates,
-                readerStatus.startsWith("X active;") ? reader.lastDiscovered() : Collections.emptyList(),
-                readerStatus.startsWith("X active;") ? (geometryCacheDirty ? null : reader.lastEmotionCandidates()) : Collections.emptyList(),
-                scrolling);
-        // Mode/target changes can clear the surface inside refresh. Attach
-        // AFTER publishing that scene, before the next vsync paints it.
-        publishAutoWindowTarget();
         if(tweetOriginals!=null){
             AccessibilityWindowInfo current=foregroundApplicationWindow();
-            if(readerStatus.startsWith("X active;")&&current!=null&&isXRoot(current.getRoot()))
-                tweetOriginals.reconcile(candidates,current.getId(),scrolling);
-            else tweetOriginals.clear();
+            if(readerStatus.startsWith("X active;")&&current!=null&&current.getId()==reader.lastOverlayWindow()&&isXRoot(current.getRoot())){
+                Rect viewport=new Rect();current.getBoundsInScreen(viewport);
+                tweetOriginals.reconcile(reader.lastExpressionBodies(),current.getId(),viewport,scrolling);
+                OverlayDiagnostics.recordExpression(this,preferences.tweetOriginalsEnabled(),
+                    reader.lastExpressionBodies().size(),tweetOriginals.visibleMarkerCount(),tweetOriginals.lastWindowError());
+            }else tweetOriginals.clear();
+        }
+        // Expression presentation is independent of translation rendering.
+        // A broken translation surface must not suppress data operations.
+        try{
+            // Never treat a single empty accessibility snapshot as app exit.
+            // A reply composer may briefly make X's virtual text tree empty.
+            coordinator.setViewportHeight(getResources().getDisplayMetrics().heightPixels);
+            coordinator.refresh(candidates,
+                    readerStatus.startsWith("X active;") ? reader.lastDiscovered() : Collections.emptyList(),
+                    readerStatus.startsWith("X active;") ? (geometryCacheDirty ? null : reader.lastEmotionCandidates()) : Collections.emptyList(),
+                    scrolling);
+            // Mode/target changes can clear the surface inside refresh. Attach
+            // AFTER publishing that scene, before the next vsync paints it.
+            publishAutoWindowTarget();
+        }catch(RuntimeException error){
+            noteCaptureFailure("Translation presentation",error);
+            try{renderer.uncertainScroll();}catch(RuntimeException ignored){}
         }
         if(readerStatus.startsWith("X active;")){
             lastSceneScanUptime=SystemClock.uptimeMillis();
@@ -543,6 +555,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         // All coordinates and overlay windows use screen pixels, not dp.
         reader.setEmotionPreview(preferences.remoteEmotionEnabled()&&preferences.autoPreview());
+        reader.setExpressionPreview(preferences.tweetOriginalsEnabled());
         List<TextCandidate> found = reader.find(root, metrics.widthPixels, metrics.heightPixels, metrics.scaledDensity,retain,inspection);
         if(inspection!=null)XAccessibilityInspector.finish(inspection,preferences.enabled()&&screenAllowsCapture()&&isXRoot(findXApplicationWindow())&&(!inspection.automatic||captureEnabled()&&treeRuntime.captureEpoch()==epoch),reader.lastKnowledgeBounded());
         if(retain){

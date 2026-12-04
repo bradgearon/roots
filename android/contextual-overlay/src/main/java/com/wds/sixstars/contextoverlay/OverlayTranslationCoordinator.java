@@ -129,8 +129,7 @@ public final class OverlayTranslationCoordinator {
     String expressionSource(TextCandidate candidate){
         String prepared=cache.read(candidate.text,"en");
         if(prepared!=null&&!prepared.isBlank())return prepared;
-        String hint=TranslationLanguages.detectedCode(candidate.languageHint);
-        return hint.isEmpty()||hint.equals("en")?candidate.text:null;
+        return XTweetOriginals.needsEnglish(candidate.text,candidate.languageHint)?null:candidate.text;
     }
 
     public void refresh(List<TextCandidate> current) {

@@ -43,10 +43,13 @@ final class XTweetExpressionOverlay {
     private int windowId=-1;
     private LinearLayout panel,body;
     private TextView subtitle;
-    private String selected;
+    private String selected,selectedEnglish;
+    private String lastWindowError="";
+    int visibleMarkerCount(){return markers.size();}
+    String lastWindowError(){return lastWindowError;}
     private long revision;
     private Future<?> task;
-    private boolean destroyed;
+    private boolean destroyed,translating;
 
     XTweetExpressionOverlay(AccessibilityService service,OverlayPreferences preferences,
                             BooleanSupplier allowed,Function<TextCandidate,String> english){
@@ -56,64 +59,75 @@ final class XTweetExpressionOverlay {
     private boolean active(){return !destroyed&&preferences.enabled()&&preferences.tweetOriginalsEnabled()&&allowed.getAsBoolean();}
     private int dp(int n){return Math.max(1,Math.round(n*service.getResources().getDisplayMetrics().density));}
     private AutoInlineThemeService.Palette palette(){return AutoInlineThemeService.resolve(service,preferences.inlineTheme());}
-    private static String key(TextCandidate c){return c.fingerprint+":"+c.order;}
-    private static boolean body(TextCandidate c){
-        return !c.authorName&&!c.pollOption&&!c.text.isBlank()&&
-            (c.knownPostTextId||(c.hasPostContainer&&!c.fromDescription&&c.bodyScore>=110));
+    private static XTweetExpressionPlacement.Box box(Rect r){
+        return r==null||r.isEmpty()?null:new XTweetExpressionPlacement.Box(r.left,r.top,r.right,r.bottom);
     }
-    private boolean exposed(Rect bounds){
-        var d=service.getResources().getDisplayMetrics();
-        return bounds.left>=0&&bounds.right<=d.widthPixels&&bounds.bottom>dp(24)&&
-            bounds.top<d.heightPixels-dp(24)&&bounds.width()>dp(20)&&bounds.height()>0;
+    private Rect markerBounds(TextCandidate c,Rect viewport,List<XTweetExpressionPlacement.Box> occupied){
+        Rect avatar=new Rect(c.avatarBounds);
+        if(!avatar.isEmpty())avatar.bottom+=dp(36);
+        var placed=XTweetExpressionPlacement.choose(box(c.bounds),box(c.postBounds),box(avatar),box(viewport),dp(32),dp(2),occupied);
+        return placed==null?null:new Rect(placed.left(),placed.top(),placed.right(),placed.bottom());
     }
-    private Rect markerBounds(TextCandidate c){
-        var d=service.getResources().getDisplayMetrics();
-        int width=dp(30),height=dp(30);
-        int y=Math.min(c.bounds.bottom-height,d.heightPixels-height-dp(24));
-        if(y<Math.max(c.bounds.top,dp(24)))return null;
-        // First try a genuine margin on the right; otherwise the left body
-        // gutter. Avoid the avatar and reserve the name-details control area.
-        int right=c.bounds.right+dp(2);
-        if(right+width<=d.widthPixels-dp(2))return new Rect(right,y,right+width,y+height);
-        int left=c.bounds.left-width-dp(3);
-        if(left<dp(2))return null;
-        Rect box=new Rect(left,y,left+width,y+height);
-        if(!c.avatarBounds.isEmpty()){
-            Rect reserved=new Rect(c.avatarBounds);
-            reserved.bottom+=dp(38);
-            if(Rect.intersects(box,reserved))return null;
-        }else if(c.hasPostContainer&&y<c.postBounds.top+dp(85))return null;
-        return box;
-    }
-    void reconcile(List<TextCandidate> candidates,int id,boolean moving){
-        if(!active()||id<0||moving){clear();return;}
+    void reconcile(List<TextCandidate> candidates,int id,Rect viewport,boolean moving){
+        if(!active()||id<0){clear();return;}
+        // This is a fresh, verified geometry snapshot, including during
+        // scroll. Scroll events invalidate old positions before this scan.
         if(windowId!=id){clear();windowId=id;}
+        Rect screen=new Rect(viewport);
+        var display=service.getResources().getDisplayMetrics();
+        if(!screen.intersect(0,0,display.widthPixels,display.heightPixels)){clear();return;}
+        int statusId=service.getResources().getIdentifier("status_bar_height","dimen","android");
+        if(statusId!=0)screen.top=Math.max(screen.top,service.getResources().getDimensionPixelSize(statusId));
+        if(screen.isEmpty()){clear();return;}
         Map<String,TextCandidate> next=new LinkedHashMap<>();
-        for(TextCandidate c:candidates)if(body(c)&&exposed(c.bounds))next.put(key(c),c);
-        visible=next;
+        Map<String,Integer> occurrences=new LinkedHashMap<>();
+        // A repeated post may appear in two cards. Identity survives
+        // unrelated accessibility node-order changes between scans.
+        for(TextCandidate c:candidates){
+            if(c.authorName||c.pollOption||c.text.isBlank()||!Rect.intersects(c.bounds,screen))continue;
+            int occurrence=occurrences.merge(c.fingerprint,1,Integer::sum);
+            next.put(c.fingerprint+":"+occurrence,c);
+        }
+        visible=next;lastWindowError="";
         if(selected!=null&&!visible.containsKey(selected))dismiss();
         for(String k:new ArrayList<>(markers.keySet()))if(!next.containsKey(k))removeMarker(k);
+        List<XTweetExpressionPlacement.Box> occupied=new ArrayList<>();
         for(var entry:next.entrySet()){
             String k=entry.getKey();TextCandidate c=entry.getValue();
-            Rect box=markerBounds(c);
-            if(box==null){removeMarker(k);continue;}
+            Rect location=markerBounds(c,screen,occupied);
+            if(location==null){removeMarker(k);continue;}
+            occupied.add(box(location));
             Marker marker=markers.get(k);
             if(marker==null){
-                TextView view=label("✦",17,true);
-                view.setGravity(Gravity.CENTER);view.setBackgroundColor(palette().background);
-                view.setContentDescription("Hold for five original expressions inspired by this post");
+                TextView view=label("✦",20,true);
+                view.setGravity(Gravity.CENTER);view.setIncludeFontPadding(false);
+                styleMarker(view);
+                view.setContentDescription("Expression: grow five original works from this post");
                 view.setOnLongClickListener(v->{request(k,0);return true;});
                 view.setOnClickListener(v->request(k,0));
-                WindowManager.LayoutParams params=params(box.width(),box.height(),Gravity.TOP|Gravity.LEFT);
-                params.x=box.left;params.y=box.top;
-                try{windows.addView(view,params);markers.put(k,new Marker(view,params,box));}
-                catch(RuntimeException ignored){}
-            }else if(!marker.bounds.equals(box)){
-                marker.params.x=box.left;marker.params.y=box.top;
-                try{windows.updateViewLayout(marker.view,marker.params);marker.bounds=new Rect(box);}
-                catch(RuntimeException ignored){removeMarker(k);}
+                WindowManager.LayoutParams params=params(location.width(),location.height(),Gravity.TOP|Gravity.LEFT);
+                params.x=location.left;params.y=location.top;params.setTitle("Roots post expression");
+                try{windows.addView(view,params);markers.put(k,new Marker(view,params,location));}
+                catch(RuntimeException error){lastWindowError=error.getClass().getSimpleName();remove(view);}
+            }else{
+                styleMarker(marker.view);
+                if(!marker.bounds.equals(location)){
+                    marker.params.x=location.left;marker.params.y=location.top;
+                    marker.params.width=location.width();marker.params.height=location.height();
+                    try{windows.updateViewLayout(marker.view,marker.params);marker.bounds=new Rect(location);}
+                    catch(RuntimeException error){lastWindowError=error.getClass().getSimpleName();removeMarker(k);}
+                }
             }
         }
+    }
+    private void styleMarker(TextView view){
+        var p=palette();
+        if(Integer.valueOf(p.background).equals(view.getTag()))return;
+        view.setTag(p.background);
+        int color=p.background==0xFFFFFFFF?0xFF006C63:0xFF63E6D3;
+        android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+        bg.setColor(p.background);bg.setCornerRadius(dp(7));bg.setStroke(dp(1),color);
+        view.setTextColor(color);view.setBackground(bg);
     }
     /** X emits this event only for some native/Compose text implementations.
      * Require a current structural body, exact text, overlapping geometry,
@@ -141,6 +155,8 @@ final class XTweetExpressionOverlay {
         if(!active())return;
         TextCandidate c=visible.get(key);
         if(c==null)return;
+        if(key.equals(selected)&&translating)return;
+        if(!key.equals(selected)){selectedEnglish=null;translating=false;}
         cancelTask();
         selected=key;
         long generation=++revision;
@@ -149,13 +165,34 @@ final class XTweetExpressionOverlay {
         subtitle.setText("Growing new writing from this post…");
         body.removeAllViews();
         body.addView(label("Discovering a subject and action in the English text.",14,false));
-        String source=english.apply(c);
+        String source=selectedEnglish==null?english.apply(c):selectedEnglish;
         if(source==null||source.isBlank()){
-            subtitle.setText("English text needed");
-            body.removeAllViews();
-            body.addView(label("Translate this post to English first. Original expressions use the local English dictionary; this action does not send the post to another device.",14,false));
+            // Explicitly selected post only: use the installed local
+            // translator when an English representation is not cached.
+            // Do not silently dispatch any text to a desktop.
+            subtitle.setText("Preparing English roots on this device…");
+            translating=true;
+            new LocalPLaMoTranslationProvider(service.getApplicationContext()).translate(
+                XTweetOriginals.translationExcerpt(c.text),c.languageHint,"en",(translated,error)->main.post(()->{
+                    if(!current(key,generation))return;
+                    translating=false;
+                    if(error!=null||translated==null||translated.isBlank()){
+                        subtitle.setText("English representation unavailable");
+                        body.removeAllViews();
+                        body.addView(label(error==null?"Local translation returned no text.":error,14,false));
+                        body.addView(action("Retry",()->request(key,variation)));
+                        return;
+                    }
+                    selectedEnglish=translated;
+                    generate(key,generation,variation,translated);
+                }));
             return;
         }
+        selectedEnglish=source;
+        generate(key,generation,variation,source);
+    }
+    private void generate(String key,long generation,int variation,String source){
+        subtitle.setText("Growing new writing from this post…");
         try{
             task=worker.submit(()->{
                 try{
@@ -250,11 +287,11 @@ final class XTweetExpressionOverlay {
         Marker m=markers.remove(key);if(m!=null)remove(m.view);
     }
     private void dismiss(){
-        ++revision;cancelTask();remove(panel);panel=null;body=null;subtitle=null;selected=null;
+        ++revision;cancelTask();remove(panel);panel=null;body=null;subtitle=null;selected=null;selectedEnglish=null;translating=false;
     }
     void clear(){
         dismiss();for(Marker m:markers.values())remove(m.view);
-        markers.clear();visible=Map.of();windowId=-1;
+        markers.clear();visible=Map.of();windowId=-1;lastWindowError="";
     }
     void destroy(){destroyed=true;clear();worker.shutdownNow();}
     private static final class Marker {

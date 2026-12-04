@@ -30,7 +30,19 @@ public final class OverlayDiagnostics {
     private static final String KEY_AUTHOR_MATCHES = "last_author_matches";
     private static final String KEY_CLIPPED_NAMES = "last_clipped_names";
 
+    private static final String KEY_EXPRESSION_ENABLED="expression_enabled";
+    private static final String KEY_EXPRESSION_BODIES="expression_bodies";
+    private static final String KEY_EXPRESSION_MARKERS="expression_markers";
+    private static final String KEY_EXPRESSION_ERROR="expression_window_error";
     private OverlayDiagnostics() { }
+
+    static void recordExpression(Context context,boolean enabled,int bodies,int markers,String error){
+        context.getApplicationContext().getSharedPreferences(FILE,Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_EXPRESSION_ENABLED,enabled)
+            .putInt(KEY_EXPRESSION_BODIES,Math.max(0,bodies))
+            .putInt(KEY_EXPRESSION_MARKERS,Math.max(0,markers))
+            .putString(KEY_EXPRESSION_ERROR,error==null?"":error).apply();
+    }
 
     public static void record(Context context, String phase, int nodes, int text, int candidates,
                               int badges, String error) {
@@ -96,6 +108,12 @@ public final class OverlayDiagnostics {
             message += "\n"+context.getString(R.string.roots_ui_accessibility_name_counts, p.getInt(KEY_AVATAR_NODES,0), p.getInt(KEY_AUTHOR_SAMPLES,0), p.getInt(KEY_AUTHOR_MATCHES,0), p.getInt(KEY_CLIPPED_NAMES,0));
         } else {
             message += "\n"+context.getString(R.string.roots_ui_accessibility_manual_scan);
+        }
+        if(p.contains(KEY_EXPRESSION_ENABLED)){
+            message+="\nExpression: "+(p.getBoolean(KEY_EXPRESSION_ENABLED,false)?
+                p.getInt(KEY_EXPRESSION_MARKERS,0)+" actions / "+p.getInt(KEY_EXPRESSION_BODIES,0)+" post bodies":"off");
+            String expressionError=p.getString(KEY_EXPRESSION_ERROR,"");
+            if(expressionError!=null&&!expressionError.isEmpty())message+=" · "+expressionError;
         }
         String error = p.getString(KEY_ERROR, "");
         return error == null || error.isEmpty() ? message : message + "\n"+context.getString(R.string.roots_ui_accessibility_overlay_error, error);
