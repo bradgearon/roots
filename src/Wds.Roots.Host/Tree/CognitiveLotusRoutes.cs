@@ -8,6 +8,13 @@ internal static class CognitiveLotusRoutes
     sealed record BoundPolicy(bool Enabled);
     internal static void Map(RouteGroupBuilder group,Func<DesktopMeshService> mesh)
     {
+        var axons=group.MapGroup("/lotus/axon");
+        axons.AddEndpointFilter(async (invocation,next)=>{
+            if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||
+                invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
+            return await next(invocation);
+        });
+        axons.MapPost("/chat",async (HttpContext ctx)=>await mesh().ResolveChatAxonAsync(ctx));
         var routes=group.MapGroup("/lotus/cognitive");
         routes.AddEndpointFilter(async (invocation,next)=>{
             if(invocation.HttpContext.Request.Headers.ContainsKey("Origin")||

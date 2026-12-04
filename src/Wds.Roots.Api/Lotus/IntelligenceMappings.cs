@@ -8,7 +8,7 @@ namespace Wds.Roots.Api.Lotus;
 public static class IntelligenceNeeds
 {
     public const string Cognitive="intelligence.cognitive",NativeState="intelligence.native-state",
-        ContextRank="intelligence.context-rank",Translation="language.translate",Speech="speech.synthesize",
+        ContextRank="intelligence.context-rank",Chat="intelligence.chat",Translation="language.translate",Speech="speech.synthesize",
         Transcription="speech.transcribe",Vision="intelligence.vision";
 }
 public sealed record IntelligenceModelMapping(string Backend,string? EnginePath=null,string? ModelPath=null,
@@ -36,7 +36,8 @@ public sealed record IntelligenceMappings(int Version,Dictionary<string,Intellig
     },new(StringComparer.Ordinal){
         [IntelligenceNeeds.Cognitive]="native",
         [IntelligenceNeeds.NativeState]="native",
-        [IntelligenceNeeds.ContextRank]="native"
+        [IntelligenceNeeds.ContextRank]="native",
+        [IntelligenceNeeds.Chat]="six-stars"
     });
     public void Validate()
     {
