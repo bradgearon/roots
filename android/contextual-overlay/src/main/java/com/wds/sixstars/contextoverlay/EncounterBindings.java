@@ -105,6 +105,7 @@ final class EncounterBindings {
         return new Snapshot(list,history);
     }
     synchronized int availableCount(){load();int count=0;for(Peer p:peers.values())if(!p.blocked())count++;return count;}
+    synchronized boolean bound(String peer){load();Peer p=peers.get(peer);return p!=null&&!p.blocked();}
     synchronized boolean blocked(String peer){load();Peer p=peers.get(peer);return p!=null&&p.blocked();}
     synchronized Binding bind(String peer)throws Exception{
         load();if(!digest(peer))throw new IOException("Invalid peer");
@@ -116,7 +117,7 @@ final class EncounterBindings {
         if(p.blocked())throw new IOException("Peer blocked");
         Binding old=p.binding(),b=new Binding(peer,old.root(),old.after(),Math.min(Long.MAX_VALUE-1,old.encounters())+1);
         persist(new Peer(b,p.label(),false,p.firstSeen()==0?now:p.firstSeen(),now,p.sent(),p.received(),"Exchanging"));
-        changed();return b;
+        AxonPresence.observe(peer);changed();return b;
     }
     synchronized void save(Binding b)throws Exception{
         load();Peer p=peers.get(b.peer());
@@ -135,6 +136,7 @@ final class EncounterBindings {
     }
     synchronized void outcome(String peer,String result,int sent,int received)throws Exception{
         load();Peer p=peers.get(peer);
+        if(p!=null&&!p.blocked())AxonPresence.observe(peer);
         if(p!=null)persist(new Peer(p.binding(),p.label(),p.blocked(),p.firstSeen(),System.currentTimeMillis(),
             p.sent()+sent,p.received()+received,p.blocked()?"Blocked":result));
         try{event(peer,result,sent,received);}finally{changed();}
