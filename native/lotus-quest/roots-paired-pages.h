@@ -65,6 +65,21 @@ inline void export_layer(llama_io_write_i &io,const std::string &slot,uint32_t l
     ggml_tensor *k,ggml_tensor *v,uint32_t kw,uint32_t vw,const Ranges &ranges){
     check_tensors(k,v,kw,vw);
     auto cells=cell_list(ranges);
+    // The GPU page pool lives in another DLL. Restore the immutable
+    // imported rows from the verified local files before serialization.
+    // The sparse kernel still uses its original registry and page pool.
+    if(gpu_worker()&&has(layer)){
+        for(const auto &p:deferred.at(layer)){
+            require_layout(p.width==kw&&!p.cells.empty()&&
+                std::all_of(p.cells.begin(),p.cells.end(),[&](uint32_t i){
+                    return i<uint32_t(k->ne[1])&&i<uint32_t(v->ne[1]);}));
+            uint32_t count=uint32_t(p.cells.size());
+            const auto bytes=load_page(p.path,pair_bytes(kw,vw,count));
+            write_rows(k,kw,p.cells,0,count,bytes.data());
+            write_rows(v,vw,p.cells,0,count,bytes.data()+size_t(kw)*count*2);
+        }
+        std::fputs("roots-kv-prefix-export-v1 materialized K/V\n",stderr);
+    }
     fs::create_directories(page_dir(slot));
     // The core holds only descriptors and exact FP16 extrema, never K/V rows.
     uint32_t header[]={paired_magic,layer,kw,vw,uint32_t(cells.size())};
@@ -103,6 +118,8 @@ inline void import_layer(llama_io_read_i &io,const std::string &slot,uint32_t la
             // equal to original logical token positions.
             if(protected_cells.empty())protected_cells.resize(capacity,false);
             for(uint32_t i=0;i<count;++i)protected_cells[cells[begin+i]]=true;
+            deferred[layer].push_back(page{page_path(slot,layer,uint32_t(begin/page_tokens)),
+                std::vector<uint32_t>(cells.begin()+begin,cells.begin()+begin+count),kw});
             summaries.insert(summaries.end(),summary.begin(),summary.end());
             continue;
         }
