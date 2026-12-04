@@ -87,6 +87,26 @@ public final class AutoDetailsPlacementServiceTest {
         assertEquals(48,name.height);
     }
 
+    @Test public void shortEmotionPostUsesCardGutterNotBodyHeight(){
+        var p=AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,210,8,105,56,153,440,920,1f,false);
+        assertNotNull(p);
+        assertEquals(157,p.y);
+        assertEquals(44,p.height);
+        assertTrue(p.x+p.width<65);
+        assertTrue(p.y+p.height<=208);
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,210,8,105,56,153,440,920,1f,true));
+    }
+    @Test public void emotionGutterCanFitCompactRatingButNeverSpillsPastCard(){
+        var p=AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,180,8,105,56,153,440,920,1f,false);
+        assertNotNull(p);assertEquals(21,p.height);
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,175,8,105,56,153,440,920,1f,false));
+        assertNull(AutoDetailsPlacementService.locateEmotionGutter(
+                65,0,100,180,8,105,56,153,440,170,1f,false));
+    }
     @Test public void measuredMovementShiftsTheActionByExactlyTheSamePixels() {
         AutoDetailsPlacementService.Placement original =
                 new AutoDetailsPlacementService.Placement(47, 289, 32, 30);
