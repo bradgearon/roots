@@ -103,14 +103,18 @@ internal sealed partial class DesktopMeshService
     // Save only the actually common token prefix, never the chat template's
     // operation-specific suffix. The durable textual understanding survives
     // even if the configured engine cannot export a compatible slot.
-    static async Task<(PoeticCheckpoint Manifest,int[] Tokens)> SaveUnderstandingAsync(
-        PoeticBackend engine,DevelopmentRunner runner,Guid run,string destination,CancellationToken ct)
+    static async Task<int[]> UnderstandingPrefixAsync(PoeticBackend engine,DevelopmentRunner runner,CancellationToken ct)
     {
         var a=await engine.TemplateAsync([new("user",runner.SharedPrefix+"A")],ct,cognitive:true);
         var b=await engine.TemplateAsync([new("user",runner.SharedPrefix+"Z")],ct,cognitive:true);
         int n=0;while(n<Math.Min(a.Length,b.Length)&&a[n]==b[n])n++;
         if(n<16)throw new InvalidDataException("No useful common understanding prefix.");
-        int[] prefix=a[..n];
+        return a[..n];
+    }
+    static async Task<(PoeticCheckpoint Manifest,int[] Tokens)> SaveUnderstandingAsync(
+        PoeticBackend engine,DevelopmentRunner runner,Guid run,string destination,CancellationToken ct)
+    {
+        int[] prefix=await UnderstandingPrefixAsync(engine,runner,ct);
         var prefill=await engine.CompleteAsync(prefix,0,ct,temperature:0);
         var index=await engine.SaveAsync(run,1,prefix,PoeticCache.EmptyDigest,ct);
         File.Copy(index.FilePath,destination,false);
@@ -356,7 +360,8 @@ internal sealed partial class DesktopMeshService
             poeticActive=lease;
         }
         DevelopmentRunner? runner=null;
-        string? checkpoint=null;
+        string? checkpoint=null,checkpointMetadata=null,deployment=null;
+        bool keepCheckpoint=false,completed=false;
         Task watch=WatchCognitiveAsync(lease);
         try{
             string directory=DevelopmentDirectory(request.Run);
@@ -399,18 +404,50 @@ internal sealed partial class DesktopMeshService
             checkpoint=Path.Combine(directory,"understanding.bin");
             (PoeticCheckpoint Manifest,int[] Tokens)? retained=null;
 
-            // Numerical state is session-local; a resumed run reconstructs
-            // it from durable semantic state rather than restoring a possibly
-            // incompatible engine/model checkpoint after a process restart.
-            if(File.Exists(checkpoint))File.Delete(checkpoint);
+            checkpointMetadata=Path.Combine(directory,"understanding-cache.json");
+            // Retention is optional. The actual local deployment is hashed,
+            // not merely its model name or an operator-declared state profile.
+            if(request.RetainUnderstandingCache){
+                try{
+                    using var fingerprintDeadline=CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
+                    fingerprintDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                    deployment=await DevelopmentNativeCache.FingerprintAsync(spark.Settings,spark.Profile,
+                        options.NativeThinking,fingerprintDeadline.Token);
+                    if(resume&&runner.Understood&&File.Exists(checkpointMetadata)){
+                        retained=await DevelopmentNativeCache.ReadAsync(checkpointMetadata,checkpoint,request.Run,deployment,lease.Token);
+                        if(retained.Value.Manifest.Digest!=prior?.CheckpointDigest)
+                            throw new InvalidDataException("Retained checkpoint does not match the development journal.");
+                        keepCheckpoint=true;
+                        runner.Record("context","RetainedCache","Verified retained exact local numerical state; template correlation required before restore.");
+                    }
+                }catch(Exception e) when(!lease.Token.IsCancellationRequested&&e is IOException or InvalidDataException or
+                    InvalidOperationException or UnauthorizedAccessException or JsonException or OperationCanceledException){
+                    retained=null;keepCheckpoint=false;
+                    runner.Record("context","RetainedCacheUnavailable","Use semantic context: "+e.GetType().Name);
+                }
+            }
+            if(retained==null){
+                if(File.Exists(checkpoint))File.Delete(checkpoint);
+                if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
+            }
             if(!runner.Understood||!runner.PlanSelected)
             await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
                 if(!runner.Understood)
                     await runner.ExecuteAsync(DevelopmentOperations.Understand,DevelopmentGenerator(engine),ct,ReasoningBackend(engine));
-                try{retained=await SaveUnderstandingAsync(engine,runner,request.Run,checkpoint,ct);}
+                try{
+                    if(retained==null){
+                        retained=await SaveUnderstandingAsync(engine,runner,request.Run,checkpoint,ct);
+                        if(deployment!=null){
+                            DevelopmentNativeCache.Commit(checkpointMetadata,deployment,retained.Value.Manifest);
+                            keepCheckpoint=true;
+                        }
+                    }
+                }
                 catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                     System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                    retained=null;keepCheckpoint=false;
                     if(File.Exists(checkpoint))File.Delete(checkpoint);
+                    if(File.Exists(checkpointMetadata))File.Delete(checkpointMetadata);
                     runner.Record("context","CheckpointUnavailable","Rebuild from durable understanding: "+e.GetType().Name);
                 }
                 return true;
@@ -445,8 +482,15 @@ internal sealed partial class DesktopMeshService
                 await WithDevelopmentEngineAsync(lease,spark,async (engine,ct)=>{
                     PoeticIndex? imported=null;
                     if(retained is {} saved){
-                        try{imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);}
-                        catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException){
+                        try{
+                            var expected=await UnderstandingPrefixAsync(engine,runner,ct);
+                            if(!expected.SequenceEqual(saved.Tokens))
+                                throw new InvalidDataException("Current template prefix differs from retained state.");
+                            imported=await ImportUnderstandingAsync(engine,saved.Manifest,saved.Tokens,checkpoint,ct);
+                        }
+                        catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
+                            System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
+                            keepCheckpoint=false;
                             runner.Record("context","RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                         }
                     }
@@ -461,7 +505,7 @@ internal sealed partial class DesktopMeshService
                                 runner.Record(stage,"Restore","Restored the exact shared Spark prefix.");
                             }catch(Exception e) when(e is IOException or InvalidDataException or InvalidOperationException or
                                 System.Net.Http.HttpRequestException or JsonException or KeyNotFoundException){
-                                imported=null;
+                                imported=null;keepCheckpoint=false;
                                 await engine.ClearSlotAsync(ct);
                                 runner.Record(stage,"RestoreUnavailable","Using retained text understanding: "+e.GetType().Name);
                             }
@@ -472,7 +516,7 @@ internal sealed partial class DesktopMeshService
                 },developmentThinking:options.NativeThinking);
                 first=end;
             }
-            runner.Finish("Completed",runner.CompletionDetail);
+            runner.Finish("Completed",runner.CompletionDetail);completed=true;
             return runner.Result();
         }catch(OperationCanceledException) when(runner!=null){
             runner.Finish("Interrupted","Run cancelled or its time/resource budget expired. Staged files retained.");
@@ -482,10 +526,13 @@ internal sealed partial class DesktopMeshService
             return runner.Result();
         }finally{
             try{
-                if(checkpoint!=null&&File.Exists(checkpoint)){
-                    try{File.Delete(checkpoint);}
-                    catch(IOException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
-                    catch(UnauthorizedAccessException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                if(!keepCheckpoint||completed){
+                    foreach(string? path in new[]{checkpointMetadata,checkpoint}){
+                        if(path==null||!File.Exists(path))continue;
+                        try{File.Delete(path);}
+                        catch(IOException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                        catch(UnauthorizedAccessException){Console.Error.WriteLine("Development checkpoint cleanup incomplete.");}
+                    }
                 }
             }finally{await FinishPoeticAsync(lease,watch);}
         }
