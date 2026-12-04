@@ -213,7 +213,9 @@ final class AutoOverlaySceneController {
     void measuredScroll(int deltaX, int deltaY) {
         if (destroyed) return;
         expanded.hide();
-        clearEmotionAnchors();
+        // Let the next vsync reconcile a fresh measured snapshot before
+        // removing rating windows; no WindowManager churn on scroll callbacks.
+        emotionAnchors=List.of();frames.request();
         // Accessibility scroll events are delivered asynchronously. Their
         // displacement may already be included in the last measured bounds,
         // or may belong to a nested scroller. Do not offset the painted scene.
