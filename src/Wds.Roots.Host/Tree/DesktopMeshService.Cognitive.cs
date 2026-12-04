@@ -129,7 +129,6 @@ internal sealed partial class DesktopMeshService
             return new(settings,null);
         }
     }
-    string? CognitiveExecutionBlock(string owner,string? worker=null)=>PlanCognitive(owner,worker).Block;
     CognitiveSummary DescribeCognitive(CognitiveSummary summary)
     {
         if(summary.Status!="Queued")return summary;
@@ -150,10 +149,11 @@ internal sealed partial class DesktopMeshService
         {
             bool canCreate=PrivateAllowed(actor);
             var page=CognitiveStore.Catalog(actor,request.After,DescribeCognitive,_identity.Pin);
+            var plan=PlanCognitive(actor);
             return new(_identity.Pin,canCreate,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
                 canCreate?(poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath)):null,
                 canCreate?_peers.Where(p=>p.Pin!=actor).Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray():[],
-                page.Items,page.Next,CognitiveExecutionBlock(actor));
+                page.Items,page.Next,plan.Block,plan.Detail);
         }
     }
     CognitiveSummary CreateCognitiveFor(CognitiveCreate request,string actor)
@@ -274,9 +274,10 @@ internal sealed partial class DesktopMeshService
                 if(op==CognitiveCatalogOp){
                     var input=request["data"]?.Deserialize<CognitiveCatalog>(WireOptions)??new();
                     var page=CognitiveStore.Catalog(member,input.After,DescribeCognitive,leader);
+                    var plan=PlanCognitive(member);
                     result=new CognitiveCatalogPage(leader,true,ResolveCognitiveProvider().Settings!=null,poeticProvider!=null,
                         poeticProvider?.ModelName??Path.GetFileName(ResolveCognitiveProvider().Settings?.ModelPath),encounter?EncounterPeers(member):_peers.Where(p=>p.Pin!=member)
-                            .Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),page.Items,page.Next,CognitiveExecutionBlock(member));
+                            .Select(p=>new CognitivePeer(p.Pin,p.Host)).ToArray(),page.Items,page.Next,plan.Block,plan.Detail);
                 }else if(op==CognitiveCreateOp){
                     var input=request["data"]?.Deserialize<CognitiveCreate>(WireOptions)??throw new ArgumentException("Missing creation.");
                     if(input.Worker!=null&&(encounter||!PrivateAllowed(input.Worker)))return Error("lotus_worker_unbound");
