@@ -246,11 +246,12 @@ internal sealed class PoeticBackend : IAsyncDisposable
     {
         if(tokens.Length is <1 or >CognitivePromptLimit||tokens.Any(x=>x<0)||predict<0||predict>CognitiveGenerationBudget(tokens.Length))
             throw new ArgumentException("Poetic prompt or generation bounds.");
-        if(appendPrefix<0||appendPrefix>=tokens.Length)throw new ArgumentException("Invalid append prefix.");
+        if(appendPrefix<0||appendPrefix>tokens.Length||appendPrefix==tokens.Length&&predict==0)throw new ArgumentException("Invalid append prefix.");
         bool append=SupportsNativeAppend&&appendPrefix>0;
         object payload=append?
             new {prompt=tokens[appendPrefix..],id_slot=0,n_predict=predict,cache_prompt=true,
                 stream=false,temperature,seed=731,return_tokens=false,
+                response_fields=new[]{"id_slot","truncated","tokens_evaluated","timings","content","tokens_cached"},
                 roots_append=new {prefix_tokens=appendPrefix,prefix_tag=NativeAppendTag(tokens.AsSpan(0,appendPrefix))}}:
             new {prompt=tokens,id_slot=0,n_predict=predict,cache_prompt=true,
                 stream=false,temperature,seed=731,return_tokens=false};
@@ -261,7 +262,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         var t=r.GetProperty("timings");
         var metrics=new PoeticMetrics(t.GetProperty("cache_n").GetInt32(),t.GetProperty("prompt_n").GetInt32(),
             t.GetProperty("predicted_n").GetInt32(),t.GetProperty("prompt_ms").GetDouble(),t.GetProperty("predicted_ms").GetDouble());
-        if(append&&metrics.CachedTokens!=appendPrefix)throw new InvalidDataException("Native append did not reuse the verified prefix.");
+        if(append&&metrics.CachedTokens!=appendPrefix-(appendPrefix==tokens.Length?1:0))throw new InvalidDataException("Native append did not reuse the verified prefix.");
         string text=r.GetProperty("content").GetString()??"";
         if(metrics.CachedTokens<0||metrics.CachedTokens>tokens.Length||metrics.PromptTokens<0||metrics.PromptTokens>tokens.Length||
             metrics.GeneratedTokens<0||metrics.GeneratedTokens>predict+4||
