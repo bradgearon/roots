@@ -8,15 +8,17 @@ namespace Wds.Roots.Api.Lotus;
 // files, tool calls, checkpoints or filesystem permissions.
 public sealed record DevelopmentReasoningOptions(bool MeasureUncertainty=true,
     bool NativeThinking=false,string? AdvisorPeer=null,double EntropyThreshold=1.0,
-    int ThinkTokens=256,int ExtraTokenBudget=4096,int AdvisorCalls=2)
+    int ThinkTokens=-1,int ExtraTokenBudget=-1,int AdvisorCalls=2)
 {
     public void Validate()
     {
         if(!double.IsFinite(EntropyThreshold)||EntropyThreshold is <0.2 or >3.0||
-            ThinkTokens is <64 or >1024||ExtraTokenBudget is <256 or >16384||
+            // Retain legacy serialized configuration for saved runs and
+            // clients. These former allowances are no longer generation caps.
+            ThinkTokens!=-1&&ThinkTokens<64||ExtraTokenBudget!=-1&&ExtraTokenBudget<256||
             AdvisorCalls is <0 or >3||AdvisorPeer!=null&&
                 (!PoeticCache.IsDigest(AdvisorPeer)||AdvisorPeer==PoeticCache.EmptyDigest||AdvisorCalls==0))
-            throw new ArgumentException("Invalid bounded development reasoning options.");
+            throw new ArgumentException("Invalid development reasoning options.");
     }
 }
 

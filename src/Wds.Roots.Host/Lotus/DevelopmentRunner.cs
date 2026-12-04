@@ -79,7 +79,7 @@ internal sealed class DevelopmentRunner
         adaptive=new(request.Reasoning??new(),receipt=>{
             reasoningReceipts.Add(receipt);
             Record(receipt.Operation,"Reasoning",receipt.Route+": "+receipt.Status+
-                " · reserved "+receipt.ReservedTokens+" tokens");
+                (receipt.GeneratedTokens is int used?" · generated "+used+" tokens":""));
         },retained?.Persistence?.ReservedReasoningTokens??0,retained?.Persistence?.AdvisorCalls??0,Save);
         documentation.Persist=Save;
         if(retained==null)Record(DevelopmentOperations.Understand,"Workspace",$"{workspace.Count} files snapshotted; {workspace.Skipped} entries excluded.");
@@ -408,13 +408,11 @@ internal sealed class DevelopmentRunner
             bool stepSettled=false;
             try{
             (string Text,PoeticMetrics Metrics) answer;
-            Diagnostics?.Write(operation,$"Action {step}/{budget.Steps}; generation allowance {budget.AnswerTokens} tokens.");
-            try{answer=await generate(Prompt(operation,memory,observation,step,finishOnly,evidence),budget.AnswerTokens,ct);}
-            catch(InvalidDataException e) when(!finishOnly&&observation.Length>256){
-                Diagnostics?.Error(operation+"/generation",e);
-                observation="Context limit: request fewer lines or a smaller result.";
-                stepSettled=true;continue;
-            }
+            Diagnostics?.Write(operation,$"Action {step}/{budget.Steps}; generating to natural stop (no output token cap).");
+            // A provider's incomplete output or invalid native response is
+            // not a valid action. Never relabel it as a generic context
+            // limit and silently spend another action on discarded data.
+            answer=await generate(Prompt(operation,memory,observation,step,finishOnly,evidence),budget.AnswerTokens,ct);
             ct.ThrowIfCancellationRequested();
             DevelopmentAction action;
             // In an empty workspace the host already knows the only
@@ -438,7 +436,7 @@ internal sealed class DevelopmentRunner
             catch(InvalidDataException e){
                 Diagnostics?.Error(operation+"/action-parse",e);
                 observation="Invalid output. Return exactly one JSON action with valid field names.";
-                Record(operation,"InvalidAction","Rejected malformed or truncated action.",answer.Metrics);
+                Record(operation,"InvalidAction","Rejected action: "+e.Message,answer.Metrics);
                 await RecoverAsync("Which valid structured tool action should be used next, and why?");
                 stepSettled=true;continue;
             }
@@ -538,7 +536,8 @@ internal sealed class DevelopmentRunner
                 Record(operation,"ToolError","Tool deadline expired.",answer.Metrics);
                 await RecoverAsync("How should the operation proceed after a tool deadline without repeating the same request?");
             }
-            catch(Exception e) when(e is ArgumentException or IOException or HttpRequestException or UnauthorizedAccessException or RegexMatchTimeoutException or JsonException){
+            catch(Exception e) when(e is not DevelopmentGenerationException&&
+                e is (ArgumentException or IOException or HttpRequestException or UnauthorizedAccessException or RegexMatchTimeoutException or JsonException)){
                 Diagnostics?.Error(operation+"/"+action.Action,e);
                 observation=e is ArgumentException or IOException?e.Message:"Tool unavailable: "+e.GetType().Name;
                 Record(operation,"ToolError",action.Action+": "+e.GetType().Name,answer.Metrics);

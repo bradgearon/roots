@@ -107,12 +107,10 @@ internal sealed partial class DesktopMeshService
     }
 
     static DevelopmentRunner.Generate DevelopmentGenerator(PoeticBackend engine)=>async (prompt,limit,ct)=>{
-        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(90));
-        var tokens=await engine.TemplateAsync([new("user",prompt)],deadline.Token,cognitive:true);
-        int allowed=Math.Min(limit,PoeticBackend.CognitiveGenerationBudget(tokens.Length));
-        if(allowed<Math.Min(128,limit))throw new InvalidDataException("Development action context exhausted.");
-        return await engine.CompleteAsync(tokens,allowed,deadline.Token,temperature:0.15);
+        if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)
+            throw new ArgumentException("Development generation requires the natural-stop policy.");
+        var tokens=await engine.TemplateAsync([new("user",prompt)],ct,cognitive:true,development:true);
+        return await engine.CompleteAsync(tokens,DevelopmentGenerationPolicy.UntilNaturalStop,ct,temperature:0.15);
     };
 
     // Save only the actually common token prefix, never the chat template's

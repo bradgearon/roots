@@ -53,30 +53,39 @@ internal static class AdaptiveReasoningChecks
         var adaptive=new DevelopmentAdaptiveReasoning(options,receipts.Add);
         int probes=0,thinks=0,direct=0,retrievals=0;
         DevelopmentRunner.Generate generate=(prompt,limit,ct)=>{
-            direct++;return Task.FromResult(("direct advice",new PoeticMetrics(0,5,Math.Min(12,limit),1,1)));
+            Check(limit==DevelopmentGenerationPolicy.UntilNaturalStop,"direct generation has no output token cap");
+            direct++;return Task.FromResult(("direct advice",new PoeticMetrics(0,5,1200,1,1)));
         };
         var backend=new DevelopmentReasoningBackend(
             (prompt,ct)=>{probes++;return Task.FromResult<DevelopmentUncertainty?>(high);},
             (prompt,think,answer,ct)=>{
-                thinks++;Check(think==128&&answer==128,"native budgets supplied separately");
-                return Task.FromResult(("native advice",100));
+                thinks++;Check(think==-1&&answer==-1,"neither thinking nor final answer is capped");
+                return Task.FromResult(("native advice",1300));
             });
         Task<string> Retrieve(string query,CancellationToken ct){retrievals++;return Task.FromResult("local source evidence");}
         var ct=CancellationToken.None;
-        var evidence=await adaptive.ResolveAsync("architecture","knowledge","Api","local context",128,false,generate,backend,Retrieve,ct);
+        var evidence=await adaptive.ResolveAsync("architecture","knowledge","Api","local context",-1,false,generate,backend,Retrieve,ct);
         Check(evidence=="local source evidence"&&retrievals==1&&probes==0&&thinks==0&&direct==0,
             "knowledge route uses no model budget");
-        var answer=await adaptive.ResolveAsync("architecture","reasoning","Design?","local context",128,false,generate,backend,Retrieve,ct);
-        Check(answer=="native advice"&&probes==1&&thinks==1&&direct==0&&adaptive.Remaining==767,
-            "one-token probe and conservative native reservation");
-        Check(receipts.Any(x=>x.Route=="native-low"&&x.GeneratedTokens==100&&x.ReservedTokens==256),"measured reasoning receipt");
-        var failed=backend with{Think=(prompt,think,final,token)=>throw new InvalidDataException("No final answer")};
-        answer=await adaptive.ResolveAsync("architecture","reasoning","Design?","local context",128,false,generate,failed,Retrieve,ct);
-        Check(answer=="direct advice"&&direct==1&&adaptive.Remaining==382&&receipts.Any(x=>x.Status=="UnavailableOrIncomplete"),
-            "native failure has one bounded fallback");
+        var answer=await adaptive.ResolveAsync("architecture","reasoning","Design?","local context",-1,false,generate,backend,Retrieve,ct);
+        Check(answer=="native advice"&&probes==1&&thinks==1&&direct==0&&adaptive.Reserved==1301,
+            "usage measured even beyond former run token budget");
+        Check(receipts.Any(x=>x.Route=="native-low"&&x.GeneratedTokens==1300&&x.ReservedTokens==0),"uncapped measured reasoning receipt");
+        var failed=backend with{Think=(prompt,think,final,token)=>throw new DevelopmentGenerationException("finish_reason=length")};
+        answer=await adaptive.ResolveAsync("architecture","reasoning","Design?","local context",-1,false,generate,failed,Retrieve,ct);
+        Check(answer=="direct advice"&&direct==1&&adaptive.Reserved==2502&&receipts.Any(x=>x.Status.Contains("finish_reason=length")),
+            "native incomplete generation has an explicit diagnostic and uncapped fallback");
         var quiet=new DevelopmentAdaptiveReasoning(new DevelopmentReasoningOptions(MeasureUncertainty:false,ExtraTokenBudget:256),receipts.Add);
-        for(int i=0;i<3;i++)await quiet.ResolveAsync("implementation","reasoning","Question","local",128,false,generate,null,Retrieve,ct);
-        Check(quiet.Remaining==0&&receipts.Last().Status=="BudgetExhausted","run budget cannot be extended by retries");
+        for(int i=0;i<3;i++)await quiet.ResolveAsync("implementation","reasoning","Question","local",-1,false,generate,null,Retrieve,ct);
+        Check(quiet.Reserved==3600&&receipts.Last().Status=="Returned","legacy token allowance cannot stop a generation");
+        var retained=new DevelopmentAdaptiveReasoning(new DevelopmentReasoningOptions(ExtraTokenBudget:256),receipts.Add,reserved:3600);
+        Check(retained.Reserved==3600,"resume can retain measured usage beyond legacy allowance");
+        try{
+            await quiet.ResolveAsync("implementation","reasoning","Question","local",-1,false,
+                (prompt,limit,token)=>throw new DevelopmentGenerationException("stop_type=limit"),
+                null,Retrieve,ct);
+            throw new Exception("Incomplete focused response was accepted.");
+        }catch(DevelopmentGenerationException){Check(receipts.Last().Status.Contains("stop_type=limit"),"incomplete direct focus is explicitly rejected");}
 
         var advisorOptions=options with{AdvisorPeer=new string('a',64),AdvisorCalls=1,MeasureUncertainty=false};
         var advisory=new DevelopmentAdaptiveReasoning(advisorOptions,receipts.Add);
@@ -85,11 +94,11 @@ internal static class AdaptiveReasoningChecks
             sent=question;return Task.FromResult(new DevelopmentAdvisorReply("verify the API","root://advisory/fixture"));
         });
         answer=await advisory.ResolveAsync("architecture","assistance","What is the public File.Move contract?",
-            "PRIVATE LOCAL CODE",128,false,generate,peerBackend,Retrieve,ct);
+            "PRIVATE LOCAL CODE",-1,false,generate,peerBackend,Retrieve,ct);
         Check(sent=="What is the public File.Move contract?"&&!sent.Contains("PRIVATE")&&answer.Contains("verify the API"),
             "advisory adapter receives only explicit question");
         sent=null;
-        await advisory.ResolveAsync("architecture","assistance","Second question","PRIVATE",128,false,generate,peerBackend,Retrieve,ct);
+        await advisory.ResolveAsync("architecture","assistance","Second question","PRIVATE",-1,false,generate,peerBackend,Retrieve,ct);
         Check(sent==null,"advisor call cap");
     }
 }

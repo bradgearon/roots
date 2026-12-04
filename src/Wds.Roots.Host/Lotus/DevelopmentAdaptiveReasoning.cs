@@ -11,7 +11,8 @@ internal sealed record DevelopmentReasoningBackend(
     Func<string,int,int,CancellationToken,Task<(string Text,int GeneratedTokens)>>? Think=null,
     Func<string,CancellationToken,Task<DevelopmentAdvisorReply>>? Advisor=null);
 
-// One controller per run; reservations span all Spark sessions and stages.
+// One controller per run; record actual token usage across Spark sessions.
+// Historical reservation counters are retained for journal compatibility.
 // Host cancellation and the enclosing Lotus lease remain authoritative.
 internal sealed class DevelopmentAdaptiveReasoning
 {
@@ -23,19 +24,27 @@ internal sealed class DevelopmentAdaptiveReasoning
         int reserved=0,int advisorCalls=0,Action? persist=null)
     {
         options.Validate();
-        if(reserved<0||reserved>options.ExtraTokenBudget||advisorCalls<0||advisorCalls>options.AdvisorCalls)
-            throw new InvalidDataException("Retained reasoning budget.");
+        if(reserved<0||advisorCalls<0||advisorCalls>options.AdvisorCalls)
+            throw new InvalidDataException("Retained reasoning accounting.");
         this.options=options;this.record=record;this.reserved=reserved;this.advisorCalls=advisorCalls;this.persist=persist;
     }
     internal int Reserved=>reserved;
     internal int AdvisorCalls=>advisorCalls;
-    internal int Remaining=>options.ExtraTokenBudget-reserved;
-    bool Reserve(int count)
+    void Charge(int count)
     {
-        if(count<1||count>Remaining)return false;
-        reserved+=count;persist?.Invoke();return true;
+        if(count<0)throw new InvalidDataException("Invalid measured reasoning token usage.");
+        reserved=(int)Math.Min(int.MaxValue,(long)reserved+count);persist?.Invoke();
     }
-    static string Clip(string value,int max)=>value.Length<=max?value:value[..max];
+    // Tool observations remain bounded for the context and persistent
+    // journal, but explicitly mark an excerpt instead of silently clipping.
+    static string Clip(string value,int max)
+    {
+        if(value.Length<=max)return value;
+        const string suffix="\n[Advice excerpt; additional text omitted from observation.]";
+        int n=max-suffix.Length;
+        if(n>0&&char.IsHighSurrogate(value[n-1]))n--;
+        return value[..n]+suffix;
+    }
     void Receipt(string operation,string reason,string route,DevelopmentUncertainty? uncertainty,int allocation,
         int? generated,Stopwatch timer,string status,string? address=null)=>
         record(new(operation,reason,route,uncertainty,allocation,generated,timer.ElapsedMilliseconds,status,DateTimeOffset.UtcNow,address));
@@ -59,7 +68,10 @@ internal sealed class DevelopmentAdaptiveReasoning
         }
 
         DevelopmentUncertainty? uncertainty=null;
-        if(options.MeasureUncertainty&&backend?.Probe!=null&&Reserve(1)){
+        if(options.MeasureUncertainty&&backend?.Probe!=null){
+            // This is a deliberate one-token probability measurement, not a
+            // response generation. Charge the attempt without limiting it.
+            Charge(1);
             var watch=Stopwatch.StartNew();
             try{
                 using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -90,47 +102,41 @@ internal sealed class DevelopmentAdaptiveReasoning
                 route=DevelopmentReasoningPolicy.Choose(kind,uncertainty,options,backend?.Think!=null,false,recovery);
             }
         }
-        int answer=Math.Clamp(answerLimit,64,768);
+        if(answerLimit!=DevelopmentGenerationPolicy.UntilNaturalStop)
+            throw new ArgumentException("Focused inference requires natural-stop generation.");
         if(route==DevelopmentReasoningRoute.NativeThinking){
-            // Keep an answer allowance even when the provider's own thinking
-            // budget is ignored. Charge the entire requested cap on failure.
-            int thinking=Math.Min(options.ThinkTokens,Remaining-answer);
-            if(thinking>=64&&Reserve(thinking+answer)){
-                var watch=Stopwatch.StartNew();
-                try{
-                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(45));
-                    var result=await backend!.Think!(localPrompt,thinking,answer,deadline.Token);
-                    ct.ThrowIfCancellationRequested();
-                    if(result.GeneratedTokens<1||result.GeneratedTokens>thinking+answer||string.IsNullOrWhiteSpace(result.Text))
-                        throw new InvalidDataException("Native reasoning cap or final content.");
-                    Receipt(operation,kind,"native-low",uncertainty,thinking+answer,result.GeneratedTokens,watch,"Returned");
-                    return Clip(result.Text,2000);
-                }catch(Exception e) when(Recoverable(e,ct)){
-                    Receipt(operation,kind,"native-low",uncertainty,thinking+answer,null,watch,"UnavailableOrIncomplete");
-                }
+            var watch=Stopwatch.StartNew();
+            try{
+                var result=await backend!.Think!(localPrompt,DevelopmentGenerationPolicy.UntilNaturalStop,
+                    DevelopmentGenerationPolicy.UntilNaturalStop,ct);
+                ct.ThrowIfCancellationRequested();
+                if(result.GeneratedTokens<1||string.IsNullOrWhiteSpace(result.Text))
+                    throw new InvalidDataException("Native reasoning did not produce final content.");
+                Charge(result.GeneratedTokens);
+                Receipt(operation,kind,"native-low",uncertainty,0,result.GeneratedTokens,watch,"Returned");
+                return Clip(result.Text,2000);
+            }catch(Exception e) when(Recoverable(e,ct)){
+                // A failed optional thinking route can fall back to direct
+                // inference, but never disguise an incomplete completion.
+                Receipt(operation,kind,"native-low",uncertainty,0,null,watch,
+                    "UnavailableOrIncomplete: "+(e is DevelopmentGenerationException?e.Message:e.GetType().Name));
             }
-        }
-        // No loop or budget extension on unsuccessful reasoning. Let the
-        // normal operation handle the evidence, or report the exhausted cap.
-        int direct=Math.Min(answer,Remaining);
-        if(direct<64||!Reserve(direct)){
-            Receipt(operation,kind,"direct",uncertainty,0,null,Stopwatch.StartNew(),"BudgetExhausted");
-            return "Additional reasoning budget exhausted. Continue with existing evidence or report the unresolved issue.";
         }
         var timer=Stopwatch.StartNew();
         try{
-            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(30));
-            var result=await generate(localPrompt,direct,deadline.Token);
+            var result=await generate(localPrompt,DevelopmentGenerationPolicy.UntilNaturalStop,ct);
             ct.ThrowIfCancellationRequested();
-            if(result.Metrics.GeneratedTokens<0||result.Metrics.GeneratedTokens>direct+4)
-                throw new InvalidDataException("Direct focused generation cap.");
-            Receipt(operation,kind,"direct",uncertainty,direct,result.Metrics.GeneratedTokens,timer,"Returned");
+            if(result.Metrics.GeneratedTokens<0||string.IsNullOrWhiteSpace(result.Text))
+                throw new InvalidDataException("Missing direct focused generation.");
+            Charge(result.Metrics.GeneratedTokens);
+            Receipt(operation,kind,"direct",uncertainty,0,result.Metrics.GeneratedTokens,timer,"Returned");
             return Clip(result.Text,2000);
+        }catch(DevelopmentGenerationException e){
+            Receipt(operation,kind,"direct",uncertainty,0,null,timer,"Incomplete: "+e.Message);
+            throw;
         }catch(Exception e) when(Recoverable(e,ct)){
-            Receipt(operation,kind,"direct",uncertainty,direct,null,timer,"Unavailable");
-            return "Focused inference unavailable; continue with evidence or report the unresolved issue.";
+            Receipt(operation,kind,"direct",uncertainty,0,null,timer,"Unavailable: "+e.GetType().Name);
+            return "Focused inference unavailable ("+e.GetType().Name+"); continue with evidence or report the unresolved issue.";
         }
     }
 }

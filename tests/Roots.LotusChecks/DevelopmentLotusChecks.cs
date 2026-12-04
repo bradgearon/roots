@@ -82,6 +82,7 @@ internal static class DevelopmentLotusChecks
             await DevelopmentPersistenceChecks.RunAsync();
             await DevelopmentIntegrationChecks.RunAsync();
             await DevelopmentExplorationChecks.RunAsync();
+            DevelopmentGenerationChecks.Run();
         }finally{Directory.Delete(root,true);}
     }
 

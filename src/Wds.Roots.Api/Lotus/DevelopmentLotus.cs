@@ -102,15 +102,15 @@ public static class DevelopmentActionCodec
     }
 }
 
-// Stage budgets are hard upper limits, not predicted token counts. Any
-// provider must also honor its actual context window and cancellation.
+// Bound orchestration (tool iterations and optional focus calls), never
+// truncate a generation to meet a guessed answer-token allowance.
 public sealed record DevelopmentBudget(int Steps,int AnswerTokens,int FocusTokens,int FocusCalls)
 {
     public static DevelopmentBudget For(string operation)=>operation switch{
-        DevelopmentOperations.Understand=>new(18,640,384,2),
-        DevelopmentOperations.Architecture=>new(16,768,512,3),
-        DevelopmentOperations.Experience or DevelopmentOperations.Behavior=>new(12,768,512,2),
-        DevelopmentOperations.Implement=>new(48,1536,512,4),
+        DevelopmentOperations.Understand=>new(18,DevelopmentGenerationPolicy.UntilNaturalStop,DevelopmentGenerationPolicy.UntilNaturalStop,2),
+        DevelopmentOperations.Architecture=>new(16,DevelopmentGenerationPolicy.UntilNaturalStop,DevelopmentGenerationPolicy.UntilNaturalStop,3),
+        DevelopmentOperations.Experience or DevelopmentOperations.Behavior=>new(12,DevelopmentGenerationPolicy.UntilNaturalStop,DevelopmentGenerationPolicy.UntilNaturalStop,2),
+        DevelopmentOperations.Implement=>new(48,DevelopmentGenerationPolicy.UntilNaturalStop,DevelopmentGenerationPolicy.UntilNaturalStop,4),
         _=>throw new ArgumentException("Unknown operation.")
     };
 }
