@@ -79,6 +79,7 @@ internal static class DevelopmentLotusChecks
             Require(File.ReadAllBytes(original).SequenceEqual(originalBytes),"original remains unchanged after complete run");
             await ValidationLoopAsync(root,source);
             await AdaptiveReasoningChecks.RunAsync();
+            await DevelopmentPersistenceChecks.RunAsync();
         }finally{Directory.Delete(root,true);}
     }
 
