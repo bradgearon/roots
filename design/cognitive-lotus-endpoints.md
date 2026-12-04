@@ -23,6 +23,7 @@ For example:
       "modelPath": null,
       "gpuLayers": 99,
       "questPages": 16,
+      "cacheMode": "auto",
       "allowCpuFallback": true,
       "retainPages": false
     },
@@ -40,8 +41,9 @@ Null paths use the installed custom b11960 engine, compatible prior local
 settings or deterministic discovery of a compatible installed GGUF in the
 shared AI runtime. An explicit absolute path takes precedence. Explicitly
 missing or incompatible models are not silently substituted. The pinned
-native paging engine currently supports plain full-attention Llama,
-Qwen2 and Qwen3, not the loaded Gemma4 model. GPU remains preferred,
+engine now selects an architecture-specific cache adapter. Plain full-attention
+Llama, Qwen2 and Qwen3 retain experimental page modes. Gemma 4 is admitted
+through the exact native slot adapter, with sparse page kernels disabled. GPU remains preferred,
 with an opt-in/out CPU fallback setting for eligible leader-only requests.
 
 The node resolves the need, checks owner authorization and Astro resources,
@@ -56,6 +58,33 @@ and accepts only a matching verified profile. Its preparation handshake is
 automatic for an explicitly authorized private worker; both nodes must run
 the current worker protocol. The existing one-use Poetic experiment remains
 separate from ordinary cognitive task mapping.
+
+Cache modes are owner-local: auto selects the architecture's supported
+path, exact uses the opaque native sequence slot, and paged requires an
+experimental sparse-capable model. Gemma 4 auto and exact use the pinned
+llama.cpp engine's own mixed sliding-window/global cache serialization,
+including any shared-layer storage. Quest selection and Roots V/KV sidecars
+are disabled for Gemma. Its local turn explicitly saves, erases and restores
+the numerical slot before inference; a remote worker receives two exact
+revisions over the existing content-addressed Axon transfer. The native
+profile now fingerprints the cache adapter as well as the model, engine,
+and execution policy. Update both nodes before attempting state exchange.
+The existing 4096-token slot and 384 MiB checkpoint bound still apply;
+exact transport is not a claim of sparse hydration or full cross-turn
+cache persistence. Actual Gemma CPU/GPU equivalence and cache hit rate must
+be qualified on the selected model and hardware.
+
+To qualify a real installed Gemma 4 model without two simultaneous model
+loads, run:
+```powershell
+python tests/native/gemma-exact-cache-smoke.py <absolute-engine> <absolute-gemma-gguf> --gpu
+```
+Omit --gpu for CPU. The test crosses a 512-token window, exports two
+revisions, clears/restores the local slot, and restores the revisions in
+a new model process. It checks exact saved/restored byte and token counts,
+deterministic output and near-full prompt reuse. A failure is not a
+qualification success. This test does not substitute for a two-device
+authenticated mesh run.
 
 The optional Six Stars resident adapter can be selected explicitly by mapping
 both intelligence.cognitive and intelligence.context-rank to six-stars on
