@@ -128,7 +128,7 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
                 !data.at("roots_append").is_object() || !prompt.is_array() || prompt.size() > 4096 ||
                 !json_value(data, "cache_prompt", true) || json_value(data, "stream", false) ||
                 json_value(data, "id_slot", -1) != 0 ||
-                !std::all_of(prompt.begin(), prompt.end(), [](const json & t){return t.is_number_integer() && t >= 0 && t <= INT32_MAX;})) {
+                !std::all_of(prompt.begin(), prompt.end(), [](const json & t){return t.is_number_integer() && t.get<int64_t>() >= 0 && t.get<int64_t>() <= INT32_MAX;})) {
                 throw std::runtime_error("Roots append requires the private single-slot text API and integer suffix tokens");
             }
         }
@@ -150,7 +150,7 @@ Edit-Source 'tools/server/server-context.cpp' 'roots-kv-append-v1' {
             if (roots_append) {
                 const auto & append = data.at("roots_append");
                 if (!append.at("prefix_tokens").is_number_integer() ||
-                    append.at("prefix_tokens") <= 0 || append.at("prefix_tokens") >= 4096) {
+                    append.at("prefix_tokens").get<int64_t>() <= 0 || append.at("prefix_tokens").get<int64_t>() >= 4096) {
                     throw std::runtime_error("Invalid Roots append prefix length");
                 }
                 task.roots_append_count = append.at("prefix_tokens").get<int32_t>();
