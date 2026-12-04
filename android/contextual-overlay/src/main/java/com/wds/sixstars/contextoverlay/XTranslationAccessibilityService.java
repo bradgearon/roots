@@ -514,6 +514,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
 
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         // All coordinates and overlay windows use screen pixels, not dp.
+        reader.setEmotionPreview(preferences.remoteEmotionEnabled()&&preferences.autoPreview());
         List<TextCandidate> found = reader.find(root, metrics.widthPixels, metrics.heightPixels, metrics.scaledDensity,retain,inspection);
         if(inspection!=null)XAccessibilityInspector.finish(inspection,preferences.enabled()&&screenAllowsCapture()&&isXRoot(findXApplicationWindow())&&(!inspection.automatic||captureEnabled()&&treeRuntime.captureEpoch()==epoch),reader.lastKnowledgeBounded());
         if(retain){
