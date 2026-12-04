@@ -7,17 +7,18 @@ namespace Wds.Roots.Host;
 internal sealed class AstroComputeRuntime
 {
     readonly Func<AstroResourceObservation> sample;
+    readonly Func<string?,AstroResourceObservation> nativeSample;
     readonly AstroPerformanceIndex performance;
     public LocalTranslationLotus Local {get;}
     public ReadOnlyMemory<byte> Profile {get;}
     public CancellationToken Stopping {get;}
     public AstroRemoteBudget Budget {get;}=new();
     internal AstroComputeRuntime(LocalTranslationLotus local,AstroLocalMonitor monitor,CancellationToken stopping):
-        this(local,VerifiedProfile(monitor.Profile),()=>Observe(monitor),monitor.Index,stopping){}
+        this(local,VerifiedProfile(monitor.Profile),()=>Observe(monitor),monitor.Index,stopping,id=>ObserveNative(monitor,id)){}
     internal AstroComputeRuntime(LocalTranslationLotus local,ReadOnlyMemory<byte> profile,
-        Func<AstroResourceObservation> sample,AstroPerformanceIndex performance,CancellationToken stopping)
+        Func<AstroResourceObservation> sample,AstroPerformanceIndex performance,CancellationToken stopping,Func<string?,AstroResourceObservation>? nativeSample=null)
     {
-        Local=local;Profile=profile.ToArray();this.sample=sample;this.performance=performance;Stopping=stopping;
+        Local=local;Profile=profile.ToArray();this.sample=sample;this.nativeSample=nativeSample??(_=>sample());this.performance=performance;Stopping=stopping;
     }
     static ReadOnlyMemory<byte> VerifiedProfile(AstroProfile p)=>
         p.Managed&&p.ModelSha256 is {Length:64} digest&&digest.All(Uri.IsHexDigit)&&
@@ -28,7 +29,27 @@ internal sealed class AstroComputeRuntime
         var h=monitor.Hardware;bool gpu=monitor.Profile.Backend!="cpu";
         return new(h?.ObservedUnixMs??0,h?.AvailableRamBytes/1048576,h?.CpuUtilizationPercent,gpu,
             h?.Gpus.Length>0?h.Gpus.Min(x=>x.FreeMiB):null,
-            h?.Gpus.Length>0?h.Gpus.Max(x=>(double)x.UtilizationPercent):null,AstroHardwareReadings.Foreground());
+            h?.Gpus.Length>0&&h.Gpus.All(x=>x.UtilizationPercent>=0)?h.Gpus.Max(x=>(double)x.UtilizationPercent):null,AstroHardwareReadings.Foreground());
+    }
+    static AstroResourceObservation ObserveNative(AstroLocalMonitor monitor,string? required)
+    {
+        var s=Observe(monitor);var h=monitor.Hardware;
+        if(h==null)return s with{GpuFreeMiB=null,GpuPercent=null,GpuId=null};
+        // The native backend runs a single device. Use that device's free
+        // memory, not the smallest VRAM and largest utilization across GPUs.
+        // Respect an existing CUDA visibility restriction instead of expanding it.
+        var allowed=h.Gpus.AsEnumerable();
+        string? visible=Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES");
+        if(visible!=null){
+            string first=visible.Split(',')[0].Trim();
+            allowed=allowed.Where(g=>g.Uuid!=null&&first.StartsWith("GPU-",StringComparison.OrdinalIgnoreCase)&&g.Uuid.StartsWith(first,StringComparison.OrdinalIgnoreCase)||
+                first==g.Index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if(required!=null)allowed=allowed.Where(g=>g.Uuid==required);
+        var gpu=allowed.Where(g=>g.Uuid!=null).OrderByDescending(g=>g.FreeMiB).ThenBy(g=>g.Index).FirstOrDefault();
+        // Only one unambiguous GPU can be used without a UUID.
+        if(gpu==null&&required==null&&h.Gpus.Length==1)gpu=allowed.SingleOrDefault();
+        return s with{GpuFreeMiB=gpu?.FreeMiB,GpuPercent=gpu is {UtilizationPercent:>=0}?(double?)gpu.UtilizationPercent:null,GpuId=gpu?.Uuid};
     }
     internal AstroAccessDecision Access(AstroCapability capability,bool bound,long? permit,bool revoked=false,bool reciprocalEligible=false,bool paired=false)=>
         AstroCapabilityAccess.Evaluate(Stopping.IsCancellationRequested?null:Budget.Policy,capability,bound,permit,revoked,reciprocalEligible,paired);
@@ -43,23 +64,33 @@ internal sealed class AstroComputeRuntime
         Budget.TryReserve(sample(),Now()):null;
     internal bool MayContinue()=>!Stopping.IsCancellationRequested&&Budget.MayContinue(sample(),Now());
 
-    // Same physical admission group as translation. Estimate model residency
-    // conservatively; do not present it as a reserved GPU allocation.
-    AstroResourceObservation NativeObservation(bool gpu,long modelBytes)
+    // Estimate weights + context/engine overhead; physical allocation is
+    // ultimately made by llama.cpp, not by this estimate.
+    internal sealed record NativeAdmission(AstroRemoteCapacity Capacity,string? GpuId,long? FreeMiB,long RequiredMiB)
     {
-        long needed=checked((modelBytes+1048575)/1048576+1024);
-        var s=sample() with{GpuRequired=gpu};
-        return gpu?s with{GpuFreeMiB=s.GpuFreeMiB-needed}:s with{RamFreeMiB=s.RamFreeMiB-needed};
+        internal string Detail(bool gpu,string model)=>FormattableString.Invariant(
+            $"{model} · {(gpu?"GPU":"CPU RAM")} · {(FreeMiB.HasValue?$"{FreeMiB.Value:N0} MiB available":"memory reading unavailable")} · estimated {RequiredMiB:N0} MiB needed (including headroom).");
     }
-    internal AstroRemoteCapacity NativeCapacity(bool gpu,long modelBytes,bool paired=false)
+    AstroResourceObservation NativeObservation(bool gpu,long modelBytes,string? gpuId,out AstroResourceObservation raw,out long needed)
     {
-        if(Stopping.IsCancellationRequested||modelBytes<=0)return new(0,0,"unverified_provider",Budget.Policy);
-        return Budget.Snapshot(NativeObservation(gpu,modelBytes),Now(),paired);
+        needed=checked((modelBytes+1048575)/1048576+1024);
+        raw=(gpu?nativeSample(gpuId):sample()) with{GpuRequired=gpu};
+        return gpu?raw with{GpuFreeMiB=raw.GpuFreeMiB-needed}:raw with{RamFreeMiB=raw.RamFreeMiB-needed};
     }
-    internal IDisposable? ReservePoetic(bool gpu,long modelBytes,bool paired=false)=>
-        Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes),Now(),paired);
-    internal bool MayContinuePoetic(bool gpu,bool paired=false)=>!Stopping.IsCancellationRequested&&
-        Budget.MayContinue(sample() with{GpuRequired=gpu},Now(),paired);
+    internal NativeAdmission InspectNative(bool gpu,long modelBytes,bool paired=false,string? gpuId=null)
+    {
+        var observation=NativeObservation(gpu,Math.Max(1,modelBytes),gpuId,out var raw,out long needed);
+        var capacity=Budget.Snapshot(observation,Now(),paired);
+        if(Stopping.IsCancellationRequested||modelBytes<=0)capacity=capacity with{Available=0,Reason="unverified_provider"};
+        long required=needed+(gpu?capacity.Policy.VramFloorMiB:capacity.Policy.RamFloorMiB)+256L*(capacity.Active+1);
+        return new(capacity,raw.GpuId,gpu?raw.GpuFreeMiB:raw.RamFreeMiB,required);
+    }
+    internal AstroRemoteCapacity NativeCapacity(bool gpu,long modelBytes,bool paired=false)=>
+        InspectNative(gpu,modelBytes,paired).Capacity;
+    internal IDisposable? ReservePoetic(bool gpu,long modelBytes,bool paired=false,string? gpuId=null)=>
+        Stopping.IsCancellationRequested||modelBytes<=0?null:Budget.TryReserve(NativeObservation(gpu,modelBytes,gpuId,out _,out _),Now(),paired);
+    internal bool MayContinuePoetic(bool gpu,bool paired=false,string? gpuId=null)=>!Stopping.IsCancellationRequested&&
+        Budget.MayContinue((gpu?nativeSample(gpuId):sample()) with{GpuRequired=gpu},Now(),paired);
     internal AstroComputeOffer Offer(string owner,string recipient)
     {
         var c=Capacity();var p=performance.Snapshot;long now=Now();
