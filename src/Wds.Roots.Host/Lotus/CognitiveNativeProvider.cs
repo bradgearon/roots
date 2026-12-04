@@ -11,19 +11,35 @@ namespace Wds.Roots.Host;
 internal static class CognitiveNativeProvider
 {
     internal sealed record Selection(PoeticProvider? Settings,string? Block);
-    internal static Selection Resolve()
+    internal static Selection Resolve(IntelligenceModelMapping? mapping=null)
     {
         try{
-            if(File.Exists(PoeticProvider.SettingsPath))
-                return new(PoeticProvider.Read(),null);
+            if(mapping==null&&File.Exists(PoeticProvider.SettingsPath))return new(PoeticProvider.Read(),null);
+            mapping??=new(IntelligenceModelMapping.Native);
+            mapping.Validate();
+            if(mapping.Backend!=IntelligenceModelMapping.Native)return new(null,"lotus_experimental_provider_invalid");
+            PoeticProvider? legacy=null;
+            if(File.Exists(PoeticProvider.SettingsPath)){
+                try{legacy=PoeticProvider.Read();}catch(Exception e) when(e is IOException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException){}
+            }
             string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Roots","engines","llama-quest-b11960-build","bin");
-            string? engine=new[]{Path.Combine(root,"Release","llama-server.exe"),Path.Combine(root,"llama-server.exe")}
+            string? engine=mapping.EnginePath??legacy?.EnginePath??new[]{Path.Combine(root,"Release","llama-server.exe"),Path.Combine(root,"llama-server.exe")}
                 .FirstOrDefault(File.Exists);
-            if(engine==null)return new(null,"lotus_experimental_engine_missing");
+            if(engine==null||!File.Exists(engine))return new(null,"lotus_experimental_engine_missing");
             string directory=Path.GetDirectoryName(engine)!;
-            if(!File.Exists(Path.Combine(directory,"ggml-cuda.dll"))||!File.Exists(Path.Combine(directory,"llama.dll")))
+            if(!File.Exists(Path.Combine(directory,"llama.dll"))||
+                mapping.GpuLayers!=0&&!File.Exists(Path.Combine(directory,"ggml-cuda.dll")))
                 return new(null,"lotus_experimental_engine_missing");
+            Selection Select(string model)
+            {
+                if(!File.Exists(model)||ReadArchitecture(model) is not ("llama" or "qwen2" or "qwen3"))
+                    return new(null,"lotus_experimental_model_missing");
+                var provider=new PoeticProvider(engine,model,mapping.GpuLayers,mapping.QuestPages,true,mapping.RetainPages,1);
+                provider.Validate();return new(provider,null);
+            }
+            if(mapping.ModelPath!=null)return Select(mapping.ModelPath);
+            if(legacy!=null&&ReadArchitecture(legacy.ModelPath) is "llama" or "qwen2" or "qwen3")return Select(legacy.ModelPath);
             string models=Path.Combine(AiRuntimeRoot.Resolve(),"models","llm");
             if(!Directory.Exists(models))return new(null,"lotus_experimental_model_missing");
             var options=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=2,
@@ -38,7 +54,7 @@ internal static class CognitiveNativeProvider
                 .OrderBy(f=>f.Length).ThenBy(f=>f.FullName,StringComparer.Ordinal);
             foreach(var file in candidates){
                 if(ReadArchitecture(file.FullName) is not ("llama" or "qwen2" or "qwen3"))continue;
-                return new(new PoeticProvider(engine,file.FullName,99,16,true,false,1),null);
+                return Select(file.FullName);
             }
             return new(null,"lotus_experimental_model_missing");
         }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException){
