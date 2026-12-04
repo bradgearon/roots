@@ -100,7 +100,7 @@ internal sealed class DevelopmentRunner
 
     internal async Task ExecuteAsync(string operation,Generate generate,CancellationToken ct)
     {
-        if(!operations.Contains(operation)||outcomes.ContainsKey(operation))
+        if(operations.FirstOrDefault(x=>!outcomes.ContainsKey(x))!=operation)
             throw new InvalidOperationException("Development operation order.");
         if(operation!=DevelopmentOperations.Understand&&!outcomes.ContainsKey(DevelopmentOperations.Understand))
             throw new InvalidOperationException("Understanding required.");
@@ -138,9 +138,11 @@ internal sealed class DevelopmentRunner
                     case "documentation":
                         observation=await documentation.FindAsync(action.Source,action.Query,ct);break;
                     case "replace" when writable:
-                        observation=Serialize(workspace.Replace(action.Path??"",action.Revision??"",action.OldText??"",action.NewText??""));break;
+                        if(action.Path==null||action.Revision==null||action.OldText==null||action.NewText==null)throw new ArgumentException("Replacement requires path, revision, oldText and newText.");
+                        observation=Serialize(workspace.Replace(action.Path,action.Revision,action.OldText,action.NewText));break;
                     case "create" when writable:
-                        observation=Serialize(workspace.Create(action.Path??"",action.Text??""));break;
+                        if(action.Path==null||action.Text==null)throw new ArgumentException("Creation requires path and text.");
+                        observation=Serialize(workspace.Create(action.Path,action.Text));break;
                     case "focus":
                         if(focus>=budget.FocusCalls||string.IsNullOrWhiteSpace(action.Query)||action.Query.Length>500)
                             throw new ArgumentException("Focused reasoning budget exhausted or invalid question.");
