@@ -59,6 +59,7 @@ internal sealed class DevelopmentContainerValidator:IDevelopmentValidator
             "cp -R /input/. /work/ && cd /work && exec \"$@\"","roots-validation",command.Executable,..command.Arguments];
     }
 
+    sealed class CleanupUnconfirmedException(string message,Exception inner):InvalidOperationException(message,inner){}
     sealed record ProcessResult(int? Code,bool TimedOut,string Output);
     static async Task<string> DrainAsync(StreamReader reader)
     {
@@ -113,7 +114,7 @@ internal sealed class DevelopmentContainerValidator:IDevelopmentValidator
         bool normal=false;
         try{
             var result=await ExecuteAsync(Arguments(profile,snapshot,name,command),TimeSpan.FromSeconds(command.TimeoutSeconds),ct);
-            normal=!result.TimedOut;
+            normal=!result.TimedOut&&result.Code==0;
             string status=result.TimedOut?"TimedOut":result.Code==0?"Passed":result.Code is 125 or 126 or 127?"Unavailable":"Failed";
             return new(kind,status,result.Code,timer.ElapsedMilliseconds,result.Output);
         }catch(Exception e) when(e is IOException or System.ComponentModel.Win32Exception or TimeoutException){
@@ -128,7 +129,7 @@ internal sealed class DevelopmentContainerValidator:IDevelopmentValidator
                         throw new IOException("Validation container cleanup not confirmed: "+name);
                 }catch(Exception e) when(e is not OutOfMemoryException){
                     Console.Error.WriteLine("Roots development sandbox cleanup unconfirmed: "+name+" ("+e.GetType().Name+")");
-                    throw new IOException("Validation container cleanup unconfirmed; inspect the local daemon.",e);
+                    throw new CleanupUnconfirmedException("Validation container cleanup unconfirmed; inspect the local daemon.",e);
                 }
             }
         }
@@ -136,6 +137,7 @@ internal sealed class DevelopmentContainerValidator:IDevelopmentValidator
     public async Task<DevelopmentValidationReceipt> ValidateAsync(int attempt,CancellationToken ct)
     {
         string snapshot=Path.Combine(directory,"validation-"+Guid.NewGuid().ToString("N"));
+        bool cleanupUnconfirmed=false;
         try{
             string revision=workspace.MaterializeValidation(snapshot,ct);
             var steps=new List<DevelopmentValidationStep>();
@@ -148,8 +150,9 @@ internal sealed class DevelopmentContainerValidator:IDevelopmentValidator
             if(workspace.Revision(verify:true)!=revision)
                 throw new IOException("Workspace revision changed during validation.");
             return new(id,revision,attempt,steps.ToArray(),DateTimeOffset.UtcNow);
-        }finally{
-            if(Directory.Exists(snapshot))Directory.Delete(snapshot,true);
+        }catch(CleanupUnconfirmedException){cleanupUnconfirmed=true;throw;}
+        finally{
+            if(!cleanupUnconfirmed&&Directory.Exists(snapshot))Directory.Delete(snapshot,true);
         }
     }
 }
