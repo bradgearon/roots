@@ -11,11 +11,19 @@ public final class EmotionVector27Test {
         for(int i=0;i<values.length;i++)fields[i]=Integer.toString(values[i]);
         fields[27]="78";return String.join(";",fields);
     }
-    @Test public void parsesAndRanksWithIndependentOverall(){
+    @Test public void parsesAndRanksWithVectorDerivedOverall(){
         EmotionVector27 v=EmotionVector27.parse(vector(72,5,10,0,0,0,0,0,85,40));
         assertEquals(List.of("Inspiration","Amusement","Contemplation"),v.top());
-        assertEquals("7.8/10",v.overall());
-        assertEquals("7.8/10 · Inspiration · Amusement · Contemplation",v.summary());
+        assertEquals("6.6/10",v.overall());
+        assertEquals("6.6/10 · Inspiration · Amusement · Contemplation",v.summary());
+    }
+    @Test public void overallUsesOnlyTopThreeIncludingZeros(){
+        assertEquals("0.0/10",EmotionVector27.parse(vector()).overall());
+        assertEquals("3.0/10",EmotionVector27.parse(vector(90)).overall());
+        assertEquals("7.0/10",EmotionVector27.parse(vector(90,70,50,1,3)).overall());
+        assertEquals("10.0/10",EmotionVector27.parse(vector(100,100,100)).overall());
+        String source=vector(90,70,50);
+        assertEquals("7.0/10",EmotionVector27.parse(source.substring(0,source.lastIndexOf(';')+1)+"0").overall());
     }
     @Test public void tiesAreCanonicalAndAbsentEmotionsAreNotInvented(){
         assertEquals(List.of("Amusement","Delight"),EmotionVector27.parse(vector(50,50)).top());
