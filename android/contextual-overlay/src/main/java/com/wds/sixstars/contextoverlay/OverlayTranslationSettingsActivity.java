@@ -298,8 +298,9 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         content.addView(text(XEmotionPrefetch.status(),12,0xFFAAC8D4));
         Button chooseEmotionDesktop=button("Choose emotion analysis desktop");content.addView(chooseEmotionDesktop);
         chooseEmotionDesktop.setOnClickListener(v->{
-            List<AxonDeviceService.Peer> peers=new AxonDeviceService(this).peers();
-            if(peers.isEmpty()){emotionPeer.setText("Bind your desktop in Axons first.");return;}
+            List<AxonDeviceService.Peer> peers=new java.util.ArrayList<>();
+            for(var peer:new AxonDeviceService(this).peers())if(peer.encounter())peers.add(peer);
+            if(peers.isEmpty()){emotionPeer.setText("Bind your desktop in Encounters/Axons and save its pairing key first.");return;}
             String[] labels=peers.stream().map(AxonDeviceService.Peer::label).toArray(String[]::new);
             new android.app.AlertDialog.Builder(this).setTitle("Choose your paired Gemma desktop").setItems(labels,(dialog,index)->{
                 String pin=peers.get(index).pin();prefs.setEmotionDesktop(pin);
