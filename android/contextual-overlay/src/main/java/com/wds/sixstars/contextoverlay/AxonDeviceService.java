@@ -87,9 +87,15 @@ final class AxonDeviceService {
             desire.capability()==Capability.PRESENCE&&desire.operation().equals("axon.presence.v1")&&encounter(desire.target())))
             throw new IOException("Unsupported Axon control capability.");
         // Never retry a mutation through another identity domain.
-        JSONObject reply=encounter(desire.target())?
-            EncounterLotusTransport.call(app,desire.target(),desire.operation(),data):
-            MeshPeer.get(app).cognitive(desire.target(),desire.operation(),data);
+        JSONObject reply;
+        if(encounter(desire.target())){
+            try{reply=EncounterLotusTransport.call(app,desire.target(),desire.operation(),data);}
+            catch(MeshConnectionDiagnostics.Failure|EncounterLotusTransport.RequestDispatched e){throw e;}
+            catch(Exception unavailable){
+                if(desire.capability()!=Capability.COGNITIVE)throw unavailable;
+                reply=AxonReverseControl.request(app,desire,data);
+            }
+        }else reply=MeshPeer.get(app).cognitive(desire.target(),desire.operation(),data);
         desire.validate();
         if(desire.capability()!=Capability.PRESENCE)AxonPresence.observe(desire.target());return reply;
     }
