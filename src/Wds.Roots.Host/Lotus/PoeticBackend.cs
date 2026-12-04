@@ -125,7 +125,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
     PoeticBackend(HttpClient http,ManagedModelProcess process,string alias,string directory,QuestLog quest)
     {this.http=http;this.process=process;this.alias=alias;this.directory=directory;this.quest=quest;}
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null)
     {
         p.CheckUnchanged();RuntimePort.EnsureAvailable(Port);
         string root=Path.Combine(PoeticProvider.DirectoryPath,"scratch");
@@ -146,6 +146,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         start.Environment.Remove("ROOTS_KV_PAGE_MODE");
         start.Environment.Remove("ROOTS_KV_PAGE_DIR");
         if(p.Settings.PagedValues)start.Environment["ROOTS_KV_PAGE_MODE"]=worker?(p.PairedGpu?"worker-gpu":"worker"):(p.PairedGpu?"owner-gpu":"owner");
+        if(p.Gpu&&gpuId!=null)start.Environment["CUDA_VISIBLE_DEVICES"]=gpuId;
         if(p.PairedGpu){
             // A dynamically faulting graph cannot be captured in a CUDA graph.
             // One GPU owns the model and page pool; do not auto-fit to CPU.
