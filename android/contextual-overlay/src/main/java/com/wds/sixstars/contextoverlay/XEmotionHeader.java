@@ -76,14 +76,24 @@ final class XEmotionHeader {
             // eligible when a newer X release does not expose a header ID.
             if(header==null&&!body.bodyRole())continue;
             c.emotionEligible=true;
+            // Geometry is tied to the same measured conversation occurrence,
+            // not a similarly placed node from a nested/neighboring post.
+            Rect cardBox=null;
+            for(var n:nodes)if(n.card()&&n.path().equals(card)){
+                Rect measured=boxes.get(n.order());
+                if(measured!=null&&!measured.isEmpty()){cardBox=measured;break;}
+            }
             Rect time=null;String timestamp="";XTimelineCardRecords.Node timeOwner=null;
             for(var n:nodes){
-                if(!n.primary()||!XTimelineCardRecords.under(n.path(),header==null?card:header.path()))continue;
+                if(!n.primary()||!card.equals(joined.cardByOrder().get(n.order()))||
+                    !XTimelineCardRecords.under(n.path(),header==null?card:header.path()))continue;
                 String label=timestamp(n);
                 if(label.isEmpty()||headerDecoration(n))continue;
                 if(header==null&&!explicitTimeRole(n.id()))continue;
                 Rect box=boxes.get(n.order());
-                if(box==null||box.width()<=0||box.height()<=0||box.bottom>c.bounds.top+dp(2,density))continue;
+                if(box==null||box.isEmpty()||cardBox==null||!cardBox.contains(box)||
+                    !cardBox.contains(c.bounds)||box.bottom>c.bounds.top+dp(2,density)||
+                    c.bounds.top-box.bottom>dp(64,density))continue;
                 if(time!=null){
                     // Compose can expose one timestamp both as a semantic
                     // wrapper and a precise child. Prefer the tighter
@@ -103,12 +113,16 @@ final class XEmotionHeader {
             if(time!=null&&timeOwner!=null&&time.top>=dp(24,density)&&time.bottom<=height&&time.left>=c.bounds.left&&time.right<=width){
                 // Extend only into observed blank header space, not author
                 // text, menus, another card or the post body.
-                int right=Math.max(time.right,Math.min(width-dp(38,density),c.postBounds.right-dp(38,density)));
+                int right=Math.max(time.right,Math.min(width-dp(38,density),cardBox.right-dp(38,density)));
                 Rect headerBox=header==null?null:boxes.get(header.order());
                 if(headerBox!=null&&headerBox.right>=time.right)right=Math.min(right,headerBox.right);
                 boolean overlap=false;
                 for(var n:nodes){
-                    if(n.order()==timeOwner.order()||XTimelineCardRecords.under(timeOwner.path(),n.path()))continue;
+                    if(n.order()==timeOwner.order())continue;
+                    // Ignore enclosing layout wrappers, not real badge
+                    // descendants. A nested icon still owns its pixels.
+                    if(XTimelineCardRecords.under(timeOwner.path(),n.path())&&
+                        !headerDecoration(n))continue;
                     Rect other=boxes.get(n.order());
                     if(other==null||other.bottom<=time.top||other.top>=time.bottom)continue;
                     if(!obstacle(n,clickable))continue;
@@ -130,11 +144,6 @@ final class XEmotionHeader {
             // rectangle (which can end before the avatar on a one-line post).
             // Publish both safe alternatives; the renderer knows whether the
             // clipped-name control actually exists in the current frame.
-            Rect cardBox=null;
-            for(var n:nodes)if(n.card()&&n.path().equals(card)){
-                Rect measured=boxes.get(n.order());
-                if(measured!=null&&!measured.isEmpty()){cardBox=measured;break;}
-            }
             if(cardBox==null||!cardBox.contains(c.bounds)||c.avatarBounds.isEmpty())continue;
             Rect gutter=safeGutter(c,card,cardBox,nodes,boxes,clickable,width,height,density,false);
             Rect alternate=safeGutter(c,card,cardBox,nodes,boxes,clickable,width,height,density,true);
