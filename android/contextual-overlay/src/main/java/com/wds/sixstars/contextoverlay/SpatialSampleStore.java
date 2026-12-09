@@ -84,10 +84,10 @@ final class SpatialSampleStore {
                 pick(id,10,400),pick(id,11,30),pick(id,12,60));
     }
     static List<Post> page(int section){
-        if(section<0||section>=(COUNT+PAGE-1)/PAGE)return List.of();
+        if(section<0||section>=(COUNT+PAGE-1)/PAGE)return Collections.emptyList();
         ArrayList<Post> out=new ArrayList<>(PAGE);
         for(int id=section*PAGE;id<Math.min(COUNT,(section+1)*PAGE);id++)out.add(get(id));
-        return List.copyOf(out);
+        return Collections.unmodifiableList(out);
     }
     /** Compact synthetic graph: recurring authors, communities, topics and shared conceptual bridges.
      * Candidate retrieval is bounded and independent of the vertical cache. No invented links to real accounts. */
@@ -95,7 +95,7 @@ final class SpatialSampleStore {
         ArrayList<Match> community=new ArrayList<>(),content=new ArrayList<>();
         // Co-prime stride walks a representative slice of the corpus without allocating it.
         for(int i=1;i<=720;i++){
-            if(Thread.currentThread().isInterrupted())return new Neighbors(List.of(),List.of());
+            if(Thread.currentThread().isInterrupted())return new Neighbors(Collections.emptyList(),Collections.emptyList());
             Post p=get((anchor.id()+i*997)%COUNT);
             if(p.id()==anchor.id())continue;
             boolean author=p.handle().equals(anchor.handle()), group=p.community().equals(anchor.community());
@@ -115,6 +115,6 @@ final class SpatialSampleStore {
         }
         // Even a narrow topic can have many legitimate observations; fill spare slots, not fabricated edges.
         for(Match m:items){if(out.size()==20)break;if(bodies.add(m.post().display()))out.add(m);}
-        return List.copyOf(out);
+        return Collections.unmodifiableList(out);
     }
 }

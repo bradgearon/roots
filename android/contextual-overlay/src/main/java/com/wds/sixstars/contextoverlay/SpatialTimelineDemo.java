@@ -127,7 +127,7 @@ final class SpatialTimelineDemo {
             List<SpatialSampleStore.Post> result=SpatialSampleStore.page(requested);
             ui.post(()->{
                 if(closed)return;inFlight=-1;
-                if(wanted.contains(requested)){pages.put(requested,result);refreshVisible(requested);}
+                if(wanted.contains(requested)){pages.put(requested,result);refreshVisible(requested);if(anchor<0&&!scrolling)scheduleIdle();}
                 pump();
             });
         });
@@ -142,9 +142,11 @@ final class SpatialTimelineDemo {
     }
     private void scheduleIdle(){ui.removeCallbacks(idle);if(resumed&&!closed&&!scrolling)ui.postDelayed(idle,IDLE_MS);}
     private void hide(){
+        if(anchor<0&&discovery==null&&!exploreShown)return;
         generation++;anchor=-1;exploreShown=false;
         if(discovery!=null){discovery.cancel(true);discovery=null;explorer.purge();}
         top.setVisibility(View.GONE);bottom.setVisibility(View.GONE);top.removeAllViews();bottom.removeAllViews();
+        status.setText("Scroll vertically · pause to explore sideways");
     }
     private void discover(){
         if(closed||!resumed||scrolling||exploreShown)return;
@@ -239,7 +241,9 @@ final class SpatialTimelineDemo {
             title.setText(p.author()+"  "+p.handle());
             meta.setText(p.community()+" · "+p.topic());
             text.setText(p.display());
-            footer.setText("♡ "+p.likes()+"   ↩ "+p.replies()+"   ↻ "+p.reposts()+"   · "+p.language().toUpperCase(Locale.ROOT)+" · #"+(id+1));
+            long minutes=(SpatialSampleStore.EPOCH-p.observedMs())/60000L;
+            String age=minutes<60?minutes+"m":minutes<1440?minutes/60+"h":minutes/1440+"d";
+            footer.setText("♡ "+p.likes()+"   ↩ "+p.replies()+"   ↻ "+p.reposts()+"   · "+p.language().toUpperCase(Locale.ROOT)+" · "+age);
         }
     }
     /** Lanes are overlays: a vertical drag originating on one returns to the feed. */
