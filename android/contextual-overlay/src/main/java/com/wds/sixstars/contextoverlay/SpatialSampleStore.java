@@ -89,12 +89,19 @@ final class SpatialSampleStore {
       {"Un peu de silence laisse respirer la mélodie.","A little silence lets the melody breathe."}};
     private static int pick(int id,int salt,int n){long x=(id+1L)*0x9e3779b97f4a7c15L+salt*0x632be59bd9b4e019L;x^=x>>>30;x*=0xbf58476d1ce4e5b9L;x^=x>>>27;x*=0x94d049bb133111ebL;x^=x>>>31;return (int)Math.floorMod(x,(long)n);}
     private static String take(String[] values,int id,int salt){return values[pick(id,salt,values.length)];}
-    static Post get(int id){
+    record Identity(int person,int theme,String handle,String community,String topic,String bridge){}
+    private static final String[] HANDLES=Arrays.stream(NAMES).map(n->"@sample_"+n.toLowerCase(Locale.ROOT).replace(' ','_')).toArray(String[]::new);
+    static Identity identity(int id){
         if(id<0||id>=COUNT)throw new IndexOutOfBoundsException();
-        int person=id<OPENING.length?id:pick(id,1,NAMES.length), primary=person%THEMES.length;
+        int person=id<OPENING.length?id:pick(id,1,NAMES.length),primary=person%THEMES.length;
         int themeId=id>=OPENING.length&&pick(id,2,5)==0?(primary+1+pick(id,3,THEMES.length-1))%THEMES.length:primary;
-        Theme theme=THEMES[themeId], home=THEMES[primary];
-        String community=take(home.groups,person,4), bridge=take(theme.bridges,id,5);
+        Theme theme=THEMES[themeId],home=THEMES[primary];
+        return new Identity(person,themeId,HANDLES[person],take(home.groups,person,4),theme.label,take(theme.bridges,id,5));
+    }
+    static Post get(int id){
+        Identity identity=identity(id);
+        int person=identity.person(),themeId=identity.theme();Theme theme=THEMES[themeId];
+        String community=identity.community(),bridge=identity.bridge();
         String body=take(theme.voices,id,6)+" "+take(theme.observations,id,7)+" "+take(theme.questions,id,8);
         if(id<OPENING.length)body=OPENING[id];
         else if(pick(id,13,4)!=0)body+=" "+take(CONTEXT,id,14);
@@ -104,7 +111,7 @@ final class SpatialSampleStore {
         }else if(id>=OPENING.length&&pick(id,9,9)==0&&(themeId==4||themeId==1)){
             String[] pair=FR[themeId==4?0:1];body=pair[0];localized=pair[1];language="fr";
         }
-        String author=NAMES[person],handle="@sample_"+author.toLowerCase(Locale.ROOT).replace(' ','_');
+        String author=NAMES[person],handle=identity.handle();
         return new Post(id,EPOCH-id*173000L-pick(id,15,120000),author,handle,community,theme.label,body,language,localized,bridge,
                 pick(id,10,400),pick(id,11,30),pick(id,12,60));
     }

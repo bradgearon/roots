@@ -31,4 +31,4 @@ jobs:
           packages: 'platform-tools platforms;android-36'
       - name: Compile Android workspace and test address routing and transcript following
         working-directory: android
-        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --tests '*LotusTailFollowTest' --tests '*LotusLogFollowTest' --tests '*EmotionVector27Test' --tests '*XEmotionPriorityTest' --tests '*AutoDetailsPlacementServiceTest' --tests '*SpatialSampleStoreTest' --tests '*SpatialSwipePolicyTest' --no-daemon
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --tests '*LotusTailFollowTest' --tests '*LotusLogFollowTest' --tests '*EmotionVector27Test' --tests '*XEmotionPriorityTest' --tests '*AutoDetailsPlacementServiceTest' --tests '*SpatialSampleStoreTest' --tests '*SpatialSwipePolicyTest' --tests '*SpatialFeedSpaceTest' --no-daemon
