@@ -1,7 +1,7 @@
 name: Android cognitive Lotus checks
 on:
   push:
-    branches: [feature/lotus-cognitive-state, feature/desktop-surface-inworld]
+    branches: [feature/lotus-cognitive-state, feature/desktop-surface-inworld, feature/spatial-timeline]
     paths:
       - 'android/**'
       - '.github/workflows/android-cognitive-lotus.yml'
@@ -31,4 +31,4 @@ jobs:
           packages: 'platform-tools platforms;android-36'
       - name: Compile Android workspace and test address routing and transcript following
         working-directory: android
-        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --tests '*LotusTailFollowTest' --tests '*LotusLogFollowTest' --tests '*EmotionVector27Test' --tests '*XEmotionPriorityTest' --tests '*AutoDetailsPlacementServiceTest' --no-daemon
+        run: gradle :contextual-overlay:testDebugUnitTest -ProotsProtocolChecksOnly=true -ProotsEnableTree=false -ProotsUsePrebuiltBrain=false --tests '*CognitiveLotusAddressTest' --tests '*LotusTailFollowTest' --tests '*LotusLogFollowTest' --tests '*EmotionVector27Test' --tests '*XEmotionPriorityTest' --tests '*AutoDetailsPlacementServiceTest' --tests '*SpatialSampleStoreTest' --tests '*SpatialSwipePolicyTest' --tests '*SpatialFeedSpaceTest' --no-daemon

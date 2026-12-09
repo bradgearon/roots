@@ -26,6 +26,7 @@ import java.util.concurrent.Executors;
 
 /** First screen: actual retained local observations, never synthetic social data. */
 public final class RootsStreamActivity extends Activity {
+    private SpatialTimelineDemo spatialDemo;
     private final ExecutorService reader=Executors.newSingleThreadExecutor();
     private final ArrayList<NativeTree.Master> rows=new ArrayList<>();
     private final ArrayList<KnowledgeRank.Ranked> ranked=new ArrayList<>();
@@ -76,6 +77,8 @@ public final class RootsStreamActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
+        // Experimental build: do not initialize or read the retained Tree in sample mode.
+        if(SpatialTimelineDemo.ENABLED){spatialDemo=new SpatialTimelineDemo(this,saved);return;}
         LinearLayout shell=RootsUi.shell(this);
         shell.addView(RootsUi.header(this,"Roots",getString(R.string.roots_ui_stream_sub)));
         LinearLayout tools=RootsUi.column(this);
@@ -135,12 +138,14 @@ public final class RootsStreamActivity extends Activity {
         }
     }
 
-    @Override protected void onResume(){super.onResume();EncounterSettings.foreground(this);resumed=true;EncounterBindings.get(this).addListener(subscriptionObserver);refreshSubscriptions();MeshServingService.restore(this);if(runtime!=null){runtime.addWaveListener(waveListener);ExternalTreeImport.addListener(externalListener);ExternalTreeImport.schedule(this);reset();}}
+    @Override protected void onResume(){super.onResume();if(spatialDemo!=null){spatialDemo.resume();return;}EncounterSettings.foreground(this);resumed=true;EncounterBindings.get(this).addListener(subscriptionObserver);refreshSubscriptions();MeshServingService.restore(this);if(runtime!=null){runtime.addWaveListener(waveListener);ExternalTreeImport.addListener(externalListener);ExternalTreeImport.schedule(this);reset();}}
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
-        super.onRequestPermissionsResult(request,permissions,results);EncounterSettings.permissionResult(this,request);
+        super.onRequestPermissionsResult(request,permissions,results);if(spatialDemo!=null)return;EncounterSettings.permissionResult(this,request);
     }
-    @Override protected void onPause(){resumed=false;EncounterBindings.get(this).removeListener(subscriptionObserver);ExternalTreeImport.removeListener(externalListener);externalHandler.removeCallbacks(refreshExternal);if(runtime!=null)runtime.removeWaveListener(waveListener);super.onPause();}
-    @Override protected void onDestroy(){closed=true;generation++;reader.shutdownNow();super.onDestroy();}
+    @Override protected void onPause(){if(spatialDemo!=null){spatialDemo.pause();super.onPause();return;}resumed=false;EncounterBindings.get(this).removeListener(subscriptionObserver);ExternalTreeImport.removeListener(externalListener);externalHandler.removeCallbacks(refreshExternal);if(runtime!=null)runtime.removeWaveListener(waveListener);super.onPause();}
+    @Override protected void onDestroy(){if(spatialDemo!=null)spatialDemo.close();closed=true;generation++;reader.shutdownNow();super.onDestroy();}
+    @Override protected void onSaveInstanceState(Bundle out){if(spatialDemo!=null)spatialDemo.save(out);super.onSaveInstanceState(out);}
+    @Override public void onBackPressed(){if(spatialDemo!=null&&spatialDemo.back())return;super.onBackPressed();}
     private int dp(int n){return RootsUi.dp(this,n);}
     private void toggleCapture(){
         if(runtime==null)return;
