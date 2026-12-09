@@ -21,7 +21,7 @@ final class SpatialTimelineDemo {
     private static final int SOCIAL=SpatialFeedSpace.SOCIAL,CONTENT=SpatialFeedSpace.CONTENT;
     private final Activity activity;
     private final Handler ui=new Handler(Looper.getMainLooper());
-    private final ExecutorService loader=Executors.newSingleThreadExecutor();
+    private final ThreadPoolExecutor loader=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,new LinkedBlockingQueue<>());
     private final ExecutorService explorer=Executors.newSingleThreadExecutor();
     private final ArrayDeque<SpatialFeedSpace.Trail> history=new ArrayDeque<>();
     private SpatialFeedSpace.Index index;
@@ -34,6 +34,10 @@ final class SpatialTimelineDemo {
     private SpatialFeedSpace.Target target;
     private int anchor=-1,generation,axis,direction;
     private float progress;
+    private final OverScroller momentum;
+    private int flingX,flingAxis;
+    private boolean gliding,horizontalTouch;
+    private final Runnable momentumFrame=this::advanceMomentum;
     private boolean closed,resumed,scrolling,ready,idleElapsed;
     private final Map<Integer,Prepared> prepared=new HashMap<>();
     private final Runnable cue=this::discover,idle=this::arm;
@@ -41,6 +45,7 @@ final class SpatialTimelineDemo {
 
     SpatialTimelineDemo(Activity activity,Bundle saved){
         this.activity=activity;
+        momentum=new OverScroller(activity);
         LinearLayout shell=RootsUi.shell(activity);
         LinearLayout header=new LinearLayout(activity);header.setGravity(Gravity.CENTER_VERTICAL);header.setPadding(dp(14),dp(5),dp(10),dp(3));
         LinearLayout labels=RootsUi.column(activity);
@@ -74,15 +79,17 @@ final class SpatialTimelineDemo {
         body.addView(v,new FrameLayout.LayoutParams(dp(CUE_DP),dp(2),Gravity.TOP|Gravity.CENTER_HORIZONTAL));return v;
     }
     void resume(){resumed=true;scheduleIdle();}
-    void pause(){resumed=false;cancelIdle();clearDiscovery();discardIncoming();}
+    void pause(){resumed=false;stopMomentum();horizontalTouch=false;((GestureBody)body).resetTouch();cancelIdle();clearDiscovery();discardIncoming();}
     void close(){closed=true;pause();current.dispose();loader.shutdownNow();explorer.shutdownNow();ui.removeCallbacksAndMessages(null);}
     void save(Bundle out){var state=current.state();out.putInt("spatial.position",state.first());out.putInt("spatial.offset",state.offset());out.putInt("spatial.kind",state.key().kind());out.putString("spatial.key",state.key().value());}
     boolean back(){
+        stopMomentum();horizontalTouch=false;
         if(incoming!=null){discardIncoming();scheduleIdle();return true;}
         if(!history.isEmpty()){replace(history.removeLast().prior());return true;}
         return false;
     }
     private void menu(){
+        stopMomentum();scheduleIdle();
         String[] labels={"Restart sample timeline","Roots Tree (separate live tool)","Roots Mesh","Lotuses","Expression","Inference history","Settings"};
         new AlertDialog.Builder(activity).setTitle("Roots tools").setItems(labels,(d,i)->{
             switch(i){
@@ -95,7 +102,7 @@ final class SpatialTimelineDemo {
     private void launch(Class<?> c){activity.startActivity(new Intent(activity,c));}
     private void updateSubtitle(){subtitle.setText(current.space.key.equals(SpatialFeedSpace.ROOT)?"Spatial timeline · fictional sample":current.space.key.value()+" · fictional sample");}
     private void replace(SpatialFeedSpace.State state){
-        discardIncoming();clearDiscovery();cancelIdle();
+        stopMomentum();horizontalTouch=false;discardIncoming();clearDiscovery();cancelIdle();
         SpatialFeedSpace.Space s=state.key().equals(SpatialFeedSpace.ROOT)?SpatialFeedSpace.HOME_SPACE:index==null?null:index.get(state.key());
         if(s==null)return;
         current.dispose();body.removeView(current.list);
@@ -104,7 +111,7 @@ final class SpatialTimelineDemo {
     }
     private void cancelIdle(){ui.removeCallbacks(cue);ui.removeCallbacks(idle);}
     private void scheduleIdle(){
-        cancelIdle();if(resumed&&!closed&&!scrolling&&incoming==null&&index!=null&&anchor<0){
+        cancelIdle();if(resumed&&!closed&&!scrolling&&!gliding&&!horizontalTouch&&incoming==null&&index!=null&&anchor<0){
             idleElapsed=false;ui.postDelayed(cue,CUE_MS);ui.postDelayed(idle,IDLE_MS);
         }
     }
@@ -115,11 +122,11 @@ final class SpatialTimelineDemo {
         for(View v:new View[]{topCue,bottomCue}){v.animate().cancel();v.setVisibility(View.GONE);}
     }
     private void onMovement(Screen screen){
-        if(screen!=current||incoming!=null)return;
+        if(screen!=current||incoming!=null||gliding||horizontalTouch)return;
         clearDiscovery();if(!scrolling)scheduleIdle();
     }
     private void discover(){
-        if(closed||!resumed||scrolling||incoming!=null||anchor>=0||index==null)return;
+        if(closed||!resumed||scrolling||gliding||horizontalTouch||incoming!=null||anchor>=0||index==null)return;
         float best=Float.MAX_VALUE;int pos=-1;
         for(int i=0;i<current.list.getChildCount();i++){
             View v=current.list.getChildAt(i);int p=current.list.getFirstVisiblePosition()+i;
@@ -155,7 +162,7 @@ final class SpatialTimelineDemo {
         });
     }
     private void arm(){
-        if(closed||!resumed||scrolling||incoming!=null)return;
+        if(closed||!resumed||scrolling||gliding||horizontalTouch||incoming!=null)return;
         if(anchor<0)discover();idleElapsed=true;
         if(anchorCell()==null)return;ready=true;
         for(View v:new View[]{topCue,bottomCue})if(v.getVisibility()==View.VISIBLE)v.animate().alpha(.62f).setDuration(80).start();
@@ -204,21 +211,46 @@ final class SpatialTimelineDemo {
         else {if(history.size()>=64)history.removeFirst();history.addLast(new SpatialFeedSpace.Trail(current.state(),axis,direction));}
         current.dispose();body.removeView(current.list);current=incoming;incoming=null;
         current.list.setTranslationX(0);current.list.setClipBounds(null);current.list.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        progress=0;target=null;edge.setVisibility(View.GONE);scrolling=false;current.window(current.list.getFirstVisiblePosition(),5);updateSubtitle();
+        progress=0;target=null;edge.setVisibility(View.GONE);scrolling=false;current.window(current.state().first(),5);updateSubtitle();
     }
-    /** Apply signed motion; crossing a full width promotes and carries residual motion into the next space. */
-    private void drag(float delta,int a,int startingPosition){
-        int w=body.getWidth();if(w<=0||delta==0)return;
+    /** Apply signed pixel motion to the same reveal for both touch and fling.
+     * Return false at a real graph boundary (or a pathological event) to stop momentum. */
+    private boolean drag(float delta,int a,int startingPosition){
+        int w=body.getWidth();if(w<=0)return false;
+        if(delta==0)return true;
         float remaining=delta;int pos=startingPosition;
-        // A bounded loop protects against pathological synthetic motion events, not ordinary gestures.
         for(int guard=0;guard<8&&Math.abs(remaining)>.01f;guard++){
-            if(incoming==null&&!begin(a,remaining<0?-1:1,pos))return;
+            if(incoming==null&&!begin(a,remaining<0?-1:1,pos))return false;
             float before=progress;progress=SpatialFeedSpace.advance(progress,remaining,direction,w);
             remaining-=(progress-before)*direction;drawPeel();
-            if(progress>=w){promote();pos=current.list.getFirstVisiblePosition();continue;}
-            if(progress<=0){discardIncoming();pos=current.list.getFirstVisiblePosition();continue;}
-            break;
+            if(progress>=w){promote();pos=current.state().first();continue;}
+            if(progress<=0){discardIncoming();pos=current.state().first();continue;}
+            return true;
         }
+        return Math.abs(remaining)<=.01f;
+    }
+    private boolean stopMomentum(){
+        boolean was=gliding;gliding=false;
+        if(body!=null)body.removeCallbacks(momentumFrame);
+        // forceFinished preserves the rendered coordinate, unlike abortAnimation's jump to final X.
+        momentum.forceFinished(true);return was;
+    }
+    private void startMomentum(int a,int velocity){
+        stopMomentum();if(closed||!resumed||a==0||velocity==0){scheduleIdle();return;}
+        cancelIdle();flingAxis=a;flingX=0;gliding=true;
+        // A virtual unbounded horizontal coordinate drives the graph, not a single page.
+        // These large coordinate bounds protect integer arithmetic only.
+        momentum.fling(0,0,velocity,0,-(1<<28),1<<28,0,0);
+        body.postOnAnimation(momentumFrame);
+    }
+    private void advanceMomentum(){
+        if(!gliding||closed||!resumed)return;
+        if(momentum.computeScrollOffset()){
+            int x=momentum.getCurrX(),delta=x-flingX;flingX=x;
+            if(delta!=0&&!drag(delta,flingAxis,current.state().first())){stopMomentum();scheduleIdle();return;}
+            if(!momentum.isFinished()){body.postOnAnimation(momentumFrame);return;}
+        }
+        stopMomentum();scheduleIdle();
     }
     private void selectVisible(float x){
         if(incoming==null)return;
@@ -233,7 +265,8 @@ final class SpatialTimelineDemo {
     private final class Screen{
         final SpatialFeedSpace.Space space;final ListView list;final Map<Integer,List<SpatialSampleStore.Post>> pages=new HashMap<>();
         final LinkedHashSet<Integer> wanted=new LinkedHashSet<>();
-        final int initial,offset;int inFlight=-1,lastFirst=-1,lastTop=Integer.MIN_VALUE;boolean disposed;
+        final int initial,offset;int inFlight=-1,lastFirst=-1,lastTop=Integer.MIN_VALUE;volatile boolean disposed;
+        Future<?> pageRead;
         Screen(SpatialFeedSpace.Space space,int first,int offset,Prepared seed){
             this.space=space;this.initial=Math.max(0,Math.min(first,space.size()-1));this.offset=offset;
             if(seed!=null)pages.put(seed.page(),seed.posts());
@@ -249,7 +282,7 @@ final class SpatialTimelineDemo {
             list.setOnItemLongClickListener((parent,view,p,id)->{if(Screen.this!=current||incoming!=null)return false;explicitExplore(p);return true;});
             list.setOnScrollListener(new AbsListView.OnScrollListener(){
                 @Override public void onScrollStateChanged(AbsListView v,int state){
-                    if(Screen.this!=current||incoming!=null)return;
+                    if(Screen.this!=current||incoming!=null||gliding||horizontalTouch)return;
                     scrolling=state!=SCROLL_STATE_IDLE;if(scrolling){cancelIdle();clearDiscovery();}else scheduleIdle();
                 }
                 @Override public void onScroll(AbsListView v,int first,int visible,int total){
@@ -261,7 +294,7 @@ final class SpatialTimelineDemo {
         }
         void start(){window(initial,5);list.setSelectionFromTop(initial,offset);}
         SpatialFeedSpace.State state(){View v=list.getChildAt(0);return new SpatialFeedSpace.State(space.key,v==null?initial:list.getFirstVisiblePosition(),v==null?offset:v.getTop());}
-        void dispose(){disposed=true;pages.clear();wanted.clear();}
+        void dispose(){disposed=true;if(pageRead!=null){pageRead.cancel(true);pageRead=null;loader.purge();}pages.clear();wanted.clear();}
         SpatialSampleStore.Post cached(int p){
             if(p<0||p>=space.size())return null;List<SpatialSampleStore.Post> a=pages.get(p/SpatialSampleStore.PAGE);
             return a==null?null:a.get(p%SpatialSampleStore.PAGE);
@@ -278,8 +311,8 @@ final class SpatialTimelineDemo {
         void pump(){
             if(closed||disposed||inFlight>=0)return;int p=-1;for(int n:wanted)if(!pages.containsKey(n)){p=n;break;}if(p<0)return;
             final int page=p;inFlight=p;
-            loader.execute(()->{var result=space.page(page);ui.post(()->{
-                if(closed||disposed)return;inFlight=-1;
+            pageRead=loader.submit(()->{if(disposed||Thread.currentThread().isInterrupted())return;var result=space.page(page);if(disposed||Thread.currentThread().isInterrupted())return;ui.post(()->{
+                if(closed||disposed)return;inFlight=-1;pageRead=null;
                 if(wanted.contains(page)){
                     pages.put(page,result);
                     for(int i=0;i<list.getChildCount();i++){
@@ -321,28 +354,42 @@ final class SpatialTimelineDemo {
         }
     }
 
-    /** Partial peels persist at release; a later horizontal drag resumes from that exact fraction.
-     * A vertical gesture selects the visible screen touched and continues as ordinary feed scrolling. */
+    /** Continuous horizontal gesture with platform velocity sampling and native spline deceleration. */
     private final class GestureBody extends FrameLayout{
         float downX,downY,lastX;long downTime;int candidate,start,gestureAxis;
-        boolean horizontal,forward,split,multi;
-        final int slop=ViewConfiguration.get(activity).getScaledTouchSlop();
+        boolean horizontal,forward,split,multi,interrupted;
+        VelocityTracker velocity;
+        final ViewConfiguration configuration=ViewConfiguration.get(activity);
+        final int slop=configuration.getScaledTouchSlop();
+        final int minFling=configuration.getScaledMinimumFlingVelocity(),maxFling=configuration.getScaledMaximumFlingVelocity();
         GestureBody(){super(activity);}
+        private void releaseVelocity(){if(velocity!=null){velocity.recycle();velocity=null;}}
+        void resetTouch(){releaseVelocity();horizontal=false;forward=false;split=false;multi=false;interrupted=false;candidate=0;}
         @Override public boolean dispatchTouchEvent(MotionEvent event){
             int action=event.getActionMasked();
             if(action==MotionEvent.ACTION_DOWN){
-                downX=lastX=event.getX();downY=event.getY();downTime=event.getDownTime();horizontal=false;forward=false;multi=false;
-                split=incoming!=null;candidate=split?axis:zone(downY);start=split?current.list.getFirstVisiblePosition():anchor;gestureAxis=candidate;
-                if(split)return true;
+                boolean caught=stopMomentum();resetTouch();horizontalTouch=false;interrupted=caught;
+                downX=lastX=event.getX();downY=event.getY();downTime=event.getDownTime();
+                // Grabbing a glide at an exact full-screen boundary still continues the same axis.
+                split=incoming!=null||caught;
+                candidate=split?(caught?flingAxis:axis):zone(downY);
+                start=split?current.state().first():anchor;gestureAxis=candidate;
+                if(candidate!=0){velocity=VelocityTracker.obtain();velocity.addMovement(event);}
+                if(split){cancelIdle();return true;}
+            }else if(velocity!=null)velocity.addMovement(event);
+            if(action==MotionEvent.ACTION_POINTER_DOWN){
+                multi=true;candidate=0;releaseVelocity();
+                if(horizontal||split)return true;
             }
-            if(action==MotionEvent.ACTION_POINTER_DOWN){multi=true;candidate=0;if(horizontal||split)return true;}
             if(action==MotionEvent.ACTION_MOVE&&!horizontal&&!forward&&!multi){
                 int intent=SpatialSwipePolicy.axis(event.getX()-downX,event.getY()-downY,slop);
                 if(candidate!=0&&intent==SpatialSwipePolicy.HORIZONTAL&&(split||ready&&zone(downY)==candidate)){
+                    // Set the guard before sending CANCEL: ListView may synchronously report IDLE.
+                    horizontal=true;horizontalTouch=true;cancelIdle();
                     if(!split){MotionEvent c=MotionEvent.obtain(event);c.setAction(MotionEvent.ACTION_CANCEL);super.dispatchTouchEvent(c);c.recycle();}
-                    horizontal=true;lastX=downX;
+                    lastX=downX+Math.copySign(slop,event.getX()-downX);
                 }else if(intent==SpatialSwipePolicy.VERTICAL){
-                    candidate=0;
+                    candidate=0;releaseVelocity();
                     if(split){
                         selectVisible(downX);forward=true;
                         MotionEvent d=MotionEvent.obtain(downTime,event.getEventTime(),MotionEvent.ACTION_DOWN,downX,downY,0);current.list.dispatchTouchEvent(d);d.recycle();
@@ -350,16 +397,38 @@ final class SpatialTimelineDemo {
                 }
             }
             if(horizontal){
-                if(action==MotionEvent.ACTION_MOVE&&!multi){float x=event.getX();drag(x-lastX,gestureAxis,start);lastX=x;start=current.list.getFirstVisiblePosition();}
-                if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){horizontal=false;if(incoming==null)scheduleIdle();}
+                if(action==MotionEvent.ACTION_MOVE&&!multi){
+                    float x=event.getX();drag(x-lastX,gestureAxis,start);lastX=x;start=current.state().first();
+                }
+                if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+                    int v=0;
+                    if(action==MotionEvent.ACTION_UP&&!multi&&velocity!=null){
+                        velocity.computeCurrentVelocity(1000,maxFling);v=Math.round(velocity.getXVelocity());
+                    }
+                    releaseVelocity();horizontal=false;horizontalTouch=false;
+                    if(SpatialSwipePolicy.shouldFling(v,minFling))startMomentum(gestureAxis,v);else scheduleIdle();
+                }
                 return true;
             }
-            if(forward){current.list.dispatchTouchEvent(event);if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)forward=false;return true;}
-            if(split){if(action==MotionEvent.ACTION_UP&&!multi)selectVisible(downX);return true;}
+            if(forward){
+                current.list.dispatchTouchEvent(event);
+                if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){forward=false;releaseVelocity();}
+                return true;
+            }
+            if(split){
+                if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+                    // A tap on a moving peel brakes it without accidentally selecting a space.
+                    if(action==MotionEvent.ACTION_UP&&!multi&&!interrupted)selectVisible(downX);
+                    releaseVelocity();split=false;scheduleIdle();
+                }
+                return true;
+            }
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)releaseVelocity();
             return super.dispatchTouchEvent(event);
         }
         @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){
             super.onSizeChanged(w,h,oldw,oldh);
+            if(oldw>0&&w!=oldw){stopMomentum();scheduleIdle();}
             if(incoming!=null&&oldw>0){progress=progress*w/oldw;drawPeel();}
         }
     }

@@ -9,4 +9,5 @@ final class SpatialSwipePolicy {
         if(y>slop&&y>1.4f*x)return VERTICAL;
         return UNDECIDED;
     }
+    static boolean shouldFling(int velocity,int minimum){return minimum>0&&Math.abs((long)velocity)>=minimum;}
 }
