@@ -1,0 +1,33 @@
+using System.Buffers.Binary;
+using Wds.Roots.Host.Runtime;
+static void Check(bool yes,string message){if(!yes)throw new Exception(message);}
+const long MiB=1024*1024;
+byte[] Descriptor(int bus){var b=new byte[36];BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(28),bus);return b;}
+byte[] Penalty(bool penalty){var b=new byte[12];BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(4),12);b[8]=(byte)(penalty?1:0);return b;}
+Check(ModelStorage.Classify(Descriptor(17),null)==ModelMedium.Nvme,"NVMe");
+Check(ModelStorage.Classify(Descriptor(11),Penalty(false))==ModelMedium.Ssd,"SATA SSD");
+Check(ModelStorage.Classify(Descriptor(11),Penalty(true))==ModelMedium.Rotational,"HDD");
+Check(ModelStorage.Classify(Descriptor(15),Penalty(false))==ModelMedium.Unknown,"Virtual device unknown");
+Check(ModelStorage.Classify(Descriptor(11),null)==ModelMedium.Unknown,"Missing seek penalty unknown");
+Check(ModelResidencyManager.ChooseDirect(ModelMedium.Nvme,true,false,false,false,2048*MiB,true),"cold SSD");
+foreach(var m in new[]{ModelMedium.Unknown,ModelMedium.Mixed,ModelMedium.Rotational,ModelMedium.Remote})
+    Check(!ModelResidencyManager.ChooseDirect(m,true,false,false,false,2048*MiB,true),"non SSD");
+Check(!ModelResidencyManager.ChooseDirect(ModelMedium.Ssd,true,true,false,false,2048*MiB,true),"warm hint");
+Check(!ModelResidencyManager.ChooseDirect(ModelMedium.Ssd,true,false,false,true,2048*MiB,true),"rejected direct");
+Check(ModelResidencyManager.PrefetchBudget(1024*MiB,512)==0,"low RAM");
+Check(ModelResidencyManager.PrefetchBudget(3072*MiB,512)==128*MiB,"budget");
+Check(ModelResidencyManager.PrefetchBudget(64*1024*MiB,512)==512*MiB,"cap");
+var c=ModelEngineCapabilities.Parse("--load-mode MODE --moe-cache-mib N --cpu-moe");
+Check(c.LoadMode&&c.MoeCache&&c.CpuMoe&&!c.LegacyDirectIo,"capability check");
+Check(!ModelEngineCapabilities.Parse("--no-direct-io").LegacyDirectIo,"negative flag is not positive support");
+string path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".gguf");
+try{
+    using(var w=new BinaryWriter(File.Create(path))){
+        w.Write(0x46554747u);w.Write(3u);w.Write(0UL);w.Write(1UL);
+        byte[] key=System.Text.Encoding.UTF8.GetBytes("qwen.expert_count");w.Write((ulong)key.Length);w.Write(key);w.Write(4u);w.Write(64u);
+    }
+    Check(GgufExpertCount.Read(path)==64,"GGUF expert metadata");
+    File.WriteAllBytes(path,new byte[]{1,2,3});Check(GgufExpertCount.Read(path)==0,"malformed GGUF");
+    Console.WriteLine("Actual test-file storage: "+ModelStorage.Probe(path));
+}finally{File.Delete(path);}
+Console.WriteLine("Model residency policy checks passed.");

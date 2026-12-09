@@ -165,6 +165,15 @@ internal sealed class PoeticBackend : IAsyncDisposable
         var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
         try{
+            // Preserve exact patched KV/weight layout and GPU device selection. Storage policy
+            // applies on every launch; direct I/O remains gated until native parity is qualified.
+            var residency=new ModelResidencyManager();
+            var loadPlan=await residency.PrepareAsync(p.Settings.EnginePath,string.Join(" ",start.ArgumentList),
+                p.Settings.ModelPath,null,start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
+                new ModelResidencySettings{PreferDirectIoOnSsd=false},false,ct);
+            foreach(string arg in loadPlan.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries))start.ArgumentList.Add(arg);
+            foreach(var pair in loadPlan.Environment)start.Environment.TryAdd(pair.Key,pair.Value);
+            ct.ThrowIfCancellationRequested();
             owned=ManagedModelProcess.Start(start,line=>{
                 quest.Observe(line);
                 diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
@@ -176,6 +185,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
             var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic);
             await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
+            residency.MarkReady(loadPlan);
             diagnostic?.Invoke("Native server ready.");
             return instance;
         }catch{
