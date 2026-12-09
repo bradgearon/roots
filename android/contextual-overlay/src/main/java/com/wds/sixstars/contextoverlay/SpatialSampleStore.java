@@ -57,6 +57,29 @@ final class SpatialSampleStore {
         new String[]{"What makes a moment feel fully inhabited?","Not everything needs an immediate response.","I want to notice what I usually pass by."})
     };
     private static final String[] NAMES={"Mira Vale","Ren Sato","Iona Reed","Tomas Aster","Aya Linden","Niko Moss","Lena Fern","Eli Rowan","June Bell","Noah Flint","Sora Finch","Ada Brook","Emi Wells","Kai Hart","Nina Clay","Owen Birch","Maya Lake","Leo Ash","Rin Grove","Iris Dawn","Hugo Rain","Yuna Field","Sam Wren","Tess Alder","Finn Cedar","Mina Sol","Arun Stone","Cleo Rivers","Jo Vale","Luca Frost"};
+    // Handwritten entry sequence: concrete posts across distinct but connected communities.
+    private static final String[] OPENING={
+      "The moon was reflected in the train window, so for a few seconds there were two of them. I wonder which one my poem is about.",
+      "I removed the final cello note from my piece this morning. The silence it left feels much more like the ending I was trying to write.",
+      "A neighbor left a packet of seeds outside my door with no note. By spring we might have the same flowers on opposite sides of the street.",
+      "A local-first application should feel as useful on a train with no signal as it does at home. Today I finally got the journal to open without waiting for the mesh.",
+      "Photographed a puddle outside the station before sunrise. It was the only place on the street where you could see the whole sky.",
+      "A useful question for today's neural recording: does the pattern survive because the individual cells remember it, or because their relationships reconstruct it?",
+      "I made a pot of tomato broth for the neighbor who gave me those seeds. There is something lovely about exchanging things that took time to grow.",
+      "I stood outside long enough for my eyes to adjust. The dark space between the stars became less empty. I wish I could put that change into a photograph.",
+      "The old radio came back to life after replacing one capacitor. The sound is imperfect, but I like hearing a machine continue a conversation it began decades ago.",
+      "A friend listened while I tried to explain something I couldn't quite put into words. I think the attention mattered more than the answer."
+    };
+    private static final String[] CONTEXT={
+      "I put a note about it in my journal.","This is a small detail from today's experiment.",
+      "It was not what I expected this morning.","I came back to it after dinner and noticed something different.",
+      "I would like to revisit this in a few weeks.","There is probably a better way to describe it.",
+      "A friend asked me about this earlier.","I almost overlooked it on the first attempt.",
+      "I am curious what other people would notice.","It took several tries to get to this point.",
+      "This feels more useful than my original plan.","I saved a rough note rather than polishing it.",
+      "The first attempt was completely different.","I wish I had noticed this sooner.",
+      "A tiny detail, but worth remembering.","I am keeping the original version for comparison."
+    };
     private static final String[][] JP={
       {"雨上がりの街灯が、昨日の記憶を少しだけ残している気がした。","The streetlamp after the rain seemed to hold a little of yesterday."},
       {"音が消えるまで待ってみたら、静けさも曲の一部だった。","When I waited for the sound to disappear, the silence became part of the music."},
@@ -68,19 +91,21 @@ final class SpatialSampleStore {
     private static String take(String[] values,int id,int salt){return values[pick(id,salt,values.length)];}
     static Post get(int id){
         if(id<0||id>=COUNT)throw new IndexOutOfBoundsException();
-        int person=pick(id,1,NAMES.length), primary=person%THEMES.length;
-        int themeId=pick(id,2,5)==0?(primary+1+pick(id,3,THEMES.length-1))%THEMES.length:primary;
+        int person=id<OPENING.length?id:pick(id,1,NAMES.length), primary=person%THEMES.length;
+        int themeId=id>=OPENING.length&&pick(id,2,5)==0?(primary+1+pick(id,3,THEMES.length-1))%THEMES.length:primary;
         Theme theme=THEMES[themeId], home=THEMES[primary];
         String community=take(home.groups,person,4), bridge=take(theme.bridges,id,5);
         String body=take(theme.voices,id,6)+" "+take(theme.observations,id,7)+" "+take(theme.questions,id,8);
+        if(id<OPENING.length)body=OPENING[id];
+        else if(pick(id,13,4)!=0)body+=" "+take(CONTEXT,id,14);
         String language="en", localized="";
-        if(pick(id,9,8)==0&&(themeId==0||themeId==1||themeId==2)){
+        if(id>=OPENING.length&&pick(id,9,8)==0&&(themeId==0||themeId==1||themeId==2)){
             String[] pair=JP[themeId];body=pair[0];localized=pair[1];language="ja";
-        }else if(pick(id,9,9)==0&&(themeId==4||themeId==1)){
+        }else if(id>=OPENING.length&&pick(id,9,9)==0&&(themeId==4||themeId==1)){
             String[] pair=FR[themeId==4?0:1];body=pair[0];localized=pair[1];language="fr";
         }
         String author=NAMES[person],handle="@sample_"+author.toLowerCase(Locale.ROOT).replace(' ','_');
-        return new Post(id,EPOCH-id*173000L,author,handle,community,theme.label,body,language,localized,bridge,
+        return new Post(id,EPOCH-id*173000L-pick(id,15,120000),author,handle,community,theme.label,body,language,localized,bridge,
                 pick(id,10,400),pick(id,11,30),pick(id,12,60));
     }
     static List<Post> page(int section){
