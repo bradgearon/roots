@@ -5,6 +5,10 @@ param(
     [ValidateSet('Cuda','Vulkan','Cpu')][string]$Backend='Vulkan',
     [switch]$NoDirectStorage,
     [switch]$PatchOnly,
+    [switch]$ShadersOnly,
+    [switch]$UpstreamVulkanShaders,
+    [string]$ShaderBuild,
+    [string]$ShaderCacheRoot,
     [ValidateRange(1,32)][int]$Jobs=4
 )
 $ErrorActionPreference='Stop'
@@ -27,7 +31,9 @@ if(!(Test-Path $Source)){
 # Apply after the Roots K/V and append patches; their ABI is unchanged.
 & (Join-Path $PSScriptRoot 'Apply-LlamaDirectStorage.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanBar.ps1') -SourceDir $Source
+& (Join-Path $PSScriptRoot 'Apply-LlamaVulkanShaderCache.ps1') -SourceDir $Source
 if($PatchOnly){return}
+if($ShadersOnly -and ($Backend -ne 'Vulkan' -or $UpstreamVulkanShaders)){throw 'ShadersOnly requires the separate Vulkan shader project.'}
 $cuda=if($Backend -eq 'Cuda'){'ON'}else{'OFF'}
 $vulkan=if($Backend -eq 'Vulkan'){'ON'}else{'OFF'}
 $dsEnabled=($Backend -eq 'Cuda') -and !$NoDirectStorage -and ($env:OS -eq 'Windows_NT')
@@ -53,7 +59,43 @@ if($dsEnabled){
     }
     if(!(Test-Path "$sdk/native/include/dstorage.h")){throw 'DirectStorage SDK layout invalid.'}
 }
-cmake -S $Source -B $Build -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF "-DGGML_CUDA=$cuda" "-DGGML_VULKAN=$vulkan" "-DWDS_DIRECTSTORAGE_SDK=$sdk" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
+# Keep Vulkan shader compilation in a separate CMake project. Even
+# its C++ byte-array objects are compiled there, not in llama-server.
+$shaderDir=''
+$shaderCompilerArgs=@()
+if($Backend -eq 'Vulkan' -and !$UpstreamVulkanShaders -and $env:OS -eq 'Windows_NT'){
+    if(!$ShaderBuild){$ShaderBuild=$Build+'-shaders'}
+    if(!$ShaderCacheRoot){$ShaderCacheRoot=Join-Path $ShaderBuild 'cache'}
+    $shaderProject=Join-Path (Split-Path $PSScriptRoot -Parent) 'native/vulkan-shaders'
+    $shaderArgs=@("-DLLAMA_SOURCE=$Source","-DWDS_SHADER_CACHE_ROOT=$ShaderCacheRoot")
+    # Reuse an existing engine's generator, toolset and shader settings.
+    if(Test-Path $cache){
+        $engineCache=Get-Content $cache -Raw
+        foreach($pair in @(@('CMAKE_GENERATOR','-G'),@('CMAKE_GENERATOR_PLATFORM','-A'),@('CMAKE_GENERATOR_TOOLSET','-T'))){
+            $m=[regex]::Match($engineCache,'(?m)^'+$pair[0]+':[^=]+=(.+)\r?$')
+            if($m.Success -and $m.Groups[1].Value.Trim()){$shaderArgs+=@($pair[1],$m.Groups[1].Value.Trim())}
+        }
+        foreach($key in @('Vulkan_GLSLC_EXECUTABLE','GGML_VULKAN_SHADER_DEBUG_INFO')){
+            $m=[regex]::Match($engineCache,'(?m)^'+$key+':[^=]+=(.+)\r?$')
+            if($m.Success -and $m.Groups[1].Value.Trim() -notmatch '-NOTFOUND$'){
+                $shaderArgs+=("-D"+$key+"="+$m.Groups[1].Value.Trim())
+            }
+        }
+    }
+    cmake -S $shaderProject -B $ShaderBuild @shaderArgs
+    if($LASTEXITCODE -ne 0){throw 'Separate Vulkan shader configuration failed.'}
+    cmake --build $ShaderBuild --config Release --target roots-vulkan-shaders --parallel $Jobs
+    if($LASTEXITCODE -ne 0){throw 'Separate Vulkan shader archive build failed.'}
+    $shaderDir=(Get-Content (Join-Path $ShaderBuild 'selected-cache.txt') -Raw).Trim()
+    $glslc=(Get-Content (Join-Path $ShaderBuild 'selected-glslc.txt') -Raw).Trim()
+    if(!(Test-Path (Join-Path $shaderDir 'complete.txt'))){throw 'Separate shader archive is incomplete.'}
+    $shaderCompilerArgs=@("-DVulkan_GLSLC_EXECUTABLE=$glslc")
+    Write-Host "Vulkan shader archive: $shaderDir"
+    if($ShadersOnly){return}
+}elseif($ShadersOnly){
+    throw 'The Roots separate shader archive currently supports native Windows Release builds.'
+}
+cmake -S $Source -B $Build "-DWDS_VULKAN_SHADER_CACHE_DIR=$shaderDir" @shaderCompilerArgs -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF "-DGGML_CUDA=$cuda" "-DGGML_VULKAN=$vulkan" "-DWDS_DIRECTSTORAGE_SDK=$sdk" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
