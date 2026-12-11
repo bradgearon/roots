@@ -49,16 +49,19 @@ public final class XTranslationAccessibilityService extends AccessibilityService
     private boolean lastExpressionEnabled,lastAutoEnabled,lastEmotionEnabled;
     private String lastPresentationTarget="";
     private static final long CACHE_REFRESH_INTERVAL_MS=500L;
-    private static final long CAPTURE_SAMPLE_MS=1000L;
-    private boolean computeActive;
+    private boolean computeActive,computeSleepScheduled;
     private final Runnable stopIdleCompute=()->{
+        computeSleepScheduled=false;
         if(computeActive){computeActive=false;TranslationRuntime.stopCompute(this);}
     };
     private void wakeCompute(){
-        main.removeCallbacks(stopIdleCompute);
+        main.removeCallbacks(stopIdleCompute);computeSleepScheduled=false;
         if(preferences.desktopTranslationEnabled()&&!computeActive){computeActive=true;TranslationRuntime.startCompute(this);}
     }
-    private void sleepCompute(){main.removeCallbacks(stopIdleCompute);main.postDelayed(stopIdleCompute,30_000L);}
+    private void sleepCompute(){
+        if(computeActive&&!computeSleepScheduled)
+            computeSleepScheduled=main.postDelayed(stopIdleCompute,30_000L);
+    }
     private long lastGeometryCacheRefresh=-1;
     private boolean geometryCacheDirty=true;
     // Event-driven normal scans. A low-frequency, foreground-only recovery
@@ -503,6 +506,10 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         }
         // Expression presentation is independent of translation rendering.
         // A broken translation surface must not suppress data operations.
+        if(readerStatus.startsWith("X active;")){
+            if(preferences.desktopTranslationEnabled())wakeCompute();
+            else if(computeActive)stopIdleCompute.run();
+        }
         try{
             // Never treat a single empty accessibility snapshot as app exit.
             // A reply composer may briefly make X's virtual text tree empty.
@@ -519,8 +526,6 @@ public final class XTranslationAccessibilityService extends AccessibilityService
             try{renderer.uncertainScroll();}catch(RuntimeException ignored){}
         }
         if(readerStatus.startsWith("X active;")){
-            if(preferences.desktopTranslationEnabled())wakeCompute();
-            else if(computeActive)stopIdleCompute.run();
             lastSceneScanUptime=SystemClock.uptimeMillis();
             verifiedPresentationWindow=reader.lastOverlayWindow();presentationRetrySince=-1;
             lastExpressionEnabled=preferences.tweetOriginalsEnabled();
@@ -606,7 +611,7 @@ public final class XTranslationAccessibilityService extends AccessibilityService
         boolean screenReady=captureRequested&&screenAllowsCapture();
         long captureNow=SystemClock.uptimeMillis();
         boolean retain=screenReady&&isXRoot(foreground)&&
-            (lastCaptureScanUptime<0||captureNow-lastCaptureScanUptime>=CAPTURE_SAMPLE_MS);
+            OverlayPowerPolicy.captureDue(lastCaptureScanUptime,captureNow);
         if(captureRequested&&(!screenReady||!isXRoot(foreground)))treeRuntime.noteCaptureReaderState(screenReady?
             "Waiting for verified foreground X":"Screen locked or off; capture waiting");
         long epoch=retain?treeRuntime.captureEpoch():-1L;

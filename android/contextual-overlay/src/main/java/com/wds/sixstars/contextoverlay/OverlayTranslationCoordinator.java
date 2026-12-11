@@ -114,7 +114,7 @@ public final class OverlayTranslationCoordinator {
     // leaves the viewport. Manual and automatic requests share admission.
     private final TranslationAdmission admission = new TranslationAdmission();
     private long consentEpoch;
-    private long lastScrollActivity=-1;
+    private volatile long lastScrollActivity=-1;
     private volatile boolean foregroundDemand;
     private volatile Set<String> requestedVisible=Set.of();
     private boolean active, destroyed;
@@ -307,7 +307,7 @@ public final class OverlayTranslationCoordinator {
         }
         if (!preferences.autoPreview() || !preferences.translationEnabled() || !demand.trusted() || !target.equals(poolTarget) || visible.isEmpty()) return;
         main.removeCallbacks(retryWake);
-        if(lastScrollActivity>=0&&SystemClock.uptimeMillis()-lastScrollActivity<TranslationDemand.MOTION_IDLE_MS)return;
+        if(!OverlayPowerPolicy.settled(lastScrollActivity,SystemClock.uptimeMillis()))return;
         if(!admission.hasRoom(limit))return;
         long now=SystemClock.uptimeMillis();
         final String backend=profile();
@@ -356,7 +356,7 @@ public final class OverlayTranslationCoordinator {
         java.util.concurrent.atomic.AtomicReference<String> detectedSource=new java.util.concurrent.atomic.AtomicReference<>("");
         final boolean automatic=manualCandidate==null||!k.equals(key(manualCandidate,manualTarget));
         TranslationProvider.Result callback=new TranslationProvider.Result(){
-            @Override public boolean stillWanted(){return preferences.enabled()&&foregroundDemand&&(!automatic||requestedVisible.contains(candidate.fingerprint));}
+            @Override public boolean stillWanted(){return preferences.enabled()&&foregroundDemand&&(!automatic||requestedVisible.contains(candidate.fingerprint)&&OverlayPowerPolicy.settled(lastScrollActivity,SystemClock.uptimeMillis()));}
             @Override public void identifiedLanguage(String language){detectedSource.set(PostLanguage.code(language));}
             @Override public void alreadyLocalized(String original,String language){
                 localized.set(true);completed(original,null);
