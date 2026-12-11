@@ -32,7 +32,7 @@ try{
 }finally{File.Delete(path);}
 Console.WriteLine("Model residency policy checks passed.");
 
-Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v1").NativeDirectStorage,"native build capability");
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v2").NativeDirectStorage,"native build capability");
 Check(!ModelEngineCapabilities.Parse("--load-mode MODE").NativeDirectStorage,"stock engine is not DirectStorage");
 Check(ModelResidencyManager.ChooseNativeStorage(ModelMedium.Nvme,true,true,true,false,false,128*MiB),"small native model");
 Check(!ModelResidencyManager.ChooseNativeStorage(ModelMedium.Ssd,false,true,true,false,false,2048*MiB),"unpatched engine");
@@ -49,3 +49,5 @@ Check(!ModelResidencyManager.FinalAllocationRequested(null)&&!ModelResidencyMana
 Check(info.Environment["WDS_LLAMA_DIRECTSTORAGE_FINAL"]=="0","mapped retry disables final allocator");
 ModelResidencyManager.Quarantine(directPlan);
 Check(ModelResidencyManager.IsQuarantined("test"),"native load rejection survives manager lifetime");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v1") is {NativeDirectStorage:false,LegacyNativeDirectStorage:true},"old experimental binary not admitted");

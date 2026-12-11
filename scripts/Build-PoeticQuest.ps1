@@ -49,7 +49,7 @@ if($dsEnabled){
         Copy-Item $_.FullName (Join-Path $exe.Directory.FullName ("DirectStorage-"+$_.Name)) -Force
     }
     $help=(& $exe.FullName --help 2>&1 | Out-String)
-    if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-directstorage-cuda-v1')){throw 'Built engine did not advertise DirectStorage.'}
+    if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-directstorage-cuda-v2')){throw 'Built engine did not advertise DirectStorage.'}
 }
 & $exe.FullName --version
 if($LASTEXITCODE -ne 0){throw 'Quest engine version check failed.'}

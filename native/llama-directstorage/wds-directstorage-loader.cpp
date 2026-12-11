@@ -149,6 +149,7 @@ struct wds_directstorage_loader::impl {
     bool direct = false;
     ComPtr<IDStorageFactory> factory;
     ComPtr<IDStorageQueue> queue;
+    ComPtr<IDStorageStatusArray> status;
     ComPtr<ID3D12Device> d3d;
     ComPtr<ID3D12Resource> resource;
     ComPtr<ID3D12Fence> fence;
@@ -182,7 +183,7 @@ struct wds_directstorage_loader::impl {
                 if (external) (void)cudaDestroyExternalMemory(external);
             }
         }
-        source.Reset(); resource.Reset(); fence.Reset(); d3d.Reset(); factory.Reset();
+        source.Reset(); status.Reset(); resource.Reset(); fence.Reset(); d3d.Reset(); factory.Reset();
         if (loaded_tensors) {
             double ms = std::chrono::duration<double, std::milli>(elapsed).count();
             LLAMA_LOG_INFO("WDS DirectStorage: completed %llu tensor(s), %llu bytes, %.2f ms transfer wall time\n",
@@ -229,6 +230,7 @@ struct wds_directstorage_loader::impl {
         q.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
         q.Device = d3d.Get();
         if (FAILED(factory->CreateQueue(&q, IID_PPV_ARGS(&queue)))) return fail("DirectStorage queue");
+        if (FAILED(factory->CreateStatusArray(1, "WDS tensor status", IID_PPV_ARGS(&status)))) return fail("DirectStorage status array");
         if (!direct) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -272,7 +274,7 @@ struct wds_directstorage_loader::impl {
             return fail("CUDA fence import");
         // Tensor padding was initialized by GGML on CUDA before loading.
         // Retire all earlier CUDA writes before D3D12 starts writing the same resource.
-        if (direct && cudaDeviceSynchronize() != cudaSuccess)
+        if (cudaDeviceSynchronize() != cudaSuccess)
             throw std::runtime_error("WDS DirectStorage initial CUDA synchronization failed");
         event.value = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event.valid()) return fail("fence event");
@@ -293,12 +295,17 @@ struct wds_directstorage_loader::impl {
             throw std::runtime_error("WDS DirectStorage CUDA ownership handoff failed; restart mapped");
     }
 
-    bool load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes) {
+    bool load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes, const void * reference) {
         if (disabled || bytes < minimum_tensor || offset > file.size() || bytes > file.size() - offset) return false;
         int id = -1;
         if (!cuda_target(tensor, bytes, id)) return false;
         if (initialized && device_id != id) return false; // one GPU context per loader call
         ID3D12Resource * destination = final_enabled() ? final_resource(tensor) : nullptr;
+        // The staged route is deliberately restricted to mapped input, with
+        // no native async upload backend competing for destination ownership.
+        if (!destination && !reference) return false;
+        if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_is_contiguous(tensor)) return false;
         if (initialized && direct && !destination) return false;
         if (initialized && direct) {
             ComPtr<ID3D12Device> actual;
@@ -346,7 +353,19 @@ struct wds_directstorage_loader::impl {
         // The stock loader may have written small tensors/padding between
         // direct reads. Those writes have completed in the backend setter;
         // publish the interop fence before this tensor's first storage read.
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            throw std::runtime_error("WDS DirectStorage pre-transfer CUDA synchronization failed");
         publish_cuda();
+        // For qualification, compare actual destination bytes with the original
+        // mapped GGUF range. No tensor is accepted merely because a fence fired.
+        const char * verify_env = std::getenv("WDS_LLAMA_DIRECTSTORAGE_VERIFY");
+        const bool verify = !verify_env || std::strcmp(verify_env, "0") != 0;
+        constexpr size_t verify_chunk = 4ull << 20;
+        std::vector<unsigned char> actual;
+        if (verify && reference) actual.resize(std::min(verify_chunk, bytes));
+        if (verify && !reference) return false; // final allocation qualification needs an independent mapped source
+        LLAMA_LOG_DEBUG("WDS DirectStorage: tensor=%s offset=%zu bytes=%zu device=%d path=%s\n",
+            tensor->name, offset, bytes, id, direct ? "final" : "staged");
         for (size_t copied = 0; copied < bytes;) {
             // Direct final destinations need no staging reuse; submit up to 32 chunks per batch.
             size_t batch = std::min(direct ? 32 * chunk : staging_size, bytes - copied);
@@ -368,6 +387,7 @@ struct wds_directstorage_loader::impl {
                 req.Destination.Buffer.Size = count;
                 queue->EnqueueRequest(&req);
             }
+            queue->EnqueueStatus(status.Get(), 0);
             queue->EnqueueSignal(fence.Get(), next);
             queue->Submit();
             DWORD wait = WaitForSingleObject(event.value, 30000);
@@ -385,7 +405,8 @@ struct wds_directstorage_loader::impl {
             wait_params.params.fence.value = next;
             if (cudaWaitExternalSemaphoresAsync(&completion, &wait_params, 1, stream) != cudaSuccess)
                 throw std::runtime_error("WDS DirectStorage CUDA fence wait failed; restart mapped");
-            if (errors.FailureCount || FAILED(errors.FirstFailure.HResult)) {
+            if (!status->IsComplete(0) || FAILED(status->GetHResult(0)) ||
+                errors.FailureCount || FAILED(errors.FirstFailure.HResult)) {
                 if (cudaStreamSynchronize(stream) != cudaSuccess)
                     throw std::runtime_error("WDS DirectStorage CUDA synchronization failed");
                 // Final allocations have been written by another API. Restart the whole
@@ -403,6 +424,18 @@ struct wds_directstorage_loader::impl {
                 // Signal after the copy in the same stream, before reusing the staging bytes.
                 publish_cuda();
             }
+            if (verify && reference) {
+                for (size_t at = 0; at < batch; at += verify_chunk) {
+                    const size_t count = std::min(verify_chunk, batch - at);
+                    if (cudaMemcpy(actual.data(), static_cast<const char *>(tensor->data) + copied + at,
+                            count, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(actual.data(), static_cast<const char *>(reference) + copied + at, count) != 0) {
+                        LLAMA_LOG_ERROR("WDS DirectStorage: byte verification failed tensor=%s offset=%zu size=%zu\n",
+                            tensor->name, copied + at, count);
+                        throw std::runtime_error("WDS DirectStorage tensor bytes differ from GGUF; restart mapped");
+                    }
+                }
+            }
             copied += batch;
         }
         loaded_bytes += bytes; ++loaded_tensors;
@@ -416,8 +449,8 @@ wds_directstorage_loader::wds_directstorage_loader() {
     if (enabled()) p = std::make_unique<impl>();
 }
 wds_directstorage_loader::~wds_directstorage_loader() = default;
-bool wds_directstorage_loader::load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes) {
-    return p && p->load(file, offset, tensor, bytes);
+bool wds_directstorage_loader::load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes, const void * reference) {
+    return p && p->load(file, offset, tensor, bytes, reference);
 }
 
 wds_directstorage_weight_scope::wds_directstorage_weight_scope(ggml_backend_dev_t device,

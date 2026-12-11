@@ -15,7 +15,7 @@ public:
     ~wds_directstorage_loader();
     wds_directstorage_loader(const wds_directstorage_loader &) = delete;
     wds_directstorage_loader & operator=(const wds_directstorage_loader &) = delete;
-    bool load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes);
+    bool load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes, const void * reference = nullptr);
 private:
     struct impl;
     std::unique_ptr<impl> p;

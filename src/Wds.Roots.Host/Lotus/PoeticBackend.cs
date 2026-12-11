@@ -173,7 +173,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
             var residency=new ModelResidencyManager();
             var loadPlan=await residency.PrepareAsync(p.Settings.EnginePath,string.Join(" ",start.ArgumentList),
                 p.Settings.ModelPath,null,start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
-                new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu&&!forceMapped},false,ct);
+                new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu&&!forceMapped,RequireQualifiedNativeStorage=true},false,ct);
             if(forceMapped)loadPlan=loadPlan.BufferedFallback();
             int originalArguments=start.ArgumentList.Count;
             async Task<PoeticBackend> StartOwnedAsync(ModelLoadPlan plan)

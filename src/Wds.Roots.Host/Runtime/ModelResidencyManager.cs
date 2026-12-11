@@ -8,17 +8,18 @@ namespace Wds.Roots.Host.Runtime;
 internal sealed class ModelResidencySettings
 {
     public bool PreferDirectIoOnSsd { get; set; }=true;
+    public bool RequireQualifiedNativeStorage {get;set;}
     public int MaxPrefetchMiB { get; set; }=512;
     // Explicitly permits CPU-resident MoE experts. Dense GPU inference is unchanged.
     public bool AllowMoeHostExperts { get; set; }
     public int MoeCacheMiB { get; set; }
 }
-internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false)
+internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false,bool LegacyNativeDirectStorage=false)
 {
     internal static ModelEngineCapabilities Parse(string help)
     {
         bool Has(string name)=>Regex.IsMatch(help,@"(?<![\w-])"+Regex.Escape(name)+@"(?![\w-])",RegexOptions.CultureInvariant);
-        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal));
+        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v2",StringComparison.Ordinal),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal));
     }
 }
 internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,bool AutomaticDirectIo,
@@ -134,17 +135,17 @@ internal sealed class ModelResidencyManager
         string? overrideDs=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_DIRECTSTORAGE",StringComparison.OrdinalIgnoreCase)).Value;
         overrideDs??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_DIRECTSTORAGE");
         bool native=!explicitLoad&&!useMoe&&caps.LoadMode&&ChooseNativeStorage(medium,caps.NativeDirectStorage,true,
-            settings.PreferDirectIoOnSsd&&(overrideDs==null||overrideDs=="1"),warm.Contains(key),IsQuarantined(key),metadata.total);
+            settings.PreferDirectIoOnSsd&&overrideDs=="1",warm.Contains(key),IsQuarantined(key),metadata.total);
         // Windows b11960's ordinary dio flag does not guarantee unbuffered reads.
         // The patched loader uses none (non-mapped) and its own DirectStorage queue.
-        bool useDirect=native||(!caps.NativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
-        if(!explicitLoad&&caps.NativeDirectStorage){
+        bool useDirect=native||(!settings.RequireQualifiedNativeStorage&&!caps.NativeDirectStorage&&!caps.LegacyNativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
+        if(!explicitLoad&&(caps.NativeDirectStorage||caps.LegacyNativeDirectStorage)){
             empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
-            string? final=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_DIRECTSTORAGE_FINAL",StringComparison.OrdinalIgnoreCase)).Value;
-            final??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_DIRECTSTORAGE_FINAL");
-            empty["WDS_LLAMA_DIRECTSTORAGE_FINAL"]=native&&FinalAllocationRequested(final)?"1":"0";
+            // Shared final allocations are disabled in v2 until independently
+            // qualified. The staged path keeps the ordinary mmap allocation.
+            empty["WDS_LLAMA_DIRECTSTORAGE_FINAL"]="0";
         }
-        string selected=explicitLoad?"":native?" --load-mode none":useDirect?direct:mapped;
+        string selected=explicitLoad?"":native?mapped:useDirect?direct:mapped;
         string mode=explicitLoad?"explicit":native?"directstorage-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
         if(!explicitLoad&&!useDirect&&(prefetch||medium==ModelMedium.Rotational)){
             long budget=PrefetchBudget(ModelStorage.AvailableRam(),settings.MaxPrefetchMiB);

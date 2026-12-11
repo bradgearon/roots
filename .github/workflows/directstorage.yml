@@ -25,7 +25,7 @@ jobs:
           $cuda=Get-Content build/llama-directstorage-b11960/ggml/src/ggml-cuda/ggml-cuda.cu -Raw
           if (!$cuda.Contains('roots_cuda_kv::run')) { throw "Roots KV patch lost" }
           $arg=Get-Content build/llama-directstorage-b11960/common/arg.cpp -Raw
-          if (!$arg.Contains('wds-directstorage-cuda-v1')) { throw "Native capability missing" }
+          if (!$arg.Contains('wds-directstorage-cuda-v2')) { throw "Native capability missing" }
           if ([regex]::Matches($model,'wds_directstorage_weight_scope weight_scope').Count -ne 1) { throw "Weight scope missing or duplicated" }
           if ([regex]::Matches($cuda,'wds_shared_weight_create\(').Count -ne 1) { throw "Final allocator missing or duplicated" }
       - name: Compile native bridge against actual CUDA and DirectStorage headers

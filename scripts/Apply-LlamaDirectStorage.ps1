@@ -42,6 +42,36 @@ if (!$s.Contains('WDS_LLAMA_DIRECTSTORAGE')) {
         if (from_mapping) {
 '@
 }
+if (!$s.Contains('WDS loader v2:')) {
+    $s = Replace-Once $s @'
+#ifdef WDS_LLAMA_DIRECTSTORAGE
+        // The native loader has already validated the GGUF weight offset and byte length.
+        // Leave mapped/lazy/validated/host/split tensors on the existing code path.
+        if (!from_mapping && !check_tensors && directstorage.load(*files.at(weight->idx), weight->offs, cur, n_size)) {
+            size_done += n_size;
+            continue;
+        }
+#endif
+        if (from_mapping) {
+'@ @'
+#ifdef WDS_LLAMA_DIRECTSTORAGE
+        // WDS loader v2: staged reads use normal mapped model allocation.
+        // Do not intercept lazy tensors or mix with native async uploads.
+        if (!check_tensors && !lazy.has(cur) && weight->tensor &&
+                ggml_nbytes(weight->tensor) == n_size && weight->tensor->type == cur->type &&
+                cur->buffer && cur->data && !ggml_backend_buffer_is_host(cur->buffer)) {
+            const void * reference = from_mapping
+                ? static_cast<const uint8_t *>(mappings.at(weight->idx)->addr()) + weight->offs
+                : nullptr;
+            if (directstorage.load(*files.at(weight->idx), weight->offs, cur, n_size, reference)) {
+                size_done += n_size;
+                continue;
+            }
+        }
+#endif
+        if (from_mapping) {
+'@
+}
 if (!$c.Contains('include(wds-directstorage.cmake)')) {
     $c += "`ninclude(wds-directstorage.cmake)`n"
 }
@@ -157,7 +187,7 @@ $arg=Join-Path $source 'common/arg.cpp'
 $common=Join-Path $source 'common/CMakeLists.txt'
 $a=[IO.File]::ReadAllText($arg)
 $cc=[IO.File]::ReadAllText($common)
-if (!$a.Contains('wds-directstorage-cuda-v1')) {
+if (!$a.Contains('wds-directstorage-cuda-v1') -and !$a.Contains('wds-directstorage-cuda-v2')) {
     $a=Replace-Once $a '        "- dio: use DirectIO if available\n",' @'
         "- dio: use DirectIO if available\n"
 #ifdef WDS_ROOTS_DIRECTSTORAGE_CAPABILITY
@@ -174,5 +204,6 @@ if(WIN32 AND GGML_CUDA AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND WDS_DIRECTSTORAGE_SDK
 endif()
 '@
 }
+$a=$a.Replace('wds-directstorage-cuda-v1','wds-directstorage-cuda-v2')
 [IO.File]::WriteAllText($arg,$a,$utf8)
 [IO.File]::WriteAllText($common,$cc,$utf8)

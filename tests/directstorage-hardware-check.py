@@ -29,8 +29,9 @@ def run(exe, model, log, mode, port, timeout):
     env = {k: v for k, v in env.items() if not k.upper().startswith("LLAMA_ARG_")}
     env["WDS_LLAMA_DIRECTSTORAGE"] = "1" if enabled else "0"
     env["WDS_LLAMA_DIRECTSTORAGE_FINAL"] = "1" if mode == "final" else "0"
+    env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1"
     args = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-            "--load-mode", "none" if enabled else "mmap", "-ngl", "all",
+            "--load-mode", "none" if mode == "final" else "mmap", "-ngl", "all",
             "--ctx-size", "2048", "--parallel", "1", "--no-warmup", "--fit", "off"]
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as output:
@@ -87,24 +88,22 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--port", default=18081, type=int)
     parser.add_argument("--timeout", default=180, type=int)
-    parser.add_argument("--minimum-final-mib", default=1, type=int,
-                        help="Require at least this much direct-to-final transfer; increase for release qualification.")
+    parser.add_argument("--minimum-staged-mib", default=1, type=int,
+                        help="Require at least this much staged transfer; increase for release qualification.")
     opt = parser.parse_args()
     engine, model = opt.engine.resolve(strict=True), opt.model.resolve(strict=True)
     folder = Path(tempfile.mkdtemp(prefix="wds-dstorage-"))
-    if opt.minimum_final_mib < 1:
-        parser.error("--minimum-final-mib must be positive")
+    if opt.minimum_staged_mib < 1:
+        parser.error("--minimum-staged-mib must be positive")
     # First run has no intentional prewarming by another test.
-    final = run(engine, model, folder / "final.log", "final", opt.port, opt.timeout)
     staged = run(engine, model, folder / "staged.log", "staged", opt.port, opt.timeout)
     mapped = run(engine, model, folder / "mapped.log", "mapped", opt.port, opt.timeout)
     tokens = lambda result: [x["tokens"] for x in result["outputs"]]
-    parity = tokens(final) == tokens(staged) == tokens(mapped)
-    qualified = (final["final_bytes"] >= opt.minimum_final_mib * 1024**2 and
-                 staged["staged_bytes"] > 0 and staged["final_bytes"] == 0 and
-                 mapped["directstorage_bytes"] == 0 and parity)
+    parity = tokens(staged) == tokens(mapped)
+    qualified = (staged["staged_bytes"] >= opt.minimum_staged_mib * 1024**2 and
+                 staged["final_bytes"] == 0 and mapped["directstorage_bytes"] == 0 and parity)
     report = {"qualified": qualified, "greedy_token_parity": parity,
-              "minimum_final_mib": opt.minimum_final_mib, "final": final, "staged": staged, "mapped": mapped,
+              "minimum_staged_mib": opt.minimum_staged_mib, "staged": staged, "mapped": mapped,
               "note": "Observed cache state, not a controlled cold-cache benchmark or exhaustive numerical proof."}
     (folder / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
