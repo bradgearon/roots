@@ -581,3 +581,71 @@ context/slot retirement before moving weights or vocabulary. External
 servers remain outside Roots ownership. No new server wake API, automatic
 model switching, concurrent CPU/GPU initialization, or live per-layer
 weight eviction is claimed by this cache patch.
+
+
+### Real server idle/wake pool and bounded retention
+
+The latest physical metadata-cache run measured median 880.388 ms
+model load (844.631 ms unbuffered IO, 35.757 ms remaining overhead),
+4.812 GB/s useful bandwidth, 13.449 ms GGUF phase and 0.002 ms
+vocabulary phase. Three warm reloads had directory and vocabulary
+hits, all four GPU buffers reused and matching greedy tokens.
+The separate cache-disabled control exited with code 1 before a
+completed pass; that A/B is not qualified. The report tool now
+includes a failed child's exit code, hex code and final log lines.
+A later report can diagnose the control without guessing at its cause.
+
+The real pinned llama-server instance now has an explicit native
+pool owner, on the same main thread that owns stock sleep/wake.
+It is disabled unless WDS_NVME_SERVER_POOL_MIB is set to a positive
+budget. WDS_NVME_SERVER_WARM_SECONDS=0 (default) trims the idle GPU
+pool immediately upon sleep while retaining CPU metadata. A positive
+value (1..3600) retains at most the configured GGML byte budget for
+that many seconds after idle park. A single deadline on the existing
+queue condition variable trims the idle pool, with no new polling
+thread or HTTP control endpoint. A wake before expiration may reuse
+idle allocations; a wake after expiration must allocate again. In
+both cases weights are still read from the original NVMe file.
+The pool never loans a live weight allocation or preserves old KV.
+Admission checks explicit single Vulkan device, fixed fit-off,
+mapped mode, local decoder-only single-file GGUF, no projector,
+speculative model, LoRA, KV overrides or tensor placement overrides,
+no saved slot path, RAM prompt cache or Roots sparse-KV modes, and
+positive idle sleep timeout. Default parsed sentinel arrays are allowed.
+The original read-only model is guarded for the server lifetime and
+its path pinned to the resolved volume-GUID path, so stock cached
+chat templates cannot accidentally refer to a changed model on wake.
+This may change the model_path in /props; the configured alias is
+unchanged. Model-file replacement requires stopping this owner.
+Managed router children and embedded CLI are excluded.
+
+Before recycling, the server checks there are no processing or
+deferred slots, synchronizes its context and destroys old slot
+samplers/batch and context before model destruction. An active
+realtime slot prevents idle park. On normal instance shutdown,
+destroy server/context first, trim/end the pool, then call backend
+shutdown. Logs distinguish begin, parked, woke, idle_trimmed,
+idle_expired and shutdown_trimmed; retained_bytes is actual idle
+GGML buffer capacity, not proof of physical WDDM free VRAM.
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+    python .\tests\vulkan-server-residency-check.py --engine <llama-server.exe> --model <absolute.gguf> --device Vulkan0 --pool-mib 4096 --idle-seconds 2 --warm-seconds 8
+
+The acceptance starts one authenticated loopback server, generates
+tokens, waits for native park, wakes within its warm lease, then
+parks and waits for expiry before waking again. Require real pool
+hits before expiry, zero retained capacity after trim, new allocations
+on the cold wake, CPU metadata hits on both wakes, complete unbuffered
+GPU verification and matching greedy tokens. --fast measures the same
+cycle without readback and sets a separate observed flag only. It
+stops only its owned server. Hardware testing remains necessary.
+
+The Roots Astro controller's existing hard unload/revocation still
+stops the owned process. No controller may report an unloaded model
+merely because the server is sleeping. Roots exact native Lotus
+processes currently explicitly disable sleep to preserve their slot
+checkpoint contract, so this change does not silently enable sleep
+or retain allocations in them. The standalone server integration
+is an actual native lifecycle, not automatic Six Stars adoption.
+The external Six Stars controller must opt in and report park vs
+release correctly before using warm retention in production.

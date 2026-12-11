@@ -81,3 +81,24 @@ reclaimed VRAM from a logical unload. Independent initialization
 overlap and predictive chunk paging must be justified by measured
 phases and explicit graph/fence dependencies; dense inference may
 not read an entire model from NVMe for each token.
+
+
+### Implemented standalone server retention
+
+The b11960 standalone Windows Vulkan server now has an opt-in native
+owner (WDS_NVME_SERVER_POOL_MIB) and finite post-park allocation lease
+(WDS_NVME_SERVER_WARM_SECONDS). It uses the actual server queue idle
+sleep/wake thread, excludes live/deferred slots and releases idle
+allocations on lease expiry. With zero lease it keeps only parsed
+metadata while asleep. The process guards the original single-file
+model until shutdown. This is an incremental prerequisite for the
+Astro controller, not a new remote model-management endpoint.
+Existing Astro unload/native-switch/pressure decisions remain hard
+process release; no new parked-state protocol is sent to a controller
+that has not implemented it. Existing Roots exact-slot processes retain
+--sleep-idle-seconds -1. Use the new physical server-residency acceptance
+before enabling a controller's warm policy. Runtime model A/B swapping
+through HTTP, independently evicting active layer weights, and predictive
+inference hydration remain separate work. The latest 35.757 ms
+nonstorage residual does not justify introducing unsafe concurrent
+initialization solely for the earlier 290 ms estimate.
