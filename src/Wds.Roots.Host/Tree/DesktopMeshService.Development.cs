@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using Wds.Roots.Api.Lotus;
+using Wds.Roots.Host.Runtime;
 
 namespace Wds.Roots.Host;
 
