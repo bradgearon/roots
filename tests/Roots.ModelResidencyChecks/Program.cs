@@ -31,3 +31,16 @@ try{
     Console.WriteLine("Actual test-file storage: "+ModelStorage.Probe(path));
 }finally{File.Delete(path);}
 Console.WriteLine("Model residency policy checks passed.");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v1").NativeDirectStorage,"native build capability");
+Check(!ModelEngineCapabilities.Parse("--load-mode MODE").NativeDirectStorage,"stock engine is not DirectStorage");
+Check(ModelResidencyManager.ChooseNativeStorage(ModelMedium.Nvme,true,true,true,false,false,128*MiB),"small native model");
+Check(!ModelResidencyManager.ChooseNativeStorage(ModelMedium.Ssd,false,true,true,false,false,2048*MiB),"unpatched engine");
+Check(!ModelResidencyManager.ChooseNativeStorage(ModelMedium.Ssd,true,false,true,false,false,2048*MiB),"CPU mode");
+Check(!ModelResidencyManager.ChooseNativeStorage(ModelMedium.Rotational,true,true,true,false,false,2048*MiB),"rotational disk");
+var directPlan=new ModelLoadPlan(" --load-mode none"," --load-mode mmap",true,new Dictionary<string,string>{{"WDS_LLAMA_DIRECTSTORAGE","1"}},"test","directstorage-requested");
+var info=new System.Diagnostics.ProcessStartInfo("llama-server");
+info.ArgumentList.Add("-m");info.ArgumentList.Add("spark.gguf");
+ModelResidencyManager.Apply(info,directPlan,2);
+ModelResidencyManager.Apply(info,directPlan.BufferedFallback(),2);
+Check(info.ArgumentList.SequenceEqual(new[]{"-m","spark.gguf","--load-mode","mmap"})&&info.Environment["WDS_LLAMA_DIRECTSTORAGE"]=="0","retry removes previous mode and disables direct storage");

@@ -13,18 +13,18 @@ internal sealed class ModelResidencySettings
     public bool AllowMoeHostExperts { get; set; }
     public int MoeCacheMiB { get; set; }
 }
-internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe)
+internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false)
 {
     internal static ModelEngineCapabilities Parse(string help)
     {
         bool Has(string name)=>Regex.IsMatch(help,@"(?<![\w-])"+Regex.Escape(name)+@"(?![\w-])",RegexOptions.CultureInvariant);
-        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"));
+        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal));
     }
 }
 internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,bool AutomaticDirectIo,
     IReadOnlyDictionary<string,string> Environment,string Fingerprint,string Mode)
 {
-    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback"};
+    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback",Environment=Environment.Concat(new[]{new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE","0")}).GroupBy(p=>p.Key,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last().Value,StringComparer.OrdinalIgnoreCase)};
 }
 
 // One owner of the load policy. The llama server itself owns immutable weight allocations and
@@ -81,6 +81,14 @@ internal sealed class ModelResidencyManager
         =>Math.Min((long)Math.Clamp(capMiB,0,2048)*MiB,Math.Max(0,available-2048*MiB)/8);
     internal static bool ChooseDirect(ModelMedium medium,bool supported,bool requestedWarm,bool warm,bool rejected,long bytes,bool enabled)
         =>enabled&&supported&&!requestedWarm&&!warm&&!rejected&&bytes>=1024*MiB&&(medium is ModelMedium.Ssd or ModelMedium.Nvme);
+    internal static bool ChooseNativeStorage(ModelMedium medium,bool advertised,bool gpu,bool enabled,bool warm,bool rejected,long bytes)
+        =>advertised&&gpu&&enabled&&!warm&&!rejected&&bytes>=64*MiB&&(medium is ModelMedium.Ssd or ModelMedium.Nvme);
+    internal static void Apply(ProcessStartInfo start,ModelLoadPlan plan,int originalArguments)
+    {
+        while(start.ArgumentList.Count>originalArguments)start.ArgumentList.RemoveAt(start.ArgumentList.Count-1);
+        foreach(string arg in plan.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries))start.ArgumentList.Add(arg);
+        foreach(var pair in plan.Environment)start.Environment[pair.Key]=pair.Value;
+    }
     internal async Task<ModelLoadPlan> PrepareAsync(string exe,string args,string? path,string? projector,
         IReadOnlyDictionary<string,string> env,ModelResidencySettings settings,bool prefetch,CancellationToken ct)
     {
@@ -109,9 +117,16 @@ internal sealed class ModelResidencyManager
         string extra=useMoe?" --cpu-moe --moe-cache-mib "+Math.Clamp(settings.MoeCacheMiB,1,65536):"";
         if(useMoe&&medium is not (ModelMedium.Ssd or ModelMedium.Nvme))empty["LLAMA_MOE_CACHE_DIRECT_IO"]="0";
         // MoE disk reads require mapped host experts; do not combine with full-file direct loading.
-        bool useDirect=!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),rejectedDirect.Contains(key),metadata.total,settings.PreferDirectIoOnSsd);
-        string selected=explicitLoad?"":useDirect?direct:mapped;
-        string mode=explicitLoad?"explicit":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
+        string? overrideDs=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_DIRECTSTORAGE",StringComparison.OrdinalIgnoreCase)).Value;
+        overrideDs??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_DIRECTSTORAGE");
+        bool native=!explicitLoad&&!useMoe&&caps.LoadMode&&ChooseNativeStorage(medium,caps.NativeDirectStorage,true,
+            settings.PreferDirectIoOnSsd&&(overrideDs==null||overrideDs=="1"),warm.Contains(key),rejectedDirect.Contains(key),metadata.total);
+        // Windows b11960's ordinary dio flag does not guarantee unbuffered reads.
+        // The patched loader uses none (non-mapped) and its own DirectStorage queue.
+        bool useDirect=native||(!caps.NativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),rejectedDirect.Contains(key),metadata.total,settings.PreferDirectIoOnSsd));
+        if(!explicitLoad&&caps.NativeDirectStorage)empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
+        string selected=explicitLoad?"":native?" --load-mode none":useDirect?direct:mapped;
+        string mode=explicitLoad?"explicit":native?"directstorage-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
         if(!explicitLoad&&!useDirect&&(prefetch||medium==ModelMedium.Rotational)){
             long budget=PrefetchBudget(ModelStorage.AvailableRam(),settings.MaxPrefetchMiB);
             if(budget>0)await Task.Run(()=>WarmPrefix(files,budget,ct),ct);

@@ -32,7 +32,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
         var cache=IntelligenceCacheLayout.FromProvider(architecture,s);
         // File length is used only for Astro memory budgeting.
         return Task.FromResult(new PoeticPrepared(s,IntelligenceStateProfile.Create(s,cache),
-            new FileInfo(s.ModelPath).Length,cache));
+            ModelResidencyManager.Files(s.ModelPath,null).Sum(path=>new FileInfo(path).Length),cache));
     }
 
     // Local persisted checkpoints need a generation fence even though the
@@ -165,29 +165,48 @@ internal sealed class PoeticBackend : IAsyncDisposable
         var quest=new QuestLog();
         ManagedModelProcess? owned=null;HttpClient? client=null;
         try{
-            // Preserve exact patched KV/weight layout and GPU device selection. Storage policy
-            // applies on every launch; direct I/O remains gated until native parity is qualified.
+            // Preserve existing KV flags. The actual installed engine advertises the native loader.
+            // No model-name-based routing and no change to the native state ABI.
             var residency=new ModelResidencyManager();
             var loadPlan=await residency.PrepareAsync(p.Settings.EnginePath,string.Join(" ",start.ArgumentList),
                 p.Settings.ModelPath,null,start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
-                new ModelResidencySettings{PreferDirectIoOnSsd=false},false,ct);
-            foreach(string arg in loadPlan.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries))start.ArgumentList.Add(arg);
-            foreach(var pair in loadPlan.Environment)start.Environment.TryAdd(pair.Key,pair.Value);
-            ct.ThrowIfCancellationRequested();
-            owned=ManagedModelProcess.Start(start,line=>{
-                quest.Observe(line);
-                diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
-            },name:"Poetic Lotus");
-            diagnostic?.Invoke("Native process started; PID="+owned.ProcessId+". Waiting for health/model/slot readiness.");
-            client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){
-                BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
-                MaxResponseContentBufferSize=2*1024*1024};
-            client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
-            var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic);
-            await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
-            residency.MarkReady(loadPlan);
-            diagnostic?.Invoke("Native server ready.");
-            return instance;
+                new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu},false,ct);
+            int originalArguments=start.ArgumentList.Count;
+            async Task<PoeticBackend> StartOwnedAsync(ModelLoadPlan plan)
+            {
+                ct.ThrowIfCancellationRequested();
+                RuntimePort.EnsureAvailable(Port);
+                ModelResidencyManager.Apply(start,plan,originalArguments);
+                quest=new QuestLog();
+                diagnostic?.Invoke("Model residency: "+plan.Mode);
+                owned=ManagedModelProcess.Start(start,line=>{
+                    quest.Observe(line);
+                    if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal))
+                        RootsDailyLog.Write("Lotus",line);
+                    diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
+                },name:"Poetic Lotus");
+                diagnostic?.Invoke("Native process started; PID="+owned.ProcessId+". Waiting for health/model/slot readiness.");
+                client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){
+                    BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
+                    MaxResponseContentBufferSize=2*1024*1024};
+                client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
+                var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic);
+                await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
+                residency.MarkReady(plan);
+                diagnostic?.Invoke("Native server ready.");
+                return instance;
+            }
+            try{return await StartOwnedAsync(loadPlan);}
+            catch(Exception e) when(loadPlan.AutomaticDirectIo&&!ct.IsCancellationRequested&&
+                e is IOException or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception)
+            {
+                client?.Dispose();client=null;
+                if(owned!=null){var exit=owned.ExitTask;await owned.DisposeAsync();owned=null;await exit.WaitAsync(TimeSpan.FromSeconds(5),ct);}
+                residency.RejectDirect(loadPlan);
+                diagnostic?.Invoke("Native DirectStorage startup unsuccessful; retrying mapped loading: "+e.Message);
+                return await StartOwnedAsync(loadPlan.BufferedFallback());
+            }
+
         }catch{
             client?.Dispose();if(owned!=null)await owned.DisposeAsync();DeleteScratch(dir);throw;
         }

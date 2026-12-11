@@ -1,0 +1,10 @@
+# Included from llama/src/CMakeLists.txt after the llama target is defined.
+if(WIN32 AND GGML_CUDA AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND WDS_DIRECTSTORAGE_SDK)
+    find_package(CUDAToolkit REQUIRED)
+    find_path(WDS_DIRECTSTORAGE_INCLUDE dstorage.h PATHS "${WDS_DIRECTSTORAGE_SDK}/native/include" "${WDS_DIRECTSTORAGE_SDK}/include" NO_DEFAULT_PATH REQUIRED)
+    target_sources(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}/wds-directstorage-loader.cpp")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/wds-directstorage-loader.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    target_include_directories(llama PRIVATE "${WDS_DIRECTSTORAGE_INCLUDE}")
+    target_compile_definitions(llama PRIVATE WDS_LLAMA_DIRECTSTORAGE=1)
+    target_link_libraries(llama PRIVATE CUDA::cudart d3d12 dxgi)
+endif()

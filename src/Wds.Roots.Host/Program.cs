@@ -127,15 +127,13 @@ try
         Console.WriteLine($"PLaMo model: {model}");
         Console.WriteLine($"PLaMo log: {RootsDailyLog.CurrentPath}");
         var residency = new ModelResidencyManager();
-        var residencySettings = new ModelResidencySettings { PreferDirectIoOnSsd = supervisor.SelectedBackend != "cpu" };
+        var residencySettings = new ModelResidencySettings { PreferDirectIoOnSsd = supervisor.SelectedBackend == "cuda" };
         var loadPlan = await residency.PrepareAsync(exe, string.Join(" ",start.ArgumentList), model, null,
             start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),residencySettings,false,quit.Token);
         int originalArguments=start.ArgumentList.Count;
         void ApplyLoadPlan(ModelLoadPlan plan)
         {
-            while(start.ArgumentList.Count>originalArguments)start.ArgumentList.RemoveAt(start.ArgumentList.Count-1);
-            foreach(string arg in plan.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries))start.ArgumentList.Add(arg);
-            foreach(var pair in plan.Environment)start.Environment.TryAdd(pair.Key,pair.Value);
+            ModelResidencyManager.Apply(start,plan,originalArguments);
         }
         async Task StartOwnedAsync(ModelLoadPlan plan)
         {

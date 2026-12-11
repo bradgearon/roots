@@ -1,0 +1,49 @@
+name: DirectStorage native patch checks
+on:
+  push:
+    branches: [feature/virtual-intelligence-residency]
+  pull_request:
+    paths: ['native/llama-directstorage/**', 'scripts/*DirectStorage.ps1', '.github/workflows/directstorage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  patch:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply pinned upstream native hook twice
+        shell: pwsh
+        run: |
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-directstorage-b11960" -PatchOnly
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-directstorage-b11960" -PatchOnly
+          git -C build/llama-directstorage-b11960 diff --check
+          if ($LASTEXITCODE -ne 0) { throw "Patch check failed" }
+          $source=Get-Content build/llama-directstorage-b11960/src/llama-model-loader.cpp -Raw
+          if ([regex]::Matches($source,'directstorage.load\(').Count -ne 1) { throw "Native load hook missing or duplicated" }
+          $model=Get-Content build/llama-directstorage-b11960/src/llama-model.cpp -Raw
+          $cuda=Get-Content build/llama-directstorage-b11960/ggml/src/ggml-cuda/ggml-cuda.cu -Raw
+          if (!$cuda.Contains('roots_cuda_kv::run')) { throw "Roots KV patch lost" }
+          $arg=Get-Content build/llama-directstorage-b11960/common/arg.cpp -Raw
+          if (!$arg.Contains('wds-directstorage-cuda-v1')) { throw "Native capability missing" }
+          if ([regex]::Matches($model,'wds_directstorage_weight_scope weight_scope').Count -ne 1) { throw "Weight scope missing or duplicated" }
+          if ([regex]::Matches($cuda,'wds_shared_weight_create\(').Count -ne 1) { throw "Final allocator missing or duplicated" }
+      - name: Compile native bridge against actual CUDA and DirectStorage headers
+        shell: pwsh
+        run: |
+          $sdk=Join-Path $PWD "build/dstorage-sdk"
+          Invoke-WebRequest https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.3.0/microsoft.direct3d.directstorage.1.3.0.nupkg -OutFile build/dstorage.zip
+          Expand-Archive build/dstorage.zip $sdk -Force
+          if (!(Test-Path "$sdk/native/include/dstorage.h")) { throw "SDK headers missing" }
+          foreach ($part in @("cuda_cudart","cuda_nvcc")) {
+            $archive="$part-windows-x86_64-12.6.77-archive"
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$part/windows-x86_64/$archive.zip" -OutFile "build/$part.zip"
+            Expand-Archive "build/$part.zip" "build/$part" -Force
+          }
+          $runtime=(Get-ChildItem build/cuda_cudart -Directory | Select-Object -First 1).FullName
+          $compiler=(Get-ChildItem build/cuda_nvcc -Directory | Select-Object -First 1).FullName
+          $upstream=(Resolve-Path build/llama-directstorage-b11960).Path
+          cmake -S native/llama-directstorage/compile-check -B build/bridge-check -A x64 "-DLLAMA_SOURCE=$upstream" "-DDSTORAGE_INCLUDE=$sdk/native/include" "-DCUDART_INCLUDE=$runtime/include" "-DCUDA_CRT_INCLUDE=$compiler/include"
+          if ($LASTEXITCODE -ne 0) { throw "Native bridge configure failed" }
+          cmake --build build/bridge-check --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Native bridge compilation failed" }

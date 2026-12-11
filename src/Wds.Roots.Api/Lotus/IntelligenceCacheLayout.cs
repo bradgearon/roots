@@ -24,7 +24,7 @@ public sealed record IntelligenceCacheLayout(
         _=>"llama.slot-v4"
     };
     public string CompatibilityKey=>$"roots.cache-adapter.v1|{Architecture}|{Topology}|{Format}|quest={QuestPages}|shared={MayShareLayerStorage}";
-    public static bool Supports(string? architecture)=>architecture is "llama" or "qwen2" or "qwen3" or "gemma4";
+    public static bool Supports(string? architecture)=>architecture is "llama" or "qwen2" or "qwen3" or "gemma4" or "spark2_5";
     public static bool SupportsSparse(string? architecture)=>architecture is "llama" or "qwen2" or "qwen3";
     public static bool ValidMode(string? mode)=>mode is Auto or Exact or Paged;
     public static IntelligenceCacheLayout Select(string architecture,string mode,int gpuLayers,int questPages)
