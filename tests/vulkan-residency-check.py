@@ -8,6 +8,7 @@ no-readback reloads. No model file is modified.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import statistics
@@ -44,6 +45,12 @@ def parse(log):
         timings=fields_in("WDS Vulkan NVMe timing: ")
         phases=fields_in("WDS pool phase: ")
         phase=phases[-1] if phases else {}
+        metadata_rows=fields_in("WDS Vulkan metadata cache: ")
+        metadata_cache={k:float(v) if "." in v else int(v)
+                        for k,v in (metadata_rows[-1] if metadata_rows else {}).items()}
+        init_phases={}
+        for name,value in re.findall(r"WDS Vulkan model phase: phase=(\w+) ms=([\d.]+)",section):
+            init_phases[name]=init_phases.get(name,0.0)+float(value)
         fast_bytes=sum(int(x.get("fast_bytes",0)) for x in admissions)
         n=s.get("candidate_bytes",0)
         clean=(n>0 and s.get("unbuffered_bytes")==n
@@ -65,6 +72,7 @@ def parse(log):
                        "inference_ms":float(phase["inference_ms"]) if "inference_ms" in phase else None,
                        "release_ms":float(phase["release_ms"]) if "release_ms" in phase else None,
                        "verify_requested":int(phase["verify"]) if "verify" in phase else None,
+                       "metadata_cache":metadata_cache,"init_phases_ms":init_phases,
                        "queue":queue,"pool_events":events,"pool_releases":releases})
     return passes
 
@@ -84,6 +92,56 @@ def check_passes(run, fast_reloads):
         elif reference[x["model"]]!=(x["tokens"],x["candidate_bytes"]): return False
     return True
 
+def metadata_hits(run):
+    """Require both real parsed-directory and tokenizer hits on repeats."""
+    if run is None: return False
+    seen=set()
+    repeated=0
+    for x in run["passes"]:
+        m=x["metadata_cache"]
+        if m.get("enabled")!=1 or m.get("published")!=1 or not m.get("prefix_bytes"):
+            return False
+        repeat=x["model"] in seen
+        if bool(m.get("metadata_hit"))!=repeat or bool(m.get("vocab_hit"))!=repeat:
+            return False
+        if repeat: repeated+=1
+        seen.add(x["model"])
+    return repeated>0
+
+def metadata_compare(baseline, optimized, fast_reloads):
+    a,b=baseline["passes"],optimized["passes"]
+    same=(check_passes(baseline,fast_reloads) and check_passes(optimized,fast_reloads)
+          and metadata_hits(optimized) and
+          all(x["metadata_cache"].get("enabled")==0 and
+              x["metadata_cache"].get("metadata_hit")==0 and
+              x["metadata_cache"].get("vocab_hit")==0 for x in a) and
+          all(x["model"]==y["model"] and x["tokens"]==y["tokens"] and
+              x["candidate_bytes"]==y["candidate_bytes"] and
+              x["verified_unbuffered"]==y["verified_unbuffered"] and
+              x["queue"]["configured_depth"]==y["queue"]["configured_depth"] and
+              x["queue"]["chunk_bytes"]==y["queue"]["chunk_bytes"] and
+              x["reused_bytes"]==y["reused_bytes"] and
+              x["fresh_bytes"]==y["fresh_bytes"] and x["hits"]==y["hits"]
+              for x,y in zip(a,b)))
+    report={"qualified":same,"baseline":baseline,
+            "note":"Two exclusive pool sessions with identical IO, weight coverage and verification schedule. No automatic model-server integration. System/drive conditions uncontrolled."}
+    if same:
+        rows=[]
+        for x,y in zip(a,b):
+            if not y["metadata_cache"]["metadata_hit"]: continue
+            row={"pass":x["pass"],"model":x["model"]}
+            for label,p in (("uncached",x),("cached",y)):
+                row[label+"_load_ms"]=p["load_ms"]
+                row[label+"_storage_ms"]=p["storage_ms"]
+                row[label+"_nonstorage_ms"]=p["load_ms"]-p["storage_ms"]-p["gpu_verify_ms"]
+                row[label+"_gguf_ms"]=p["init_phases_ms"].get("gguf")
+                row[label+"_vocab_ms"]=p["init_phases_ms"].get("vocab")
+            rows.append(row)
+        report["warm_passes"]=rows
+        report["warm_medians"]={key:statistics.median(row[key] for row in rows)
+            for key in rows[0] if key.endswith("_ms") and all(row[key] is not None for row in rows)}
+    return report
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--engine",type=Path,required=True,help="roots-vulkan-residency-check.exe")
@@ -94,20 +152,27 @@ def main():
     p.add_argument("--timeout",type=int,default=600)
     p.add_argument("--pool-only",action="store_true",help="Diagnose pool release without repeating the no-pool control; not full A/B qualification")
     p.add_argument("--fast-reloads",action="store_true",help="Verify each model on first use, then benchmark no-readback reloads; separate qualification status")
+    p.add_argument("--compare-metadata-cache",action="store_true",help="Same-pool A/B: cache disabled then enabled; requires --pool-only")
+    p.add_argument("--no-metadata-cache",action="store_true",help="Disable parsed GGUF/vocabulary caching for this run")
     opt=p.parse_args()
+    if opt.compare_metadata_cache and (not opt.pool_only or opt.no_metadata_cache):
+        p.error("--compare-metadata-cache requires --pool-only and is incompatible with --no-metadata-cache")
     if not 1<=opt.pool_mib<=65536 or not re.fullmatch(r"Vulkan\d+",opt.device):
         p.error("pool budget 1..65536 MiB and Vulkan device required")
     exe=opt.engine.resolve(strict=True)
     a=opt.model.resolve(strict=True)
     b=(opt.other_model or opt.model).resolve(strict=True)
     folder=Path(tempfile.mkdtemp(prefix="wds-vulkan-pool-"))
-    def run(name,mib):
+    def run(name,mib,cache=None):
         log=folder/(name+".log")
         print(f"{name}: A -> B -> A -> A, pool={mib} MiB; log={log}",flush=True)
         with log.open("w",encoding="utf-8") as f:
             args=[str(exe),str(a),str(b),opt.device,str(mib)]
             if opt.fast_reloads: args.append("--fast-reloads")
-            proc=subprocess.run(args,cwd=exe.parent,
+            env=os.environ.copy()
+            if cache is not None: env["WDS_NVME_METADATA_CACHE"]="1" if cache else "0"
+            elif opt.no_metadata_cache: env["WDS_NVME_METADATA_CACHE"]="0"
+            proc=subprocess.run(args,cwd=exe.parent,env=env,
                                 stdout=f,stderr=subprocess.STDOUT,timeout=opt.timeout)
         passes=parse(log)
         return {"exit_code":proc.returncode,"passes":passes,"log":str(log)}
@@ -118,8 +183,11 @@ def main():
         p.error("Pool-v7 backend not loaded; rebuild matching binaries with -ResidencyCheck")
     if opt.fast_reloads and "fast_reloads=1" not in probe.stdout:
         p.error("Fast reload support missing; rebuild with -ResidencyCheck")
+    if (opt.compare_metadata_cache or opt.no_metadata_cache) and "metadata_cache=1" not in probe.stdout:
+        p.error("Metadata-cache support missing; rebuild with -ResidencyCheck")
     control=None if opt.pool_only else run("control",0)
-    pooled=run("pooled",opt.pool_mib)
+    uncached=run("pool-metadata-off",opt.pool_mib,False) if opt.compare_metadata_cache else None
+    pooled=run("pooled",opt.pool_mib,True if opt.compare_metadata_cache else None)
     c,r=control["passes"] if control else [],pooled["passes"]
     observed=(check_passes(pooled,opt.fast_reloads) and
               all(x["retained_bytes"]<=opt.pool_mib*2**20 for x in r)
@@ -133,12 +201,20 @@ def main():
     report={"qualified":qualified,"pool_observed":observed,"pool_only":opt.pool_only,"pool_mib":opt.pool_mib,
             "fast_reloads":opt.fast_reloads,"fast_reload_observed":observed and opt.fast_reloads,
             "fast_reload_qualified":fast_reload_qualified,"control":control,"pooled":pooled,
+            "metadata_cache_observed":observed and metadata_hits(pooled),
             "native_p2p_qualified":False,"note":"Exclusive same-process session. No KV, live inference paging or reuse of weight contents. Fast reloads skip byte readback only after a verified first load and must match its greedy tokens. Cache/driver contention uncontrolled."}
     if observed:
         warm=[x for x in r if x["hits"]>0 and (not opt.fast_reloads or x["fast_unbuffered"])]
         if warm:
             report["warm_medians"]={key:statistics.median(x[key] for x in warm)
                 for key in ("load_ms","decoded_ms","allocation_ms","storage_ms","gpu_verify_ms")}
+            report["warm_medians"]["nonstorage_ms"]=statistics.median(x["load_ms"]-x["storage_ms"]-x["gpu_verify_ms"] for x in warm)
+            for phase in ("gguf","model_devices","hparams","vocab","model_info","tensors"):
+                if all(phase in x["init_phases_ms"] for x in warm):
+                    report["warm_medians"][phase+"_ms"]=statistics.median(x["init_phases_ms"][phase] for x in warm)
+    if uncached is not None:
+        report["metadata_cache_comparison"]=metadata_compare(uncached,pooled,opt.fast_reloads)
+        observed=observed and report["metadata_cache_comparison"]["qualified"]
     if comparison_ok:
         report["comparison"]=[{"pass":x["pass"],"verify":x["verified_unbuffered"],
                                "control_alloc_ms":x["allocation_ms"],"pooled_alloc_ms":y["allocation_ms"],

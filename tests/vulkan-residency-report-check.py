@@ -7,12 +7,16 @@ spec=importlib.util.spec_from_file_location("residency",Path(__file__).with_name
 r=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r)
 
-def fixture(fast_reloads):
+def fixture(fast_reloads,metadata=False):
     text=[]
     for i,model in enumerate(("A","B","A","A"),1):
         verify=int(not fast_reloads or i<=2)
         n=4096
+        hit=int(metadata and i>2)
         text.extend((
+            f"WDS Vulkan metadata cache: enabled={int(metadata)} metadata_hit={hit} vocab_hit={hit} published={int(metadata)} prefix_bytes={8192 if metadata else 0} prefix_ms=0.020 invalidations=0",
+            f"WDS Vulkan model phase: phase=gguf ms={0.050 if hit else 0.250}",
+            f"WDS Vulkan model phase: phase=vocab ms={0.002 if hit else 0.500}",
             f"WDS Vulkan NVMe admission: examined=1 fast_bytes={0 if verify else n} verify={verify}",
             f"WDS Vulkan storage v2: tensors=1 unbuffered_bytes={n} buffered_bytes=0 edge_bytes=0 verified_bytes={n if verify else 0} candidate_bytes={n} fallback_bytes=0 shared_memory_bytes=0 skipped=0 unbuffered_failures=0 buffered_failures=0 read_ms=1.250 native_p2p_qualified=false",
             "WDS Vulkan NVMe setup: sector_plan_ms=0.100 sector_alloc_ms=0.024 sector_bind_ms=0.010",
@@ -41,4 +45,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not r.check_passes({"exit_code":0,"passes":r.parse(log)},True)
     log.write_text(fixture(True).replace("inflight_limit_bytes=67108864","inflight_limit_bytes=67108865",1),encoding="utf-8")
     assert not r.check_passes({"exit_code":0,"passes":r.parse(log)},True)
-print("Verified and fast reload report checks passed.")
+    log.write_text(fixture(True,False),encoding="utf-8")
+    baseline={"exit_code":0,"passes":r.parse(log)}
+    log.write_text(fixture(True,True),encoding="utf-8")
+    cached={"exit_code":0,"passes":r.parse(log)}
+    assert r.metadata_hits(cached) and not r.metadata_hits(baseline)
+    comparison=r.metadata_compare(baseline,cached,True)
+    assert comparison["qualified"]
+    assert comparison["warm_medians"]["cached_vocab_ms"]==0.002
+    assert comparison["warm_medians"]["uncached_vocab_ms"]==0.5
+    cached["passes"][-1]["metadata_cache"]["vocab_hit"]=0
+    assert not r.metadata_compare(baseline,cached,True)["qualified"]
+print("Verified, fast reload and metadata-cache report checks passed.")

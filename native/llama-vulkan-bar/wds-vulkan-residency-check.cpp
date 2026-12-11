@@ -27,7 +27,7 @@ int main(int argc,char ** argv) {
         ggml_backend_load_all();
         auto * reg=ggml_backend_reg_by_name("Vulkan");
         const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
-        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1\n",int(ok));
+        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 metadata_cache=1\n",int(ok));
         return ok?0:1;
     }
     const bool fast_reloads=argc==6 && std::strcmp(argv[5],"--fast-reloads")==0;

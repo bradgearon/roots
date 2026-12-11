@@ -53,3 +53,31 @@ python tests/directstorage-hardware-check.py --gds-probe --engine "<rebuilt llam
 The test starts only its owned engine twice, first in mapped mode with the probe and then a mapped baseline. It checks actual driver queries and generated greedy token IDs. Success is explicitly `probe_completed`, never native peer DMA qualification. Logs contain `provider=absent native_peer_bytes=0`. A negative or unknown driver capability is a valid observation and not a failed model load. Run with the GPU idle and a model that fits, on the NVMe volume. Physical hardware and Windows build validation are required.
 
 Remaining native port gate: obtain a supported NVIDIA Windows kernel peer-memory registration and revocation interface for the storage controller, as well as an OS-authorized file-to-NVMe DMA submission interface honoring filesystem extents, encryption, IOMMU, allocation residency, DMA visibility and cancellation. Then add the read-only direct-to-existing-weight-buffer path with registered allocation lifetime, bounded file reads, completion fencing, and fail-closed status before publishing the model. Qualification must prove byte integrity and inference parity plus real native DMA telemetry (not a CUDA copy or DirectStorage destination counter). Do not enable a fake provider or overwrite NVIDIA's signed driver.
+
+
+### Persistent Vulkan lifecycle integration boundary
+
+Hardware-qualified packed NVMe loading and the exclusive same-process
+allocation pool are now available in the native branch. The latest
+native metadata cache is deliberately not a second model owner.
+The existing resident Six Stars adapter borrows a live server and
+must not start/stop or replace it. Roots-owned process launchers
+currently release a process on revocation; that destroys its pool.
+
+Pinned b11960 server-context already has load_model(), destroy(), and
+handle_sleeping_state() called from the main server queue loop. A
+persistent integration should reuse that exclusive lifecycle rather
+than expose arbitrary model path changes over HTTP. The next gate is
+a host-authorized local lifecycle command that distinguishes warm
+park (retain bounded capacity) from real pressure/lease revocation
+(trim idle allocations and destroy live contexts), reports observed
+released bytes, and preserves generation/session identity. Contexts,
+samplers, pending tasks, speculative/projector state and native KV
+must be safely retired or checkpointed under their existing contracts
+before transferring any weight allocation or tokenizer ownership.
+Initial scope should be the qualified decoder-only, local NVMe Vulkan
+path. Do not automatically enable server sleep retention or claim
+reclaimed VRAM from a logical unload. Independent initialization
+overlap and predictive chunk paging must be justified by measured
+phases and explicit graph/fence dependencies; dense inference may
+not read an entire model from NVMe for each token.

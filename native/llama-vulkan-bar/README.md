@@ -518,3 +518,66 @@ same-process fast-reload measurements. It does not persist a model
 server across Roots model switches or implement runtime weight
 eviction. The actual pool is still explicitly activated via its API.
 A faster warm reload is a target, not a new hardware measurement.
+
+
+### Parsed GGUF directory and tokenizer cache (exclusive residency session)
+
+The physical fast-reload report on R: recorded 1,160.344 ms median
+native model load, 870.350 ms median storage, 0.023 ms allocation,
+zero GPU readback and 1,295.802 ms through eight generated tokens.
+All three warm passes transferred every admitted byte and reused all
+four buffers. The remaining approximately 290 ms is measured residual
+time, not yet attributed to a particular CPU subsystem. The test used
+one model path and skipped the separate no-pool control.
+
+The new cache only operates on the explicit pool lifecycle thread.
+It stores at most two parsed single-file GGUF entries with at most
+32 MiB raw header per entry (64 MiB total raw prefixes), plus parsed
+metadata and audited SPM/BPE tokenizer state. Token count is capped at
+524,288 and BPE merges at 1,048,576 for tokenizer retention. The raw
+header cap is not a cap on total heap use; parsed tables and token
+strings incur additional RAM. No disk sidecar is created.
+
+On admission, reopen the actual loader file object with a read share
+mode that denies writing/deletion; keep the guard through that load.
+Require a local volume identity, matching file identity and size, and
+compare every byte of the cached GGUF metadata prefix. No timestamp-only
+hit or filename-only identity. A changed prefix invalidates the entry.
+If a guard cannot be obtained or metadata exceeds limits, use the
+ordinary path. Shards, unsupported tokenizer families, explicit metadata
+overrides and tensor-placement overrides are not tokenizer cache hits.
+Each reuse creates a fresh GGML metadata context from the validated
+GGUF tensor directory; tensor bounds, sector packing and all GPU
+weight reads still run. The cache stores no model weights, file handles
+between loads, tensor addresses, context, KV or active inference state.
+Vocabulary retirement transfers the audited value fields, not the
+impl object containing the original owner's reference. Cache lifetime
+ends with the pool. Disable with WDS_NVME_METADATA_CACHE=0.
+
+Separate phase logs now measure GGUF parsing, model/device selection,
+hyperparameters, vocabulary, model info and tensor loading. Compare
+cache on/off while keeping both allocation pools enabled:
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+    python .\tests\vulkan-residency-check.py --engine <residency-exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --pool-only --fast-reloads --compare-metadata-cache
+
+A successful comparison requires real directory AND tokenizer cache
+hits on repeated model paths, no hits in the disabled control, identical
+weight routes, queue settings, pool capacity reuse, first-load byte
+verification and repeat greedy tokens. Optional --other-model tests
+two compatible single-file models. --no-metadata-cache permits a
+separate disabled run. Report includes warm medians for total, storage,
+residual initialization, GGUF and vocabulary phases. Physical speedup,
+different-model correctness and cache invalidation still require testing
+on the real engine; synthetic parser checks alone do not establish them.
+
+The upstream server already has a main-thread idle sleep/wake lifecycle.
+That is a useful integration point, but its sleep currently releases
+VRAM; retaining the GPU pool indiscriminately would break that contract.
+Do not enable it implicitly in Roots or Six Stars. A production lifecycle
+needs an explicit idle-retention vs pressure-release distinction, an
+acknowledged trim/end before Astro reports reclaimed memory, and safe
+context/slot retirement before moving weights or vocabulary. External
+servers remain outside Roots ownership. No new server wake API, automatic
+model switching, concurrent CPU/GPU initialization, or live per-layer
+weight eviction is claimed by this cache patch.
