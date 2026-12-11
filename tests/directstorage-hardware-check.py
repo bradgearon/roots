@@ -171,7 +171,13 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
         **{k:sum(x.get(k,0) for x in sector_records)
            for k in ("planned","incompatible","planned_bytes","allocation_bytes","padding_bytes","buffers")},
         "records":sector_records,
+        "rejections":[dict(re.findall(r"(\w+)=([^\s]+)",line))
+                      for line in re.findall(r"WDS Vulkan sector rejected: ([^\r\n]+)",text)],
+        "plans":[{k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)}
+                 for line in re.findall(r"WDS Vulkan sector plan: ([^\r\n]+)",text)],
     }
+    if mode in ("vulkan-bar","vulkan-fast") and portable["candidate_bytes"] and not portable["sector_allocation"]["planned"]:
+        print(f"{mode}: sector allocator did not admit weights; rejections={portable['sector_allocation']['rejections']}",flush=True)
     envelopes=portable["envelopes"]
     if envelopes.get("weight_bytes",0)>portable["unbuffered_bytes"]:
         raise RuntimeError(f"Envelope weight accounting exceeds actual unbuffered bytes; see {log}")

@@ -36,6 +36,12 @@ int main() {
         cursor=s.end;logical+=bytes;
     }
     if(cursor-logical>=719*2*sector) return 7;
+    // A dedicated tensor may exceed GGML's usual grouping target.
+    // Planning must not confuse it with the backend allocation limit.
+    constexpr size_t giant=1024ull*1024*1024+8192;
+    if(plan(32,giant,giant+8192,sector,16,0,1024ull*1024*1024,s) ||
+        !plan(32,giant,giant+8192,sector,16,0,SIZE_MAX,s) ||
+        s.tensor_offset!=32 || s.reserved<giant+32) return 8;
     std::printf("719 private tensor envelopes verified; logical_bytes=%zu reserved_bytes=%zu\n",logical,cursor);
     return 0;
 }

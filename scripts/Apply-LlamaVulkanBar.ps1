@@ -5,6 +5,13 @@ $head=git -C $source rev-parse HEAD
 if($LASTEXITCODE -ne 0 -or $head -ne '8642541b255bfb5dc39cd351a178be09013a55d6'){throw 'Vulkan BAR requires pinned b11960.'}
 $native=Join-Path (Split-Path $PSScriptRoot -Parent) 'native/llama-vulkan-bar'
 $utf8=[Text.UTF8Encoding]::new($false)
+# Avoid invalidating unchanged native sources (especially the Vulkan
+# backend include) on every incremental engine rebuild.
+function Copy-Changed([string]$from,[string]$to){
+    if (!(Test-Path -LiteralPath $to) -or (Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash) {
+        Copy-Item -LiteralPath $from -Destination $to -Force
+    }
+}
 function Replace-One([string]$s,[string]$a,[string]$b){
     $s=$s.Replace([string][char]13,'');$a=$a.Replace([string][char]13,'');$b=$b.Replace([string][char]13,'')
     if([regex]::Matches($s,[regex]::Escape($a)).Count -ne 1){throw "Vulkan BAR anchor mismatch: $a"}
@@ -52,7 +59,7 @@ if(!$v.Contains($inc)){
     }
     [IO.File]::WriteAllText($vkPath,$v,$utf8)
 }
-Copy-Item (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc') -Force
+Copy-Changed (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc')
 Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.enqueue(' {
     param($s)
     $old=@'
@@ -261,7 +268,7 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-sector-v4' {
     Replace-One $s 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n' 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\nwds-vulkan-sector-v4: GGUF-indexed private sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\n'
 }
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h')){
-    Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
+    Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
-Copy-Item (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h') -Force
+Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')
 Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter with bounded overlapped I/O.'

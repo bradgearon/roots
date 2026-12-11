@@ -290,3 +290,21 @@ log tails and exit codes on failures, and --mapped-only isolates startup
 with experimental storage disabled. Disable trace logging for subsequent
 performance runs (WDS_NVME_TRACE=0). Rebuild all matching binaries after
 the layout migration; no model or user data is modified.
+
+
+## Mixed tensor planning and admission diagnostics
+
+The next physical report completed the old 719-tensor route with byte
+and token equality, but had no sector allocation records. The previous
+planner could silently reject a whole context for one incompatible
+tensor or a tensor larger than the GGML grouping target. The planner
+now preserves ordinary slots for unsuitable owners, supports bounded
+same-context views of already enumerated owners, and treats the
+suballocation limit as a grouping target rather than a hard single
+tensor limit. Actual backend allocation still enforces device limits.
+Unsupported preallocated/foreign view layouts fall back as a context.
+Every refusal logs a reason, buffer type, and optional tensor name
+and byte count; the acceptance report includes these records. The
+physical cause of the earlier empty plan is not yet established.
+The patch copier preserves unchanged Vulkan source timestamps; this
+does not change upstream shader generator dependency rules.

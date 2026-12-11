@@ -152,17 +152,26 @@ wds_sector_scope::~wds_sector_scope() { active_sector_scope=previous; }
 // contexts are left completely untouched for the upstream allocator.
 bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_backend_buffer_type_t buft,
                              std::vector<ggml_backend_buffer_ptr> & out) {
-    if (!wds_vulkan_bar_enabled() || wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==0 ||
-        !active_sector_scope || !ctx || !buft || !out.empty() || !ml.use_mmap || ml.no_alloc || ml.check_tensors || ml.files.empty()) return false;
+    if (!wds_vulkan_bar_enabled()) return false;
+    auto reject=[&](const char * reason,const ggml_tensor * t=nullptr) {
+        std::fprintf(stderr,"WDS Vulkan sector rejected: reason=%s buft=%s tensor=%s bytes=%zu\n",
+            reason,buft?ggml_backend_buft_name(buft):"none",t?ggml_get_name(t):"none",t?ggml_nbytes(t):size_t(0));
+        std::fflush(stderr);
+        return false;
+    };
+    if (wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==0) return reject("disabled");
+    if (!active_sector_scope) return reject("missing_scope");
+    if (!ctx || !buft || !out.empty()) return reject("invalid_context");
+    if (!ml.use_mmap || ml.no_alloc || ml.check_tensors || ml.files.empty()) return reject("load_policy");
     auto * dev=ggml_backend_buft_get_device(buft);
-    if (!dev || buft!=ggml_backend_dev_buffer_type(dev) || ggml_backend_buft_is_host(buft)) return false;
+    if (!dev || buft!=ggml_backend_dev_buffer_type(dev) || ggml_backend_buft_is_host(buft)) return reject("non_default_device_buffer");
     auto * reg=ggml_backend_dev_backend_reg(dev);
     auto map=reg?reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4")):nullptr;
-    if (!map) return false;
+    if (!map) return reject("missing_v4_backend_callback");
     wds_vulkan_trace("sector allocation: plan begin");
     const size_t backend_align=ggml_backend_buft_get_alignment(buft);
     const size_t max_size=ggml_backend_buft_get_max_size(buft);
-    if (!wds_sector::power2(backend_align) || !max_size) return false;
+    if (!wds_sector::power2(backend_align) || !max_size) return reject("invalid_backend_alignment");
     // File handles are only used to query geometry here; the loader opens
     // its own identity-checked handles for actual transfers.
     std::vector<size_t> sectors(ml.files.size(),0);
@@ -175,26 +184,45 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     }
     struct placement {
         ggml_tensor * tensor;
-        size_t shard, file_offset, bytes, offset=0, group=0;
+        size_t shard, file_offset, bytes, alloc_bytes, offset=0, group=0;
         wds_sector::slot slot{};
-        bool padded=false;
+        bool padded=false, storage_eligible=false;
     };
     std::vector<placement> placements;
-    size_t logical=0;
+    std::vector<ggml_tensor *> views;
+    std::unordered_map<const ggml_tensor *,bool> owned;
+    size_t logical=0, ordinary_only=0;
     for (auto * t=ggml_get_first_tensor(ctx);t;t=ggml_get_next_tensor(ctx,t)) {
-        // No changes to views, split/synthetic tensors, preallocated or
-        // backend-expanded weights. A context is either safely planned
-        // or left to its original allocation implementation.
-        const auto * w=ml.get_weight(ggml_get_name(t));
-        if (!w || !w->tensor || w->idx>=ml.files.size() || t->data || t->buffer || t->view_src ||
-            t->view_offs || ml.lazy.has(t) || !ggml_is_contiguous(t) ||
-            w->tensor->type!=t->type || ggml_nbytes(w->tensor)!=ggml_nbytes(t) ||
-            ggml_backend_buft_get_alloc_size(buft,t)!=ggml_nbytes(t)) return false;
+        // Preserve upstream view ownership. A view is never an independent
+        // storage destination. Bind it only after its base is bound.
+        if (t->view_src) {
+            if (t->buffer || t->data) return reject("preallocated_view",t);
+            if (!owned.count(t->view_src) ||
+                t->view_offs>ggml_nbytes(t->view_src) ||
+                ggml_nbytes(t)>ggml_nbytes(t->view_src)-t->view_offs)
+                return reject("unsupported_view_source",t);
+            views.push_back(t);
+            owned.emplace(t,true);
+            continue;
+        }
+        if (t->data || t->buffer || t->view_offs) return reject("preallocated_owner",t);
         const size_t bytes=ggml_nbytes(t);
-        if (!bytes || !wds_sector::add(logical,bytes,logical)) return false;
-        placements.push_back({t,w->idx,w->offs,bytes});
+        const size_t alloc_bytes=ggml_backend_buft_get_alloc_size(buft,t);
+        if (!bytes || alloc_bytes<bytes || !wds_sector::add(logical,alloc_bytes,logical))
+            return reject("invalid_tensor_size",t);
+        const auto * w=ml.get_weight(ggml_get_name(t));
+        const bool eligible=w && w->tensor && w->idx<ml.files.size() &&
+            !ml.lazy.has(t) && ggml_is_contiguous(t) &&
+            w->tensor->type==t->type && ggml_nbytes(w->tensor)==bytes && alloc_bytes==bytes;
+        // Synthetic/expanded/incompatible weights receive ordinary slots,
+        // rather than vetoing every other sector-compatible tensor.
+        placement p{t,eligible?size_t(w->idx):SIZE_MAX,eligible?w->offs:0,bytes,alloc_bytes};
+        p.storage_eligible=eligible;
+        if (!eligible) ++ordinary_only;
+        placements.push_back(p);
+        owned.emplace(t,true);
     }
-    if (placements.empty()) return false;
+    if (placements.empty()) return reject("no_owning_tensors");
     std::stable_sort(placements.begin(),placements.end(),[](const auto & a,const auto & b) {
         return a.shard!=b.shard?a.shard<b.shard:a.file_offset<b.file_offset;
     });
@@ -202,15 +230,20 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     std::vector<size_t> group_align(1,backend_align);
     size_t padded_bytes=0, padded_count=0, incompatible=0;
     for (auto & p:placements) {
-        const size_t sector=sectors[p.shard];
+        const size_t sector=p.storage_eligible?sectors[p.shard]:0;
         bool eligible=sector && (p.file_offset%sector)%backend_align==0;
         // Try a padded slot in the existing block, then a new block.
         if (eligible) {
+            // GGML's max_size is a *grouping* target (normally 1 GiB),
+            // not the device's maximum allocation size. Upstream permits
+            // a larger single tensor in a dedicated buffer. Do likewise;
+            // the real backend allocation still enforces hardware limits.
             if (!wds_sector::plan(p.file_offset,p.bytes,ml.files[p.shard]->size(),sector,backend_align,
                                  sizes.back(),max_size,p.slot)) {
                 wds_sector::slot fresh{};
-                if (wds_sector::plan(p.file_offset,p.bytes,ml.files[p.shard]->size(),sector,backend_align,0,max_size,fresh)) {
-                    sizes.push_back(0);group_align.push_back(backend_align);p.slot=fresh;
+                if (wds_sector::plan(p.file_offset,p.bytes,ml.files[p.shard]->size(),sector,backend_align,0,SIZE_MAX,fresh)) {
+                    if (sizes.back()) { sizes.push_back(0);group_align.push_back(backend_align); }
+                    p.slot=fresh;
                 } else eligible=false;
             }
         }
@@ -223,10 +256,10 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             // residues. No attempt to weaken descriptor alignment.
             ++incompatible;
             size_t start=0,end=0,rounded=0;
-            if (!wds_sector::round_up(p.bytes,backend_align,rounded) || rounded>max_size) return false;
+            if (!wds_sector::round_up(p.alloc_bytes,backend_align,rounded)) return reject("ordinary_slot_overflow",p.tensor);
             if (!wds_sector::round_up(sizes.back(),backend_align,start) ||
                 !wds_sector::add(start,rounded,end) || end>max_size) {
-                sizes.push_back(0);group_align.push_back(backend_align);
+                if (sizes.back()) { sizes.push_back(0);group_align.push_back(backend_align); }
                 start=0;end=rounded;
             }
             p.offset=start;sizes.back()=end;
@@ -235,13 +268,16 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     }
     if (!padded_count) {
         std::fprintf(stderr,"WDS Vulkan sector allocation: planned=0 incompatible=%zu backend_alignment=%zu\n",incompatible,backend_align);
-        return false;
+        return reject("no_sector_compatible_tensors");
     }
     size_t total=0;
-    for (auto n:sizes) if (!n||!wds_sector::add(total,n,total)) return false;
+    for (auto n:sizes) if (!n||!wds_sector::add(total,n,total)) return reject("allocation_size_overflow");
     // Avoid pathological padding overhead or exhausting a tightly fitted
     // GPU. Normal GGUF sector overhead is only a few MiB.
-    if (total<logical || total-logical>64*MiB) return false;
+    if (total<logical || total-logical>64*MiB) return reject("padding_budget");
+    std::fprintf(stderr,"WDS Vulkan sector plan: tensors=%zu ordinary_only=%zu views=%zu padded=%zu incompatible=%zu group_target=%zu backend_alignment=%zu allocation_bytes=%zu\n",
+        placements.size(),ordinary_only,views.size(),padded_count,incompatible,max_size,backend_align,total);
+    std::fflush(stderr);
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.reserve(sizes.size());
     for (size_t i=0;i<sizes.size();++i) {
@@ -255,8 +291,7 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             reinterpret_cast<uintptr_t>(ptr)%group_align[i] ||
             reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf.get()))%backend_align ||
             sizes[i]>UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr)) {
-            std::fprintf(stderr,"WDS Vulkan sector allocation: actual mapping unavailable/alignment incompatible; ordinary allocation fallback\n");
-            return false;
+            return reject(!buf?"backend_allocation_failed":"mapped_buffer_alignment_or_flags");
         }
         buffers.push_back(std::move(buf));
     }
@@ -273,6 +308,11 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
         if (p.offset>UINTPTR_MAX-base ||
             ggml_backend_tensor_alloc(buf,p.tensor,reinterpret_cast<void *>(base+p.offset))!=GGML_STATUS_SUCCESS)
             throw std::runtime_error("Vulkan sector weight binding failed");
+    }
+    for (auto * t:views) {
+        if (!t->view_src->buffer || !t->view_src->data ||
+            ggml_backend_view_init(t)!=GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Vulkan sector view binding failed");
     }
     out=std::move(buffers);
     wds_vulkan_trace("sector allocation: bind complete");
