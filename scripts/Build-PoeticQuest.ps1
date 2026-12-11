@@ -8,6 +8,8 @@ param(
     [switch]$ShadersOnly,
     [switch]$ResidencyCheck,
     [switch]$UpstreamVulkanShaders,
+    [switch]$LoadModeTests,
+    [switch]$SkipDeviceEnumeration,
     [string]$ShaderBuild,
     [string]$ShaderCacheRoot,
     [ValidateRange(1,32)][int]$Jobs=4
@@ -32,6 +34,7 @@ if(!(Test-Path $Source)){
 # Apply after the Roots K/V and append patches; their ABI is unchanged.
 & (Join-Path $PSScriptRoot 'Apply-LlamaDirectStorage.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanBar.ps1') -SourceDir $Source
+& (Join-Path $PSScriptRoot 'Apply-LlamaVulkanLoadMode.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanShaderCache.ps1') -SourceDir $Source
 if($PatchOnly){return}
 if($ShadersOnly -and ($Backend -ne 'Vulkan' -or $UpstreamVulkanShaders)){throw 'ShadersOnly requires the separate Vulkan shader project.'}
@@ -96,10 +99,17 @@ if($Backend -eq 'Vulkan' -and !$UpstreamVulkanShaders -and $env:OS -eq 'Windows_
 }elseif($ShadersOnly){
     throw 'The Roots separate shader archive currently supports native Windows Release builds.'
 }
-cmake -S $Source -B $Build "-DWDS_VULKAN_SHADER_CACHE_DIR=$shaderDir" @shaderCompilerArgs -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF "-DGGML_CUDA=$cuda" "-DGGML_VULKAN=$vulkan" "-DWDS_DIRECTSTORAGE_SDK=$sdk" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
+$buildTests=if($LoadModeTests){'ON'}else{'OFF'}
+cmake -S $Source -B $Build "-DWDS_VULKAN_SHADER_CACHE_DIR=$shaderDir" @shaderCompilerArgs -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF "-DGGML_CUDA=$cuda" "-DGGML_VULKAN=$vulkan" "-DWDS_DIRECTSTORAGE_SDK=$sdk" -DLLAMA_BUILD_SERVER=ON "-DLLAMA_BUILD_TESTS=$buildTests" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
+if($LoadModeTests){
+    cmake --build $Build --config Release --target test-arg-parser llama-bench --parallel $Jobs
+    if($LASTEXITCODE -ne 0){throw 'Load-mode test/benchmark build failed.'}
+    ctest --test-dir $Build -C Release -R '^test-arg-parser$' --output-on-failure --no-tests=error
+    if($LASTEXITCODE -ne 0){throw 'Native argument parser test failed.'}
+}
 if($ResidencyCheck){
     if($Backend -ne 'Vulkan' -or $env:OS -ne 'Windows_NT'){throw 'ResidencyCheck requires Windows Vulkan.'}
     cmake --build $Build --config Release --target roots-vulkan-residency-check --parallel $Jobs
@@ -130,10 +140,12 @@ if($dsEnabled){
 if($Backend -eq 'Vulkan'){
     if($env:OS -eq 'Windows_NT'){
         $help=(& $exe.FullName --help 2>&1 | Out-String)
-        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4') -or !$help.Contains('wds-vulkan-stream-v5') -or !$help.Contains('wds-vulkan-server-residency-v1') -or !$help.Contains('wds-vulkan-large-request-v1'))){throw 'Built engine did not advertise Vulkan BAR/server residency/large requests.'}
+        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4') -or !$help.Contains('wds-vulkan-stream-v5') -or !$help.Contains('wds-vulkan-server-residency-v1') -or !$help.Contains('wds-vulkan-large-request-v1') -or !$help.Contains('wds-vulkan-load-mode-v1'))){throw 'Built engine did not advertise Vulkan BAR/server residency/large requests.'}
     }
-    & $exe.FullName --list-devices
-    if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}
+    if(!$SkipDeviceEnumeration){
+        & $exe.FullName --list-devices
+        if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}
+    }
 }
 & $exe.FullName --version
 if($LASTEXITCODE -ne 0){throw 'Quest engine version check failed.'}

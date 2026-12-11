@@ -89,12 +89,12 @@ def main():
     for key in ("ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES"):
         env.pop(key,None)
     env.update({"WDS_LLAMA_DIRECTSTORAGE":"0","WDS_LLAMA_DIRECTSTORAGE_FINAL":"0",
-                "WDS_LLAMA_VULKAN_BAR":"1","WDS_LLAMA_VULKAN_BAR_VERIFY":"0" if opt.fast else "1",
+                "WDS_LLAMA_VULKAN_BAR":"0","WDS_LLAMA_VULKAN_BAR_VERIFY":"0" if opt.fast else "1",
                 "WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"1","WDS_NVME_PACK_SECTORS":"1",
                 "WDS_NVME_COALESCE":"1","WDS_NVME_METADATA_CACHE":"1","WDS_NVME_TRACE":"0",
                 "WDS_NVME_SERVER_POOL_MIB":str(opt.pool_mib),"WDS_NVME_SERVER_WARM_SECONDS":str(opt.warm_seconds)})
     args=[str(exe),"-m",str(model),"--host","127.0.0.1","--port",str(opt.port),
-          "--api-key",secret,"--load-mode","mmap","-ngl","all","--device",opt.device,
+          "--api-key",secret,"--load-mode","vulkan-nvme","-ngl","all","--device",opt.device,
           "--split-mode","none","--main-gpu","0","--fit","off","--no-warmup",
           "--ctx-size","2048","--parallel","1","--cache-ram","0","--spec-type","none",
           "--sleep-idle-seconds",str(opt.idle_seconds),"--no-webui"]

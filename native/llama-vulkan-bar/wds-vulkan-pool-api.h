@@ -15,6 +15,8 @@ struct llama_wds_vulkan_pool_stats {
 };
 extern "C" {
 LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes);
+// Explicit-mode entry point; the original environment-based API remains.
+LLAMA_API int llama_wds_vulkan_pool_begin_for_mode(uint64_t max_retained_bytes, enum llama_load_mode mode);
 LLAMA_API int llama_wds_vulkan_pool_get_stats(struct llama_wds_vulkan_pool_stats * out);
 LLAMA_API void llama_wds_vulkan_pool_trim();
 LLAMA_API void llama_wds_vulkan_pool_end();

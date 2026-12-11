@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Apply-LlamaVulkanLoadMode.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,6 +54,12 @@ jobs:
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py tests/vulkan-server-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
           if (!$arg.Contains('wds-vulkan-large-request-v1')) { throw "Large-request marker missing" }
+          $api=Get-Content build/llama-vulkan-b11960/include/llama.h -Raw
+          $core=Get-Content build/llama-vulkan-b11960/src/llama.cpp -Raw
+          $bench=Get-Content build/llama-vulkan-b11960/tools/llama-bench/llama-bench.cpp -Raw
+          if ([regex]::Matches($api,'LLAMA_LOAD_MODE_VULKAN_NVME = 5').Count -ne 1 -or
+              [regex]::Matches($core,'wds_vulkan_load_scope storage_mode\(params.load_mode\);').Count -ne 1 -or
+              !$arg.Contains('wds-vulkan-load-mode-v1') -or !$bench.Contains('mode = LLAMA_LOAD_MODE_VULKAN_NVME;')) { throw "Native load-mode hooks missing or duplicated" }
           python tests/vulkan-stream-tune-check.py
           if ($LASTEXITCODE -ne 0) { throw "Request-size sweep checks failed" }
           python tests/vulkan-residency-report-check.py
@@ -72,3 +78,37 @@ jobs:
         shell: pwsh
         run: |
           ./native/vulkan-shaders/tests/check-cache.ps1 -Work "$PWD/build/shader-cache-check"
+
+  full-vulkan-engine-build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      VULKAN_VERSION: '1.4.357.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned upstream Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer=Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          curl.exe --fail --location --output $installer "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK download failed" }
+          $install=Start-Process -FilePath $installer -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Vulkan SDK installation failed: $($install.ExitCode)" }
+          $sdk="C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (!(Test-Path "$sdk\Bin\glslc.exe")) { throw "Vulkan SDK missing glslc" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+      - name: Compile and link actual Vulkan engine and parser tests
+        shell: pwsh
+        run: |
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-mode-source" -Build "$PWD/build/llama-mode-build" -Backend Vulkan -UpstreamVulkanShaders -LoadModeTests -SkipDeviceEnumeration -Jobs 4
+      - name: Archive the Release engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: roots-llama-b11960-vulkan-nvme-win-x64
+          path: |
+            build/llama-mode-build/bin/Release/llama-server.exe
+            build/llama-mode-build/bin/Release/llama-bench.exe
+            build/llama-mode-build/bin/Release/*.dll
+          if-no-files-found: error
+          retention-days: 7
