@@ -23,9 +23,9 @@ inline bool plan(size_t file_offset,size_t bytes,size_t file_size,size_t sector,
                  size_t backend_alignment,size_t cursor,size_t capacity,slot & out) noexcept {
     out={};
     if (!power2(sector)||!power2(backend_alignment)||!bytes ||
-        file_offset>file_size||bytes>file_size-file_offset ||
-        file_offset%backend_alignment) return false;
+        file_offset>file_size||bytes>file_size-file_offset) return false;
     const size_t start=file_offset&~(sector-1), prefix=file_offset-start;
+    if (prefix%backend_alignment) return false;
     // When backend alignment is stricter than a sector, prefix is zero
     // for compatible offsets. Allocate at the larger alignment.
     size_t need=0,reserved=0,gpu=0,end=0;

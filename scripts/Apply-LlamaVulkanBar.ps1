@@ -217,6 +217,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-fast-v3' {
     param($s)
     Replace-One $s 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\n' 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\nwds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n'
 }
+Edit-Source 'common/arg.cpp' 'wds-vulkan-sector-v4' {
+    param($s)
+    Replace-One $s 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n' 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\nwds-vulkan-sector-v4: GGUF-indexed private sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\n'
+}
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h')){
     Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
 }

@@ -27,6 +27,12 @@ jobs:
           if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-vulkan-bar-fast-v3') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
           if ([regex]::Matches($loader,'vulkan_bar.context\(').Count -ne 1) { throw "Native activation diagnostics missing or duplicated" }
           if ($inc.Contains('vendor_id!=VK_VENDOR_ID_NVIDIA')) { throw "Legacy vendor gate remains" }
+          $model=Get-Content build/llama-vulkan-b11960/src/llama-model.cpp -Raw
+          $header=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.h -Raw
+          if ([regex]::Matches($model,'wds_vulkan_bar_allocate\(ml').Count -ne 1 -or
+              [regex]::Matches($loader,'wds_storage_extents.find\(cur\)').Count -ne 1 -or
+              !$header.Contains('wds_storage_extents;') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
+              !$arg.Contains('wds-vulkan-sector-v4')) { throw "Sector layout hooks missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
       - name: Compile file reader against Windows SDK and pinned llama headers

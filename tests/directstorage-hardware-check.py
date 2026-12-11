@@ -138,7 +138,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
                        "peak_unbuffered_tensors","peak_buffered_tensors")},
         "records": queue_records,
     }
-    for label, target in (("timing","timing"),("layout","layout")):
+    for label, target in (("timing","timing"),("layout","layout"),("envelopes","envelopes")):
         values = {}
         for line in re.findall(r"WDS Vulkan NVMe " + label + r": ([^\r\n]+)", text):
             for key, value in re.findall(r"(\w+)=([\d.]+)", line):
@@ -150,6 +150,18 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
                 else:
                     values[key] = values.get(key,0)+n
         portable[target] = values
+    sector_records = [{k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)}
+                      for line in re.findall(r"WDS Vulkan sector allocation: ([^\r\n]+)",text)]
+    portable["sector_allocation"] = {
+        **{k:sum(x.get(k,0) for x in sector_records)
+           for k in ("planned","incompatible","planned_bytes","allocation_bytes","padding_bytes","buffers")},
+        "records":sector_records,
+    }
+    envelopes=portable["envelopes"]
+    if envelopes.get("weight_bytes",0)>portable["unbuffered_bytes"]:
+        raise RuntimeError(f"Envelope weight accounting exceeds actual unbuffered bytes; see {log}")
+    if envelopes.get("io_bytes",0)<envelopes.get("weight_bytes",0):
+        raise RuntimeError(f"Envelope IO accounting is inconsistent; see {log}")
     for route in ("unbuffered","buffered"):
         ms = portable["timing"].get(route+"_ms",0)
         if ms > 0:
@@ -157,6 +169,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     if portable["candidate_bytes"]:
         portable["unbuffered_candidate_fraction"] = portable["unbuffered_bytes"]/portable["candidate_bytes"]
         portable["completed_candidate_fraction"] = portable["completed_bytes"]/portable["candidate_bytes"]
+    portable["all_candidate_bytes_unbuffered"] = bool(portable["candidate_bytes"]) and portable["unbuffered_bytes"]==portable["candidate_bytes"]
     if portable["read_ms"] > 0:
         portable["observed_read_mib_s"] = (portable["unbuffered_bytes"] + portable["buffered_bytes"]) / 2**20 * 1000 / portable["read_ms"]
     return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk, "portable_vulkan_storage": portable,
@@ -179,10 +192,16 @@ def main():
     parser.add_argument("--compare-fast", action="store_true", help="With --vulkan-bar, also benchmark fast mode without readback.")
     parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
+    parser.add_argument("--minimum-unbuffered-fraction", type=float, default=0.0,
+                        help="Required fraction of actual candidate weight bytes read unbuffered (0..1; 1 requires every byte, excludes padding).")
     parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify final-mapped-destination reads even if unbuffered bytes are below threshold; never claim peer DMA.")
     parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
     parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()
+    if not 0 <= opt.minimum_unbuffered_fraction <= 1:
+        parser.error("--minimum-unbuffered-fraction must be 0..1")
+    if opt.minimum_unbuffered_fraction and not (opt.vulkan_bar or opt.vulkan_fast):
+        parser.error("coverage threshold requires a Vulkan experiment")
     if (opt.require_parallel_tensors or opt.compare_single_tensor or opt.compare_fast) and not opt.vulkan_bar:
         parser.error("tensor comparison options require --vulkan-bar")
     if sum((opt.gds_probe,opt.vulkan_bar,opt.vulkan_fast))>1:
@@ -195,6 +214,8 @@ def main():
         help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
         if help_run.returncode or "wds-vulkan-bar-fast-v3" not in help_run.stdout:
             parser.error(f"Engine does not advertise the new Vulkan fast-v3 capability: {engine}. Rebuild/select the patched Release engine and matching DLLs.")
+        if opt.minimum_unbuffered_fraction and "wds-vulkan-sector-v4" not in help_run.stdout:
+            parser.error("Sector layout capability is missing; rebuild/select matching Release binaries.")
         print(f"Engine: {engine}",flush=True)
         for name in ("llama.dll","ggml-vulkan.dll","llama-common.dll"):
             dll=engine.parent/name
@@ -212,14 +233,16 @@ def main():
                       and storage["completed_bytes"]>=opt.minimum_vulkan_mib*2**20
                       and storage["verified_bytes"]==0 and mapped["portable_vulkan_storage"]["completed_bytes"]==0
                       and parity)
+            coverage_met=storage.get("unbuffered_candidate_fraction",0)>=opt.minimum_unbuffered_fraction
             report={"fast_load_observed":observed,"vulkan_read_qualified":False,"native_p2p_qualified":False,
+                    "unbuffered_coverage_met":coverage_met,"minimum_unbuffered_fraction":opt.minimum_unbuffered_fraction,
                     "greedy_token_parity":parity,"experimental":experimental,"mapped":mapped,
                     "ready_time_ratio_mapped_over_fast":mapped["ready_seconds"]/experimental["ready_seconds"] if observed else None,
                     "note":"No full byte readback; matching tokens are a smoke test, not byte qualification. Cache state uncontrolled."}
             (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
             print(json.dumps(report,indent=2))
             print("Report:",folder/"report.json")
-            return 0 if observed else 1
+            return 0 if observed and coverage_met else 1
         vk = experimental["vulkan_bar"]
         qualified = (vk["accepted_bytes"] >= opt.minimum_vulkan_mib * 1024**2
                      and vk["verified_bytes"] == vk["accepted_bytes"] and vk["failures"] == 0
@@ -238,6 +261,8 @@ def main():
         else:
             coverage_ok = qualified
             unbuffered_ok = qualified
+        coverage_met=portable.get("unbuffered_candidate_fraction",0)>=opt.minimum_unbuffered_fraction
+        qualified=qualified and coverage_met
         queue_stats = portable["queue"]
         parallel = coverage_ok and queue_stats["peak_pending_tensors"] >= 2
         if opt.require_parallel_tensors:
@@ -271,6 +296,7 @@ def main():
                 and [x["tokens"] for x in fast["outputs"]]==[x["tokens"] for x in mapped["outputs"]])
         report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
                   "fast_run":fast,
+                  "unbuffered_coverage_met":coverage_met,"minimum_unbuffered_fraction":opt.minimum_unbuffered_fraction,
                   "parallel_tensor_reads_observed": parallel,
                   "single_tensor_comparison": comparison, "single_tensor_run": serial,
                   "vulkan_unbuffered_qualified": unbuffered_ok, "native_p2p_qualified": False,

@@ -12,3 +12,7 @@ add_executable(wds_overlapped_queue_check "../../windows-nvme-bar/overlapped-que
 target_compile_features(wds_overlapped_queue_check PRIVATE cxx_std_17)
 target_compile_definitions(wds_overlapped_queue_check PRIVATE _WIN32_WINNT=0x0A00)
 add_test(NAME wds_overlapped_queue_check COMMAND wds_overlapped_queue_check)
+
+add_executable(wds_sector_layout_check "../sector-layout-check.cpp")
+target_compile_features(wds_sector_layout_check PRIVATE cxx_std_17)
+add_test(NAME wds_sector_layout_check COMMAND wds_sector_layout_check)

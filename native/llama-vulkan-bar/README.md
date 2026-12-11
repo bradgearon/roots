@@ -224,3 +224,51 @@ and --compare-single-tensor. Fast mode checks actual activation, transfer
 coverage and deterministic inference tokens, but intentionally never
 sets byte qualification. All comparisons are uncontrolled-cache timings.
 No GGUF rewriting or CUDA dependency is introduced.
+
+
+## Sector-layout v4: direct weight envelopes, no extra model file
+
+The first successful Gemma E4B whole-model run loaded 719 tensors /
+4,064,368,808 candidate bytes, but only 26,271,744 bytes (0.6464%)
+unbuffered. The remainder was buffered file IO into mapped GPU
+weights. The GGUF weight index already contains exact file offsets
+and lengths. Use it to plan per-tensor private GPU slots before binding
+the model weights, instead of creating a second GGUF or cached index.
+
+Each compatible slot reserves the complete sector-rounded file
+envelope, with its tensor at the matching offset inside the slot.
+The actual mapped Vulkan base, logical allocation bounds, descriptor
+alignment and file geometry are checked. Full sectors are queued
+straight into these final allocations, including tensor head/tail
+bytes. The user-visible tensor retains exactly its original type,
+shape and length. Adjacent exclusive sectors can coalesce only within
+one allocation; padding is counted separately, never as useful weight
+bytes. An isolated final short EOF sector is attempted with an exact
+expected byte count; only that tail falls back if unsupported.
+
+If a Vulkan descriptor alignment is incompatible with the source
+residue, the context has views/synthetic weights, the actual mapping
+is not compatible, memory is tight, or IO fails, retain the safe
+existing paths. Ordinary allocation remains the default without the
+explicit storage opt-in. WDS_NVME_SECTOR_LAYOUT=0 restores the old
+allocation for comparison; QD32 and 1 MiB requests remain defaults.
+No disk cache, raw disk reads, GGUF modification, additional SDK or
+persistent GPU addresses. Padding is bounded to 64 MiB per context
+(and ordinarily less than 8 KiB per tensor on a 4 KiB sector drive).
+Coverage refers to admitted Vulkan weight bytes, not metadata, CPU
+tensors, or physical SSD peer DMA.
+
+First validate the new layout on hardware (the previous full-byte
+qualification was for the older allocation). Then benchmark fast mode.
+
+```powershell
+python .\tests\directstorage-hardware-check.py --engine "<patched Release llama-server.exe>" --model "<GGUF>" --vulkan-bar --device Vulkan0 --minimum-unbuffered-fraction 0.99 --compare-fast
+```
+
+Use --minimum-unbuffered-fraction 1 for an exact 100% candidate-byte
+requirement. Check sector_allocation, envelopes, unbuffered_candidate_fraction
+and all_candidate_bytes_unbuffered. Any incompatibility or rejected
+last sector can make strict 100% fail; do not round it up or infer it
+from a successful inference. The fast path does not require readback.
+Full-engine compilation and GPU qualification are separate from the
+pure planner and ordinary-file queue tests.

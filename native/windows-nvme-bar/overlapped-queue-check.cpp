@@ -98,6 +98,26 @@ int main() {
        wds_nvme::covered_middle(3072,2048,2048,4096)!=2048 ||
        wds_nvme::covered_middle(5120,2048,2048,4096)!=1024 ||
        wds_nvme::covered_middle(7168,1024,2048,4096)!=0) return 18;
-    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain, reuse and coalescing bounds passed.");
+    // A validated short final sector must match the actual EOF length.
+    // Buffered temporary file exercises the completion accounting; this
+    // is not a claim of Windows unbuffered/GPU support.
+    struct aligned_memory {
+        void * p=VirtualAlloc(nullptr,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        ~aligned_memory(){if(p) VirtualFree(p,0,MEM_RELEASE);}
+    } mem;
+    if(!mem.p) return 19;
+    std::memset(mem.p,0xcd,8192);
+    const wds_nvme::range final_sector{n-137,mem.p,4096,137};
+    if(!q.run_many(in.h,&final_sector,1,4096,{8,4096},stats) ||
+        stats.completed!=137 || std::memcmp(mem.p,src.data()+n-137,137)) return 20;
+    for(size_t i=137;i<8192;++i)
+        if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 21;
+    const wds_nvme::range wrong_short{n-137,mem.p,4096,138};
+    if(q.run_many(in.h,&wrong_short,1,4096,{8,4096},stats) ||
+        stats.error!=ERROR_HANDLE_EOF) return 22;
+    const wds_nvme::range invalid_short{0,mem.p,8192,137};
+    if(q.run_many(in.h,&invalid_short,1,4096,{8,4096},stats) ||
+        stats.error!=ERROR_INVALID_PARAMETER || stats.requests) return 23;
+    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain, reuse, coalescing and exact short EOF completion passed.");
     return 0;
 }
