@@ -1,0 +1,74 @@
+name: Vulkan BAR native patch checks
+on:
+  pull_request:
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  patch-and-loader-compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply pinned native patches twice
+        shell: pwsh
+        run: |
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
+          git -C build/llama-vulkan-b11960 diff --check
+          if ($LASTEXITCODE -ne 0) { throw "Patch check failed" }
+          $loader=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.cpp -Raw
+          $backend=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/ggml-vulkan.cpp -Raw
+          $arg=Get-Content build/llama-vulkan-b11960/common/arg.cpp -Raw
+          if ([regex]::Matches($loader,'vulkan_bar.enqueue\(').Count -ne 1) { throw "Vulkan load hook missing or duplicated" }
+          if ([regex]::Matches($loader,'size_done \+= vulkan_bar.flush\(\)').Count -ne 2) { throw "Vulkan batch drain boundaries missing" }
+          $inc=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc -Raw
+          if ([regex]::Matches($backend,'#include "wds-vulkan-bar-backend.inc"').Count -ne 1 -or [regex]::Matches($inc,'wds_vk_bar_map_v3').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
+          if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-vulkan-bar-fast-v3') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          if ([regex]::Matches($loader,'vulkan_bar.context\(').Count -ne 1) { throw "Native activation diagnostics missing or duplicated" }
+          if ($inc.Contains('vendor_id!=VK_VENDOR_ID_NVIDIA')) { throw "Legacy vendor gate remains" }
+          $model=Get-Content build/llama-vulkan-b11960/src/llama-model.cpp -Raw
+          $header=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.h -Raw
+          if ([regex]::Matches($model,'wds_vulkan_bar_allocate\(ml').Count -ne 1 -or
+              [regex]::Matches($model,'wds_sector_scope storage_scope;').Count -ne 1 -or
+              $header.Contains('wds_storage_extents;') -or $loader.Contains('wds_storage_extents.find(cur)') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
+              (!$arg.Contains('wds-vulkan-sector-v4') -or !$arg.Contains('wds-vulkan-stream-v5'))) { throw "Sector layout/stream hooks missing or duplicated" }
+          if ([regex]::Matches($model,'uint64_t wds_pool_session_id = 0;').Count -ne 1 -or
+              [regex]::Matches($model,'WDS Vulkan pool release:').Count -ne 1 -or
+              !$inc.Contains('wds_vk_bar_pool_reusable_v6') -or !$inc.Contains('wds_vk_bar_pool_status_v7') -or
+              !$backend.Contains('WDS_VULKAN_POOL_BACKEND_V7')) { throw "Vulkan allocation pool hook missing or duplicated" }
+          $vocab=Get-Content build/llama-vulkan-b11960/src/llama-vocab.cpp -Raw
+          $main=Get-Content build/llama-vulkan-b11960/src/llama.cpp -Raw
+          if ([regex]::Matches($loader,'wds_metadata_read\(\*files.back\(\)').Count -ne 1 -or
+              [regex]::Matches($vocab,'void llama_vocab::wds_swap_cached\(').Count -ne 1 -or
+              [regex]::Matches($main,'wds_metadata_scope wds_init_scope;').Count -ne 1 -or
+              [regex]::Matches($model,'wds_metadata_return_vocab\(').Count -ne 1) { throw "Metadata cache hooks missing or duplicated" }
+          $srv=Get-Content build/llama-vulkan-b11960/tools/server/server.cpp -Raw
+          $ctx=Get-Content build/llama-vulkan-b11960/tools/server/server-context.cpp -Raw
+          $queue=Get-Content build/llama-vulkan-b11960/tools/server/server-queue.cpp -Raw
+          if ([regex]::Matches($srv,'wds_server::owner wds_owner;').Count -ne 1 -or
+              [regex]::Matches($ctx,'wds_server::log_pool\("parked"\)').Count -ne 1 -or
+              [regex]::Matches($queue,'on_retained_timeout\(\);').Count -ne 1 -or
+              !$ctx.Contains('wds_server_slots_idle_v2') -or !$queue.Contains('can_park &&') -or
+              !$arg.Contains('wds-vulkan-server-residency-v1')) { throw "Server residency lifecycle hooks missing or duplicated" }
+          python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py tests/vulkan-server-residency-check.py
+          if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
+          if (!$arg.Contains('wds-vulkan-large-request-v1')) { throw "Large-request marker missing" }
+          python tests/vulkan-stream-tune-check.py
+          if ($LASTEXITCODE -ne 0) { throw "Request-size sweep checks failed" }
+          python tests/vulkan-residency-report-check.py
+          if ($LASTEXITCODE -ne 0) { throw "Residency report parser check failed" }
+      - name: Compile file reader against Windows SDK and pinned llama headers
+        shell: pwsh
+        run: |
+          $upstream=(Resolve-Path build/llama-vulkan-b11960).Path
+          cmake -S native/llama-vulkan-bar/compile-check -B build/vulkan-bar-check -A x64 "-DLLAMA_SOURCE=$upstream"
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader configure failed" }
+          cmake --build build/vulkan-bar-check --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader compilation failed" }
+          ctest --test-dir build/vulkan-bar-check -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Overlapped I/O queue test failed" }
+      - name: Check separate shader archive cache and native link
+        shell: pwsh
+        run: |
+          ./native/vulkan-shaders/tests/check-cache.ps1 -Work "$PWD/build/shader-cache-check"

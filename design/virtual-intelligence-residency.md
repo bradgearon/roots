@@ -36,3 +36,69 @@ The v2 release disables the final shared allocator at compile time (not merely v
 
 ### Fast production transfer path
 GPU readback and GGUF byte comparison are excluded from ordinary model loading. The native verification flag is off unless explicitly set to 1; the managed Roots loader sets it to 0. The standalone hardware qualification script alone explicitly enables it and verifies the counters. Normal transfers still check tensor metadata, source/destination bounds, request completion status and the CUDA/D3D12 ownership fence. Those checks are necessary for correct transfer completion and do not copy weights back from VRAM. The v2 staged path remains opt-in pending physical hardware qualification; the unqualified final allocator remains disabled.
+
+
+### Windows native GDS research (driver qualification, not a transfer backend)
+
+Reference: NVIDIA [gds-nvidia-fs](https://github.com/NVIDIA/gds-nvidia-fs/blob/master/src/nvfs-core.c), [DMA mapping](https://github.com/NVIDIA/gds-nvidia-fs/blob/master/src/nvfs-dma.c), [GDS architecture](https://docs.nvidia.com/gpudirect-storage/overview-guide/software-architecture.html), [CUDA driver attributes](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html). Linux pins GPU pages and establishes storage-controller DMA mappings through the NVIDIA/OS peer-memory interface (newer kernels also use PCI P2PDMA). This source is not a Windows display miniport. No documented Windows NVMe provider is available to this implementation. NVIDIA's Windows WinOF-2 PeerDirect interface is for supported NICs, not local NVMe. A CUDA pointer, BAR size, NT shared memory handle or D3D12 resource address is not a storage-controller DMA mapping.
+
+Set WDS_LLAMA_GDS_PROBE=1 in the environment of a rebuilt Windows CUDA engine. The existing mapped GGUF hook queries the installed nvcuda.dll using the active CUDA context and actual allocated contiguous GGML weights, once per representative allocation/shard, and checks the opened file's disk extents for NVMe. It reports driver version, PCI ID, driver mode, GPUDirect RDMA/VMM capability, DMA-BUF capability, pointer capability and write visibility requirements. Unknown attributes are -1. No privilege escalation, raw BAR writes, raw disk commands, kernel driver replacement, weight mutation or extra readback occurs. Ordinary mapped loading still owns weights. The probe neither selects nor qualifies native P2P. It is compiled with the existing Windows CUDA DirectStorage hook but runs with that transfer path disabled. Production defaults are unchanged.
+
+Rebuild with `powershell -ExecutionPolicy Bypass -File scripts/Build-PoeticQuest.ps1` (normal CUDA build; not -NoDirectStorage). Confirm the rebuilt server help advertises wds-gds-probe-v1. Run:
+
+```
+python tests/directstorage-hardware-check.py --gds-probe --engine "<rebuilt llama-server.exe>" --model "<existing local GGUF>"
+```
+
+The test starts only its owned engine twice, first in mapped mode with the probe and then a mapped baseline. It checks actual driver queries and generated greedy token IDs. Success is explicitly `probe_completed`, never native peer DMA qualification. Logs contain `provider=absent native_peer_bytes=0`. A negative or unknown driver capability is a valid observation and not a failed model load. Run with the GPU idle and a model that fits, on the NVMe volume. Physical hardware and Windows build validation are required.
+
+Remaining native port gate: obtain a supported NVIDIA Windows kernel peer-memory registration and revocation interface for the storage controller, as well as an OS-authorized file-to-NVMe DMA submission interface honoring filesystem extents, encryption, IOMMU, allocation residency, DMA visibility and cancellation. Then add the read-only direct-to-existing-weight-buffer path with registered allocation lifetime, bounded file reads, completion fencing, and fail-closed status before publishing the model. Qualification must prove byte integrity and inference parity plus real native DMA telemetry (not a CUDA copy or DirectStorage destination counter). Do not enable a fake provider or overwrite NVIDIA's signed driver.
+
+
+### Persistent Vulkan lifecycle integration boundary
+
+Hardware-qualified packed NVMe loading and the exclusive same-process
+allocation pool are now available in the native branch. The latest
+native metadata cache is deliberately not a second model owner.
+The existing resident Six Stars adapter borrows a live server and
+must not start/stop or replace it. Roots-owned process launchers
+currently release a process on revocation; that destroys its pool.
+
+Pinned b11960 server-context already has load_model(), destroy(), and
+handle_sleeping_state() called from the main server queue loop. A
+persistent integration should reuse that exclusive lifecycle rather
+than expose arbitrary model path changes over HTTP. The next gate is
+a host-authorized local lifecycle command that distinguishes warm
+park (retain bounded capacity) from real pressure/lease revocation
+(trim idle allocations and destroy live contexts), reports observed
+released bytes, and preserves generation/session identity. Contexts,
+samplers, pending tasks, speculative/projector state and native KV
+must be safely retired or checkpointed under their existing contracts
+before transferring any weight allocation or tokenizer ownership.
+Initial scope should be the qualified decoder-only, local NVMe Vulkan
+path. Do not automatically enable server sleep retention or claim
+reclaimed VRAM from a logical unload. Independent initialization
+overlap and predictive chunk paging must be justified by measured
+phases and explicit graph/fence dependencies; dense inference may
+not read an entire model from NVMe for each token.
+
+
+### Implemented standalone server retention
+
+The b11960 standalone Windows Vulkan server now has an opt-in native
+owner (WDS_NVME_SERVER_POOL_MIB) and finite post-park allocation lease
+(WDS_NVME_SERVER_WARM_SECONDS). It uses the actual server queue idle
+sleep/wake thread, excludes live/deferred slots and releases idle
+allocations on lease expiry. With zero lease it keeps only parsed
+metadata while asleep. The process guards the original single-file
+model until shutdown. This is an incremental prerequisite for the
+Astro controller, not a new remote model-management endpoint.
+Existing Astro unload/native-switch/pressure decisions remain hard
+process release; no new parked-state protocol is sent to a controller
+that has not implemented it. Existing Roots exact-slot processes retain
+--sleep-idle-seconds -1. Use the new physical server-residency acceptance
+before enabling a controller's warm policy. Runtime model A/B swapping
+through HTTP, independently evicting active layer weights, and predictive
+inference hydration remain separate work. The latest 35.757 ms
+nonstorage residual does not justify introducing unsafe concurrent
+initialization solely for the earlier 290 ms estimate.

@@ -14,18 +14,18 @@ internal sealed class ModelResidencySettings
     public bool AllowMoeHostExperts { get; set; }
     public int MoeCacheMiB { get; set; }
 }
-internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false,bool LegacyNativeDirectStorage=false)
+internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false,bool LegacyNativeDirectStorage=false,bool NativeVulkanBar=false,bool PortableVulkanStorage=false,bool VulkanFastV3=false)
 {
     internal static ModelEngineCapabilities Parse(string help)
     {
         bool Has(string name)=>Regex.IsMatch(help,@"(?<![\w-])"+Regex.Escape(name)+@"(?![\w-])",RegexOptions.CultureInvariant);
-        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v2",StringComparison.Ordinal),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal));
+        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v2",StringComparison.Ordinal),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal),(help.Contains("wds-vulkan-bar-v1",StringComparison.Ordinal)||help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal)),help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal),help.Contains("wds-vulkan-bar-fast-v3",StringComparison.Ordinal));
     }
 }
 internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,bool AutomaticDirectIo,
     IReadOnlyDictionary<string,string> Environment,string Fingerprint,string Mode)
 {
-    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback",Environment=Environment.Concat(new[]{new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE","0"),new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE_FINAL","0")}).GroupBy(p=>p.Key,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last().Value,StringComparer.OrdinalIgnoreCase)};
+    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback",Environment=Environment.Concat(new[]{new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE","0"),new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE_FINAL","0"),new KeyValuePair<string,string>("WDS_LLAMA_VULKAN_BAR","0")}).GroupBy(p=>p.Key,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last().Value,StringComparer.OrdinalIgnoreCase)};
 }
 
 // One owner of the load policy. The llama server itself owns immutable weight allocations and
@@ -47,7 +47,7 @@ internal sealed class ModelResidencyManager
     static string Fingerprint(string path){var f=new FileInfo(path);return f.FullName+"|"+f.Length+"|"+f.LastWriteTimeUtc.Ticks;}
     static string EngineIdentity(string exe)
     {
-        var paths=new[]{"llama.dll","ggml-cuda.dll","ggml-base.dll","llama-server-impl.dll","dstorage.dll","dstoragecore.dll"}
+        var paths=new[]{"llama.dll","ggml-cuda.dll","ggml-vulkan.dll","ggml-base.dll","llama-server-impl.dll","dstorage.dll","dstoragecore.dll"}
             .Select(n=>Path.Combine(Path.GetDirectoryName(exe)!,n)).Where(File.Exists);
         return Fingerprint(exe)+"|"+string.Join("|",paths.Select(Fingerprint));
     }
@@ -98,6 +98,10 @@ internal sealed class ModelResidencyManager
         =>enabled&&supported&&!requestedWarm&&!warm&&!rejected&&bytes>=1024*MiB&&(medium is ModelMedium.Ssd or ModelMedium.Nvme);
     internal static bool ChooseNativeStorage(ModelMedium medium,bool advertised,bool gpu,bool enabled,bool warm,bool rejected,long bytes)
         =>advertised&&gpu&&enabled&&!warm&&!rejected&&bytes>=64*MiB&&(medium is ModelMedium.Ssd or ModelMedium.Nvme);
+    // Experimental mode, explicitly selected once per host. The native loader
+    // rechecks every file/shard; no size or warm-cache exclusion in this mode.
+    internal static bool ChoosePortableVulkan(bool hasNvme,bool advertised,bool enabled,bool rejected,long bytes)
+        =>hasNvme&&advertised&&enabled&&!rejected&&bytes>0;
     internal static void Apply(ProcessStartInfo start,ModelLoadPlan plan,int originalArguments)
     {
         while(start.ArgumentList.Count>originalArguments)start.ArgumentList.RemoveAt(start.ArgumentList.Count-1);
@@ -117,7 +121,7 @@ internal sealed class ModelResidencyManager
             var media=files.Select(ModelStorage.Probe).Distinct().ToArray();
             var medium=media.Length==1?media[0]:ModelMedium.Mixed;
             long total=files.Sum(f=>new FileInfo(f).Length);
-            return (medium,total,key:EngineIdentity(exe)+"|"+string.Join("|",files.Select(Fingerprint)));
+            return (medium,total,hasNvme:media.Contains(ModelMedium.Nvme),key:EngineIdentity(exe)+"|"+string.Join("|",files.Select(Fingerprint)));
         },ct);
         ct.ThrowIfCancellationRequested();
         var key=metadata.key;var medium=metadata.medium;
@@ -138,7 +142,26 @@ internal sealed class ModelResidencyManager
             settings.PreferDirectIoOnSsd&&overrideDs=="1",warm.Contains(key),IsQuarantined(key),metadata.total);
         // Windows b11960's ordinary dio flag does not guarantee unbuffered reads.
         // V2 preserves mapped allocation and replaces only eligible GPU tensor reads.
-        bool useDirect=native||(!settings.RequireQualifiedNativeStorage&&!caps.NativeDirectStorage&&!caps.LegacyNativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
+        string? overrideVk=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_VULKAN_BAR",StringComparison.OrdinalIgnoreCase)).Value;
+        overrideVk??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_VULKAN_BAR");
+        // v3 supports user-selected experimental fast loading. Keep the
+        // older unqualified engines disabled; never interpret a v2 marker
+        // as proof that the no-readback implementation is present.
+        string? verifyVk=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_VULKAN_BAR_VERIFY",StringComparison.OrdinalIgnoreCase)).Value;
+        verifyVk??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_VULKAN_BAR_VERIFY");
+        bool requestVk=caps.VulkanFastV3&&settings.PreferDirectIoOnSsd&&overrideVk=="1"&&!settings.RequireQualifiedNativeStorage;
+        if(caps.NativeVulkanBar&&overrideVk=="1"&&!requestVk)
+            Console.WriteLine("RESIDENCY   experimental Vulkan storage not admitted by engine capability or qualification policy; using mapped weights");
+        bool nativeVk=!explicitLoad&&!useMoe&&!native&&caps.LoadMode&&
+            (caps.PortableVulkanStorage
+                ? ChoosePortableVulkan(metadata.hasNvme,true,requestVk,IsQuarantined(key),metadata.total)
+                : medium==ModelMedium.Nvme&&ChooseNativeStorage(medium,caps.NativeVulkanBar,true,requestVk,
+                    warm.Contains(key),IsQuarantined(key),metadata.total));
+        if(caps.NativeVulkanBar){
+            empty["WDS_LLAMA_VULKAN_BAR"]=nativeVk?"1":"0";
+            empty["WDS_LLAMA_VULKAN_BAR_VERIFY"]=nativeVk&&verifyVk=="1"?"1":"0";
+        }
+        bool useDirect=native||nativeVk||(!settings.RequireQualifiedNativeStorage&&!caps.NativeDirectStorage&&!caps.LegacyNativeDirectStorage&&!caps.NativeVulkanBar&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
         if(!explicitLoad&&(caps.NativeDirectStorage||caps.LegacyNativeDirectStorage||settings.RequireQualifiedNativeStorage)){
             empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
             // Shared final allocations are disabled in v2 until independently
@@ -148,8 +171,8 @@ internal sealed class ModelResidencyManager
             // The isolated hardware qualification script launches the engine directly.
             empty["WDS_LLAMA_DIRECTSTORAGE_VERIFY"]="0";
         }
-        string selected=explicitLoad?"":native?mapped:useDirect?direct:mapped;
-        string mode=explicitLoad?"explicit":native?"directstorage-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
+        string selected=explicitLoad?"":(native||nativeVk)?mapped:useDirect?direct:mapped;
+        string mode=explicitLoad?"explicit":native?"directstorage-requested":nativeVk?"vulkan-bar-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
         if(!explicitLoad&&!useDirect&&(prefetch||medium==ModelMedium.Rotational)){
             long budget=PrefetchBudget(ModelStorage.AvailableRam(),settings.MaxPrefetchMiB);
             if(budget>0)await Task.Run(()=>WarmPrefix(files,budget,ct),ct);
