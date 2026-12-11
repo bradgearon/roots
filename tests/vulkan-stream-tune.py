@@ -21,6 +21,8 @@ spec.loader.exec_module(hw)
 
 DEFAULT_CONFIGS=[(1024,32,64),(2048,32,64),(4096,16,64),(8192,8,64),(16384,4,64)]
 INFLIGHT_CONFIGS=[(16384,4,64),(16384,8,128),(16384,16,256)]
+REQUEST_SIZE_CONFIGS=[(8192,32,256),(16384,16,256),(32768,8,256),(65536,4,256)]
+REFERENCE_CONFIG=(16384,16,256)
 
 def parse_config(value):
     try:
@@ -29,8 +31,8 @@ def parse_config(value):
         k,d,m=parts
     except ValueError:
         raise argparse.ArgumentTypeError("config must be chunk-KiB:queue-depth[:budget-MiB]")
-    if not 4<=k<=16384 or not 1<=d<=32 or not 64<=m<=256 or k*d>m*1024:
-        raise argparse.ArgumentTypeError("config exceeds 4..16384 KiB, QD1..32 or selected 64..256 MiB budget")
+    if not 4<=k<=65536 or not 1<=d<=32 or not 64<=m<=256 or k*d>m*1024:
+        raise argparse.ArgumentTypeError("config exceeds 4..65536 KiB, QD1..32 or selected 64..256 MiB budget")
     return k,d,m
 
 def qualify(result, mapped, config, verified, expected_bytes=None):
@@ -51,16 +53,20 @@ def qualify(result, mapped, config, verified, expected_bytes=None):
             and s["sector_allocation"]["planned"]==s["tensors"]
             and bool(actual) and max(r.get("effective_depth",0) for r in actual)==d
             and all(r["configured_depth"]==d and r["chunk_bytes"]==k*1024
+                and r.get("effective_chunk_bytes")==k*1024
                 and r.get("inflight_budget_bytes")==budget
-                and 0<r["effective_depth"]<=d and r["peak_pending"]<=r["effective_depth"]
-                and 0<r.get("inflight_limit_bytes",0)<=budget
-                and r.get("peak_pending_bytes",budget+1)<=r["inflight_limit_bytes"] for r in actual)
+                and 0<r["effective_depth"]<=d and 0<=r["peak_pending"]<=r["effective_depth"]
+                and r.get("inflight_limit_bytes")==r["effective_depth"]*k*1024<=budget
+                and 0<=r.get("peak_pending_bytes",budget+1)<=r["inflight_limit_bytes"]
+                and r["peak_pending_bytes"]<=r["peak_pending"]*k*1024 for r in actual)
             and tokens(result)==tokens(mapped))
 
 def sample(result):
     s=result["portable_vulkan_storage"]
     return {"ready_ms":result["ready_seconds"]*1000,"storage_ms":s["read_ms"],
             "allocation_ms":s["setup"].get("sector_alloc_ms",0),
+            "gpu_verify_ms":s["timing"].get("gpu_verify_ms",0),
+            "output_timings":[x.get("timings") for x in result["outputs"]],
             "tensor_phase_ms":s["model_phase"].get("tensor_phase_ms"),
             "throughput_gb_s":s["candidate_bytes"]/s["read_ms"]/1e6,
             "requests":s["queue"]["requests"],"peak_pending":s["queue"]["peak_pending"],
@@ -78,20 +84,23 @@ def main():
     p.add_argument("--port",type=int,default=18081)
     p.add_argument("--timeout",type=int,default=180)
     p.add_argument("--repeats",type=int,default=3)
-    p.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth[:budget-MiB]; two fields use 64 MiB")
-    p.add_argument("--inflight-sweep",action="store_true",help="Compare 16 MiB/QD4/64 MiB, QD8/128 MiB, QD16/256 MiB")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth[:budget-MiB]; two fields use 64 MiB")
+    mode.add_argument("--inflight-sweep",action="store_true",help="Compare 16 MiB/QD4/64 MiB, QD8/128 MiB, QD16/256 MiB")
+    mode.add_argument("--request-size-sweep",action="store_true",help="Hold 256 MiB outstanding fixed: 8 MiB/QD32, 16 MiB/QD16, 32 MiB/QD8, 64 MiB/QD4")
     p.add_argument("--seed",type=int,default=42)
     opt=p.parse_args()
     if not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.repeats<=10:
         p.error("Vulkan device and 1..10 repeats required")
-    if opt.config and opt.inflight_sweep: p.error("Choose --config or --inflight-sweep")
-    configs=list(dict.fromkeys(opt.config or (INFLIGHT_CONFIGS if opt.inflight_sweep else DEFAULT_CONFIGS)))
+    configs=list(dict.fromkeys(opt.config or (REQUEST_SIZE_CONFIGS if opt.request_size_sweep else INFLIGHT_CONFIGS if opt.inflight_sweep else DEFAULT_CONFIGS)))
     if len(configs)>16: p.error("maximum 16 configurations")
     engine,model=opt.engine.resolve(strict=True),opt.model.resolve(strict=True)
     help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
     if help_run.returncode or "wds-vulkan-inflight-v1" not in help_run.stdout:
         p.error("Requires configurable in-flight budget engine; rebuild Release binaries")
+    if any(c[0]>16384 for c in configs) and "wds-vulkan-large-request-v1" not in help_run.stdout:
+        p.error("Requires large-request engine; rebuild Release binaries")
     folder=Path(tempfile.mkdtemp(prefix="wds-vulkan-tune-"))
     print("Report folder:",folder,flush=True)
     base={"WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"1","WDS_NVME_PACK_SECTORS":"1",
@@ -114,7 +123,9 @@ def main():
             r=run(c,"vulkan-bar","verify")
             row["verification_log"]=r["log"]
             row["verified"]=qualify(r,mapped,c,True,expected)
-            if row["verified"]: expected=r["portable_vulkan_storage"]["candidate_bytes"]
+            if row["verified"]:
+                expected=r["portable_vulkan_storage"]["candidate_bytes"]
+                row["verification_sample"]=sample(r)
             else: row["errors"].append("Full byte/unbuffered/token qualification failed")
         except (RuntimeError,OSError,ValueError) as e:
             row["errors"].append(str(e))
@@ -148,7 +159,18 @@ def main():
     def choice(row):
         return {k:row[k] for k in ("chunk_kib","queue_depth","budget_mib","median_ready_ms","median_storage_ms",
                                     "median_throughput_gb_s","median_allocation_ms")} if row else None
-    report={"engine":str(engine),"model":str(model),"device":opt.device,"repeats":opt.repeats,
+    reference=rows.get(REFERENCE_CONFIG)
+    # Compare only within this same-engine experiment. Do not infer a
+    # warm-pool result from fresh-process measurements.
+    if reference and reference["qualified"]:
+        for row in valid:
+            row["storage_ms_saved_vs_16mib"]=reference["median_storage_ms"]-row["median_storage_ms"]
+            row["throughput_gain_pct_vs_16mib"]=100*(row["median_throughput_gb_s"]/reference["median_throughput_gb_s"]-1)
+            row["ready_ms_saved_vs_16mib"]=reference["median_ready_ms"]-row["median_ready_ms"]
+    report={"sweep":"request-size" if opt.request_size_sweep else "inflight" if opt.inflight_sweep else "custom" if opt.config else "default",
+            "reference":choice(reference) if reference and reference["qualified"] else None,
+            "mapped_output_timings":[x.get("timings") for x in mapped["outputs"]],
+            "engine":str(engine),"model":str(model),"device":opt.device,"repeats":opt.repeats,
             "candidate_bytes":expected,"mapped_ready_ms":mapped["ready_seconds"]*1000,
             "mapped_log":mapped["log"],"best_storage":choice(best_storage),"best_ready":choice(best_ready),
             "configurations":list(rows.values()),"native_p2p_qualified":False,

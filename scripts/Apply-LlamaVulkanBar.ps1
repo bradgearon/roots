@@ -798,6 +798,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-inflight-v1' {
     param($s)
     Replace-One $s 'wds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\n' 'wds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\nwds-vulkan-inflight-v1: WDS_NVME_INFLIGHT_MIB=64..256 (default 64); up to 32 requests of at most 16 MiB\n'
 }
+Edit-Source 'common/arg.cpp' 'wds-vulkan-large-request-v1' {
+    param($s)
+    Replace-One $s 'wds-vulkan-inflight-v1: WDS_NVME_INFLIGHT_MIB=64..256 (default 64); up to 32 requests of at most 16 MiB\n' 'wds-vulkan-inflight-v1: WDS_NVME_INFLIGHT_MIB=64..256 (default 64); up to 32 requests\nwds-vulkan-large-request-v1: explicit model WDS_NVME_CHUNK_KIB=4..65536; default unchanged\n'
+}
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }

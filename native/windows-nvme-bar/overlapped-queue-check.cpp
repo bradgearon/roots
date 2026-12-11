@@ -42,6 +42,18 @@ int main() {
     if(wds_nvme::model_settings(true).depth!=16 ||
        wds_nvme::bounded_depth(32,16*wds_nvme::MiB,32,256*wds_nvme::MiB)!=16 ||
        wds_nvme::bounded_depth(32,16*wds_nvme::MiB,32,257*wds_nvme::MiB)!=0) return 31;
+    _putenv_s("WDS_NVME_CHUNK_KIB","32768");
+    if(wds_nvme::model_settings(true).chunk!=32*wds_nvme::MiB ||
+       wds_nvme::model_settings(true).depth!=8 ||
+       wds_nvme::model_settings(false).chunk!=32*wds_nvme::MiB) return 41;
+    _putenv_s("WDS_NVME_CHUNK_KIB","65536");
+    if(wds_nvme::model_settings(true).chunk!=64*wds_nvme::MiB ||
+       wds_nvme::model_settings(true).depth!=4 ||
+       wds_nvme::bounded_depth(32,64*wds_nvme::MiB,32,128*wds_nvme::MiB)!=2 ||
+       wds_nvme::from_environment().chunk!=wds_nvme::MiB) return 42;
+    _putenv_s("WDS_NVME_CHUNK_KIB","65537");
+    if(wds_nvme::model_settings(true).chunk!=8*wds_nvme::MiB) return 43;
+    _putenv_s("WDS_NVME_CHUNK_KIB","16384");
     _putenv_s("WDS_NVME_INFLIGHT_MIB","257");
     if(wds_nvme::model_settings(true).budget!=64*wds_nvme::MiB) return 32;
     _putenv_s("WDS_NVME_INFLIGHT_MIB","");
@@ -199,6 +211,30 @@ int main() {
     if(q.run(big_in.h,big_n-137,big_dst.data(),32*wds_nvme::MiB,1,{16,16*wds_nvme::MiB,256*wds_nvme::MiB},stats)) return 39;
     if(!q.run(big_in.h,0,big_dst.data(),big_n,1,{16,16*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
        std::memcmp(big_dst.data(),big_src.data(),big_n)) return 40;
-    std::puts("Overlapped queue, 719-range plan, 64/128/256 MiB budgets, shared sectors, EOF drain and byte equality passed.");
+    // Hold the outstanding byte budget fixed; exercise full requests,
+    // multiple in-flight slots, and a final short request for each size.
+    for(size_t request_mib:{8u,16u,32u,64u}) {
+        const wds_nvme::settings cfg{256/request_mib,request_mib*wds_nvme::MiB,256*wds_nvme::MiB};
+        std::fill(big_dst.begin(),big_dst.end(),0xcd);
+        if(!q.run(big_in.h,0,big_dst.data(),big_n,1,cfg,stats) ||
+           stats.completed!=big_n || stats.effective_depth!=cfg.depth ||
+           stats.chunk_bytes!=cfg.chunk ||
+           stats.requests!=(big_n+cfg.chunk-1)/cfg.chunk ||
+           stats.peak_pending>cfg.depth || stats.peak_pending_bytes>cfg.budget ||
+           std::memcmp(big_dst.data(),big_src.data(),big_n)) return 44;
+        for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 45;
+        std::printf("fixed-budget request_mib=%zu depth=%zu requests=%llu peak_pending_bytes=%zu\n",
+            request_mib,cfg.depth,(unsigned long long)stats.requests,stats.peak_pending_bytes);
+    }
+    if(q.run(big_in.h,0,big_dst.data(),big_n,1,{4,65*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
+       stats.error!=ERROR_INVALID_PARAMETER || stats.requests) return 46;
+    // Force an overrun at EOF with large reads and verify that the
+    // cancelled/drained queue is reusable without any late writes.
+    if(q.run(big_in.h,big_n-137,big_dst.data(),128*wds_nvme::MiB,1,{4,64*wds_nvme::MiB,256*wds_nvme::MiB},stats)) return 47;
+    std::fill(big_dst.begin(),big_dst.end(),0xcd);
+    if(!q.run(big_in.h,0,big_dst.data(),big_n,1,{4,64*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
+       std::memcmp(big_dst.data(),big_src.data(),big_n)) return 48;
+    for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 49;
+    std::puts("Overlapped queue, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }

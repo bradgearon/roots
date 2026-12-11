@@ -685,3 +685,52 @@ Server reports now include readback timing and queue records.
 To measure normal fast wake, add --fast to the server acceptance.
 Larger outstanding transfers may increase pinned/mapped I/O pressure
 or driver latency; validate on the real hardware before deployment.
+
+
+### Fixed 256 MiB request-size sweep
+
+On the R: Gemma E4B run, all three 16 MiB request profiles passed
+full GPU byte verification, zero fallback, 100% admitted unbuffered
+coverage and mapped-baseline token parity. With three shuffled fast
+samples per configuration, median storage was 834.818 ms (64 MiB/QD4),
+828.089 ms (128 MiB/QD8), and 797.898 ms (256 MiB/QD16).
+The latter measured 5.093845 GB/s median, 5.122323 GB/s peak,
+245 requests and an actual 256 MiB peak outstanding. Median fresh
+server readiness was 1703 ms vs the single mapped baseline 3156 ms.
+These are machine-specific observations, not a universal default.
+
+The main model reader now permits explicit requests up to 64 MiB.
+The 256 MiB outstanding ceiling, 32-slot limit, alignment validation,
+destination interval bounds, byte accounting, EOF and drain behavior
+are unchanged. Packed defaults remain 8 MiB/QD8/64 MiB; the standalone
+historical probe's command line and environment request cap remain
+16 MiB. Private-sector comparisons can use the same explicitly chosen
+model request size. No extra staging buffer is introduced.
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+    python .\tests\vulkan-stream-tune.py --engine <llama-server.exe> --model <gguf> --device Vulkan0 --request-size-sweep --repeats 3
+
+The fixed-budget sweep uses 8 MiB/QD32, 16 MiB/QD16, 32 MiB/QD8 and
+64 MiB/QD4, all 256 MiB. The reference is remeasured in this run,
+not taken from an old log. The test checks actual effective chunk,
+depth and pending-byte telemetry, full verification, identical tokens
+and fast coverage. Reports include verification timing, inference
+timing returned by the server and per-profile differences against
+16 MiB/QD16. Synthetic checks reject out-of-range sizes, silently
+clamped queues, fallback and mismatching tokens. Ordinary-file tests
+exercise all four profiles, exact byte equality, guards and large-read
+EOF recovery; actual storage-stack/GPU behavior still needs testing.
+If a large request is rejected by Windows or the driver, it is not
+eligible to win. The benchmark never writes a new settings profile.
+
+For a subsequent warm native model reload, select the winning profile
+explicitly with WDS_NVME_CHUNK_KIB, WDS_NVME_QUEUE_DEPTH and
+WDS_NVME_INFLIGHT_MIB, then run the residency checker with
+--pool-only --fast-reloads. Do not compare fresh server ready times
+directly to warm native load_ms. The previously measured ~35.8 ms
+non-storage overhead and the new 797.898 ms transfer imply a
+projected ~834 ms warm native load, not a measured combined result.
+Recent inference was ~7.4 tokens/s on both the conventional and NVMe
+paths; no causal link to the expanded queue has been established.
+Investigate that separately with matched hardware utilization, clocks,
+device placement and idle conditions.

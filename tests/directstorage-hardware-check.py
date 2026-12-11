@@ -46,6 +46,10 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
     env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
     env.setdefault("WDS_NVME_TRACE", "0")
+    # Fresh-process tests must not inherit a standalone server's warm
+    # retention policy. Use the dedicated residency tests for that.
+    env["WDS_NVME_SERVER_POOL_MIB"] = "0"
+    env["WDS_NVME_SERVER_WARM_SECONDS"] = "0"
     if overrides:
         env.update(overrides)
     if batch_tensors is not None:
