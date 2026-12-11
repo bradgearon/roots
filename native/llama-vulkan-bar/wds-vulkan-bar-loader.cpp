@@ -108,8 +108,12 @@ struct wds_vulkan_bar_loader::impl {
     size_t alignment=0;
     bool source_failed=false, direct_failed=false, buffered_failed=false;
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
-    std::chrono::steady_clock::duration elapsed{};
+    std::chrono::steady_clock::duration elapsed{}, verify_elapsed{}, fallback_elapsed{};
+    std::vector<unsigned char> verification_scratch;
     ~impl() {
+        LLAMA_LOG_INFO("WDS Vulkan NVMe timing: gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
+            std::chrono::duration<double,std::milli>(verify_elapsed).count(),
+            std::chrono::duration<double,std::milli>(fallback_elapsed).count());
         LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
             config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges);
         LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
@@ -216,14 +220,17 @@ struct wds_vulkan_bar_loader::impl {
         // All IO is complete before GPU verification, ordinary fallback,
         // progress publication, or any buffer can be freed. Reuse a bounded
         // verification scratch; it is not a storage staging allocation.
-        std::vector<unsigned char> actual;
+        auto & actual=verification_scratch;
         for (auto & r:pending) {
             if (!r.loaded) {
+                const auto start=std::chrono::steady_clock::now();
                 ggml_backend_tensor_set(r.tensor,r.reference,0,r.bytes);
+                fallback_elapsed+=std::chrono::steady_clock::now()-start;
                 ++skipped; fallback+=r.bytes;
                 continue;
             }
-            actual.resize(std::min(4*MiB,r.bytes));
+            const auto verify_start=std::chrono::steady_clock::now();
+            if (actual.size()<std::min(4*MiB,r.bytes)) actual.resize(std::min(4*MiB,r.bytes));
             for (size_t at=0;at<r.bytes;) {
                 const size_t n=std::min(actual.size(),r.bytes-at);
                 ggml_backend_tensor_get(r.tensor,actual.data(),at,n);
@@ -233,6 +240,7 @@ struct wds_vulkan_bar_loader::impl {
                 }
                 at+=n;
             }
+            verify_elapsed+=std::chrono::steady_clock::now()-verify_start;
             ++tensors; verified+=r.bytes;
             if (r.direct) { accepted+=r.middle; edges+=r.bytes-r.middle; }
             else buffered+=r.bytes;

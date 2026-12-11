@@ -151,3 +151,9 @@ about 88.8 MiB/s. To isolate request size while holding total transfer
 constant, use e.g. 1 MiB total, --qd 32 --chunk-kib 16 (64 requests),
 rather than 16 KiB total and one effective request. These are latency
 and queue-depth tests, not evidence of physical peer DMA.
+
+
+The standalone v5 diagnostic no longer scans the uncached BAR byte-by-byte.
+Full-model verification still uses ggml_backend_tensor_get with exact comparison;
+its scratch buffer is reused across batches and verification/fallback time is
+logged separately from IO. Managed production remains disabled pending qualification.

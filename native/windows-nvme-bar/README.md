@@ -133,3 +133,37 @@ Sources:
 https://github.com/microsoft/DirectStorage/tree/main/Samples/BulkLoadDemo
 https://github.com/microsoft/DirectStorage/blob/main/Docs/DeveloperGuidance.md
 https://learn.microsoft.com/windows/win32/fileio/synchronous-and-asynchronous-i-o
+
+
+## v5: verification performance and queue regression audit
+
+A physical 64 MiB RTX 5080 test measured 1981.627 MiB/s at QD8 and
+2479.582 MiB/s at QD32, both passing the entire first GPU readback.
+The old probe then scanned the mapped BAR CPU address byte by byte
+twice. Uncached device-local memory is not ordinary cached system RAM;
+that extra diagnostic can take much longer than storage itself.
+v5 performs full GPU-to-host readback and comparison, skips the CPU BAR
+scan by default, and only retries after explicit flush on failure.
+--cpu-check optionally reads 64 evenly spaced bytes, not every byte.
+Every normal run still requires exact GPU byte equality.
+The timer starts after stdout logging and flushing.
+
+For an A/B audit, --compare-queues runs the unchanged e28f3cc8
+pre-batching queue, current contiguous queue and current multi-range
+queue with identical file handle, allocation, offset, chunk setting and
+requested queue depth in one process. Each trial restores and verifies
+a canary, times only the read, then verifies the entire GPU result.
+The order is shuffled deterministically per repetition and all trials
+must pass. The multi-range case simulates distinct adjacent tensor
+slices; it does not claim to be the actual llama.cpp model layout.
+Reference reads and GPU verification are outside the measurement;
+cache and power state are not controlled.
+
+```powershell
+.\build\windows-nvme-bar\Release\roots-nvme-bar-check.exe "<model.gguf>" 0 4194304 67108864 --qd 32 --chunk-kib 1024 --compare-queues --tensor-kib 1024 --repeats 5
+```
+
+For real model qualification, continue to use the existing full-model
+acceptance script with --compare-single-tensor. The model reader retains
+mandatory verification and now reports GPU verification and fallback
+copy times separately from the storage queue read time.

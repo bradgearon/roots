@@ -19,9 +19,11 @@
 #include <cstddef>
 #include <immintrin.h>
 #include "wds-overlapped-read.h"
+#include "wds-overlapped-read-v4-reference.h"
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <random>
 
 namespace {
 constexpr uint64_t MiB = 1024ull * 1024;
@@ -238,8 +240,8 @@ struct gpu_state {
         vk(vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&host),"map device-local BAR memory");
         std::puts("vulkan_weight_mapping=ok cuda_dependency=none");
     }
-    // Diagnostics can reuse the same verification buffer for multiple
-    // submissions. All previous copies are fenced before reuse.
+    // Test-only verification allocations and submissions are fenced
+    // before destruction; never included in the IO measurement.
     void flush_host() {
         // Covers host write-combining/non-temporal stores, not SSD DMA.
         _mm_sfence();
@@ -321,10 +323,11 @@ struct gpu_state {
 }
 
 int wmain(int argc, wchar_t ** argv) {
-    std::puts("Roots NVMe BAR Vulkan-only experiment v4: native_p2p_qualified=false");
+    std::puts("Roots NVMe BAR Vulkan-only experiment v5: native_p2p_qualified=false");
     try {
-        if (argc<2) fail("usage: roots-nvme-bar-check MODEL.gguf [device] [offset] [bytes] [--qd N] [--chunk-kib N] [--sync] [--buffered] [--host-staged]");
-        bool buffered=false, synchronous=false, staged=false;
+        if (argc<2) fail("usage: roots-nvme-bar-check MODEL.gguf [device] [offset] [bytes] [--qd N] [--chunk-kib N] [--sync] [--buffered] [--host-staged] [--cpu-check] [--compare-queues] [--repeats N] [--tensor-kib N]");
+        bool buffered=false, synchronous=false, staged=false, compare=false, cpu_check=false;
+        size_t repeats=5, tensor_kib=1024;
         auto config=wds_nvme::from_environment();
         uint64_t positional[]={UINT32_MAX,4*MiB,4*MiB};
         size_t npos=0;
@@ -332,7 +335,19 @@ int wmain(int argc, wchar_t ** argv) {
             if (!std::wcscmp(argv[i],L"--buffered")) buffered=true;
             else if (!std::wcscmp(argv[i],L"--sync")) synchronous=true;
             else if (!std::wcscmp(argv[i],L"--host-staged")) staged=true;
-            else if (!std::wcscmp(argv[i],L"--qd")) {
+            else if (!std::wcscmp(argv[i],L"--cpu-check")) cpu_check=true;
+            else if (!std::wcscmp(argv[i],L"--compare-queues")) compare=true;
+            else if (!std::wcscmp(argv[i],L"--repeats")) {
+                if (++i>=argc) fail("missing repeats");
+                const auto n=number(argv[i]);
+                if (!n||n>30) fail("repeats must be 1..30");
+                repeats=size_t(n);
+            } else if (!std::wcscmp(argv[i],L"--tensor-kib")) {
+                if (++i>=argc) fail("missing tensor range size");
+                const auto n=number(argv[i]);
+                if (n<4||n>16*1024) fail("tensor range size must be 4..16384 KiB");
+                tensor_kib=size_t(n);
+            } else if (!std::wcscmp(argv[i],L"--qd")) {
                 if (++i>=argc) fail("missing queue depth");
                 const auto n=number(argv[i]);
                 if (!n||n>wds_nvme::max_depth) fail("queue depth must be 1..32");
@@ -347,6 +362,7 @@ int wmain(int argc, wchar_t ** argv) {
                 positional[npos++]=number(argv[i]);
             }
         }
+        if (compare&&(synchronous||buffered||staged||cpu_check)) fail("compare-queues requires unbuffered mapped-GPU mode without CPU inspection");
         const auto device=positional[0],offset=positional[1],length=positional[2];
         if (device>UINT32_MAX || length<4096 || length>128*MiB || length%4 || offset>INT64_MAX)
             fail("device/range out of bounds; maximum read is 128 MiB");
@@ -407,6 +423,8 @@ int wmain(int argc, wchar_t ** argv) {
             ram.p=VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
             win(ram.p!=nullptr,"allocate comparison host buffer");
             destination=ram.p;
+            // Commit/touch comparison pages outside measured IO.
+            std::memset(ram.p,0,bytes);
             if (!buffered && reinterpret_cast<uintptr_t>(destination)%pointer_alignment)
                 fail("host comparison buffer alignment");
         }
@@ -414,8 +432,78 @@ int wmain(int argc, wchar_t ** argv) {
         DWORD setup_error=0;
         if (!synchronous && !queue.prepare(config.depth,setup_error))
             fail("overlapped event allocation: "+std::to_string(setup_error));
+        if (compare) {
+            // Compare exactly the same bytes, file handle and physical
+            // GPU allocation. No logs, allocation or verification in the
+            // timed interval. Range boundaries model tensor slices but
+            // are not an actual GGUF tensor layout.
+            const size_t tensor_bytes=tensor_kib*1024;
+            if (tensor_bytes%pointer_alignment || length%pointer_alignment)
+                fail("comparison ranges must satisfy direct IO alignment");
+            std::vector<wds_nvme::range> ranges;
+            for (size_t at=0;at<bytes;) {
+                const size_t count=std::min(tensor_bytes,size_t(bytes)-at);
+                ranges.push_back({offset+at,static_cast<unsigned char *>(gpu.host)+at,count});
+                if (ranges.size()>wds_nvme::max_ranges)
+                    fail("too many comparison ranges; increase --tensor-kib (maximum 64 ranges)");
+                at+=count;
+            }
+            wds_nvme_v4::queue old_queue;
+            if (!old_queue.prepare(config.depth,setup_error))
+                fail("reference queue setup failed: "+std::to_string(setup_error));
+            std::vector<unsigned char> expected(bytes);
+            seek(reference.h,offset);
+            win(ReadFile(reference.h,expected.data(),bytes,&got,nullptr)!=FALSE,"comparison reference read");
+            if (got!=bytes || expected==pattern) fail("invalid comparison reference/canary");
+            const char * names[]={"pre_batch_queue","current_contiguous","current_multi_range"};
+            std::array<std::vector<double>,3> times;
+            std::mt19937 random(42);
+            std::printf("comparison_begin repeats=%zu total_bytes=%lu tensor_ranges=%zu tensor_kib=%zu requested_depth=%zu configured_chunk_bytes=%zu cache_state=uncontrolled\n",
+                repeats,bytes,ranges.size(),tensor_kib,config.depth,config.chunk);
+            for (size_t repeat=0;repeat<repeats;++repeat) {
+                std::array<size_t,3> order{0,1,2};
+                std::shuffle(order.begin(),order.end(),random);
+                for (size_t mode:order) {
+                    // Verify reset before every trial; stale model bytes
+                    // from a previous successful read cannot pass.
+                    std::memcpy(gpu.host,pattern.data(),pattern.size());
+                    gpu.flush_host();
+                    if (!gpu.verify("comparison_canary_gpu",pattern)) fail("comparison canary failed");
+                    wds_nvme_v4::stats before{};
+                    wds_nvme::stats current{};
+                    bool ok=false;
+                    const auto start=std::chrono::steady_clock::now();
+                    if (mode==0)
+                        ok=old_queue.run(input.h,offset,gpu.host,bytes,size_t(pointer_alignment),{config.depth,config.chunk},before);
+                    else if (mode==1)
+                        ok=queue.run(input.h,offset,gpu.host,bytes,size_t(pointer_alignment),config,current);
+                    else
+                        ok=queue.run_many(input.h,ranges.data(),ranges.size(),size_t(pointer_alignment),config,current);
+                    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                    const auto completed=mode==0?before.completed:current.completed;
+                    const auto requests=mode==0?before.requests:current.requests;
+                    const auto peak=mode==0?before.peak_pending:current.peak_pending;
+                    const auto error=mode==0?before.error:current.error;
+                    if (!ok || completed!=bytes)
+                        fail(std::string(names[mode])+" comparison read failed: "+std::to_string(error));
+                    if (!gpu.verify("comparison_gpu_readback",expected,&pattern))
+                        fail(std::string(names[mode])+" comparison bytes mismatched");
+                    times[mode].push_back(ms);
+                    std::printf("comparison_trial=%zu mode=%s read_ms=%.3f throughput_mib_s=%.3f requests=%llu peak_pending=%zu peak_ranges=%zu verified_bytes=%lu\n",
+                        repeat+1,names[mode],ms,double(bytes)/MiB*1000.0/ms,
+                        (unsigned long long)requests,peak,mode==0?size_t(0):current.peak_ranges,bytes);
+                }
+            }
+            for (size_t mode=0;mode<3;++mode) {
+                auto & t=times[mode]; std::sort(t.begin(),t.end());
+                const double median=(t[(t.size()-1)/2]+t[t.size()/2])*0.5;
+                std::printf("comparison_summary mode=%s trials=%zu median_ms=%.3f median_mib_s=%.3f min_ms=%.3f max_ms=%.3f all_verified=true\n",
+                    names[mode],t.size(),median,double(bytes)/MiB*1000.0/median,t.front(),t.back());
+            }
+            std::puts("comparison_complete=true native_p2p_qualified=false");
+            return 0;
+        }
         if (synchronous) seek(input.h,offset);
-        const auto start = std::chrono::steady_clock::now();
         // The destination is the actual Vulkan mapped weight allocation.
         // No application bounce buffer. No raw physical addresses.
         got=0;
@@ -423,6 +511,7 @@ int wmain(int argc, wchar_t ** argv) {
         std::fflush(stdout);
         wds_nvme::stats io{};
         bool ok=false;
+        const auto start = std::chrono::steady_clock::now();
         if (synchronous) {
             ok=ReadFile(input.h,destination,bytes,&got,nullptr)!=FALSE;
             io.error=ok?ERROR_SUCCESS:GetLastError();
@@ -431,12 +520,12 @@ int wmain(int argc, wchar_t ** argv) {
             ok=queue.run(input.h,offset,destination,bytes,buffered?1:size_t(pointer_alignment),config,io);
             got=DWORD(io.completed);
         }
+        const double read_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         if (!ok || got!=bytes) {
             std::fprintf(stderr,"readfile_rejected mode=%s win32_error=%lu reported_bytes=%lu\n",
                 buffered?"buffered":"unbuffered",io.error,got);
             fail("file read failed or was incomplete; all outstanding I/O drained");
         }
-        const double read_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         double upload_ms=0;
         if (staged) {
             const auto upload_start=std::chrono::steady_clock::now();
@@ -456,17 +545,41 @@ int wmain(int argc, wchar_t ** argv) {
         seek(reference.h, offset);
         win(ReadFile(reference.h, expected.data(), bytes, &got, nullptr) != FALSE, "independent reference read");
         if (got != bytes) fail("short independent reference read");
-        // First test ordinary queue publication, then explicitly flush.
-        // Keep the read-only CPU inspection after the first GPU copy so
-        // inspecting the BAR cannot change the first measured result.
+        // GPU readback is exhaustive and uses a separate host-readable
+        // buffer. Do NOT scan every byte of uncached PCIe BAR memory with
+        // CPU loads: that can dominate the runtime by orders of magnitude.
+        const auto verify_start=std::chrono::steady_clock::now();
         const bool gpu_before=gpu.verify("readfile_gpu_before_flush",expected,&pattern);
-        const bool cpu_before=inspect("readfile_cpu_mapping",gpu.host,expected,&pattern);
-        gpu.flush_host();
-        const bool gpu_after=gpu.verify("readfile_gpu_after_flush",expected,&pattern);
-        const bool cpu_after=inspect("readfile_cpu_after_flush",gpu.host,expected,&pattern);
-        std::printf("readfile_visibility cpu_before=%d gpu_before=%d cpu_after=%d gpu_after=%d\n",
-            int(cpu_before),int(gpu_before),int(cpu_after),int(gpu_after));
-        if (gpu_after && cpu_after) {
+        bool gpu_after=false;
+        if (!gpu_before) {
+            gpu.flush_host();
+            gpu_after=gpu.verify("readfile_gpu_after_flush",expected,&pattern);
+        }
+        const bool gpu_ok=gpu_before||gpu_after;
+        std::printf("gpu_verify_ms=%.3f post_read_flush_required=%d\n",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-verify_start).count(),
+            int(!gpu_before&&gpu_after));
+        bool cpu_ok=true;
+        if (cpu_check) {
+            // Optional, bounded diagnostic only: at most 64 volatile
+            // byte loads. Full correctness is established by GPU copy.
+            const auto sample_start=std::chrono::steady_clock::now();
+            const auto * ptr=static_cast<const volatile unsigned char *>(gpu.host);
+            constexpr size_t samples=64;
+            size_t matching=0;
+            for (size_t i=0;i<samples;++i) {
+                const size_t at=size_t(bytes-1)*i/(samples-1);
+                if (ptr[at]==expected[at]) ++matching;
+            }
+            cpu_ok=matching==samples;
+            std::printf("cpu_mapping_check=sampled matching_bytes=%zu samples=%zu sample_ms=%.3f\n",
+                matching,samples,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-sample_start).count());
+        } else {
+            std::puts("cpu_mapping_check=skipped reason=uncached_pcie_bar_scan_not_required");
+        }
+        std::printf("readfile_visibility gpu_before=%d gpu_after=%d cpu_sample_passed=%d\n",
+            int(gpu_before),gpu_before?-1:int(gpu_after),cpu_check?int(cpu_ok):-1);
+        if (gpu_ok && cpu_ok) {
             std::printf("vulkan_verified_bytes=%lu gpu_copy_verified=true unbuffered_bytes=%lu buffered_bytes=%lu native_p2p_qualified=false\n",
                 bytes,(!buffered&&!staged)?bytes:0ul,(buffered&&!staged)?bytes:0ul);
             std::puts(staged?"Host-staged comparison verified.":"Read accepted and Vulkan GPU-visible bytes matched. Actual SSD DMA destination and physical residency remain unverified.");

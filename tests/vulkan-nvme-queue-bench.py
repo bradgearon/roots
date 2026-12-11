@@ -1,7 +1,7 @@
 """Repeatable verified Vulkan NVMe queue benchmark; Windows, idle GPU.
 
 Runs the standalone probe, never modifies the GGUF, and only ranks
-configurations if every repetition passed full GPU and CPU byte checks.
+configurations if every repetition passed full GPU byte checks.
 Reported times exclude Vulkan initialization/canary/reference readback;
 host-staged baseline includes the actual CPU-to-mapped-GPU copy.
 Results reflect current device/OS cache state, not a guaranteed cold cache.
