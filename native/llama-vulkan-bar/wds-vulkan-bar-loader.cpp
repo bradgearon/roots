@@ -1,4 +1,4 @@
-// Windows local NVMe to existing NVIDIA Vulkan mapped weights.
+// Windows local NVMe to existing portable Vulkan mapped weights.
 // Experimental: no application staging for accepted aligned reads.
 // ReadFile completion is NOT proof of physical peer-to-peer DMA.
 #define WIN32_LEAN_AND_MEAN
@@ -69,64 +69,91 @@ bool confirmed_nvme(HANDLE file) {
         got >= offsetof(STORAGE_DEVICE_DESCRIPTOR,BusType)+sizeof(STORAGE_BUS_TYPE) &&
         reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR *>(desc.data())->BusType == BusTypeNvme;
 }
-using reader = bool (*)(void *,void *,size_t);
+using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 struct request {
-    HANDLE file;
+    HANDLE direct, buffered;
     size_t alignment, offset, bytes;
     const unsigned char * reference;
-    size_t prefix=0, interior=0;
-    DWORD error=0;
-    bool issued=false;
-    static bool read(void * opaque,void * mapped,size_t count) {
-        auto & r=*static_cast<request *>(opaque);
-        if (!mapped || count!=r.bytes || !r.alignment) return false;
-        auto * dst=static_cast<unsigned char *>(mapped);
-        const size_t head=(r.alignment-r.offset%r.alignment)%r.alignment;
-        if (head>=count || (reinterpret_cast<uintptr_t>(dst)+head)%r.alignment) return false;
-        const size_t middle=((count-head)/r.alignment)*r.alignment;
-        if (!middle) return false;
+    bool * direct_failed;
+    bool * buffered_failed;
+    size_t unbuffered=0, cached=0, edges=0;
+    bool uma=false;
+    DWORD direct_error=0, buffered_error=0;
+    static bool range(HANDLE file,size_t off,unsigned char * dst,size_t bytes,size_t batch,DWORD & error) {
         LARGE_INTEGER pos{};
-        pos.QuadPart=static_cast<LONGLONG>(r.offset+head);
-        r.issued=true;
-        if (!SetFilePointerEx(r.file,pos,nullptr,FILE_BEGIN)) { r.error=GetLastError(); return false; }
-        const size_t batch=(chunk/r.alignment)*r.alignment;
-        // Never round a transfer outward into neighboring tensors.
-        for (size_t at=0;at<middle;) {
-            DWORD got=0, n=DWORD(std::min(batch,middle-at));
-            if (!ReadFile(r.file,dst+head+at,n,&got,nullptr)) { r.error=GetLastError(); return false; }
-            if (got!=n) { r.error=ERROR_HANDLE_EOF; return false; }
+        pos.QuadPart=static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(file,pos,nullptr,FILE_BEGIN)) { error=GetLastError(); return false; }
+        for (size_t at=0;at<bytes;) {
+            DWORD got=0, n=DWORD(std::min(batch,bytes-at));
+            if (!ReadFile(file,dst+at,n,&got,nullptr)) { error=GetLastError(); return false; }
+            if (got!=n) { error=ERROR_HANDLE_EOF; return false; }
             at+=n;
         }
-        // Only unaligned edges touch the ordinary file mapping on this route.
-        if (head) std::memcpy(dst,r.reference,head);
-        const size_t tail=count-head-middle;
-        if (tail) std::memcpy(dst+head+middle,r.reference+head+middle,tail);
-        r.prefix=head; r.interior=middle;
         return true;
+    }
+    static bool read(void * opaque,void * mapped,size_t count,bool shared_memory) {
+        auto & r=*static_cast<request *>(opaque);
+        if (!mapped || count!=r.bytes) return false;
+        r.uma=shared_memory;
+        auto * dst=static_cast<unsigned char *>(mapped);
+        // Unbuffered I/O requires compatible source/destination sector
+        // residues. Never enlarge a transfer into an adjacent allocation.
+        if (r.alignment && !*r.direct_failed && r.direct!=INVALID_HANDLE_VALUE) {
+            const size_t head=(r.alignment-r.offset%r.alignment)%r.alignment;
+            const size_t middle=head<count?((count-head)/r.alignment)*r.alignment:0;
+            if (middle && (reinterpret_cast<uintptr_t>(dst)+head)%r.alignment==0) {
+                const size_t batch=(chunk/r.alignment)*r.alignment;
+                if (range(r.direct,r.offset+head,dst+head,middle,batch,r.direct_error)) {
+                    if (head) std::memcpy(dst,r.reference,head);
+                    const size_t tail=count-head-middle;
+                    if (tail) std::memcpy(dst+head+middle,r.reference+head+middle,tail);
+                    r.unbuffered=middle; r.edges=head+tail;
+                    return true;
+                }
+                // A synchronous rejection/short read may have written part
+                // of the tensor. The next path must overwrite ALL its bytes.
+                *r.direct_failed=true;
+            }
+        }
+        // For incongruent GGUF offsets, read the exact range directly into
+        // the same mapped device allocation. Windows may use the file cache
+        // or a kernel bounce buffer; this is NOT unbuffered or peer DMA.
+        if (!*r.buffered_failed && r.buffered!=INVALID_HANDLE_VALUE) {
+            if (range(r.buffered,r.offset,dst,count,chunk,r.buffered_error)) {
+                r.cached=count;
+                return true;
+            }
+            *r.buffered_failed=true;
+        }
+        // Let the upstream loader overwrite the entire tensor. No new
+        // application staging allocation or GPU copy is introduced here.
+        return false;
     }
 };
 }
 bool wds_vulkan_bar_enabled() { return enabled("WDS_LLAMA_VULKAN_BAR"); }
 struct wds_vulkan_bar_loader::impl {
-    handle source;
+    handle source, cached_source;
     int source_fd=-1;
     size_t alignment=0;
-    bool source_failed=false;
+    bool source_failed=false, direct_failed=false, buffered_failed=false;
     const bool verify=enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
-    uint64_t accepted=0, edges=0, verified=0, tensors=0, skipped=0, failures=0;
+    uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
     std::chrono::steady_clock::duration elapsed{};
     ~impl() {
-        LLAMA_LOG_INFO("WDS Vulkan BAR: tensors=%llu accepted_bytes=%llu edge_bytes=%llu verified_bytes=%llu skipped=%llu failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
-            (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)edges,
-            (unsigned long long)verified,(unsigned long long)skipped,(unsigned long long)failures,
+        LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
+            (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)buffered,(unsigned long long)edges,
+            (unsigned long long)verified,(unsigned long long)candidates,(unsigned long long)fallback,(unsigned long long)shared,
+            (unsigned long long)skipped,(unsigned long long)failures,(unsigned long long)buffered_failures,
             std::chrono::duration<double,std::milli>(elapsed).count());
     }
     bool open(const llama_file & file) {
         const int fd=file.file_id();
         if (fd<0) return false;
-        if (fd==source_fd) return source.valid()&&!source_failed;
-        source.reset(); alignment=0; source_fd=fd; source_failed=true;
+        if (fd==source_fd) return !source_failed;
+        source.reset(); cached_source.reset(); alignment=0; source_fd=fd; source_failed=true;
+        direct_failed=false; buffered_failed=false;
         HANDLE original=reinterpret_cast<HANDLE>(_get_osfhandle(fd));
         if (!original || original==INVALID_HANDLE_VALUE || GetFileType(original)!=FILE_TYPE_DISK) return false;
         BY_HANDLE_FILE_INFORMATION before{},after{};
@@ -136,25 +163,33 @@ struct wds_vulkan_bar_loader::impl {
             LLAMA_LOG_INFO("WDS Vulkan BAR: source not a confirmed ordinary local NVMe file; mapped fallback\n");
             return false;
         }
+        // Reopen the same actual model, sharing reads only. Never bypass
+        // filesystem permissions or submit raw disk requests.
+        cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_ATTRIBUTE_NORMAL));
+        if (!cached_source.valid() || !GetFileInformationByHandle(cached_source.h,&after) || !same_file(before,after)) {
+            cached_source.reset(); buffered_failed=true;
+        }
         source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_NO_BUFFERING));
         FILE_STORAGE_INFO sectors{};
         FILE_ALIGNMENT_INFO align{};
-        if (!source.valid() || !GetFileInformationByHandle(source.h,&after) || !same_file(before,after) ||
-            !GetFileInformationByHandleEx(source.h,FileStorageInfo,&sectors,sizeof(sectors)) ||
-            !GetFileInformationByHandleEx(source.h,FileAlignmentInfo,&align,sizeof(align)) ||
-            !sectors.LogicalBytesPerSector) {
-            LLAMA_LOG_WARN("WDS Vulkan BAR: unbuffered reopen/alignment unavailable; mapped fallback\n");
-            return false;
+        if (source.valid() && GetFileInformationByHandle(source.h,&after) && same_file(before,after) &&
+            GetFileInformationByHandleEx(source.h,FileStorageInfo,&sectors,sizeof(sectors)) &&
+            GetFileInformationByHandleEx(source.h,FileAlignmentInfo,&align,sizeof(align)) &&
+            sectors.LogicalBytesPerSector) {
+            alignment=std::max({size_t(sectors.LogicalBytesPerSector),size_t(sectors.PhysicalBytesPerSectorForAtomicity),
+                size_t(sectors.PhysicalBytesPerSectorForPerformance),size_t(sectors.FileSystemEffectivePhysicalBytesPerSectorForAtomicity),
+                size_t(align.AlignmentRequirement)+1});
         }
-        alignment=std::max({size_t(sectors.LogicalBytesPerSector),size_t(sectors.PhysicalBytesPerSectorForAtomicity),
-            size_t(sectors.PhysicalBytesPerSectorForPerformance),size_t(sectors.FileSystemEffectivePhysicalBytesPerSectorForAtomicity),
-            size_t(align.AlignmentRequirement)+1});
-        if (!alignment || (alignment&(alignment-1)) || alignment>MiB) return false;
-        source_failed=false; return true;
+        if (!alignment || (alignment&(alignment-1)) || alignment>MiB) {
+            source.reset(); alignment=0; direct_failed=true;
+            LLAMA_LOG_INFO("WDS Vulkan storage: unbuffered file reopen/alignment unavailable; try buffered mapped destination\n");
+        }
+        source_failed=!source.valid() && !cached_source.valid();
+        return !source_failed;
     }
     bool load(const llama_file & file,size_t offset,ggml_tensor * t,size_t bytes,const void * reference) {
         if (!t || !t->buffer || !t->data || !reference || t->view_src || t->view_offs || !ggml_is_contiguous(t) ||
-            bytes<64*1024 || bytes!=ggml_nbytes(t) || offset>file.size() || bytes>file.size()-offset ||
+            !bytes || bytes!=ggml_nbytes(t) || offset>file.size() || bytes>file.size()-offset ||
             offset>size_t(INT64_MAX) || bytes>size_t(INT64_MAX)-offset ||
             ggml_backend_buffer_get_usage(t->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
             ggml_backend_buffer_is_host(t->buffer)) return false;
@@ -163,39 +198,43 @@ struct wds_vulkan_bar_loader::impl {
         if (!dev || type!=ggml_backend_dev_buffer_type(dev)) return false;
         auto * reg=ggml_backend_dev_backend_reg(dev);
         if (!reg) return false;
-        auto call=reinterpret_cast<bar_read>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_read_v1"));
+        auto call=reinterpret_cast<bar_read>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_read_v2"));
         if (!call) return false;
-        if (!open(file)) { ++skipped; return false; }
-        request r{source.h,alignment,offset,bytes,static_cast<const unsigned char *>(reference)};
+        candidates+=bytes;
+        if (!open(file)) { ++skipped; fallback+=bytes; return false; }
+        request r{source.h,cached_source.h,alignment,offset,bytes,static_cast<const unsigned char *>(reference),&direct_failed,&buffered_failed};
         auto start=std::chrono::steady_clock::now();
         bool ok=call(t,bytes,request::read,&r);
         elapsed+=std::chrono::steady_clock::now()-start;
-        if (!ok) {
-            ++skipped;
-            // Synchronous I/O has completed. On any failure stock mapped
-            // loading overwrites the entire tensor, including partial reads.
-            if (r.issued) {
-                ++failures; source_failed=true;
-                LLAMA_LOG_WARN("WDS Vulkan BAR: unbuffered read rejected Win32=%lu; mapped fallback\n",(unsigned long)r.error);
-            }
-            return false;
+        if (r.direct_error) {
+            ++failures;
+            LLAMA_LOG_WARN("WDS Vulkan storage: unbuffered request rejected Win32=%lu; trying ordinary mapped destination\n",(unsigned long)r.direct_error);
         }
-        if (!r.interior) throw std::runtime_error("Vulkan BAR: no completed bytes");
-        // Independent device readback only in hardware qualification.
+        if (r.buffered_error) {
+            ++buffered_failures;
+            LLAMA_LOG_WARN("WDS Vulkan storage: buffered request rejected Win32=%lu; upstream fallback\n",(unsigned long)r.buffered_error);
+        }
+        if (!ok) { ++skipped; fallback+=bytes; return false; }
+        if (r.unbuffered+r.cached+r.edges!=bytes)
+            throw std::runtime_error("Vulkan storage: incomplete tensor accounting");
+        // Explicit qualification only: cover all tensor bytes, including
+        // edges and buffered reads. On UMA upstream may read mapped shared
+        // memory rather than using a dedicated device-to-host transfer.
         if (verify) {
-            std::vector<unsigned char> actual(std::min(4*MiB,r.interior));
-            for (size_t at=0;at<r.interior;) {
-                size_t n=std::min(actual.size(),r.interior-at);
-                ggml_backend_tensor_get(t,actual.data(),r.prefix+at,n);
-                if (std::memcmp(actual.data(),r.reference+r.prefix+at,n)) {
-                    LLAMA_LOG_ERROR("WDS Vulkan BAR: GPU byte mismatch in %s\n",t->name);
-                    throw std::runtime_error("Vulkan BAR qualification failed; disable experimental loader");
+            std::vector<unsigned char> actual(std::min(4*MiB,bytes));
+            for (size_t at=0;at<bytes;) {
+                size_t n=std::min(actual.size(),bytes-at);
+                ggml_backend_tensor_get(t,actual.data(),at,n);
+                if (std::memcmp(actual.data(),r.reference+at,n)) {
+                    LLAMA_LOG_ERROR("WDS Vulkan storage: weight byte mismatch in %s\n",t->name);
+                    throw std::runtime_error("Vulkan storage qualification failed; disable experimental loader");
                 }
                 at+=n;
             }
-            verified+=r.interior;
+            verified+=bytes;
         }
-        ++tensors; accepted+=r.interior; edges+=bytes-r.interior;
+        ++tensors; accepted+=r.unbuffered; buffered+=r.cached; edges+=r.edges;
+        if (r.uma) shared+=bytes;
         return true;
     }
 };

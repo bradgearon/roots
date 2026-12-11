@@ -2,7 +2,7 @@ param(
     [string]$Source=(Join-Path $env:LOCALAPPDATA 'Roots\engines\llama-quest-b11960-source'),
     [string]$Build=(Join-Path $env:LOCALAPPDATA 'Roots\engines\llama-quest-b11960-build'),
     [switch]$Cpu,
-    [ValidateSet('Cuda','Vulkan','Cpu')][string]$Backend='Cuda',
+    [ValidateSet('Cuda','Vulkan','Cpu')][string]$Backend='Vulkan',
     [switch]$NoDirectStorage,
     [switch]$PatchOnly,
     [ValidateRange(1,32)][int]$Jobs=4
@@ -74,7 +74,7 @@ if($dsEnabled){
 if($Backend -eq 'Vulkan'){
     if($env:OS -eq 'Windows_NT'){
         $help=(& $exe.FullName --help 2>&1 | Out-String)
-        if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-vulkan-bar-v1')){throw 'Built engine did not advertise Vulkan BAR.'}
+        if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-vulkan-bar-v2')){throw 'Built engine did not advertise Vulkan BAR.'}
     }
     & $exe.FullName --list-devices
     if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}

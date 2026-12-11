@@ -26,21 +26,33 @@ struct ggml_backend_vk_buffer_context {
     bool wds_owned_allocation = false;
 '@
 }
-Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'wds_vk_bar_read_v1' {
-    param($s)
-    $s=Replace-One $s '    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);' @'
+$vkPath=Join-Path $source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp'
+$v=[IO.File]::ReadAllText($vkPath).Replace([string][char]13,'')
+$inc='#include "wds-vulkan-bar-backend.inc"'
+if(!$v.Contains($inc)){
+    if($v.Contains('wds_vk_bar_read_v1')){
+        # Migrate the old inline block, using exact boundaries.
+        $first=$v.IndexOf('#ifdef _WIN32'+[char]10+'// Private load-time callback on an actual Vulkan-owned mapping, never on')
+        $last=$v.IndexOf('static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {',$first)
+        if($first -lt 0 -or $last -le $first){throw 'Cannot upgrade previous Vulkan adapter; use clean pinned source.'}
+        $v=$v.Substring(0,$first)+$inc+[char]10+[char]10+$v.Substring($last)
+    }else{
+        $v=Replace-One $v '    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);' @'
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
     bufctx->wds_owned_allocation = true;
 '@
-    $s=Replace-One $s 'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {' (([IO.File]::ReadAllText((Join-Path $native 'wds-vulkan-bar-backend.inc'))).TrimEnd()+[char]10+[char]10+'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {')
-    Replace-One $s '    /* .get_proc_address = */ NULL,' @'
+        $v=Replace-One $v 'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {' ($inc+[char]10+[char]10+'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {')
+        $v=Replace-One $v '    /* .get_proc_address = */ NULL,' @'
 #ifdef _WIN32
     /* .get_proc_address = */ wds_vk_reg_proc,
 #else
     /* .get_proc_address = */ NULL,
 #endif
 '@
+    }
+    [IO.File]::WriteAllText($vkPath,$v,$utf8)
 }
+Copy-Item (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc') -Force
 Edit-Source 'src/llama-model-loader.cpp' 'wds_vulkan_bar_loader vulkan_bar;' {
     param($s)
     $s=Replace-One $s '#include "llama-model-loader.h"' @'
@@ -106,16 +118,20 @@ if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 '@
 }
-Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-v1' {
+Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-v2' {
     param($s)
+    if($s.Contains('wds-vulkan-bar-v1')){
+        Replace-One $s 'wds-vulkan-bar-v1: experimental NVIDIA Vulkan mapped weights with WDS_LLAMA_VULKAN_BAR=1' 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1'
+        return
+    }
     Replace-One $s '        "- dio: use DirectIO if available\n"' @'
         "- dio: use DirectIO if available\n"
 #ifdef WDS_ROOTS_VULKAN_BAR_CAPABILITY
-        "wds-vulkan-bar-v1: experimental NVIDIA Vulkan mapped weights with WDS_LLAMA_VULKAN_BAR=1\n"
+        "wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\n"
 #endif
 '@
 }
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp')){
     Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
 }
-Write-Host 'Applied pinned Windows NVIDIA Vulkan BAR weight-read adapter.'
+Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter.'
