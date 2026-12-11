@@ -42,27 +42,49 @@ static bool wds_vk_bar_buffer(ggml_backend_buffer_t buffer,void ** base,size_t *
     *bytes=ggml_backend_buffer_get_size(buffer);
     return *bytes<=buf->size;
 }
-// Additional opt-in gate for transferring ownership of an IDLE model
-// buffer to the native pool. The caller has already synchronized and
-// destroyed every context using the model. Do not cache shared backing
-// resources or imported mappings. This is not a GPU fence by itself.
-static bool wds_vk_bar_pool_reusable(ggml_backend_buffer_t buffer) {
-    if (!buffer || !ggml_backend_buffer_is_vk(buffer) ||
-        ggml_backend_buffer_get_usage(buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+// Versioned retirement/checkout handshake. Only the model's exclusive
+// lifecycle owner can transfer its buffer into the pool. Shared backing
+// references are NOT permission to overwrite: a retired buffer with
+// other references stays quarantined until a later checkout proves
+// unique ownership. The caller has already synchronized and destroyed
+// every context using the model. This is not a GPU fence by itself.
+static const char * wds_vk_bar_pool_status_v7(ggml_backend_buffer_t buffer,size_t * refs) {
+    if (refs) *refs=0;
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer)) return "not_vulkan_buffer";
     auto * ctx=static_cast<ggml_backend_vk_buffer_context *>(buffer->context);
-    if (!ctx->wds_owned_allocation || !ctx->dev_buffer || !ctx->dev_buffer->device) return false;
+    if (!ctx || !ctx->wds_owned_allocation) return "not_owned_allocation";
+    if (!ctx->dev_buffer || !ctx->dev_buffer->device) return "missing_backing";
     std::lock_guard<std::recursive_mutex> lock(ctx->dev_buffer->device->mutex);
     const auto & buf=ctx->dev_buffer;
+    const auto n=buf.use_count();
+    if (refs) *refs=size_t(n);
     const auto flags=vk::MemoryPropertyFlagBits::eDeviceLocal |
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-    return buf.use_count()==1 && buf->ptr && (buf->memory_property_flags&flags)==flags &&
-        !buf->device->uma && buf->device->properties.deviceType==vk::PhysicalDeviceType::eDiscreteGpu;
+    if (!buf->ptr || !buf->buffer || !buf->device_memory ||
+        ggml_backend_buffer_get_size(buffer)>buf->size) return "invalid_mapping";
+    if ((buf->memory_property_flags&flags)!=flags) return "memory_flags";
+    if (buf->device->uma || buf->device->properties.deviceType!=vk::PhysicalDeviceType::eDiscreteGpu)
+        return "not_discrete";
+    // The tracked model ownership is authoritative. GGML usage is a
+    // scheduler hint, not an ownership lock. ANY is safe for explicitly
+    // tracked sector allocations; never accept a compute buffer.
+    const auto usage=ggml_backend_buffer_get_usage(buffer);
+    if (usage!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS && usage!=GGML_BACKEND_BUFFER_USAGE_ANY)
+        return "compute_or_other_usage";
+    return n==1?"ready":"shared_backing";
+}
+// Keep the v6 ABI for consumers of older llama.dll builds. Do not make
+// the older callback accept quarantined buffers or change its semantics.
+static bool wds_vk_bar_pool_reusable(ggml_backend_buffer_t buffer) {
+    return buffer && ggml_backend_buffer_get_usage(buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        strcmp(wds_vk_bar_pool_status_v7(buffer,nullptr),"ready")==0;
 }
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);
     if (name && strcmp(name,"wds_vk_bar_pool_reusable_v6")==0) return reinterpret_cast<void *>(wds_vk_bar_pool_reusable);
+    if (name && strcmp(name,"wds_vk_bar_pool_status_v7")==0) return reinterpret_cast<void *>(wds_vk_bar_pool_status_v7);
     return nullptr;
 }
 #endif

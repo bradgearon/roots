@@ -108,7 +108,7 @@ size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,han
 using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
-using pool_reusable=bool (*)(ggml_backend_buffer_t);
+using pool_status=const char * (*)(ggml_backend_buffer_t,size_t *);
 struct pool_state {
     uint64_t id=0,budget=0;
     llama_wds_vulkan_pool_stats stats{};
@@ -127,22 +127,40 @@ ggml_backend_reg_t pool_registry(ggml_backend_buffer_type_t buft) {
     auto * dev=buft?ggml_backend_buft_get_device(buft):nullptr;
     return dev && buft==ggml_backend_dev_buffer_type(dev)?ggml_backend_dev_backend_reg(dev):nullptr;
 }
+pool_status get_pool_status(ggml_backend_buffer_type_t buft) {
+    auto * reg=pool_registry(buft);
+    return reg?reinterpret_cast<pool_status>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7")):nullptr;
+}
+void pool_event(const char * event,const char * reason,size_t bytes,size_t refs) noexcept {
+    std::fprintf(stderr,"WDS Vulkan pool event: event=%s reason=%s bytes=%zu refs=%zu\n",
+        event,reason?reason:"null_status",bytes,refs);
+    std::fflush(stderr);
+}
 ggml_backend_buffer_ptr pool_take(ggml_backend_buffer_type_t buft,size_t bytes,size_t alignment) {
     if (!active_pool) return {};
     auto & p=*active_pool;
     size_t chosen=p.idle.size(),best=SIZE_MAX;
     auto reg=pool_registry(buft);
     auto map=reg?reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4")):nullptr;
-    if (map) for (size_t i=0;i<p.idle.size();++i) {
+    auto status=get_pool_status(buft);
+    if (!status) pool_event("checkout_reject","missing_v7_backend_callback",bytes,0);
+    if (map && status) for (size_t i=0;i<p.idle.size();++i) {
         const auto & b=p.idle[i];
         if (ggml_backend_buffer_get_type(b.get())!=buft) continue;
         const size_t n=ggml_backend_buffer_get_size(b.get());
         // Reuse close sizes for adjacent models; never hide excessive
         // reserved capacity. The caller accounts actual buffer size.
         if (n<bytes || n-bytes>std::min(4*MiB,bytes/64) || n>=best) continue;
+        size_t refs=0;
+        const char * reason=status(b.get(),&refs);
+        if (!reason || std::strcmp(reason,"ready")!=0) {
+            pool_event("checkout_reject",reason,n,refs);continue;
+        }
         void * ptr=nullptr;size_t mapped=0;
         if (!map(b.get(),&ptr,&mapped) || !ptr || mapped<n ||
-            reinterpret_cast<uintptr_t>(ptr)%alignment) continue;
+            reinterpret_cast<uintptr_t>(ptr)%alignment) {
+            pool_event("checkout_reject","mapping_or_alignment",n,refs);continue;
+        }
         chosen=i;best=n;
     }
     if (chosen==p.idle.size()) { ++p.stats.misses;return {}; }
@@ -150,6 +168,7 @@ ggml_backend_buffer_ptr pool_take(ggml_backend_buffer_type_t buft,size_t bytes,s
     p.idle.erase(p.idle.begin()+chosen);
     p.stats.retained_bytes-=best;
     ++p.stats.hits;p.stats.reused_bytes+=best;
+    pool_event("checkout","ready",best,1);
     ggml_backend_buffer_reset(result.get());
     ggml_backend_buffer_set_usage(result.get(),GGML_BACKEND_BUFFER_USAGE_ANY);
     return result;
@@ -207,24 +226,35 @@ void wds_vulkan_pool_trim_unused(uint64_t session) noexcept {
     if (session && session==wds_vulkan_pool_session()) active_pool->trim();
 }
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept {
-    if (!session || session!=wds_vulkan_pool_session() || !buffer) return;
+    if (!session || session!=wds_vulkan_pool_session() || !buffer) {
+        if (session) pool_event("return_reject","session_or_null",0,0);
+        return;
+    }
     try {
         auto & p=*active_pool;
         const auto bytes=ggml_backend_buffer_get_size(buffer.get());
-        if (!bytes || bytes>p.budget-p.stats.retained_bytes || p.idle.size()>=256) return;
-        auto * reg=pool_registry(ggml_backend_buffer_get_type(buffer.get()));
-        auto reusable=reg?reinterpret_cast<pool_reusable>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_reusable_v6")):nullptr;
-        if (!reusable || !reusable(buffer.get())) return;
-        // Only successful sector allocations of a destroyed model reach
-        // this hook. New loads always overwrite all logical weight bytes.
-        ggml_backend_buffer_reset(buffer.get());
+        if (!bytes || bytes>p.budget-p.stats.retained_bytes || p.idle.size()>=256) {
+            pool_event("return_reject","budget_or_capacity",bytes,0);return;
+        }
+        auto status=get_pool_status(ggml_backend_buffer_get_type(buffer.get()));
+        if (!status) {pool_event("return_reject","missing_v7_backend_callback",bytes,0);return;}
+        size_t refs=0;
+        const char * reason=status(buffer.get(),&refs);
+        const bool ready=reason && std::strcmp(reason,"ready")==0;
+        const bool deferred=reason && std::strcmp(reason,"shared_backing")==0;
+        if (!ready && !deferred) {pool_event("return_reject",reason,bytes,refs);return;}
+        // Move the uniquely owned GGML wrapper, not shared backing
+        // ownership. Do not reset or touch memory until checkout proves
+        // the backing has become exclusive. The idle budget also counts
+        // quarantined capacity; trim drops its reference normally.
         p.idle.push_back(std::move(buffer));
         p.stats.retained_bytes+=bytes;
         p.stats.peak_retained_bytes=std::max(p.stats.peak_retained_bytes,p.stats.retained_bytes);
         ++p.stats.returned_buffers;
+        pool_event(ready?"returned":"quarantined",reason,bytes,refs);
     } catch (...) {
-        // Pooling is optional. The original unique_ptr keeps ownership
-        // on allocation failure; normal model destruction frees it.
+        pool_event("return_reject","exception",0,0);
+        // Original unique_ptr owns the buffer if the move failed.
     }
 }
 void wds_vulkan_trace(const char * stage) {

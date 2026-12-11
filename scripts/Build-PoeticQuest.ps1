@@ -104,6 +104,11 @@ if($ResidencyCheck){
     if($Backend -ne 'Vulkan' -or $env:OS -ne 'Windows_NT'){throw 'ResidencyCheck requires Windows Vulkan.'}
     cmake --build $Build --config Release --target roots-vulkan-residency-check --parallel $Jobs
     if($LASTEXITCODE -ne 0){throw 'Vulkan residency check build failed.'}
+    $check=Join-Path $Build 'bin/Release/roots-vulkan-residency-check.exe'
+    if(!(Test-Path $check)){$check=Join-Path $Build 'bin/roots-vulkan-residency-check.exe'}
+    if(!(Test-Path $check)){throw 'Residency check executable missing.'}
+    & $check --pool-capabilities
+    if($LASTEXITCODE -ne 0){throw 'Loaded Vulkan backend is missing pool-v7 callback; check matching engine DLLs.'}
 }
 # Multi-config MSVC must select the just-built Release binary, not a
 # leftover Debug executable or an arbitrary copy from a recursive scan.

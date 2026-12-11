@@ -59,6 +59,15 @@ if(!$v.Contains($inc)){
     }
     [IO.File]::WriteAllText($vkPath,$v,$utf8)
 }
+# Force the actual backend translation unit to change for v7, even
+# on incremental Visual Studio builds of a previously patched source.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_POOL_BACKEND_V7' {
+    param($s)
+    Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
+ // WDS_VULKAN_POOL_BACKEND_V7
+#include "wds-vulkan-bar-backend.inc"
+'@
+}
 Copy-Changed (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc')
 Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.enqueue(' {
     param($s)
@@ -337,6 +346,35 @@ llama_model::~llama_model() {
 
     return true;
 '@
+}
+# Migration for existing v6 model source. Record the ownership gate
+# even when it rejects all buffers, not just successful returns.
+Edit-Source 'src/llama-model.cpp' 'WDS Vulkan pool release:' {
+    param($s)
+    $s=Replace-One $s @'
+    if (pimpl && pimpl->wds_pool_ready && pimpl->wds_pool_session_id &&
+        pimpl->wds_pool_session_id == wds_vulkan_pool_session()) {
+'@ @'
+    if (pimpl && pimpl->wds_pool_session_id) {
+        std::fprintf(stderr,"WDS Vulkan pool release: model_session=%llu current_session=%llu ready=%d tracked=%zu contexts=%zu\n",
+            (unsigned long long)pimpl->wds_pool_session_id,(unsigned long long)wds_vulkan_pool_session(),
+            int(pimpl->wds_pool_ready),pimpl->wds_pool_weights.size(),pimpl->ctxs_bufs.size());
+        std::fflush(stderr);
+    }
+    if (pimpl && pimpl->wds_pool_ready && pimpl->wds_pool_session_id &&
+        pimpl->wds_pool_session_id == wds_vulkan_pool_session()) {
+'@
+    $s=Replace-One $s @'
+                if (std::find(pimpl->wds_pool_weights.begin(),pimpl->wds_pool_weights.end(),buf.get()) !=
+                    pimpl->wds_pool_weights.end())
+                    wds_vulkan_pool_recycle(pimpl->wds_pool_session_id,buf);
+'@ @'
+                if (std::find(pimpl->wds_pool_weights.begin(),pimpl->wds_pool_weights.end(),buf.get()) !=
+                    pimpl->wds_pool_weights.end()) {
+                    wds_vulkan_pool_recycle(pimpl->wds_pool_session_id,buf);
+                }
+'@
+    $s
 }
 Edit-Source 'src/CMakeLists.txt' 'add_executable(roots-vulkan-residency-check' {
     param($s)

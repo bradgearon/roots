@@ -22,6 +22,14 @@ static double ms(std::chrono::steady_clock::time_point from) {
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-from).count();
 }
 int main(int argc,char ** argv) {
+    // Build-time probe can inspect the loaded registry without a model.
+    if(argc==2 && std::strcmp(argv[1],"--pool-capabilities")==0) {
+        ggml_backend_load_all();
+        auto * reg=ggml_backend_reg_by_name("Vulkan");
+        const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
+        std::printf("WDS Vulkan pool capabilities: backend_v7=%d\n",int(ok));
+        return ok?0:1;
+    }
     if(argc<3 || argc>5) {
         std::fprintf(stderr,"usage: roots-vulkan-residency-check <model-a.gguf> <model-b.gguf> [Vulkan0] [pool-MiB=4096]\n");
         return 2;
@@ -43,6 +51,9 @@ int main(int argc,char ** argv) {
         backend_scope backend;
         auto * dev=ggml_backend_dev_by_name(name.c_str());
         if(!dev || name.rfind("Vulkan",0)!=0) throw std::runtime_error("Vulkan device not found");
+        auto * reg=ggml_backend_dev_backend_reg(dev);
+        if(mib && (!reg || !ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7")))
+            throw std::runtime_error("Missing Vulkan pool v7 backend callback; rebuild matching ggml-vulkan.dll and llama.dll");
         ggml_backend_dev_t devices[]={dev,nullptr};
         pool_scope pool;
         if(mib && !llama_wds_vulkan_pool_begin(mib*1024ull*1024))
@@ -99,6 +110,8 @@ int main(int argc,char ** argv) {
             for(auto token:output) std::printf("%d,",int(token));
             std::puts("");std::fflush(stdout);
             if(s.retained_bytes>mib*1024ull*1024) throw std::runtime_error("pool budget exceeded");
+            if(mib && i==0 && !s.returned_buffers)
+                throw std::runtime_error("No buffers returned on first release; see WDS Vulkan pool release/event records");
         }
         llama_wds_vulkan_pool_stats s{};
         if(mib && (!llama_wds_vulkan_pool_get_stats(&s) || !s.hits))

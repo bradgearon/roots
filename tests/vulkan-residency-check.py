@@ -27,6 +27,12 @@ def parse(log):
         setup=[]
         for row in re.findall(r"WDS Vulkan NVMe setup: ([^\r\n]+)",section):
             setup.extend(float(x) for x in re.findall(r"sector_alloc_ms=([\d.]+)",row))
+        events=[]
+        for line in re.findall(r"WDS Vulkan pool event: ([^\r\n]+)",section):
+            events.append({k:int(v) if v.isdecimal() else v for k,v in re.findall(r"(\w+)=(\S+)",line)})
+        releases=[]
+        for line in re.findall(r"WDS Vulkan pool release: ([^\r\n]+)",section):
+            releases.append({k:int(v) if v.isdecimal() else v for k,v in re.findall(r"(\w+)=(\S+)",line)})
         n=s.get("candidate_bytes",0)
         verified=(n>0 and s.get("unbuffered_bytes")==s.get("verified_bytes")==n
                   and not any(s.get(k,0) for k in ("buffered_bytes","edge_bytes","fallback_bytes","shared_memory_bytes","unbuffered_failures","buffered_failures","skipped")))
@@ -34,7 +40,8 @@ def parse(log):
         passes.append({"pass":int(m[1]),"model":m[2],"load_ms":float(m[3]),"decoded_ms":float(m[4]),
                        **{k:int(m[i+5]) for i,k in enumerate(fields)},
                        "tokens":[int(t) for t in m[12].split(",") if t],
-                       "allocation_ms":sum(setup),"candidate_bytes":n,"verified_unbuffered":verified})
+                       "allocation_ms":sum(setup),"candidate_bytes":n,"verified_unbuffered":verified,
+                       "pool_events":events,"pool_releases":releases})
     return passes
 
 def main():
@@ -45,6 +52,7 @@ def main():
     p.add_argument("--device",default="Vulkan0")
     p.add_argument("--pool-mib",type=int,default=4096)
     p.add_argument("--timeout",type=int,default=600)
+    p.add_argument("--pool-only",action="store_true",help="Diagnose pool release without repeating the no-pool control; not full A/B qualification")
     opt=p.parse_args()
     if not 1<=opt.pool_mib<=65536 or not re.fullmatch(r"Vulkan\d+",opt.device):
         p.error("pool budget 1..65536 MiB and Vulkan device required")
@@ -60,17 +68,26 @@ def main():
                                 stdout=f,stderr=subprocess.STDOUT,timeout=opt.timeout)
         passes=parse(log)
         return {"exit_code":proc.returncode,"passes":passes,"log":str(log)}
-    control=run("control",0)
+    probe=subprocess.run([str(exe),"--pool-capabilities"],cwd=exe.parent,
+                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",timeout=60)
+    print(probe.stdout,flush=True)
+    if probe.returncode or "backend_v7=1" not in probe.stdout:
+        p.error("Pool-v7 backend not loaded; rebuild matching binaries with -ResidencyCheck")
+    control=None if opt.pool_only else run("control",0)
     pooled=run("pooled",opt.pool_mib)
-    c,r=control["passes"],pooled["passes"]
-    qualified=(control["exit_code"]==pooled["exit_code"]==0 and len(c)==len(r)==4
+    c,r=control["passes"] if control else [],pooled["passes"]
+    pool_observed=(pooled["exit_code"]==0 and len(r)==4 and
+                   all(x["verified_unbuffered"] and x["retained_bytes"]<=opt.pool_mib*2**20 for x in r)
+                   and r[-1]["hits"]>0 and r[-1]["reused_bytes"]>0)
+    # Preserve strict A/B qualification; pool-only is explicitly not it.
+    qualified=(control is not None and control["exit_code"]==pooled["exit_code"]==0 and len(c)==len(r)==4
                and all(x["verified_unbuffered"] and y["verified_unbuffered"]
                        and x["model"]==y["model"] and x["candidate_bytes"]==y["candidate_bytes"]
                        and x["tokens"]==y["tokens"] and x["hits"]==0
                        and y["retained_bytes"]<=opt.pool_mib*2**20
                        for x,y in zip(c,r))
                and r[-1]["hits"]>0 and r[-1]["reused_bytes"]>0)
-    report={"qualified":qualified,"pool_mib":opt.pool_mib,"control":control,"pooled":pooled,
+    report={"qualified":qualified,"pool_observed":pool_observed,"pool_only":opt.pool_only,"pool_mib":opt.pool_mib,"control":control,"pooled":pooled,
             "native_p2p_qualified":False,"note":"Explicit exclusive same-process session. No KV, live inference paging, cross-process GPU sharing, or reuse of weight contents. Full byte verification included in timings."}
     if qualified:
         report["comparison"]=[{"pass":x["pass"],"control_alloc_ms":x["allocation_ms"],"pooled_alloc_ms":y["allocation_ms"],
@@ -80,7 +97,7 @@ def main():
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")
-    return 0 if qualified else 1
+    return 0 if (pool_observed if opt.pool_only else qualified) else 1
 
 if __name__=="__main__":
     raise SystemExit(main())

@@ -430,3 +430,42 @@ eviction/reload during inference, predictive prefetch, overlapping
 context initialization with I/O, cold-cache and physical DMA profiling
 remain separate work. This avoids invalidating the proven loader or
 using buffers while an inference graph is still executing.
+
+
+### Pool v7: explicit retirement and checkout diagnostics
+
+The first physical pool test returned zero buffers after four successful
+verified reloads. 16 misses, 0 hits; actual eligible allocation capacity
+4,064,391,168 bytes was within the 4096 MiB idle budget. The v6 logs did
+not identify which recycling gate rejected the buffers. This change
+does not claim to have proved the root cause.
+
+v7 validates the loaded backend registry before starting the residency
+test and explicitly changes the backend C++ translation unit on upgrade
+so stale incremental builds do not silently leave an old callback.
+The Release build wrapper probes the actual loaded backend when
+-ResidencyCheck is requested. An older or mismatched DLL fails early.
+
+The model ownership release record identifies session, readiness,
+tracked buffers and contexts. Every return/checkout decision reports
+its reason, byte count and backing reference count. GGML usage ANY is
+allowed only for explicitly tracked successfully loaded sector owners;
+COMPUTE remains rejected. A buffer with shared backing references can
+be retired into a bounded quarantine, but no memory is reset, written
+or lent out until a later checkout revalidates exclusive backing
+ownership, device, mapping and alignment. Budget/trim account for
+quarantined buffers too. This is not a substitute for the exclusive
+lifecycle API contract or context synchronization/destruction.
+Unmatched/quarantined buffers are released normally before the new
+context needs memory. No pool is enabled by default.
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+    python .\tests\vulkan-residency-check.py --engine <residency-exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --pool-only
+
+Pool-only mode avoids repeating the no-pool control while diagnosing
+release. It cannot set full A/B qualified=true. Run without --pool-only
+for full qualification. Failed return on the first pass stops early
+rather than doing three more allocations with no retained memory.
+The verified NVMe reader and packed layout are unchanged. The 8 MiB/QD8
+setting won the measured request-size sweep, but no global defaults
+are changed by this fix.
