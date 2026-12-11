@@ -509,17 +509,17 @@ internal sealed partial class DesktopMeshService
             // Switch to FunctionGemma on the same exclusive slot. No
             // weights, KV bytes or file-system tools are sent to it.
             if(!runner.PlanSelected){
-                string[] selected;
-                try{
-                    selected=await WithDevelopmentEngineAsync(lease,selector,(engine,ct)=>
-                        engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct),diagnostics,"FunctionGemma selection");
-                }catch(Exception e) when(!lease.Token.IsCancellationRequested&&e is (DevelopmentGenerationException or InvalidDataException or JsonException)){
-                    // A failed classifier is not a reason to discard grounded understanding.
-                    // No partial calls are used. The explicit owner grant still governs staged writes.
-                    selected=DevelopmentOperations.SelectorFallback(request.Implement);
-                    diagnostics.Error("FunctionGemma selection",e);
-                    runner.Record("selector","Fallback","FunctionGemma did not complete a valid plan; using host minimum authorized plan: "+string.Join(", ",selected));
-                }
+                var selected=await WithDevelopmentEngineAsync(lease,selector,async (engine,ct)=>{
+                    try{return await engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct);}
+                    catch(Exception e) when(!ct.IsCancellationRequested&&e is (IOException or InvalidDataException or JsonException or HttpRequestException)){
+                        // Only classifier failures are recoverable here. Admission, cancellation,
+                        // native startup and resource revocation remain authoritative.
+                        var fallback=DevelopmentOperations.SelectorFallback(request.Implement);
+                        diagnostics.Error("FunctionGemma selection",e);
+                        runner.Record("selector","Fallback","FunctionGemma did not complete a valid plan; using host minimum authorized plan: "+string.Join(", ",fallback));
+                        return fallback;
+                    }
+                },diagnostics,"FunctionGemma selection");
                 runner.SetPlan(selected);
             }
 

@@ -19,5 +19,7 @@ jobs:
         with:
           dotnet-version: '9.0.x'
       - run: dotnet run --project tests/Roots.ModelResidencyChecks -c Release
+      - name: Development selector and workspace regression checks
+        run: dotnet run --project tests/Roots.LotusChecks -c Release
       - name: Compile actual Roots desktop host
         run: dotnet build src/Wds.Roots.Host/Wds.Roots.Host.csproj -c Release
