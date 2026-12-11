@@ -60,3 +60,8 @@ Garden Radio is a flagship early feature: accessible hands-free journeys with or
 ## Decentralized browsing and creator support
 
 A [root:// browser](root-protocol.md) can explore graph-derived pages, listen, download and graft authorized Trees, with HTTPS sources alongside. Offer optional creator tips, friend gifts, Doxa with or without money, subscriptions, commissions, collaborative revenue and [bounties](economy-bounties.md). Clearly label paid sponsorship, separate recognition from payments and preserve user controls. A support link only resolves an offer, never sends funds automatically.
+
+
+## One living application stream
+
+The native social experience converges on the [living social stream](living-social-stream.md): one shell, incremental navigation subscriptions, actual published Tree/Branch streams, local experience activation and separately authorized human connection. [Social storage](social-storage.md) specifies the local-first data plane and cloud durability. This is additive to existing overlay integration, not a replacement for its capture consent.

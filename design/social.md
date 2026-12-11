@@ -64,3 +64,8 @@ Doxa can express appreciation for art, beauty, creativity, intelligence, enginee
 ## Optional portable attestations and gifts
 
 Signed off-chain attestations may support authorized Doxa and recalculable living score claims; optional blockchain anchoring is separate and revocable status does not erase public history. Never put private votes, dating, precise location or private associations on a public ledger. Money, recognition, eligibility and fellowship remain independent. Creator tips, friend gifts and optional Doxa gifts use explicit authorization and never imply attraction, consent or ranking. See [economy](economy-bounties.md).
+
+
+## Unified native stream and storage
+
+See [living social stream](living-social-stream.md) and [social storage](social-storage.md). Posts and published knowledge share a streaming data plane; proximity and dating are independently authorized scoped adapters in the same UI, never public immutable presence or matchmaking logs. Existing consent/availability policies remain authoritative.
