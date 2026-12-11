@@ -56,6 +56,8 @@ def sample(result):
             "tensor_phase_ms":s["model_phase"].get("tensor_phase_ms"),
             "throughput_gb_s":s["candidate_bytes"]/s["read_ms"]/1e6,
             "requests":s["queue"]["requests"],"peak_pending":s["queue"]["peak_pending"],
+            "effective_depth":s["queue"].get("effective_depth"),
+            "inflight_limit_bytes":s["queue"].get("inflight_limit_bytes"),
             "physical_io_bytes":s["stream"].get("physical_io_bytes"),"log":result["log"]}
 
 def main():

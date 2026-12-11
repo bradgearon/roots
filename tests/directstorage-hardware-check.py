@@ -214,20 +214,29 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
 def compare_private(engine, model, folder, opt, optimized, mapped):
     # Same engine/model, same QD/chunk configuration. Restore the prior
     # private-sector allocation and 64-tensor/256 MiB drain boundaries.
+    a=optimized["portable_vulkan_storage"]
+    def settings(storage):
+        return {(r.get("chunk_bytes"),r.get("configured_depth")) for r in storage["queue"]["records"] if r.get("requests",0)}
+    cfg=settings(a)
+    if len(cfg)!=1 or any(not k or not d or k%1024 for k,d in cfg):
+        raise RuntimeError("Cannot establish one optimized queue configuration for private-sector A/B")
+    chunk,depth=next(iter(cfg))
     previous=run(engine,model,folder/"vulkan-private-sectors.log","vulkan-fast",opt.port,opt.timeout,opt.device,
                  overrides={"WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"0",
-                            "WDS_NVME_PACK_SECTORS":"0","WDS_NVME_BATCH_TENSORS":"64","WDS_NVME_BATCH_MIB":"256"})
-    a=optimized["portable_vulkan_storage"]
+                            "WDS_NVME_PACK_SECTORS":"0","WDS_NVME_BATCH_TENSORS":"64","WDS_NVME_BATCH_MIB":"256",
+                            "WDS_NVME_CHUNK_KIB":str(chunk//1024),"WDS_NVME_QUEUE_DEPTH":str(depth)})
     b=previous["portable_vulkan_storage"]
+    identical_queue=settings(b)==cfg
     tokens=lambda r:[x["tokens"] for x in r["outputs"]]
     same=bool(a["candidate_bytes"]) and all(a[k]==b[k] for k in
         ("candidate_bytes","unbuffered_bytes","buffered_bytes","edge_bytes","fallback_bytes","completed_bytes"))
-    ok=(same and a["fast_bytes"]==a["completed_bytes"]==a["candidate_bytes"]
+    ok=(same and identical_queue and a["fast_bytes"]==a["completed_bytes"]==a["candidate_bytes"]
         and b["fast_bytes"]==b["completed_bytes"] and
         a.get("unbuffered_candidate_fraction")==b.get("unbuffered_candidate_fraction")==1
         and a["stream"].get("enabled")==1 and b["stream"].get("enabled")==0
         and tokens(previous)==tokens(optimized)==tokens(mapped))
     return {"qualified_comparison":ok,"identical_storage_route_coverage":same,
+            "identical_queue_settings":identical_queue,"chunk_bytes":chunk,"configured_depth":depth,
             "private":previous,
             "optimized_ready_seconds":optimized["ready_seconds"],
             "private_ready_seconds":previous["ready_seconds"],

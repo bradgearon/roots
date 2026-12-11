@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,6 +39,8 @@ jobs:
               !$backend.Contains('WDS_VULKAN_POOL_BACKEND_V7')) { throw "Vulkan allocation pool hook missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
+          python tests/vulkan-residency-report-check.py
+          if ($LASTEXITCODE -ne 0) { throw "Residency report parser check failed" }
       - name: Compile file reader against Windows SDK and pinned llama headers
         shell: pwsh
         run: |
