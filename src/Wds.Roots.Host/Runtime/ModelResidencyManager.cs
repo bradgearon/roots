@@ -144,6 +144,9 @@ internal sealed class ModelResidencyManager
             // Shared final allocations are disabled in v2 until independently
             // qualified. The staged path keeps the ordinary mmap allocation.
             empty["WDS_LLAMA_DIRECTSTORAGE_FINAL"]="0";
+            // Production launcher never performs full GPU weight readback.
+            // The isolated hardware qualification script launches the engine directly.
+            empty["WDS_LLAMA_DIRECTSTORAGE_VERIFY"]="0";
         }
         string selected=explicitLoad?"":native?mapped:useDirect?direct:mapped;
         string mode=explicitLoad?"explicit":native?"directstorage-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";

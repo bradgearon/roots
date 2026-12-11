@@ -370,10 +370,10 @@ struct wds_directstorage_loader::impl {
         if (cudaDeviceSynchronize() != cudaSuccess)
             throw std::runtime_error("WDS DirectStorage pre-transfer CUDA synchronization failed");
         publish_cuda();
-        // For qualification, compare actual destination bytes with the original
-        // mapped GGUF range. No tensor is accepted merely because a fence fired.
+        // Hardware qualification only. Normal loading never reads weights
+        // back to the CPU or touches mapped source pages for comparison.
         const char * verify_env = std::getenv("WDS_LLAMA_DIRECTSTORAGE_VERIFY");
-        const bool verify = !verify_env || std::strcmp(verify_env, "0") != 0;
+        const bool verify = verify_env && std::strcmp(verify_env, "1") == 0;
         constexpr size_t verify_chunk = 4ull << 20;
         std::vector<unsigned char> actual;
         if (verify && reference) actual.resize(std::min(verify_chunk, bytes));
