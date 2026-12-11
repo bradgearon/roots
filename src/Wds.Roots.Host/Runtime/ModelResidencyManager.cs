@@ -144,7 +144,12 @@ internal sealed class ModelResidencyManager
         // V2 preserves mapped allocation and replaces only eligible GPU tensor reads.
         string? overrideVk=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_VULKAN_BAR",StringComparison.OrdinalIgnoreCase)).Value;
         overrideVk??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_VULKAN_BAR");
-        bool requestVk=settings.PreferDirectIoOnSsd&&overrideVk=="1";
+        // Physical hardware returned incorrect GPU bytes despite a successful
+        // unbuffered ReadFile. Managed production must never enable this route
+        // with its readback-disabled policy. Standalone verification only.
+        bool requestVk=false;
+        if(caps.NativeVulkanBar&&overrideVk=="1")
+            Console.WriteLine("RESIDENCY   experimental Vulkan storage suspended pending hardware byte qualification; using mapped weights");
         bool nativeVk=!explicitLoad&&!useMoe&&!native&&caps.LoadMode&&
             (caps.PortableVulkanStorage
                 ? ChoosePortableVulkan(metadata.hasNvme,true,requestVk,IsQuarantined(key),metadata.total)

@@ -87,3 +87,15 @@ References:
 https://learn.microsoft.com/windows/win32/fileio/file-buffering
 https://docs.vulkan.org/spec/latest/chapters/memory.html
 https://docs.vulkan.org/guide/latest/synchronization_examples.html
+
+
+## Hardware safety gate (RTX 5080 observation)
+
+A real 4 MiB unbuffered ReadFile completed but returned incorrect
+GPU-visible bytes. Until this is resolved, the native experimental
+loader requires BOTH WDS_LLAMA_VULKAN_BAR=1 and
+WDS_LLAMA_VULKAN_BAR_VERIFY=1; an accepted tensor must pass byte
+comparison. Without verification it falls back to upstream mapped
+loading. Roots managed residency deliberately suspends experimental
+storage reads, keeping Vulkan inference and the normal no-readback
+path available. Run the standalone hardware check for diagnostics.

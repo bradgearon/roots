@@ -64,3 +64,32 @@ https://learn.microsoft.com/windows/win32/fileio/file-buffering
 https://docs.vulkan.org/spec/latest/chapters/memory.html
 https://docs.vulkan.org/spec/latest/chapters/synchronization.html
 https://github.com/NVIDIA/gds-nvidia-fs
+
+
+## Physical test 2 and diagnostic v3
+
+The RTX 5080 accepted a 4 MiB aligned unbuffered read in 5.080 ms
+but its Vulkan verification copy differed at offset 2 (expected e6,
+actual 00). Do not use this result to qualify the storage mechanism.
+
+v3 initializes a nonzero varying pattern, verifies normal CPU writes
+through a Vulkan queue copy, then performs the read. It counts matching,
+zero and retained canary bytes for GPU copy and CPU mapping. It repeats
+after an explicit host-store fence and Vulkan mapped-memory flush.
+A final CPU copy control runs only on a failed transfer; it cannot
+qualify that transfer. Both modes remain separate, and the NVMe file
+is never written. The driver-reported VK_NV_external_memory_rdma
+extension/feature and memory types are printed for capability research;
+they are not a storage-controller DMA mapping.
+
+Use the same command and optionally repeat with --buffered. If
+host_write_control_gpu succeeds but the ReadFile checks fail, the
+normal Vulkan copy/visibility path works for CPU stores and the file
+I/O path is suspect. If CPU mapping matches and GPU verification fails,
+investigate driver visibility instead. An explicit flush can publish
+ordinary host writes but is not an external PCIe DMA fence.
+
+Full-model experimental storage now requires both WDS_LLAMA_VULKAN_BAR=1
+and WDS_LLAMA_VULKAN_BAR_VERIFY=1. The managed host uses conventional
+mapped loading until qualified. The hardware acceptance script already
+sets both flags. No unverified experimental data is admitted.

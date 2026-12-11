@@ -17,6 +17,7 @@
 #include <limits>
 #include <climits>
 #include <cstddef>
+#include <immintrin.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -94,6 +95,26 @@ void require_nvme(HANDLE file) {
         fail("source is not confirmed NVMe");
     std::printf("source_disk=%lu confirmed_nvme=1\n", extents.Extents[0].DiskNumber);
 }
+// Diagnostics only: compare each byte, rather than relying on the first
+// mismatch (which cannot distinguish a partial write from an untouched buffer).
+bool inspect(const char * stage,const void * address,const std::vector<unsigned char> & expected,
+             const std::vector<unsigned char> * previous=nullptr) {
+    const auto * data=static_cast<const unsigned char *>(address);
+    size_t matching=0, zeros=0, retained=0, first=expected.size();
+    for (size_t i=0;i<expected.size();++i) {
+        const auto value=data[i];
+        if (value==expected[i]) ++matching;
+        else if (first==expected.size()) first=i;
+        if (!value) ++zeros;
+        if (previous && value==(*previous)[i]) ++retained;
+    }
+    std::printf("stage=%s matching_bytes=%zu total_bytes=%zu zero_bytes=%zu previous_pattern_bytes=%zu match=%d\n",
+        stage,matching,expected.size(),zeros,retained,int(matching==expected.size()));
+    if (first<expected.size())
+        std::printf("stage=%s first_mismatch_offset=%zu expected=0x%02x actual=0x%02x\n",
+            stage,first,unsigned(expected[first]),unsigned(data[first]));
+    return matching==expected.size();
+}
 struct gpu_state {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -154,6 +175,24 @@ struct gpu_state {
             fail("requires a physical discrete or integrated Vulkan 1.1 GPU");
         std::printf("gpu=%s vulkan_device=%u vulkan_driver=0x%x shared_memory_gpu=%d\n",
             props.deviceName,selected,props.driverVersion,int(props.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU));
+        uint32_t ext_count=0;
+        vk(vkEnumerateDeviceExtensionProperties(physical,nullptr,&ext_count,nullptr),"enumerate device extensions");
+        std::vector<VkExtensionProperties> extensions(ext_count);
+        if (ext_count) vk(vkEnumerateDeviceExtensionProperties(physical,nullptr,&ext_count,extensions.data()),"enumerate device extensions");
+        bool rdma_ext=false;
+        for (uint32_t i=0;i<ext_count;++i)
+            if (std::strcmp(extensions[i].extensionName,"VK_NV_external_memory_rdma")==0) rdma_ext=true;
+        int rdma_feature=-1;
+#ifdef VK_NV_external_memory_rdma
+        if (rdma_ext) {
+            VkPhysicalDeviceExternalMemoryRDMAFeaturesNV rdma{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_RDMA_FEATURES_NV};
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            features.pNext=&rdma;
+            vkGetPhysicalDeviceFeatures2(physical,&features);
+            rdma_feature=rdma.externalMemoryRDMA?1:0;
+        }
+#endif
+        std::printf("external_memory_rdma_extension=%d external_memory_rdma_feature=%d\n",int(rdma_ext),rdma_feature);
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);
         std::vector<VkQueueFamilyProperties> fp(nf);
@@ -179,6 +218,8 @@ struct gpu_state {
         vkGetBufferMemoryRequirements(device,buffer,&req);
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(physical,&mp);
+        for (uint32_t i=0;i<mp.memoryTypeCount;++i)
+            std::printf("available_memory_type=%u flags=0x%x heap=%u\n",i,mp.memoryTypes[i].propertyFlags,mp.memoryTypes[i].heapIndex);
         constexpr VkMemoryPropertyFlags required=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         uint32_t type=UINT32_MAX;
@@ -196,10 +237,25 @@ struct gpu_state {
         vk(vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&host),"map device-local BAR memory");
         std::puts("vulkan_weight_mapping=ok cuda_dependency=none");
     }
-    // Allocate an independent verification destination only AFTER the
-    // measured file read. Use a GPU command rather than reading the BAR
-    // CPU pointer, so the experiment checks actual Vulkan visibility.
-    bool verify(const std::vector<unsigned char> & expected) {
+    // Diagnostics can reuse the same verification buffer for multiple
+    // submissions. All previous copies are fenced before reuse.
+    void flush_host() {
+        // Covers host write-combining/non-temporal stores, not SSD DMA.
+        _mm_sfence();
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory=memory; range.size=VK_WHOLE_SIZE;
+        vk(vkFlushMappedMemoryRanges(device,1,&range),"explicit source publication");
+    }
+    void reset_verification() {
+        if (result) { vkUnmapMemory(device,readback_memory); result=nullptr; }
+        if (fence) { vkDestroyFence(device,fence,nullptr); fence=VK_NULL_HANDLE; }
+        if (pool) { vkDestroyCommandPool(device,pool,nullptr); pool=VK_NULL_HANDLE; }
+        if (readback) { vkDestroyBuffer(device,readback,nullptr); readback=VK_NULL_HANDLE; }
+        if (readback_memory) { vkFreeMemory(device,readback_memory,nullptr); readback_memory=VK_NULL_HANDLE; }
+    }
+    bool verify(const char * stage,const std::vector<unsigned char> & expected,
+                const std::vector<unsigned char> * previous=nullptr) {
+        reset_verification();
         const VkDeviceSize bytes=expected.size();
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size=bytes; bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
@@ -258,19 +314,13 @@ struct gpu_state {
             range.memory=readback_memory; range.size=VK_WHOLE_SIZE;
             vk(vkInvalidateMappedMemoryRanges(device,1,&range),"invalidate verification memory");
         }
-        if (std::memcmp(result,expected.data(),expected.size())==0) return true;
-        const auto * actual=static_cast<const unsigned char *>(result);
-        size_t bad=0;
-        while (bad<expected.size() && actual[bad]==expected[bad]) ++bad;
-        if (bad<expected.size()) std::fprintf(stderr,"first_mismatch_offset=%zu expected=0x%02x actual=0x%02x\n",
-            bad,unsigned(expected[bad]),unsigned(actual[bad]));
-        return false;
+        return inspect(stage,result,expected,previous);
     }
 };
 }
 
 int wmain(int argc, wchar_t ** argv) {
-    std::puts("Roots NVMe BAR Vulkan-only experiment v2: native_p2p_qualified=false");
+    std::puts("Roots NVMe BAR Vulkan-only experiment v3: native_p2p_qualified=false");
     try {
         const bool buffered=argc>2 && std::wcscmp(argv[argc-1],L"--buffered")==0;
         if (buffered) --argc;
@@ -317,6 +367,16 @@ int wmain(int argc, wchar_t ** argv) {
             buffered?"buffered":"unbuffered",static_cast<unsigned long long>(sector),
             static_cast<unsigned long long>(pointer_alignment),static_cast<unsigned long long>(residue));
         if (!buffered && residue) fail("BAR mapping not aligned for direct I/O");
+        // Initialize every byte to a nonzero varying canary. Confirm CPU
+        // stores and GPU copy are correct BEFORE attempting external I/O.
+        // No expected GGUF bytes are copied to the destination here.
+        std::vector<unsigned char> pattern(bytes);
+        for (size_t i=0;i<pattern.size();++i) pattern[i]=static_cast<unsigned char>(1+(i*131ull+i/4096)%255);
+        std::memcpy(gpu.host,pattern.data(),pattern.size());
+        gpu.flush_host();
+        if (!gpu.verify("host_write_control_gpu",pattern))
+            fail("ordinary CPU write/GPU verification control failed; no storage read attempted");
+        // Report the capability only; this is not a usable NVMe DMA mapping.
         seek(input.h, offset);
         const auto start = std::chrono::steady_clock::now();
         // The destination is the actual Vulkan mapped weight allocation.
@@ -341,11 +401,30 @@ int wmain(int argc, wchar_t ** argv) {
         seek(reference.h, offset);
         win(ReadFile(reference.h, expected.data(), bytes, &got, nullptr) != FALSE, "independent reference read");
         if (got != bytes) fail("short independent reference read");
-        if (!gpu.verify(expected)) fail("Vulkan GPU copy does not match GGUF");
-        std::printf("vulkan_verified_bytes=%lu gpu_copy_verified=true unbuffered_bytes=%lu buffered_bytes=%lu native_p2p_qualified=false\n",
-            bytes,buffered?0ul:bytes,buffered?bytes:0ul);
-        std::puts("Read accepted and Vulkan GPU-visible bytes matched. Actual SSD DMA destination and physical residency remain unverified.");
-        return 0;
+        // First test ordinary queue publication, then explicitly flush.
+        // Keep the read-only CPU inspection after the first GPU copy so
+        // inspecting the BAR cannot change the first measured result.
+        const bool gpu_before=gpu.verify("readfile_gpu_before_flush",expected,&pattern);
+        const bool cpu_before=inspect("readfile_cpu_mapping",gpu.host,expected,&pattern);
+        gpu.flush_host();
+        const bool gpu_after=gpu.verify("readfile_gpu_after_flush",expected,&pattern);
+        const bool cpu_after=inspect("readfile_cpu_after_flush",gpu.host,expected,&pattern);
+        std::printf("readfile_visibility cpu_before=%d gpu_before=%d cpu_after=%d gpu_after=%d\n",
+            int(cpu_before),int(gpu_before),int(cpu_after),int(gpu_after));
+        if (gpu_after && cpu_after) {
+            std::printf("vulkan_verified_bytes=%lu gpu_copy_verified=true unbuffered_bytes=%lu buffered_bytes=%lu native_p2p_qualified=false\n",
+                bytes,buffered?0ul:bytes,buffered?bytes:0ul);
+            std::puts("Read accepted and Vulkan GPU-visible bytes matched. Actual SSD DMA destination and physical residency remain unverified.");
+            return 0;
+        }
+        // This control deliberately writes the reference using the CPU.
+        // It can never turn a failed storage transfer into a pass.
+        std::memcpy(gpu.host,expected.data(),expected.size());
+        gpu.flush_host();
+        const bool control=gpu.verify("cpu_reference_copy_control",expected);
+        std::printf("diagnostic_result readfile_verified=false cpu_copy_control=%d native_p2p_qualified=false\n",int(control));
+        if (!buffered) std::puts("Repeat with --buffered to distinguish ordinary host-copy I/O from unbuffered destination restrictions.");
+        fail("ReadFile bytes did not reach the expected GPU-visible mapping");
     } catch (const std::exception & e) {
         std::fprintf(stderr, "Experiment failed/unsupported: %s\nnative_p2p_qualified=false\n", e.what());
         return 1;

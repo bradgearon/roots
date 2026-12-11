@@ -132,7 +132,11 @@ struct request {
     }
 };
 }
-bool wds_vulkan_bar_enabled() { return enabled("WDS_LLAMA_VULKAN_BAR"); }
+// A physical RTX 5080 test returned success from ReadFile but incorrect
+// GPU-visible bytes. Never publish unverified experimental weights.
+bool wds_vulkan_bar_enabled() {
+    return enabled("WDS_LLAMA_VULKAN_BAR") && enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
+}
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
     int source_fd=-1;
@@ -240,6 +244,8 @@ struct wds_vulkan_bar_loader::impl {
 };
 wds_vulkan_bar_loader::wds_vulkan_bar_loader() {
     if (wds_vulkan_bar_enabled()) p=std::make_unique<impl>();
+    else if (enabled("WDS_LLAMA_VULKAN_BAR"))
+        LLAMA_LOG_WARN("WDS Vulkan storage: experimental reads suspended without explicit per-tensor verification; using upstream loader\n");
 }
 wds_vulkan_bar_loader::~wds_vulkan_bar_loader()=default;
 bool wds_vulkan_bar_loader::load(const llama_file & f,size_t o,ggml_tensor * t,size_t n,const void * r) {
