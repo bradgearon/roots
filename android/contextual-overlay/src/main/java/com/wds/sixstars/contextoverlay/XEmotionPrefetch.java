@@ -20,7 +20,7 @@ import org.json.JSONObject;
 final class XEmotionPrefetch {
     private static final String OP="lotus.cognitive.emotion.v1";
     private static final long IDLE=TranslationDemand.MOTION_IDLE_MS;
-    private static final int MAX_IN_FLIGHT=8;
+    private static final int MAX_IN_FLIGHT=2;
     private static volatile String lastStatus="Waiting for X emotion analysis";
     static String status(){return lastStatus;}
     private final Context app;
@@ -158,7 +158,7 @@ final class XEmotionPrefetch {
             started=true;
             JSONObject response=call(pin,id,"start",text);
             long deadline=SystemClock.elapsedRealtime()+88_000;
-            while(permitted(pin,generation,fingerprint)&&SystemClock.elapsedRealtime()<deadline){
+            while(permitted(pin,generation,fingerprint)&&revision==motionRevision&&SystemClock.elapsedRealtime()<deadline){
                 if(!id.equals(response.getString("id"))||!EmotionVector27.SCHEMA.equals(response.getString("schema")))
                     throw new java.io.IOException("Emotion Axon correlation failed");
                 String state=response.getString("status");
@@ -169,8 +169,8 @@ final class XEmotionPrefetch {
                 // Jobs that have not begun should not consume desktop time
                 // after the reader starts moving toward another viewport.
                 if("queued".equals(state)&&revision!=motionRevision)return null;
-                Thread.sleep("queued".equals(state)?850:500);
-                if(!permitted(pin,generation,fingerprint))break;
+                Thread.sleep("queued".equals(state)?1500:1000);
+                if(!permitted(pin,generation,fingerprint)||revision!=motionRevision)break;
                 response=call(pin,id,"poll",null);
             }
             return null;

@@ -11,6 +11,7 @@ import android.content.Context;
 public interface TranslationProvider {
     void translate(String text, String sourceLanguageHint, String targetLanguage, Result callback);
 
+    String NO_LONGER_WANTED="Translation no longer visible.";
     String LANGUAGE_UNCERTAIN="Language could not be identified confidently.";
 
     default void translateChecked(String text,String source,String target,boolean name,boolean automatic,Result callback){
@@ -18,6 +19,8 @@ public interface TranslationProvider {
     }
 
     interface Result {
+        /** Advisory demand fence: check before expensive work, not during an unsafe native call. */
+        default boolean stillWanted(){return true;}
         default void identifiedLanguage(String language){}
         /** Local inference begins, or remote dispatch begins (not remote GPU execution). */
         default void started() {}

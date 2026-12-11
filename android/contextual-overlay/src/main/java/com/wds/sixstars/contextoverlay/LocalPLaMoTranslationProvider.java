@@ -132,6 +132,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
             try {
                 OverlayPreferences preferences=new OverlayPreferences(app);
                 if(!preferences.enabled()){callback.completed(null,"Translation permission is off.");return;}
+                if(!callback.stillWanted()){callback.completed(null,NO_LONGER_WANTED);return;}
                 boolean useVulkan=preferences.localVulkanEnabled();
                 int threads=preferences.localThreads();
                 File file=model(app);
