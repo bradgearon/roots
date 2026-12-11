@@ -734,3 +734,54 @@ Recent inference was ~7.4 tokens/s on both the conventional and NVMe
 paths; no causal link to the expanded queue has been established.
 Investigate that separately with matched hardware utilization, clocks,
 device placement and idle conditions.
+
+
+## Devstral 24B: hybrid CPU + Vulkan experiment
+
+For a single RTX 5080, use a local Devstral Small 2 24B Q6_K GGUF (Q5_K_M
+also works if it exceeds the intended VRAM budget). No model download or
+production config mutation is performed. The experiment uses static llama.cpp
+CPU/GPU placement, native no-readback loading of eligible GPU tensors, and
+bounded concurrent prefetch of actual mapped CPU weight ranges. It does not
+page dense weights into GPU buffers during decoding.
+
+Rebuild the pinned engine:
+
+    powershell -ExecutionPolicy Bypass -File .\scripts\Build-PoeticQuest.ps1 -Backend Vulkan
+
+Then run from the Roots checkout:
+
+    python .\tests\devstral-hybrid-check.py --engine "<patched llama-server.exe>" --model "<Devstral-Small-2-24B-Q6_K.gguf>" --device Vulkan0 --gpu-layers 24 --context 4096 --only nvme-ngram
+
+Omit --only to compare mapped, native NVMe, NVMe + CPU prefetch and NVMe +
+CPU prefetch + n-gram drafting. Use --repeats 3 to rotate profile order;
+the OS file cache is not purged and the results are not controlled cold-disk
+benchmarks. Use --eagle-draft "<matching EAGLE-3 GGUF>" to add the target
+hidden-state-conditioned CPU-only draft profile. An arbitrary small model or
+raw target KV cache is not interchangeable with an EAGLE-3 checkpoint.
+A Devstral-specific compatible GGUF drafter must be supplied explicitly.
+
+Each profile starts an authenticated loopback server, requests a small Python
+function completion twice, reports readiness and completion timings, observed
+layer offload, native transfer counters, host prefetch events and available draft
+acceptance statistics, and terminates only its own process. All profiles disable
+weight readback. Actual accepted draft tokens are still evaluated by the target.
+No generated code is executed; the smoke check requires text/token/timing data,
+not a semantic correctness or byte-parity claim.
+
+WDS_NVME_HOST_PREFETCH_MIB is off by default. If enabled, the native patch
+requests only CPU-context mapped weight ranges, excludes lazy contexts, caps
+the requested bytes at the configured limit and half of available physical RAM
+above a 2 GiB reserve, and starts a best-effort OS prefetch worker alongside the
+existing GPU load loop. It joins before mapping ownership is transferred, also
+on early exit. It never hashes or copies back GPU weights. The returned event
+reports that the OS hint call returned, not that every byte is now resident.
+The cache can be reclaimed by the OS and the disk may be shared by both loads.
+
+The default 24 GPU layers is a conservative experiment, not a measured
+maximum. Adjust --gpu-layers if VRAM pressure prevents startup. The test
+requires actual partial target layer offload on the listed RTX 5080. It records
+fallback bytes separately and requires positive fast-path bytes in NVMe
+profiles, not full-model coverage. The next native work item is dynamic dense
+tensor staging and concurrent CPU/GPU graph partition execution; neither is
+implemented by these flags.

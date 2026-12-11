@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', 'tests/devstral-hybrid-check.py', 'tests/devstral-hybrid-unit.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,9 +51,12 @@ jobs:
               [regex]::Matches($queue,'on_retained_timeout\(\);').Count -ne 1 -or
               !$ctx.Contains('wds_server_slots_idle_v2') -or !$queue.Contains('can_park &&') -or
               !$arg.Contains('wds-vulkan-server-residency-v1')) { throw "Server residency lifecycle hooks missing or duplicated" }
-          python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py tests/vulkan-server-residency-check.py
+          if ([regex]::Matches($model,'wds_vulkan_host_prefetch_start\(').Count -ne 1 -or !$arg.Contains('wds-vulkan-host-prefetch-v1')) { throw "Host prefetch hook missing or duplicated" }
+          python -m py_compile tests/devstral-hybrid-check.py tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py tests/vulkan-server-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
           if (!$arg.Contains('wds-vulkan-large-request-v1')) { throw "Large-request marker missing" }
+          python tests/devstral-hybrid-unit.py
+          if ($LASTEXITCODE -ne 0) { throw "Devstral hybrid harness checks failed" }
           python tests/vulkan-stream-tune-check.py
           if ($LASTEXITCODE -ne 0) { throw "Request-size sweep checks failed" }
           python tests/vulkan-residency-report-check.py

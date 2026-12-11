@@ -3,6 +3,8 @@
 #include <chrono>
 #include <memory>
 #include <vector>
+#include <future>
+#include "llama-mmap.h"
 #include "ggml-cpp.h"
 #include <unordered_map>
 struct llama_file;
@@ -27,6 +29,9 @@ struct wds_sector_scope {
 void wds_vulkan_trace(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
 bool wds_vulkan_bar_enabled();
+// Best-effort OS page-cache prefetch for CPU-resident mapped weight ranges.
+size_t wds_vulkan_host_prefetch_budget() noexcept;
+std::future<void> wds_vulkan_host_prefetch_start(llama_memory_ranges ranges, size_t bytes) noexcept;
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;
 void wds_vulkan_pool_trim_unused(uint64_t session) noexcept;
