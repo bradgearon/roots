@@ -911,3 +911,40 @@ void wds_vulkan_bar_loader::context(bool mmap,bool mlock,bool check) {
 void wds_vulkan_bar_loader::rejected_by_hook() {
     if (p) ++p->hook_rejected;
 }
+
+// WDS host prefetch: best effort, no readback, no pinning, no residency claim.
+size_t wds_vulkan_host_prefetch_budget() noexcept {
+    if (!wds_vulkan_bar_enabled()) return 0;
+    const char * value=std::getenv("WDS_NVME_HOST_PREFETCH_MIB");
+    if (!value || !*value) return 0;
+    char * end=nullptr;
+    const unsigned long mib=std::strtoul(value,&end,10);
+    if (*end || mib==0 || mib>32768) return 0;
+    MEMORYSTATUSEX memory{};
+    memory.dwLength=sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) return 0;
+    constexpr uint64_t reserve=2ull*1024*1024*1024;
+    if (memory.ullAvailPhys<=reserve) return 0;
+    return size_t(std::min<uint64_t>(uint64_t(mib)*MiB,(memory.ullAvailPhys-reserve)/2));
+}
+std::future<void> wds_vulkan_host_prefetch_start(llama_memory_ranges ranges,size_t bytes) noexcept {
+    if (ranges.empty() || !bytes) return {};
+    try {
+        return std::async(std::launch::async,[ranges=std::move(ranges),bytes]() mutable {
+            const auto start=std::chrono::steady_clock::now();
+            try {
+                std::fprintf(stderr,"WDS Vulkan host prefetch: event=start requested_bytes=%llu ranges=%llu\n",
+                    (unsigned long long)bytes,(unsigned long long)ranges.size());
+                llama_prefetch(std::move(ranges));
+                const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                std::fprintf(stderr,"WDS Vulkan host prefetch: event=returned requested_bytes=%llu ms=%.3f\n",
+                    (unsigned long long)bytes,ms);
+            } catch (...) {
+                std::fprintf(stderr,"WDS Vulkan host prefetch: event=failed\n");
+            }
+        });
+    } catch (...) {
+        std::fprintf(stderr,"WDS Vulkan host prefetch: event=launch_failed\n");
+        return {};
+    }
+}
