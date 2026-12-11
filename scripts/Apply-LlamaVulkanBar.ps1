@@ -127,6 +127,25 @@ Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.context(' {
         size_done += vulkan_bar.flush();
 '@
 }
+Edit-Source 'src/llama-model-loader.h' 'wds_storage_extents;' {
+    param($s)
+    $s=Replace-One $s '#include "llama-mmap.h"' @'
+#include "llama-mmap.h"
+#include "wds-vulkan-bar-loader.h"
+'@
+    Replace-One $s '    llama_files files;' @'
+    llama_files files;
+    std::unordered_map<const ggml_tensor *,wds_nvme_extent> wds_storage_extents;
+'@
+}
+Edit-Source 'src/llama-model-loader.cpp' 'wds_storage_extents.find(cur)' {
+    param($s)
+    Replace-One $s '            if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done)) {' @'
+            const auto storage_extent = wds_storage_extents.find(cur);
+            if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done,
+                    storage_extent == wds_storage_extents.end() ? nullptr : &storage_extent->second)) {
+'@
+}
 Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
     param($s)
     $s=Replace-One $s '#include "llama-model-loader.h"' @'
@@ -141,6 +160,24 @@ Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
 #else
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
 #endif
+'@
+}
+Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_allocate(ml' {
+    param($s)
+    # Insert a new branch between imported host mappings and the
+    # ordinary allocation path. This avoids changing upstream ownership.
+    Replace-One $s @'
+        } else {
+            ggml_backend_buffer_t buf;
+            if (ml.no_alloc) {
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        } else if (!ctx_key.lazy && !use_mlock && wds_vulkan_bar_allocate(ml,ctx,buft,bufs)) {
+            // Already allocated and bound using private sector envelopes.
+#endif
+        } else {
+            ggml_backend_buffer_t buf;
+            if (ml.no_alloc) {
 '@
 }
 Edit-Source 'src/CMakeLists.txt' 'wds-vulkan-bar-loader.cpp' {
@@ -180,7 +217,7 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-fast-v3' {
     param($s)
     Replace-One $s 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\n' 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\nwds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n'
 }
-foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp')){
+foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h')){
     Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
 }
 Copy-Item (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h') -Force

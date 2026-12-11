@@ -25,9 +25,27 @@ static bool wds_vk_bar_read(ggml_tensor * t,size_t bytes,wds_vk_bar_reader read,
     // unqualified. Never use this callback outside exclusive model loading.
     return read(opaque,static_cast<unsigned char *>(buf->ptr)+offset,bytes,buf->device->uma || kind==vk::PhysicalDeviceType::eIntegratedGpu);
 }
+// Query the actual mapped base for a freshly allocated Vulkan buffer.
+// The logical GGML buffer size is a stricter bound than VkDeviceMemory.
+static bool wds_vk_bar_buffer(ggml_backend_buffer_t buffer,void ** base,size_t * bytes) {
+    if (!buffer || !base || !bytes || !ggml_backend_buffer_is_vk(buffer)) return false;
+    auto * ctx=static_cast<ggml_backend_vk_buffer_context *>(buffer->context);
+    const auto buf=ctx->dev_buffer;
+    if (!ctx->wds_owned_allocation || !buf || !buf->device || !buf->ptr) return false;
+    const auto kind=buf->device->properties.deviceType;
+    if (kind!=vk::PhysicalDeviceType::eDiscreteGpu && kind!=vk::PhysicalDeviceType::eIntegratedGpu) return false;
+    const auto flags=vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if ((buf->memory_property_flags&flags)!=flags) return false;
+    std::lock_guard<std::recursive_mutex> lock(buf->device->mutex);
+    *base=buf->ptr;
+    *bytes=ggml_backend_buffer_get_size(buffer);
+    return *bytes<=buf->size;
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
+    if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);
     return nullptr;
 }
 #endif

@@ -21,6 +21,8 @@
 #include "wds-vulkan-bar-loader.h"
 #include "wds-overlapped-read.h"
 #include "llama-mmap.h"
+#include "llama-model-loader.h"
+#include "wds-sector-layout.h"
 #include "llama-impl.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -71,6 +73,35 @@ bool confirmed_nvme(HANDLE file) {
         got >= offsetof(STORAGE_DEVICE_DESCRIPTOR,BusType)+sizeof(STORAGE_BUS_TYPE) &&
         reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR *>(desc.data())->BusType == BusTypeNvme;
 }
+// Geometry of the exact original file, not a guessed drive default.
+bool ordinary_nvme_file(const llama_file & file,HANDLE & original,BY_HANDLE_FILE_INFORMATION & before) {
+    const int fd=file.file_id();
+    if (fd<0) return false;
+    original=reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    return original && original!=INVALID_HANDLE_VALUE && GetFileType(original)==FILE_TYPE_DISK &&
+        GetFileInformationByHandle(original,&before) &&
+        !(before.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_COMPRESSED|FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_SPARSE_FILE)) &&
+        confirmed_nvme(original);
+}
+size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,handle & source) {
+    source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_NO_BUFFERING|FILE_FLAG_OVERLAPPED));
+    FILE_STORAGE_INFO sectors{};
+    FILE_ALIGNMENT_INFO align{};
+    BY_HANDLE_FILE_INFORMATION after{};
+    size_t alignment=0;
+    if (source.valid() && GetFileInformationByHandle(source.h,&after) && same_file(before,after) &&
+        GetFileInformationByHandleEx(source.h,FileStorageInfo,&sectors,sizeof(sectors)) &&
+        GetFileInformationByHandleEx(source.h,FileAlignmentInfo,&align,sizeof(align)) && sectors.LogicalBytesPerSector) {
+        alignment=std::max({size_t(sectors.LogicalBytesPerSector),size_t(sectors.PhysicalBytesPerSectorForAtomicity),
+            size_t(sectors.PhysicalBytesPerSectorForPerformance),size_t(sectors.FileSystemEffectivePhysicalBytesPerSectorForAtomicity),
+            size_t(align.AlignmentRequirement)+1});
+    }
+    if (!wds_sector::power2(alignment)||alignment>MiB) {
+        source.reset(); return 0;
+    }
+    return alignment;
+}
+using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 struct tensor_read {
@@ -79,6 +110,7 @@ struct tensor_read {
     const unsigned char * reference=nullptr;
     unsigned char * dst=nullptr;
     bool uma=false, loaded=false, direct_span=false;
+    wds_nvme_extent extent{};
     static bool capture(void * opaque,void * mapped,size_t count,bool shared_memory) {
         auto & r=*static_cast<tensor_read *>(opaque);
         if (!mapped || count!=r.bytes || count>UINTPTR_MAX-reinterpret_cast<uintptr_t>(mapped)) return false;
@@ -96,6 +128,137 @@ struct tensor_read {
 // A prior slice test failed byte equality; fast mode is not qualification.
 bool wds_vulkan_bar_enabled() {
     return enabled("WDS_LLAMA_VULKAN_BAR");
+}
+// Allocate real model buffers in GGUF-offset-compatible slots. No change
+// to tensor shape/type, model bytes, GPU assignment, or compute backend.
+// Allocate and check EVERY buffer before binding any tensor. Unsupported
+// contexts are left completely untouched for the upstream allocator.
+bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_backend_buffer_type_t buft,
+                             std::vector<ggml_backend_buffer_ptr> & out) {
+    if (!wds_vulkan_bar_enabled() || wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==0 ||
+        !ctx || !buft || !out.empty() || !ml.use_mmap || ml.no_alloc || ml.check_tensors || ml.files.empty()) return false;
+    auto * dev=ggml_backend_buft_get_device(buft);
+    if (!dev || buft!=ggml_backend_dev_buffer_type(dev) || ggml_backend_buft_is_host(buft)) return false;
+    auto * reg=ggml_backend_dev_backend_reg(dev);
+    auto map=reg?reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4")):nullptr;
+    if (!map) return false;
+    const size_t backend_align=ggml_backend_buft_get_alignment(buft);
+    const size_t max_size=ggml_backend_buft_get_max_size(buft);
+    if (!wds_sector::power2(backend_align) || !max_size) return false;
+    // File handles are only used to query geometry here; the loader opens
+    // its own identity-checked handles for actual transfers.
+    std::vector<size_t> sectors(ml.files.size(),0);
+    for (size_t i=0;i<ml.files.size();++i) {
+        HANDLE original=INVALID_HANDLE_VALUE;
+        BY_HANDLE_FILE_INFORMATION info{};
+        handle direct;
+        if (ordinary_nvme_file(*ml.files[i],original,info))
+            sectors[i]=open_direct(original,info,direct);
+    }
+    struct placement {
+        ggml_tensor * tensor;
+        size_t shard, file_offset, bytes, offset=0, group=0;
+        wds_sector::slot slot{};
+        bool padded=false;
+    };
+    std::vector<placement> placements;
+    size_t logical=0;
+    for (auto * t=ggml_get_first_tensor(ctx);t;t=ggml_get_next_tensor(ctx,t)) {
+        // No changes to views, split/synthetic tensors, preallocated or
+        // backend-expanded weights. A context is either safely planned
+        // or left to its original allocation implementation.
+        const auto * w=ml.get_weight(ggml_get_name(t));
+        if (!w || !w->tensor || w->idx>=ml.files.size() || t->data || t->buffer || t->view_src ||
+            t->view_offs || ml.lazy.has(t) || !ggml_is_contiguous(t) ||
+            w->tensor->type!=t->type || ggml_nbytes(w->tensor)!=ggml_nbytes(t) ||
+            ggml_backend_buft_get_alloc_size(buft,t)!=ggml_nbytes(t)) return false;
+        const size_t bytes=ggml_nbytes(t);
+        if (!bytes || !wds_sector::add(logical,bytes,logical)) return false;
+        placements.push_back({t,w->idx,w->offs,bytes});
+    }
+    if (placements.empty()) return false;
+    std::stable_sort(placements.begin(),placements.end(),[](const auto & a,const auto & b) {
+        return a.shard!=b.shard?a.shard<b.shard:a.file_offset<b.file_offset;
+    });
+    std::vector<size_t> sizes(1,0);
+    std::vector<size_t> group_align(1,backend_align);
+    size_t padded_bytes=0, padded_count=0, incompatible=0;
+    for (auto & p:placements) {
+        const size_t sector=sectors[p.shard];
+        bool eligible=sector && p.file_offset%backend_align==0;
+        // Try a padded slot in the existing block, then a new block.
+        if (eligible) {
+            if (!wds_sector::plan(p.file_offset,p.bytes,ml.files[p.shard]->size(),sector,backend_align,
+                                 sizes.back(),max_size,p.slot)) {
+                wds_sector::slot fresh{};
+                if (wds_sector::plan(p.file_offset,p.bytes,ml.files[p.shard]->size(),sector,backend_align,0,max_size,fresh)) {
+                    sizes.push_back(0);group_align.push_back(backend_align);p.slot=fresh;
+                } else eligible=false;
+            }
+        }
+        if (eligible) {
+            p.padded=true;p.offset=p.slot.tensor_offset;
+            sizes.back()=p.slot.end;group_align.back()=std::max(group_align.back(),sector);
+            padded_bytes+=p.bytes;++padded_count;
+        } else {
+            // Still use the ordinary safe Vulkan layout for incompatible
+            // residues. No attempt to weaken descriptor alignment.
+            ++incompatible;
+            size_t start=0,end=0,rounded=0;
+            if (!wds_sector::round_up(p.bytes,backend_align,rounded) || rounded>max_size) return false;
+            if (!wds_sector::round_up(sizes.back(),backend_align,start) ||
+                !wds_sector::add(start,rounded,end) || end>max_size) {
+                sizes.push_back(0);group_align.push_back(backend_align);
+                start=0;end=rounded;
+            }
+            p.offset=start;sizes.back()=end;
+        }
+        p.group=sizes.size()-1;
+    }
+    if (!padded_count) {
+        std::fprintf(stderr,"WDS Vulkan sector allocation: planned=0 incompatible=%zu backend_alignment=%zu\n",incompatible,backend_align);
+        return false;
+    }
+    size_t total=0;
+    for (auto n:sizes) if (!n||!wds_sector::add(total,n,total)) return false;
+    // Avoid pathological padding overhead or exhausting a tightly fitted
+    // GPU. Normal GGUF sector overhead is only a few MiB.
+    if (total<logical || total-logical>64*MiB) return false;
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.reserve(sizes.size());
+    std::vector<uintptr_t> mapped;
+    mapped.reserve(sizes.size());
+    for (size_t i=0;i<sizes.size();++i) {
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+        void * ptr=nullptr;size_t bytes=0;
+        if (!buf || !map(buf.get(),&ptr,&bytes) || !ptr || bytes<sizes[i] ||
+            reinterpret_cast<uintptr_t>(ptr)%group_align[i] ||
+            reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf.get()))%backend_align ||
+            sizes[i]>UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr)) {
+            std::fprintf(stderr,"WDS Vulkan sector allocation: actual mapping unavailable/alignment incompatible; ordinary allocation fallback\n");
+            return false;
+        }
+        mapped.push_back(reinterpret_cast<uintptr_t>(ptr));
+        buffers.push_back(std::move(buf));
+    }
+    // Store metadata before binding so allocation exceptions cannot leave
+    // partially bound tensors in a context that will be reused.
+    for (const auto & p:placements) if (p.padded) {
+        ml.wds_storage_extents.emplace(p.tensor,wds_nvme_extent{
+            sectors[p.shard],p.slot.file_start,p.slot.reserved,p.slot.valid,p.slot.prefix,p.slot.gpu_start,buffers[p.group].get()});
+    }
+    for (const auto & p:placements) {
+        auto * buf=buffers[p.group].get();
+        const auto base=reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf));
+        if (p.offset>UINTPTR_MAX-base ||
+            ggml_backend_tensor_alloc(buf,p.tensor,reinterpret_cast<void *>(base+p.offset))!=GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Vulkan sector weight binding failed");
+    }
+    out=std::move(buffers);
+    std::fprintf(stderr,"WDS Vulkan sector allocation: planned=%zu incompatible=%zu planned_bytes=%zu allocation_bytes=%zu padding_bytes=%zu buffers=%zu backend_alignment=%zu\n",
+        padded_count,incompatible,padded_bytes,total,total-logical,out.size(),backend_align);
+    std::fflush(stderr);
+    return true;
 }
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
@@ -117,6 +280,7 @@ struct wds_vulkan_bar_loader::impl {
     bool source_failed=false, direct_failed=false, buffered_failed=false;
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
     uint64_t aligned_eligible=0, unaligned_bytes=0, merged_tensors=0, planned_spans=0, planned_tensors=0;
+    uint64_t envelope_tensors=0, envelope_weight_bytes=0, envelope_io_bytes=0, eof_short_reads=0, eof_edge_fallbacks=0;
     std::chrono::steady_clock::duration elapsed{}, direct_elapsed{}, buffered_elapsed{}, edge_elapsed{}, verify_elapsed{}, fallback_elapsed{};
     std::vector<unsigned char> verification_scratch;
     ~impl() {
@@ -132,6 +296,9 @@ struct wds_vulkan_bar_loader::impl {
             std::chrono::duration<double,std::milli>(edge_elapsed).count(),
             std::chrono::duration<double,std::milli>(verify_elapsed).count(),
             std::chrono::duration<double,std::milli>(fallback_elapsed).count());
+        std::fprintf(stderr,"WDS Vulkan NVMe envelopes: tensors=%llu weight_bytes=%llu io_bytes=%llu eof_short_reads=%llu eof_edge_fallbacks=%llu\n",
+            (unsigned long long)envelope_tensors,(unsigned long long)envelope_weight_bytes,(unsigned long long)envelope_io_bytes,
+            (unsigned long long)eof_short_reads,(unsigned long long)eof_edge_fallbacks);
         std::fprintf(stderr,"WDS Vulkan NVMe layout: planned_tensors=%llu planned_spans=%llu merged_tensors=%llu aligned_eligible_bytes=%llu unaligned_bytes=%llu verify_chunk_bytes=%zu coalescing=%d\n",
             (unsigned long long)planned_tensors,(unsigned long long)planned_spans,(unsigned long long)merged_tensors,
             (unsigned long long)aligned_eligible,(unsigned long long)unaligned_bytes,verify_chunk,int(coalesce));
@@ -150,34 +317,19 @@ struct wds_vulkan_bar_loader::impl {
         if (fd==source_fd) return !source_failed;
         source.reset(); cached_source.reset(); alignment=0; source_fd=fd; source_failed=true;
         direct_failed=false; buffered_failed=false;
-        HANDLE original=reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-        if (!original || original==INVALID_HANDLE_VALUE || GetFileType(original)!=FILE_TYPE_DISK) return false;
+        HANDLE original=INVALID_HANDLE_VALUE;
         BY_HANDLE_FILE_INFORMATION before{},after{};
-        if (!GetFileInformationByHandle(original,&before) ||
-            (before.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_COMPRESSED|FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_SPARSE_FILE)) ||
-            !confirmed_nvme(original)) {
+        if (!ordinary_nvme_file(file,original,before)) {
             LLAMA_LOG_INFO("WDS Vulkan BAR: source not a confirmed ordinary local NVMe file; mapped fallback\n");
             return false;
         }
-        // Reopen the same actual model, sharing reads only. Never bypass
-        // filesystem permissions or submit raw disk requests.
         cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED));
         if (!cached_source.valid() || !GetFileInformationByHandle(cached_source.h,&after) || !same_file(before,after)) {
             cached_source.reset(); buffered_failed=true;
         }
-        source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_NO_BUFFERING|FILE_FLAG_OVERLAPPED));
-        FILE_STORAGE_INFO sectors{};
-        FILE_ALIGNMENT_INFO align{};
-        if (source.valid() && GetFileInformationByHandle(source.h,&after) && same_file(before,after) &&
-            GetFileInformationByHandleEx(source.h,FileStorageInfo,&sectors,sizeof(sectors)) &&
-            GetFileInformationByHandleEx(source.h,FileAlignmentInfo,&align,sizeof(align)) &&
-            sectors.LogicalBytesPerSector) {
-            alignment=std::max({size_t(sectors.LogicalBytesPerSector),size_t(sectors.PhysicalBytesPerSectorForAtomicity),
-                size_t(sectors.PhysicalBytesPerSectorForPerformance),size_t(sectors.FileSystemEffectivePhysicalBytesPerSectorForAtomicity),
-                size_t(align.AlignmentRequirement)+1});
-        }
-        if (!alignment || (alignment&(alignment-1)) || alignment>MiB) {
-            source.reset(); alignment=0; direct_failed=true;
+        alignment=open_direct(original,before,source);
+        if (!alignment) {
+            direct_failed=true;
             LLAMA_LOG_INFO("WDS Vulkan storage: unbuffered file reopen/alignment unavailable; try buffered mapped destination\n");
         }
         source_failed=!source.valid() && !cached_source.valid();
@@ -199,6 +351,58 @@ struct wds_vulkan_bar_loader::impl {
         peak=std::max(peak,stats.peak_ranges);
         return ok;
     }
+    // Load sector envelopes into their privately reserved GPU slots.
+    // Full-sector reads and the optional short final file sector are
+    // separate phases: EOF quirks cannot poison the whole drive queue.
+    void load_envelopes() {
+        if (!source.valid() || direct_failed || !alignment) return;
+        std::vector<wds_nvme::range> full,tail;
+        std::vector<tensor_read *> members;
+        uint64_t full_bytes=0,tail_bytes=0;
+        for (auto & r:pending) {
+            const auto & e=r.extent;
+            if (e.sector!=alignment) continue;
+            auto * dst=r.dst-e.prefix;
+            const size_t bulk=e.valid&~(alignment-1);
+            if (bulk) {
+                full.push_back({e.file_start,dst,bulk});
+                full_bytes+=bulk;
+            }
+            if (e.valid>bulk) {
+                tail.push_back({e.file_start+bulk,dst+bulk,alignment,e.valid-bulk});
+                tail_bytes+=e.valid-bulk;
+            }
+            members.push_back(&r);
+        }
+        if (members.empty()) return;
+        DWORD error=0;
+        if (!transfer(source.h,full,alignment,error)) {
+            ++failures;direct_failed=true;
+            LLAMA_LOG_WARN("WDS Vulkan storage: sector envelope read rejected Win32=%lu; ordinary fallback\n",(unsigned long)error);
+            return;
+        }
+        envelope_io_bytes+=full_bytes;
+        const bool tail_ok=transfer(source.h,tail,alignment,error);
+        if (tail_ok) {
+            envelope_io_bytes+=tail_bytes;
+            eof_short_reads+=tail.size();
+        } else {
+            eof_edge_fallbacks+=tail.size();
+            LLAMA_LOG_WARN("WDS Vulkan storage: short EOF sector not supported Win32=%lu; copy only remaining tensor tail\n",(unsigned long)error);
+        }
+        const auto start=std::chrono::steady_clock::now();
+        for (auto * r:members) {
+            const auto & e=r->extent;
+            const size_t covered=tail_ok?e.valid:(e.valid&~(alignment-1));
+            const size_t n=covered>e.prefix?std::min(r->bytes,covered-e.prefix):0;
+            if (n<r->bytes) std::memcpy(r->dst+n,r->reference+n,r->bytes-n);
+            r->direct_bytes=n;r->direct_span=true;r->loaded=true;
+            ++envelope_tensors;envelope_weight_bytes+=n;
+            aligned_eligible+=n;unaligned_bytes+=r->bytes-n;
+        }
+        edge_elapsed+=std::chrono::steady_clock::now()-start;
+        planned_spans+=members.size();
+    }
     size_t flush() {
         if (pending.empty()) return 0;
         ++batch_count;
@@ -208,6 +412,7 @@ struct wds_vulkan_bar_loader::impl {
         // a direct read, without reading or writing any padding or gaps.
         // No change to GGML allocation order or tensor layout.
         std::stable_sort(pending.begin(),pending.end(),[](const auto & x,const auto & y){return x.offset<y.offset;});
+        load_envelopes();
         struct span {
             wds_nvme::range io;
             ggml_backend_buffer_t owner;
@@ -218,8 +423,9 @@ struct wds_vulkan_bar_loader::impl {
         spans.reserve(pending.size());
         for (size_t i=0;i<pending.size();++i) {
             auto & r=pending[i];
+            if (r.loaded) continue;
             const wds_nvme::range next{r.offset,r.dst,r.bytes};
-            if (coalesce && !spans.empty() &&
+            if (coalesce && !spans.empty() && spans.back().last==i &&
                 wds_nvme::adjacent(spans.back().io,next,spans.back().owner,r.tensor->buffer)) {
                 spans.back().io.bytes+=r.bytes;
                 spans.back().last=i+1;
@@ -324,7 +530,7 @@ struct wds_vulkan_bar_loader::impl {
         pending.clear(); pending_bytes=0;
         return done;
     }
-    bool enqueue(const llama_file & file,size_t offset,ggml_tensor * t,size_t bytes,const void * reference,size_t & completed) {
+    bool enqueue(const llama_file & file,size_t offset,ggml_tensor * t,size_t bytes,const void * reference,size_t & completed,const wds_nvme_extent * extent) {
         ++examined;
         if (!t || !t->buffer || !t->data || !reference || t->view_src || t->view_offs || !ggml_is_contiguous(t) ||
             !bytes || bytes!=ggml_nbytes(t) || offset>file.size() || bytes>file.size()-offset ||
@@ -347,6 +553,25 @@ struct wds_vulkan_bar_loader::impl {
         if (!call(t,bytes,tensor_read::capture,&r)) { ++mapping_rejected; ++skipped; fallback+=bytes; return false; }
         if (file.file_id()!=source_fd) completed+=flush();
         if (!open(file) || (direct_failed && buffered_failed)) { ++source_rejected; ++skipped; fallback+=bytes; return false; }
+        // Revalidate the reserved envelope against the current file and
+        // actual Vulkan mapping. A stale or incompatible plan falls back
+        // to ordinary exact-range loading, never an out-of-bounds read.
+        if (extent && extent->owner==t->buffer && extent->sector==alignment && alignment &&
+            extent->file_start%alignment==0 && extent->gpu_start%alignment==0 &&
+            extent->reserved && extent->reserved%alignment==0 &&
+            extent->prefix<alignment && extent->prefix<=extent->valid &&
+            extent->file_start<=offset && offset-extent->file_start==extent->prefix &&
+            extent->file_start<=file.size() && extent->valid==std::min(extent->reserved,file.size()-extent->file_start) &&
+            bytes<=extent->valid-extent->prefix && extent->valid<=extent->reserved) {
+            auto map=reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4"));
+            void * base=nullptr;size_t capacity=0;
+            if (map && map(t->buffer,&base,&capacity) && base &&
+                extent->gpu_start<=capacity && extent->reserved<=capacity-extent->gpu_start &&
+                capacity<=UINTPTR_MAX-reinterpret_cast<uintptr_t>(base) &&
+                reinterpret_cast<uintptr_t>(base)%alignment==0 &&
+                reinterpret_cast<uintptr_t>(r.dst)==reinterpret_cast<uintptr_t>(base)+extent->gpu_start+extent->prefix)
+                r.extent=*extent;
+        }
         // Avoid all overlapping destination writes, even aliased tensors
         // represented by distinct ggml_tensor objects.
         if (!pending.empty() && (pending.size()>=batch_limit ||
@@ -369,8 +594,8 @@ wds_vulkan_bar_loader::wds_vulkan_bar_loader() {
     }
 }
 wds_vulkan_bar_loader::~wds_vulkan_bar_loader()=default;
-bool wds_vulkan_bar_loader::enqueue(const llama_file & f,size_t o,ggml_tensor * t,size_t n,const void * r,size_t & completed) {
-    return p && p->enqueue(f,o,t,n,r,completed);
+bool wds_vulkan_bar_loader::enqueue(const llama_file & f,size_t o,ggml_tensor * t,size_t n,const void * r,size_t & completed,const wds_nvme_extent * extent) {
+    return p && p->enqueue(f,o,t,n,r,completed,extent);
 }
 size_t wds_vulkan_bar_loader::flush() {
     return p?p->flush():0;

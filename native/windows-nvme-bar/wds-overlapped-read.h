@@ -45,13 +45,17 @@ struct range {
     uint64_t offset;
     void * destination;
     size_t bytes;
+    // Only for a caller-validated final physical sector at EOF. Requests
+    // remain sector aligned; the final completion must equal this exact
+    // shorter length. Zero means the entire requested range is required.
+    size_t valid_bytes=0;
 };
 // A storage span can be joined only when BOTH addresses are adjacent
 // and the caller proves the common allocation. No rounding across gaps.
 inline bool adjacent(const range & a,const range & b,const void * owner_a,const void * owner_b) noexcept {
     const auto p=reinterpret_cast<uintptr_t>(a.destination);
     const auto r=reinterpret_cast<uintptr_t>(b.destination);
-    return owner_a && owner_a==owner_b && p && r && a.bytes && b.bytes &&
+    return owner_a && owner_a==owner_b && p && r && a.bytes && b.bytes && !a.valid_bytes && !b.valid_bytes &&
         a.bytes<=UINT64_MAX-a.offset && a.bytes<=UINTPTR_MAX-p &&
         a.offset+a.bytes==b.offset && p+a.bytes==r &&
         b.bytes<=SIZE_MAX-a.bytes;
@@ -68,7 +72,7 @@ class queue {
     struct slot {
         OVERLAPPED ov{};
         HANDLE event=nullptr;
-        DWORD size=0;
+        DWORD size=0, expected=0;
         size_t region=0;
         bool active=false;
     };
@@ -114,10 +118,13 @@ public:
         for (size_t i=0;i<count;++i) {
             const auto & r=regions[i];
             const uintptr_t ptr=reinterpret_cast<uintptr_t>(r.destination);
-            if (!ptr || !r.bytes || r.offset>uint64_t(INT64_MAX) ||
+            const size_t valid=r.valid_bytes?r.valid_bytes:r.bytes;
+            if (!ptr || !r.bytes || valid>r.bytes ||
+                (r.valid_bytes && (alignment==1 || r.bytes-valid>=alignment)) ||
+                r.offset>uint64_t(INT64_MAX) ||
                 r.bytes>uint64_t(INT64_MAX)-r.offset || r.bytes>UINTPTR_MAX-ptr ||
                 r.bytes%alignment || r.offset%alignment || ptr%alignment ||
-                r.bytes>UINT64_MAX-expected) {
+                valid>UINT64_MAX-expected) {
                 out.error=ERROR_INVALID_PARAMETER; return false;
             }
             // Source bytes may be shared; destinations may never overlap.
@@ -127,7 +134,7 @@ public:
                     out.error=ERROR_INVALID_PARAMETER; return false;
                 }
             }
-            expected+=r.bytes;
+            expected+=valid;
             needed=std::min(max_depth,needed+std::min(max_depth,(r.bytes-1)/chunk+1));
         }
         const size_t depth=std::min({cfg.depth,max_inflight/chunk,needed});
@@ -141,7 +148,7 @@ public:
             s.active=false; --pending;
             if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=GetLastError(); return false; }
-            if (got!=s.size) { out.error=ERROR_HANDLE_EOF; return false; }
+            if (got!=s.expected) { out.error=ERROR_HANDLE_EOF; return false; }
             out.completed+=got;
             return true;
         };
@@ -157,6 +164,9 @@ public:
                     const uint64_t pos=r.offset+within;
                     s.ov.Offset=DWORD(pos); s.ov.OffsetHigh=DWORD(pos>>32);
                     s.size=DWORD(std::min(chunk,r.bytes-within));
+                    s.expected=s.size;
+                    if (r.valid_bytes && within+s.size==r.bytes)
+                        s.expected-=DWORD(r.bytes-r.valid_bytes);
                     s.region=next;
                     const BOOL ok=ReadFile(file,static_cast<unsigned char *>(r.destination)+within,s.size,nullptr,&s.ov);
                     if (!ok) {
