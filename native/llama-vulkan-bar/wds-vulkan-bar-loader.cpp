@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "wds-vulkan-bar-loader.h"
+#include "wds-overlapped-read.h"
 #include "llama-mmap.h"
 #include "llama-impl.h"
 #include "ggml.h"
@@ -24,7 +25,6 @@
 
 namespace {
 constexpr size_t MiB = 1024ull*1024;
-constexpr size_t chunk = 16*MiB;
 struct handle {
     HANDLE h = INVALID_HANDLE_VALUE;
     ~handle() { reset(); }
@@ -77,20 +77,20 @@ struct request {
     const unsigned char * reference;
     bool * direct_failed;
     bool * buffered_failed;
+    wds_nvme::queue * queue;
+    wds_nvme::settings config;
+    uint64_t requests=0;
+    size_t peak_pending=0;
     size_t unbuffered=0, cached=0, edges=0;
     bool uma=false;
     DWORD direct_error=0, buffered_error=0;
-    static bool range(HANDLE file,size_t off,unsigned char * dst,size_t bytes,size_t batch,DWORD & error) {
-        LARGE_INTEGER pos{};
-        pos.QuadPart=static_cast<LONGLONG>(off);
-        if (!SetFilePointerEx(file,pos,nullptr,FILE_BEGIN)) { error=GetLastError(); return false; }
-        for (size_t at=0;at<bytes;) {
-            DWORD got=0, n=DWORD(std::min(batch,bytes-at));
-            if (!ReadFile(file,dst+at,n,&got,nullptr)) { error=GetLastError(); return false; }
-            if (got!=n) { error=ERROR_HANDLE_EOF; return false; }
-            at+=n;
-        }
-        return true;
+    bool range(HANDLE file,size_t off,unsigned char * dst,size_t count,size_t align,DWORD & error) {
+        wds_nvme::stats stats{};
+        bool ok=queue->run(file,off,dst,count,align,config,stats);
+        error=stats.error;
+        requests+=stats.requests;
+        peak_pending=std::max(peak_pending,stats.peak_pending);
+        return ok;
     }
     static bool read(void * opaque,void * mapped,size_t count,bool shared_memory) {
         auto & r=*static_cast<request *>(opaque);
@@ -103,8 +103,7 @@ struct request {
             const size_t head=(r.alignment-r.offset%r.alignment)%r.alignment;
             const size_t middle=head<count?((count-head)/r.alignment)*r.alignment:0;
             if (middle && (reinterpret_cast<uintptr_t>(dst)+head)%r.alignment==0) {
-                const size_t batch=(chunk/r.alignment)*r.alignment;
-                if (range(r.direct,r.offset+head,dst+head,middle,batch,r.direct_error)) {
+                if (r.range(r.direct,r.offset+head,dst+head,middle,r.alignment,r.direct_error)) {
                     if (head) std::memcpy(dst,r.reference,head);
                     const size_t tail=count-head-middle;
                     if (tail) std::memcpy(dst+head+middle,r.reference+head+middle,tail);
@@ -120,7 +119,7 @@ struct request {
         // the same mapped device allocation. Windows may use the file cache
         // or a kernel bounce buffer; this is NOT unbuffered or peer DMA.
         if (!*r.buffered_failed && r.buffered!=INVALID_HANDLE_VALUE) {
-            if (range(r.buffered,r.offset,dst,count,chunk,r.buffered_error)) {
+            if (r.range(r.buffered,r.offset,dst,count,1,r.buffered_error)) {
                 r.cached=count;
                 return true;
             }
@@ -139,6 +138,10 @@ bool wds_vulkan_bar_enabled() {
 }
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
+    wds_nvme::queue queue;
+    const wds_nvme::settings config=wds_nvme::from_environment();
+    uint64_t requests=0;
+    size_t peak_pending=0;
     int source_fd=-1;
     size_t alignment=0;
     bool source_failed=false, direct_failed=false, buffered_failed=false;
@@ -146,6 +149,8 @@ struct wds_vulkan_bar_loader::impl {
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
     std::chrono::steady_clock::duration elapsed{};
     ~impl() {
+        LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu\n",
+            config.depth,config.chunk,(unsigned long long)requests,peak_pending);
         LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
             (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)buffered,(unsigned long long)edges,
             (unsigned long long)verified,(unsigned long long)candidates,(unsigned long long)fallback,(unsigned long long)shared,
@@ -169,11 +174,11 @@ struct wds_vulkan_bar_loader::impl {
         }
         // Reopen the same actual model, sharing reads only. Never bypass
         // filesystem permissions or submit raw disk requests.
-        cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,0));
+        cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED));
         if (!cached_source.valid() || !GetFileInformationByHandle(cached_source.h,&after) || !same_file(before,after)) {
             cached_source.reset(); buffered_failed=true;
         }
-        source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_NO_BUFFERING));
+        source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_NO_BUFFERING|FILE_FLAG_OVERLAPPED));
         FILE_STORAGE_INFO sectors{};
         FILE_ALIGNMENT_INFO align{};
         if (source.valid() && GetFileInformationByHandle(source.h,&after) && same_file(before,after) &&
@@ -206,9 +211,11 @@ struct wds_vulkan_bar_loader::impl {
         if (!call) return false;
         candidates+=bytes;
         if (!open(file)) { ++skipped; fallback+=bytes; return false; }
-        request r{source.h,cached_source.h,alignment,offset,bytes,static_cast<const unsigned char *>(reference),&direct_failed,&buffered_failed};
+        request r{source.h,cached_source.h,alignment,offset,bytes,static_cast<const unsigned char *>(reference),&direct_failed,&buffered_failed,&queue,config};
         auto start=std::chrono::steady_clock::now();
         bool ok=call(t,bytes,request::read,&r);
+        requests+=r.requests;
+        peak_pending=std::max(peak_pending,r.peak_pending);
         elapsed+=std::chrono::steady_clock::now()-start;
         if (r.direct_error) {
             ++failures;

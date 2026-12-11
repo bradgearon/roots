@@ -134,4 +134,5 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-v2' {
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp')){
     Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
 }
-Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter.'
+Copy-Item (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h') -Force
+Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter with bounded overlapped I/O.'

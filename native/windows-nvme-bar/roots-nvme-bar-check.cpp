@@ -18,6 +18,7 @@
 #include <climits>
 #include <cstddef>
 #include <immintrin.h>
+#include "wds-overlapped-read.h"
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -320,17 +321,35 @@ struct gpu_state {
 }
 
 int wmain(int argc, wchar_t ** argv) {
-    std::puts("Roots NVMe BAR Vulkan-only experiment v3: native_p2p_qualified=false");
+    std::puts("Roots NVMe BAR Vulkan-only experiment v4: native_p2p_qualified=false");
     try {
-        const bool buffered=argc>2 && std::wcscmp(argv[argc-1],L"--buffered")==0;
-        if (buffered) --argc;
-        if (argc < 2 || argc > 5)
-            fail("usage: roots-nvme-bar-check.exe MODEL.gguf [vulkan-device=auto] [offset-bytes=4194304] [size-bytes=4194304] [--buffered]");
-        auto device = argc >= 3 ? number(argv[2]) : uint64_t(UINT32_MAX);
-        auto offset = argc >= 4 ? number(argv[3]) : 4*MiB;
-        auto length = argc >= 5 ? number(argv[4]) : 4*MiB;
-        if (device > UINT32_MAX || length < 4096 || length > 16*MiB || length%4 || offset > INT64_MAX)
-            fail("device/range out of bounds; maximum read is 16 MiB");
+        if (argc<2) fail("usage: roots-nvme-bar-check MODEL.gguf [device] [offset] [bytes] [--qd N] [--chunk-kib N] [--sync] [--buffered] [--host-staged]");
+        bool buffered=false, synchronous=false, staged=false;
+        auto config=wds_nvme::from_environment();
+        uint64_t positional[]={UINT32_MAX,4*MiB,4*MiB};
+        size_t npos=0;
+        for (int i=2;i<argc;++i) {
+            if (!std::wcscmp(argv[i],L"--buffered")) buffered=true;
+            else if (!std::wcscmp(argv[i],L"--sync")) synchronous=true;
+            else if (!std::wcscmp(argv[i],L"--host-staged")) staged=true;
+            else if (!std::wcscmp(argv[i],L"--qd")) {
+                if (++i>=argc) fail("missing queue depth");
+                const auto n=number(argv[i]);
+                if (!n||n>wds_nvme::max_depth) fail("queue depth must be 1..32");
+                config.depth=size_t(n);
+            } else if (!std::wcscmp(argv[i],L"--chunk-kib")) {
+                if (++i>=argc) fail("missing chunk size");
+                const auto n=number(argv[i]);
+                if (n<4||n>16*1024) fail("chunk size must be 4..16384 KiB");
+                config.chunk=size_t(n)*1024;
+            } else {
+                if (npos==3) fail("too many positional arguments");
+                positional[npos++]=number(argv[i]);
+            }
+        }
+        const auto device=positional[0],offset=positional[1],length=positional[2];
+        if (device>UINT32_MAX || length<4096 || length>128*MiB || length%4 || offset>INT64_MAX)
+            fail("device/range out of bounds; maximum read is 128 MiB");
         DWORD bytes = static_cast<DWORD>(length);
         handle reference, input;
         reference.h = CreateFileW(argv[1], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -347,7 +366,8 @@ int wmain(int argc, wchar_t ** argv) {
         win(ReadFile(reference.h, magic.data(), DWORD(magic.size()), &got, nullptr) != FALSE, "GGUF magic");
         if (got != magic.size() || std::memcmp(magic.data(), "GGUF", 4)) fail("not GGUF");
         require_nvme(reference.h);
-        input.h = ReOpenFile(reference.h, GENERIC_READ, FILE_SHARE_READ, buffered ? 0 : FILE_FLAG_NO_BUFFERING);
+        input.h = ReOpenFile(reference.h, GENERIC_READ, FILE_SHARE_READ,
+            (buffered?0:FILE_FLAG_NO_BUFFERING)|(synchronous?0:FILE_FLAG_OVERLAPPED));
         win(input.valid(), buffered ? "open buffered GGUF" : "open unbuffered GGUF");
         win(GetFileInformationByHandle(input.h, &direct_info) != FALSE, "read handle identity");
         if (!equal_file(info, direct_info)) fail("source handles refer to different files");
@@ -370,31 +390,66 @@ int wmain(int argc, wchar_t ** argv) {
         // Initialize every byte to a nonzero varying canary. Confirm CPU
         // stores and GPU copy are correct BEFORE attempting external I/O.
         // No expected GGUF bytes are copied to the destination here.
+        const auto prepare_start=std::chrono::steady_clock::now();
         std::vector<unsigned char> pattern(bytes);
         for (size_t i=0;i<pattern.size();++i) pattern[i]=static_cast<unsigned char>(1+(i*131ull+i/4096)%255);
         std::memcpy(gpu.host,pattern.data(),pattern.size());
         gpu.flush_host();
         if (!gpu.verify("host_write_control_gpu",pattern))
             fail("ordinary CPU write/GPU verification control failed; no storage read attempted");
-        // Report the capability only; this is not a usable NVMe DMA mapping.
-        seek(input.h, offset);
+        std::printf("canary_control_ms=%.3f\n",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prepare_start).count());
+        struct virtual_buffer {
+            void * p=nullptr;
+            ~virtual_buffer(){if(p) VirtualFree(p,0,MEM_RELEASE);}
+        } ram;
+        void * destination=gpu.host;
+        if (staged) {
+            ram.p=VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+            win(ram.p!=nullptr,"allocate comparison host buffer");
+            destination=ram.p;
+            if (!buffered && reinterpret_cast<uintptr_t>(destination)%pointer_alignment)
+                fail("host comparison buffer alignment");
+        }
+        wds_nvme::queue queue;
+        DWORD setup_error=0;
+        if (!synchronous && !queue.prepare(config.depth,setup_error))
+            fail("overlapped event allocation: "+std::to_string(setup_error));
+        if (synchronous) seek(input.h,offset);
         const auto start = std::chrono::steady_clock::now();
         // The destination is the actual Vulkan mapped weight allocation.
         // No application bounce buffer. No raw physical addresses.
         got=0;
         std::puts("readfile_attempted=true");
         std::fflush(stdout);
-        const BOOL ok=ReadFile(input.h,gpu.host,bytes,&got,nullptr);
-        const DWORD error=ok?ERROR_SUCCESS:GetLastError();
-        if (!ok) {
-            std::fprintf(stderr,"readfile_rejected mode=%s win32_error=%lu reported_bytes=%lu\n",
-                buffered?"buffered":"unbuffered",error,got);
-            if (!buffered) std::fprintf(stderr,"Repeat with --buffered to isolate unbuffered-I/O restrictions.\n");
-            fail("Windows rejected the mapped GPU destination");
+        wds_nvme::stats io{};
+        bool ok=false;
+        if (synchronous) {
+            ok=ReadFile(input.h,destination,bytes,&got,nullptr)!=FALSE;
+            io.error=ok?ERROR_SUCCESS:GetLastError();
+            io.completed=got; io.requests=1; io.effective_depth=1; io.chunk_bytes=bytes;
+        } else {
+            ok=queue.run(input.h,offset,destination,bytes,buffered?1:size_t(pointer_alignment),config,io);
+            got=DWORD(io.completed);
         }
-        if (got != bytes) fail("short unbuffered read");
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
-        std::printf("readfile_completed_bytes=%lu read_ms=%.3f application_staging_bytes=0\n", got, ms);
+        if (!ok || got!=bytes) {
+            std::fprintf(stderr,"readfile_rejected mode=%s win32_error=%lu reported_bytes=%lu\n",
+                buffered?"buffered":"unbuffered",io.error,got);
+            fail("file read failed or was incomplete; all outstanding I/O drained");
+        }
+        const double read_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        double upload_ms=0;
+        if (staged) {
+            const auto upload_start=std::chrono::steady_clock::now();
+            std::memcpy(gpu.host,ram.p,bytes);
+            gpu.flush_host();
+            upload_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-upload_start).count();
+        }
+        const double transfer_ms=read_ms+upload_ms;
+        std::printf("readfile_completed_bytes=%lu read_ms=%.3f application_staging_bytes=%lu\n",
+            got,read_ms,staged?bytes:0ul);
+        std::printf("queue_mode=%s destination=%s requested_depth=%zu effective_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu read_ms=%.3f upload_ms=%.3f transfer_ms=%.3f throughput_mib_s=%.3f\n",
+            synchronous?"sync":"overlapped",staged?"host_staged":"vulkan_mapping",config.depth,io.effective_depth,io.chunk_bytes,
+            (unsigned long long)io.requests,io.peak_pending,read_ms,upload_ms,transfer_ms,double(bytes)/MiB*1000.0/transfer_ms);
         // Test-only CPU reference and independent Vulkan GPU copy, both
         // outside the measured file read. No CUDA or shared NT handle.
         std::vector<unsigned char> expected(bytes);
@@ -413,8 +468,8 @@ int wmain(int argc, wchar_t ** argv) {
             int(cpu_before),int(gpu_before),int(cpu_after),int(gpu_after));
         if (gpu_after && cpu_after) {
             std::printf("vulkan_verified_bytes=%lu gpu_copy_verified=true unbuffered_bytes=%lu buffered_bytes=%lu native_p2p_qualified=false\n",
-                bytes,buffered?0ul:bytes,buffered?bytes:0ul);
-            std::puts("Read accepted and Vulkan GPU-visible bytes matched. Actual SSD DMA destination and physical residency remain unverified.");
+                bytes,(!buffered&&!staged)?bytes:0ul,(buffered&&!staged)?bytes:0ul);
+            std::puts(staged?"Host-staged comparison verified.":"Read accepted and Vulkan GPU-visible bytes matched. Actual SSD DMA destination and physical residency remain unverified.");
             return 0;
         }
         // This control deliberately writes the reference using the CPU.

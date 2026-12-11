@@ -1,0 +1,146 @@
+#pragma once
+// Bounded, completion-driven Windows file reader. The caller owns the
+// actual file handle (FILE_FLAG_OVERLAPPED), destination, alignment and
+// lifetime. Never publish or release destination memory until run returns.
+// No extra data buffers, no raw disk IO, no DirectStorage dependency.
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstddef>
+#include <cstdlib>
+
+namespace wds_nvme {
+constexpr size_t MiB=1024ull*1024;
+constexpr size_t max_depth=32;
+constexpr size_t max_inflight=64*MiB;
+struct settings {
+    size_t depth=8;
+    size_t chunk=MiB;
+};
+inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
+    const char * p=std::getenv(name);
+    if (!p || !*p) return fallback;
+    size_t n=0;
+    for (;*p;++p) {
+        if (*p<'0'||*p>'9'||n>(hi/10+1)) return fallback;
+        n=n*10+size_t(*p-'0');
+        if (n>hi) return fallback;
+    }
+    return n>=lo?n:fallback;
+}
+inline settings from_environment() {
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",8,1,max_depth),
+        env_uint("WDS_NVME_CHUNK_KIB",1024,4,16*1024)*1024};
+}
+struct stats {
+    uint64_t completed=0, requests=0;
+    size_t peak_pending=0, effective_depth=0, chunk_bytes=0;
+    DWORD error=ERROR_SUCCESS;
+};
+class queue {
+    struct slot {
+        OVERLAPPED ov{};
+        HANDLE event=nullptr;
+        DWORD size=0;
+        bool active=false;
+    };
+    std::array<slot,max_depth> slots{};
+    // A ReadFile failure can leave other operations outstanding. Cancel
+    // and join EVERY issued operation before returning, including on EOF.
+    void drain(HANDLE file) noexcept {
+        for (auto & s:slots) if (s.active) (void)CancelIoEx(file,&s.ov);
+        for (auto & s:slots) if (s.active) {
+            DWORD got=0;
+            (void)GetOverlappedResult(file,&s.ov,&got,TRUE);
+            s.active=false;
+        }
+    }
+public:
+    queue()=default;
+    queue(const queue &)=delete;
+    queue & operator=(const queue &)=delete;
+    ~queue() {
+        // run() drains before every return; only event handles remain.
+        for (auto & s:slots) if (s.event) CloseHandle(s.event);
+    }
+    bool prepare(size_t depth,DWORD & error) noexcept {
+        if (!depth || depth>max_depth) { error=ERROR_INVALID_PARAMETER; return false; }
+        for (size_t i=0;i<depth;++i) if (!slots[i].event) {
+            slots[i].event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            if (!slots[i].event) { error=GetLastError(); return false; }
+        }
+        return true;
+    }
+    bool run(HANDLE file,uint64_t offset,void * destination,size_t bytes,
+             size_t alignment,settings cfg,stats & out) noexcept {
+        out={};
+        if (!bytes) return true;
+        if (file==INVALID_HANDLE_VALUE || !destination || !alignment ||
+            offset>uint64_t(INT64_MAX) || bytes>uint64_t(INT64_MAX)-offset ||
+            bytes%alignment || offset%alignment ||
+            reinterpret_cast<uintptr_t>(destination)%alignment ||
+            !cfg.depth || cfg.depth>max_depth || !cfg.chunk ||
+            cfg.chunk>16*MiB || alignment>16*MiB) {
+            out.error=ERROR_INVALID_PARAMETER; return false;
+        }
+        const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
+        const size_t depth=std::min({cfg.depth,max_inflight/chunk,(bytes-1)/chunk+1});
+        out.effective_depth=depth; out.chunk_bytes=chunk;
+        if (!prepare(depth,out.error)) return false;
+        auto * dst=static_cast<unsigned char *>(destination);
+        size_t next=0, pending=0;
+        auto finish=[&](slot & s)->bool {
+            DWORD got=0;
+            const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);
+            s.active=false; --pending;
+            if (!ok) { out.error=GetLastError(); return false; }
+            if (got!=s.size) { out.error=ERROR_HANDLE_EOF; return false; }
+            out.completed+=got;
+            return true;
+        };
+        auto abort=[&]()->bool { drain(file); return false; };
+        while (next<bytes || pending) {
+            for (size_t i=0;i<depth && next<bytes;++i) {
+                auto & s=slots[i];
+                if (s.active) continue;
+                // If Windows completes immediately, reuse the slot only
+                // after obtaining the final byte count.
+                while (!s.active && next<bytes) {
+                    if (!ResetEvent(s.event)) { out.error=GetLastError(); return abort(); }
+                    s.ov={}; s.ov.hEvent=s.event;
+                    const uint64_t pos=offset+next;
+                    s.ov.Offset=DWORD(pos); s.ov.OffsetHigh=DWORD(pos>>32);
+                    s.size=DWORD(std::min(chunk,bytes-next));
+                    const BOOL ok=ReadFile(file,dst+next,s.size,nullptr,&s.ov);
+                    if (!ok) {
+                        const DWORD err=GetLastError();
+                        if (err!=ERROR_IO_PENDING) { out.error=err; return abort(); }
+                    }
+                    s.active=true; ++pending; ++out.requests; next+=s.size;
+                    if (ok) {
+                        if (!finish(s)) return abort();
+                    } else {
+                        out.peak_pending=std::max(out.peak_pending,pending);
+                    }
+                }
+            }
+            if (!pending) continue;
+            std::array<HANDLE,max_depth> events{};
+            std::array<size_t,max_depth> index{};
+            DWORD count=0;
+            for (size_t i=0;i<depth;++i) if (slots[i].active) {
+                events[count]=slots[i].event; index[count]=i; ++count;
+            }
+            const DWORD waited=WaitForMultipleObjects(count,events.data(),FALSE,INFINITE);
+            if (waited<WAIT_OBJECT_0 || waited-WAIT_OBJECT_0>=count) {
+                out.error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
+                return abort();
+            }
+            if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();
+        }
+        if (out.completed!=bytes) { out.error=ERROR_HANDLE_EOF; return false; }
+        return true;
+    }
+};
+}
