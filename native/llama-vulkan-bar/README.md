@@ -44,3 +44,22 @@ References:
 https://learn.microsoft.com/windows/win32/fileio/file-buffering
 https://docs.vulkan.org/spec/latest/chapters/memory.html
 https://docs.vulkan.org/guide/latest/synchronization_examples.html
+
+## Full-model hardware acceptance
+
+    python .\tests\directstorage-hardware-check.py --vulkan-bar --device Vulkan0 --engine "<Vulkan llama-server.exe>" --model "<local NVMe GGUF>"
+
+The test starts only its own server, checks the GPU-readback byte counters
+and greedy token IDs against normal Vulkan mapped loading. It fails if
+fewer than 1 MiB was accepted, any submitted read failed, verification
+did not cover all accepted bytes, or the token comparison failed. The
+threshold can be increased with --minimum-vulkan-mib. No hardware success
+is claimed until the test is run; native_p2p_qualified is always false.
+
+The managed model residency policy recognizes the patched engine marker
+and explicitly opts into BAR reads on confirmed NVMe when requested,
+with mapped restart/quarantine support. The managed path disables full
+readback. Exact native slots only: the Roots host rejects paired CUDA KV
+and CUDA-assigned GPU IDs for a Vulkan engine instead of silently using
+the wrong device. Use the standalone explicit-device command until
+Astro can identify the same physical GPU across the two backends.

@@ -59,7 +59,7 @@ internal sealed record PoeticPrepared(PoeticProvider Settings,string Profile,lon
             Add(engine,true);Add(model,true);
             // Fixed dependency names only; do not scan DLL contents or the
             // engine directory. Ordinary rebuilds change these file stamps.
-            foreach(string name in new[]{"llama.dll","llama-server-impl.dll","llama-common.dll","ggml.dll","ggml-base.dll","ggml-cpu.dll","ggml-cuda.dll"})
+            foreach(string name in new[]{"llama.dll","llama-server-impl.dll","llama-common.dll","ggml.dll","ggml-base.dll","ggml-cpu.dll","ggml-cuda.dll","ggml-vulkan.dll"})
                 Add(Path.Combine(directory,name),false);
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()))).ToLowerInvariant();
         }catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException){return null;}
@@ -174,6 +174,13 @@ internal sealed class PoeticBackend : IAsyncDisposable
             var loadPlan=await residency.PrepareAsync(p.Settings.EnginePath,string.Join(" ",start.ArgumentList),
                 p.Settings.ModelPath,null,start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
                 new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu&&!forceMapped,RequireQualifiedNativeStorage=true},false,ct);
+            // Never silently translate a CUDA admission ordinal or paired CUDA
+            // sparse-page kernel to a Vulkan device. Exact-slot auto routing only
+            // until Astro has a verified cross-backend physical adapter identity.
+            if(loadPlan.Environment.ContainsKey("WDS_LLAMA_VULKAN_BAR")){
+                if(p.PairedGpu)throw new InvalidOperationException("Vulkan engine supports exact native slots only; paired GPU KV requires CUDA.");
+                if(p.Gpu&&gpuId!=null)throw new InvalidOperationException("Vulkan engine cannot use a CUDA-assigned GPU ID. Use an explicitly selected standalone Vulkan device until Astro Vulkan routing is implemented.");
+            }
             if(forceMapped)loadPlan=loadPlan.BufferedFallback();
             int originalArguments=start.ArgumentList.Count;
             async Task<PoeticBackend> StartOwnedAsync(ModelLoadPlan plan)
@@ -187,7 +194,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
                     (start.Environment.TryGetValue("WDS_LLAMA_DIRECTSTORAGE_FINAL",out var finalMode)?finalMode:"unset")+"; load flags="+plan.Arguments);
                 owned=ManagedModelProcess.Start(start,line=>{
                     quest.Observe(line);
-                    if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal))
+                    if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal)||line.Contains("WDS Vulkan BAR:",StringComparison.Ordinal))
                         RootsDailyLog.Write("Lotus",line);
                     diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
                 },name:"Poetic Lotus");

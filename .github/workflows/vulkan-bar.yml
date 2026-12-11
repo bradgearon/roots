@@ -1,0 +1,35 @@
+name: Vulkan BAR native patch checks
+on:
+  pull_request:
+    paths: ['native/llama-vulkan-bar/**', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  patch-and-loader-compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply pinned native patches twice
+        shell: pwsh
+        run: |
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
+          ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
+          git -C build/llama-vulkan-b11960 diff --check
+          if ($LASTEXITCODE -ne 0) { throw "Patch check failed" }
+          $loader=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.cpp -Raw
+          $backend=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/ggml-vulkan.cpp -Raw
+          $arg=Get-Content build/llama-vulkan-b11960/common/arg.cpp -Raw
+          if ([regex]::Matches($loader,'vulkan_bar.load\(').Count -ne 1) { throw "Vulkan load hook missing or duplicated" }
+          if ([regex]::Matches($backend,'wds_vk_bar_read_v1').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
+          if (!$arg.Contains('wds-vulkan-bar-v1') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          python -m py_compile tests/directstorage-hardware-check.py
+          if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
+      - name: Compile file reader against Windows SDK and pinned llama headers
+        shell: pwsh
+        run: |
+          $upstream=(Resolve-Path build/llama-vulkan-b11960).Path
+          cmake -S native/llama-vulkan-bar/compile-check -B build/vulkan-bar-check -A x64 "-DLLAMA_SOURCE=$upstream"
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader configure failed" }
+          cmake --build build/vulkan-bar-check --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader compilation failed" }

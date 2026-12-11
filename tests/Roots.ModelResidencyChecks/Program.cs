@@ -51,3 +51,7 @@ ModelResidencyManager.Quarantine(directPlan);
 Check(ModelResidencyManager.IsQuarantined("test"),"native load rejection survives manager lifetime");
 
 Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v1") is {NativeDirectStorage:false,LegacyNativeDirectStorage:true},"old experimental binary not admitted");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v1") is {NativeVulkanBar:true,NativeDirectStorage:false},"native Vulkan build marker is separate from CUDA");
+Check(!ModelEngineCapabilities.Parse("--load-mode MODE").NativeVulkanBar,"stock Vulkan binary does not advertise BAR adapter");
+Check(info.Environment["WDS_LLAMA_VULKAN_BAR"]=="0","mapped retry disables Vulkan BAR");

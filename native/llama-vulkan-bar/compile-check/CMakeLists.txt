@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(wds_vulkan_bar_compile_check LANGUAGES CXX)
+if(NOT WIN32)
+    message(FATAL_ERROR "Windows SDK required")
+endif()
+add_library(wds_vulkan_bar OBJECT "${LLAMA_SOURCE}/src/wds-vulkan-bar-loader.cpp")
+target_compile_features(wds_vulkan_bar PRIVATE cxx_std_17)
+target_include_directories(wds_vulkan_bar PRIVATE "${LLAMA_SOURCE}/src" "${LLAMA_SOURCE}/include" "${LLAMA_SOURCE}/ggml/include")
