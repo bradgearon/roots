@@ -99,7 +99,7 @@ struct wds_vulkan_bar_loader::impl {
     wds_nvme::queue queue;
     const wds_nvme::settings config=wds_nvme::from_environment();
     uint64_t requests=0;
-    size_t peak_pending=0, peak_ranges=0, peak_batch=0, batch_count=0;
+    size_t peak_pending=0, peak_ranges=0, peak_batch=0, batch_count=0, peak_unbuffered_ranges=0, peak_buffered_ranges=0;
     const size_t batch_limit=wds_nvme::env_uint("WDS_NVME_BATCH_TENSORS",64,1,wds_nvme::max_ranges);
     const size_t batch_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",256,1,1024)*MiB;
     std::vector<tensor_read> pending;
@@ -110,8 +110,8 @@ struct wds_vulkan_bar_loader::impl {
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
     std::chrono::steady_clock::duration elapsed{};
     ~impl() {
-        LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu\n",
-            config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges);
+        LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
+            config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges);
         LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
             (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)buffered,(unsigned long long)edges,
             (unsigned long long)verified,(unsigned long long)candidates,(unsigned long long)fallback,(unsigned long long)shared,
@@ -169,6 +169,8 @@ struct wds_vulkan_bar_loader::impl {
         error=stats.error; requests+=stats.requests;
         peak_pending=std::max(peak_pending,stats.peak_pending);
         peak_ranges=std::max(peak_ranges,stats.peak_ranges);
+        auto & peak=align==1?peak_buffered_ranges:peak_unbuffered_ranges;
+        peak=std::max(peak,stats.peak_ranges);
         return ok;
     }
     size_t flush() {

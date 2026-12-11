@@ -21,7 +21,7 @@ def request(port, route, payload=None, timeout=10):
     with opener.open(req, timeout=timeout) as response:
         return json.load(response)
 
-def run(exe, model, log, mode, port, timeout, device=None):
+def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     enabled = mode in ("staged", "final")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", port))
@@ -33,6 +33,8 @@ def run(exe, model, log, mode, port, timeout, device=None):
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
     env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode == "vulkan-bar" else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
+    if batch_tensors is not None:
+        env["WDS_NVME_BATCH_TENSORS"] = str(batch_tensors)
     if device is not None:
         for key in ("ROOTS_KV_PAGE_MODE", "ROOTS_KV_PAGE_DIR", "ROOTS_QUEST_PAGES"):
             env.pop(key, None)
@@ -104,6 +106,19 @@ def run(exe, model, log, mode, port, timeout, device=None):
     if portable["completed_bytes"] + portable["fallback_bytes"] != portable["candidate_bytes"]:
         raise RuntimeError(f"Inconsistent Vulkan storage coverage; see {log}")
     portable["record_count"] = len(rows)
+    queue_records = []
+    for line in re.findall(r"WDS Vulkan NVMe queue: ([^\r\n]+)", text):
+        queue_records.append({k: int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)})
+    portable["queue"] = {
+        "batches": sum(x.get("batches",0) for x in queue_records),
+        "requests": sum(x.get("requests",0) for x in queue_records),
+        **{key:max((x.get(key,0) for x in queue_records),default=0)
+           for key in ("peak_pending","peak_batch_tensors","peak_pending_tensors",
+                       "peak_unbuffered_tensors","peak_buffered_tensors")},
+        "records": queue_records,
+    }
+    if portable["read_ms"] > 0:
+        portable["observed_read_mib_s"] = (portable["unbuffered_bytes"] + portable["buffered_bytes"]) / 2**20 * 1000 / portable["read_ms"]
     return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk, "portable_vulkan_storage": portable,
             "final_bytes": final_bytes, "staged_bytes": staged_bytes, "verified_bytes": verified_bytes,
             "directstorage_tensors": sum(int(x[0]) for x in matches),
@@ -123,7 +138,11 @@ def main():
     parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
     parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify final-mapped-destination reads even if unbuffered bytes are below threshold; never claim peer DMA.")
+    parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
+    parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()
+    if (opt.require_parallel_tensors or opt.compare_single_tensor) and not opt.vulkan_bar:
+        parser.error("tensor queue options require --vulkan-bar")
     if opt.gds_probe and opt.vulkan_bar:
         parser.error("select one experiment")
     engine, model = opt.engine.resolve(strict=True), opt.model.resolve(strict=True)
@@ -154,7 +173,27 @@ def main():
         else:
             coverage_ok = qualified
             unbuffered_ok = qualified
+        queue_stats = portable["queue"]
+        parallel = coverage_ok and queue_stats["peak_pending_tensors"] >= 2
+        if opt.require_parallel_tensors:
+            qualified = qualified and parallel
+        serial = None
+        comparison = None
+        if opt.compare_single_tensor:
+            serial = run(engine, model, folder / "vulkan-single-tensor.log", "vulkan-bar", opt.port, opt.timeout, opt.device, batch_tensors=1)
+            serial_storage = serial["portable_vulkan_storage"]
+            serial_ok = (serial_storage["completed_bytes"] > 0
+                         and serial_storage["verified_bytes"] == serial_storage["completed_bytes"]
+                         and serial_storage["queue"]["peak_batch_tensors"] == 1
+                         and [x["tokens"] for x in serial["outputs"]] == [x["tokens"] for x in mapped["outputs"]])
+            comparison = {"single_tensor_verified":serial_ok}
+            if serial_ok and coverage_ok and portable["read_ms"] > 0:
+                comparison["read_time_ratio_serial_over_batched"] = serial_storage["read_ms"] / portable["read_ms"]
+                comparison["ready_time_ratio_serial_over_batched"] = serial["ready_seconds"] / experimental["ready_seconds"]
+            qualified = qualified and serial_ok
         report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
+                  "parallel_tensor_reads_observed": parallel,
+                  "single_tensor_comparison": comparison, "single_tensor_run": serial,
                   "vulkan_unbuffered_qualified": unbuffered_ok, "native_p2p_qualified": False,
                   "greedy_token_parity": parity, "experimental": experimental, "mapped": mapped,
                   "note": "Buffered and unbuffered reads are accounted separately; shared-memory GPU bytes are not discrete VRAM. Verified bytes and inference are not proof of physical SSD peer DMA."}

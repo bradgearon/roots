@@ -51,6 +51,37 @@ int main() {
        std::memcmp(dst.data(),src.data()+17,n-17)!=0) return 8;
     if(q.run(in.h,1,dst.data(),4096,4096,{8,4096},stats) ||
        stats.error!=ERROR_INVALID_PARAMETER) return 9;
-    std::puts("Overlapped queue byte equality, bounds, EOF drain and reuse passed.");
+    // Mimic independent small tensor destinations, with source ranges
+    // out of order and untouched guard gaps in the destination.
+    std::fill(dst.begin(),dst.end(),0xcd);
+    const wds_nvme::range many[]={{2*1024*1024,dst.data()+16,16384},
+        {4096,dst.data()+32768,16384},{32768,dst.data()+65536,8192},
+        {3*1024*1024,dst.data()+131072,65536}};
+    if(!q.run_many(in.h,many,4,1,{8,16384},stats) ||
+       stats.completed!=106496 || stats.requests!=7 ||
+       stats.peak_ranges>4 || stats.peak_pending>stats.effective_depth) return 10;
+    for(const auto & r:many)
+        if(std::memcmp(r.destination,src.data()+r.offset,r.bytes)) return 11;
+    for(size_t i=0;i<dst.size();++i) {
+        bool covered=false;
+        for(const auto & r:many) {
+            const auto begin=static_cast<unsigned char *>(r.destination)-dst.data();
+            if(i>=size_t(begin) && i<size_t(begin)+r.bytes) covered=true;
+        }
+        if(!covered && dst[i]!=0xcd) return 12;
+    }
+    const wds_nvme::range overlap[]={{0,dst.data(),4096},{4096,dst.data()+2048,4096}};
+    if(q.run_many(in.h,overlap,2,1,{8,4096},stats) || stats.error!=ERROR_INVALID_PARAMETER ||
+       stats.requests!=0) return 13;
+    const wds_nvme::range eof[]={{0,dst.data(),65536},{n-137,dst.data()+131072,65536},
+        {4096,dst.data()+262144,65536}};
+    if(q.run_many(in.h,eof,3,1,{8,16384},stats)) return 14;
+    std::fill(dst.begin(),dst.end(),0xcd);
+    if(!q.run_many(in.h,many,4,1,{8,16384},stats)) return 15;
+    for(const auto & r:many)
+        if(std::memcmp(r.destination,src.data()+r.offset,r.bytes)) return 16;
+    std::printf("multi_range_verified=%llu requests=%llu peak_regions=%zu peak_pending=%zu\n",
+        (unsigned long long)stats.completed,(unsigned long long)stats.requests,stats.peak_ranges,stats.peak_pending);
+    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain and reuse passed.");
     return 0;
 }

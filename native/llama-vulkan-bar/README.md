@@ -112,3 +112,42 @@ all requests before any whole-tensor fallback. Queue stats report
 requests and peak pending operations. Parallelism is within a tensor,
 not across tensor allocation/verification boundaries. The verification
 gate remains mandatory; this does not enable production reads.
+
+
+## Cross-tensor batching (supersedes per-tensor queue limitation)
+
+The shared queue can now read up to 64 distinct tensor ranges from one
+GGUF shard per batch, sorted by source offset. No application data
+staging allocation. The caller retains all mapped model allocations
+through the synchronous batch completion. Destinations must be distinct;
+overlap, file change, batch capacity and noneligible upstream work force
+a drain. Unbuffered and buffered phases are separate. The 64 MiB in-flight
+cap remains; this is different from the logical batch size, which can
+contain more bytes. All I/O is drained before verification/fallback.
+Every completed experimental tensor must match the reference; an invalid
+tensor aborts the experimental load. Production remains disabled.
+
+Configuration:
+- WDS_NVME_QUEUE_DEPTH: 1..32 (default 8)
+- WDS_NVME_CHUNK_KIB: 4..16384 (default 1024)
+- WDS_NVME_BATCH_TENSORS: 1..64 (default 64, 1 reproduces per-tensor scheduling)
+- WDS_NVME_BATCH_MIB: 1..1024 (default 256; a larger individual tensor runs alone)
+
+Logs distinguish peak batch size, peak outstanding requests, and actual
+simultaneously outstanding distinct tensors, including separate
+unbuffered and buffered peaks. A batched tensor list alone does not
+prove concurrency. End-to-end readiness includes full verification,
+model startup and cache effects; read_ms measures only queue operations.
+
+```powershell
+$env:WDS_NVME_QUEUE_DEPTH='32'
+$env:WDS_NVME_CHUNK_KIB='1024'
+$env:WDS_NVME_BATCH_TENSORS='64'
+python .\tests\directstorage-hardware-check.py --vulkan-bar --require-parallel-tensors --compare-single-tensor --device Vulkan0 --engine "<patched Vulkan llama-server.exe>" --model "<local NVMe GGUF>"
+```
+
+For the 16 KiB / 0.176 ms observation, the single-read throughput is
+about 88.8 MiB/s. To isolate request size while holding total transfer
+constant, use e.g. 1 MiB total, --qd 32 --chunk-kib 16 (64 requests),
+rather than 16 KiB total and one effective request. These are latency
+and queue-depth tests, not evidence of physical peer DMA.
