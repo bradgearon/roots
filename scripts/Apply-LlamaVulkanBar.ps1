@@ -1,0 +1,121 @@
+param([Parameter(Mandatory=$true)][string]$SourceDir)
+$ErrorActionPreference='Stop'
+$source=(Resolve-Path $SourceDir).Path
+$head=git -C $source rev-parse HEAD
+if($LASTEXITCODE -ne 0 -or $head -ne '8642541b255bfb5dc39cd351a178be09013a55d6'){throw 'Vulkan BAR requires pinned b11960.'}
+$native=Join-Path (Split-Path $PSScriptRoot -Parent) 'native/llama-vulkan-bar'
+$utf8=[Text.UTF8Encoding]::new($false)
+function Replace-One([string]$s,[string]$a,[string]$b){
+    $s=$s.Replace([string][char]13,'');$a=$a.Replace([string][char]13,'');$b=$b.Replace([string][char]13,'')
+    if([regex]::Matches($s,[regex]::Escape($a)).Count -ne 1){throw "Vulkan BAR anchor mismatch: $a"}
+    return $s.Replace($a,$b)
+}
+function Edit-Source([string]$relative,[string]$marker,[scriptblock]$edit){
+    $path=Join-Path $source $relative
+    $s=[IO.File]::ReadAllText($path).Replace([string][char]13,'')
+    if(!$s.Contains($marker)){
+        $out=& $edit $s
+        if(!$out.Contains($marker)){throw "Missing Vulkan BAR marker: $relative"}
+        [IO.File]::WriteAllText($path,$out,$utf8)
+    }
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'bool wds_owned_allocation = false;' {
+    param($s)
+    Replace-One $s 'struct ggml_backend_vk_buffer_context {' @'
+struct ggml_backend_vk_buffer_context {
+    bool wds_owned_allocation = false;
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'wds_vk_bar_read_v1' {
+    param($s)
+    $s=Replace-One $s '    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);' @'
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
+    bufctx->wds_owned_allocation = true;
+'@
+    $s=Replace-One $s 'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {' (([IO.File]::ReadAllText((Join-Path $native 'wds-vulkan-bar-backend.inc'))).TrimEnd()+[char]10+[char]10+'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {')
+    Replace-One $s '    /* .get_proc_address = */ NULL,' @'
+#ifdef _WIN32
+    /* .get_proc_address = */ wds_vk_reg_proc,
+#else
+    /* .get_proc_address = */ NULL,
+#endif
+'@
+}
+Edit-Source 'src/llama-model-loader.cpp' 'wds_vulkan_bar_loader vulkan_bar;' {
+    param($s)
+    $s=Replace-One $s '#include "llama-model-loader.h"' @'
+#include "llama-model-loader.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#endif
+'@
+    $s=Replace-One $s '    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_vulkan_bar_loader vulkan_bar;
+#endif
+    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+'@
+    Replace-One $s '        if (from_mapping) {' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if (from_mapping && !lmlocks && !check_tensors && !lazy.has(cur) && weight->tensor &&
+                ggml_nbytes(weight->tensor) == n_size && weight->tensor->type == cur->type &&
+                cur->buffer && cur->data && !ggml_backend_buffer_is_host(cur->buffer)) {
+            const void * reference = static_cast<const uint8_t *>(mappings.at(weight->idx)->addr()) + weight->offs;
+            if (vulkan_bar.load(*files.at(weight->idx),weight->offs,cur,n_size,reference)) {
+                size_done += n_size;
+                continue;
+            }
+        }
+#endif
+        if (from_mapping) {
+'@
+}
+Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
+    param($s)
+    $s=Replace-One $s '#include "llama-model-loader.h"' @'
+#include "llama-model-loader.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#endif
+'@
+    Replace-One $s '    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    ml.init_mappings(!wds_vulkan_bar_enabled() || use_mlock, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#else
+    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#endif
+'@
+}
+Edit-Source 'src/CMakeLists.txt' 'wds-vulkan-bar-loader.cpp' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_sources(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-bar-loader.cpp")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-bar-loader.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    target_compile_definitions(llama PRIVATE WDS_LLAMA_VULKAN_BAR=1)
+endif()
+'@
+}
+Edit-Source 'common/CMakeLists.txt' 'WDS_ROOTS_VULKAN_BAR_CAPABILITY' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_compile_definitions(llama-common PRIVATE WDS_ROOTS_VULKAN_BAR_CAPABILITY=1)
+endif()
+'@
+}
+Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-v1' {
+    param($s)
+    Replace-One $s '        "- dio: use DirectIO if available\n"' @'
+        "- dio: use DirectIO if available\n"
+#ifdef WDS_ROOTS_VULKAN_BAR_CAPABILITY
+        "wds-vulkan-bar-v1: experimental NVIDIA Vulkan mapped weights with WDS_LLAMA_VULKAN_BAR=1\n"
+#endif
+'@
+}
+foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp')){
+    Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
+}
+Write-Host 'Applied pinned Windows NVIDIA Vulkan BAR weight-read adapter.'

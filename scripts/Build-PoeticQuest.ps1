@@ -26,6 +26,7 @@ if(!(Test-Path $Source)){
 & (Join-Path $PSScriptRoot 'Apply-PoeticAppend.ps1') -Source $Source
 # Apply after the Roots K/V and append patches; their ABI is unchanged.
 & (Join-Path $PSScriptRoot 'Apply-LlamaDirectStorage.ps1') -SourceDir $Source
+& (Join-Path $PSScriptRoot 'Apply-LlamaVulkanBar.ps1') -SourceDir $Source
 if($PatchOnly){return}
 $cuda=if($Backend -eq 'Cuda'){'ON'}else{'OFF'}
 $vulkan=if($Backend -eq 'Vulkan'){'ON'}else{'OFF'}
@@ -71,6 +72,10 @@ if($dsEnabled){
     if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-directstorage-cuda-v2')){throw 'Built engine did not advertise DirectStorage.'}
 }
 if($Backend -eq 'Vulkan'){
+    if($env:OS -eq 'Windows_NT'){
+        $help=(& $exe.FullName --help 2>&1 | Out-String)
+        if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-vulkan-bar-v1')){throw 'Built engine did not advertise Vulkan BAR.'}
+    }
     & $exe.FullName --list-devices
     if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}
 }
