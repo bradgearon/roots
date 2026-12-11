@@ -509,8 +509,17 @@ internal sealed partial class DesktopMeshService
             // Switch to FunctionGemma on the same exclusive slot. No
             // weights, KV bytes or file-system tools are sent to it.
             if(!runner.PlanSelected){
-                string[] selected=await WithDevelopmentEngineAsync(lease,selector,(engine,ct)=>
-                    engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct),diagnostics,"FunctionGemma selection");
+                string[] selected;
+                try{
+                    selected=await WithDevelopmentEngineAsync(lease,selector,(engine,ct)=>
+                        engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct),diagnostics,"FunctionGemma selection");
+                }catch(Exception e) when(!lease.Token.IsCancellationRequested&&e is (DevelopmentGenerationException or InvalidDataException or JsonException)){
+                    // A failed classifier is not a reason to discard grounded understanding.
+                    // No partial calls are used. The explicit owner grant still governs staged writes.
+                    selected=DevelopmentOperations.SelectorFallback(request.Implement);
+                    diagnostics.Error("FunctionGemma selection",e);
+                    runner.Record("selector","Fallback","FunctionGemma did not complete a valid plan; using host minimum authorized plan: "+string.Join(", ",selected));
+                }
                 runner.SetPlan(selected);
             }
 

@@ -39,6 +39,15 @@ internal static class DevelopmentGenerationChecks
             "partial tool calls cannot be accepted");
         _=Rejected(()=>DevelopmentGenerationPolicy.RequireChatStop(Parse("{}"),Parse("""{"finish_reason":"stop"}"""),
             800,4096,"Spark"));
+        int[] yes=[11,12,13],no=[11,14,13];
+        Check(DevelopmentOperations.SelectorGrammar(yes,no)=="root ::= <[11]> <[12]> <[13]> | <[11]> <[14]> <[13]>","finite token grammar");
+        Check(DevelopmentOperations.SelectorDecision(yes,yes,no,"word"),"complete call");
+        Check(!DevelopmentOperations.SelectorDecision([11,14,13,99],yes,no,"eos"),"skip with native EOG");
+        _=Rejected(()=>DevelopmentOperations.SelectorDecision([11,12],yes,no,"length"));
+        try{_=DevelopmentOperations.SelectorDecision([11,12],yes,no,"eos");throw new Exception("Incomplete call accepted");}
+        catch(InvalidDataException){}
+        Check(DevelopmentOperations.SelectorFallback(true).SequenceEqual(new[]{DevelopmentOperations.Implement}),"authorized fallback");
+        Check(DevelopmentOperations.SelectorFallback(false).SequenceEqual(new[]{DevelopmentOperations.Architecture}),"read-only fallback");
         Console.WriteLine("Development generation checks passed.");
     }
 }

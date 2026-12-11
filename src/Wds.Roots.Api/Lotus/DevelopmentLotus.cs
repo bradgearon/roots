@@ -58,6 +58,44 @@ public static class DevelopmentOperations
         .Select(n=>(object)new{type="function",function=new{name=n,description=Description(n),
             parameters=new{type="object",properties=new Dictionary<string,object>(),required=Array.Empty<string>()}}}).ToArray();
 
+    // FunctionGemma chooses one operation at a time. The grammar is a finite
+    // language of two complete tool calls, not a guessed output-token cap.
+    public const string SkipOperation="skip_operation";
+    public static object[] SelectorTools(string operation,bool allowImplementation)
+    {
+        if(!Catalog.Contains(operation)||operation==Implement&&!allowImplementation)
+            throw new ArgumentException("Operation is not authorized.");
+        object Tool(string name,string description)=>new{type="function",function=new{name,description,
+            parameters=new{type="object",properties=new Dictionary<string,object>(),required=Array.Empty<string>()}}};
+        return [Tool(operation,Description(operation)),Tool(SkipOperation,"Skip this operation when it is not needed for the assignment.")];
+    }
+    public static string SelectorCall(string name)
+    {
+        if(name!=SkipOperation&&!Catalog.Contains(name))throw new ArgumentException("Unknown selector function.");
+        return "<start_function_call>call:"+name+"{}<end_function_call>";
+    }
+    public static string SelectorGrammar(int[] include,int[] skip)
+    {
+        if(include.Length<2||skip.Length<2||include.Length>256||skip.Length>256||
+            include.Any(x=>x<0)||skip.Any(x=>x<0)||include.SequenceEqual(skip))
+            throw new InvalidDataException("Invalid selector token vocabulary.");
+        static string Rule(int[] tokens)=>string.Join(" ",tokens.Select(t=>"<["+t.ToString(System.Globalization.CultureInfo.InvariantCulture)+"]>"));
+        return "root ::= "+Rule(include)+" | "+Rule(skip);
+    }
+    public static bool SelectorDecision(int[] tokens,int[] include,int[] skip,string? stop)
+    {
+        // The pinned native /completion response includes the sampled EOG token.
+        // Accept a complete call, optionally followed by that one EOG token;
+        // the server must have verified the natural stop. Never accept a prefix.
+        if(stop is not ("eos" or "word"))throw new DevelopmentGenerationException("FunctionGemma did not complete its constrained call.");
+        bool Matches(int[] expected)=>tokens.SequenceEqual(expected)||
+            stop=="eos"&&tokens.Length==expected.Length+1&&tokens.AsSpan(0,expected.Length).SequenceEqual(expected);
+        bool yes=Matches(include),no=Matches(skip);
+        if(yes==no)throw new InvalidDataException("FunctionGemma did not return one complete permitted call.");
+        return yes;
+    }
+    public static string[] SelectorFallback(bool allowImplementation)=>allowImplementation?[Implement]:[Architecture];
+
     // Native chat parser is preferred; this fallback accepts only a complete
     // sequence of parameterless FunctionGemma calls, not prose or arbitrary JSON.
     public static string[] ParseNativeCalls(string value)
