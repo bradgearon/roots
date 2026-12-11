@@ -94,3 +94,8 @@ A Garden assembles authorized discoveries from the [Network Brain](network-brain
 ## Economic opportunities and root navigation
 
 Garden may present a creator-support link, an open bounty, collaboration or community fund from eligible root:// resources. Browsing and listening can explain terms without authorizing money. Tips and gifts are voluntary; public payments, ratings, romantic availability and relationships remain separate. See [root protocol](root-protocol.md) and [economy](economy-bounties.md).
+
+
+## Living stream integration
+
+Garden discovery and optional adult dating appear as independently gated, expiring item types in the [living social stream](living-social-stream.md). Sensitive presence and match records remain in a separate authorized store; no public immutable object, DHT advertisement or interest activation can expose them. The existing coarse-region and consent rules remain authoritative.
