@@ -5,7 +5,8 @@
 // Explicit same-thread, same-process allocation reuse session. The caller
 // MUST stop all users of the model, synchronize and destroy every context
 // before freeing its model, and end the pool before unloading the backend.
-// No live tensors, model content, KV state or file handles are cached.
+// No live tensors, reusable model identity, KV state or file handles are cached.
+// Idle allocation contents are stale; reuse only within one trusted process.
 // This API is present in the patched Windows Vulkan engine only.
 struct llama_wds_vulkan_pool_stats {
     uint64_t hits, misses, reused_bytes, fresh_bytes;

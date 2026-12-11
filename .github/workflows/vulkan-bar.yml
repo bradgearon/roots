@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
               $header.Contains('wds_storage_extents;') -or $loader.Contains('wds_storage_extents.find(cur)') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
               (!$arg.Contains('wds-vulkan-sector-v4') -or !$arg.Contains('wds-vulkan-stream-v5'))) { throw "Sector layout/stream hooks missing or duplicated" }
           if ([regex]::Matches($model,'uint64_t wds_pool_session_id = 0;').Count -ne 1 -or !$inc.Contains('wds_vk_bar_pool_reusable_v6')) { throw "Vulkan allocation pool hook missing or duplicated" }
-          python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
+          python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
       - name: Compile file reader against Windows SDK and pinned llama headers
         shell: pwsh

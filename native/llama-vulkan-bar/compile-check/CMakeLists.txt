@@ -16,3 +16,10 @@ add_test(NAME wds_overlapped_queue_check COMMAND wds_overlapped_queue_check)
 add_executable(wds_sector_layout_check "../sector-layout-check.cpp")
 target_compile_features(wds_sector_layout_check PRIVATE cxx_std_17)
 add_test(NAME wds_sector_layout_check COMMAND wds_sector_layout_check)
+
+
+# Compile the in-process acceptance program against the exact pinned
+# public headers. Hardware execution/linkage requires the full engine.
+add_library(wds_vulkan_residency_compile OBJECT "${LLAMA_SOURCE}/src/wds-vulkan-residency-check.cpp")
+target_compile_features(wds_vulkan_residency_compile PRIVATE cxx_std_17)
+target_include_directories(wds_vulkan_residency_compile PRIVATE "${LLAMA_SOURCE}/src" "${LLAMA_SOURCE}/include" "${LLAMA_SOURCE}/ggml/include")

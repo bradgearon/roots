@@ -356,3 +356,77 @@ do not assume it improves the already-measured 1 MiB setting.
 No GPU-inference overlap, runtime weight eviction, driver-level
 transfer profiling, or physical cold-cache speedup is established by
 this change. Those require separate integration and hardware testing.
+
+
+## Request-size tuning and native allocation reuse
+
+The v5 physical report achieved 719/719 tensors and 100% unbuffered
+coverage, 6 spans, one model batch, 3880 requests and 22360 bytes of
+allocation padding. Useful weight throughput was 2.990 GB/s in fast
+mode (1359.140 ms), versus 2.572 GB/s for the same-binary v4-style
+private-sector comparison. Both verified and fast output matched the
+mapped baseline. The allocation phase varied from 6.670 ms to
+182.029 ms; it is not yet a reproducible 182 ms cost.
+
+Use the repeatable hardware sweep instead of picking a request size by
+one observed run:
+
+    python .\tests\vulkan-stream-tune.py --engine <exe> --model <gguf> --device Vulkan0 --repeats 3
+
+Default configurations are 1 MiB/QD32, 2 MiB/QD32, 4 MiB/QD16 and
+8 MiB/QD8, each within 64 MiB outstanding IO. Each is first fully
+readback-verified against the same mapped baseline. Then fast runs
+are shuffled by round and measured with median/min/max timings.
+The report selects best observed storage and ready medians separately.
+No runtime default changes until measured. Use --config 2048:16 etc.
+The OS/device cache state and competing GPU use are uncontrolled.
+
+The patched native engine now exposes an explicit allocation-reuse
+session via wds-vulkan-pool-api.h. This is NOT a global or automatically
+enabled pool. An embedding host must call llama_wds_vulkan_pool_begin
+with an explicit idle-byte budget on its exclusive model-lifecycle
+thread, after enabling WDS_LLAMA_VULKAN_BAR. Synchronize and destroy
+every context/sampler/graph using a model before freeing that model.
+Keep that same thread and session for successive loads; end the
+session before backend shutdown. Idle buffers can be trimmed explicitly.
+The budget bounds retained idle GGML capacity, not active weights,
+KV/workspace or physical VkDeviceMemory allocation size.
+
+Only successfully loaded sector-weight buffers from that session can
+be returned. The backend checks ordinary owned, mapped, coherent
+discrete Vulkan memory and unique backing-buffer ownership. Best-fit
+reuse requires identical backend buffer type/device and alignment,
+with at most 4 MiB (and at most 1/64) capacity excess. All new logical
+weight bytes are reloaded. No old model identity or KV is restored;
+idle allocation memory can contain residual old weight bytes and must
+remain in the same trusted process. Unmatched idle buffers are released
+before the new model's context allocation; allocation failure can
+release idle capacity and retry. Failed/aborted loads do not recycle.
+
+Build the acceptance executable with the normal shader cache:
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+
+Then:
+
+    python .\tests\vulkan-residency-check.py --engine <bin/Release/roots-vulkan-residency-check.exe> --model <gguf> --device Vulkan0 --pool-mib 4096
+
+Optional --other-model supplies a second compatible decoder model.
+The test runs A -> B -> A -> A twice in separate processes: control
+without the pool and experimental with the pool. Inside each process
+the backend remains live and model contexts are synchronized and freed
+before models. The wrapper requires all admitted bytes to be read
+unbuffered and GPU-verified on every pass, per-pass token parity, real
+allocation hits, and the idle budget. It reports actual allocation
+and load times, including full verification; no speedup is assumed.
+Native compile checks are not physical qualification.
+
+The normal llama-server executable does not activate this explicit
+session; restarting a process cannot retain its Vulkan allocations.
+Production Roots/Astro integration needs a persistent in-process
+model owner with exclusive lifecycle and budget control, not an
+environment flag on separately restarted servers. Runtime chunk
+eviction/reload during inference, predictive prefetch, overlapping
+context initialization with I/O, cold-cache and physical DMA profiling
+remain separate work. This avoids invalidating the proven loader or
+using buffers while an inference graph is still executing.

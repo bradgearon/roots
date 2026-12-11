@@ -1,0 +1,147 @@
+"""Compare verified Vulkan NVMe request sizes on one real GPU/model.
+
+Every candidate must first pass full GPU byte readback, 100% unbuffered
+coverage and mapped-baseline greedy token parity. Fast timings are then
+collected in shuffled rounds with the same engine and sector layout.
+This does not evict Windows caches or claim physical peer DMA.
+"""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import random
+import re
+import statistics
+import subprocess
+import tempfile
+
+spec=importlib.util.spec_from_file_location("hardware",Path(__file__).with_name("directstorage-hardware-check.py"))
+hw=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hw)
+
+DEFAULT_CONFIGS=[(1024,32),(2048,32),(4096,16),(8192,8)]
+
+def parse_config(value):
+    try:
+        k,d=map(int,value.split(":"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("config must be chunk-KiB:queue-depth")
+    if not 4<=k<=16384 or not 1<=d<=32 or k*d>65536:
+        raise argparse.ArgumentTypeError("config exceeds 4..16384 KiB, QD1..32, or 64 MiB in-flight budget")
+    return k,d
+
+def qualify(result, mapped, config, verified, expected_bytes=None):
+    s=result["portable_vulkan_storage"]
+    n=s["candidate_bytes"]
+    tokens=lambda r:[x["tokens"] for x in r["outputs"]]
+    k,d=config
+    actual=[r for r in s["queue"]["records"] if r.get("requests",0)]
+    return (n>0 and (expected_bytes is None or n==expected_bytes)
+            and s["unbuffered_bytes"]==s["completed_bytes"]==n
+            and not any(s.get(x,0) for x in ("buffered_bytes","edge_bytes","fallback_bytes",
+                    "unbuffered_failures","buffered_failures","shared_memory_bytes","skipped"))
+            and s["verified_bytes"]==(n if verified else 0)
+            and s["fast_bytes"]==(0 if verified else n)
+            and s["activation_count"]>0 and s["read_ms"]>0
+            and s["stream"].get("enabled")==1
+            and s["sector_allocation"]["planned"]==s["tensors"]
+            and bool(actual) and all(r["configured_depth"]==d and r["chunk_bytes"]==k*1024
+                and r["peak_pending"]<=d for r in actual)
+            and tokens(result)==tokens(mapped))
+
+def sample(result):
+    s=result["portable_vulkan_storage"]
+    return {"ready_ms":result["ready_seconds"]*1000,"storage_ms":s["read_ms"],
+            "allocation_ms":s["setup"].get("sector_alloc_ms",0),
+            "tensor_phase_ms":s["model_phase"].get("tensor_phase_ms"),
+            "throughput_gb_s":s["candidate_bytes"]/s["read_ms"]/1e6,
+            "requests":s["queue"]["requests"],"peak_pending":s["queue"]["peak_pending"],
+            "physical_io_bytes":s["stream"].get("physical_io_bytes"),"log":result["log"]}
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--engine",type=Path,required=True)
+    p.add_argument("--model",type=Path,required=True)
+    p.add_argument("--device",default="Vulkan0")
+    p.add_argument("--port",type=int,default=18081)
+    p.add_argument("--timeout",type=int,default=180)
+    p.add_argument("--repeats",type=int,default=3)
+    p.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth; default 1024:32 2048:32 4096:16 8192:8")
+    p.add_argument("--seed",type=int,default=42)
+    opt=p.parse_args()
+    if not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.repeats<=10:
+        p.error("Vulkan device and 1..10 repeats required")
+    configs=list(dict.fromkeys(opt.config or DEFAULT_CONFIGS))
+    if len(configs)>16: p.error("maximum 16 configurations")
+    engine,model=opt.engine.resolve(strict=True),opt.model.resolve(strict=True)
+    help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
+    if help_run.returncode or "wds-vulkan-stream-v5" not in help_run.stdout:
+        p.error("requires packed streaming v5 or newer engine")
+    folder=Path(tempfile.mkdtemp(prefix="wds-vulkan-tune-"))
+    print("Report folder:",folder,flush=True)
+    base={"WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"1","WDS_NVME_PACK_SECTORS":"1",
+          "WDS_NVME_COALESCE":"1","WDS_NVME_BATCH_TENSORS":"8192","WDS_NVME_BATCH_MIB":"16384","WDS_NVME_TRACE":"0"}
+    mapped=hw.run(engine,model,folder/"mapped.log","mapped",opt.port,opt.timeout,opt.device,overrides=base)
+    if mapped["portable_vulkan_storage"]["completed_bytes"]:
+        raise RuntimeError("Mapped baseline unexpectedly used experimental storage")
+    rows={c:{"chunk_kib":c[0],"queue_depth":c[1],"max_inflight_mib":c[0]*c[1]/1024,
+             "verified":False,"samples":[],"errors":[]} for c in configs}
+    expected=None
+    def run(c,mode,name):
+        k,d=c
+        env={**base,"WDS_NVME_CHUNK_KIB":str(k),"WDS_NVME_QUEUE_DEPTH":str(d)}
+        print(f"{name}: {k} KiB, QD{d}",flush=True)
+        return hw.run(engine,model,folder/f"{name}-{k}-{d}.log",mode,opt.port,opt.timeout,opt.device,overrides=env)
+    for c in configs:
+        row=rows[c]
+        try:
+            r=run(c,"vulkan-bar","verify")
+            row["verification_log"]=r["log"]
+            row["verified"]=qualify(r,mapped,c,True,expected)
+            if row["verified"]: expected=r["portable_vulkan_storage"]["candidate_bytes"]
+            else: row["errors"].append("Full byte/unbuffered/token qualification failed")
+        except (RuntimeError,OSError,ValueError) as e:
+            row["errors"].append(str(e))
+    rng=random.Random(opt.seed)
+    for i in range(opt.repeats):
+        order=[c for c in configs if rows[c]["verified"] and not rows[c]["errors"]]
+        rng.shuffle(order)
+        for c in order:
+            row=rows[c]
+            try:
+                r=run(c,"vulkan-fast",f"fast-{i+1}")
+                if not qualify(r,mapped,c,False,expected):
+                    row["errors"].append(f"Fast run {i+1} failed coverage/token qualification: {r['log']}")
+                else:
+                    row["samples"].append(sample(r))
+            except (RuntimeError,OSError,ValueError) as e:
+                row["errors"].append(str(e))
+    valid=[]
+    for row in rows.values():
+        row["qualified"]=row["verified"] and not row["errors"] and len(row["samples"])==opt.repeats
+        if not row["qualified"]: continue
+        samples=row["samples"]
+        for metric in ("ready_ms","storage_ms","allocation_ms","throughput_gb_s","requests","peak_pending"):
+            values=[s[metric] for s in samples]
+            row["median_"+metric]=statistics.median(values)
+            row["min_"+metric]=min(values)
+            row["max_"+metric]=max(values)
+        valid.append(row)
+    best_storage=min(valid,key=lambda r:r["median_storage_ms"]) if valid else None
+    best_ready=min(valid,key=lambda r:r["median_ready_ms"]) if valid else None
+    def choice(row):
+        return {k:row[k] for k in ("chunk_kib","queue_depth","median_ready_ms","median_storage_ms",
+                                    "median_throughput_gb_s","median_allocation_ms")} if row else None
+    report={"engine":str(engine),"model":str(model),"device":opt.device,"repeats":opt.repeats,
+            "candidate_bytes":expected,"mapped_ready_ms":mapped["ready_seconds"]*1000,
+            "mapped_log":mapped["log"],"best_storage":choice(best_storage),"best_ready":choice(best_ready),
+            "configurations":list(rows.values()),"native_p2p_qualified":False,
+            "note":"Per-configuration full verification, randomized fast rounds, medians. Cache state and GPU contention uncontrolled. No automatic settings change."}
+    (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+    print(json.dumps(report,indent=2))
+    print("Report:",folder/"report.json")
+    return 0 if len(valid)==len(configs) else 1
+
+if __name__=="__main__":
+    raise SystemExit(main())
