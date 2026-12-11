@@ -45,6 +45,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not r.check_passes({"exit_code":0,"passes":r.parse(log)},True)
     log.write_text(fixture(True).replace("inflight_limit_bytes=67108864","inflight_limit_bytes=67108865",1),encoding="utf-8")
     assert not r.check_passes({"exit_code":0,"passes":r.parse(log)},True)
+    # Larger queues require an explicit matching run budget; never
+    # accept an oversized or silently downgraded configuration.
+    log.write_text(fixture(True).replace("effective_depth=4","effective_depth=8")
+                   .replace("inflight_limit_bytes=67108864","inflight_limit_bytes=134217728 inflight_budget_bytes=134217728 peak_pending_bytes=67108864"),encoding="utf-8")
+    expanded={"exit_code":0,"passes":r.parse(log),"inflight_budget_bytes":128*2**20}
+    assert r.check_passes(expanded,True)
+    assert not r.check_passes({**expanded,"inflight_budget_bytes":64*2**20},True)
+    expanded["passes"][0]["queue"]["peak_pending_bytes"]=134217729
+    assert not r.check_passes(expanded,True)
     log.write_text(fixture(True,False),encoding="utf-8")
     baseline={"exit_code":0,"passes":r.parse(log)}
     log.write_text(fixture(True,True),encoding="utf-8")

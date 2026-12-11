@@ -794,6 +794,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-server-residency-v1' {
     param($s)
     Replace-One $s 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\n' 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\nwds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\n'
 }
+Edit-Source 'common/arg.cpp' 'wds-vulkan-inflight-v1' {
+    param($s)
+    Replace-One $s 'wds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\n' 'wds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\nwds-vulkan-inflight-v1: WDS_NVME_INFLIGHT_MIB=64..256 (default 64); up to 32 requests of at most 16 MiB\n'
+}
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }

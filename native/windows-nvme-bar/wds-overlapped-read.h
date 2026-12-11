@@ -17,10 +17,12 @@ constexpr size_t MiB=1024ull*1024;
 constexpr size_t max_depth=32;
 constexpr size_t max_ranges=64; // historical small-batch limit/default
 constexpr size_t max_stream_ranges=8192; // bounded metadata; not IO depth
-constexpr size_t max_inflight=64*MiB;
+constexpr size_t max_inflight=64*MiB; // historical/default budget
+constexpr size_t max_experimental_inflight=256*MiB;
 struct settings {
     size_t depth=8;
     size_t chunk=MiB;
+    size_t budget=max_inflight;
 };
 inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
     const char * p=std::getenv(name);
@@ -40,18 +42,21 @@ inline settings from_environment(size_t default_depth=8) {
 // The standalone probe and private-sector A/B baseline retain their
 // historical defaults. Only packed model streaming gets tuned defaults.
 // Explicit user settings take precedence; if only chunk size is set,
-// derive a depth that fits the same 64 MiB in-flight safety budget.
+// derive a depth that fits the chosen in-flight safety budget. The
+// stand-alone probe keeps its historical 64 MiB configuration.
 inline settings model_settings(bool packed) {
-    if (!packed) return from_environment(32);
-    const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",8192,4,16*1024)*1024;
-    return {env_uint("WDS_NVME_QUEUE_DEPTH",std::min(max_depth,max_inflight/chunk),1,max_depth),chunk};
+    const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,256)*MiB;
+    const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",packed?8192:1024,4,16*1024)*1024;
+    const size_t depth=packed?std::min(max_depth,budget/chunk):32;
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget};
 }
-inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed) noexcept {
-    return chunk?std::min({requested,max_depth,max_inflight/chunk,needed}):0;
+inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed,size_t budget=max_inflight) noexcept {
+    return chunk && budget>=max_inflight && budget<=max_experimental_inflight
+        ?std::min({requested,max_depth,budget/chunk,needed}):0;
 }
 struct stats {
     uint64_t completed=0, requests=0;
-    size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0;
+    size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0, peak_pending_bytes=0;
     DWORD error=ERROR_SUCCESS;
 };
 // Each entry has its own file offset and actual destination. No merged
@@ -139,7 +144,8 @@ public:
         if (!count) return true;
         if (!regions || count>max_stream_ranges || !file || file==INVALID_HANDLE_VALUE ||
             !alignment || alignment>16*MiB || !cfg.depth || cfg.depth>max_depth ||
-            !cfg.chunk || cfg.chunk>16*MiB) {
+            !cfg.chunk || cfg.chunk>16*MiB || cfg.budget<max_inflight ||
+            cfg.budget>max_experimental_inflight || cfg.chunk>cfg.budget) {
             out.error=ERROR_INVALID_PARAMETER; return false;
         }
         const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
@@ -177,14 +183,14 @@ public:
         for (size_t i=1;i<intervals.size();++i) if (intervals[i].first<intervals[i-1].second) {
             out.error=ERROR_INVALID_PARAMETER; return false;
         }
-        const size_t depth=bounded_depth(cfg.depth,chunk,needed);
+        const size_t depth=bounded_depth(cfg.depth,chunk,needed,cfg.budget);
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
-        size_t next=0, within=0, pending=0, active_regions=0;
+        size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0;
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
             const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);
-            s.active=false; --pending;
+            s.active=false; --pending; pending_bytes-=s.size;
             if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=GetLastError(); return false; }
             if (got!=s.expected) { out.error=ERROR_HANDLE_EOF; return false; }
@@ -207,12 +213,13 @@ public:
                     if (r.valid_bytes && within+s.size==r.bytes)
                         s.expected-=DWORD(r.bytes-r.valid_bytes);
                     s.region=next;
+                    if (s.size>cfg.budget-pending_bytes) { out.error=ERROR_INVALID_PARAMETER;return abort(); }
                     const BOOL ok=ReadFile(file,static_cast<unsigned char *>(r.destination)+within,s.size,nullptr,&s.ov);
                     if (!ok) {
                         const DWORD err=GetLastError();
                         if (err!=ERROR_IO_PENDING) { out.error=err; return abort(); }
                     }
-                    s.active=true; ++pending; ++out.requests;
+                    s.active=true; ++pending; ++out.requests; pending_bytes+=s.size;
                     if (outstanding[s.region]++==0) ++active_regions;
                     within+=s.size;
                     if (within==r.bytes) { ++next; within=0; }
@@ -220,6 +227,7 @@ public:
                         if (!finish(s)) return abort();
                     } else {
                         out.peak_pending=std::max(out.peak_pending,pending);
+                        out.peak_pending_bytes=std::max(out.peak_pending_bytes,pending_bytes);
                         out.peak_ranges=std::max(out.peak_ranges,active_regions);
                     }
                 }

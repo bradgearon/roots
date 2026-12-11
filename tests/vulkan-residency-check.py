@@ -57,7 +57,7 @@ def parse(log):
                and not any(s.get(k,0) for k in ("buffered_bytes","edge_bytes","fallback_bytes","shared_memory_bytes","unbuffered_failures","buffered_failures","skipped")))
         verified=clean and s.get("verified_bytes")==n and fast_bytes==0
         fast=clean and s.get("verified_bytes",0)==0 and fast_bytes==n
-        queue_keys=("configured_depth","effective_depth","chunk_bytes","effective_chunk_bytes","inflight_limit_bytes","peak_pending")
+        queue_keys=("configured_depth","effective_depth","chunk_bytes","effective_chunk_bytes","inflight_limit_bytes","peak_pending","peak_pending_bytes","inflight_budget_bytes")
         queue={k:max((int(x.get(k,0)) for x in queues),default=0) for k in queue_keys}
         queue["requests"]=sum(int(x.get("requests",0)) for x in queues)
         fields=("hits","misses","reused_bytes","fresh_bytes","retained_bytes","evicted_bytes","returned_buffers")
@@ -87,7 +87,14 @@ def check_passes(run, fast_reloads):
         if not x["verified_unbuffered" if expected_verify else "fast_unbuffered"]:
             return False
         if fast_reloads and x["verify_requested"]!=int(expected_verify): return False
-        if x["queue"]["inflight_limit_bytes"]>64*2**20: return False
+        q=x["queue"]
+        budget=run.get("inflight_budget_bytes",64*2**20)
+        if not 64*2**20<=budget<=256*2**20: return False
+        reported=q.get("inflight_budget_bytes",0) or 64*2**20
+        if (reported!=budget or not 0<q["inflight_limit_bytes"]<=budget or
+            q.get("peak_pending_bytes",0)>q["inflight_limit_bytes"] or
+            q["effective_depth"]*q["effective_chunk_bytes"]>budget or
+            q["peak_pending"]>q["effective_depth"]): return False
         if first: reference[x["model"]]=(x["tokens"],x["candidate_bytes"])
         elif reference[x["model"]]!=(x["tokens"],x["candidate_bytes"]): return False
     return True
@@ -120,6 +127,7 @@ def metadata_compare(baseline, optimized, fast_reloads):
               x["verified_unbuffered"]==y["verified_unbuffered"] and
               x["queue"]["configured_depth"]==y["queue"]["configured_depth"] and
               x["queue"]["chunk_bytes"]==y["queue"]["chunk_bytes"] and
+              x["queue"]["inflight_budget_bytes"]==y["queue"]["inflight_budget_bytes"] and
               x["reused_bytes"]==y["reused_bytes"] and
               x["fresh_bytes"]==y["fresh_bytes"] and x["hits"]==y["hits"]
               for x,y in zip(a,b)))
@@ -159,6 +167,11 @@ def main():
         p.error("--compare-metadata-cache requires --pool-only and is incompatible with --no-metadata-cache")
     if not 1<=opt.pool_mib<=65536 or not re.fullmatch(r"Vulkan\d+",opt.device):
         p.error("pool budget 1..65536 MiB and Vulkan device required")
+    try:
+        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","64"))
+    except ValueError:
+        p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
+    if not 64<=budget_mib<=256: p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
     exe=opt.engine.resolve(strict=True)
     a=opt.model.resolve(strict=True)
     b=(opt.other_model or opt.model).resolve(strict=True)
@@ -175,7 +188,7 @@ def main():
             proc=subprocess.run(args,cwd=exe.parent,env=env,
                                 stdout=f,stderr=subprocess.STDOUT,timeout=opt.timeout)
         passes=parse(log)
-        result={"exit_code":proc.returncode,"passes":passes,"log":str(log)}
+        result={"exit_code":proc.returncode,"passes":passes,"log":str(log),"inflight_budget_bytes":budget_mib*2**20}
         if proc.returncode or len(passes)!=4:
             tail=log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]
             result["exit_hex"]=f"0x{proc.returncode & 0xffffffff:08X}"

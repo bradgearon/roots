@@ -31,6 +31,10 @@ def storage(text):
           "fallback_bytes","skipped","unbuffered_failures","buffered_failures","shared_memory_bytes")
     s={key:sum(int(row.get(key,0)) for row in rows) for key in keys}
     s["read_ms"]=sum(float(row.get("read_ms",0)) for row in rows)
+    q=fields(text,"WDS Vulkan NVMe queue: ")
+    s["queue_records"]=[{k:int(v) for k,v in row.items() if v.isdecimal()} for row in q if int(row.get("requests",0))>0]
+    s["timing"]={key:sum(float(row.get(key,0)) for row in fields(text,"WDS Vulkan NVMe timing: "))
+                 for key in ("unbuffered_ms","gpu_verify_ms","batch_wall_ms")}
     s["fast_bytes"]=sum(int(row.get("fast_bytes",0))
                         for row in fields(text,"WDS Vulkan NVMe admission: "))
     s["metadata_cache"]=[{k:float(v) if "." in v else int(v)
@@ -38,12 +42,17 @@ def storage(text):
                          for row in fields(text,"WDS Vulkan metadata cache: ")]
     return s
 
-def good_storage(s,verify,expected=None):
+def good_storage(s,verify,expected=None,budget=64*2**20):
     n=s["candidate_bytes"]
     return (n>0 and (expected is None or n==expected)
             and s["unbuffered_bytes"]==n
             and s["verified_bytes"]==(n if verify else 0)
             and s["fast_bytes"]==(0 if verify else n)
+            and bool(s["queue_records"])
+            and all(row.get("inflight_budget_bytes",64*2**20)==budget and
+                    0<row.get("inflight_limit_bytes",0)<=budget and
+                    row.get("peak_pending_bytes",0)<=row.get("inflight_limit_bytes",0)
+                    for row in s["queue_records"])
             and not any(s[k] for k in ("buffered_bytes","edge_bytes","fallback_bytes","skipped",
                                      "unbuffered_failures","buffered_failures","shared_memory_bytes")))
 
@@ -62,6 +71,11 @@ def main():
     if (not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.pool_mib<=65536
         or not 1<=opt.idle_seconds<=60 or not 3<=opt.warm_seconds<=120):
         p.error("Expected explicit Vulkan device, 1..65536 MiB pool, 1..60 s idle, 3..120 s warm retention")
+    try:
+        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","64"))
+    except ValueError:
+        p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
+    if not 64<=budget_mib<=256: p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
     exe=opt.engine.resolve(strict=True);model=opt.model.resolve(strict=True)
     with socket.socket() as s: s.bind(("127.0.0.1",opt.port))
     help_run=subprocess.run([str(exe),"--help"],cwd=exe.parent,
@@ -86,6 +100,7 @@ def main():
           "--sleep-idle-seconds",str(opt.idle_seconds),"--no-webui"]
     report={"engine":str(exe),"model":str(model),"pool_mib":opt.pool_mib,
             "idle_seconds":opt.idle_seconds,"warm_seconds":opt.warm_seconds,"fast":opt.fast,
+            "inflight_budget_mib":budget_mib,
             "qualified":False,"fast_observed":False,"native_p2p_qualified":False,"log":str(log)}
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(route,payload=None,timeout=2):
@@ -166,7 +181,7 @@ def main():
                      storage(raw[wakes[0].end():wakes[1].start()])]
             report["loads"]=reports
             n=reports[0]["candidate_bytes"]
-            clean=all(good_storage(r,not opt.fast,n) for r in reports)
+            clean=all(good_storage(r,not opt.fast,n,budget_mib*2**20) for r in reports)
             hits=(len(reports[0]["metadata_cache"])==1
                   and reports[0]["metadata_cache"][0].get("metadata_hit")==0
                   and all(len(r["metadata_cache"])==1 and r["metadata_cache"][0].get("metadata_hit")==1

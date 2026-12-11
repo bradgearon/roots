@@ -151,7 +151,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
         "batches": sum(x.get("batches",0) for x in queue_records),
         "requests": sum(x.get("requests",0) for x in queue_records),
         **{key:max((x.get(key,0) for x in queue_records),default=0)
-           for key in ("effective_depth","effective_chunk_bytes","inflight_limit_bytes","peak_pending","peak_batch_tensors","peak_pending_tensors",
+           for key in ("effective_depth","effective_chunk_bytes","inflight_limit_bytes","inflight_budget_bytes","peak_pending_bytes","peak_pending","peak_batch_tensors","peak_pending_tensors",
                        "peak_unbuffered_tensors","peak_buffered_tensors")},
         "records": queue_records,
     }
@@ -216,15 +216,16 @@ def compare_private(engine, model, folder, opt, optimized, mapped):
     # private-sector allocation and 64-tensor/256 MiB drain boundaries.
     a=optimized["portable_vulkan_storage"]
     def settings(storage):
-        return {(r.get("chunk_bytes"),r.get("configured_depth")) for r in storage["queue"]["records"] if r.get("requests",0)}
+        return {(r.get("chunk_bytes"),r.get("configured_depth"),r.get("inflight_budget_bytes",64*2**20)) for r in storage["queue"]["records"] if r.get("requests",0)}
     cfg=settings(a)
-    if len(cfg)!=1 or any(not k or not d or k%1024 for k,d in cfg):
+    if len(cfg)!=1 or any(not k or not d or k%1024 or m%2**20 or not 64*2**20<=m<=256*2**20 for k,d,m in cfg):
         raise RuntimeError("Cannot establish one optimized queue configuration for private-sector A/B")
-    chunk,depth=next(iter(cfg))
+    chunk,depth,budget=next(iter(cfg))
     previous=run(engine,model,folder/"vulkan-private-sectors.log","vulkan-fast",opt.port,opt.timeout,opt.device,
                  overrides={"WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"0",
                             "WDS_NVME_PACK_SECTORS":"0","WDS_NVME_BATCH_TENSORS":"64","WDS_NVME_BATCH_MIB":"256",
-                            "WDS_NVME_CHUNK_KIB":str(chunk//1024),"WDS_NVME_QUEUE_DEPTH":str(depth)})
+                            "WDS_NVME_CHUNK_KIB":str(chunk//1024),"WDS_NVME_QUEUE_DEPTH":str(depth),
+                            "WDS_NVME_INFLIGHT_MIB":str(budget//2**20)})
     b=previous["portable_vulkan_storage"]
     identical_queue=settings(b)==cfg
     tokens=lambda r:[x["tokens"] for x in r["outputs"]]
@@ -236,7 +237,7 @@ def compare_private(engine, model, folder, opt, optimized, mapped):
         and a["stream"].get("enabled")==1 and b["stream"].get("enabled")==0
         and tokens(previous)==tokens(optimized)==tokens(mapped))
     return {"qualified_comparison":ok,"identical_storage_route_coverage":same,
-            "identical_queue_settings":identical_queue,"chunk_bytes":chunk,"configured_depth":depth,
+            "identical_queue_settings":identical_queue,"chunk_bytes":chunk,"configured_depth":depth,"inflight_budget_bytes":budget,
             "private":previous,
             "optimized_ready_seconds":optimized["ready_seconds"],
             "private_ready_seconds":previous["ready_seconds"],

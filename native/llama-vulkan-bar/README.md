@@ -649,3 +649,39 @@ or retain allocations in them. The standalone server integration
 is an actual native lifecycle, not automatic Six Stars adoption.
 The external Six Stars controller must opt in and report park vs
 release correctly before using warm retention in production.
+
+
+### Configurable in-flight experiment (64/128/256 MiB)
+
+The standalone server acceptance passed physically: four weight buffers
+reused on warm wake, zero idle capacity after expiry, four new allocations
+on the next wake, metadata/tokenizer hits on both wakes, exact weight
+readback and identical tokens on all three loads. Warm storage transfer
+803.432 ms / 4,064,368,808 bytes = 5.06 decimal GB/s. This verified
+wake's 5,438 ms completion request includes other phases and is not a
+fast-mode wake measurement. No physical peer DMA or independently
+measured WDDM release is established.
+
+The model reader now accepts WDS_NVME_INFLIGHT_MIB=64..256, default 64.
+The request-size ceiling remains 16 MiB and the queue ceiling remains
+32; effective depth is min(requested depth, budget/chunk, number of
+requests). No separate staging buffer is allocated. Invalid environment
+values fall back to 64 MiB, and explicit invalid native settings fail
+before issuing I/O. Actual outstanding bytes are tracked, and cancellation,
+EOF and fallback behavior are unchanged. The standalone ordinary probe
+keeps its historical settings; private-sector comparisons explicitly
+match the selected budget.
+
+    python .\tests\vulkan-stream-tune.py --engine <llama-server.exe> --model <gguf> --device Vulkan0 --inflight-sweep --repeats 3
+
+This compares 16 MiB/QD4/64 MiB, QD8/128 MiB and QD16/256 MiB, on the
+same engine. Every candidate requires full byte readback and matching
+tokens before shuffled fast timings. Reports include configured budget,
+effective depth, upper bound and observed peak pending bytes; a silently
+clamped queue does not qualify. Custom configurations use
+--config 16384:8:128 (KiB:depth:budget-MiB). No automatic default change.
+Pool and server acceptance also check the explicitly chosen budget.
+Server reports now include readback timing and queue records.
+To measure normal fast wake, add --fast to the server acceptance.
+Larger outstanding transfers may increase pinned/mapped I/O pressure
+or driver latency; validate on the real hardware before deployment.

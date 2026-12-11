@@ -19,6 +19,7 @@ int main() {
     // overrides, and the actual depth cap for oversized requests.
     _putenv_s("WDS_NVME_QUEUE_DEPTH","");
     _putenv_s("WDS_NVME_CHUNK_KIB","");
+    _putenv_s("WDS_NVME_INFLIGHT_MIB","");
     const auto packed_defaults=wds_nvme::model_settings(true);
     const auto legacy_defaults=wds_nvme::model_settings(false);
     const auto probe_defaults=wds_nvme::from_environment();
@@ -33,6 +34,17 @@ int main() {
        wds_nvme::bounded_depth(explicit_settings.depth,explicit_settings.chunk,32)!=4 ||
        wds_nvme::bounded_depth(8,8*wds_nvme::MiB,1)!=1) return 29;
     _putenv_s("WDS_NVME_QUEUE_DEPTH","");
+    _putenv_s("WDS_NVME_INFLIGHT_MIB","128");
+    const auto expanded=wds_nvme::model_settings(true);
+    if(expanded.depth!=8 || expanded.chunk!=16*wds_nvme::MiB || expanded.budget!=128*wds_nvme::MiB ||
+       wds_nvme::bounded_depth(16,16*wds_nvme::MiB,32,expanded.budget)!=8) return 30;
+    _putenv_s("WDS_NVME_INFLIGHT_MIB","256");
+    if(wds_nvme::model_settings(true).depth!=16 ||
+       wds_nvme::bounded_depth(32,16*wds_nvme::MiB,32,256*wds_nvme::MiB)!=16 ||
+       wds_nvme::bounded_depth(32,16*wds_nvme::MiB,32,257*wds_nvme::MiB)!=0) return 31;
+    _putenv_s("WDS_NVME_INFLIGHT_MIB","257");
+    if(wds_nvme::model_settings(true).budget!=64*wds_nvme::MiB) return 32;
+    _putenv_s("WDS_NVME_INFLIGHT_MIB","");
     _putenv_s("WDS_NVME_CHUNK_KIB","");
     wchar_t dir[MAX_PATH]{};
     temporary tmp;
@@ -157,6 +169,36 @@ int main() {
        !wds_nvme::merge_mapped(packed,shared,&owner_a,&owner_a) ||
        packed.bytes!=12288 || !q.run_many(in.h,&packed,1,1,{32,4096},stats) ||
        std::memcmp(packed.destination,src.data()+packed.offset,packed.bytes)) return 26;
-    std::puts("Overlapped queue, 719-range continuous plan, shared-sector union, EOF drain and byte equality passed.");
+    // Exercise the expanded queue with a real large ordinary file,
+    // while keeping RAM use bounded. The last partial read is included.
+    constexpr size_t big_n=257*wds_nvme::MiB+137;
+    temporary large;
+    if(!GetTempFileNameW(dir,L"rbi",0,large.path)) return 33;
+    std::vector<unsigned char> big_src(big_n),big_dst(big_n+16,0xcd);
+    for(size_t i=0;i<big_n;++i) big_src[i]=static_cast<unsigned char>((i*29+i/4096)%251);
+    {
+        file out;
+        out.h=CreateFileW(large.path,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr);
+        DWORD written=0;
+        if(out.h==INVALID_HANDLE_VALUE || !WriteFile(out.h,big_src.data(),DWORD(big_n),&written,nullptr) || written!=big_n) return 34;
+    }
+    file big_in;
+    big_in.h=CreateFileW(large.path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+    if(big_in.h==INVALID_HANDLE_VALUE) return 35;
+    for(size_t budget:{64u,128u,256u}) {
+        const wds_nvme::settings cfg{budget/16,16*wds_nvme::MiB,budget*wds_nvme::MiB};
+        std::fill(big_dst.begin(),big_dst.end(),0xcd);
+        if(!q.run(big_in.h,0,big_dst.data(),big_n,1,cfg,stats) ||
+           stats.completed!=big_n || stats.effective_depth!=cfg.depth ||
+           stats.requests!=(big_n+cfg.chunk-1)/cfg.chunk ||
+           stats.peak_pending>cfg.depth || stats.peak_pending_bytes>cfg.budget ||
+           std::memcmp(big_dst.data(),big_src.data(),big_n)) return 36;
+        for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 37;
+    }
+    if(q.run(big_in.h,0,big_dst.data(),big_n,1,{16,16*wds_nvme::MiB,257*wds_nvme::MiB},stats) || stats.requests) return 38;
+    if(q.run(big_in.h,big_n-137,big_dst.data(),32*wds_nvme::MiB,1,{16,16*wds_nvme::MiB,256*wds_nvme::MiB},stats)) return 39;
+    if(!q.run(big_in.h,0,big_dst.data(),big_n,1,{16,16*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
+       std::memcmp(big_dst.data(),big_src.data(),big_n)) return 40;
+    std::puts("Overlapped queue, 719-range plan, 64/128/256 MiB budgets, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }
