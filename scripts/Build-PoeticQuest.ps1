@@ -119,7 +119,7 @@ if($dsEnabled){
 if($Backend -eq 'Vulkan'){
     if($env:OS -eq 'Windows_NT'){
         $help=(& $exe.FullName --help 2>&1 | Out-String)
-        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4'))){throw 'Built engine did not advertise Vulkan BAR.'}
+        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4') -or !$help.Contains('wds-vulkan-stream-v5'))){throw 'Built engine did not advertise Vulkan BAR.'}
     }
     & $exe.FullName --list-devices
     if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}

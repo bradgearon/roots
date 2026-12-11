@@ -137,7 +137,7 @@ void wds_vulkan_trace(const char * stage) {
         std::fflush(stderr);
     }
 }
-wds_sector_scope::wds_sector_scope():previous(active_sector_scope) {
+wds_sector_scope::wds_sector_scope():previous(active_sector_scope),started(std::chrono::steady_clock::now()) {
     active_sector_scope=this;
     if (trace_enabled()) {
         std::fprintf(stderr,"WDS Vulkan trace: allocation scope sector_layout=%zu storage_enabled=%d\n",
@@ -145,7 +145,12 @@ wds_sector_scope::wds_sector_scope():previous(active_sector_scope) {
         std::fflush(stderr);
     }
 }
-wds_sector_scope::~wds_sector_scope() { active_sector_scope=previous; }
+wds_sector_scope::~wds_sector_scope() {
+    active_sector_scope=previous;
+    std::fprintf(stderr,"WDS Vulkan NVMe model_phase: tensor_phase_ms=%.3f\n",
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+    std::fflush(stderr);
+}
 // Allocate real model buffers in GGUF-offset-compatible slots. No change
 // to tensor shape/type, model bytes, GPU assignment, or compute backend.
 // Allocate and check EVERY buffer before binding any tensor. Unsupported
@@ -153,6 +158,7 @@ wds_sector_scope::~wds_sector_scope() { active_sector_scope=previous; }
 bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_backend_buffer_type_t buft,
                              std::vector<ggml_backend_buffer_ptr> & out) {
     if (!wds_vulkan_bar_enabled()) return false;
+    const auto plan_start=std::chrono::steady_clock::now();
     auto reject=[&](const char * reason,const ggml_tensor * t=nullptr) {
         std::fprintf(stderr,"WDS Vulkan sector rejected: reason=%s buft=%s tensor=%s bytes=%zu\n",
             reason,buft?ggml_backend_buft_name(buft):"none",t?ggml_get_name(t):"none",t?ggml_nbytes(t):size_t(0));
@@ -287,6 +293,7 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     std::fprintf(stderr,"WDS Vulkan sector plan: tensors=%zu ordinary_only=%zu views=%zu padded=%zu incompatible=%zu group_target=%zu backend_alignment=%zu allocation_bytes=%zu packed_neighbors=%zu packing=%d\n",
         placements.size(),ordinary_only,views.size(),padded_count,incompatible,max_size,backend_align,total,packed_neighbors,int(pack));
     std::fflush(stderr);
+    const auto alloc_start=std::chrono::steady_clock::now();
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.reserve(sizes.size());
     for (size_t i=0;i<sizes.size();++i) {
@@ -306,6 +313,7 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     }
     // Store metadata before binding so allocation exceptions cannot leave
     // partially bound tensors in a context that will be reused.
+    const auto bind_start=std::chrono::steady_clock::now();
     wds_vulkan_trace("sector allocation: bind begin");
     for (const auto & p:placements) if (p.padded) {
         active_sector_scope->extents.emplace(p.tensor,wds_nvme_extent{
@@ -324,6 +332,11 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             throw std::runtime_error("Vulkan sector view binding failed");
     }
     out=std::move(buffers);
+    const auto bind_end=std::chrono::steady_clock::now();
+    std::fprintf(stderr,"WDS Vulkan NVMe setup: sector_plan_ms=%.3f sector_alloc_ms=%.3f sector_bind_ms=%.3f\n",
+        std::chrono::duration<double,std::milli>(alloc_start-plan_start).count(),
+        std::chrono::duration<double,std::milli>(bind_start-alloc_start).count(),
+        std::chrono::duration<double,std::milli>(bind_end-bind_start).count());
     wds_vulkan_trace("sector allocation: bind complete");
     std::fprintf(stderr,"WDS Vulkan sector allocation: planned=%zu incompatible=%zu planned_bytes=%zu allocation_bytes=%zu padding_bytes=%zu buffers=%zu backend_alignment=%zu\n",
         padded_count,incompatible,padded_bytes,total,total-logical,out.size(),backend_align);
@@ -348,7 +361,7 @@ struct wds_vulkan_bar_loader::impl {
     const size_t batch_limit=wds_nvme::env_uint("WDS_NVME_BATCH_TENSORS",stream?wds_nvme::max_stream_ranges:wds_nvme::max_ranges,1,wds_nvme::max_stream_ranges);
     const size_t batch_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",stream?16384:256,1,65536)*MiB;
     const size_t legacy_batch_limit=std::min(batch_limit,wds_nvme::max_ranges);
-    const size_t legacy_byte_limit=std::min(batch_byte_limit,256*MiB);
+    const size_t legacy_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",256,1,1024)*MiB;
     size_t transfer_calls=0, peak_submitted_spans=0;
     uint64_t physical_io_bytes=0;
     std::vector<tensor_read> pending;
@@ -359,7 +372,7 @@ struct wds_vulkan_bar_loader::impl {
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
     uint64_t aligned_eligible=0, unaligned_bytes=0, merged_tensors=0, planned_spans=0, planned_tensors=0;
     uint64_t envelope_tensors=0, envelope_weight_bytes=0, envelope_io_bytes=0, eof_short_reads=0, eof_edge_fallbacks=0;
-    std::chrono::steady_clock::duration elapsed{}, direct_elapsed{}, buffered_elapsed{}, edge_elapsed{}, verify_elapsed{}, fallback_elapsed{};
+    std::chrono::steady_clock::duration elapsed{}, direct_elapsed{}, buffered_elapsed{}, edge_elapsed{}, verify_elapsed{}, fallback_elapsed{}, batch_elapsed{};
     std::vector<unsigned char> verification_scratch;
     ~impl() {
         // Write the small diagnostic summary synchronously. Server log
@@ -368,12 +381,13 @@ struct wds_vulkan_bar_loader::impl {
             (unsigned long long)examined,(unsigned long long)hook_rejected,(unsigned long long)layout_rejected,
             (unsigned long long)backend_rejected,(unsigned long long)registry_rejected,
             (unsigned long long)mapping_rejected,(unsigned long long)source_rejected,(unsigned long long)fast_bytes,int(verify));
-        std::fprintf(stderr,"WDS Vulkan NVMe timing: unbuffered_ms=%.3f buffered_ms=%.3f edge_copy_ms=%.3f gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
+        std::fprintf(stderr,"WDS Vulkan NVMe timing: unbuffered_ms=%.3f buffered_ms=%.3f edge_copy_ms=%.3f gpu_verify_ms=%.3f fallback_copy_ms=%.3f batch_wall_ms=%.3f\n",
             std::chrono::duration<double,std::milli>(direct_elapsed).count(),
             std::chrono::duration<double,std::milli>(buffered_elapsed).count(),
             std::chrono::duration<double,std::milli>(edge_elapsed).count(),
             std::chrono::duration<double,std::milli>(verify_elapsed).count(),
-            std::chrono::duration<double,std::milli>(fallback_elapsed).count());
+            std::chrono::duration<double,std::milli>(fallback_elapsed).count(),
+            std::chrono::duration<double,std::milli>(batch_elapsed).count());
         std::fprintf(stderr,"WDS Vulkan NVMe stream: enabled=%d batch_limit=%zu batch_byte_limit=%zu transfer_calls=%zu peak_submitted_spans=%zu physical_io_bytes=%llu\n",
             int(stream),batch_limit,batch_byte_limit,transfer_calls,peak_submitted_spans,(unsigned long long)physical_io_bytes);
         std::fprintf(stderr,"WDS Vulkan NVMe envelopes: tensors=%llu weight_bytes=%llu io_bytes=%llu eof_short_reads=%llu eof_edge_fallbacks=%llu\n",
@@ -517,6 +531,7 @@ struct wds_vulkan_bar_loader::impl {
     }
     size_t flush() {
         if (pending.empty()) return 0;
+        const auto batch_start=std::chrono::steady_clock::now();
         ++batch_count;
         peak_batch=std::max(peak_batch,pending.size());
         if (trace_enabled()) {
@@ -647,6 +662,7 @@ struct wds_vulkan_bar_loader::impl {
         }
         const size_t done=pending_bytes;
         pending.clear(); pending_bytes=0;
+        batch_elapsed+=std::chrono::steady_clock::now()-batch_start;
         wds_vulkan_trace("batch: complete");
         return done;
     }

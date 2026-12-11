@@ -308,3 +308,51 @@ and byte count; the acceptance report includes these records. The
 physical cause of the earlier empty plan is not yet established.
 The patch copier preserves unchanged Vulkan source timestamps; this
 does not change upstream shader generator dependency rules.
+
+
+## Stream v5: fewer drain boundaries and packed immutable sectors
+
+The physical Gemma E4B test of v4 achieved 100% unbuffered loading:
+719 tensors, 4,064,368,808 useful bytes, 15 batches, 4,468 requests,
+4 GPU allocations, 2,914,136 bytes padding, 1,582.849 ms fast transfer,
+2.422 s to ready, and full verified-byte plus greedy-token parity.
+This is the hardware baseline, not a v5 measurement.
+
+v5 plans contiguous source sectors in the same GPU allocation.
+Two logical weight ranges are still disjoint; shared leading/trailing
+sectors are permitted only when their original file bytes map to
+identical GPU addresses. Envelopes are unioned before submission,
+including deduplication of matching short EOF sectors. No unrelated
+file bytes are mapped onto other tensors. Old layout remains available
+with WDS_NVME_PACK_SECTORS=0. WDS_NVME_COALESCE=0 also disables packing.
+
+Whole compatible contexts can be gathered into one submission (up to
+8192 metadata ranges / 16 GiB of logical weights by default). File,
+noneligible tensor, logical overlap and size barriers still drain.
+The real in-flight limit is unchanged: QD32 with 1 MiB requests and
+at most 64 MiB in flight; the scheduler already replenishes each
+completed request. The final short sector is isolated as before.
+No IO is allowed to outlive the loading call or publish incomplete
+weights. The queue validates destination intervals in O(n log n).
+WDS_NVME_STREAM=0 restores legacy 64-tensor/256 MiB batches. Explicit
+batch settings remain available; for a large non-envelope context
+the legacy policy is retained.
+
+The log includes actual submitted physical bytes, transfer call count,
+peak submitted spans, allocation planning/allocation/binding time, batch
+wall time and native tensor-phase time. Historical peak_pending_tensors
+counts outstanding merged ranges, not individual tensors; after packing,
+one range can contain many weights. The benchmark polls readiness at
+25 ms rather than 250 ms. Trace defaults off during measurement.
+
+    python .\tests\directstorage-hardware-check.py --engine <exe> --model <gguf> --vulkan-bar --device Vulkan0 --minimum-unbuffered-fraction 1 --compare-fast --compare-private-sectors
+
+The A/B uses one engine and compares optimized fast loading with the
+previous private allocation/short batch mode, requiring identical 100%
+unbuffered coverage and greedy tokens. It does not control OS cache
+state or prove physical peer DMA. To compare a larger request size
+separately, set WDS_NVME_CHUNK_KIB=2048 (still within the 64 MiB bound);
+do not assume it improves the already-measured 1 MiB setting.
+No GPU-inference overlap, runtime weight eviction, driver-level
+transfer profiling, or physical cold-cache speedup is established by
+this change. Those require separate integration and hardware testing.

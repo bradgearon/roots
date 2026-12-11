@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <chrono>
 #include <memory>
 #include <vector>
 #include "ggml-cpp.h"
@@ -17,6 +18,7 @@ struct wds_nvme_extent {
 struct wds_sector_scope {
     std::unordered_map<const ggml_tensor *,wds_nvme_extent> extents;
     wds_sector_scope * previous=nullptr;
+    std::chrono::steady_clock::time_point started;
     wds_sector_scope();
     ~wds_sector_scope();
     wds_sector_scope(const wds_sector_scope &)=delete;

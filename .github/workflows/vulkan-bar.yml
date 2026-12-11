@@ -32,7 +32,7 @@ jobs:
           if ([regex]::Matches($model,'wds_vulkan_bar_allocate\(ml').Count -ne 1 -or
               [regex]::Matches($model,'wds_sector_scope storage_scope;').Count -ne 1 -or
               $header.Contains('wds_storage_extents;') -or $loader.Contains('wds_storage_extents.find(cur)') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
-              !$arg.Contains('wds-vulkan-sector-v4')) { throw "Sector layout hooks missing or duplicated" }
+              (!$arg.Contains('wds-vulkan-sector-v4') -or !$arg.Contains('wds-vulkan-stream-v5'))) { throw "Sector layout/stream hooks missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
       - name: Compile file reader against Windows SDK and pinned llama headers

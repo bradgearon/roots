@@ -33,7 +33,7 @@ def startup_error(log, message):
     return RuntimeError(f"{message}; see {log}")
 
 
-def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
+def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, overrides=None):
     enabled = mode in ("staged", "final")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", port))
@@ -45,7 +45,9 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
     env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
-    env.setdefault("WDS_NVME_TRACE", "1")
+    env.setdefault("WDS_NVME_TRACE", "0")
+    if overrides:
+        env.update(overrides)
     if batch_tensors is not None:
         env["WDS_NVME_BATCH_TENSORS"] = str(batch_tensors)
     if device is not None:
@@ -71,7 +73,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
                             raise startup_error(log, f"Engine exited during readiness: {proc.returncode}")
                         break
                 except (OSError, urllib.error.URLError, json.JSONDecodeError):
-                    time.sleep(0.25)
+                    time.sleep(0.025)
             else:
                 raise startup_error(log, "Owned engine not ready before timeout")
             ready = time.monotonic() - started
@@ -153,14 +155,15 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
                        "peak_unbuffered_tensors","peak_buffered_tensors")},
         "records": queue_records,
     }
-    for label, target in (("timing","timing"),("layout","layout"),("envelopes","envelopes")):
+    for label, target in (("timing","timing"),("layout","layout"),("envelopes","envelopes"),
+                          ("stream","stream"),("setup","setup"),("model_phase","model_phase")):
         values = {}
         for line in re.findall(r"WDS Vulkan NVMe " + label + r": ([^\r\n]+)", text):
             for key, value in re.findall(r"(\w+)=([\d.]+)", line):
                 # Counts and durations sum across separate GGML contexts;
                 # configuration fields are maxima, not totals.
                 n = float(value) if "." in value else int(value)
-                if key in ("verify_chunk_bytes","coalescing"):
+                if key in ("verify_chunk_bytes","coalescing","enabled","batch_limit","batch_byte_limit","peak_submitted_spans"):
                     values[key] = max(values.get(key,0),n)
                 else:
                     values[key] = values.get(key,0)+n
@@ -193,11 +196,46 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     portable["all_candidate_bytes_unbuffered"] = bool(portable["candidate_bytes"]) and portable["unbuffered_bytes"]==portable["candidate_bytes"]
     if portable["read_ms"] > 0:
         portable["observed_read_mib_s"] = (portable["unbuffered_bytes"] + portable["buffered_bytes"]) / 2**20 * 1000 / portable["read_ms"]
+    # Native model-phase timings avoid the health polling granularity.
+    # Do not attribute this residual to any particular subsystem.
+    portable["startup_breakdown"]={
+        "ready_ms":ready*1000,
+        "storage_ms":portable["read_ms"],
+        "other_wall_ms":max(0,ready*1000-portable["read_ms"]),
+        "tensor_phase_ms":portable["model_phase"].get("tensor_phase_ms"),
+        "physical_bytes_per_request":portable["stream"].get("physical_io_bytes",0)/portable["queue"]["requests"] if portable["queue"]["requests"] else None,
+    }
     return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk, "portable_vulkan_storage": portable,
             "final_bytes": final_bytes, "staged_bytes": staged_bytes, "verified_bytes": verified_bytes,
             "directstorage_tensors": sum(int(x[0]) for x in matches),
             "directstorage_bytes": sum(int(x[1]) for x in matches),
             "directstorage_transfer_ms": sum(float(x[2]) for x in matches), "log": str(log)}
+
+def compare_private(engine, model, folder, opt, optimized, mapped):
+    # Same engine/model, same QD/chunk configuration. Restore the prior
+    # private-sector allocation and 64-tensor/256 MiB drain boundaries.
+    previous=run(engine,model,folder/"vulkan-private-sectors.log","vulkan-fast",opt.port,opt.timeout,opt.device,
+                 overrides={"WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"0",
+                            "WDS_NVME_PACK_SECTORS":"0","WDS_NVME_BATCH_TENSORS":"64","WDS_NVME_BATCH_MIB":"256"})
+    a=optimized["portable_vulkan_storage"]
+    b=previous["portable_vulkan_storage"]
+    tokens=lambda r:[x["tokens"] for x in r["outputs"]]
+    same=bool(a["candidate_bytes"]) and all(a[k]==b[k] for k in
+        ("candidate_bytes","unbuffered_bytes","buffered_bytes","edge_bytes","fallback_bytes","completed_bytes"))
+    ok=(same and a["fast_bytes"]==a["completed_bytes"]==a["candidate_bytes"]
+        and b["fast_bytes"]==b["completed_bytes"] and
+        a.get("unbuffered_candidate_fraction")==b.get("unbuffered_candidate_fraction")==1
+        and a["stream"].get("enabled")==1 and b["stream"].get("enabled")==0
+        and tokens(previous)==tokens(optimized)==tokens(mapped))
+    return {"qualified_comparison":ok,"identical_storage_route_coverage":same,
+            "private":previous,
+            "optimized_ready_seconds":optimized["ready_seconds"],
+            "private_ready_seconds":previous["ready_seconds"],
+            "ready_ratio_private_over_optimized":previous["ready_seconds"]/optimized["ready_seconds"] if ok else None,
+            "storage_ratio_private_over_optimized":b["read_ms"]/a["read_ms"] if ok and a["read_ms"]>0 else None,
+            "private_requests":b["queue"]["requests"],"optimized_requests":a["queue"]["requests"],
+            "private_batches":b["queue"]["batches"],"optimized_batches":a["queue"]["batches"],
+            "note":"Same binary and weight route; cache state and other system activity uncontrolled. Ratios include both packing and batching changes."}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -212,6 +250,7 @@ def main():
     parser.add_argument("--mapped-only", action="store_true", help="Run only ordinary mapped loading on the same Vulkan device, with experimental storage disabled.")
     parser.add_argument("--vulkan-fast", action="store_true", help="Compare experimental Vulkan loading WITHOUT full GPU readback against ordinary mapped loading; never mark byte-qualified.")
     parser.add_argument("--compare-fast", action="store_true", help="With --vulkan-bar, also benchmark fast mode without readback.")
+    parser.add_argument("--compare-private-sectors",action="store_true",help="A/B optimized fast stream against prior private-sector batches; requires --vulkan-fast or --compare-fast.")
     parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
     parser.add_argument("--minimum-unbuffered-fraction", type=float, default=0.0,
@@ -220,6 +259,8 @@ def main():
     parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
     parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()
+    if opt.compare_private_sectors and not (opt.vulkan_fast or (opt.vulkan_bar and opt.compare_fast)):
+        parser.error("--compare-private-sectors requires a fast Vulkan run")
     if not 0 <= opt.minimum_unbuffered_fraction <= 1:
         parser.error("--minimum-unbuffered-fraction must be 0..1")
     if opt.minimum_unbuffered_fraction and not (opt.vulkan_bar or opt.vulkan_fast):
@@ -247,6 +288,8 @@ def main():
             parser.error(f"Engine does not advertise the new Vulkan fast-v3 capability: {engine}. Rebuild/select the patched Release engine and matching DLLs.")
         if opt.minimum_unbuffered_fraction and "wds-vulkan-sector-v4" not in help_run.stdout:
             parser.error("Sector layout capability is missing; rebuild/select matching Release binaries.")
+        if opt.compare_private_sectors and "wds-vulkan-stream-v5" not in help_run.stdout:
+            parser.error("Stream-v5 engine missing; rebuild/select matching Release binaries.")
         print(f"Engine: {engine}",flush=True)
         for name in ("llama.dll","ggml-vulkan.dll","llama-common.dll"):
             dll=engine.parent/name
@@ -270,6 +313,9 @@ def main():
                     "greedy_token_parity":parity,"experimental":experimental,"mapped":mapped,
                     "ready_time_ratio_mapped_over_fast":mapped["ready_seconds"]/experimental["ready_seconds"] if observed else None,
                     "note":"No full byte readback; matching tokens are a smoke test, not byte qualification. Cache state uncontrolled."}
+            if opt.compare_private_sectors:
+                report["private_sector_comparison"]=compare_private(engine,model,folder,opt,experimental,mapped)
+                observed=observed and report["private_sector_comparison"]["qualified_comparison"]
             (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
             print(json.dumps(report,indent=2))
             print("Report:",folder/"report.json")
@@ -325,7 +371,9 @@ def main():
             fast["fast_load_observed"]=(fs["activation_count"]>0 and fs["completed_bytes"]>0
                 and fs["fast_bytes"]==fs["completed_bytes"] and fs["verified_bytes"]==0
                 and [x["tokens"] for x in fast["outputs"]]==[x["tokens"] for x in mapped["outputs"]])
+        private_comparison=compare_private(engine,model,folder,opt,fast,mapped) if opt.compare_private_sectors else None
         report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
+                  "private_sector_comparison":private_comparison,
                   "fast_run":fast,
                   "unbuffered_coverage_met":coverage_met,"minimum_unbuffered_fraction":opt.minimum_unbuffered_fraction,
                   "parallel_tensor_reads_observed": parallel,
@@ -336,7 +384,7 @@ def main():
         (folder / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         print("Report:", folder / "report.json")
-        return 0 if qualified else 1
+        return 0 if qualified and (private_comparison is None or private_comparison["qualified_comparison"]) else 1
     if opt.gds_probe:
         # Only launch the ordinary mapped loader. The native hook asks the
         # CUDA driver about existing weight buffers; no DirectStorage transfer.

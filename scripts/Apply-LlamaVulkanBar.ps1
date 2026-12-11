@@ -267,6 +267,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-sector-v4' {
     param($s)
     Replace-One $s 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n' 'wds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\nwds-vulkan-sector-v4: GGUF-indexed private sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\n'
 }
+Edit-Source 'common/arg.cpp' 'wds-vulkan-stream-v5' {
+    param($s)
+    Replace-One $s 'wds-vulkan-sector-v4: GGUF-indexed private sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\n' 'wds-vulkan-sector-v4: GGUF-indexed sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\nwds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\n'
+}
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
