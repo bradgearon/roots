@@ -74,10 +74,11 @@ def run(exe, model, log, mode, port, timeout):
     final_bytes = sum(int(x[0]) for x in paths)
     staged_bytes = sum(int(x[1]) for x in paths)
     total_bytes = sum(int(x[1]) for x in matches)
+    verified_bytes = sum(int(x) for x in re.findall(r"WDS DirectStorage: verified GPU bytes=(\d+)", text))
     if final_bytes + staged_bytes != total_bytes:
         raise RuntimeError(f"Inconsistent transfer counters; see {log}")
     return {"mode": mode, "ready_seconds": ready, "outputs": outputs,
-            "final_bytes": final_bytes, "staged_bytes": staged_bytes,
+            "final_bytes": final_bytes, "staged_bytes": staged_bytes, "verified_bytes": verified_bytes,
             "directstorage_tensors": sum(int(x[0]) for x in matches),
             "directstorage_bytes": sum(int(x[1]) for x in matches),
             "directstorage_transfer_ms": sum(float(x[2]) for x in matches), "log": str(log)}
@@ -101,6 +102,7 @@ def main():
     tokens = lambda result: [x["tokens"] for x in result["outputs"]]
     parity = tokens(staged) == tokens(mapped)
     qualified = (staged["staged_bytes"] >= opt.minimum_staged_mib * 1024**2 and
+                 staged["verified_bytes"] == staged["staged_bytes"] and
                  staged["final_bytes"] == 0 and mapped["directstorage_bytes"] == 0 and parity)
     report = {"qualified": qualified, "greedy_token_parity": parity,
               "minimum_staged_mib": opt.minimum_staged_mib, "staged": staged, "mapped": mapped,

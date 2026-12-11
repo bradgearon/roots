@@ -106,8 +106,14 @@ factory_function runtime_factory() {
     return library ? reinterpret_cast<factory_function>(GetProcAddress(library, "DStorageGetFactory")) : nullptr;
 }
 bool final_enabled() {
+    // Kept for a separate qualification build. Never enable the unverified
+    // backing allocator in this production engine, even via inherited env.
+#ifdef WDS_QUALIFY_FINAL_ALLOCATOR
     const char * v = std::getenv("WDS_LLAMA_DIRECTSTORAGE_FINAL");
     return enabled() && v && std::strcmp(v, "1") == 0;
+#else
+    return false;
+#endif
 }
 ID3D12Resource * final_resource(ggml_tensor * tensor) {
     auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
@@ -159,7 +165,8 @@ struct wds_directstorage_loader::impl {
     void * mapped = nullptr;
     cudaStream_t stream = nullptr;
     uint64_t signal = 0;
-    uint64_t loaded_bytes = 0, loaded_tensors = 0, final_bytes = 0;
+    uint64_t loaded_bytes = 0, loaded_tensors = 0, final_bytes = 0, verified_bytes = 0;
+    bool in_flight = false;
     std::chrono::steady_clock::duration elapsed{};
     int source_fd = -1;
     handle source_guard;
@@ -167,7 +174,13 @@ struct wds_directstorage_loader::impl {
 
     void drain_close() {
         if (queue) {
-            // Close waits for outstanding requests. Never release GPU memory under a pending read.
+            // Close cancels outstanding work; it is NOT a completion fence.
+            // Never unwind GPU resources when the ownership state is unknown.
+            if (in_flight) {
+                LLAMA_LOG_ERROR("WDS DirectStorage: outstanding GPU read at teardown; exiting owned engine\n");
+                TerminateProcess(GetCurrentProcess(), 0xE0000001u);
+                std::abort();
+            }
             queue->Close();
             queue.Reset();
         }
@@ -190,6 +203,7 @@ struct wds_directstorage_loader::impl {
                 (unsigned long long)loaded_tensors, (unsigned long long)loaded_bytes, ms);
             LLAMA_LOG_INFO("WDS DirectStorage: final allocation bytes=%llu; staged bytes=%llu\n",
                 (unsigned long long)final_bytes, (unsigned long long)(loaded_bytes-final_bytes));
+            LLAMA_LOG_INFO("WDS DirectStorage: verified GPU bytes=%llu\n", (unsigned long long)verified_bytes);
         }
     }
     bool fail(const char * stage) {
@@ -389,15 +403,21 @@ struct wds_directstorage_loader::impl {
             }
             queue->EnqueueStatus(status.Get(), 0);
             queue->EnqueueSignal(fence.Get(), next);
+            in_flight = true;
             queue->Submit();
             DWORD wait = WaitForSingleObject(event.value, 30000);
             // Drain the queue before releasing the file/resource even on a timeout.
             // A hung driver is ultimately handled by the owning launcher's process deadline.
             if (wait != WAIT_OBJECT_0 || fence->GetCompletedValue() == UINT64_MAX ||
                 fence->GetCompletedValue() < next) {
-                if (direct) { drain_close(); throw std::runtime_error("WDS DirectStorage final read completion failed; restart mapped"); }
-                return fail("GPU read completion");
+                LLAMA_LOG_ERROR("WDS DirectStorage: GPU read completion indeterminate, tensor=%s offset=%zu batch=%zu\n",
+                    tensor->name, offset + copied, batch);
+                // No fence means no proof the storage engine stopped writing.
+                // The managed owner restarts mapped; never free live resources.
+                drain_close();
+                std::abort();
             }
+            in_flight = false;
             DSTORAGE_ERROR_RECORD errors{};
             queue->RetrieveErrorRecord(&errors);
             // Explicit D3D12 -> CUDA external semaphore establishes interop visibility.
@@ -438,6 +458,7 @@ struct wds_directstorage_loader::impl {
             }
             copied += batch;
         }
+        if (verify && reference) verified_bytes += bytes;
         loaded_bytes += bytes; ++loaded_tensors;
         if (direct) final_bytes += bytes;
         elapsed += std::chrono::steady_clock::now() - start;

@@ -182,7 +182,9 @@ internal sealed class PoeticBackend : IAsyncDisposable
                 RuntimePort.EnsureAvailable(Port);
                 ModelResidencyManager.Apply(start,plan,originalArguments);
                 quest=new QuestLog();
-                diagnostic?.Invoke("Model residency: "+plan.Mode);
+                diagnostic?.Invoke("Model residency: "+plan.Mode+"; DirectStorage="+
+                    (start.Environment.TryGetValue("WDS_LLAMA_DIRECTSTORAGE",out var dsMode)?dsMode:"unset")+"; final="+
+                    (start.Environment.TryGetValue("WDS_LLAMA_DIRECTSTORAGE_FINAL",out var finalMode)?finalMode:"unset")+"; load flags="+plan.Arguments);
                 owned=ManagedModelProcess.Start(start,line=>{
                     quest.Observe(line);
                     if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal))

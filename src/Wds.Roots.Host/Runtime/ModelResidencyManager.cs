@@ -137,9 +137,9 @@ internal sealed class ModelResidencyManager
         bool native=!explicitLoad&&!useMoe&&caps.LoadMode&&ChooseNativeStorage(medium,caps.NativeDirectStorage,true,
             settings.PreferDirectIoOnSsd&&overrideDs=="1",warm.Contains(key),IsQuarantined(key),metadata.total);
         // Windows b11960's ordinary dio flag does not guarantee unbuffered reads.
-        // The patched loader uses none (non-mapped) and its own DirectStorage queue.
+        // V2 preserves mapped allocation and replaces only eligible GPU tensor reads.
         bool useDirect=native||(!settings.RequireQualifiedNativeStorage&&!caps.NativeDirectStorage&&!caps.LegacyNativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
-        if(!explicitLoad&&(caps.NativeDirectStorage||caps.LegacyNativeDirectStorage)){
+        if(!explicitLoad&&(caps.NativeDirectStorage||caps.LegacyNativeDirectStorage||settings.RequireQualifiedNativeStorage)){
             empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
             // Shared final allocations are disabled in v2 until independently
             // qualified. The staged path keeps the ordinary mmap allocation.
