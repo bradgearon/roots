@@ -806,4 +806,67 @@ foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-se
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')
+
+# Warm only actual CPU-resident mapped ranges while the GPU weight queue runs.
+# The future owns the worker lifetime even on cancellation/exception.
+Edit-Source 'src/llama-model.cpp' 'wds_host_prefetch_task' {
+    param($s)
+    $s=Replace-One $s '    ctx_bufs.reserve(ml.ctx_map.size());' @'
+    ctx_bufs.reserve(ml.ctx_map.size());
+#ifdef WDS_LLAMA_VULKAN_BAR
+    const size_t wds_host_budget = ml.use_mmap && !ml.no_alloc && !use_mlock
+        ? wds_vulkan_host_prefetch_budget() : 0;
+    size_t wds_host_bytes = 0;
+    bool wds_host_has_gpu = false;
+    llama_memory_ranges wds_host_ranges;
+#endif
+'@
+    $s=Replace-One $s '        std::vector<ggml_backend_buffer_t> buf_ptrs;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if (wds_host_budget && !ctx_key.lazy) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    !ggml_backend_buft_is_host(buft)) {
+                wds_host_has_gpu = true;
+            }
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                for (uint32_t idx = 0; idx < ml.mappings.size() && wds_host_bytes < wds_host_budget; ++idx) {
+                    const auto & mapping = ml.mappings.at(idx);
+                    for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
+                        if (range.first >= range.last || range.last > mapping->size()) continue;
+                        const size_t bytes = std::min(range.last - range.first, wds_host_budget - wds_host_bytes);
+                        if (!bytes) break;
+                        wds_host_ranges.push_back({static_cast<const char *>(mapping->addr()) + range.first, bytes});
+                        wds_host_bytes += bytes;
+                    }
+                }
+            }
+        }
+#endif
+        std::vector<ggml_backend_buffer_t> buf_ptrs;
+'@
+    $s=Replace-One $s '    // load tensor data' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    std::future<void> wds_host_prefetch_task;
+    if (wds_host_has_gpu && wds_host_bytes) {
+        wds_host_prefetch_task = wds_vulkan_host_prefetch_start(std::move(wds_host_ranges), wds_host_bytes);
+    }
+#endif
+    // load tensor data
+'@
+    Replace-One $s @'
+    if (use_mmap_buffer) {
+        for (auto & mapping : ml.mappings) {
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if (wds_host_prefetch_task.valid()) wds_host_prefetch_task.wait();
+#endif
+    if (use_mmap_buffer) {
+        for (auto & mapping : ml.mappings) {
+'@
+}
+Edit-Source 'common/arg.cpp' 'wds-vulkan-host-prefetch-v1' {
+    param($s)
+    Replace-One $s 'wds-vulkan-large-request-v1: explicit model WDS_NVME_CHUNK_KIB=4..65536; default unchanged\n' 'wds-vulkan-large-request-v1: explicit model WDS_NVME_CHUNK_KIB=4..65536; default unchanged\nwds-vulkan-host-prefetch-v1: optional bounded CPU weight page prefetch WDS_NVME_HOST_PREFETCH_MIB\n'
+}
+
 Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter with bounded overlapped I/O.'
