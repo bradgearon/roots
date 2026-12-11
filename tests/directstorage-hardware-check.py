@@ -22,14 +22,15 @@ def request(port, route, payload=None, timeout=10):
         return json.load(response)
 
 def run(exe, model, log, mode, port, timeout):
-    enabled = mode != "mapped"
+    enabled = mode in ("staged", "final")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", port))
     env = dict(os.environ)
     env = {k: v for k, v in env.items() if not k.upper().startswith("LLAMA_ARG_")}
     env["WDS_LLAMA_DIRECTSTORAGE"] = "1" if enabled else "0"
     env["WDS_LLAMA_DIRECTSTORAGE_FINAL"] = "1" if mode == "final" else "0"
-    env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1"
+    env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1" if enabled else "0"
+    env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
     args = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
             "--load-mode", "none" if mode == "final" else "mmap", "-ngl", "all",
             "--ctx-size", "2048", "--parallel", "1", "--no-warmup", "--fit", "off"]
@@ -77,7 +78,12 @@ def run(exe, model, log, mode, port, timeout):
     verified_bytes = sum(int(x) for x in re.findall(r"WDS DirectStorage: verified GPU bytes=(\d+)", text))
     if final_bytes + staged_bytes != total_bytes:
         raise RuntimeError(f"Inconsistent transfer counters; see {log}")
-    return {"mode": mode, "ready_seconds": ready, "outputs": outputs,
+    probes = []
+    for line in re.findall(r"WDS GDS probe: ([^\r\n]+)", text):
+        fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+        if fields:
+            probes.append({k: int(v) if re.fullmatch(r"-?\d+", v) else v for k, v in fields.items()})
+    return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes,
             "final_bytes": final_bytes, "staged_bytes": staged_bytes, "verified_bytes": verified_bytes,
             "directstorage_tensors": sum(int(x[0]) for x in matches),
             "directstorage_bytes": sum(int(x[1]) for x in matches),
@@ -91,11 +97,31 @@ def main():
     parser.add_argument("--timeout", default=180, type=int)
     parser.add_argument("--minimum-staged-mib", default=1, type=int,
                         help="Require at least this much staged transfer; increase for release qualification.")
+    parser.add_argument("--gds-probe", action="store_true", help="Load actual CUDA model weights and query NVIDIA driver capabilities; never qualify native storage DMA.")
     opt = parser.parse_args()
     engine, model = opt.engine.resolve(strict=True), opt.model.resolve(strict=True)
     folder = Path(tempfile.mkdtemp(prefix="wds-dstorage-"))
     if opt.minimum_staged_mib < 1:
         parser.error("--minimum-staged-mib must be positive")
+    if opt.gds_probe:
+        # Only launch the ordinary mapped loader. The native hook asks the
+        # CUDA driver about existing weight buffers; no DirectStorage transfer.
+        probe = run(engine, model, folder / "gds-probe.log", "gds-probe", opt.port, opt.timeout)
+        mapped = run(engine, model, folder / "mapped.log", "mapped", opt.port, opt.timeout)
+        parity = [x["tokens"] for x in probe["outputs"]] == [x["tokens"] for x in mapped["outputs"]]
+        records = probe["gds_probes"]
+        observed = bool(records) and all(
+            {"cuda", "context", "driver", "rdma", "vmm_rdma", "pointer_rdma", "confirmed_nvme", "provider", "native_peer_bytes"} <= set(p)
+            and p["cuda"] == p["context"] and p["driver"] > 0
+            and p["provider"] == "absent" and p["native_peer_bytes"] == 0 for p in records)
+        ok = observed and parity and not mapped["gds_probes"] and not probe["directstorage_bytes"] and not mapped["directstorage_bytes"]
+        report = {"probe_completed": ok, "native_peer_dma_qualified": False,
+                  "greedy_token_parity": parity, "probe": probe, "mapped": mapped,
+                  "note": "A completed probe is not a native DMA transfer. Windows storage-provider mapping is still unavailable."}
+        (folder / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        print("Report:", folder / "report.json")
+        return 0 if ok else 1
     # First run has no intentional prewarming by another test.
     staged = run(engine, model, folder / "staged.log", "staged", opt.port, opt.timeout)
     mapped = run(engine, model, folder / "mapped.log", "mapped", opt.port, opt.timeout)

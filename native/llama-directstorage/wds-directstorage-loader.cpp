@@ -6,6 +6,7 @@
 #include <dstorage.h>
 #include <wrl/client.h>
 #include <cuda_runtime_api.h>
+#include <cuda.h>
 #include <io.h>
 #include <algorithm>
 #include <array>
@@ -17,6 +18,8 @@
 #include <winioctl.h>
 #include <stdexcept>
 #include <string>
+#include <set>
+#include <tuple>
 #include <vector>
 #include "wds-directstorage-loader.h"
 #include "llama-mmap.h"
@@ -51,7 +54,7 @@ bool equal_file(const BY_HANDLE_FILE_INFORMATION & a, const BY_HANDLE_FILE_INFOR
         a.nFileSizeHigh == b.nFileSizeHigh && a.nFileSizeLow == b.nFileSizeLow &&
         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
 }
-bool confirmed_ssd(HANDLE file) {
+bool confirmed_ssd(HANDLE file, bool nvme_only = false) {
     std::vector<wchar_t> volume(32768);
     DWORD n = GetFinalPathNameByHandleW(file, volume.data(), DWORD(volume.size()), VOLUME_NAME_GUID);
     if (!n || n >= volume.size() || std::wcsncmp(volume.data(), L"\\\\?\\Volume{", 11) != 0) return false;
@@ -86,6 +89,7 @@ bool confirmed_ssd(HANDLE file) {
             returned < offsetof(STORAGE_DEVICE_DESCRIPTOR, BusType) + sizeof(STORAGE_BUS_TYPE)) return false;
         const auto bus = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR *>(descriptor.data())->BusType;
         if (bus == BusTypeNvme) continue;
+        if (nvme_only) return false;
         if (bus == BusTypeUnknown || bus == BusTypeVirtual || bus == BusTypeFileBackedVirtual || bus == BusTypeSpaces) return false;
         query.PropertyId = StorageDeviceSeekPenaltyProperty;
         DEVICE_SEEK_PENALTY_DESCRIPTOR penalty{};
@@ -98,6 +102,62 @@ bool enabled() {
     const char * v = std::getenv("WDS_LLAMA_DIRECTSTORAGE");
     return v && std::strcmp(v, "1") == 0;
 }
+bool gds_probe_enabled() {
+    const char * v = std::getenv("WDS_LLAMA_GDS_PROBE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+// Read-only CUDA Driver API interrogation, not an NVMe peer mapping.
+// The Windows kernel peer-memory interface required by nvidia-fs has no
+// documented storage-provider equivalent. No physical addresses are guessed.
+struct gds_driver_probe {
+    int version = -1, context_device = -1, tcc = -1;
+    int rdma = -1, vmm_rdma = -1, dmabuf = -1, flush = -1, ordering = -1;
+    int pointer_rdma = -1;
+    char pci[32] = "unknown";
+};
+gds_driver_probe query_gds_driver(int id, const void * ptr) {
+    gds_driver_probe out;
+    device_scope scope(id);
+    if (!scope.valid) return out;
+    // Use the installed NVIDIA user-mode driver, not a new CUDA context,
+    // not an undocumented IOCTL, and not a GPU virtual address as a bus address.
+    static HMODULE driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!driver) return out;
+    auto get_version = reinterpret_cast<decltype(&cuDriverGetVersion)>(GetProcAddress(driver, "cuDriverGetVersion"));
+    auto get_device = reinterpret_cast<decltype(&cuCtxGetDevice)>(GetProcAddress(driver, "cuCtxGetDevice"));
+    auto get_attr = reinterpret_cast<decltype(&cuDeviceGetAttribute)>(GetProcAddress(driver, "cuDeviceGetAttribute"));
+    auto get_pointer = reinterpret_cast<decltype(&cuPointerGetAttribute)>(GetProcAddress(driver, "cuPointerGetAttribute"));
+    auto get_pci = reinterpret_cast<decltype(&cuDeviceGetPCIBusId)>(GetProcAddress(driver, "cuDeviceGetPCIBusId"));
+    if (get_version) {
+        int v = 0;
+        if (get_version(&v) == CUDA_SUCCESS) out.version = v;
+    }
+    CUdevice device{};
+    if (!get_device || get_device(&device) != CUDA_SUCCESS) return out;
+    out.context_device = device;
+    if (device != id) return out;
+    auto attr = [&](CUdevice_attribute key) {
+        int v = 0;
+        return get_attr && get_attr(&v, key, device) == CUDA_SUCCESS ? v : -1;
+    };
+    out.tcc = attr(CU_DEVICE_ATTRIBUTE_TCC_DRIVER);
+    out.rdma = attr(CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED);
+    out.vmm_rdma = attr(CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED);
+    out.dmabuf = attr(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED);
+    out.flush = attr(CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS);
+    out.ordering = attr(CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING);
+    unsigned int capable = 0;
+    if (get_pointer && get_pointer(&capable, CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE,
+            reinterpret_cast<CUdeviceptr>(ptr)) == CUDA_SUCCESS) out.pointer_rdma = capable ? 1 : 0;
+    if (get_pci) {
+        char bus[32]{};
+        if (get_pci(bus, sizeof(bus), device) == CUDA_SUCCESS)
+            std::memcpy(out.pci, bus, sizeof(out.pci));
+    }
+    return out;
+}
+
 using factory_function = decltype(&DStorageGetFactory);
 factory_function runtime_factory() {
     // Keep the redistributable loaded for the lifetime of its worker threads.
@@ -151,6 +211,9 @@ bool cuda_target(ggml_tensor * tensor, size_t bytes, int & device) {
 struct wds_directstorage_loader::impl {
     int device_id = -1;
     bool disabled = false;
+    const bool directstorage_requested = enabled();
+    const bool probe_requested = gds_probe_enabled();
+    std::set<std::tuple<int, uintptr_t, int>> probed;
     bool initialized = false;
     bool direct = false;
     ComPtr<IDStorageFactory> factory;
@@ -309,10 +372,30 @@ struct wds_directstorage_loader::impl {
             throw std::runtime_error("WDS DirectStorage CUDA ownership handoff failed; restart mapped");
     }
 
+    void probe(const llama_file & file, ggml_tensor * tensor, int id) {
+        if (!probe_requested || !ggml_is_contiguous(tensor) ||
+            ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return;
+        const int fd = file.file_id();
+        if (fd < 0) return;
+        auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(tensor->buffer));
+        if (!probed.emplace(id, base, fd).second) return;
+        HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        const bool nvme = original && original != INVALID_HANDLE_VALUE && confirmed_ssd(original, true);
+        const auto gpu = query_gds_driver(id, tensor->data);
+        // -1 = unknown/unsupported query, not a negative hardware determination.
+        // A positive pointer capability does not authorize third-party DMA.
+        LLAMA_LOG_INFO("WDS GDS probe: cuda=%d context=%d driver=%d tcc=%d pci=%s rdma=%d vmm_rdma=%d dmabuf=%d pointer_rdma=%d flush=%d ordering=%d confirmed_nvme=%d provider=absent native_peer_bytes=0\n",
+            id, gpu.context_device, gpu.version, gpu.tcc, gpu.pci, gpu.rdma, gpu.vmm_rdma, gpu.dmabuf,
+            gpu.pointer_rdma, gpu.flush, gpu.ordering, nvme ? 1 : 0);
+    }
     bool load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes, const void * reference) {
-        if (disabled || bytes < minimum_tensor || offset > file.size() || bytes > file.size() - offset) return false;
+        if ((!probe_requested && (disabled || bytes < minimum_tensor)) ||
+            !bytes || offset > file.size() || bytes > file.size() - offset) return false;
         int id = -1;
         if (!cuda_target(tensor, bytes, id)) return false;
+        // Observe the actual engine-owned GGUF allocation; do not modify it.
+        probe(file, tensor, id);
+        if (!directstorage_requested || disabled || bytes < minimum_tensor) return false;
         if (initialized && device_id != id) return false; // one GPU context per loader call
         ID3D12Resource * destination = final_enabled() ? final_resource(tensor) : nullptr;
         // The staged route is deliberately restricted to mapped input, with
@@ -467,7 +550,7 @@ struct wds_directstorage_loader::impl {
 };
 
 wds_directstorage_loader::wds_directstorage_loader() {
-    if (enabled()) p = std::make_unique<impl>();
+    if (enabled() || gds_probe_enabled()) p = std::make_unique<impl>();
 }
 wds_directstorage_loader::~wds_directstorage_loader() = default;
 bool wds_directstorage_loader::load(const llama_file & file, size_t offset, ggml_tensor * tensor, size_t bytes, const void * reference) {
