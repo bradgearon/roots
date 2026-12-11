@@ -194,7 +194,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
                     (start.Environment.TryGetValue("WDS_LLAMA_DIRECTSTORAGE_FINAL",out var finalMode)?finalMode:"unset")+"; load flags="+plan.Arguments);
                 owned=ManagedModelProcess.Start(start,line=>{
                     quest.Observe(line);
-                    if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal)||line.Contains("WDS Vulkan BAR:",StringComparison.Ordinal))
+                    if(line.Contains("WDS DirectStorage:",StringComparison.Ordinal)||line.Contains("WDS Vulkan BAR:",StringComparison.Ordinal)||line.Contains("WDS Vulkan storage",StringComparison.Ordinal))
                         RootsDailyLog.Write("Lotus",line);
                     diagnostic?.Invoke(line.Replace(secret,"[redacted]",StringComparison.OrdinalIgnoreCase));
                 },name:"Poetic Lotus");

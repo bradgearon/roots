@@ -165,7 +165,7 @@ struct wds_vulkan_bar_loader::impl {
         }
         // Reopen the same actual model, sharing reads only. Never bypass
         // filesystem permissions or submit raw disk requests.
-        cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,FILE_ATTRIBUTE_NORMAL));
+        cached_source.reset(ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ,0));
         if (!cached_source.valid() || !GetFileInformationByHandle(cached_source.h,&after) || !same_file(before,after)) {
             cached_source.reset(); buffered_failed=true;
         }

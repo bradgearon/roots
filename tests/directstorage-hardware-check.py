@@ -1,4 +1,4 @@
-"""Windows NVIDIA hardware acceptance. Requires real GGUF on a local SSD.
+"""Windows GPU storage hardware acceptance. Requires real GGUF on a local SSD.
 Run when the desktop GPU is idle. No model download, no unrelated process termination.
 Timing is observed for the current OS cache state; this does not flush the cache."""
 import argparse
@@ -94,7 +94,17 @@ def run(exe, model, log, mode, port, timeout, device=None):
     vk = {key: sum(int(row[i]) for row in vk_paths) for i, key in enumerate(
         ("tensors", "accepted_bytes", "edge_bytes", "verified_bytes", "skipped", "failures"))}
     vk["read_ms"] = sum(float(row[6]) for row in vk_paths)
-    return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk,
+    keys = ("tensors", "unbuffered_bytes", "buffered_bytes", "edge_bytes",
+            "verified_bytes", "candidate_bytes", "fallback_bytes", "shared_memory_bytes",
+            "skipped", "unbuffered_failures", "buffered_failures")
+    rows = re.findall(r"WDS Vulkan storage v2: tensors=(\d+) unbuffered_bytes=(\d+) buffered_bytes=(\d+) edge_bytes=(\d+) verified_bytes=(\d+) candidate_bytes=(\d+) fallback_bytes=(\d+) shared_memory_bytes=(\d+) skipped=(\d+) unbuffered_failures=(\d+) buffered_failures=(\d+) read_ms=([\d.]+) native_p2p_qualified=false", text)
+    portable = {key: sum(int(row[i]) for row in rows) for i, key in enumerate(keys)}
+    portable["read_ms"] = sum(float(row[len(keys)]) for row in rows)
+    portable["completed_bytes"] = portable["unbuffered_bytes"] + portable["buffered_bytes"] + portable["edge_bytes"]
+    if portable["completed_bytes"] + portable["fallback_bytes"] != portable["candidate_bytes"]:
+        raise RuntimeError(f"Inconsistent Vulkan storage coverage; see {log}")
+    portable["record_count"] = len(rows)
+    return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk, "portable_vulkan_storage": portable,
             "final_bytes": final_bytes, "staged_bytes": staged_bytes, "verified_bytes": verified_bytes,
             "directstorage_tensors": sum(int(x[0]) for x in matches),
             "directstorage_bytes": sum(int(x[1]) for x in matches),
@@ -110,8 +120,9 @@ def main():
                         help="Require at least this much staged transfer; increase for release qualification.")
     parser.add_argument("--gds-probe", action="store_true", help="Load actual CUDA model weights and query NVIDIA driver capabilities; never qualify native storage DMA.")
     parser.add_argument("--vulkan-bar", action="store_true", help="Verify native Vulkan model loading into mapped GPU memory.")
-    parser.add_argument("--device", default="Vulkan0", help="NVIDIA Vulkan device from --list-devices.")
+    parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
+    parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify final-mapped-destination reads even if unbuffered bytes are below threshold; never claim peer DMA.")
     opt = parser.parse_args()
     if opt.gds_probe and opt.vulkan_bar:
         parser.error("select one experiment")
@@ -130,9 +141,23 @@ def main():
                      and vk["verified_bytes"] == vk["accepted_bytes"] and vk["failures"] == 0
                      and mapped["vulkan_bar"]["accepted_bytes"] == 0
                      and experimental["directstorage_bytes"] == mapped["directstorage_bytes"] == 0 and parity)
-        report = {"vulkan_read_qualified": qualified, "native_p2p_qualified": False,
+        portable = experimental["portable_vulkan_storage"]
+        if portable["record_count"]:
+            baseline = mapped["portable_vulkan_storage"]
+            complete = portable["completed_bytes"]
+            coverage_ok = (complete >= opt.minimum_vulkan_mib * 1024**2
+                           and portable["verified_bytes"] == complete
+                           and baseline["completed_bytes"] == 0
+                           and experimental["directstorage_bytes"] == mapped["directstorage_bytes"] == 0 and parity)
+            unbuffered_ok = coverage_ok and portable["unbuffered_bytes"] >= opt.minimum_vulkan_mib * 1024**2
+            qualified = coverage_ok and (unbuffered_ok or opt.allow_buffered_only)
+        else:
+            coverage_ok = qualified
+            unbuffered_ok = qualified
+        report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
+                  "vulkan_unbuffered_qualified": unbuffered_ok, "native_p2p_qualified": False,
                   "greedy_token_parity": parity, "experimental": experimental, "mapped": mapped,
-                  "note": "Verified model bytes and inference are not proof of physical SSD peer DMA."}
+                  "note": "Buffered and unbuffered reads are accounted separately; shared-memory GPU bytes are not discrete VRAM. Verified bytes and inference are not proof of physical SSD peer DMA."}
         (folder / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         print("Report:", folder / "report.json")

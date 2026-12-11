@@ -21,8 +21,10 @@ jobs:
           $backend=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/ggml-vulkan.cpp -Raw
           $arg=Get-Content build/llama-vulkan-b11960/common/arg.cpp -Raw
           if ([regex]::Matches($loader,'vulkan_bar.load\(').Count -ne 1) { throw "Vulkan load hook missing or duplicated" }
-          if ([regex]::Matches($backend,'wds_vk_bar_read_v1').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
-          if (!$arg.Contains('wds-vulkan-bar-v1') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          $inc=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc -Raw
+          if ([regex]::Matches($backend,'#include "wds-vulkan-bar-backend.inc"').Count -ne 1 -or [regex]::Matches($inc,'wds_vk_bar_read_v2').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
+          if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          if ($inc.Contains('vendor_id!=VK_VENDOR_ID_NVIDIA')) { throw "Legacy vendor gate remains" }
           python -m py_compile tests/directstorage-hardware-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
       - name: Compile file reader against Windows SDK and pinned llama headers

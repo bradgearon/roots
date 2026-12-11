@@ -1,65 +1,89 @@
-# Experimental native Vulkan NVIDIA backend and mapped NVMe reads
+# Portable Vulkan engine and experimental local NVMe weight reads
 
-Build the patched pinned b11960 engine with the Vulkan SDK, Visual Studio
-C++ and CMake. CUDA and DirectStorage are not linked in this build.
+The default new build is Vulkan on this branch. Explicitly select CUDA
+for existing CUDA-specific kernels or Cpu for a CPU-only engine.
 
-    .\scripts\Build-PoeticQuest.ps1 -Backend Vulkan
+    .\scripts\Build-PoeticQuest.ps1
+    .\scripts\Build-PoeticQuest.ps1 -Backend Cuda
 
-The default output tree is %LOCALAPPDATA%\Roots\engines\llama-quest-b11960-vulkan-build.
-CUDA remains the default backend and the build trees are isolated.
-Use the printed server path and select the NVIDIA GPU from --list-devices.
+Build with the Vulkan SDK, Visual Studio C++ and CMake. Vulkan does not
+link CUDA or Microsoft DirectStorage. The default output tree is
+%LOCALAPPDATA%\Roots\engines\llama-quest-b11960-vulkan-build; existing
+CUDA installation and engine mappings are not overwritten.
+
+Upstream b11960 Windows x64 ZIP asset sizes (official GitHub release):
+Vulkan 37,345,851 bytes (35.62 MiB); CUDA 12.4 engine 279,763,224 bytes
+plus 391,443,627 bytes redistributable (640.11 MiB total); CUDA 13.4
+engine 164,986,387 bytes plus 423,535,356 bytes redistributable
+(561.26 MiB total). Approximately 94% download reduction. Models and
+installed vendor display drivers are excluded. Roots build size must
+be measured separately.
+https://github.com/ggml-org/llama.cpp/releases/tag/b11960
+
+## Experimental storage path
+
+Enable once in the environment of the Roots host or standalone server:
 
     $env:WDS_LLAMA_VULKAN_BAR='1'
     & "<Vulkan llama-server.exe>" -m "<local NVMe GGUF>" --device Vulkan0 --load-mode mmap -ngl all --host 127.0.0.1 --port 18081
 
-This adapter uses the existing upstream Vulkan allocator's host-visible,
-host-coherent, device-local memory on a discrete NVIDIA GPU. There is no
-CUDA import or duplicate backing allocation. It accepts only original
-owned contiguous weights, not CPU, lazy, views, imported host memory or
-other vendors. It reopens the actual read-only GGUF handle unbuffered
-and checks a single physical NVMe extent, identity, alignment and bounds.
-Only the sector-aligned interior of a tensor is submitted. Unaligned
-edges use the normal mapped bytes. Incompatible allocations or offsets
-fall back to the original loader; a failed synchronous read is overwritten
-by the full tensor on that path. Explicit opt-in disables eager mapping
-prefetch but leaves normal mapped fallback intact. No production readback.
+Use --list-devices to select the actual physical GPU. Unqualified
+unbuffered reads remain opt-in, not a production default. Set the flag
+to 0 to restore upstream loading. The manager admits every model size
+on confirmed NVMe in v2, including warm reloads and eligible shards of
+mixed-media models. Each actual file is independently checked by the
+native reader; a non-NVMe file retains mapped fallback. Explicit
+operator flags, lazy/CPU experts, mlock/check-tensors, CPU allocations
+and native state compatibility remain authoritative.
 
-WDS_LLAMA_VULKAN_BAR_VERIFY=1 enables independent Vulkan device readback
-of accepted aligned ranges, with bounded host scratch. A mismatch fails
-the model load. Transfer logs distinguish accepted, edge and verified
-bytes and always report native_p2p_qualified=false. The Windows I/O stack
-may reject BAR memory or internally stage the request; Vulkan device-local
-flags and byte parity do not prove physical residency or SSD peer DMA.
-GGUF offsets may not match GPU sector residues, so accepted coverage can
-be zero even when the standalone BAR experiment succeeds.
+The capability gate now checks owned contiguous Vulkan weight storage
+with DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT on either a discrete
+or integrated GPU. There is no NVIDIA vendor-ID gate. Software Vulkan
+devices, host imports, unsupported memory and tensor views do not enter
+the experimental path. A unified-memory GPU shares system RAM; its
+allocation must not be reported as discrete VRAM.
 
-Use exact native slots; Roots CUDA-specific paired sparse KV kernels
-and automatic CUDA device routing are not ported. Hardware qualification
-uses an explicit Vulkan device. No automatic change to the current CUDA
-installation. The installed NVIDIA driver and Vulkan runtime remain
-necessary. The Vulkan SDK is a build dependency; package size and
-inference performance must be measured from actual built binaries.
+1. Prefer unbuffered reads into the exact sector-aligned interior when
+   source and mapped destination residues are compatible.
+2. Use buffered ReadFile into the same final mapped GPU destination for
+   incompatible alignment or rejected unbuffered I/O, without a new
+   application-level scratch allocation. Windows can internally stage
+   these bytes. This route is not unbuffered or physical peer DMA.
+3. If the file, allocation or I/O is unsupported, the upstream loader
+   overwrites the entire tensor. Partial synchronous failures never
+   publish a partial tensor. No raw disk access or writes.
+
+The native adapter verifies actual source file identity and confirmed
+single-extent physical NVMe. Unaligned edges on successful unbuffered
+reads use existing mapped source bytes. Coverage counters account for
+unbuffered, buffered, edge, fallback, candidate, shared-memory and
+verified bytes separately. Experimental mode suppresses eager file
+prefetch. Production loading does not copy GPU bytes back for testing.
+
+## Hardware qualification
+
+    python .\tests\directstorage-hardware-check.py --vulkan-bar --device Vulkan0 --engine "<Vulkan llama-server.exe>" --model "<local NVMe GGUF>"
+
+Verify every accepted tensor byte and greedy token IDs versus ordinary
+Vulkan loading. The default requires 1 MiB of successful unbuffered reads;
+--minimum-vulkan-mib adjusts this. --allow-buffered-only permits
+qualification of the broader final-destination path while keeping
+unbuffered qualification separate. On UMA, upstream verification can
+read the shared mapping rather than a dedicated GPU-to-CPU copy.
+No report claims native P2P qualification. Even successful unbuffered
+reads may use kernel staging or nonresident allocations. Actual SSD DMA
+addresses and physical residency still require hardware/driver evidence.
+
+The current adapter is Windows x64-specific. Vulkan compute itself is
+portable to other supported GPUs and OSes, but Linux/Android storage
+backends, CPU-only paths, separate GPU selection/admission and the Roots
+CUDA-specific paired sparse KV kernels require their own implementation
+or fallback. Exact native slots are supported; never silently translate
+CUDA device ordinals to Vulkan ordinals. Existing explicitly configured
+engines are preserved. Full GPU inference, package size and performance
+of the patched build require separate hardware validation.
 
 References:
 https://learn.microsoft.com/windows/win32/fileio/file-buffering
 https://docs.vulkan.org/spec/latest/chapters/memory.html
 https://docs.vulkan.org/guide/latest/synchronization_examples.html
-
-## Full-model hardware acceptance
-
-    python .\tests\directstorage-hardware-check.py --vulkan-bar --device Vulkan0 --engine "<Vulkan llama-server.exe>" --model "<local NVMe GGUF>"
-
-The test starts only its own server, checks the GPU-readback byte counters
-and greedy token IDs against normal Vulkan mapped loading. It fails if
-fewer than 1 MiB was accepted, any submitted read failed, verification
-did not cover all accepted bytes, or the token comparison failed. The
-threshold can be increased with --minimum-vulkan-mib. No hardware success
-is claimed until the test is run; native_p2p_qualified is always false.
-
-The managed model residency policy recognizes the patched engine marker
-and explicitly opts into BAR reads on confirmed NVMe when requested,
-with mapped restart/quarantine support. The managed path disables full
-readback. Exact native slots only: the Roots host rejects paired CUDA KV
-and CUDA-assigned GPU IDs for a Vulkan engine instead of silently using
-the wrong device. Use the standalone explicit-device command until
-Astro can identify the same physical GPU across the two backends.
