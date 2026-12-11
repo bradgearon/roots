@@ -127,25 +127,32 @@ Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.context(' {
         size_done += vulkan_bar.flush();
 '@
 }
-Edit-Source 'src/llama-model-loader.h' 'wds_storage_extents;' {
-    param($s)
-    $s=Replace-One $s '#include "llama-mmap.h"' @'
+# Revert the v4 header-layout change on an already patched checkout.
+# A clean source never acquires that field.
+$loaderHeader=Join-Path $source 'src/llama-model-loader.h'
+$h=[IO.File]::ReadAllText($loaderHeader).Replace([string][char]13,'')
+if($h.Contains('wds_storage_extents;')){
+    $h=Replace-One $h @'
 #include "llama-mmap.h"
 #include "wds-vulkan-bar-loader.h"
-'@
-    Replace-One $s '    llama_files files;' @'
+'@ '#include "llama-mmap.h"'
+    $h=Replace-One $h @'
     llama_files files;
     std::unordered_map<const ggml_tensor *,wds_nvme_extent> wds_storage_extents;
-'@
+'@ '    llama_files files;'
+    [IO.File]::WriteAllText($loaderHeader,$h,$utf8)
 }
-Edit-Source 'src/llama-model-loader.cpp' 'wds_storage_extents.find(cur)' {
-    param($s)
-    Replace-One $s '            if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done)) {' @'
+$loaderPath=Join-Path $source 'src/llama-model-loader.cpp'
+$loaderText=[IO.File]::ReadAllText($loaderPath).Replace([string][char]13,'')
+if($loaderText.Contains('wds_storage_extents.find(cur)')){
+    $loaderText=Replace-One $loaderText @'
             const auto storage_extent = wds_storage_extents.find(cur);
             if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done,
                     storage_extent == wds_storage_extents.end() ? nullptr : &storage_extent->second)) {
-'@
+'@ '            if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done)) {'
+    [IO.File]::WriteAllText($loaderPath,$loaderText,$utf8)
 }
+
 Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
     param($s)
     $s=Replace-One $s '#include "llama-model-loader.h"' @'
@@ -178,6 +185,38 @@ Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_allocate(ml' {
         } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
+'@
+}
+Edit-Source 'src/llama-model.cpp' 'wds_sector_scope storage_scope;' {
+    param($s)
+    Replace-One $s 'bool llama_model_base::load_tensors(llama_model_loader & ml) {' @'
+bool llama_model_base::load_tensors(llama_model_loader & ml) {
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_sector_scope storage_scope;
+#endif
+'@
+}
+# Synchronous tracing before/after the metadata constructor. It is
+# available even when experimental storage itself is disabled.
+Edit-Source 'src/llama.cpp' 'wds_vulkan_trace("metadata constructor begin")' {
+    param($s)
+    $s=Replace-One $s '#include "llama-model-loader.h"' @'
+#include "llama-model-loader.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#endif
+'@
+    $s=Replace-One $s '        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_vulkan_trace("metadata constructor begin");
+#endif
+        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+'@
+    Replace-One $s '        ml.lazy.mode = params.lazy_mode;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_vulkan_trace("metadata constructor complete");
+#endif
+        ml.lazy.mode = params.lazy_mode;
 '@
 }
 Edit-Source 'src/CMakeLists.txt' 'wds-vulkan-bar-loader.cpp' {

@@ -30,8 +30,8 @@ jobs:
           $model=Get-Content build/llama-vulkan-b11960/src/llama-model.cpp -Raw
           $header=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.h -Raw
           if ([regex]::Matches($model,'wds_vulkan_bar_allocate\(ml').Count -ne 1 -or
-              [regex]::Matches($loader,'wds_storage_extents.find\(cur\)').Count -ne 1 -or
-              !$header.Contains('wds_storage_extents;') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
+              [regex]::Matches($model,'wds_sector_scope storage_scope;').Count -ne 1 -or
+              $header.Contains('wds_storage_extents;') -or $loader.Contains('wds_storage_extents.find(cur)') -or !$inc.Contains('wds_vk_bar_buffer_v4') -or
               !$arg.Contains('wds-vulkan-sector-v4')) { throw "Sector layout hooks missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }

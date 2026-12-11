@@ -272,3 +272,21 @@ last sector can make strict 100% fail; do not round it up or infer it
 from a successful inference. The fast path does not require readback.
 Full-engine compilation and GPU qualification are separate from the
 pure planner and ordinary-file queue tests.
+
+
+## Startup regression diagnostic
+
+The first v4 hardware attempt exited with Windows fail-fast status
+0xC0000409, even with WDS_NVME_SECTOR_LAYOUT=0. That status alone
+does not identify the native fault. The sector metadata is now scoped
+to load_tensors on the invoking thread rather than stored in an added
+llama_model_loader member. The patch also removes that member on an
+existing v4 checkout. This restores the upstream loader object layout;
+it is a defensive change, not a confirmed root-cause diagnosis.
+WDS_NVME_TRACE=1 writes synchronous phase markers before and after
+metadata parsing, allocation, and storage batches, including when
+ordinary mapped mode is selected. The acceptance script prints native
+log tails and exit codes on failures, and --mapped-only isolates startup
+with experimental storage disabled. Disable trace logging for subsequent
+performance runs (WDS_NVME_TRACE=0). Rebuild all matching binaries after
+the layout migration; no model or user data is modified.

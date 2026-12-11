@@ -21,6 +21,18 @@ def request(port, route, payload=None, timeout=10):
     with opener.open(req, timeout=timeout) as response:
         return json.load(response)
 
+def startup_error(log, message):
+    # Logs are written by the native child directly to a file. Do not
+    # confuse its exception/abort with a Python interpreter failure.
+    try:
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+    except OSError:
+        tail = []
+    print(f"\nNative engine log: {log}", flush=True)
+    print("\n".join(tail) if tail else "(no native output)", flush=True)
+    return RuntimeError(f"{message}; see {log}")
+
+
 def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     enabled = mode in ("staged", "final")
     with socket.socket() as probe:
@@ -33,6 +45,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
     env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
+    env.setdefault("WDS_NVME_TRACE", "1")
     if batch_tensors is not None:
         env["WDS_NVME_BATCH_TENSORS"] = str(batch_tensors)
     if device is not None:
@@ -43,22 +56,24 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
             "--ctx-size", "2048", "--parallel", "1", "--no-warmup", "--fit", "off"]
     if device is not None:
         args += ["--device", device, "--split-mode", "none", "--main-gpu", "0"]
+    print(f"Starting {mode}: model={model} sector_layout={env.get('WDS_NVME_SECTOR_LAYOUT','default')}", flush=True)
+    print(f"Native log: {log}", flush=True)
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as output:
         proc = subprocess.Popen(args, cwd=exe.parent, env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             while time.monotonic() - started < timeout:
                 if proc.poll() is not None:
-                    raise RuntimeError(f"Owned engine exited {proc.returncode}; see {log}")
+                    raise startup_error(log, f"Owned engine exited {proc.returncode} (0x{proc.returncode & 0xffffffff:08X})")
                 try:
                     if request(port, "health", timeout=2).get("status") == "ok":
                         if proc.poll() is not None:
-                            raise RuntimeError(f"Engine exited during readiness; see {log}")
+                            raise startup_error(log, f"Engine exited during readiness: {proc.returncode}")
                         break
                 except (OSError, urllib.error.URLError, json.JSONDecodeError):
                     time.sleep(0.25)
             else:
-                raise TimeoutError(f"Owned engine not ready; see {log}")
+                raise startup_error(log, "Owned engine not ready before timeout")
             ready = time.monotonic() - started
             outputs = []
             for prompt in ["Complete the sentence: The sky is", "The sum of two and three is"]:
@@ -188,6 +203,7 @@ def main():
                         help="Require at least this much staged transfer; increase for release qualification.")
     parser.add_argument("--gds-probe", action="store_true", help="Load actual CUDA model weights and query NVIDIA driver capabilities; never qualify native storage DMA.")
     parser.add_argument("--vulkan-bar", action="store_true", help="Verify native Vulkan model loading into mapped GPU memory.")
+    parser.add_argument("--mapped-only", action="store_true", help="Run only ordinary mapped loading on the same Vulkan device, with experimental storage disabled.")
     parser.add_argument("--vulkan-fast", action="store_true", help="Compare experimental Vulkan loading WITHOUT full GPU readback against ordinary mapped loading; never mark byte-qualified.")
     parser.add_argument("--compare-fast", action="store_true", help="With --vulkan-bar, also benchmark fast mode without readback.")
     parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
@@ -204,12 +220,21 @@ def main():
         parser.error("coverage threshold requires a Vulkan experiment")
     if (opt.require_parallel_tensors or opt.compare_single_tensor or opt.compare_fast) and not opt.vulkan_bar:
         parser.error("tensor comparison options require --vulkan-bar")
-    if sum((opt.gds_probe,opt.vulkan_bar,opt.vulkan_fast))>1:
+    if sum((opt.gds_probe,opt.vulkan_bar,opt.vulkan_fast,opt.mapped_only))>1:
         parser.error("select one experiment")
     engine, model = opt.engine.resolve(strict=True), opt.model.resolve(strict=True)
     folder = Path(tempfile.mkdtemp(prefix="wds-dstorage-"))
     if opt.minimum_staged_mib < 1:
         parser.error("--minimum-staged-mib must be positive")
+    if opt.mapped_only:
+        if not re.fullmatch(r"Vulkan\d+",opt.device):
+            parser.error("require Vulkan device name")
+        mapped=run(engine,model,folder/"vulkan-mapped.log","mapped",opt.port,opt.timeout,opt.device)
+        report={"mapped":mapped,"native_p2p_qualified":False}
+        (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+        print(json.dumps(report,indent=2))
+        print("Report:",folder/"report.json")
+        return 0
     if opt.vulkan_bar or opt.vulkan_fast:
         help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
         if help_run.returncode or "wds-vulkan-bar-fast-v3" not in help_run.stdout:
