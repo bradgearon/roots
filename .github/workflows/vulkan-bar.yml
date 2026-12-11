@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,3 +45,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader compilation failed" }
           ctest --test-dir build/vulkan-bar-check -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "Overlapped I/O queue test failed" }
+      - name: Check separate shader archive cache and native link
+        shell: pwsh
+        run: |
+          ./native/vulkan-shaders/tests/check-cache.ps1 -Work "$PWD/build/shader-cache-check"
