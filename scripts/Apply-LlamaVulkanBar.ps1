@@ -53,21 +53,9 @@ if(!$v.Contains($inc)){
     [IO.File]::WriteAllText($vkPath,$v,$utf8)
 }
 Copy-Item (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc') -Force
-Edit-Source 'src/llama-model-loader.cpp' 'wds_vulkan_bar_loader vulkan_bar;' {
+Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.enqueue(' {
     param($s)
-    $s=Replace-One $s '#include "llama-model-loader.h"' @'
-#include "llama-model-loader.h"
-#ifdef WDS_LLAMA_VULKAN_BAR
-#include "wds-vulkan-bar-loader.h"
-#endif
-'@
-    $s=Replace-One $s '    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;' @'
-#ifdef WDS_LLAMA_VULKAN_BAR
-    wds_vulkan_bar_loader vulkan_bar;
-#endif
-    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
-'@
-    Replace-One $s '        if (from_mapping) {' @'
+    $old=@'
 #ifdef WDS_LLAMA_VULKAN_BAR
         if (from_mapping && !lmlocks && !check_tensors && !lazy.has(cur) && weight->tensor &&
                 ggml_nbytes(weight->tensor) == n_size && weight->tensor->type == cur->type &&
@@ -81,6 +69,46 @@ Edit-Source 'src/llama-model-loader.cpp' 'wds_vulkan_bar_loader vulkan_bar;' {
 #endif
         if (from_mapping) {
 '@
+    $new=@'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if (from_mapping && !lmlocks && !check_tensors && !lazy.has(cur) && weight->tensor &&
+                ggml_nbytes(weight->tensor) == n_size && weight->tensor->type == cur->type &&
+                cur->buffer && cur->data && !ggml_backend_buffer_is_host(cur->buffer)) {
+            const void * reference = static_cast<const uint8_t *>(mappings.at(weight->idx)->addr()) + weight->offs;
+            if (vulkan_bar.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done)) {
+                continue;
+            }
+        }
+        // Preserve ordering with every noneligible upstream tensor load.
+        size_done += vulkan_bar.flush();
+#endif
+        if (from_mapping) {
+'@
+    if($s.Contains('vulkan_bar.load(')){
+        $s=Replace-One $s $old $new
+    }else{
+        $s=Replace-One $s '#include "llama-model-loader.h"' @'
+#include "llama-model-loader.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#endif
+'@
+        $s=Replace-One $s '    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_vulkan_bar_loader vulkan_bar;
+#endif
+    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+'@
+        $s=Replace-One $s '        if (from_mapping) {' $new
+    }
+    # Flush before final validation, progress completion, unmap and cleanup.
+    $s=Replace-One $s '    // free temporary resources used for async uploads' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    size_done += vulkan_bar.flush();
+#endif
+    // free temporary resources used for async uploads
+'@
+    $s
 }
 Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
     param($s)

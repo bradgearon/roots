@@ -10,7 +10,10 @@ public:
     ~wds_vulkan_bar_loader();
     wds_vulkan_bar_loader(const wds_vulkan_bar_loader &) = delete;
     wds_vulkan_bar_loader & operator=(const wds_vulkan_bar_loader &) = delete;
-    bool load(const llama_file &, size_t offset, ggml_tensor *, size_t bytes, const void * reference);
+    // Schedule only already-owned mapped weights. No IO survives a call
+    // to flush(); the caller retains the model buffers and source mappings.
+    bool enqueue(const llama_file &, size_t offset, ggml_tensor *, size_t bytes, const void * reference, size_t & completed);
+    size_t flush();
 private:
     struct impl;
     std::unique_ptr<impl> p;

@@ -18,14 +18,16 @@ static bool wds_vk_bar_read(ggml_tensor * t,size_t bytes,wds_vk_bar_reader read,
     const auto offset=vk_tensor_offset(t);
     if (offset>buf->size || bytes>buf->size-offset) return false;
     std::lock_guard<std::recursive_mutex> lock(buf->device->mutex);
-    // Same load-time ownership as upstream's coherent mapped memcpy.
-    // Future queue submission publishes host writes. External DMA
-    // visibility/residency itself still needs hardware qualification.
+    // Private load-time capture. The caller owns the original weight
+    // allocation for the whole synchronous load_all_data scope and must
+    // drain all IO before any other backend work or source cleanup.
+    // Future queue submission publishes host writes; physical DMA remains
+    // unqualified. Never use this callback outside exclusive model loading.
     return read(opaque,static_cast<unsigned char *>(buf->ptr)+offset,bytes,buf->device->uma || kind==vk::PhysicalDeviceType::eIntegratedGpu);
 }
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
-    if (name && strcmp(name,"wds_vk_bar_read_v2")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
+    if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     return nullptr;
 }
 #endif

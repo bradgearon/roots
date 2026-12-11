@@ -13,6 +13,7 @@
 namespace wds_nvme {
 constexpr size_t MiB=1024ull*1024;
 constexpr size_t max_depth=32;
+constexpr size_t max_ranges=64;
 constexpr size_t max_inflight=64*MiB;
 struct settings {
     size_t depth=8;
@@ -35,14 +36,22 @@ inline settings from_environment() {
 }
 struct stats {
     uint64_t completed=0, requests=0;
-    size_t peak_pending=0, effective_depth=0, chunk_bytes=0;
+    size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0;
     DWORD error=ERROR_SUCCESS;
+};
+// Each entry has its own file offset and actual destination. No merged
+// reads may spill over tensor boundaries or into neighboring allocations.
+struct range {
+    uint64_t offset;
+    void * destination;
+    size_t bytes;
 };
 class queue {
     struct slot {
         OVERLAPPED ov{};
         HANDLE event=nullptr;
         DWORD size=0;
+        size_t region=0;
         bool active=false;
     };
     std::array<slot,max_depth> slots{};
@@ -72,75 +81,103 @@ public:
         }
         return true;
     }
-    bool run(HANDLE file,uint64_t offset,void * destination,size_t bytes,
-             size_t alignment,settings cfg,stats & out) noexcept {
+    bool run_many(HANDLE file,const range * regions,size_t count,
+                  size_t alignment,settings cfg,stats & out) noexcept {
         out={};
-        if (!bytes) return true;
-        if (file==INVALID_HANDLE_VALUE || !destination || !alignment ||
-            offset>uint64_t(INT64_MAX) || bytes>uint64_t(INT64_MAX)-offset ||
-            bytes%alignment || offset%alignment ||
-            reinterpret_cast<uintptr_t>(destination)%alignment ||
-            !cfg.depth || cfg.depth>max_depth || !cfg.chunk ||
-            cfg.chunk>16*MiB || alignment>16*MiB) {
+        if (!count) return true;
+        if (!regions || count>max_ranges || !file || file==INVALID_HANDLE_VALUE ||
+            !alignment || alignment>16*MiB || !cfg.depth || cfg.depth>max_depth ||
+            !cfg.chunk || cfg.chunk>16*MiB) {
             out.error=ERROR_INVALID_PARAMETER; return false;
         }
         const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
-        const size_t depth=std::min({cfg.depth,max_inflight/chunk,(bytes-1)/chunk+1});
+        uint64_t expected=0;
+        size_t needed=0;
+        for (size_t i=0;i<count;++i) {
+            const auto & r=regions[i];
+            const uintptr_t ptr=reinterpret_cast<uintptr_t>(r.destination);
+            if (!ptr || !r.bytes || r.offset>uint64_t(INT64_MAX) ||
+                r.bytes>uint64_t(INT64_MAX)-r.offset || r.bytes>UINTPTR_MAX-ptr ||
+                r.bytes%alignment || r.offset%alignment || ptr%alignment ||
+                r.bytes>UINT64_MAX-expected) {
+                out.error=ERROR_INVALID_PARAMETER; return false;
+            }
+            // Source bytes may be shared; destinations may never overlap.
+            for (size_t j=0;j<i;++j) {
+                const uintptr_t p=reinterpret_cast<uintptr_t>(regions[j].destination);
+                if (ptr<p+regions[j].bytes && p<ptr+r.bytes) {
+                    out.error=ERROR_INVALID_PARAMETER; return false;
+                }
+            }
+            expected+=r.bytes;
+            needed=std::min(max_depth,needed+std::min(max_depth,(r.bytes-1)/chunk+1));
+        }
+        const size_t depth=std::min({cfg.depth,max_inflight/chunk,needed});
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
-        auto * dst=static_cast<unsigned char *>(destination);
-        size_t next=0, pending=0;
+        size_t next=0, within=0, pending=0, active_regions=0;
+        std::array<size_t,max_ranges> outstanding{};
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
             const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);
             s.active=false; --pending;
+            if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=GetLastError(); return false; }
             if (got!=s.size) { out.error=ERROR_HANDLE_EOF; return false; }
             out.completed+=got;
             return true;
         };
         auto abort=[&]()->bool { drain(file); return false; };
-        while (next<bytes || pending) {
-            for (size_t i=0;i<depth && next<bytes;++i) {
+        while (next<count || pending) {
+            for (size_t i=0;i<depth && next<count;++i) {
                 auto & s=slots[i];
                 if (s.active) continue;
-                // If Windows completes immediately, reuse the slot only
-                // after obtaining the final byte count.
-                while (!s.active && next<bytes) {
+                while (!s.active && next<count) {
                     if (!ResetEvent(s.event)) { out.error=GetLastError(); return abort(); }
+                    const auto & r=regions[next];
                     s.ov={}; s.ov.hEvent=s.event;
-                    const uint64_t pos=offset+next;
+                    const uint64_t pos=r.offset+within;
                     s.ov.Offset=DWORD(pos); s.ov.OffsetHigh=DWORD(pos>>32);
-                    s.size=DWORD(std::min(chunk,bytes-next));
-                    const BOOL ok=ReadFile(file,dst+next,s.size,nullptr,&s.ov);
+                    s.size=DWORD(std::min(chunk,r.bytes-within));
+                    s.region=next;
+                    const BOOL ok=ReadFile(file,static_cast<unsigned char *>(r.destination)+within,s.size,nullptr,&s.ov);
                     if (!ok) {
                         const DWORD err=GetLastError();
                         if (err!=ERROR_IO_PENDING) { out.error=err; return abort(); }
                     }
-                    s.active=true; ++pending; ++out.requests; next+=s.size;
+                    s.active=true; ++pending; ++out.requests;
+                    if (outstanding[s.region]++==0) ++active_regions;
+                    within+=s.size;
+                    if (within==r.bytes) { ++next; within=0; }
                     if (ok) {
                         if (!finish(s)) return abort();
                     } else {
                         out.peak_pending=std::max(out.peak_pending,pending);
+                        out.peak_ranges=std::max(out.peak_ranges,active_regions);
                     }
                 }
             }
             if (!pending) continue;
             std::array<HANDLE,max_depth> events{};
             std::array<size_t,max_depth> index{};
-            DWORD count=0;
+            DWORD ready=0;
             for (size_t i=0;i<depth;++i) if (slots[i].active) {
-                events[count]=slots[i].event; index[count]=i; ++count;
+                events[ready]=slots[i].event; index[ready]=i; ++ready;
             }
-            const DWORD waited=WaitForMultipleObjects(count,events.data(),FALSE,INFINITE);
-            if (waited-WAIT_OBJECT_0>=count) {
+            const DWORD waited=WaitForMultipleObjects(ready,events.data(),FALSE,INFINITE);
+            if (waited-WAIT_OBJECT_0>=ready) {
                 out.error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
                 return abort();
             }
             if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();
         }
-        if (out.completed!=bytes) { out.error=ERROR_HANDLE_EOF; return false; }
+        if (out.completed!=expected) { out.error=ERROR_HANDLE_EOF; return false; }
         return true;
+    }
+    bool run(HANDLE file,uint64_t offset,void * destination,size_t bytes,
+             size_t alignment,settings cfg,stats & out) noexcept {
+        const range r{offset,destination,bytes};
+        return run_many(file,&r,bytes?1:0,alignment,cfg,out);
     }
 };
 }
