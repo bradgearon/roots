@@ -151,7 +151,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
         "batches": sum(x.get("batches",0) for x in queue_records),
         "requests": sum(x.get("requests",0) for x in queue_records),
         **{key:max((x.get(key,0) for x in queue_records),default=0)
-           for key in ("peak_pending","peak_batch_tensors","peak_pending_tensors",
+           for key in ("effective_depth","effective_chunk_bytes","inflight_limit_bytes","peak_pending","peak_batch_tensors","peak_pending_tensors",
                        "peak_unbuffered_tensors","peak_buffered_tensors")},
         "records": queue_records,
     }

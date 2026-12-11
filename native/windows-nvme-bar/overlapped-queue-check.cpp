@@ -15,6 +15,25 @@ struct temporary {
     ~temporary(){if(path[0]) DeleteFileW(path);}
 };
 int main() {
+    // Check the measured packed defaults, legacy behavior, explicit
+    // overrides, and the actual depth cap for oversized requests.
+    _putenv_s("WDS_NVME_QUEUE_DEPTH","");
+    _putenv_s("WDS_NVME_CHUNK_KIB","");
+    const auto packed_defaults=wds_nvme::model_settings(true);
+    const auto legacy_defaults=wds_nvme::model_settings(false);
+    const auto probe_defaults=wds_nvme::from_environment();
+    if(packed_defaults.depth!=8 || packed_defaults.chunk!=8*wds_nvme::MiB ||
+       legacy_defaults.depth!=32 || legacy_defaults.chunk!=wds_nvme::MiB ||
+       probe_defaults.depth!=8 || probe_defaults.chunk!=wds_nvme::MiB) return 27;
+    _putenv_s("WDS_NVME_CHUNK_KIB","16384");
+    if(wds_nvme::model_settings(true).depth!=4) return 28;
+    _putenv_s("WDS_NVME_QUEUE_DEPTH","32");
+    const auto explicit_settings=wds_nvme::model_settings(true);
+    if(explicit_settings.depth!=32 || explicit_settings.chunk!=16*wds_nvme::MiB ||
+       wds_nvme::bounded_depth(explicit_settings.depth,explicit_settings.chunk,32)!=4 ||
+       wds_nvme::bounded_depth(8,8*wds_nvme::MiB,1)!=1) return 29;
+    _putenv_s("WDS_NVME_QUEUE_DEPTH","");
+    _putenv_s("WDS_NVME_CHUNK_KIB","");
     wchar_t dir[MAX_PATH]{};
     temporary tmp;
     if (!GetTempPathW(MAX_PATH,dir) || !GetTempFileNameW(dir,L"rnv",0,tmp.path)) return 1;

@@ -37,6 +37,18 @@ inline settings from_environment(size_t default_depth=8) {
     return {env_uint("WDS_NVME_QUEUE_DEPTH",default_depth,1,max_depth),
         env_uint("WDS_NVME_CHUNK_KIB",1024,4,16*1024)*1024};
 }
+// The standalone probe and private-sector A/B baseline retain their
+// historical defaults. Only packed model streaming gets tuned defaults.
+// Explicit user settings take precedence; if only chunk size is set,
+// derive a depth that fits the same 64 MiB in-flight safety budget.
+inline settings model_settings(bool packed) {
+    if (!packed) return from_environment(32);
+    const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",8192,4,16*1024)*1024;
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",std::min(max_depth,max_inflight/chunk),1,max_depth),chunk};
+}
+inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed) noexcept {
+    return chunk?std::min({requested,max_depth,max_inflight/chunk,needed}):0;
+}
 struct stats {
     uint64_t completed=0, requests=0;
     size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0;
@@ -165,7 +177,7 @@ public:
         for (size_t i=1;i<intervals.size();++i) if (intervals[i].first<intervals[i-1].second) {
             out.error=ERROR_INVALID_PARAMETER; return false;
         }
-        const size_t depth=std::min({cfg.depth,max_inflight/chunk,needed});
+        const size_t depth=bounded_depth(cfg.depth,chunk,needed);
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
         size_t next=0, within=0, pending=0, active_regions=0;

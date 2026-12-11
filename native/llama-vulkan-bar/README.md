@@ -469,3 +469,52 @@ rather than doing three more allocations with no retained memory.
 The verified NVMe reader and packed layout are unchanged. The 8 MiB/QD8
 setting won the measured request-size sweep, but no global defaults
 are changed by this fix.
+
+
+### Hardware-tuned streaming and fast pool reload measurement
+
+Two independent pool-v7 runs returned all four weight buffers on the
+first release and reused them all on the next three passes: 12 hits,
+4 initial misses, 4,064,391,168 bytes retained and 12,193,173,504
+cumulative reused bytes. Every pass read 4,064,368,808 candidate
+weight bytes unbuffered and GPU-verified, with repeat greedy token
+parity. Median warm allocation took 0.024 ms. The 4096 MiB and 16384
+MiB idle budgets gave warm load medians of 3074.953 and 3066.718 ms
+respectively; no evidence that retaining more capacity helps this
+model. These were pool-only reports, not fresh no-pool A/B runs.
+
+Packed streaming now defaults to 8 MiB / QD8, based on the repeatable
+U: and R: request-size sweeps. Historical standalone and private-sector
+defaults are unchanged. The 4 MiB / QD16 configuration was marginally
+faster on R:; 8 MiB / QD8 was nearly identical there and won the U:
+sweep. Explicit WDS_NVME_CHUNK_KIB and WDS_NVME_QUEUE_DEPTH still win.
+With no explicit depth, packed mode chooses a depth within 64 MiB.
+The existing 64 MiB safety cap always applies, so a requested 16 MiB /
+QD32 is effectively at most QD4, not 512 MiB outstanding. New logs
+include effective depth, effective chunk size and actual upper bound
+on outstanding IO across the transfers. The tuning sweep now includes
+16 MiB / QD4 as a separate candidate.
+
+    .\build-poetic-quest.cmd -ResidencyCheck
+    python .\tests\vulkan-residency-check.py --engine <residency-exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --pool-only --fast-reloads
+
+Fast-reload measurement verifies every distinct model on its first
+load in the same process; repeat loads skip the optional GPU readback,
+not the actual NVMe transfer or completion checks. Require 100%
+unbuffered coverage, correct verification/fast counters and matching
+tokens against the verified first load. With the same model four
+times, the final three passes measure fast reuse. The default test
+without --fast-reloads still verifies every pass. Omit --pool-only
+for full same-binary control comparison with the same verification
+schedule. Fast observations/qualification are reported separately
+and never set the all-readback "qualified" flag. The report includes
+storage, verification, context, inference, release and allocation
+timing, configured/effective queue settings and warm medians.
+
+No new runtime integrity policy is imposed: ordinary engine fast mode
+already has optional readback disabled unless explicitly requested.
+This update changes the packed loader's IO defaults and exposes
+same-process fast-reload measurements. It does not persist a model
+server across Roots model switches or implement runtime weight
+eviction. The actual pool is still explicitly activated via its API.
+A faster warm reload is a target, not a new hardware measurement.

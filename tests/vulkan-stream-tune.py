@@ -19,7 +19,7 @@ spec=importlib.util.spec_from_file_location("hardware",Path(__file__).with_name(
 hw=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hw)
 
-DEFAULT_CONFIGS=[(1024,32),(2048,32),(4096,16),(8192,8)]
+DEFAULT_CONFIGS=[(1024,32),(2048,32),(4096,16),(8192,8),(16384,4)]
 
 def parse_config(value):
     try:
@@ -46,7 +46,7 @@ def qualify(result, mapped, config, verified, expected_bytes=None):
             and s["stream"].get("enabled")==1
             and s["sector_allocation"]["planned"]==s["tensors"]
             and bool(actual) and all(r["configured_depth"]==d and r["chunk_bytes"]==k*1024
-                and r["peak_pending"]<=d for r in actual)
+                and r["peak_pending"]<=d and r.get("inflight_limit_bytes",0)<=64*2**20 for r in actual)
             and tokens(result)==tokens(mapped))
 
 def sample(result):
@@ -66,7 +66,7 @@ def main():
     p.add_argument("--port",type=int,default=18081)
     p.add_argument("--timeout",type=int,default=180)
     p.add_argument("--repeats",type=int,default=3)
-    p.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth; default 1024:32 2048:32 4096:16 8192:8")
+    p.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth; default 1024:32 2048:32 4096:16 8192:8 16384:4")
     p.add_argument("--seed",type=int,default=42)
     opt=p.parse_args()
     if not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.repeats<=10:

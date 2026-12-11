@@ -488,7 +488,11 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
     wds_nvme::queue queue;
-    const wds_nvme::settings config=wds_nvme::from_environment(32);
+    const bool packed_defaults=wds_nvme::env_uint("WDS_NVME_STREAM",1,0,1)==1 &&
+        wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==1 &&
+        wds_nvme::env_uint("WDS_NVME_PACK_SECTORS",1,0,1)==1 &&
+        wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
+    const wds_nvme::settings config=wds_nvme::model_settings(packed_defaults);
     const bool coalesce=wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
     const bool verify=enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
     uint64_t examined=0, layout_rejected=0, backend_rejected=0, registry_rejected=0,
@@ -504,7 +508,7 @@ struct wds_vulkan_bar_loader::impl {
     const size_t batch_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",stream?16384:256,1,65536)*MiB;
     const size_t legacy_batch_limit=std::min(batch_limit,wds_nvme::max_ranges);
     const size_t legacy_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",256,1,1024)*MiB;
-    size_t transfer_calls=0, peak_submitted_spans=0;
+    size_t transfer_calls=0, peak_submitted_spans=0, effective_depth=0, effective_chunk=0, inflight_limit_bytes=0;
     uint64_t physical_io_bytes=0;
     std::vector<tensor_read> pending;
     size_t pending_bytes=0;
@@ -538,8 +542,8 @@ struct wds_vulkan_bar_loader::impl {
         std::fprintf(stderr,"WDS Vulkan NVMe layout: planned_tensors=%llu planned_spans=%llu merged_tensors=%llu aligned_eligible_bytes=%llu unaligned_bytes=%llu verify_chunk_bytes=%zu coalescing=%d\n",
             (unsigned long long)planned_tensors,(unsigned long long)planned_spans,(unsigned long long)merged_tensors,
             (unsigned long long)aligned_eligible,(unsigned long long)unaligned_bytes,verify_chunk,int(coalesce));
-        std::fprintf(stderr,"WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
-            config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges);
+        std::fprintf(stderr,"WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu effective_depth=%zu effective_chunk_bytes=%zu inflight_limit_bytes=%zu packed_defaults=%d\n",
+            config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges,effective_depth,effective_chunk,inflight_limit_bytes,int(packed_defaults));
         std::fprintf(stderr,"WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
             (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)buffered,(unsigned long long)edges,
             (unsigned long long)verified,(unsigned long long)candidates,(unsigned long long)fallback,(unsigned long long)shared,
@@ -583,6 +587,9 @@ struct wds_vulkan_bar_loader::impl {
         error=stats.error; requests+=stats.requests;
         ++transfer_calls;peak_submitted_spans=std::max(peak_submitted_spans,ranges.size());
         physical_io_bytes+=stats.completed;
+        effective_depth=std::max(effective_depth,stats.effective_depth);
+        effective_chunk=std::max(effective_chunk,stats.chunk_bytes);
+        inflight_limit_bytes=std::max(inflight_limit_bytes,stats.effective_depth*stats.chunk_bytes);
         peak_pending=std::max(peak_pending,stats.peak_pending);
         peak_ranges=std::max(peak_ranges,stats.peak_ranges);
         auto & peak=align==1?peak_buffered_ranges:peak_unbuffered_ranges;
