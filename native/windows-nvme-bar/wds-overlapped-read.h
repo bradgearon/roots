@@ -9,11 +9,14 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <vector>
+#include <utility>
 
 namespace wds_nvme {
 constexpr size_t MiB=1024ull*1024;
 constexpr size_t max_depth=32;
-constexpr size_t max_ranges=64;
+constexpr size_t max_ranges=64; // historical small-batch limit/default
+constexpr size_t max_stream_ranges=8192; // bounded metadata; not IO depth
 constexpr size_t max_inflight=64*MiB;
 struct settings {
     size_t depth=8;
@@ -68,6 +71,21 @@ inline size_t covered_middle(size_t member_start,size_t member_size,size_t head,
     const size_t end=std::min(member_start+member_size,head+middle);
     return end>begin?end-begin:0;
 }
+// Union two sector envelopes only if the same allocation has the same
+// linear file->destination translation. Both ends have already been
+// range-checked by the caller. Never union conflicting logical bytes.
+inline bool merge_mapped(range & a,const range & b,const void * owner_a,const void * owner_b) noexcept {
+    const auto p=reinterpret_cast<uintptr_t>(a.destination),r=reinterpret_cast<uintptr_t>(b.destination);
+    if (!owner_a || owner_a!=owner_b || !p || !r || !a.bytes || !b.bytes ||
+        a.valid_bytes || b.valid_bytes || b.offset<a.offset || r<p ||
+        a.bytes>UINT64_MAX-a.offset || b.bytes>UINT64_MAX-b.offset ||
+        a.bytes>UINTPTR_MAX-p || b.bytes>UINTPTR_MAX-r ||
+        b.offset-a.offset!=r-p || b.offset-a.offset>a.bytes) return false;
+    const size_t delta=size_t(b.offset-a.offset);
+    if (b.bytes>SIZE_MAX-delta) return false;
+    a.bytes=std::max(a.bytes,delta+b.bytes);
+    return true;
+}
 class queue {
     struct slot {
         OVERLAPPED ov{};
@@ -107,7 +125,7 @@ public:
                   size_t alignment,settings cfg,stats & out) noexcept {
         out={};
         if (!count) return true;
-        if (!regions || count>max_ranges || !file || file==INVALID_HANDLE_VALUE ||
+        if (!regions || count>max_stream_ranges || !file || file==INVALID_HANDLE_VALUE ||
             !alignment || alignment>16*MiB || !cfg.depth || cfg.depth>max_depth ||
             !cfg.chunk || cfg.chunk>16*MiB) {
             out.error=ERROR_INVALID_PARAMETER; return false;
@@ -115,6 +133,17 @@ public:
         const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
         uint64_t expected=0;
         size_t needed=0;
+        // Validate all destination intervals before submitting any IO.
+        // O(n log n) instead of comparing every pair for a model-sized
+        // plan. Allocate bookkeeping before issuing requests.
+        std::vector<std::pair<uintptr_t,uintptr_t>> intervals;
+        std::vector<size_t> outstanding;
+        try {
+            intervals.reserve(count);
+            outstanding.resize(count);
+        } catch (...) {
+            out.error=ERROR_NOT_ENOUGH_MEMORY; return false;
+        }
         for (size_t i=0;i<count;++i) {
             const auto & r=regions[i];
             const uintptr_t ptr=reinterpret_cast<uintptr_t>(r.destination);
@@ -127,21 +156,19 @@ public:
                 valid>UINT64_MAX-expected) {
                 out.error=ERROR_INVALID_PARAMETER; return false;
             }
-            // Source bytes may be shared; destinations may never overlap.
-            for (size_t j=0;j<i;++j) {
-                const uintptr_t p=reinterpret_cast<uintptr_t>(regions[j].destination);
-                if (ptr<p+regions[j].bytes && p<ptr+r.bytes) {
-                    out.error=ERROR_INVALID_PARAMETER; return false;
-                }
-            }
+            // Source bytes may be shared; submitted destinations cannot overlap.
+            intervals.emplace_back(ptr,ptr+r.bytes);
             expected+=valid;
             needed=std::min(max_depth,needed+std::min(max_depth,(r.bytes-1)/chunk+1));
+        }
+        std::sort(intervals.begin(),intervals.end());
+        for (size_t i=1;i<intervals.size();++i) if (intervals[i].first<intervals[i-1].second) {
+            out.error=ERROR_INVALID_PARAMETER; return false;
         }
         const size_t depth=std::min({cfg.depth,max_inflight/chunk,needed});
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
         size_t next=0, within=0, pending=0, active_regions=0;
-        std::array<size_t,max_ranges> outstanding{};
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
             const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);

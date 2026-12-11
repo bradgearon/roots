@@ -118,6 +118,26 @@ int main() {
     const wds_nvme::range invalid_short{0,mem.p,8192,137};
     if(q.run_many(in.h,&invalid_short,1,4096,{8,4096},stats) ||
         stats.error!=ERROR_INVALID_PARAMETER || stats.requests) return 23;
-    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain, reuse, coalescing and exact short EOF completion passed.");
+    // A whole-context queue can exceed the historical 64-range batch
+    // limit, while the number/bytes of outstanding requests stay bounded.
+    std::vector<wds_nvme::range> model;
+    constexpr size_t count=719, block=4096;
+    for(size_t i=0;i<count;++i) model.push_back({i*block,dst.data()+i*block,block});
+    std::reverse(model.begin(),model.end());
+    if(!q.run_many(in.h,model.data(),model.size(),1,{32,4096},stats) ||
+       stats.completed!=count*block || stats.requests!=count ||
+       stats.peak_pending>32 || std::memcmp(dst.data(),src.data(),count*block)) return 24;
+    model.back().destination=static_cast<unsigned char *>(model.front().destination)+1;
+    if(q.run_many(in.h,model.data(),model.size(),1,{32,4096},stats) ||
+       stats.error!=ERROR_INVALID_PARAMETER || stats.requests) return 25;
+    wds_nvme::range packed{4096,dst.data()+4096,8192};
+    const wds_nvme::range shared{8192,dst.data()+8192,8192},
+        conflicting{8192,dst.data()+8193,4096};
+    if(wds_nvme::merge_mapped(packed,conflicting,&owner_a,&owner_a) ||
+       wds_nvme::merge_mapped(packed,shared,&owner_a,&owner_b) ||
+       !wds_nvme::merge_mapped(packed,shared,&owner_a,&owner_a) ||
+       packed.bytes!=12288 || !q.run_many(in.h,&packed,1,1,{32,4096},stats) ||
+       std::memcmp(packed.destination,src.data()+packed.offset,packed.bytes)) return 26;
+    std::puts("Overlapped queue, 719-range continuous plan, shared-sector union, EOF drain and byte equality passed.");
     return 0;
 }

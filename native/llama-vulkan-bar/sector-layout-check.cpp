@@ -42,6 +42,19 @@ int main() {
     if(plan(32,giant,giant+8192,sector,16,0,1024ull*1024*1024,s) ||
         !plan(32,giant,giant+8192,sector,16,0,SIZE_MAX,s) ||
         s.tensor_offset!=32 || s.reserved<giant+32) return 8;
-    std::printf("719 private tensor envelopes verified; logical_bytes=%zu reserved_bytes=%zu\n",logical,cursor);
+    slot p{},next{},third{};
+    if(!plan(32,128,file_size,sector,16,0,SIZE_MAX,p) ||
+       !pack_after(p,32,128,160,128,file_size,sector,16,p.end,SIZE_MAX,next) ||
+       next.gpu_start!=p.gpu_start || next.tensor_offset!=160 || next.end!=p.end ||
+       !pack_after(next,160,128,288,8192,file_size,sector,16,next.end,SIZE_MAX,third) ||
+       third.tensor_offset!=288 || third.end!=12288) return 9;
+    // Do not share duplicate logical weights, gaps larger than one
+    // envelope, incompatible descriptor offsets or buffer boundaries.
+    if(pack_after(p,32,128,96,128,file_size,sector,16,p.end,SIZE_MAX,next) ||
+       pack_after(p,32,128,8192,128,file_size,sector,16,p.end,SIZE_MAX,next) ||
+       pack_after(p,32,128,161,128,file_size,sector,16,p.end,SIZE_MAX,next) ||
+       pack_after(p,32,128,160,128,file_size,sector,16,p.end+sector,SIZE_MAX,next) ||
+       pack_after(p,32,128,160,8192,file_size,sector,16,p.end,p.end,next)) return 10;
+    std::printf("719 private tensor envelopes plus shared-sector packing verified; logical_bytes=%zu reserved_bytes=%zu\n",logical,cursor);
     return 0;
 }
