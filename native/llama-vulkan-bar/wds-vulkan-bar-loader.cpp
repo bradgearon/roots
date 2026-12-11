@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <immintrin.h>
 #include <cwchar>
 #include <stdexcept>
 #include <string>
@@ -89,16 +91,20 @@ struct tensor_read {
     }
 };
 }
-// A physical RTX 5080 test returned success from ReadFile but incorrect
-// GPU-visible bytes. Never publish unverified experimental weights.
+// Explicit opt-in to experimental storage. Full readback is diagnostic,
+// not required for fast mode. Completion/bounds/identity remain mandatory.
+// A prior slice test failed byte equality; fast mode is not qualification.
 bool wds_vulkan_bar_enabled() {
-    return enabled("WDS_LLAMA_VULKAN_BAR") && enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
+    return enabled("WDS_LLAMA_VULKAN_BAR");
 }
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
     wds_nvme::queue queue;
     const wds_nvme::settings config=wds_nvme::from_environment(32);
     const bool coalesce=wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
+    const bool verify=enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
+    uint64_t examined=0, layout_rejected=0, backend_rejected=0, registry_rejected=0,
+        mapping_rejected=0, source_rejected=0, fast_bytes=0, hook_rejected=0;
     const size_t verify_chunk=wds_nvme::env_uint("WDS_NVME_VERIFY_MIB",16,1,64)*MiB;
     uint64_t requests=0;
     size_t peak_pending=0, peak_ranges=0, peak_batch=0, batch_count=0, peak_unbuffered_ranges=0, peak_buffered_ranges=0;
@@ -114,22 +120,29 @@ struct wds_vulkan_bar_loader::impl {
     std::chrono::steady_clock::duration elapsed{}, direct_elapsed{}, buffered_elapsed{}, edge_elapsed{}, verify_elapsed{}, fallback_elapsed{};
     std::vector<unsigned char> verification_scratch;
     ~impl() {
-        LLAMA_LOG_INFO("WDS Vulkan NVMe timing: unbuffered_ms=%.3f buffered_ms=%.3f edge_copy_ms=%.3f gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
+        // Write the small diagnostic summary synchronously. Server log
+        // filtering/async logger shutdown must not hide path activation.
+        std::fprintf(stderr,"WDS Vulkan NVMe admission: examined=%llu hook_rejected=%llu layout_rejected=%llu backend_rejected=%llu registry_rejected=%llu mapping_rejected=%llu source_rejected=%llu fast_bytes=%llu verify=%d\n",
+            (unsigned long long)examined,(unsigned long long)hook_rejected,(unsigned long long)layout_rejected,
+            (unsigned long long)backend_rejected,(unsigned long long)registry_rejected,
+            (unsigned long long)mapping_rejected,(unsigned long long)source_rejected,(unsigned long long)fast_bytes,int(verify));
+        std::fprintf(stderr,"WDS Vulkan NVMe timing: unbuffered_ms=%.3f buffered_ms=%.3f edge_copy_ms=%.3f gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
             std::chrono::duration<double,std::milli>(direct_elapsed).count(),
             std::chrono::duration<double,std::milli>(buffered_elapsed).count(),
             std::chrono::duration<double,std::milli>(edge_elapsed).count(),
             std::chrono::duration<double,std::milli>(verify_elapsed).count(),
             std::chrono::duration<double,std::milli>(fallback_elapsed).count());
-        LLAMA_LOG_INFO("WDS Vulkan NVMe layout: planned_tensors=%llu planned_spans=%llu merged_tensors=%llu aligned_eligible_bytes=%llu unaligned_bytes=%llu verify_chunk_bytes=%zu coalescing=%d\n",
+        std::fprintf(stderr,"WDS Vulkan NVMe layout: planned_tensors=%llu planned_spans=%llu merged_tensors=%llu aligned_eligible_bytes=%llu unaligned_bytes=%llu verify_chunk_bytes=%zu coalescing=%d\n",
             (unsigned long long)planned_tensors,(unsigned long long)planned_spans,(unsigned long long)merged_tensors,
             (unsigned long long)aligned_eligible,(unsigned long long)unaligned_bytes,verify_chunk,int(coalesce));
-        LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
+        std::fprintf(stderr,"WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
             config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges);
-        LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
+        std::fprintf(stderr,"WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
             (unsigned long long)tensors,(unsigned long long)accepted,(unsigned long long)buffered,(unsigned long long)edges,
             (unsigned long long)verified,(unsigned long long)candidates,(unsigned long long)fallback,(unsigned long long)shared,
             (unsigned long long)skipped,(unsigned long long)failures,(unsigned long long)buffered_failures,
             std::chrono::duration<double,std::milli>(elapsed).count());
+        std::fflush(stderr);
     }
     bool open(const llama_file & file) {
         const int fd=file.file_id();
@@ -270,7 +283,10 @@ struct wds_vulkan_bar_loader::impl {
                 for (size_t i=s.first;i<s.last;++i) pending[i].loaded=true;
             }
         }
-        // All IO is complete before GPU verification, ordinary fallback,
+        // Order our own write-combining CPU edge stores. This is not
+        // a fence for an external PCIe device; I/O completion was joined.
+        _mm_sfence();
+        // All IO is complete before optional GPU verification, ordinary fallback,
         // progress publication, or any buffer can be freed. Reuse a bounded
         // verification scratch; it is not a storage staging allocation.
         auto & actual=verification_scratch;
@@ -282,19 +298,24 @@ struct wds_vulkan_bar_loader::impl {
                 ++skipped; fallback+=r.bytes;
                 continue;
             }
-            const auto verify_start=std::chrono::steady_clock::now();
-            if (actual.size()<std::min(verify_chunk,r.bytes)) actual.resize(std::min(verify_chunk,r.bytes));
-            for (size_t at=0;at<r.bytes;) {
-                const size_t n=std::min(actual.size(),r.bytes-at);
-                ggml_backend_tensor_get(r.tensor,actual.data(),at,n);
-                if (std::memcmp(actual.data(),r.reference+at,n)) {
-                    LLAMA_LOG_ERROR("WDS Vulkan storage: weight byte mismatch in %s\n",r.tensor->name);
-                    throw std::runtime_error("Vulkan storage qualification failed; disable experimental loader");
+            if (verify) {
+                const auto verify_start=std::chrono::steady_clock::now();
+                if (actual.size()<std::min(verify_chunk,r.bytes)) actual.resize(std::min(verify_chunk,r.bytes));
+                for (size_t at=0;at<r.bytes;) {
+                    const size_t n=std::min(actual.size(),r.bytes-at);
+                    ggml_backend_tensor_get(r.tensor,actual.data(),at,n);
+                    if (std::memcmp(actual.data(),r.reference+at,n)) {
+                        LLAMA_LOG_ERROR("WDS Vulkan storage: weight byte mismatch in %s\n",r.tensor->name);
+                        throw std::runtime_error("Vulkan storage qualification failed; disable experimental loader");
+                    }
+                    at+=n;
                 }
-                at+=n;
+                verify_elapsed+=std::chrono::steady_clock::now()-verify_start;
+                verified+=r.bytes;
+            } else {
+                fast_bytes+=r.bytes;
             }
-            verify_elapsed+=std::chrono::steady_clock::now()-verify_start;
-            ++tensors; verified+=r.bytes;
+            ++tensors;
             if (r.direct_span) { accepted+=r.direct_bytes; edges+=r.bytes-r.direct_bytes; }
             else buffered+=r.bytes;
             if (r.uma) shared+=r.bytes;
@@ -304,27 +325,28 @@ struct wds_vulkan_bar_loader::impl {
         return done;
     }
     bool enqueue(const llama_file & file,size_t offset,ggml_tensor * t,size_t bytes,const void * reference,size_t & completed) {
+        ++examined;
         if (!t || !t->buffer || !t->data || !reference || t->view_src || t->view_offs || !ggml_is_contiguous(t) ||
             !bytes || bytes!=ggml_nbytes(t) || offset>file.size() || bytes>file.size()-offset ||
             offset>size_t(INT64_MAX) || bytes>size_t(INT64_MAX)-offset ||
             ggml_backend_buffer_get_usage(t->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            ggml_backend_buffer_is_host(t->buffer)) return false;
+            ggml_backend_buffer_is_host(t->buffer)) { ++layout_rejected; return false; }
         auto * type=ggml_backend_buffer_get_type(t->buffer);
         auto * dev=ggml_backend_buft_get_device(type);
-        if (!dev || type!=ggml_backend_dev_buffer_type(dev)) return false;
+        if (!dev || type!=ggml_backend_dev_buffer_type(dev)) { ++backend_rejected; return false; }
         auto * reg=ggml_backend_dev_backend_reg(dev);
-        if (!reg) return false;
+        if (!reg) { ++registry_rejected; return false; }
         auto call=reinterpret_cast<bar_read>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_map_v3"));
-        if (!call) return false;
+        if (!call) { ++registry_rejected; return false; }
         // The model-loading call owns these original weight allocations
         // until flush returns. No GPU work is submitted during capture.
         tensor_read r{};
         r.tensor=t; r.offset=offset; r.bytes=bytes;
         r.reference=static_cast<const unsigned char *>(reference);
         candidates+=bytes;
-        if (!call(t,bytes,tensor_read::capture,&r)) { ++skipped; fallback+=bytes; return false; }
+        if (!call(t,bytes,tensor_read::capture,&r)) { ++mapping_rejected; ++skipped; fallback+=bytes; return false; }
         if (file.file_id()!=source_fd) completed+=flush();
-        if (!open(file) || (direct_failed && buffered_failed)) { ++skipped; fallback+=bytes; return false; }
+        if (!open(file) || (direct_failed && buffered_failed)) { ++source_rejected; ++skipped; fallback+=bytes; return false; }
         // Avoid all overlapping destination writes, even aliased tensors
         // represented by distinct ggml_tensor objects.
         if (!pending.empty() && (pending.size()>=batch_limit ||
@@ -338,9 +360,13 @@ struct wds_vulkan_bar_loader::impl {
     }
 };
 wds_vulkan_bar_loader::wds_vulkan_bar_loader() {
-    if (wds_vulkan_bar_enabled()) p=std::make_unique<impl>();
-    else if (enabled("WDS_LLAMA_VULKAN_BAR"))
-        LLAMA_LOG_WARN("WDS Vulkan storage: experimental reads suspended without explicit per-tensor verification; using upstream loader\n");
+    if (wds_vulkan_bar_enabled()) {
+        p=std::make_unique<impl>();
+        p->pending.reserve(p->batch_limit);
+        std::fprintf(stderr,"WDS Vulkan storage activation v3: enabled=1 verify=%d qd=%zu chunk_bytes=%zu batch_tensors=%zu native_p2p_qualified=false\n",
+            int(p->verify),p->config.depth,p->config.chunk,p->batch_limit);
+        std::fflush(stderr);
+    }
 }
 wds_vulkan_bar_loader::~wds_vulkan_bar_loader()=default;
 bool wds_vulkan_bar_loader::enqueue(const llama_file & f,size_t o,ggml_tensor * t,size_t n,const void * r,size_t & completed) {
@@ -348,4 +374,14 @@ bool wds_vulkan_bar_loader::enqueue(const llama_file & f,size_t o,ggml_tensor * 
 }
 size_t wds_vulkan_bar_loader::flush() {
     return p?p->flush():0;
+}
+
+void wds_vulkan_bar_loader::context(bool mmap,bool mlock,bool check) {
+    if (p) {
+        std::fprintf(stderr,"WDS Vulkan storage context: mmap=%d mlock=%d check_tensors=%d\n",int(mmap),int(mlock),int(check));
+        std::fflush(stderr);
+    }
+}
+void wds_vulkan_bar_loader::rejected_by_hook() {
+    if (p) ++p->hook_rejected;
 }

@@ -24,7 +24,8 @@ jobs:
           if ([regex]::Matches($loader,'size_done \+= vulkan_bar.flush\(\)').Count -ne 2) { throw "Vulkan batch drain boundaries missing" }
           $inc=Get-Content build/llama-vulkan-b11960/ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc -Raw
           if ([regex]::Matches($backend,'#include "wds-vulkan-bar-backend.inc"').Count -ne 1 -or [regex]::Matches($inc,'wds_vk_bar_map_v3').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
-          if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-vulkan-bar-fast-v3') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
+          if ([regex]::Matches($loader,'vulkan_bar.context\(').Count -ne 1) { throw "Native activation diagnostics missing or duplicated" }
           if ($inc.Contains('vendor_id!=VK_VENDOR_ID_NVIDIA')) { throw "Legacy vendor gate remains" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }

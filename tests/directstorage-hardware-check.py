@@ -31,7 +31,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     env["WDS_LLAMA_DIRECTSTORAGE_FINAL"] = "1" if mode == "final" else "0"
     env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1" if enabled else "0"
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
-    env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode == "vulkan-bar" else "0"
+    env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
     if batch_tensors is not None:
         env["WDS_NVME_BATCH_TENSORS"] = str(batch_tensors)
@@ -106,6 +106,27 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
     if portable["completed_bytes"] + portable["fallback_bytes"] != portable["candidate_bytes"]:
         raise RuntimeError(f"Inconsistent Vulkan storage coverage; see {log}")
     portable["record_count"] = len(rows)
+    portable["activation_count"] = len(re.findall(r"WDS Vulkan storage activation v3:",text))
+    portable["contexts"] = [dict(re.findall(r"(\w+)=(\d+)",line))
+        for line in re.findall(r"WDS Vulkan storage context: ([^\r\n]+)",text)]
+    admission = {}
+    for line in re.findall(r"WDS Vulkan NVMe admission: ([^\r\n]+)",text):
+        for key,value in re.findall(r"(\w+)=(\d+)",line):
+            if key=="verify":
+                admission[key]=max(admission.get(key,0),int(value))
+            else:
+                admission[key]=admission.get(key,0)+int(value)
+    portable["admission"]=admission
+    portable["fast_bytes"]=admission.get("fast_bytes",0)
+    if admission and portable["verified_bytes"]+portable["fast_bytes"] != portable["completed_bytes"]:
+        raise RuntimeError(f"Inconsistent verification/fast accounting; see {log}")
+    if mode in ("vulkan-bar","vulkan-fast"):
+        if not portable["activation_count"] and not rows:
+            portable["activation_problem"]="No native load records: check engine/DLL version, flags and raw log."
+        elif not portable["completed_bytes"]:
+            portable["activation_problem"]="Native loader admitted zero storage bytes; inspect context/admission counters and raw log."
+        if portable.get("activation_problem"):
+            print(f"{mode}: {portable['activation_problem']} Log: {log}",flush=True)
     queue_records = []
     for line in re.findall(r"WDS Vulkan NVMe queue: ([^\r\n]+)", text):
         queue_records.append({k: int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)})
@@ -154,26 +175,51 @@ def main():
                         help="Require at least this much staged transfer; increase for release qualification.")
     parser.add_argument("--gds-probe", action="store_true", help="Load actual CUDA model weights and query NVIDIA driver capabilities; never qualify native storage DMA.")
     parser.add_argument("--vulkan-bar", action="store_true", help="Verify native Vulkan model loading into mapped GPU memory.")
+    parser.add_argument("--vulkan-fast", action="store_true", help="Compare experimental Vulkan loading WITHOUT full GPU readback against ordinary mapped loading; never mark byte-qualified.")
+    parser.add_argument("--compare-fast", action="store_true", help="With --vulkan-bar, also benchmark fast mode without readback.")
     parser.add_argument("--device", default="Vulkan0", help="Vulkan GPU device from --list-devices.")
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
     parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify final-mapped-destination reads even if unbuffered bytes are below threshold; never claim peer DMA.")
     parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
     parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()
-    if (opt.require_parallel_tensors or opt.compare_single_tensor) and not opt.vulkan_bar:
-        parser.error("tensor queue options require --vulkan-bar")
-    if opt.gds_probe and opt.vulkan_bar:
+    if (opt.require_parallel_tensors or opt.compare_single_tensor or opt.compare_fast) and not opt.vulkan_bar:
+        parser.error("tensor comparison options require --vulkan-bar")
+    if sum((opt.gds_probe,opt.vulkan_bar,opt.vulkan_fast))>1:
         parser.error("select one experiment")
     engine, model = opt.engine.resolve(strict=True), opt.model.resolve(strict=True)
     folder = Path(tempfile.mkdtemp(prefix="wds-dstorage-"))
     if opt.minimum_staged_mib < 1:
         parser.error("--minimum-staged-mib must be positive")
-    if opt.vulkan_bar:
+    if opt.vulkan_bar or opt.vulkan_fast:
+        help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
+        if help_run.returncode or "wds-vulkan-bar-fast-v3" not in help_run.stdout:
+            parser.error(f"Engine does not advertise the new Vulkan fast-v3 capability: {engine}. Rebuild/select the patched Release engine and matching DLLs.")
+        print(f"Engine: {engine}",flush=True)
+        for name in ("llama.dll","ggml-vulkan.dll","llama-common.dll"):
+            dll=engine.parent/name
+            if dll.exists():
+                print(f"  {name}: {dll.stat().st_size:,} bytes",flush=True)
         if opt.minimum_vulkan_mib < 1 or not re.fullmatch(r"Vulkan\d+", opt.device):
             parser.error("require a positive byte threshold and Vulkan device name")
-        experimental = run(engine, model, folder / "vulkan-bar.log", "vulkan-bar", opt.port, opt.timeout, opt.device)
+        mode="vulkan-fast" if opt.vulkan_fast else "vulkan-bar"
+        experimental = run(engine, model, folder / (mode+".log"), mode, opt.port, opt.timeout, opt.device)
         mapped = run(engine, model, folder / "vulkan-mapped.log", "mapped", opt.port, opt.timeout, opt.device)
         parity = [x["tokens"] for x in experimental["outputs"]] == [x["tokens"] for x in mapped["outputs"]]
+        if opt.vulkan_fast:
+            storage=experimental["portable_vulkan_storage"]
+            observed=(storage["activation_count"]>0 and storage["fast_bytes"]==storage["completed_bytes"]
+                      and storage["completed_bytes"]>=opt.minimum_vulkan_mib*2**20
+                      and storage["verified_bytes"]==0 and mapped["portable_vulkan_storage"]["completed_bytes"]==0
+                      and parity)
+            report={"fast_load_observed":observed,"vulkan_read_qualified":False,"native_p2p_qualified":False,
+                    "greedy_token_parity":parity,"experimental":experimental,"mapped":mapped,
+                    "ready_time_ratio_mapped_over_fast":mapped["ready_seconds"]/experimental["ready_seconds"] if observed else None,
+                    "note":"No full byte readback; matching tokens are a smoke test, not byte qualification. Cache state uncontrolled."}
+            (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+            print(json.dumps(report,indent=2))
+            print("Report:",folder/"report.json")
+            return 0 if observed else 1
         vk = experimental["vulkan_bar"]
         qualified = (vk["accepted_bytes"] >= opt.minimum_vulkan_mib * 1024**2
                      and vk["verified_bytes"] == vk["accepted_bytes"] and vk["failures"] == 0
@@ -206,7 +252,7 @@ def main():
                          and serial_storage["queue"]["peak_batch_tensors"] == 1
                          and [x["tokens"] for x in serial["outputs"]] == [x["tokens"] for x in mapped["outputs"]])
             comparison = {"single_tensor_verified":serial_ok}
-            same_routes = all(serial_storage[k]==portable[k] for k in
+            same_routes = serial_storage["completed_bytes"]>0 and portable["completed_bytes"]>0 and all(serial_storage[k]==portable[k] for k in
                               ("candidate_bytes","unbuffered_bytes","buffered_bytes","edge_bytes","fallback_bytes"))
             comparison["identical_storage_route_coverage"] = same_routes
             if serial_ok and coverage_ok and portable["read_ms"] > 0:
@@ -216,7 +262,15 @@ def main():
                 else:
                     comparison["read_time_comparison_note"] = "Coalescing or fallback changed route coverage; raw times are not an isolated scheduler comparison."
             qualified = qualified and serial_ok
+        fast=None
+        if opt.compare_fast:
+            fast=run(engine,model,folder/"vulkan-fast.log","vulkan-fast",opt.port,opt.timeout,opt.device)
+            fs=fast["portable_vulkan_storage"]
+            fast["fast_load_observed"]=(fs["activation_count"]>0 and fs["completed_bytes"]>0
+                and fs["fast_bytes"]==fs["completed_bytes"] and fs["verified_bytes"]==0
+                and [x["tokens"] for x in fast["outputs"]]==[x["tokens"] for x in mapped["outputs"]])
         report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
+                  "fast_run":fast,
                   "parallel_tensor_reads_observed": parallel,
                   "single_tensor_comparison": comparison, "single_tensor_run": serial,
                   "vulkan_unbuffered_qualified": unbuffered_ok, "native_p2p_qualified": False,

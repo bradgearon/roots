@@ -14,12 +14,12 @@ internal sealed class ModelResidencySettings
     public bool AllowMoeHostExperts { get; set; }
     public int MoeCacheMiB { get; set; }
 }
-internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false,bool LegacyNativeDirectStorage=false,bool NativeVulkanBar=false,bool PortableVulkanStorage=false)
+internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,bool LegacyDirectIo,bool MoeCache,bool CpuMoe,bool NativeDirectStorage=false,bool LegacyNativeDirectStorage=false,bool NativeVulkanBar=false,bool PortableVulkanStorage=false,bool VulkanFastV3=false)
 {
     internal static ModelEngineCapabilities Parse(string help)
     {
         bool Has(string name)=>Regex.IsMatch(help,@"(?<![\w-])"+Regex.Escape(name)+@"(?![\w-])",RegexOptions.CultureInvariant);
-        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v2",StringComparison.Ordinal),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal),(help.Contains("wds-vulkan-bar-v1",StringComparison.Ordinal)||help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal)),help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal));
+        return new(Has("--load-mode"),Has("--mmap")&&Has("--no-mmap"),Has("--direct-io"),Has("--moe-cache-mib"),Has("--cpu-moe"),help.Contains("wds-directstorage-cuda-v2",StringComparison.Ordinal),help.Contains("wds-directstorage-cuda-v1",StringComparison.Ordinal),(help.Contains("wds-vulkan-bar-v1",StringComparison.Ordinal)||help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal)),help.Contains("wds-vulkan-bar-v2",StringComparison.Ordinal),help.Contains("wds-vulkan-bar-fast-v3",StringComparison.Ordinal));
     }
 }
 internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,bool AutomaticDirectIo,
@@ -144,12 +144,14 @@ internal sealed class ModelResidencyManager
         // V2 preserves mapped allocation and replaces only eligible GPU tensor reads.
         string? overrideVk=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_VULKAN_BAR",StringComparison.OrdinalIgnoreCase)).Value;
         overrideVk??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_VULKAN_BAR");
-        // Physical hardware returned incorrect GPU bytes despite a successful
-        // unbuffered ReadFile. Managed production must never enable this route
-        // with its readback-disabled policy. Standalone verification only.
-        bool requestVk=false;
-        if(caps.NativeVulkanBar&&overrideVk=="1")
-            Console.WriteLine("RESIDENCY   experimental Vulkan storage suspended pending hardware byte qualification; using mapped weights");
+        // v3 supports user-selected experimental fast loading. Keep the
+        // older unqualified engines disabled; never interpret a v2 marker
+        // as proof that the no-readback implementation is present.
+        string? verifyVk=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_VULKAN_BAR_VERIFY",StringComparison.OrdinalIgnoreCase)).Value;
+        verifyVk??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_VULKAN_BAR_VERIFY");
+        bool requestVk=caps.VulkanFastV3&&settings.PreferDirectIoOnSsd&&overrideVk=="1"&&!settings.RequireQualifiedNativeStorage;
+        if(caps.NativeVulkanBar&&overrideVk=="1"&&!requestVk)
+            Console.WriteLine("RESIDENCY   experimental Vulkan storage not admitted by engine capability or qualification policy; using mapped weights");
         bool nativeVk=!explicitLoad&&!useMoe&&!native&&caps.LoadMode&&
             (caps.PortableVulkanStorage
                 ? ChoosePortableVulkan(metadata.hasNvme,true,requestVk,IsQuarantined(key),metadata.total)
@@ -157,7 +159,7 @@ internal sealed class ModelResidencyManager
                     warm.Contains(key),IsQuarantined(key),metadata.total));
         if(caps.NativeVulkanBar){
             empty["WDS_LLAMA_VULKAN_BAR"]=nativeVk?"1":"0";
-            empty["WDS_LLAMA_VULKAN_BAR_VERIFY"]="0";
+            empty["WDS_LLAMA_VULKAN_BAR_VERIFY"]=nativeVk&&verifyVk=="1"?"1":"0";
         }
         bool useDirect=native||nativeVk||(!settings.RequireQualifiedNativeStorage&&!caps.NativeDirectStorage&&!caps.LegacyNativeDirectStorage&&!caps.NativeVulkanBar&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
         if(!explicitLoad&&(caps.NativeDirectStorage||caps.LegacyNativeDirectStorage||settings.RequireQualifiedNativeStorage)){

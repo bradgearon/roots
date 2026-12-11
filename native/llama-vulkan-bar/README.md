@@ -190,3 +190,37 @@ acceptance script reports route coverage and only attributes a raw
 read-time ratio to scheduling when byte coverage is identical.
 The production safety gate remains; full-model qualification is
 required. Slice throughput is not a measured full-model startup time.
+
+
+## Fast-v3 experimental loading (supersedes mandatory readback policy)
+
+The v5 standalone runs confirmed three complete, matching 64 MiB GPU
+copies at about 2.59 GB/s. The first whole-model benchmark, however,
+recorded zero experimental tensors in both requested modes. Do not
+attribute its startup times to the NVMe path. A new runtime marker in
+llama.dll reports activation, mmap/validation context and rejection
+counts synchronously to stderr, independent of normal logger filtering.
+The help capability marker is wds-vulkan-bar-fast-v3; select the actual
+Release exe and its matching DLLs.
+
+WDS_LLAMA_VULKAN_BAR=1 explicitly opts into this experimental loader.
+WDS_LLAMA_VULKAN_BAR_VERIFY=1 enables exhaustive readback for diagnostics.
+Without it there is no GPU readback or verification scratch allocation.
+The source mmap is not eagerly prefetched; only unaligned edges/fallback
+need source bytes. File identity, exact byte count, safe mapped bounds,
+coalescing and cancellation/drain are unchanged. Counters distinguish
+verified_bytes from fast_bytes. The earlier failed slice and absence
+of full-model qualification mean successful fast-mode inference is not
+proof that all weights match. Managed Roots admits this mode only with
+the explicit opt-in, new engine marker, NVMe storage and no strict
+qualification requirement. Ordinary loading remains the default.
+
+```powershell
+python .\tests\directstorage-hardware-check.py --engine "<patched Release llama-server.exe>" --model "<GGUF>" --vulkan-fast --device Vulkan0
+```
+
+Use --vulkan-bar for full readback qualification, optionally --compare-fast
+and --compare-single-tensor. Fast mode checks actual activation, transfer
+coverage and deterministic inference tokens, but intentionally never
+sets byte qualification. All comparisons are uncontrolled-cache timings.
+No GGUF rewriting or CUDA dependency is introduced.

@@ -14,6 +14,8 @@ public:
     // to flush(); the caller retains the model buffers and source mappings.
     bool enqueue(const llama_file &, size_t offset, ggml_tensor *, size_t bytes, const void * reference, size_t & completed);
     size_t flush();
+    void context(bool mmap,bool mlock,bool check);
+    void rejected_by_hook();
 private:
     struct impl;
     std::unique_ptr<impl> p;

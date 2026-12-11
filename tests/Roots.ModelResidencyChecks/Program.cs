@@ -62,3 +62,6 @@ Check(ModelResidencyManager.ChoosePortableVulkan(true,true,true,false,1),"small 
 Check(!ModelResidencyManager.ChoosePortableVulkan(false,true,true,false,128*MiB),"unconfirmed NVMe excluded");
 Check(!ModelResidencyManager.ChoosePortableVulkan(true,true,false,false,128*MiB),"explicit opt-in required");
 Check(!ModelResidencyManager.ChoosePortableVulkan(true,true,true,true,128*MiB),"quarantine preserved");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v2 wds-vulkan-bar-fast-v3") is {NativeVulkanBar:true,PortableVulkanStorage:true,VulkanFastV3:true},"new fast storage capability");
+Check(!ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v2").VulkanFastV3,"old v2 does not imply fast storage support");

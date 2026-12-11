@@ -57,8 +57,11 @@ cmake -S $Source -B $Build -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DG
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
-$exe=Get-ChildItem -Path (Join-Path $Build 'bin') -Filter 'llama-server.exe' -Recurse|Select-Object -First 1
-if(!$exe){throw 'Build finished without finding llama-server.exe.'}
+# Multi-config MSVC must select the just-built Release binary, not a
+# leftover Debug executable or an arbitrary copy from a recursive scan.
+$releaseExe=Join-Path $Build 'bin/Release/llama-server.exe'
+$flatExe=Join-Path $Build 'bin/llama-server.exe'
+$exe=if(Test-Path $releaseExe){Get-Item $releaseExe}elseif(Test-Path $flatExe){Get-Item $flatExe}else{throw 'Build finished without a Release/flat llama-server.exe.'}
 if($dsEnabled){
     foreach($name in @('dstorage.dll','dstoragecore.dll')){
         $dll=Join-Path $sdk "native/bin/x64/$name"
@@ -74,7 +77,7 @@ if($dsEnabled){
 if($Backend -eq 'Vulkan'){
     if($env:OS -eq 'Windows_NT'){
         $help=(& $exe.FullName --help 2>&1 | Out-String)
-        if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-vulkan-bar-v2')){throw 'Built engine did not advertise Vulkan BAR.'}
+        if($LASTEXITCODE -ne 0 -or !$help.Contains('wds-vulkan-bar-fast-v3')){throw 'Built engine did not advertise Vulkan BAR.'}
     }
     & $exe.FullName --list-devices
     if($LASTEXITCODE -ne 0){throw 'Vulkan device enumeration failed.'}

@@ -110,6 +110,23 @@ Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.enqueue(' {
 '@
     $s
 }
+# Migrate both fresh and already patched b11960 builds. This marker
+# describes a runtime diagnostic in llama.dll, not only a help string.
+Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.context(' {
+    param($s)
+    $s=Replace-One $s '    wds_vulkan_bar_loader vulkan_bar;' @'
+    wds_vulkan_bar_loader vulkan_bar;
+    vulkan_bar.context(use_mmap,lmlocks!=nullptr,check_tensors);
+'@
+    Replace-One $s @'
+        // Preserve ordering with every noneligible upstream tensor load.
+        size_done += vulkan_bar.flush();
+'@ @'
+        // Preserve ordering with every noneligible upstream tensor load.
+        vulkan_bar.rejected_by_hook();
+        size_done += vulkan_bar.flush();
+'@
+}
 Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled()' {
     param($s)
     $s=Replace-One $s '#include "llama-model-loader.h"' @'
@@ -158,6 +175,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-v2' {
         "wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\n"
 #endif
 '@
+}
+Edit-Source 'common/arg.cpp' 'wds-vulkan-bar-fast-v3' {
+    param($s)
+    Replace-One $s 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\n' 'wds-vulkan-bar-v2: experimental portable Vulkan NVMe weights with WDS_LLAMA_VULKAN_BAR=1\nwds-vulkan-bar-fast-v3: optional GPU readback (WDS_LLAMA_VULKAN_BAR_VERIFY=1), explicit experimental fast load\n'
 }
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp')){
     Copy-Item (Join-Path $native $name) (Join-Path $source "src/$name") -Force
