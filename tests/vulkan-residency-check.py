@@ -175,7 +175,14 @@ def main():
             proc=subprocess.run(args,cwd=exe.parent,env=env,
                                 stdout=f,stderr=subprocess.STDOUT,timeout=opt.timeout)
         passes=parse(log)
-        return {"exit_code":proc.returncode,"passes":passes,"log":str(log)}
+        result={"exit_code":proc.returncode,"passes":passes,"log":str(log)}
+        if proc.returncode or len(passes)!=4:
+            tail=log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]
+            result["exit_hex"]=f"0x{proc.returncode & 0xffffffff:08X}"
+            result["failure_tail"]=tail
+            print(f"{name} did not finish: {result['exit_hex']} ({len(passes)} passes). Native log: {log}",flush=True)
+            print("\n".join(tail),flush=True)
+        return result
     probe=subprocess.run([str(exe),"--pool-capabilities"],cwd=exe.parent,
                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",timeout=60)
     print(probe.stdout,flush=True)

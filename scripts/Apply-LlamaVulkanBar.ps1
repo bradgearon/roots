@@ -744,6 +744,52 @@ void server_queue::start_loop(int64_t idle_sleep_ms,int64_t retained_idle_ms,
                 condition_tasks.wait(lock,wake_requested);
 '@
 }
+# Correct the first lifecycle revision's admission: parsed device
+# lists carry a null terminator and default override arrays are padded.
+# The native owner header implements those checks. Add an idle predicate
+# rather than aborting if a realtime slot has no queued audio work.
+Edit-Source 'tools/server/server-context.cpp' 'wds_server_slots_idle_v2' {
+    param($s)
+    $s=Replace-One $s @'
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+            if (wds_server::active() &&
+                std::any_of(slots.begin(),slots.end(),[](const auto & slot){return slot.is_processing();})) {
+                // A live realtime slot must never become a recyclable
+                // model. Stop the owned server rather than move weights.
+                GGML_ABORT("WDS Vulkan server residency: active_slot_at_park");
+            }
+#endif
+'@ @'
+// WDS Vulkan server residency: active_slot_at_park prevented by wds_server_slots_idle_v2
+'@
+    Replace-One $s @'
+            warm_ms>0?warm_ms:-1,[]{wds_server::trim("idle_expired");});
+'@ @'
+            warm_ms>0?warm_ms:-1,[]{wds_server::trim("idle_expired");},
+            [this]{return std::none_of(impl->slots.begin(),impl->slots.end(),
+                [](const auto & slot){return slot.is_processing();});});
+'@
+}
+Edit-Source 'tools/server/server-queue.h' 'std::function<bool()> can_park' {
+    param($s)
+    Replace-One $s '                    std::function<void()> on_retained_timeout = {});' '                    std::function<void()> on_retained_timeout = {},std::function<bool()> can_park = {});'
+}
+Edit-Source 'tools/server/server-queue.cpp' 'can_park &&' {
+    param($s)
+    $s=Replace-One $s '                              std::function<void()> on_retained_timeout) {' '                              std::function<void()> on_retained_timeout,std::function<bool()> can_park) {'
+    Replace-One $s @'
+        if (idle_sleep_ms < 0) {
+            return false;
+        }
+'@ @'
+        if (idle_sleep_ms < 0) {
+            return false;
+        }
+        if (can_park && (!queue_tasks_deferred.empty() || !queue_tasks_unhandled.empty() || !can_park())) {
+            return false;
+        }
+'@
+}
 Edit-Source 'common/arg.cpp' 'wds-vulkan-server-residency-v1' {
     param($s)
     Replace-One $s 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\n' 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\nwds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\n'

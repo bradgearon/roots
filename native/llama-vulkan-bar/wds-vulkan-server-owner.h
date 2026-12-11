@@ -5,6 +5,12 @@
 #include "wds-vulkan-pool-api.h"
 #include "common.h"
 #include "ggml-backend.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
@@ -37,7 +43,7 @@ inline void trim(const char * event) noexcept {
 inline bool eligible(const common_params & p,bool router_child,bool embedded) noexcept {
     return !router_child && !embedded && on("WDS_LLAMA_VULKAN_BAR") &&
         p.sleep_idle_seconds>0 && !p.fit_params && !p.embedding &&
-        p.devices.size()==1 && p.devices[0] &&
+        p.devices.size()==2 && p.devices[0] && !p.devices[1] &&
         ggml_backend_dev_type(p.devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU &&
         std::strncmp(ggml_backend_dev_name(p.devices[0]),"Vulkan",6)==0 &&
         p.n_gpu_layers!=0 && p.split_mode==LLAMA_SPLIT_MODE_NONE &&
@@ -46,7 +52,9 @@ inline bool eligible(const common_params & p,bool router_child,bool embedded) no
         std::all_of(p.speculative.types.begin(),p.speculative.types.end(),
                     [](auto t){return t==COMMON_SPECULATIVE_TYPE_NONE;}) &&
         p.lora_adapters.empty() && p.control_vectors.empty() &&
-        p.kv_overrides.empty() && p.tensor_buft_overrides.empty() &&
+        p.kv_overrides.empty() &&
+        std::all_of(p.tensor_buft_overrides.begin(),p.tensor_buft_overrides.end(),
+                    [](const auto & item){return !item.pattern;}) &&
         p.slot_save_path.empty() && p.cache_ram_mib==0 &&
         !flag("ROOTS_KV_PAGE_MODE") && !flag("ROOTS_KV_PAGE_DIR") &&
         !flag("ROOTS_QUEST_PAGES");
@@ -64,7 +72,7 @@ public:
         if(started && active()) {trim("shutdown_trimmed");llama_wds_vulkan_pool_end();}
         if(guard!=INVALID_HANDLE_VALUE) CloseHandle(guard);
     }
-    bool begin(const common_params & p,bool router_child,bool embedded) {
+    bool begin(common_params & p,bool router_child,bool embedded) {
         const auto cfg=settings();
         auto reject=[](const char * why){
             std::fprintf(stderr,"WDS Vulkan server residency rejected: reason=%s\n",why);
@@ -88,6 +96,11 @@ public:
                GetFileType(guard)!=FILE_TYPE_DISK || !GetFileInformationByHandle(guard,&info) ||
                (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_COMPRESSED|
                    FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_SPARSE_FILE))) return reject("nonlocal_or_unsupported_model");
+            // A stable volume-GUID final path avoids drive-letter and
+            // junction retargeting between sleep and wake. Alias remains
+            // the original configured name. ggml_fopen uses UTF-8 paths.
+            const auto utf8=std::filesystem::path(resolved).u8string();
+            p.model.path.assign(utf8.begin(),utf8.end());
         } catch (...) {return reject("invalid_model_path");}
         auto * reg=ggml_backend_dev_backend_reg(p.devices[0]);
         if(!reg || !ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7"))

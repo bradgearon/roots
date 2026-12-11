@@ -49,6 +49,7 @@ jobs:
           if ([regex]::Matches($srv,'wds_server::owner wds_owner;').Count -ne 1 -or
               [regex]::Matches($ctx,'wds_server::log_pool\("parked"\)').Count -ne 1 -or
               [regex]::Matches($queue,'on_retained_timeout\(\);').Count -ne 1 -or
+              !$ctx.Contains('wds_server_slots_idle_v2') -or !$queue.Contains('can_park &&') -or
               !$arg.Contains('wds-vulkan-server-residency-v1')) { throw "Server residency lifecycle hooks missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
