@@ -387,7 +387,195 @@ if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 '@
 }
-foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp')){
+# Keep cache data in the explicit pool session, not in public model
+# parameters, the llama_model_loader layout, or a persistent sidecar.
+Edit-Source 'src/llama-vocab.h' 'wds_swap_cached(' {
+    param($s)
+    Replace-One $s '    ~llama_vocab();' @'
+    ~llama_vocab();
+
+    // Exclusive lifecycle transfer of audited tokenizer state only.
+    bool wds_cacheable() const noexcept;
+    void wds_swap_cached(llama_vocab & other) noexcept;
+'@
+}
+Edit-Source 'src/llama-vocab.cpp' 'void llama_vocab::wds_swap_cached(' {
+    param($s)
+    Replace-One $s 'llama_vocab::~llama_vocab() = default;' @'
+llama_vocab::~llama_vocab() = default;
+
+// Roots b11960: transfer only audited SPM/BPE value state. Their
+// persistent tokenizer objects do not borrow a llama_vocab; temporary
+// tokenization sessions do, and must have been destroyed by the caller.
+bool llama_vocab::wds_cacheable() const noexcept {
+    return (pimpl->type==LLAMA_VOCAB_TYPE_SPM || pimpl->type==LLAMA_VOCAB_TYPE_BPE) &&
+        pimpl->id_to_token.size()<=524288 && pimpl->bpe_ranks.size()<=1048576 &&
+        pimpl->precompiled_charsmap.empty();
+}
+void llama_vocab::wds_swap_cached(llama_vocab & other) noexcept {
+    using std::swap;
+    // Do not swap impl pointers: impl::vocab is a reference to its owner.
+    swap(pimpl->n_token_types,other.pimpl->n_token_types);
+    swap(pimpl->tokenizer_model,other.pimpl->tokenizer_model);
+    swap(pimpl->tokenizer_pre,other.pimpl->tokenizer_pre);
+    swap(pimpl->type,other.pimpl->type);
+    swap(pimpl->pre_type,other.pimpl->pre_type);
+    swap(pimpl->max_token_len,other.pimpl->max_token_len);
+    swap(pimpl->special_bos_id,other.pimpl->special_bos_id);
+    swap(pimpl->special_eos_id,other.pimpl->special_eos_id);
+    swap(pimpl->special_eot_id,other.pimpl->special_eot_id);
+    swap(pimpl->special_eom_id,other.pimpl->special_eom_id);
+    swap(pimpl->special_unk_id,other.pimpl->special_unk_id);
+    swap(pimpl->special_sep_id,other.pimpl->special_sep_id);
+    swap(pimpl->special_pad_id,other.pimpl->special_pad_id);
+    swap(pimpl->special_mask_id,other.pimpl->special_mask_id);
+    swap(pimpl->linefeed_id,other.pimpl->linefeed_id);
+    swap(pimpl->special_fim_pre_id,other.pimpl->special_fim_pre_id);
+    swap(pimpl->special_fim_suf_id,other.pimpl->special_fim_suf_id);
+    swap(pimpl->special_fim_mid_id,other.pimpl->special_fim_mid_id);
+    swap(pimpl->special_fim_pad_id,other.pimpl->special_fim_pad_id);
+    swap(pimpl->special_fim_rep_id,other.pimpl->special_fim_rep_id);
+    swap(pimpl->special_fim_sep_id,other.pimpl->special_fim_sep_id);
+    swap(pimpl->add_space_prefix,other.pimpl->add_space_prefix);
+    swap(pimpl->add_bos,other.pimpl->add_bos);
+    swap(pimpl->add_eos,other.pimpl->add_eos);
+    swap(pimpl->add_sep,other.pimpl->add_sep);
+    swap(pimpl->dna_auto_tags,other.pimpl->dna_auto_tags);
+    swap(pimpl->ignore_merges,other.pimpl->ignore_merges);
+    swap(pimpl->clean_spaces,other.pimpl->clean_spaces);
+    swap(pimpl->remove_extra_whitespaces,other.pimpl->remove_extra_whitespaces);
+    swap(pimpl->escape_whitespaces,other.pimpl->escape_whitespaces);
+    swap(pimpl->treat_whitespace_as_suffix,other.pimpl->treat_whitespace_as_suffix);
+    swap(pimpl->normalizer_opts,other.pimpl->normalizer_opts);
+    swap(pimpl->metaspace_prepend_scheme,other.pimpl->metaspace_prepend_scheme);
+    swap(pimpl->token_to_id,other.pimpl->token_to_id);
+    swap(pimpl->id_to_token,other.pimpl->id_to_token);
+    swap(pimpl->cache_special_tokens,other.pimpl->cache_special_tokens);
+    swap(pimpl->cache_token_to_piece,other.pimpl->cache_token_to_piece);
+    swap(pimpl->bpe_ranks,other.pimpl->bpe_ranks);
+    swap(pimpl->special_eog_ids,other.pimpl->special_eog_ids);
+    swap(pimpl->suppress_tokens,other.pimpl->suppress_tokens);
+    swap(pimpl->tokenizer,other.pimpl->tokenizer);
+    swap(pimpl->precompiled_charsmap,other.pimpl->precompiled_charsmap);
+}
+'@
+}
+Edit-Source 'src/llama-model-loader.cpp' 'wds_metadata_read(*files.back()' {
+    param($s)
+    $s=Replace-One $s '#include "wds-vulkan-bar-loader.h"' @'
+#include "wds-vulkan-bar-loader.h"
+#include "wds-vulkan-metadata-cache.h"
+'@
+    $s=Replace-One $s '        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        bool guarded_metadata = false;
+        if (wds_metadata_active() && use_mmap && !use_direct_io &&
+            !no_alloc && splits.empty() && kv_overrides.empty() &&
+            (!param_tensor_buft_overrides_p || !param_tensor_buft_overrides_p[0].pattern)) {
+            files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+            guarded_metadata = wds_metadata_read(*files.back(),metadata_ptr,&ctx);
+            if (!guarded_metadata) files.pop_back();
+        }
+        if (!guarded_metadata)
+#endif
+        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+'@
+    Replace-One $s @'
+        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        contexts.emplace_back(ctx);
+'@ @'
+        if (files.empty()) files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        contexts.emplace_back(ctx);
+'@
+}
+Edit-Source 'src/llama-model.cpp' 'uint64_t wds_metadata_generation = 0;' {
+    param($s)
+    $s=Replace-One $s '#include "wds-vulkan-bar-loader.h"' @'
+#include "wds-vulkan-bar-loader.h"
+#include "wds-vulkan-metadata-cache.h"
+'@
+    $s=Replace-One $s '    uint64_t wds_pool_session_id = 0;' @'
+    uint64_t wds_pool_session_id = 0;
+    uint64_t wds_metadata_generation = 0;
+'@
+    $s=Replace-One $s '    vocab.load(ml, kv);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    pimpl->wds_metadata_generation = wds_metadata_load_vocab(vocab,ml,kv);
+#else
+    vocab.load(ml, kv);
+#endif
+'@
+    Replace-One $s @'
+        pimpl->wds_pool_session_id == wds_vulkan_pool_session()) {
+        for (auto & entry : pimpl->ctxs_bufs) {
+'@ @'
+        pimpl->wds_pool_session_id == wds_vulkan_pool_session()) {
+        wds_metadata_return_vocab(vocab,pimpl->wds_pool_session_id,pimpl->wds_metadata_generation);
+        for (auto & entry : pimpl->ctxs_bufs) {
+'@
+}
+Edit-Source 'src/llama.cpp' 'wds_metadata_scope wds_init_scope;' {
+    param($s)
+    $s=Replace-One $s '#include "wds-vulkan-bar-loader.h"' @'
+#include "wds-vulkan-bar-loader.h"
+#include "wds-vulkan-metadata-cache.h"
+'@
+    $s=Replace-One $s '        wds_vulkan_trace("metadata constructor begin");' @'
+        wds_metadata_scope wds_init_scope;
+        wds_vulkan_trace("metadata constructor begin");
+'@
+    $s=Replace-One $s '        wds_vulkan_trace("metadata constructor complete");' @'
+        wds_vulkan_trace("metadata constructor complete");
+        wds_init_scope.phase("gguf");
+'@
+    $s=Replace-One $s '        model->hparams.vocab_only = params.vocab_only;' @'
+        model->hparams.vocab_only = params.vocab_only;
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_init_scope.phase("model_devices");
+#endif
+'@
+    $s=Replace-One $s '            model->load_vocab(ml);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+            wds_init_scope.phase("hparams");
+#endif
+            model->load_vocab(ml);
+#ifdef WDS_LLAMA_VULKAN_BAR
+            wds_init_scope.phase("vocab");
+#endif
+'@
+    $s=Replace-One $s '        model->print_info();' @'
+        model->print_info();
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_init_scope.phase("model_info");
+#endif
+'@
+    Replace-One $s @'
+        if (!model->load_tensors(ml)) {
+            return {-2, nullptr};
+        }
+
+        return {0, model_ptr.release()};
+'@ @'
+        if (!model->load_tensors(ml)) {
+            return {-2, nullptr};
+        }
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_init_scope.phase("tensors");
+        if (!params.no_alloc && !params.vocab_only) wds_metadata_publish(ml);
+#endif
+
+        return {0, model_ptr.release()};
+'@
+}
+Edit-Source 'src/CMakeLists.txt' 'wds-vulkan-metadata-cache.cpp' {
+    param($s)
+    Replace-One $s '    target_sources(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-bar-loader.cpp")' @'
+    target_sources(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-bar-loader.cpp"
+                                 "${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-metadata-cache.cpp")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-metadata-cache.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+'@
+}
+foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')

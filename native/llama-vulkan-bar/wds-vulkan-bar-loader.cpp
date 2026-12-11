@@ -21,6 +21,7 @@
 #include <vector>
 #include "wds-vulkan-bar-loader.h"
 #include "wds-vulkan-pool-api.h"
+#include "wds-vulkan-metadata-cache.h"
 #include "wds-overlapped-read.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -207,6 +208,7 @@ extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes
         if (!p->id) return 0;
         p->budget=max_retained_bytes;
         p->idle.reserve(256);
+        wds_metadata_reset();
         active_pool=std::move(p);
         return 1;
     } catch (...) { return 0; }
@@ -219,6 +221,7 @@ extern "C" LLAMA_API void llama_wds_vulkan_pool_trim() {
     if (active_pool) active_pool->trim();
 }
 extern "C" LLAMA_API void llama_wds_vulkan_pool_end() {
+    wds_metadata_reset();
     active_pool.reset();
 }
 uint64_t wds_vulkan_pool_session() { return active_pool?active_pool->id:0; }
