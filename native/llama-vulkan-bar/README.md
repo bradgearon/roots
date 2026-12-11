@@ -20,7 +20,49 @@ installed vendor display drivers are excluded. Roots build size must
 be measured separately.
 https://github.com/ggml-org/llama.cpp/releases/tag/b11960
 
-## Experimental storage path
+## Native load mode (new builds)
+
+Select the experimental storage path directly, without the legacy activation
+environment variable:
+
+```powershell
+.\scripts\Build-PoeticQuest.ps1 -Backend Vulkan
+& "<Vulkan llama-server.exe>" -m "<local NVMe GGUF>" --device Vulkan0 --load-mode vulkan-nvme -ngl all --host 127.0.0.1 --port 18081
+```
+
+The new mode is a native `llama_load_mode` enum (value 5), supported by
+`--load-mode` / `-lm`, `LLAMA_ARG_LOAD_MODE`, and the native C API
+(`LLAMA_LOAD_MODE_VULKAN_NVME`, name/from-string functions).
+The patched llama-bench accepts it as well. Inference continues through
+the selected Vulkan backend; no CUDA or DirectStorage runtime is required.
+GPU selection is independent of loading mode. On unsupported builds the
+explicit mode logs a warning and uses ordinary mmap. On Windows Vulkan,
+unsupported files/tensors/allocations retain the existing per-tensor fallback.
+The mode is experimental and does not claim physical peer DMA.
+
+Activation is scoped to each synchronous model load; ordinary `dio`,
+`none`, and locked loading are not affected by a previous Vulkan load.
+Existing `mmap` / `auto` plus WDS_LLAMA_VULKAN_BAR=1 remains compatible
+for existing Roots callers. The new mode does not set process-wide env
+flags. Normal explicit mode has no verification readback by default;
+WDS_LLAMA_VULKAN_BAR_VERIFY=1 enables the existing diagnostic.
+The existing explicit server pool budget/idle settings work with the
+new mode, without requiring the legacy activation flag.
+Queue sizes and fallback behavior are unchanged. Vulkan execution is
+portable; the accelerated storage adapter is still Windows x64 only.
+
+Build and test the native API/CLI and benchmark:
+
+```powershell
+.\scripts\Build-PoeticQuest.ps1 -Backend Vulkan -LoadModeTests
+python .\tests\directstorage-hardware-check.py --engine "<Vulkan llama-server.exe>" --model "<GGUF>" --vulkan-bar --compare-fast --device Vulkan0
+```
+
+Hardware scripts exercise the new mode with the legacy activation
+variable set to zero. No new hardware throughput or cross-vendor
+qualification is implied by this API integration.
+
+## Experimental storage path (legacy activation and historical experiments)
 
 Enable once in the environment of the Roots host or standalone server:
 

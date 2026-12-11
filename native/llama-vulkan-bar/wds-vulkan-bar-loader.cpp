@@ -45,6 +45,7 @@ bool enabled(const char * key) {
     const char * v = std::getenv(key);
     return v && std::strcmp(v,"1")==0;
 }
+thread_local int storage_mode_override=-1; // -1 = legacy environment policy outside a load
 thread_local wds_sector_scope * active_sector_scope=nullptr;
 bool trace_enabled() { return enabled("WDS_NVME_TRACE"); }
 bool same_file(const BY_HANDLE_FILE_INFORMATION & a, const BY_HANDLE_FILE_INFORMATION & b) {
@@ -196,8 +197,17 @@ struct tensor_read {
 // Explicit opt-in to experimental storage. Full readback is diagnostic,
 // not required for fast mode. Completion/bounds/identity remain mandatory.
 // A prior slice test failed byte equality; fast mode is not qualification.
+wds_vulkan_load_scope::wds_vulkan_load_scope(llama_load_mode mode) noexcept
+    : previous(storage_mode_override) {
+    storage_mode_override = mode==LLAMA_LOAD_MODE_VULKAN_NVME ||
+        ((mode==LLAMA_LOAD_MODE_MMAP || mode==LLAMA_LOAD_MODE_AUTO) &&
+         enabled("WDS_LLAMA_VULKAN_BAR"));
+}
+wds_vulkan_load_scope::~wds_vulkan_load_scope() {
+    storage_mode_override=previous;
+}
 bool wds_vulkan_bar_enabled() {
-    return enabled("WDS_LLAMA_VULKAN_BAR");
+    return storage_mode_override<0 ? enabled("WDS_LLAMA_VULKAN_BAR") : storage_mode_override!=0;
 }
 extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes) {
     if (active_pool || !wds_vulkan_bar_enabled() || !max_retained_bytes ||
@@ -212,6 +222,10 @@ extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes
         active_pool=std::move(p);
         return 1;
     } catch (...) { return 0; }
+}
+extern "C" LLAMA_API int llama_wds_vulkan_pool_begin_for_mode(uint64_t max_retained_bytes, llama_load_mode mode) {
+    wds_vulkan_load_scope policy(mode);
+    return llama_wds_vulkan_pool_begin(max_retained_bytes);
 }
 extern "C" LLAMA_API int llama_wds_vulkan_pool_get_stats(llama_wds_vulkan_pool_stats * out) {
     if (!active_pool || !out) return 0;

@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 #include "ggml-cpp.h"
+#include "llama.h"
 #include <unordered_map>
 struct llama_file;
 struct llama_model_loader;
@@ -26,6 +27,15 @@ struct wds_sector_scope {
 };
 void wds_vulkan_trace(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
+// Per-model policy; nesting restores the previous policy on failure too.
+struct wds_vulkan_load_scope {
+    explicit wds_vulkan_load_scope(llama_load_mode mode) noexcept;
+    ~wds_vulkan_load_scope();
+    wds_vulkan_load_scope(const wds_vulkan_load_scope &)=delete;
+    wds_vulkan_load_scope & operator=(const wds_vulkan_load_scope &)=delete;
+private:
+    int previous;
+};
 bool wds_vulkan_bar_enabled();
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;

@@ -41,7 +41,7 @@ int main(int argc,char ** argv) {
         if(mib>65536) throw std::runtime_error("pool-MiB must be 0..65536");
         // Preserve full verification by default. Fast reload mode still
         // verifies each distinct model on its first load in this process.
-        _putenv_s("WDS_LLAMA_VULKAN_BAR","1");
+        _putenv_s("WDS_LLAMA_VULKAN_BAR","0"); // explicit mode must not need the legacy flag
         _putenv_s("WDS_LLAMA_VULKAN_BAR_VERIFY","1");
         _putenv_s("WDS_NVME_SECTOR_LAYOUT","1");
         _putenv_s("WDS_NVME_STREAM","1");
@@ -58,7 +58,7 @@ int main(int argc,char ** argv) {
             throw std::runtime_error("Missing Vulkan pool v7 backend callback; rebuild matching ggml-vulkan.dll and llama.dll");
         ggml_backend_dev_t devices[]={dev,nullptr};
         pool_scope pool;
-        if(mib && !llama_wds_vulkan_pool_begin(mib*1024ull*1024))
+        if(mib && !llama_wds_vulkan_pool_begin_for_mode(mib*1024ull*1024,LLAMA_LOAD_MODE_VULKAN_NVME))
             throw std::runtime_error("pool session failed");
         // The final A -> A forces an exact allocation-size reuse opportunity
         // even when B's layout differs. Report actual hits; never assume.
@@ -70,7 +70,7 @@ int main(int argc,char ** argv) {
                 throw std::runtime_error("cannot select readback policy");
             auto p=llama_model_default_params();
             p.devices=devices;p.n_gpu_layers=-1;p.split_mode=LLAMA_SPLIT_MODE_NONE;
-            p.main_gpu=0;p.load_mode=LLAMA_LOAD_MODE_MMAP;
+            p.main_gpu=0;p.load_mode=LLAMA_LOAD_MODE_VULKAN_NVME;
             const auto start=std::chrono::steady_clock::now();
             model_ptr model(llama_model_load_from_file(sequence[i].c_str(),p),llama_model_free);
             if(!model) throw std::runtime_error("model load failed");
