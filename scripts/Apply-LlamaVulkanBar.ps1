@@ -271,7 +271,85 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-stream-v5' {
     param($s)
     Replace-One $s 'wds-vulkan-sector-v4: GGUF-indexed private sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\n' 'wds-vulkan-sector-v4: GGUF-indexed sector weight slots (WDS_NVME_SECTOR_LAYOUT=0 disables)\nwds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\n'
 }
-foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h')){
+# Keep the pool API opt-in and confined to private model ownership. No
+# changes to llama_model_loader's layout and no backend-wide free hook.
+Edit-Source 'src/llama-model.cpp' 'uint64_t wds_pool_session_id = 0;' {
+    param($s)
+    $s=Replace-One $s '    std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;' @'
+    std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+#ifdef WDS_LLAMA_VULKAN_BAR
+    uint64_t wds_pool_session_id = 0;
+    bool wds_pool_ready = false;
+    std::vector<ggml_backend_buffer_t> wds_pool_weights;
+#endif
+'@
+    $s=Replace-One $s @'
+llama_model::~llama_model() {
+    for (auto * lora : loras) {
+        delete lora;
+    }
+}
+'@ @'
+llama_model::~llama_model() {
+    for (auto * lora : loras) {
+        delete lora;
+    }
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if (pimpl && pimpl->wds_pool_ready && pimpl->wds_pool_session_id &&
+        pimpl->wds_pool_session_id == wds_vulkan_pool_session()) {
+        for (auto & entry : pimpl->ctxs_bufs) {
+            for (auto & buf : entry.second) {
+                if (std::find(pimpl->wds_pool_weights.begin(),pimpl->wds_pool_weights.end(),buf.get()) !=
+                    pimpl->wds_pool_weights.end())
+                    wds_vulkan_pool_recycle(pimpl->wds_pool_session_id,buf);
+            }
+        }
+    }
+#endif
+}
+'@
+    $s=Replace-One $s '    wds_sector_scope storage_scope;' @'
+    wds_sector_scope storage_scope;
+    pimpl->wds_pool_session_id = wds_vulkan_pool_session();
+'@
+    $s=Replace-One $s '            // Already allocated and bound using private sector envelopes.' @'
+            // Already allocated and bound using sector envelopes.
+            if (pimpl->wds_pool_session_id)
+                for (const auto & b : bufs) pimpl->wds_pool_weights.push_back(b.get());
+'@
+    $s=Replace-One $s '    // print memory requirements per buffer type' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // Idle buffers not consumed by the new model must not compete with
+    // its context, KV cache, or workspace allocations.
+    wds_vulkan_pool_trim_unused(pimpl->wds_pool_session_id);
+#endif
+    // print memory requirements per buffer type
+'@
+    Replace-One $s @'
+    load_tensors_hadamard();
+
+    return true;
+'@ @'
+    load_tensors_hadamard();
+#ifdef WDS_LLAMA_VULKAN_BAR
+    pimpl->wds_pool_ready = true;
+#endif
+
+    return true;
+'@
+}
+Edit-Source 'src/CMakeLists.txt' 'add_executable(roots-vulkan-residency-check' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_executable(roots-vulkan-residency-check EXCLUDE_FROM_ALL wds-vulkan-residency-check.cpp)
+    target_compile_features(roots-vulkan-residency-check PRIVATE cxx_std_17)
+    target_link_libraries(roots-vulkan-residency-check PRIVATE llama ggml)
+endif()
+'@
+}
+foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')

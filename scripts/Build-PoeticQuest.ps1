@@ -6,6 +6,7 @@ param(
     [switch]$NoDirectStorage,
     [switch]$PatchOnly,
     [switch]$ShadersOnly,
+    [switch]$ResidencyCheck,
     [switch]$UpstreamVulkanShaders,
     [string]$ShaderBuild,
     [string]$ShaderCacheRoot,
@@ -99,6 +100,11 @@ cmake -S $Source -B $Build "-DWDS_VULKAN_SHADER_CACHE_DIR=$shaderDir" @shaderCom
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
+if($ResidencyCheck){
+    if($Backend -ne 'Vulkan' -or $env:OS -ne 'Windows_NT'){throw 'ResidencyCheck requires Windows Vulkan.'}
+    cmake --build $Build --config Release --target roots-vulkan-residency-check --parallel $Jobs
+    if($LASTEXITCODE -ne 0){throw 'Vulkan residency check build failed.'}
+}
 # Multi-config MSVC must select the just-built Release binary, not a
 # leftover Debug executable or an arbitrary copy from a recursive scan.
 $releaseExe=Join-Path $Build 'bin/Release/llama-server.exe'

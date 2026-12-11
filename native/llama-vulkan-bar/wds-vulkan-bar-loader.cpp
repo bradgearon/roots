@@ -7,6 +7,7 @@
 #include <winioctl.h>
 #include <io.h>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <string>
 #include <vector>
 #include "wds-vulkan-bar-loader.h"
+#include "wds-vulkan-pool-api.h"
 #include "wds-overlapped-read.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -106,6 +108,52 @@ size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,han
 using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
+using pool_reusable=bool (*)(ggml_backend_buffer_t);
+struct pool_state {
+    uint64_t id=0,budget=0;
+    llama_wds_vulkan_pool_stats stats{};
+    std::vector<ggml_backend_buffer_ptr> idle;
+    void trim() noexcept {
+        stats.evicted_bytes+=stats.retained_bytes;
+        stats.retained_bytes=0;
+        idle.clear();
+    }
+};
+std::atomic<uint64_t> pool_ids{0};
+// Explicit begin/end required. No process-global allocator owns Vulkan
+// objects across backend shutdown, and never share a session across threads.
+thread_local std::unique_ptr<pool_state> active_pool;
+ggml_backend_reg_t pool_registry(ggml_backend_buffer_type_t buft) {
+    auto * dev=buft?ggml_backend_buft_get_device(buft):nullptr;
+    return dev && buft==ggml_backend_dev_buffer_type(dev)?ggml_backend_dev_backend_reg(dev):nullptr;
+}
+ggml_backend_buffer_ptr pool_take(ggml_backend_buffer_type_t buft,size_t bytes,size_t alignment) {
+    if (!active_pool) return {};
+    auto & p=*active_pool;
+    size_t chosen=p.idle.size(),best=SIZE_MAX;
+    auto reg=pool_registry(buft);
+    auto map=reg?reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4")):nullptr;
+    if (map) for (size_t i=0;i<p.idle.size();++i) {
+        const auto & b=p.idle[i];
+        if (ggml_backend_buffer_get_type(b.get())!=buft) continue;
+        const size_t n=ggml_backend_buffer_get_size(b.get());
+        // Reuse close sizes for adjacent models; never hide excessive
+        // reserved capacity. The caller accounts actual buffer size.
+        if (n<bytes || n-bytes>std::min(4*MiB,bytes/64) || n>=best) continue;
+        void * ptr=nullptr;size_t mapped=0;
+        if (!map(b.get(),&ptr,&mapped) || !ptr || mapped<n ||
+            reinterpret_cast<uintptr_t>(ptr)%alignment) continue;
+        chosen=i;best=n;
+    }
+    if (chosen==p.idle.size()) { ++p.stats.misses;return {}; }
+    auto result=std::move(p.idle[chosen]);
+    p.idle.erase(p.idle.begin()+chosen);
+    p.stats.retained_bytes-=best;
+    ++p.stats.hits;p.stats.reused_bytes+=best;
+    ggml_backend_buffer_reset(result.get());
+    ggml_backend_buffer_set_usage(result.get(),GGML_BACKEND_BUFFER_USAGE_ANY);
+    return result;
+}
 struct tensor_read {
     ggml_tensor * tensor=nullptr;
     size_t offset=0, bytes=0, direct_bytes=0;
@@ -130,6 +178,54 @@ struct tensor_read {
 // A prior slice test failed byte equality; fast mode is not qualification.
 bool wds_vulkan_bar_enabled() {
     return enabled("WDS_LLAMA_VULKAN_BAR");
+}
+extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes) {
+    if (active_pool || !wds_vulkan_bar_enabled() || !max_retained_bytes ||
+        max_retained_bytes>64ull*1024*MiB) return 0;
+    try {
+        auto p=std::make_unique<pool_state>();
+        p->id=++pool_ids;
+        if (!p->id) return 0;
+        p->budget=max_retained_bytes;
+        p->idle.reserve(256);
+        active_pool=std::move(p);
+        return 1;
+    } catch (...) { return 0; }
+}
+extern "C" LLAMA_API int llama_wds_vulkan_pool_get_stats(llama_wds_vulkan_pool_stats * out) {
+    if (!active_pool || !out) return 0;
+    *out=active_pool->stats;return 1;
+}
+extern "C" LLAMA_API void llama_wds_vulkan_pool_trim() {
+    if (active_pool) active_pool->trim();
+}
+extern "C" LLAMA_API void llama_wds_vulkan_pool_end() {
+    active_pool.reset();
+}
+uint64_t wds_vulkan_pool_session() { return active_pool?active_pool->id:0; }
+void wds_vulkan_pool_trim_unused(uint64_t session) noexcept {
+    if (session && session==wds_vulkan_pool_session()) active_pool->trim();
+}
+void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept {
+    if (!session || session!=wds_vulkan_pool_session() || !buffer) return;
+    try {
+        auto & p=*active_pool;
+        const auto bytes=ggml_backend_buffer_get_size(buffer.get());
+        if (!bytes || bytes>p.budget-p.stats.retained_bytes || p.idle.size()>=256) return;
+        auto * reg=pool_registry(ggml_backend_buffer_get_type(buffer.get()));
+        auto reusable=reg?reinterpret_cast<pool_reusable>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_reusable_v6")):nullptr;
+        if (!reusable || !reusable(buffer.get())) return;
+        // Only successful sector allocations of a destroyed model reach
+        // this hook. New loads always overwrite all logical weight bytes.
+        ggml_backend_buffer_reset(buffer.get());
+        p.idle.push_back(std::move(buffer));
+        p.stats.retained_bytes+=bytes;
+        p.stats.peak_retained_bytes=std::max(p.stats.peak_retained_bytes,p.stats.retained_bytes);
+        ++p.stats.returned_buffers;
+    } catch (...) {
+        // Pooling is optional. The original unique_ptr keeps ownership
+        // on allocation failure; normal model destruction frees it.
+    }
 }
 void wds_vulkan_trace(const char * stage) {
     if (trace_enabled()) {
@@ -294,6 +390,7 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
         placements.size(),ordinary_only,views.size(),padded_count,incompatible,max_size,backend_align,total,packed_neighbors,int(pack));
     std::fflush(stderr);
     const auto alloc_start=std::chrono::steady_clock::now();
+    size_t actual_total=0,reused_buffers=0;
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.reserve(sizes.size());
     for (size_t i=0;i<sizes.size();++i) {
@@ -301,7 +398,18 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             std::fprintf(stderr,"WDS Vulkan trace: sector buffer allocate group=%zu bytes=%zu\n",i,sizes[i]);
             std::fflush(stderr);
         }
-        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+        auto buf=pool_take(buft,sizes[i],group_align[i]);
+        if (buf) ++reused_buffers;
+        else {
+            buf.reset(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+            // An idle reservation must not prevent a new model from
+            // allocating. Release unused capacity and retry once.
+            if (!buf && active_pool && !active_pool->idle.empty()) {
+                active_pool->trim();
+                buf.reset(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+            }
+            if (buf && active_pool) active_pool->stats.fresh_bytes+=ggml_backend_buffer_get_size(buf.get());
+        }
         void * ptr=nullptr;size_t bytes=0;
         if (!buf || !map(buf.get(),&ptr,&bytes) || !ptr || bytes<sizes[i] ||
             reinterpret_cast<uintptr_t>(ptr)%group_align[i] ||
@@ -309,6 +417,8 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             sizes[i]>UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr)) {
             return reject(!buf?"backend_allocation_failed":"mapped_buffer_alignment_or_flags");
         }
+        if (!wds_sector::add(actual_total,ggml_backend_buffer_get_size(buf.get()),actual_total))
+            return reject("actual_allocation_size_overflow");
         buffers.push_back(std::move(buf));
     }
     // Store metadata before binding so allocation exceptions cannot leave
@@ -339,7 +449,9 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
         std::chrono::duration<double,std::milli>(bind_end-bind_start).count());
     wds_vulkan_trace("sector allocation: bind complete");
     std::fprintf(stderr,"WDS Vulkan sector allocation: planned=%zu incompatible=%zu planned_bytes=%zu allocation_bytes=%zu padding_bytes=%zu buffers=%zu backend_alignment=%zu\n",
-        padded_count,incompatible,padded_bytes,total,total-logical,out.size(),backend_align);
+        padded_count,incompatible,padded_bytes,actual_total,actual_total-logical,out.size(),backend_align);
+    if (active_pool) std::fprintf(stderr,"WDS Vulkan allocation pool: reused_buffers=%zu retained_bytes=%llu session=%llu\n",reused_buffers,
+        (unsigned long long)active_pool->stats.retained_bytes,(unsigned long long)active_pool->id);
     std::fflush(stderr);
     return true;
 }

@@ -42,10 +42,27 @@ static bool wds_vk_bar_buffer(ggml_backend_buffer_t buffer,void ** base,size_t *
     *bytes=ggml_backend_buffer_get_size(buffer);
     return *bytes<=buf->size;
 }
+// Additional opt-in gate for transferring ownership of an IDLE model
+// buffer to the native pool. The caller has already synchronized and
+// destroyed every context using the model. Do not cache shared backing
+// resources or imported mappings. This is not a GPU fence by itself.
+static bool wds_vk_bar_pool_reusable(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer) ||
+        ggml_backend_buffer_get_usage(buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+    auto * ctx=static_cast<ggml_backend_vk_buffer_context *>(buffer->context);
+    if (!ctx->wds_owned_allocation || !ctx->dev_buffer || !ctx->dev_buffer->device) return false;
+    std::lock_guard<std::recursive_mutex> lock(ctx->dev_buffer->device->mutex);
+    const auto & buf=ctx->dev_buffer;
+    const auto flags=vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    return buf.use_count()==1 && buf->ptr && (buf->memory_property_flags&flags)==flags &&
+        !buf->device->uma && buf->device->properties.deviceType==vk::PhysicalDeviceType::eDiscreteGpu;
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);
+    if (name && strcmp(name,"wds_vk_bar_pool_reusable_v6")==0) return reinterpret_cast<void *>(wds_vk_bar_pool_reusable);
     return nullptr;
 }
 #endif
