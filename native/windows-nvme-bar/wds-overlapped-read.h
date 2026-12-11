@@ -133,7 +133,7 @@ public:
                 events[count]=slots[i].event; index[count]=i; ++count;
             }
             const DWORD waited=WaitForMultipleObjects(count,events.data(),FALSE,INFINITE);
-            if (waited<WAIT_OBJECT_0 || waited-WAIT_OBJECT_0>=count) {
+            if (waited-WAIT_OBJECT_0>=count) {
                 out.error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
                 return abort();
             }

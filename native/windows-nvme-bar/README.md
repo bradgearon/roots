@@ -93,3 +93,43 @@ Full-model experimental storage now requires both WDS_LLAMA_VULKAN_BAR=1
 and WDS_LLAMA_VULKAN_BAR_VERIFY=1. The managed host uses conventional
 mapped loading until qualified. The hardware acceptance script already
 sets both flags. No unverified experimental data is admitted.
+
+
+## v4: game-style queued reads
+
+Inspired by Microsoft's BulkLoadDemo and DirectStorage developer guidance,
+and llama.cpp's pinned staging/upload loop. The shared reader uses ordinary
+Win32 FILE_FLAG_OVERLAPPED, per-request events, exact 64-bit offsets and
+a bounded completion-driven queue; no DirectStorage dependency.
+Default 8 requests of 1 MiB, at most 32 requests and 64 MiB in flight.
+Slot memory and destination stay alive until every operation completes;
+failures cancel and drain all pending reads. The same reader is used in
+the full-model experimental loader, currently within each tensor rather
+than across tensors. Per-tensor byte verification and production safety
+gate are unchanged.
+
+```powershell
+.\build\windows-nvme-bar\Release\roots-nvme-bar-check.exe "<model.gguf>" 0 4194304 67108864 --qd 8 --chunk-kib 1024
+```
+
+Use --sync for the original one-request baseline, or --host-staged to
+measure the same overlapped I/O into an aligned host buffer followed by
+a CPU copy into Vulkan mapped weights. Neither comparison includes model
+initialization, and the staged path is not a substitute for benchmarking
+llama.cpp's actual normal loader. Default maximum probe size is 128 MiB.
+The initial canary/GPU control is timed separately, not included in
+transfer_ms. Repeat tests; never trust a failed verification or zero
+peak_pending as proof of asynchronous hardware activity.
+
+```powershell
+python .\tests\vulkan-nvme-queue-bench.py --engine .\build\windows-nvme-bar\Release\roots-nvme-bar-check.exe --model "<model.gguf>" --mib 64 --repeats 3
+```
+
+The benchmark randomizes test order and reports median verified throughput,
+peak outstanding reads, and every failed configuration. Same slice/cache
+state is uncontrolled. Native peer DMA remains unqualified.
+
+Sources:
+https://github.com/microsoft/DirectStorage/tree/main/Samples/BulkLoadDemo
+https://github.com/microsoft/DirectStorage/blob/main/Docs/DeveloperGuidance.md
+https://learn.microsoft.com/windows/win32/fileio/synchronous-and-asynchronous-i-o

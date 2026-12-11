@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
           if ([regex]::Matches($backend,'#include "wds-vulkan-bar-backend.inc"').Count -ne 1 -or [regex]::Matches($inc,'wds_vk_bar_read_v2').Count -ne 1) { throw "Vulkan registry hook missing or duplicated" }
           if (!$arg.Contains('wds-vulkan-bar-v2') -or !$arg.Contains('wds-directstorage-cuda-v2')) { throw "Capability marker missing" }
           if ($inc.Contains('vendor_id!=VK_VENDOR_ID_NVIDIA')) { throw "Legacy vendor gate remains" }
-          python -m py_compile tests/directstorage-hardware-check.py
+          python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
       - name: Compile file reader against Windows SDK and pinned llama headers
         shell: pwsh
@@ -35,3 +35,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader configure failed" }
           cmake --build build/vulkan-bar-check --config Release
           if ($LASTEXITCODE -ne 0) { throw "Vulkan BAR loader compilation failed" }
+          ctest --test-dir build/vulkan-bar-check -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Overlapped I/O queue test failed" }

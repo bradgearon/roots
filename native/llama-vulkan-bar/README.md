@@ -99,3 +99,16 @@ comparison. Without verification it falls back to upstream mapped
 loading. Roots managed residency deliberately suspends experimental
 storage reads, keeping Vulkan inference and the normal no-readback
 path available. Run the standalone hardware check for diagnostics.
+
+
+## Queued storage experiment
+
+The loader now shares the standalone probe's overlapped queue. Set
+WDS_NVME_QUEUE_DEPTH (1..32, default 8) and WDS_NVME_CHUNK_KIB
+(4..16384, default 1024). Actual depth is capped by the tensor size
+and 64 MiB outstanding budget. Unbuffered chunks obey the confirmed
+sector alignment; buffered fallback uses exact ranges. Failures drain
+all requests before any whole-tensor fallback. Queue stats report
+requests and peak pending operations. Parallelism is within a tensor,
+not across tensor allocation/verification boundaries. The verification
+gate remains mandatory; this does not enable production reads.
