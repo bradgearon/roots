@@ -44,3 +44,8 @@ info.ArgumentList.Add("-m");info.ArgumentList.Add("spark.gguf");
 ModelResidencyManager.Apply(info,directPlan,2);
 ModelResidencyManager.Apply(info,directPlan.BufferedFallback(),2);
 Check(info.ArgumentList.SequenceEqual(new[]{"-m","spark.gguf","--load-mode","mmap"})&&info.Environment["WDS_LLAMA_DIRECTSTORAGE"]=="0","retry removes previous mode and disables direct storage");
+
+Check(!ModelResidencyManager.FinalAllocationRequested(null)&&!ModelResidencyManager.FinalAllocationRequested("0")&&ModelResidencyManager.FinalAllocationRequested("1"),"final shared allocator requires explicit opt-in");
+Check(info.Environment["WDS_LLAMA_DIRECTSTORAGE_FINAL"]=="0","mapped retry disables final allocator");
+ModelResidencyManager.Quarantine(directPlan);
+Check(ModelResidencyManager.IsQuarantined("test"),"native load rejection survives manager lifetime");

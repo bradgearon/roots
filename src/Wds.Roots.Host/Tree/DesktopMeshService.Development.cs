@@ -99,10 +99,22 @@ internal sealed partial class DesktopMeshService
         }
         Task watch=MonitorAsync();
         try{
-            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking,
-                diagnostic:line=>diagnostics.Write(stage,line));
-            diagnostics.Write(stage,"Executing operation.");
-            return await operation(engine,stop.Token);
+            bool retryMapped=false;
+            for(;;){
+                await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking,
+                    diagnostic:line=>diagnostics.Write(stage,line),forceMapped:retryMapped);
+                diagnostics.Write(stage,"Executing operation.");
+                try{return await operation(engine,stop.Token);}
+                catch(NativeModelExitedException e) when(!stop.IsCancellationRequested&&engine.UsedAutomaticDirectIo){
+                    engine.QuarantineLoad();
+                    diagnostics.Error(stage+"/native-exit",e);
+                    // Understanding is read-only and its journal cursor survives.
+                    // Never blindly replay a possibly mutating implementation.
+                    if(retryMapped||stage!="build_understanding"&&stage!="FunctionGemma selection")throw;
+                    retryMapped=true;
+                    diagnostics.Write(stage,"Native process exited during read-only inference; retrying once with mapped weights from the retained operation cursor.");
+                }
+            }
         }finally{stop.Cancel();await watch;}
     }
 

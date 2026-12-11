@@ -107,7 +107,7 @@ factory_function runtime_factory() {
 }
 bool final_enabled() {
     const char * v = std::getenv("WDS_LLAMA_DIRECTSTORAGE_FINAL");
-    return enabled() && (!v || std::strcmp(v, "0") != 0);
+    return enabled() && v && std::strcmp(v, "1") == 0;
 }
 ID3D12Resource * final_resource(ggml_tensor * tensor) {
     auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));

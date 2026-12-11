@@ -79,6 +79,9 @@ internal sealed class PoeticBackend : IAsyncDisposable
     readonly bool developmentThinking;
     readonly Action<string>? diagnostic;
     internal bool SupportsNativeAppend {get;private set;}
+    ModelLoadPlan? activeLoad;
+    internal bool UsedAutomaticDirectIo=>activeLoad?.AutomaticDirectIo==true;
+    internal void QuarantineLoad(){if(activeLoad!=null)ModelResidencyManager.Quarantine(activeLoad);}
     sealed class QuestLog
     {
         readonly object gate=new();
@@ -120,7 +123,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         return true;
     }
     internal string FileFor(int revision)=>Path.Combine(directory,"state-"+revision+".bin");
-    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false,bool developmentThinking=false,Action<string>? diagnostic=null)
+    internal static async Task<PoeticBackend> StartAsync(PoeticPrepared p,CancellationToken ct,bool worker=false,string? gpuId=null,bool localPaging=false,bool developmentThinking=false,Action<string>? diagnostic=null,bool forceMapped=false)
     {
         diagnostic?.Invoke($"Checking native port {Port}; engine={p.Settings.EnginePath}; model={p.Settings.ModelPath}; GPU layers={p.Settings.GpuLayers}; device={gpuId??"auto"}; context={Context}; thinking={developmentThinking}.");
         RuntimePort.EnsureAvailable(Port);
@@ -170,7 +173,8 @@ internal sealed class PoeticBackend : IAsyncDisposable
             var residency=new ModelResidencyManager();
             var loadPlan=await residency.PrepareAsync(p.Settings.EnginePath,string.Join(" ",start.ArgumentList),
                 p.Settings.ModelPath,null,start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
-                new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu},false,ct);
+                new ModelResidencySettings{PreferDirectIoOnSsd=p.Gpu&&!forceMapped},false,ct);
+            if(forceMapped)loadPlan=loadPlan.BufferedFallback();
             int originalArguments=start.ArgumentList.Count;
             async Task<PoeticBackend> StartOwnedAsync(ModelLoadPlan plan)
             {
@@ -190,15 +194,20 @@ internal sealed class PoeticBackend : IAsyncDisposable
                     BaseAddress=new Uri($"http://127.0.0.1:{Port}/"),Timeout=Timeout.InfiniteTimeSpan,
                     MaxResponseContentBufferSize=2*1024*1024};
                 client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
-                var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic);
+                var instance=new PoeticBackend(client,owned,alias,dir,quest,developmentThinking,diagnostic){activeLoad=plan};
                 await owned.WaitUntilReadyAsync(instance.ReadyAsync,TimeSpan.FromSeconds(120),ct);
+                // HTTP health alone does not prove the shared CUDA weights can
+                // execute. Test actual decode before handing the slot to a Lotus.
+                if(plan.AutomaticDirectIo||forceMapped||plan.Mode=="mapped-fallback")
+                    await instance.VerifyInferenceAsync(ct);
+                await owned.ThrowIfExitedAsync();
                 residency.MarkReady(plan);
                 diagnostic?.Invoke("Native server ready.");
                 return instance;
             }
             try{return await StartOwnedAsync(loadPlan);}
             catch(Exception e) when(loadPlan.AutomaticDirectIo&&!ct.IsCancellationRequested&&
-                e is IOException or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception)
+                e is IOException or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception or HttpRequestException or JsonException or InvalidDataException)
             {
                 client?.Dispose();client=null;
                 if(owned!=null){var exit=owned.ExitTask;await owned.DisposeAsync();owned=null;await exit.WaitAsync(TimeSpan.FromSeconds(5),ct);}
@@ -210,6 +219,21 @@ internal sealed class PoeticBackend : IAsyncDisposable
         }catch{
             client?.Dispose();if(owned!=null)await owned.DisposeAsync();DeleteScratch(dir);throw;
         }
+    }
+    async Task VerifyInferenceAsync(CancellationToken ct)
+    {
+        diagnostic?.Invoke("Verifying native weights with one real inference token before admitting requests.");
+        var encoded=await Post("tokenize",new{content="Hello",add_special=true,parse_special=false},ct);
+        var tokens=encoded.GetProperty("tokens").EnumerateArray().Select(t=>t.GetInt32()).ToArray();
+        if(tokens.Length<1||tokens.Length>=Context)throw new InvalidDataException("Native inference probe tokenization.");
+        var response=await Post("completion",new{prompt=tokens,id_slot=0,n_predict=1,
+            cache_prompt=false,stream=false,temperature=0.0,return_tokens=true},ct);
+        if(response.GetProperty("id_slot").GetInt32()!=0||response.GetProperty("truncated").GetBoolean()||
+            response.GetProperty("tokens_evaluated").GetInt32()!=tokens.Length||
+            response.GetProperty("timings").GetProperty("predicted_n").GetInt32()!=1)
+            throw new InvalidDataException("Native inference probe did not complete exactly one sample.");
+        await ClearSlotAsync(ct);
+        diagnostic?.Invoke("Native inference probe passed; private slot erased.");
     }
     async Task<bool> ReadyAsync(CancellationToken ct)
     {
@@ -236,6 +260,7 @@ internal sealed class PoeticBackend : IAsyncDisposable
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(extended?TimeSpan.FromMinutes(10):TimeSpan.FromSeconds(120));
         diagnostic?.Invoke("POST "+path);
         var watch=Stopwatch.StartNew();
+        try{
         await process.ThrowIfExitedAsync();
         using var response=await PostNativeAsync(path,request,deadline.Token);
         diagnostic?.Invoke($"POST {path}: HTTP {(int)response.StatusCode} after {watch.ElapsedMilliseconds}ms.");
@@ -247,7 +272,18 @@ internal sealed class PoeticBackend : IAsyncDisposable
             throw new IOException("Native Poetic "+path+" request rejected: HTTP "+(int)response.StatusCode);
         }
         using var document=JsonDocument.Parse(await response.Content.ReadAsStringAsync(deadline.Token));
+        await process.ThrowIfExitedAsync();
         return document.RootElement.Clone();
+        }catch(NativeModelExitedException){QuarantineLoad();throw;}
+        catch(Exception e) when(!ct.IsCancellationRequested&&e is (HttpRequestException or IOException or JsonException or OperationCanceledException)){
+            // The HTTP transport may notice the crash slightly before the
+            // process exit handle is signaled. Do not hide a native exit.
+            try{await process.ExitTask.WaitAsync(TimeSpan.FromMilliseconds(500),ct);}
+            catch(TimeoutException){}
+            try{await process.ThrowIfExitedAsync();}
+            catch(NativeModelExitedException){QuarantineLoad();throw;}
+            throw;
+        }
     }
     async Task<HttpResponseMessage> PostNativeAsync(string path,object request,CancellationToken ct)
     {

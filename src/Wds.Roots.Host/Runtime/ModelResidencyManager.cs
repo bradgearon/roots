@@ -24,7 +24,7 @@ internal sealed record ModelEngineCapabilities(bool LoadMode,bool LegacyMmap,boo
 internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,bool AutomaticDirectIo,
     IReadOnlyDictionary<string,string> Environment,string Fingerprint,string Mode)
 {
-    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback",Environment=Environment.Concat(new[]{new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE","0")}).GroupBy(p=>p.Key,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last().Value,StringComparer.OrdinalIgnoreCase)};
+    internal ModelLoadPlan BufferedFallback()=>this with {Arguments=FallbackArguments,AutomaticDirectIo=false,Mode="mapped-fallback",Environment=Environment.Concat(new[]{new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE","0"),new KeyValuePair<string,string>("WDS_LLAMA_DIRECTSTORAGE_FINAL","0")}).GroupBy(p=>p.Key,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last().Value,StringComparer.OrdinalIgnoreCase)};
 }
 
 // One owner of the load policy. The llama server itself owns immutable weight allocations and
@@ -34,8 +34,22 @@ internal sealed class ModelResidencyManager
     const long MiB=1024L*1024;
     readonly Dictionary<string,ModelEngineCapabilities> capabilities=new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> warm=new(StringComparer.OrdinalIgnoreCase);
-    readonly HashSet<string> rejectedDirect=new(StringComparer.OrdinalIgnoreCase);
+    // Rejection survives individual model owners and model switches in this host.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string,byte> rejectedDirect=new(StringComparer.OrdinalIgnoreCase);
+    internal static void Quarantine(ModelLoadPlan plan)
+    {
+        if(plan.AutomaticDirectIo&&plan.Fingerprint.Length>0)
+            rejectedDirect.TryAdd(plan.Fingerprint,0);
+    }
+    internal static bool IsQuarantined(string fingerprint)=>rejectedDirect.ContainsKey(fingerprint);
+    internal static bool FinalAllocationRequested(string? value)=>value=="1";
     static string Fingerprint(string path){var f=new FileInfo(path);return f.FullName+"|"+f.Length+"|"+f.LastWriteTimeUtc.Ticks;}
+    static string EngineIdentity(string exe)
+    {
+        var paths=new[]{"llama.dll","ggml-cuda.dll","ggml-base.dll","llama-server-impl.dll","dstorage.dll","dstoragecore.dll"}
+            .Select(n=>Path.Combine(Path.GetDirectoryName(exe)!,n)).Where(File.Exists);
+        return Fingerprint(exe)+"|"+string.Join("|",paths.Select(Fingerprint));
+    }
     static bool HasArg(string args,params string[] names)=>names.Any(n=>Regex.IsMatch(args,@"(?:^|\s)"+Regex.Escape(n)+@"(?:\s|=|$)",RegexOptions.CultureInvariant));
     static bool HasEnv(IReadOnlyDictionary<string,string> env,params string[] names)=>names.Any(n=>env.Keys.Any(k=>k.Equals(n,StringComparison.OrdinalIgnoreCase))||System.Environment.GetEnvironmentVariable(n)!=null);
     internal static bool HasExplicitModel(string args,IReadOnlyDictionary<string,string> env)=>
@@ -58,7 +72,7 @@ internal sealed class ModelResidencyManager
     }
     async Task<ModelEngineCapabilities> Capabilities(string exe,CancellationToken ct)
     {
-        string key=Fingerprint(exe);
+        string key=EngineIdentity(exe);
         if(capabilities.TryGetValue(key,out var found))return found;
         using var process=new Process{StartInfo=new ProcessStartInfo(exe,"--help"){
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
@@ -102,7 +116,7 @@ internal sealed class ModelResidencyManager
             var media=files.Select(ModelStorage.Probe).Distinct().ToArray();
             var medium=media.Length==1?media[0]:ModelMedium.Mixed;
             long total=files.Sum(f=>new FileInfo(f).Length);
-            return (medium,total,key:Fingerprint(exe)+"|"+string.Join("|",files.Select(Fingerprint)));
+            return (medium,total,key:EngineIdentity(exe)+"|"+string.Join("|",files.Select(Fingerprint)));
         },ct);
         ct.ThrowIfCancellationRequested();
         var key=metadata.key;var medium=metadata.medium;
@@ -120,11 +134,16 @@ internal sealed class ModelResidencyManager
         string? overrideDs=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_DIRECTSTORAGE",StringComparison.OrdinalIgnoreCase)).Value;
         overrideDs??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_DIRECTSTORAGE");
         bool native=!explicitLoad&&!useMoe&&caps.LoadMode&&ChooseNativeStorage(medium,caps.NativeDirectStorage,true,
-            settings.PreferDirectIoOnSsd&&(overrideDs==null||overrideDs=="1"),warm.Contains(key),rejectedDirect.Contains(key),metadata.total);
+            settings.PreferDirectIoOnSsd&&(overrideDs==null||overrideDs=="1"),warm.Contains(key),IsQuarantined(key),metadata.total);
         // Windows b11960's ordinary dio flag does not guarantee unbuffered reads.
         // The patched loader uses none (non-mapped) and its own DirectStorage queue.
-        bool useDirect=native||(!caps.NativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),rejectedDirect.Contains(key),metadata.total,settings.PreferDirectIoOnSsd));
-        if(!explicitLoad&&caps.NativeDirectStorage)empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
+        bool useDirect=native||(!caps.NativeDirectStorage&&!explicitLoad&&!useMoe&&ChooseDirect(medium,direct.Length!=0,prefetch,warm.Contains(key),IsQuarantined(key),metadata.total,settings.PreferDirectIoOnSsd));
+        if(!explicitLoad&&caps.NativeDirectStorage){
+            empty["WDS_LLAMA_DIRECTSTORAGE"]=native?"1":"0";
+            string? final=env.FirstOrDefault(x=>x.Key.Equals("WDS_LLAMA_DIRECTSTORAGE_FINAL",StringComparison.OrdinalIgnoreCase)).Value;
+            final??=System.Environment.GetEnvironmentVariable("WDS_LLAMA_DIRECTSTORAGE_FINAL");
+            empty["WDS_LLAMA_DIRECTSTORAGE_FINAL"]=native&&FinalAllocationRequested(final)?"1":"0";
+        }
         string selected=explicitLoad?"":native?" --load-mode none":useDirect?direct:mapped;
         string mode=explicitLoad?"explicit":native?"directstorage-requested":useDirect?"direct-io":mapped.Length>0?"mapped":"engine-default";
         if(!explicitLoad&&!useDirect&&(prefetch||medium==ModelMedium.Rotational)){
@@ -134,15 +153,15 @@ internal sealed class ModelResidencyManager
         Console.WriteLine($"RESIDENCY   storage={medium}; model={metadata.total/MiB:N0} MiB; load={mode}; moe-cache={(useMoe?settings.MoeCacheMiB:0)} MiB");
         return new(selected+extra,(explicitLoad?"":mapped)+extra,useDirect,empty,key,mode);
     }
-    internal void RejectDirect(ModelLoadPlan plan){if(plan.Fingerprint.Length>0)rejectedDirect.Add(plan.Fingerprint);}
+    internal void RejectDirect(ModelLoadPlan plan)=>Quarantine(plan);
     internal void MarkReady(ModelLoadPlan plan)
     {
         if(plan.Fingerprint.Length==0)return;
-        if(plan.Mode=="mapped-fallback")rejectedDirect.Add(plan.Fingerprint);
+        
         // A mapped successful load leaves reusable pages in the reclaimable OS cache.
         // A direct read is not proof of warm file-cache pages.
         if(plan.Mode is "mapped" or "mapped-fallback")warm.Add(plan.Fingerprint);
-        if(warm.Count>64)warm.Clear();if(rejectedDirect.Count>64)rejectedDirect.Clear();
+        if(warm.Count>64)warm.Clear();
     }
     [StructLayout(LayoutKind.Sequential)] struct Range{public IntPtr Address;public UIntPtr Bytes;}
     [DllImport("kernel32.dll")]static extern IntPtr GetCurrentProcess();
