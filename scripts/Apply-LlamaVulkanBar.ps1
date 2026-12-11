@@ -575,7 +575,180 @@ Edit-Source 'src/CMakeLists.txt' 'wds-vulkan-metadata-cache.cpp' {
     set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/wds-vulkan-metadata-cache.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 '@
 }
-foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp')){
+# Real server-instance lifecycle (not router children, embedded CLI, or
+# Roots exact-slot/KV-page processes). It uses upstream idle sleep/wake.
+Edit-Source 'tools/server/CMakeLists.txt' 'WDS_ROOTS_SERVER_RESIDENCY=1' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    foreach(wds_target server-context llama-server-impl)
+        target_compile_definitions(${wds_target} PRIVATE WDS_ROOTS_SERVER_RESIDENCY=1)
+        target_include_directories(${wds_target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    endforeach()
+endif()
+'@
+}
+Edit-Source 'tools/server/server.cpp' 'wds_server::owner wds_owner;' {
+    param($s)
+    $s=Replace-One $s '#include "server-context.h"' @'
+#include "server-context.h"
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+#include "wds-vulkan-server-owner.h"
+#endif
+'@
+    $s=Replace-One $s @'
+    // struct that contains llama context and inference
+    server_context ctx_server;
+'@ @'
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+    // llama_backend_free must run after model destruction and pool end.
+    // The pinned backend shutdown previously ran before ctx_server's
+    // destructor; move it to this instance scope for the patched build.
+    struct wds_backend_scope { ~wds_backend_scope() { llama_backend_free(); } } wds_backend;
+    wds_server::owner wds_owner;
+    if (!wds_owner.begin(params,role.is_managed_by_router(),!opts.install_signal_handlers)) return 1;
+#endif
+    // struct that contains llama context and inference
+    server_context ctx_server;
+'@
+    # Only change the instance clean_up, not the separate router path.
+    $s=Replace-One $s @'
+        ctx_server.terminate();
+        mcp_mgr.shutdown();
+        llama_backend_free();
+'@ @'
+        ctx_server.terminate();
+        mcp_mgr.shutdown();
+#ifndef WDS_ROOTS_SERVER_RESIDENCY
+        llama_backend_free();
+#endif
+'@
+    Replace-One $s @'
+    routes.update_meta(ctx_server);
+    ctx_http.is_ready.store(true);
+'@ @'
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+    if (!wds_owner.validate(llama_get_model(ctx_server.get_llama_context()))) {
+        clean_up();
+        ctx_http.join();
+        return 1;
+    }
+#endif
+    routes.update_meta(ctx_server);
+    ctx_http.is_ready.store(true);
+'@
+}
+Edit-Source 'tools/server/server-context.cpp' 'WDS Vulkan server residency: active_slot_at_park' {
+    param($s)
+    $s=Replace-One $s '#include "server-context.h"' @'
+#include "server-context.h"
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+#include "wds-vulkan-server-owner.h"
+#endif
+'@
+    $s=Replace-One $s @'
+    void destroy() {
+        spec.reset();
+'@ @'
+    void destroy() {
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+        if (wds_server::active() && ctx_tgt) {
+            // All callers have been drained by the upstream main loop
+            // or server shutdown. No old slot sampler may borrow the
+            // vocabulary that is about to be retired.
+            llama_synchronize(ctx_tgt);
+            for (auto & slot : slots) llama_set_sampler(ctx_tgt,slot.id,nullptr);
+            slots.clear();
+            batch = server_batch{};
+            prompt_cache.reset();
+            vocab = nullptr;
+        }
+#endif
+        spec.reset();
+'@
+    $s=Replace-One $s @'
+            SRV_INF("%s", "server is entering sleeping state\n");
+            destroy();
+'@ @'
+            SRV_INF("%s", "server is entering sleeping state\n");
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+            if (wds_server::active() &&
+                std::any_of(slots.begin(),slots.end(),[](const auto & slot){return slot.is_processing();})) {
+                // A live realtime slot must never become a recyclable
+                // model. Stop the owned server rather than move weights.
+                GGML_ABORT("WDS Vulkan server residency: active_slot_at_park");
+            }
+#endif
+            destroy();
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+            if (wds_server::active()) {
+                wds_server::log_pool("parked");
+                if (wds_server::settings().warm_seconds==0) wds_server::trim("idle_trimmed");
+            }
+#endif
+'@
+    $s=Replace-One $s @'
+            if (!load_model(params_base)) {
+                GGML_ABORT("failed to reload model after sleeping");
+            }
+'@ @'
+            if (!load_model(params_base)) {
+                GGML_ABORT("failed to reload model after sleeping");
+            }
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+            wds_server::log_pool("woke");
+#endif
+'@
+    Replace-One $s '    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);' @'
+#ifdef WDS_ROOTS_SERVER_RESIDENCY
+    if (wds_server::active()) {
+        const auto warm_ms=wds_server::settings().timeout_ms();
+        impl->queue_tasks.start_loop(int64_t(params.sleep_idle_seconds)*1000,
+            warm_ms>0?warm_ms:-1,[]{wds_server::trim("idle_expired");});
+        return;
+    }
+#endif
+    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+'@
+}
+# A single deadline on the existing sleeping condition variable. No
+# background allocator or new network endpoint; callbacks run on the
+# same lifecycle thread as the original model load and destruction.
+Edit-Source 'tools/server/server-queue.h' 'int64_t retained_idle_ms = -1' {
+    param($s)
+    Replace-One $s '    void start_loop(int64_t idle_sleep_ms = -1);' @'
+    void start_loop(int64_t idle_sleep_ms = -1,int64_t retained_idle_ms = -1,
+                    std::function<void()> on_retained_timeout = {});
+'@
+}
+Edit-Source 'tools/server/server-queue.cpp' 'on_retained_timeout();' {
+    param($s)
+    $s=Replace-One $s 'void server_queue::start_loop(int64_t idle_sleep_ms) {' @'
+void server_queue::start_loop(int64_t idle_sleep_ms,int64_t retained_idle_ms,
+                              std::function<void()> on_retained_timeout) {
+'@
+    Replace-One $s @'
+                condition_tasks.wait(lock, [&]{
+                    return (!running || req_stop_sleeping);
+                });
+'@ @'
+                auto wake_requested=[&]{return !running || req_stop_sleeping;};
+                if (retained_idle_ms>0 && on_retained_timeout &&
+                    !condition_tasks.wait_for(lock,std::chrono::milliseconds(retained_idle_ms),wake_requested)) {
+                    // Still asleep and holding the same queue lock. The
+                    // callback only trims idle buffers; never re-enters
+                    // the queue or frees a live model/context.
+                    on_retained_timeout();
+                }
+                condition_tasks.wait(lock,wake_requested);
+'@
+}
+Edit-Source 'common/arg.cpp' 'wds-vulkan-server-residency-v1' {
+    param($s)
+    Replace-One $s 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\n' 'wds-vulkan-stream-v5: whole-context queued reads and shared sectors (WDS_NVME_STREAM=0 WDS_NVME_PACK_SECTORS=0 restores private batches)\nwds-vulkan-server-residency-v1: opt-in standalone idle/wake pool with WDS_NVME_SERVER_POOL_MIB and WDS_NVME_SERVER_WARM_SECONDS\n'
+}
+foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')

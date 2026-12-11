@@ -34,3 +34,15 @@ target_compile_definitions(wds_vulkan_metadata_compile PRIVATE _WIN32_WINNT=0x0A
 add_library(wds_vulkan_vocab_compile OBJECT "${LLAMA_SOURCE}/src/llama-vocab.cpp")
 target_compile_features(wds_vulkan_vocab_compile PRIVATE cxx_std_17)
 target_include_directories(wds_vulkan_vocab_compile PRIVATE "${LLAMA_SOURCE}/src" "${LLAMA_SOURCE}/include" "${LLAMA_SOURCE}/ggml/include" "${LLAMA_SOURCE}/ggml/src")
+
+
+add_executable(wds_server_retention_check "../server-retention-check.cpp")
+target_compile_features(wds_server_retention_check PRIVATE cxx_std_17)
+add_test(NAME wds_server_retention_check COMMAND wds_server_retention_check)
+# Compile the real server owner against pinned common/model/backend APIs.
+# This does not build the entire HTTP server or run a GPU.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/server-owner-check.cpp" "#include \"wds-vulkan-server-owner.h\"\nvoid wds_compile_owner(const common_params & p) { wds_server::owner o; o.begin(p,false,false); o.validate(nullptr); }\n")
+add_library(wds_server_owner_compile OBJECT "${CMAKE_CURRENT_BINARY_DIR}/server-owner-check.cpp")
+target_compile_features(wds_server_owner_compile PRIVATE cxx_std_17)
+target_compile_definitions(wds_server_owner_compile PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_include_directories(wds_server_owner_compile PRIVATE "${LLAMA_SOURCE}/src" "${LLAMA_SOURCE}/include" "${LLAMA_SOURCE}/common" "${LLAMA_SOURCE}/ggml/include")

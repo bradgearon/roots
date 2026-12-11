@@ -43,6 +43,13 @@ jobs:
               [regex]::Matches($vocab,'void llama_vocab::wds_swap_cached\(').Count -ne 1 -or
               [regex]::Matches($main,'wds_metadata_scope wds_init_scope;').Count -ne 1 -or
               [regex]::Matches($model,'wds_metadata_return_vocab\(').Count -ne 1) { throw "Metadata cache hooks missing or duplicated" }
+          $srv=Get-Content build/llama-vulkan-b11960/tools/server/server.cpp -Raw
+          $ctx=Get-Content build/llama-vulkan-b11960/tools/server/server-context.cpp -Raw
+          $queue=Get-Content build/llama-vulkan-b11960/tools/server/server-queue.cpp -Raw
+          if ([regex]::Matches($srv,'wds_server::owner wds_owner;').Count -ne 1 -or
+              [regex]::Matches($ctx,'wds_server::log_pool\("parked"\)').Count -ne 1 -or
+              [regex]::Matches($queue,'on_retained_timeout\(\);').Count -ne 1 -or
+              !$arg.Contains('wds-vulkan-server-residency-v1')) { throw "Server residency lifecycle hooks missing or duplicated" }
           python -m py_compile tests/directstorage-hardware-check.py tests/vulkan-nvme-queue-bench.py tests/vulkan-stream-tune.py tests/vulkan-residency-check.py
           if ($LASTEXITCODE -ne 0) { throw "Hardware check syntax error" }
           python tests/vulkan-residency-report-check.py
