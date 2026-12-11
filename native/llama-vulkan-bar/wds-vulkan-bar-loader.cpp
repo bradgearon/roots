@@ -73,10 +73,10 @@ using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 struct tensor_read {
     ggml_tensor * tensor=nullptr;
-    size_t offset=0, bytes=0, head=0, middle=0;
+    size_t offset=0, bytes=0, direct_bytes=0;
     const unsigned char * reference=nullptr;
     unsigned char * dst=nullptr;
-    bool uma=false, direct=false, loaded=false;
+    bool uma=false, loaded=false, direct_span=false;
     static bool capture(void * opaque,void * mapped,size_t count,bool shared_memory) {
         auto & r=*static_cast<tensor_read *>(opaque);
         if (!mapped || count!=r.bytes || count>UINTPTR_MAX-reinterpret_cast<uintptr_t>(mapped)) return false;
@@ -97,7 +97,9 @@ bool wds_vulkan_bar_enabled() {
 struct wds_vulkan_bar_loader::impl {
     handle source, cached_source;
     wds_nvme::queue queue;
-    const wds_nvme::settings config=wds_nvme::from_environment();
+    const wds_nvme::settings config=wds_nvme::from_environment(32);
+    const bool coalesce=wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
+    const size_t verify_chunk=wds_nvme::env_uint("WDS_NVME_VERIFY_MIB",16,1,64)*MiB;
     uint64_t requests=0;
     size_t peak_pending=0, peak_ranges=0, peak_batch=0, batch_count=0, peak_unbuffered_ranges=0, peak_buffered_ranges=0;
     const size_t batch_limit=wds_nvme::env_uint("WDS_NVME_BATCH_TENSORS",64,1,wds_nvme::max_ranges);
@@ -108,12 +110,19 @@ struct wds_vulkan_bar_loader::impl {
     size_t alignment=0;
     bool source_failed=false, direct_failed=false, buffered_failed=false;
     uint64_t accepted=0, buffered=0, edges=0, verified=0, tensors=0, skipped=0, failures=0, buffered_failures=0, fallback=0, candidates=0, shared=0;
-    std::chrono::steady_clock::duration elapsed{}, verify_elapsed{}, fallback_elapsed{};
+    uint64_t aligned_eligible=0, unaligned_bytes=0, merged_tensors=0, planned_spans=0, planned_tensors=0;
+    std::chrono::steady_clock::duration elapsed{}, direct_elapsed{}, buffered_elapsed{}, edge_elapsed{}, verify_elapsed{}, fallback_elapsed{};
     std::vector<unsigned char> verification_scratch;
     ~impl() {
-        LLAMA_LOG_INFO("WDS Vulkan NVMe timing: gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
+        LLAMA_LOG_INFO("WDS Vulkan NVMe timing: unbuffered_ms=%.3f buffered_ms=%.3f edge_copy_ms=%.3f gpu_verify_ms=%.3f fallback_copy_ms=%.3f\n",
+            std::chrono::duration<double,std::milli>(direct_elapsed).count(),
+            std::chrono::duration<double,std::milli>(buffered_elapsed).count(),
+            std::chrono::duration<double,std::milli>(edge_elapsed).count(),
             std::chrono::duration<double,std::milli>(verify_elapsed).count(),
             std::chrono::duration<double,std::milli>(fallback_elapsed).count());
+        LLAMA_LOG_INFO("WDS Vulkan NVMe layout: planned_tensors=%llu planned_spans=%llu merged_tensors=%llu aligned_eligible_bytes=%llu unaligned_bytes=%llu verify_chunk_bytes=%zu coalescing=%d\n",
+            (unsigned long long)planned_tensors,(unsigned long long)planned_spans,(unsigned long long)merged_tensors,
+            (unsigned long long)aligned_eligible,(unsigned long long)unaligned_bytes,verify_chunk,int(coalesce));
         LLAMA_LOG_INFO("WDS Vulkan NVMe queue: configured_depth=%zu chunk_bytes=%zu requests=%llu peak_pending=%zu batches=%zu peak_batch_tensors=%zu peak_pending_tensors=%zu peak_unbuffered_tensors=%zu peak_buffered_tensors=%zu\n",
             config.depth,config.chunk,(unsigned long long)requests,peak_pending,batch_count,peak_batch,peak_ranges,peak_unbuffered_ranges,peak_buffered_ranges);
         LLAMA_LOG_INFO("WDS Vulkan storage v2: tensors=%llu unbuffered_bytes=%llu buffered_bytes=%llu edge_bytes=%llu verified_bytes=%llu candidate_bytes=%llu fallback_bytes=%llu shared_memory_bytes=%llu skipped=%llu unbuffered_failures=%llu buffered_failures=%llu read_ms=%.3f native_p2p_qualified=false\n",
@@ -163,13 +172,13 @@ struct wds_vulkan_bar_loader::impl {
     }
     bool transfer(HANDLE file,std::vector<wds_nvme::range> & ranges,size_t align,DWORD & error) {
         if (ranges.empty()) return true;
-        // Same-file order improves sequential storage locality, while each
-        // independently validated destination remains unchanged.
-        std::stable_sort(ranges.begin(),ranges.end(),[](const auto & a,const auto & b){return a.offset<b.offset;});
+        // The batch planner already sorts spans by actual source offset.
         wds_nvme::stats stats{};
         const auto start=std::chrono::steady_clock::now();
         bool ok=queue.run_many(file,ranges.data(),ranges.size(),align,config,stats);
-        elapsed+=std::chrono::steady_clock::now()-start;
+        const auto duration=std::chrono::steady_clock::now()-start;
+        elapsed+=duration;
+        if (align==1) buffered_elapsed+=duration; else direct_elapsed+=duration;
         error=stats.error; requests+=stats.requests;
         peak_pending=std::max(peak_pending,stats.peak_pending);
         peak_ranges=std::max(peak_ranges,stats.peak_ranges);
@@ -181,41 +190,85 @@ struct wds_vulkan_bar_loader::impl {
         if (pending.empty()) return 0;
         ++batch_count;
         peak_batch=std::max(peak_batch,pending.size());
-        std::vector<wds_nvme::range> ranges;
-        ranges.reserve(pending.size());
-        if (source.valid() && !direct_failed && alignment) {
-            for (auto & r:pending) {
-                r.head=(alignment-r.offset%alignment)%alignment;
-                r.middle=r.head<r.bytes?((r.bytes-r.head)/alignment)*alignment:0;
-                r.direct=r.middle && (reinterpret_cast<uintptr_t>(r.dst)+r.head)%alignment==0;
-                if (r.direct) ranges.push_back({r.offset+r.head,r.dst+r.head,r.middle});
-            }
-            DWORD error=0;
-            if (!transfer(source.h,ranges,alignment,error)) {
-                // Every submitted IO has drained. Retry whole tensors, not
-                // individual partially written chunks.
-                ++failures; direct_failed=true;
-                for (auto & r:pending) r.direct=false;
-                LLAMA_LOG_WARN("WDS Vulkan storage: unbuffered batch rejected Win32=%lu; retrying whole tensors\n",(unsigned long)error);
+        // Plan contiguous source AND destination spans before sector
+        // rounding. This allows neighboring sub-sector tensors to share
+        // a direct read, without reading or writing any padding or gaps.
+        // No change to GGML allocation order or tensor layout.
+        std::stable_sort(pending.begin(),pending.end(),[](const auto & x,const auto & y){return x.offset<y.offset;});
+        struct span {
+            wds_nvme::range io;
+            ggml_backend_buffer_t owner;
+            size_t first,last,head=0,middle=0;
+            bool direct=false,loaded=false;
+        };
+        std::vector<span> spans;
+        spans.reserve(pending.size());
+        for (size_t i=0;i<pending.size();++i) {
+            auto & r=pending[i];
+            const wds_nvme::range next{r.offset,r.dst,r.bytes};
+            if (coalesce && !spans.empty() &&
+                wds_nvme::adjacent(spans.back().io,next,spans.back().owner,r.tensor->buffer)) {
+                spans.back().io.bytes+=r.bytes;
+                spans.back().last=i+1;
+                ++merged_tensors;
             } else {
-                for (auto & r:pending) if (r.direct) {
-                    if (r.head) std::memcpy(r.dst,r.reference,r.head);
-                    const size_t tail=r.bytes-r.head-r.middle;
-                    if (tail) std::memcpy(r.dst+r.head+r.middle,r.reference+r.head+r.middle,tail);
+                spans.push_back({next,r.tensor->buffer,i,i+1});
+            }
+        }
+        planned_tensors+=pending.size();
+        planned_spans+=spans.size();
+        std::vector<wds_nvme::range> ranges;
+        ranges.reserve(spans.size());
+        for (auto & s:spans) {
+            if (source.valid() && alignment) {
+                s.head=(alignment-s.io.offset%alignment)%alignment;
+                s.middle=s.head<s.io.bytes?((s.io.bytes-s.head)/alignment)*alignment:0;
+                if ((reinterpret_cast<uintptr_t>(s.io.destination)+s.head)%alignment!=0) s.middle=0;
+            }
+            aligned_eligible+=s.middle;
+            unaligned_bytes+=s.io.bytes-s.middle;
+            s.direct=s.middle && !direct_failed;
+            if (s.direct) ranges.push_back({s.io.offset+s.head,static_cast<unsigned char *>(s.io.destination)+s.head,s.middle});
+        }
+        DWORD error=0;
+        if (!transfer(source.h,ranges,alignment,error)) {
+            // All submitted requests have drained. Retry whole spans,
+            // not just the failing request or its partially written tail.
+            ++failures; direct_failed=true;
+            for (auto & s:spans) s.direct=false;
+            LLAMA_LOG_WARN("WDS Vulkan storage: unbuffered batch rejected Win32=%lu; retrying whole tensors\n",(unsigned long)error);
+        } else {
+            const auto start=std::chrono::steady_clock::now();
+            for (auto & s:spans) if (s.direct) {
+                s.loaded=true;
+                // Use each tensor's own reference for edge bytes. The
+                // union is exactly the original admitted tensor ranges.
+                for (size_t i=s.first;i<s.last;++i) {
+                    auto & r=pending[i];
+                    const size_t relative=r.offset-s.io.offset;
+                    const size_t prefix=relative<s.head?std::min(r.bytes,s.head-relative):0;
+                    const size_t middle=wds_nvme::covered_middle(relative,r.bytes,s.head,s.middle);
+                    const size_t suffix=r.bytes-prefix-middle;
+                    if (prefix) std::memcpy(r.dst,r.reference,prefix);
+                    if (suffix) std::memcpy(r.dst+prefix+middle,r.reference+prefix+middle,suffix);
+                    r.direct_bytes=middle;
+                    r.direct_span=true;
                     r.loaded=true;
                 }
             }
+            edge_elapsed+=std::chrono::steady_clock::now()-start;
         }
-        // Incongruent offsets and failed direct batches use the exact
-        // buffered destination range, not a fabricated aligned address.
         ranges.clear();
         if (cached_source.valid() && !buffered_failed) {
-            for (auto & r:pending) if (!r.loaded) ranges.push_back({r.offset,r.dst,r.bytes});
-            DWORD error=0;
+            for (auto & s:spans) if (!s.loaded) ranges.push_back(s.io);
+            error=0;
             if (!transfer(cached_source.h,ranges,1,error)) {
                 ++buffered_failures; buffered_failed=true;
                 LLAMA_LOG_WARN("WDS Vulkan storage: buffered batch rejected Win32=%lu; upstream fallback\n",(unsigned long)error);
-            } else for (auto & r:pending) if (!r.loaded) r.loaded=true;
+            } else for (auto & s:spans) if (!s.loaded) {
+                s.loaded=true;
+                for (size_t i=s.first;i<s.last;++i) pending[i].loaded=true;
+            }
         }
         // All IO is complete before GPU verification, ordinary fallback,
         // progress publication, or any buffer can be freed. Reuse a bounded
@@ -230,7 +283,7 @@ struct wds_vulkan_bar_loader::impl {
                 continue;
             }
             const auto verify_start=std::chrono::steady_clock::now();
-            if (actual.size()<std::min(4*MiB,r.bytes)) actual.resize(std::min(4*MiB,r.bytes));
+            if (actual.size()<std::min(verify_chunk,r.bytes)) actual.resize(std::min(verify_chunk,r.bytes));
             for (size_t at=0;at<r.bytes;) {
                 const size_t n=std::min(actual.size(),r.bytes-at);
                 ggml_backend_tensor_get(r.tensor,actual.data(),at,n);
@@ -242,7 +295,7 @@ struct wds_vulkan_bar_loader::impl {
             }
             verify_elapsed+=std::chrono::steady_clock::now()-verify_start;
             ++tensors; verified+=r.bytes;
-            if (r.direct) { accepted+=r.middle; edges+=r.bytes-r.middle; }
+            if (r.direct_span) { accepted+=r.direct_bytes; edges+=r.bytes-r.direct_bytes; }
             else buffered+=r.bytes;
             if (r.uma) shared+=r.bytes;
         }

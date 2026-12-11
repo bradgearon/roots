@@ -117,6 +117,25 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None):
                        "peak_unbuffered_tensors","peak_buffered_tensors")},
         "records": queue_records,
     }
+    for label, target in (("timing","timing"),("layout","layout")):
+        values = {}
+        for line in re.findall(r"WDS Vulkan NVMe " + label + r": ([^\r\n]+)", text):
+            for key, value in re.findall(r"(\w+)=([\d.]+)", line):
+                # Counts and durations sum across separate GGML contexts;
+                # configuration fields are maxima, not totals.
+                n = float(value) if "." in value else int(value)
+                if key in ("verify_chunk_bytes","coalescing"):
+                    values[key] = max(values.get(key,0),n)
+                else:
+                    values[key] = values.get(key,0)+n
+        portable[target] = values
+    for route in ("unbuffered","buffered"):
+        ms = portable["timing"].get(route+"_ms",0)
+        if ms > 0:
+            portable[route+"_mib_s"] = portable[route+"_bytes"] / 2**20 * 1000 / ms
+    if portable["candidate_bytes"]:
+        portable["unbuffered_candidate_fraction"] = portable["unbuffered_bytes"]/portable["candidate_bytes"]
+        portable["completed_candidate_fraction"] = portable["completed_bytes"]/portable["candidate_bytes"]
     if portable["read_ms"] > 0:
         portable["observed_read_mib_s"] = (portable["unbuffered_bytes"] + portable["buffered_bytes"]) / 2**20 * 1000 / portable["read_ms"]
     return {"mode": mode, "ready_seconds": ready, "outputs": outputs, "gds_probes": probes, "vulkan_bar": vk, "portable_vulkan_storage": portable,
@@ -187,9 +206,15 @@ def main():
                          and serial_storage["queue"]["peak_batch_tensors"] == 1
                          and [x["tokens"] for x in serial["outputs"]] == [x["tokens"] for x in mapped["outputs"]])
             comparison = {"single_tensor_verified":serial_ok}
+            same_routes = all(serial_storage[k]==portable[k] for k in
+                              ("candidate_bytes","unbuffered_bytes","buffered_bytes","edge_bytes","fallback_bytes"))
+            comparison["identical_storage_route_coverage"] = same_routes
             if serial_ok and coverage_ok and portable["read_ms"] > 0:
-                comparison["read_time_ratio_serial_over_batched"] = serial_storage["read_ms"] / portable["read_ms"]
                 comparison["ready_time_ratio_serial_over_batched"] = serial["ready_seconds"] / experimental["ready_seconds"]
+                if same_routes:
+                    comparison["read_time_ratio_serial_over_batched"] = serial_storage["read_ms"] / portable["read_ms"]
+                else:
+                    comparison["read_time_comparison_note"] = "Coalescing or fallback changed route coverage; raw times are not an isolated scheduler comparison."
             qualified = qualified and serial_ok
         report = {"vulkan_read_qualified": qualified, "vulkan_mapped_destination_qualified": coverage_ok,
                   "parallel_tensor_reads_observed": parallel,

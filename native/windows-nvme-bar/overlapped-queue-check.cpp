@@ -82,6 +82,22 @@ int main() {
         if(std::memcmp(r.destination,src.data()+r.offset,r.bytes)) return 16;
     std::printf("multi_range_verified=%llu requests=%llu peak_regions=%zu peak_pending=%zu\n",
         (unsigned long long)stats.completed,(unsigned long long)stats.requests,stats.peak_ranges,stats.peak_pending);
-    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain and reuse passed.");
+    // Coalescing requires adjacent file and GPU spans in the exact same
+    // allocation; a gap or separate allocation must stay independent.
+    int owner_a=0,owner_b=0;
+    const wds_nvme::range first{4096,dst.data()+4096,4096}, second{8192,dst.data()+8192,4096},
+        file_gap{8193,dst.data()+8192,4096}, memory_gap{8192,dst.data()+8193,4096};
+    if(!wds_nvme::adjacent(first,second,&owner_a,&owner_a) ||
+       wds_nvme::adjacent(first,second,&owner_a,&owner_b) ||
+       wds_nvme::adjacent(first,second,nullptr,nullptr) ||
+       wds_nvme::adjacent(first,file_gap,&owner_a,&owner_a) ||
+       wds_nvme::adjacent(first,memory_gap,&owner_a,&owner_a)) return 17;
+    // Tiny tensors may straddle the aligned group's middle boundary.
+    if(wds_nvme::covered_middle(0,1024,2048,4096)!=0 ||
+       wds_nvme::covered_middle(1024,2048,2048,4096)!=1024 ||
+       wds_nvme::covered_middle(3072,2048,2048,4096)!=2048 ||
+       wds_nvme::covered_middle(5120,2048,2048,4096)!=1024 ||
+       wds_nvme::covered_middle(7168,1024,2048,4096)!=0) return 18;
+    std::puts("Overlapped queue byte equality, independent ranges, overlap rejection, EOF drain, reuse and coalescing bounds passed.");
     return 0;
 }

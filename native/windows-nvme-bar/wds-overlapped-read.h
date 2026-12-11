@@ -30,8 +30,8 @@ inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
     }
     return n>=lo?n:fallback;
 }
-inline settings from_environment() {
-    return {env_uint("WDS_NVME_QUEUE_DEPTH",8,1,max_depth),
+inline settings from_environment(size_t default_depth=8) {
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",default_depth,1,max_depth),
         env_uint("WDS_NVME_CHUNK_KIB",1024,4,16*1024)*1024};
 }
 struct stats {
@@ -46,6 +46,24 @@ struct range {
     void * destination;
     size_t bytes;
 };
+// A storage span can be joined only when BOTH addresses are adjacent
+// and the caller proves the common allocation. No rounding across gaps.
+inline bool adjacent(const range & a,const range & b,const void * owner_a,const void * owner_b) noexcept {
+    const auto p=reinterpret_cast<uintptr_t>(a.destination);
+    const auto r=reinterpret_cast<uintptr_t>(b.destination);
+    return owner_a && owner_a==owner_b && p && r && a.bytes && b.bytes &&
+        a.bytes<=UINT64_MAX-a.offset && a.bytes<=UINTPTR_MAX-p &&
+        a.offset+a.bytes==b.offset && p+a.bytes==r &&
+        b.bytes<=SIZE_MAX-a.bytes;
+}
+// Returns the intersection of a member range with its group's aligned
+// middle. All coordinates are relative to the group start.
+inline size_t covered_middle(size_t member_start,size_t member_size,size_t head,size_t middle) noexcept {
+    if (!middle || member_size>SIZE_MAX-member_start || middle>SIZE_MAX-head) return 0;
+    const size_t begin=std::max(member_start,head);
+    const size_t end=std::min(member_start+member_size,head+middle);
+    return end>begin?end-begin:0;
+}
 class queue {
     struct slot {
         OVERLAPPED ov{};

@@ -157,3 +157,36 @@ The standalone v5 diagnostic no longer scans the uncached BAR byte-by-byte.
 Full-model verification still uses ggml_backend_tensor_get with exact comparison;
 its scratch buffer is reused across batches and verification/fallback time is
 logged separately from IO. Managed production remains disabled pending qualification.
+
+
+## Optimized parallel model-weight loading
+
+Physical RTX 5080/NVMe v5 slice runs at 64 MiB, QD32, 1 MiB requests
+measured 2478.228, 2459.864 and 2470.890 MiB/s, with full GPU equality.
+The experimental actual tensor loader now defaults to QD32/1 MiB
+(standalone probe default remains QD8), 64 tensors per batch and
+256 MiB logical batch capacity. It never exceeds 64 MiB in flight.
+
+The loader sorts actual weight ranges and joins only exactly adjacent
+file offsets AND mapped destinations within the same backend buffer,
+before splitting the group's aligned middle and edges. This can
+reduce the request count and admit sector-compatible groups of small
+tensors without changing their layout, overwriting any gaps, or
+allocating application staging. Every member tensor is still fully
+verified. Distinct allocations and gaps never merge. All reads drain
+before fallback, verification or release. WDS_NVME_COALESCE=0 disables
+merging for an A/B check; WDS_NVME_BATCH_TENSORS=1 restores per-tensor
+scheduling. WDS_NVME_VERIFY_MIB (1..64, default 16) bounds the reused
+GPU readback scratch and reduces small fence/copy overhead.
+
+Logs separately report aligned eligibility, planned spans/tensors,
+merges, read throughput per route, GPU verification, edge and fallback
+copy time. Peak pending tensor counters are conservative counts of
+distinct outstanding spans: a joined span can represent multiple
+tensors. They do not claim controller hardware queue depth. No
+guarantee all original GGUF offsets match Vulkan alignment; unsuitable
+spans still use safe buffered or ordinary loading. The hardware
+acceptance script reports route coverage and only attributes a raw
+read-time ratio to scheduling when byte coverage is identical.
+The production safety gate remains; full-model qualification is
+required. Slice throughput is not a measured full-model startup time.
