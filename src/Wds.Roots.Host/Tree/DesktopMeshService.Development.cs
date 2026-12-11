@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using Wds.Roots.Api.Lotus;
+using Wds.Roots.Host.Runtime;
 
 namespace Wds.Roots.Host;
 
@@ -99,10 +100,22 @@ internal sealed partial class DesktopMeshService
         }
         Task watch=MonitorAsync();
         try{
-            await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking,
-                diagnostic:line=>diagnostics.Write(stage,line));
-            diagnostics.Write(stage,"Executing operation.");
-            return await operation(engine,stop.Token);
+            bool retryMapped=false;
+            for(;;){
+                await using var engine=await PoeticBackend.StartAsync(provider,stop.Token,gpuId:admission.GpuId,developmentThinking:developmentThinking,
+                    diagnostic:line=>diagnostics.Write(stage,line),forceMapped:retryMapped);
+                diagnostics.Write(stage,"Executing operation.");
+                try{return await operation(engine,stop.Token);}
+                catch(NativeModelExitedException e) when(!stop.IsCancellationRequested&&engine.UsedAutomaticDirectIo){
+                    engine.QuarantineLoad();
+                    diagnostics.Error(stage+"/native-exit",e);
+                    // Understanding is read-only and its journal cursor survives.
+                    // Never blindly replay a possibly mutating implementation.
+                    if(retryMapped||stage!="build_understanding"&&stage!="FunctionGemma selection")throw;
+                    retryMapped=true;
+                    diagnostics.Write(stage,"Native process exited during read-only inference; retrying once with mapped weights from the retained operation cursor.");
+                }
+            }
         }finally{stop.Cancel();await watch;}
     }
 
@@ -509,8 +522,17 @@ internal sealed partial class DesktopMeshService
             // Switch to FunctionGemma on the same exclusive slot. No
             // weights, KV bytes or file-system tools are sent to it.
             if(!runner.PlanSelected){
-                string[] selected=await WithDevelopmentEngineAsync(lease,selector,(engine,ct)=>
-                    engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct),diagnostics,"FunctionGemma selection");
+                var selected=await WithDevelopmentEngineAsync(lease,selector,async (engine,ct)=>{
+                    try{return await engine.SelectDevelopmentAsync(request.Objective,runner.Understanding,request.Implement,ct);}
+                    catch(Exception e) when(!ct.IsCancellationRequested&&e is (IOException or InvalidDataException or JsonException or HttpRequestException)){
+                        // Only classifier failures are recoverable here. Admission, cancellation,
+                        // native startup and resource revocation remain authoritative.
+                        var fallback=DevelopmentOperations.SelectorFallback(request.Implement);
+                        diagnostics.Error("FunctionGemma selection",e);
+                        runner.Record("selector","Fallback","FunctionGemma did not complete a valid plan; using host minimum authorized plan: "+string.Join(", ",fallback));
+                        return fallback;
+                    }
+                },diagnostics,"FunctionGemma selection");
                 runner.SetPlan(selected);
             }
 

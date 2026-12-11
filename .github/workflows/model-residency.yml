@@ -1,0 +1,25 @@
+name: Model residency checks
+on:
+  push:
+    branches: [feature/virtual-intelligence-residency]
+  pull_request:
+    paths: ['src/Wds.Roots.Host/**', 'tests/Roots.ModelResidencyChecks/**', '.github/workflows/model-residency.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet run --project tests/Roots.ModelResidencyChecks -c Release
+      - name: Development selector and workspace regression checks
+        run: dotnet run --project tests/Roots.LotusChecks -c Release
+      - name: Compile actual Roots desktop host
+        run: dotnet build src/Wds.Roots.Host/Wds.Roots.Host.csproj -c Release

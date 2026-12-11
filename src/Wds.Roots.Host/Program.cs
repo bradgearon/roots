@@ -126,25 +126,42 @@ try
         Console.WriteLine($"Starting PLaMo: {exe}");
         Console.WriteLine($"PLaMo model: {model}");
         Console.WriteLine($"PLaMo log: {RootsDailyLog.CurrentPath}");
-        engine = ManagedModelProcess.Start(start, line =>
+        var residency = new ModelResidencyManager();
+        var residencySettings = new ModelResidencySettings { PreferDirectIoOnSsd = supervisor.SelectedBackend == "cuda" };
+        var loadPlan = await residency.PrepareAsync(exe, string.Join(" ",start.ArgumentList), model, null,
+            start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),residencySettings,false,quit.Token);
+        int originalArguments=start.ArgumentList.Count;
+        void ApplyLoadPlan(ModelLoadPlan plan)
         {
-            Console.WriteLine("[PLaMo] " + line);
-            RootsDailyLog.Write("PLaMo", line);
-        });
-        Console.WriteLine($"PLaMo PID {engine.ProcessId}; waiting for {PLaMoReadiness.BaseUrl}…");
-        // This is the server we launched with the configured model and alias.
-        // Restore the original /health readiness contract for the owned process;
-        // /v1/models verification remains required for an externally managed server.
-        await engine.WaitUntilReadyAsync(async token =>
+            ModelResidencyManager.Apply(start,plan,originalArguments);
+        }
+        async Task StartOwnedAsync(ModelLoadPlan plan)
         {
-            try
-            {
-                using var response = await readiness.GetAsync(PLaMoReadiness.BaseUrl + "/health", token);
-                return response.IsSuccessStatusCode;
-            }
-            catch (HttpRequestException) { return false; }
-            catch (TaskCanceledException) when (!token.IsCancellationRequested) { return false; }
-        }, TimeSpan.FromMinutes(3), quit.Token);
+            quit.Token.ThrowIfCancellationRequested();
+            RuntimePort.EnsureAvailable(8081);
+            ApplyLoadPlan(plan);
+            engine = ManagedModelProcess.Start(start,line=>{
+                Console.WriteLine("[PLaMo] "+line);
+                RootsDailyLog.Write("PLaMo",line);
+            });
+            Console.WriteLine($"PLaMo PID {engine.ProcessId}; waiting for {PLaMoReadiness.BaseUrl}…");
+            await engine.WaitUntilReadyAsync(async token=>{
+                try{
+                    using var response=await readiness.GetAsync(PLaMoReadiness.BaseUrl+"/health",token);
+                    return response.IsSuccessStatusCode;
+                }catch(HttpRequestException){return false;}
+                catch(TaskCanceledException) when(!token.IsCancellationRequested){return false;}
+            },TimeSpan.FromMinutes(3),quit.Token);
+            residency.MarkReady(plan);
+        }
+        try{await StartOwnedAsync(loadPlan);}
+        catch(Exception e) when(loadPlan.AutomaticDirectIo&&!quit.IsCancellationRequested&&
+            e is IOException or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception){
+            if(engine!=null){await engine.DisposeAsync();engine=null;}
+            residency.RejectDirect(loadPlan);
+            Console.WriteLine("PLaMo direct I/O startup unsuccessful; retrying mapped loading.");
+            await StartOwnedAsync(loadPlan.BufferedFallback());
+        }
     }
     else
     {

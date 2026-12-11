@@ -84,10 +84,16 @@ public final class OverlayTranslationCoordinator {
         main.removeCallbacks(motionWake);
         if(active&&preferences.autoPreview())main.postDelayed(motionWake,TranslationDemand.MOTION_IDLE_MS+1);
     }
-    public void noteEmotionScroll(long now){emotions.motion(now);}
+    public void noteScrollActivity(long now){
+        lastScrollActivity=Math.max(lastScrollActivity,now);
+        emotions.motion(now);
+        requestedVisible=Set.of();
+        main.removeCallbacks(motionWake);
+        if(active&&preferences.autoPreview())main.postDelayed(motionWake,TranslationDemand.MOTION_IDLE_MS+1);
+    }
     void noteEmotionGeometryChanged(){emotions.invalidate();}
     public void noteUncertainScroll() {
-        demand.invalidate();
+        demand.invalidate();requestedVisible=Set.of();
         emotions.motion(SystemClock.uptimeMillis());
         main.removeCallbacks(motionWake);
         publishActivity();
@@ -108,6 +114,9 @@ public final class OverlayTranslationCoordinator {
     // leaves the viewport. Manual and automatic requests share admission.
     private final TranslationAdmission admission = new TranslationAdmission();
     private long consentEpoch;
+    private volatile long lastScrollActivity=-1;
+    private volatile boolean foregroundDemand;
+    private volatile Set<String> requestedVisible=Set.of();
     private boolean active, destroyed;
     private TextCandidate manualCandidate;
     private String manualTarget;
@@ -151,7 +160,7 @@ public final class OverlayTranslationCoordinator {
     private void refreshSnapshot(List<TextCandidate> current,List<TextCandidate> discovered,List<TextCandidate> ratingCandidates,boolean scrolling) {
         if(destroyed)return;
         latestCandidates = Collections.unmodifiableList(new ArrayList<>(current));
-        active = preferences.enabled();
+        active = preferences.enabled();foregroundDemand=active;
         if (!active) {
             clear();
             return;
@@ -181,7 +190,8 @@ public final class OverlayTranslationCoordinator {
             for(TextCandidate candidate:current)visible.add(candidate.fingerprint);
             // Reader currently exposes only authorized visible nodes.
             // Layout rejection must not lower their translation priority.
-            for(TextCandidate candidate:discovered)visible.add(candidate.fingerprint);
+            for(TextCandidate candidate:discovered)if(candidate.bounds.bottom>0&&candidate.bounds.top<viewportHeight)visible.add(candidate.fingerprint);
+            requestedVisible=Set.copyOf(visible);
             if(automatic){
                 ArrayList<TextCandidate> combined=new ArrayList<>(discovered);
                 combined.addAll(current);
@@ -269,7 +279,8 @@ public final class OverlayTranslationCoordinator {
     /** Main-thread admission. Select work only when a provider slot is free. */
     private void armMotionWake(){
         main.removeCallbacks(motionWake);
-        long delay=demand.idleDelay(SystemClock.uptimeMillis());
+        long delay=Math.max(demand.idleDelay(SystemClock.uptimeMillis()),
+            lastScrollActivity<0?0:Math.max(0,TranslationDemand.MOTION_IDLE_MS-(SystemClock.uptimeMillis()-lastScrollActivity)));
         if(active&&preferences.autoPreview()&&delay>0)main.postDelayed(motionWake,delay+1);
     }
     private void pump() {
@@ -296,6 +307,7 @@ public final class OverlayTranslationCoordinator {
         }
         if (!preferences.autoPreview() || !preferences.translationEnabled() || !demand.trusted() || !target.equals(poolTarget) || visible.isEmpty()) return;
         main.removeCallbacks(retryWake);
+        if(!OverlayPowerPolicy.settled(lastScrollActivity,SystemClock.uptimeMillis()))return;
         if(!admission.hasRoom(limit))return;
         long now=SystemClock.uptimeMillis();
         final String backend=profile();
@@ -311,7 +323,7 @@ public final class OverlayTranslationCoordinator {
             if(!admission.hasRoom(limit))break;
             if(priority(p,now,backend,velocity)<=0)break;
             TextCandidate candidate=p.candidate;
-            if(!shouldTranslateAutomatically(candidate,target))continue;
+            if(!currentlyVisible(candidate)||!shouldTranslateAutomatically(candidate,target))continue;
             String k=key(candidate,target);
             if(admission.contains(k))continue;
             Long retry=retryAfter.get(k);
@@ -342,7 +354,9 @@ public final class OverlayTranslationCoordinator {
         java.util.concurrent.atomic.AtomicBoolean delivered=new java.util.concurrent.atomic.AtomicBoolean();
         java.util.concurrent.atomic.AtomicBoolean localized=new java.util.concurrent.atomic.AtomicBoolean();
         java.util.concurrent.atomic.AtomicReference<String> detectedSource=new java.util.concurrent.atomic.AtomicReference<>("");
+        final boolean automatic=manualCandidate==null||!k.equals(key(manualCandidate,manualTarget));
         TranslationProvider.Result callback=new TranslationProvider.Result(){
+            @Override public boolean stillWanted(){return preferences.enabled()&&foregroundDemand&&(!automatic||requestedVisible.contains(candidate.fingerprint)&&OverlayPowerPolicy.settled(lastScrollActivity,SystemClock.uptimeMillis()));}
             @Override public void identifiedLanguage(String language){detectedSource.set(PostLanguage.code(language));}
             @Override public void alreadyLocalized(String original,String language){
                 localized.set(true);completed(original,null);
@@ -389,7 +403,7 @@ public final class OverlayTranslationCoordinator {
                 cache.write(candidate.text,target,translated,localized.get(),detectedSource.get());
                 retainTranslation(candidate,target,translated,treeEpoch);
                 retryAfter.remove(k);
-            }else{
+            }else if(!TranslationProvider.NO_LONGER_WANTED.equals(error)){
                 if(retryAfter.size()>100)retryAfter.clear();
                 retryAfter.put(k,System.currentTimeMillis()+(TranslationProvider.LANGUAGE_UNCERTAIN.equals(error)?120000L:AUTO_RETRY_COOLDOWN_MS));
             }
@@ -407,7 +421,6 @@ public final class OverlayTranslationCoordinator {
             pump();
         });}};
         try {
-            boolean automatic=manualCandidate==null||!k.equals(key(manualCandidate,manualTarget));
             provider.translateChecked(candidate.text,candidate.languageHint,target,candidate.authorName,automatic,callback);
         }catch(RuntimeException ex){
             callback.completed(null,"Translation provider unavailable.");
@@ -443,7 +456,7 @@ public final class OverlayTranslationCoordinator {
             ++consentEpoch; cache.clear(); retryAfter.clear();
         }
         manualCandidate=null;manualTarget=null;
-        active = false;
+        active = false;foregroundDemand=false;requestedVisible=Set.of();lastScrollActivity=-1;
         emotions.clear();
         latestCandidates = Collections.emptyList();
         main.removeCallbacks(retryWake);

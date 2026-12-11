@@ -58,13 +58,33 @@ internal static class IntelligenceHost
             start.Environment[AiRuntimeRoot.EnvironmentVariable] = aiRoot;
             Console.WriteLine("Starting desktop intelligence: " + modelPath);
             Console.WriteLine("Intelligence log: " + RootsDailyLog.CurrentPath);
-            engine = ManagedModelProcess.Start(start, line =>
-            {
-                Console.WriteLine("[Intelligence] " + line);
-                RootsDailyLog.Write("Intelligence", line);
-            }, "Intelligence");
             using var backend = new IntelligenceBackend();
-            await engine.WaitUntilReadyAsync(backend.ReadyAsync, TimeSpan.FromMinutes(3), quit.Token);
+            var residency=new ModelResidencyManager();
+            var plan=await residency.PrepareAsync(executable,string.Join(" ",start.ArgumentList),modelPath,null,
+                start.Environment.Where(x=>x.Value!=null).ToDictionary(x=>x.Key,x=>x.Value!),
+                new ModelResidencySettings{PreferDirectIoOnSsd=supervisor.SelectedBackend=="cuda"},false,quit.Token);
+            int originalArguments=start.ArgumentList.Count;
+            async Task StartOwnedAsync(ModelLoadPlan selected)
+            {
+                quit.Token.ThrowIfCancellationRequested();
+                RuntimePort.EnsureAvailable(IntelligenceProtocol.BackendPort);
+                ModelResidencyManager.Apply(start,selected,originalArguments);
+                engine=ManagedModelProcess.Start(start,line=>{
+                    Console.WriteLine("[Intelligence] "+line);
+                    RootsDailyLog.Write("Intelligence",line);
+                },"Intelligence");
+                await engine.WaitUntilReadyAsync(backend.ReadyAsync,TimeSpan.FromMinutes(3),quit.Token);
+                residency.MarkReady(selected);
+            }
+            try{await StartOwnedAsync(plan);}
+            catch(Exception e) when(plan.AutomaticDirectIo&&!quit.IsCancellationRequested&&
+                e is IOException or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception)
+            {
+                if(engine!=null){var exit=engine.ExitTask;await engine.DisposeAsync();engine=null;await exit.WaitAsync(TimeSpan.FromSeconds(5),quit.Token);}
+                residency.RejectDirect(plan);
+                Console.WriteLine("Intelligence native storage startup unsuccessful; retrying mapped loading.");
+                await StartOwnedAsync(plan.BufferedFallback());
+            }
             await using var gateway = new IntelligenceGateway(backend, lan);
             await gateway.StartAsync(quit.Token);
             await using var whirlwind = remote ? StartWhirlwind(root, data) : null;

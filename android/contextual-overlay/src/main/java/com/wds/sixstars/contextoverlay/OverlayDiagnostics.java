@@ -35,8 +35,30 @@ public final class OverlayDiagnostics {
     private static final String KEY_EXPRESSION_MARKERS="expression_markers";
     private static final String KEY_EXPRESSION_ERROR="expression_window_error";
     private OverlayDiagnostics() { }
+    private static final long SAMPLE_MS=2000L;
+    private static long lastScan=-SAMPLE_MS,lastAuto=-SAMPLE_MS,lastAuthor=-SAMPLE_MS,lastExpression=-SAMPLE_MS;
+    private static String lastPhase="";
+    private static boolean lastExpressionEnabled,lastAutoEnabled;
+    private static synchronized boolean due(int lane,String phase,boolean enabled){
+        long now=android.os.SystemClock.uptimeMillis();
+        switch(lane){
+            case 0:
+                if(phase.equals(lastPhase)&&now-lastScan<SAMPLE_MS)return false;
+                lastPhase=phase;lastScan=now;return true;
+            case 1:
+                if(enabled==lastAutoEnabled&&now-lastAuto<SAMPLE_MS)return false;
+                lastAutoEnabled=enabled;lastAuto=now;return true;
+            case 2:
+                if(now-lastAuthor<SAMPLE_MS)return false;
+                lastAuthor=now;return true;
+            default:
+                if(enabled==lastExpressionEnabled&&now-lastExpression<SAMPLE_MS)return false;
+                lastExpressionEnabled=enabled;lastExpression=now;return true;
+        }
+    }
 
     static void recordExpression(Context context,boolean enabled,int bodies,int markers,String error){
+        if(!due(3,"",enabled))return;
         context.getApplicationContext().getSharedPreferences(FILE,Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_EXPRESSION_ENABLED,enabled)
             .putInt(KEY_EXPRESSION_BODIES,Math.max(0,bodies))
@@ -46,6 +68,7 @@ public final class OverlayDiagnostics {
 
     public static void record(Context context, String phase, int nodes, int text, int candidates,
                               int badges, String error) {
+        if(!due(0,phase==null?"":phase.startsWith("X active;")?"X active":phase,false))return;
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(FILE, Context.MODE_PRIVATE);
         SharedPreferences.Editor editor = prefs.edit()
@@ -70,6 +93,7 @@ public final class OverlayDiagnostics {
      */
     public static void recordAuto(Context context, boolean autoMode, int eligible,
                                   int placeable, int rendered) {
+        if(!due(1,"",autoMode))return;
         context.getApplicationContext()
                 .getSharedPreferences(FILE, Context.MODE_PRIVATE)
                 .edit()
@@ -83,6 +107,7 @@ public final class OverlayDiagnostics {
     /** Stage counts only; never store account names or tweet content. */
     public static void recordAuthorCounts(Context context,
             int avatars, int samples, int matches, int clipped) {
+        if(!due(2,"",false))return;
         context.getApplicationContext()
                 .getSharedPreferences(FILE, Context.MODE_PRIVATE)
                 .edit()

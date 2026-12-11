@@ -66,7 +66,7 @@ final class FastestComputeRouter implements TranslationProvider {
             catch(RuntimeException e){networkCallback=null;}
         }
         updateNetworkState();
-        maintenance=routeMaintenance.scheduleWithFixedDelay(this::maintainPairing,0,25,TimeUnit.SECONDS);
+        maintenance=routeMaintenance.scheduleWithFixedDelay(this::maintainPairing,0,60,TimeUnit.SECONDS);
     }
     synchronized void stopBackground(){
         maintaining=false;generation.incrementAndGet();
@@ -228,6 +228,7 @@ final class FastestComputeRouter implements TranslationProvider {
         AtomicBoolean finished=new AtomicBoolean();
         try{routes.execute(()->{
             if(!prefs.enabled()){finish(callback,finished,null,"Translation permission is off.");return;}
+            if(!callback.stillWanted()){finish(callback,finished,null,NO_LONGER_WANTED);return;}
             String phone=localProfile();
             Network network=prefs.desktopTranslationEnabled()?active():null;
             String base=choose(network),key=network==null?"":OverlayTranslationKeyStore.read(app);
@@ -258,6 +259,7 @@ final class FastestComputeRouter implements TranslationProvider {
             if(language.isEmpty()&&automatic){
                 finish(callback,finished,null,TranslationProvider.LANGUAGE_UNCERTAIN);return;
             }
+            if(!callback.stillWanted()){finish(callback,finished,null,NO_LONGER_WANTED);return;}
             callback.identifiedLanguage(language);
             if(target.equalsIgnoreCase(language)){
                 if(finished.compareAndSet(false,true))callback.alreadyLocalized(text,target);
@@ -274,12 +276,14 @@ final class FastestComputeRouter implements TranslationProvider {
                 reason="Desktop fallback · "+connection;
             }
             if(!prefs.enabled()){finish(callback,finished,null,"Translation permission is off.");return;}
+            if(!callback.stillWanted()){finish(callback,finished,null,NO_LONGER_WANTED);return;}
             status="On-device PLaMo · "+reason;
             long start=SystemClock.elapsedRealtime();
             final String localReason=reason;
             InferenceHistory.Attempt attempt=InferenceHistory.get(app).begin(
                 phone.contains(":vulkan:")?"Phone · Vulkan":"Phone · CPU","PLaMo","Translation",localReason);
             local.translate(text,effectiveSource,target,new Result(){
+                @Override public boolean stillWanted(){return callback.stillWanted();}
                 @Override public void started(){attempt.running("Running");if(!finished.get())callback.started();}
                 @Override public void partial(String prefix){if(!finished.get()&&prefs.enabled())callback.partial(prefix);}
                 @Override public void completed(String translated,String error){

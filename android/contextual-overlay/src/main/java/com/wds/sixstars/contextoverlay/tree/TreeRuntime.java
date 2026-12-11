@@ -84,6 +84,9 @@ public final class TreeRuntime {
     }
     private TreeRuntime(Context context) {
         prefs=context.getSharedPreferences("roots_scroll_tree",Context.MODE_PRIVATE);
+        // One-time upgrade: automatic capture is off until the user opts in again.
+        if(!prefs.getBoolean("capture_default_off_v2",false))
+            prefs.edit().putBoolean("capture_enabled",false).putBoolean("capture_default_off_v2",true).apply();
         overlay=new OverlayPreferences(context);
         directory=new File(context.getNoBackupFilesDir(),"roots-tree");
         snapshot=new File(directory,"tree.gguf");
@@ -96,7 +99,7 @@ public final class TreeRuntime {
         restoreStats();
         // Rebuild the disposable snapshot on a worker after a restart if
         // capture was explicitly enabled previously. No implicit capture consent.
-        if(directory.exists()||enabled()){
+        if(enabled()){
             requestSnapshot();
             if(!prefs.getBoolean("english_hint_backfill_v1",false))writer.execute(()->backfillEnglish(0,captureEpoch.get()));
         }
@@ -157,7 +160,7 @@ public final class TreeRuntime {
     private void scheduleStats(){
         if(statsScheduled.compareAndSet(false,true))writer.schedule(()->{
             statsScheduled.set(false);saveStats();
-        },1,TimeUnit.SECONDS);
+        },10,TimeUnit.SECONDS);
     }
     private void trace(String event,int size,long n,String detail){
         synchronized(statsLock){
@@ -342,7 +345,7 @@ public final class TreeRuntime {
                         }
                     }
                     trace("write_ok",observations.size(),n,"");
-                    if(n>0)requestSnapshot();
+                    if(n>0)requestCaptureSnapshot();
                 }catch(Exception | LinkageError e){
                     writeFailures.addAndGet(observations.size());dropped.addAndGet(observations.size());
                     // Native errors report status/code rather than source content.
@@ -353,7 +356,7 @@ public final class TreeRuntime {
             }
         }finally{
             synchronized(intakeLock){for(Queued q:batch)if(q.epoch==captureEpoch.get())pending.remove(observationKey(q.observation));}
-            try{saveStats();}finally{draining.set(false);scheduleDrain();}
+            try{scheduleStats();}finally{draining.set(false);scheduleDrain();}
         }
     }
     public void languageChanged(){
@@ -361,7 +364,9 @@ public final class TreeRuntime {
         compiler.execute(()->{emptyWave();try{synchronized(mutationLock){Files.deleteIfExists(snapshot.toPath());snapshotStatus="Rebuilding for "+overlay.targetLanguage();}}catch(Exception ignored){}requestSnapshot();});
     }
     public void requestSnapshot(){if(NativeTree.available()){dirty.incrementAndGet();scheduleCompile();}}
-    private void scheduleCompile(){if(!clearing&&compiling.compareAndSet(false,true))compiler.schedule(this::compile,4,TimeUnit.SECONDS);}
+    private void requestCaptureSnapshot(){if(NativeTree.available()){dirty.incrementAndGet();scheduleCompile(30);}}
+    private void scheduleCompile(){scheduleCompile(4);}
+    private void scheduleCompile(int seconds){if(!clearing&&compiling.compareAndSet(false,true))compiler.schedule(this::compile,seconds,TimeUnit.SECONDS);}
     private void compile(){
         long target=dirty.get(),epoch=snapshotEpoch.get();File temp=null;
         try{
@@ -392,7 +397,7 @@ public final class TreeRuntime {
         }catch(Exception|LinkageError e){snapshotStatus="Compilation failed";trace("compile_error",0,0,e.getClass().getSimpleName());}
         finally{
             if(temp!=null)try{Files.deleteIfExists(temp.toPath());}catch(Exception ignored){}
-            compiling.set(false);if(!clearing&&dirty.get()!=target)scheduleCompile();
+            compiling.set(false);if(!clearing&&dirty.get()!=target)scheduleCompile(enabled()?30:4);
         }
     }
     private static String diagnosticTime(long millis){

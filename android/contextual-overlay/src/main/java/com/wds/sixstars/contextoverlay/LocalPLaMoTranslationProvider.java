@@ -132,6 +132,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
             try {
                 OverlayPreferences preferences=new OverlayPreferences(app);
                 if(!preferences.enabled()){callback.completed(null,"Translation permission is off.");return;}
+                if(!callback.stillWanted()){callback.completed(null,NO_LONGER_WANTED);return;}
                 boolean useVulkan=preferences.localVulkanEnabled();
                 int threads=preferences.localThreads();
                 File file=model(app);
@@ -141,6 +142,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
                     verifiedLength=file.length();verifiedModified=file.lastModified();
                     if(loadedPath!=null){Native.unload();loadedPath=null;}
                 }
+                if(!callback.stillWanted()){callback.completed(null,NO_LONGER_WANTED);return;}
                 stage="native_library";
                 Native.ensure();
                 String revision=Native.revision();
@@ -159,6 +161,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
                 String prompt="<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input"+
                     (!sourceCode.isEmpty()?"<|plamo:key|>lang<|plamo:val|>"+sourceCode:"")+
                     "<|plamo:msg|>"+text+"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>"+target+"<|plamo:msg|>";
+                if(!preferences.enabled()||!callback.stillWanted()){callback.completed(null,NO_LONGER_WANTED);return;}
                 stage="inference";
                 callback.started();
                 long inferenceStart=SystemClock.elapsedRealtime();

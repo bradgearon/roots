@@ -5,6 +5,12 @@ namespace Wds.Roots.Host.Runtime;
 /// <summary>Owns exactly the child it starts. Captures both output streams before
 /// checking readiness, preserves a bounded diagnostic tail, and closes its
 /// Windows job plus the owned process tree on shutdown.</summary>
+internal sealed class NativeModelExitedException(int exitCode,string message):InvalidOperationException(message)
+{
+    internal int ExitCode {get;}=exitCode;
+    internal bool AccessViolation=>unchecked((uint)ExitCode)==0xC0000005u;
+}
+
 internal sealed class ManagedModelProcess : IAsyncDisposable
 {
     private const int TailLines = 60, LineCharacters = 2048;
@@ -100,7 +106,7 @@ internal sealed class ManagedModelProcess : IAsyncDisposable
         // line is dispatched. Drain both streams before formatting the error.
         await DrainOutputAsync().ConfigureAwait(false);
         int code = _process.ExitCode;
-        throw new InvalidOperationException(
+        throw new NativeModelExitedException(code,
             $"{_name} process {ProcessId} exited with code {code} (0x{unchecked((uint)code):X8})." + Environment.NewLine +
             $"Executable: {_process.StartInfo.FileName}" + Environment.NewLine + Tail());
     }
