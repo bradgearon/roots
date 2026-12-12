@@ -455,3 +455,44 @@ The general-purpose selection helper is vulkan-transfer-queue.h, with a
 hardware-independent selection contract test. CPU and wave defaults are
 unchanged. No change to engine device creation, cross-family ownership,
 or production routing. The rolling provider remains caller-synchronized.
+
+### Qualified RTX 5080 standalone rolling profile (2026-12-12)
+
+The follow-up automatic queue sweep selected family 1 (flags 0xc,
+transfer-only, two advertised queues) in all four processes. All twelve
+7,074,929,792-byte loads passed full independent GPU readback, totaling
+84,899,157,504 bytes. All four runs trimmed their 7 GiB GPU arenas.
+The 256 MiB payload ring was retained across trials, with 64 KiB
+alignment slack in the Vulkan allocation. No application payload memcpy.
+
+| Chunk MiB | Depth | Median GB/s | Peak GB/s | Median ingress ms | Median process CPU ms | GPU submissions |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8 | 32 | 5.443 | 5.673 | 1299.762 | 140.625 | 845 |
+| 16 | 16 | 5.780 | 5.783 | 1224.001 | 93.750 | 423 |
+| 32 | 8 | 5.914 | 5.966 | 1196.256 | 93.750 | 212 |
+| 64 | 4 | 6.050 | 6.055 | 1169.488 | 62.500 | 107 |
+
+Prefer 64 MiB / QD4 / 256 MiB, mapped rolling, auto queue for this
+standalone hardware profile. The best CPU-time trial used 46.875 ms
+across 1168.500 ms ingress, about 4.01% of one core equivalent. Process
+CPU accounting excludes verification and system-wide driver costs.
+Previous diagnostic peak was 6.097 GB/s; this sweep is not a new speed
+record. Sequential trial order, one machine, one model, three repeats
+per configuration; not a universal device default or physical P2P proof.
+
+Next integration boundary: llama.cpp's current private backend callback
+exports a CPU mapping of the tensor; it does not expose a native buffer
+and transfer-queue ownership contract. Do not import a second Vulkan
+device or copy a complete GGUF into a duplicate arena to feed the engine.
+Instead, adapt the existing ggml backend to publish validated file ranges
+into its already allocated weights on its own VkDevice. Preserve file
+identity, aligned direct reads, exact unaligned edge handling, shared
+buffer lifetime, bounded staging, and whole-range fallback semantics.
+If transfer and compute families differ, use explicitly concurrent buffer
+sharing or proper release/acquire ownership transfers plus a semaphore
+handoff before first compute use. Keep a same-family fallback and existing
+CPU path. Qualify tensor equality and deterministic greedy token parity
+before enabling fast loads without readback; test concurrent compute,
+cancellation and retirement separately. The standalone cache can already
+accept a caller-supplied loader callback, but native queue/device lifetime
+and engine ownership must be established before wiring live residency.
