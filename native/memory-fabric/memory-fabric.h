@@ -1,0 +1,169 @@
+#pragma once
+#include "../peer-dma/transfer-address.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace roots::memory {
+using peer_dma::address;
+using peer_dma::address_space;
+using peer_dma::region;
+using bytes = std::uint64_t;
+inline void check_range(bytes size, bytes offset, bytes n) {
+    if (offset > size || n > size-offset) throw std::out_of_range("memory range");
+}
+inline std::size_t host_size(bytes n) {
+    if (n > SIZE_MAX) throw std::length_error("host address space");
+    return static_cast<std::size_t>(n);
+}
+// Providers implement synchronous operations. A failed operation may have
+// partially written its destination; callers must not publish such data.
+class allocation {
+public:
+    virtual ~allocation() = default;
+    virtual void read(bytes offset, void* dst, std::size_t n) = 0;
+    virtual void write(bytes offset, const void* src, std::size_t n) = 0;
+    // false means unsupported AND no destination modification. true means
+    // completed and visible; providers must implement overlap correctly.
+    virtual bool copy_from(allocation&, bytes, bytes, bytes) { return false; }
+};
+class provider {
+public:
+    virtual ~provider() = default;
+    virtual address_space space() const noexcept = 0;
+    virtual std::unique_ptr<allocation> allocate(bytes n) = 0;
+};
+class ram_allocation final : public allocation {
+    std::vector<unsigned char> data_;
+public:
+    explicit ram_allocation(bytes n) : data_(host_size(n)) {}
+    void read(bytes o, void* p, std::size_t n) override {
+        check_range(data_.size(),o,n); if(n) std::memcpy(p,data_.data()+host_size(o),n);
+    }
+    void write(bytes o, const void* p, std::size_t n) override {
+        check_range(data_.size(),o,n); if(n) std::memcpy(data_.data()+host_size(o),p,n);
+    }
+    bool copy_from(allocation& a,bytes src,bytes dst,bytes n) override {
+        auto* r=dynamic_cast<ram_allocation*>(&a); if(!r) return false;
+        check_range(r->data_.size(),src,n);check_range(data_.size(),dst,n);
+        if(n) std::memmove(data_.data()+host_size(dst),r->data_.data()+host_size(src),host_size(n));
+        return true;
+    }
+};
+class ram_provider final : public provider {
+public:
+    address_space space() const noexcept override { return address_space::system_memory; }
+    std::unique_ptr<allocation> allocate(bytes n) override { return std::make_unique<ram_allocation>(n); }
+};
+struct usage { bytes budget, allocated; };
+struct transfer_result { bytes moved; bool provider_copy; }; // NOT a peer-DMA claim
+class fabric {
+    struct device { std::shared_ptr<provider> impl; bytes budget, used=0; };
+    struct object { region bounds; std::unique_ptr<allocation> data; };
+    // Deliberately synchronous v1: one lock across provider calls, including
+    // callbacks. Providers/callbacks must not re-enter this fabric.
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string,device> devices_;
+    std::unordered_map<bytes,object> objects_;
+    std::unordered_map<std::string,address> names_;
+    std::size_t chunk_;
+    inline static std::atomic<bytes> next_{1};
+    static bytes id() {
+        auto n=next_.load(std::memory_order_relaxed);
+        do { if(n==UINT64_MAX) throw std::overflow_error("registration IDs exhausted"); }
+        while(!next_.compare_exchange_weak(n,n+1,std::memory_order_relaxed));
+        return n;
+    }
+    object& find(const address& a,bytes n,bool write) {
+        auto it=objects_.find(a.registration_id);
+        if(it==objects_.end() || !peer_dma::contains(it->second.bounds,a,n,write))
+            throw std::out_of_range("invalid or stale address");
+        return it->second;
+    }
+    address allocate_locked(const std::string& hw,bytes n) {
+        auto& d=devices_.at(hw);
+        if(!n || n>d.budget-d.used) throw std::length_error("device budget");
+        region r{hw,d.impl->space(),id(),1,n,true,true};
+        address a{hw,r.space,r.registration_id,r.generation,0};
+        auto data=d.impl->allocate(n); if(!data) throw std::runtime_error("allocation failed");
+        objects_.emplace(r.registration_id,object{std::move(r),std::move(data)});d.used+=n;
+        return a;
+    }
+    void release_locked(const address& a) {
+        auto& o=find(a,1,true); if(a.offset) throw std::invalid_argument("release requires base address");
+        auto& d=devices_.at(o.bounds.hardware_id);const auto n=o.bounds.length;
+        for(auto i=names_.begin();i!=names_.end();) {
+            if(i->second.registration_id==a.registration_id) i=names_.erase(i);else ++i;
+        }
+        objects_.erase(a.registration_id);d.used-=n;
+    }
+    transfer_result transfer_locked(const address& src,const address& dst,bytes n) {
+        auto& s=find(src,n,false);auto& d=find(dst,n,true);
+        if(d.data->copy_from(*s.data,src.offset,dst.offset,n)) return {n,true};
+        std::vector<unsigned char> scratch(host_size(std::min<bytes>(chunk_,n)));
+        const bool backward=&s==&d && dst.offset>src.offset && dst.offset-src.offset<n;
+        for(bytes done=0;done<n;) {
+            const auto k=host_size(std::min<bytes>(scratch.size(),n-done));
+            const bytes at=backward?n-done-k:done;
+            s.data->read(src.offset+at,scratch.data(),k);d.data->write(dst.offset+at,scratch.data(),k);done+=k;
+        }
+        return {n,false};
+    }
+public:
+    explicit fabric(std::size_t staging_bytes=8*1024*1024) : chunk_(staging_bytes) {
+        if(!chunk_) throw std::invalid_argument("zero staging capacity");
+    }
+    void add_device(std::string hw,std::shared_ptr<provider> p,bytes budget) {
+        std::lock_guard<std::mutex> l(mutex_);
+        if(hw.empty() || !p || !budget || !devices_.emplace(std::move(hw),device{std::move(p),budget}).second)
+            throw std::invalid_argument("invalid or duplicate device");
+    }
+    address allocate(const std::string& hw,bytes n) { std::lock_guard<std::mutex> l(mutex_);return allocate_locked(hw,n); }
+    void release(const address& a) { std::lock_guard<std::mutex> l(mutex_);release_locked(a); }
+    usage stats(const std::string& hw) const { std::lock_guard<std::mutex> l(mutex_);const auto& d=devices_.at(hw);return {d.budget,d.used}; }
+    static address offset(address a,bytes delta) { if(delta>UINT64_MAX-a.offset) throw std::overflow_error("address offset");a.offset+=delta;return a; }
+    void upload(const address& a,const void* src,std::size_t n) {
+        if(!src) throw std::invalid_argument("null source");
+        std::lock_guard<std::mutex> l(mutex_);find(a,n,true).data->write(a.offset,src,n);
+    }
+    void download(const address& a,void* dst,std::size_t n) {
+        if(!dst) throw std::invalid_argument("null destination");
+        std::lock_guard<std::mutex> l(mutex_);find(a,n,false).data->read(a.offset,dst,n);
+    }
+    transfer_result transfer(const address& src,const address& dst,bytes n) { std::lock_guard<std::mutex> l(mutex_);return transfer_locked(src,dst,n); }
+    address replicate(const address& src,const std::string& hw,bytes n) {
+        std::lock_guard<std::mutex> l(mutex_);find(src,n,false);auto dst=allocate_locked(hw,n);
+        try { transfer_locked(src,dst,n); } catch(...) { release_locked(dst);throw; } return dst;
+    }
+    void publish(std::string name,const address& a) {
+        std::lock_guard<std::mutex> l(mutex_);find(a,1,false);
+        if(name.empty() || !names_.emplace(std::move(name),a).second) throw std::invalid_argument("invalid or duplicate name");
+    }
+    address resolve(const std::string& name) const { std::lock_guard<std::mutex> l(mutex_);return names_.at(name); }
+    // Trusted native adapter only. Callback must finish all native work,
+    // including visibility barriers, before return (also on exceptions).
+    // Never retain allocation references/handles or re-enter the fabric.
+    template<class F> void with_allocation(const address& a,bytes n,F&& f) {
+        std::lock_guard<std::mutex> l(mutex_);auto& o=find(a,n,true);f(*o.data,a.offset,n);
+    }
+    // Read-only ordinary file import. Bounded staging; no raw-device I/O.
+    address load_file(const std::string& hw,const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> l(mutex_);std::ifstream in(path,std::ios::binary|std::ios::ate);
+        const auto end=in.tellg();if(end<=0) throw std::runtime_error("file empty or unavailable");
+        const auto n=static_cast<bytes>(end);in.seekg(0);auto a=allocate_locked(hw,n);
+        try {
+            std::vector<unsigned char> b(host_size(std::min<bytes>({chunk_,n,static_cast<bytes>((std::numeric_limits<std::streamsize>::max)())})));
+            for(bytes at=0;at<n;) { const auto k=host_size(std::min<bytes>(b.size(),n-at));
+                if(!in.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(k))) throw std::runtime_error("short file read");
+                find(a,n,true).data->write(at,b.data(),k);at+=k; }
+        } catch(...) { release_locked(a);throw; }return a;
+    }
+};
+}

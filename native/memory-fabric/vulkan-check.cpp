@@ -1,0 +1,43 @@
+#include "vulkan-provider.h"
+#include <iostream>
+using namespace roots::memory;
+int main() {
+    VkInstance instance=VK_NULL_HANDLE;VkDevice device=VK_NULL_HANDLE;
+    int result=1;
+    try {
+        VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        auto rc=vkCreateInstance(&ci,nullptr,&instance);
+        if(rc==VK_ERROR_INCOMPATIBLE_DRIVER) return 77;
+        vk_check(rc);
+        uint32_t count=0;vk_check(vkEnumeratePhysicalDevices(instance,&count,nullptr));
+        if(!count) {vkDestroyInstance(instance,nullptr);return 77;}
+        std::vector<VkPhysicalDevice> physical(count);vk_check(vkEnumeratePhysicalDevices(instance,&count,physical.data()));
+        VkPhysicalDevice selected=VK_NULL_HANDLE;uint32_t queue=0;
+        for(auto p:physical) {
+            VkPhysicalDeviceMemoryProperties m{};vkGetPhysicalDeviceMemoryProperties(p,&m);
+            const auto flags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            bool suitable=false;for(uint32_t i=0;i<m.memoryTypeCount;++i) if((m.memoryTypes[i].propertyFlags&flags)==flags)suitable=true;
+            if(!suitable) continue;
+            uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&n,nullptr);
+            std::vector<VkQueueFamilyProperties> q(n);vkGetPhysicalDeviceQueueFamilyProperties(p,&n,q.data());
+            for(uint32_t i=0;i<n;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_COMPUTE_BIT)){selected=p;queue=i;break;}
+            if(selected)break;
+        }
+        if(!selected){vkDestroyInstance(instance,nullptr);return 77;}
+        float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=queue;qi.queueCount=1;qi.pQueuePriorities=&priority;
+        VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        vk_check(vkCreateDevice(selected,&di,nullptr,&device));
+        {
+            fabric f;f.add_device("vk",std::make_shared<vulkan_provider>(selected,device),16*1024*1024);
+            auto a=f.allocate("vk",1024*1024);
+            std::vector<unsigned char> in(1024*1024),out(in.size());for(size_t i=0;i<in.size();++i)in[i]=static_cast<unsigned char>((i*13+i/4096)%251);
+            f.upload(a,in.data(),in.size());f.download(a,out.data(),out.size());if(in!=out)throw std::runtime_error("Vulkan byte mismatch");
+            f.with_allocation(a,in.size(),[](allocation& b,bytes,bytes){if(!dynamic_cast<vulkan_allocation&>(b).buffer())throw std::runtime_error("missing buffer");});
+            f.release(a);
+        }
+        std::cout<<"Vulkan mapped allocation and byte round-trip passed (not GPU readback or peer DMA qualification)\n";result=0;
+    } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";}
+    if(device)vkDestroyDevice(device,nullptr);
+    if(instance)vkDestroyInstance(instance,nullptr);
+    return result;
+}

@@ -1,0 +1,29 @@
+name: Roots Memory Fabric
+on:
+  push:
+    branches: [feature/windows-native-gds]
+    paths: ['native/memory-fabric/**', 'native/peer-dma/**', '.github/workflows/memory-fabric.yml']
+  pull_request:
+    paths: ['native/memory-fabric/**', 'native/peer-dma/**', '.github/workflows/memory-fabric.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/memory-fabric -B build/memory-fabric
+      - run: cmake --build build/memory-fabric --config Release
+      - run: ctest --test-dir build/memory-fabric -C Release --output-on-failure
+  vulkan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+      - run: cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_VULKAN=ON
+      - run: cmake --build build/memory-fabric --config Release
+      - run: ctest --test-dir build/memory-fabric -C Release --output-on-failure
