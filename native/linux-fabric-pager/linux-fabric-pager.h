@@ -26,13 +26,14 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <future>
 
 namespace roots::memory {
 class linux_fabric_pager {
 public:
     enum class preparation { touch, reserve, populate };
-    struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; };
-    struct counters { size_t faults=0, fetched=0; double prepare_ms=0, transfer_ms=0, map_ms=0; };
+    struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; bool lookahead=false; };
+    struct counters { size_t faults=0, fetched=0; double prepare_ms=0, transfer_ms=0, map_ms=0; size_t prepared_hits=0, speculative_bytes=0, discarded_bytes=0; double speculative_work_ms=0, speculative_wait_ms=0; };
     using reader = std::function<void(size_t, void*, size_t)>;
 private:
     size_t bytes_, page_, end_=0, run_=0;
@@ -41,9 +42,49 @@ private:
     unsigned char *alias_=nullptr, *client_=nullptr;
     std::vector<unsigned char> resident_;
     std::thread worker_; mutable std::mutex m_; counters stats_;
+    // One background preparation slot, never published before provider completion.
+    std::future<double> pending_; size_t pending_off_=0, pending_len_=0;
     static void check(bool yes, const char* what) { if(!yes) throw std::system_error(errno,std::generic_category(),what); }
     using clock=std::chrono::steady_clock;
     static double ms(clock::time_point a,clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();}
+    void prepare_extent(size_t off,size_t len) {
+                if(opt_.prepare==preparation::reserve) check(::fallocate(backing_,0,off,len)==0,"fallocate prepare");
+                else if(opt_.prepare==preparation::populate){
+#ifdef MADV_POPULATE_WRITE
+                    check(::madvise(alias_+off,len,MADV_POPULATE_WRITE)==0,"MADV_POPULATE_WRITE");
+#else
+                    throw std::runtime_error("MADV_POPULATE_WRITE missing from build headers");
+#endif
+                } else for(size_t i=0;i<len;i+=page_) static_cast<volatile unsigned char*>(alias_)[off+i]=0;
+    }
+    size_t extent_size(size_t off,size_t run) const {
+        const size_t sizes[]={page_,65536,262144,1048576,2097152,8388608};
+        size_t len=opt_.adaptive?std::min(opt_.max_block,std::max(page_,sizes[run])):opt_.max_block;
+        len=std::min(len,bytes_-off);
+        for(size_t p=page_;p<len;p+=page_)if(resident_[(off+p)/page_]){len=p;break;}
+        return len;
+    }
+    bool consume_prepared(size_t off,size_t len) {
+        if(!pending_.valid())return false;
+        auto t=clock::now();stats_.speculative_work_ms+=pending_.get();
+        stats_.speculative_wait_ms+=ms(t,clock::now());
+        bool hit=off==pending_off_&&len==pending_len_;
+        if(hit)++stats_.prepared_hits;
+        else {
+            check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,pending_off_,pending_len_)==0,"discard speculative extent");
+            stats_.discarded_bytes+=pending_len_;
+        }
+        pending_len_=0;return hit;
+    }
+    void schedule_next(size_t off) {
+        if(!opt_.lookahead||off>=bytes_||resident_[off/page_]||(opt_.adaptive&&run_<2))return;
+        const size_t len=extent_size(off,std::min<size_t>(run_+1,5));
+        pending_off_=off;pending_len_=len;
+        pending_=std::async(std::launch::async,[this,off,len]{
+            auto t=clock::now();prepare_extent(off,len);return ms(t,clock::now());
+        });
+        stats_.speculative_bytes+=len;
+    }
     void service() {
         for(;;){
             pollfd p[2]={{uffd_,POLLIN,0},{stop_,POLLIN,0}};
@@ -59,24 +100,18 @@ private:
             // A resident backing page can still incur a minor fault after the OS drops its PTE.
             size_t len=page_; bool existing=resident_[off/page_];
             if(!existing){
-                if(opt_.adaptive){run_=(end_&&off==end_)?std::min<size_t>(run_+1,5):0;const size_t sizes[]={page_,65536,262144,1048576,2097152,8388608};len=std::min(opt_.max_block,std::max(page_,sizes[run_]));}
-                else len=opt_.max_block;
-                len=std::min(len,bytes_-off);
-                for(size_t p=page_;p<len;p+=page_)if(resident_[(off+p)/page_]){len=p;break;}
+                if(opt_.adaptive)run_=(end_&&off==end_)?std::min<size_t>(run_+1,5):0;
+                len=extent_size(off,run_);
                 end_=off+len;
             }
             auto t0=clock::now();
+            if(!existing&&!consume_prepared(off,len))prepare_extent(off,len);
+            auto t1=clock::now();
             if(!existing){
-                if(opt_.prepare==preparation::reserve) check(::fallocate(backing_,0,off,len)==0,"fallocate prepare");
-                else if(opt_.prepare==preparation::populate){
-#ifdef MADV_POPULATE_WRITE
-                    check(::madvise(alias_+off,len,MADV_POPULATE_WRITE)==0,"MADV_POPULATE_WRITE");
-#else
-                    throw std::runtime_error("MADV_POPULATE_WRITE missing from build headers");
-#endif
-                } else for(size_t i=0;i<len;i+=page_) static_cast<volatile unsigned char*>(alias_)[off+i]=0;
+                schedule_next(off+len);
+                read_(off,alias_+off,len);
             }
-            auto t1=clock::now(); if(!existing)read_(off,alias_+off,len); auto t2=clock::now();
+            auto t2=clock::now();
             uffdio_continue c{};c.range.start=base+off;c.range.len=len;
             check(ioctl(uffd_,UFFDIO_CONTINUE,&c)==0,"UFFDIO_CONTINUE");
             if(c.mapped!=static_cast<long long>(len))throw std::runtime_error("short page mapping");
@@ -87,6 +122,7 @@ private:
     }
     void cleanup() noexcept {
         if(worker_.joinable()){uint64_t one=1; if(::write(stop_,&one,sizeof one)!=sizeof one)std::abort();worker_.join();}
+        if(pending_.valid()){try{pending_.get();}catch(...){/* unpublished backing discarded on destruction */}}
         if(client_)munmap(client_,bytes_);
         if(alias_)munmap(alias_,bytes_);
         if(uffd_>=0)close(uffd_);
@@ -118,7 +154,7 @@ public:
     counters stats() const {std::lock_guard<std::mutex> lock(m_);return stats_;}
     uint64_t host_bytes() const {std::lock_guard<std::mutex> lock(m_);struct stat st{};check(fstat(backing_,&st)==0,"fstat");return uint64_t(st.st_blocks)*512;}
     // Caller guarantees no concurrent CPU/GPU access and immutable source.
-    void evict_quiescent(){std::lock_guard<std::mutex> lock(m_);check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,0,bytes_)==0,"punch hole");std::fill(resident_.begin(),resident_.end(),0);end_=run_=0;stats_={};}
+    void evict_quiescent(){std::lock_guard<std::mutex> lock(m_);if(pending_.valid()){pending_.get();pending_len_=0;}check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,0,bytes_)==0,"punch hole");std::fill(resident_.begin(),resident_.end(),0);end_=run_=0;stats_={};}
 };
 // Uses the existing Fabric contract, not unchecked device pointers. Caller
 // retains the Fabric and its registered source until the pager is destroyed.

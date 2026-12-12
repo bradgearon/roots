@@ -18,3 +18,9 @@ g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror fabric-demo.cpp -ldl -o fabric
 ```
 
 The CUDA provider is demo-local, uses explicit synchronous transfers and its own context, and is not a native HMM or peer DMA path. This new end-to-end integration requires compilation and runtime validation on the target checkout. The original demo remains unchanged.
+
+## Experimental overlapped preparation
+
+Add `--lookahead` to fabric-demo to prepare one predicted next extent on a background task while downloading the current one. Defaults are unchanged. Adaptive mode waits for sequential faults; fixed mode explicitly assumes sequential access. A wrong prediction is joined and discarded before the next nonresident demand; speculative host backing is at most one extent (8 MiB default), and eviction/destruction joins outstanding preparation. Only the demand path transfers payload and installs client mappings. The original single-reader, immutable backing and quiescent eviction restrictions still apply.
+
+Metrics: prepared_hits counts consumed extents; speculative_bytes counts scheduled bytes; discarded_bytes counts mismatches discarded during demand; speculative_work_ms counts completed preparation consumed/discarded during demand; speculative_wait_ms counts time waiting for it (included in prepare_ms). Provider timing includes task launch overhead. Outstanding speculative allocations may be reflected in host_bytes; no extra payload fetch occurs. Run baseline and lookahead with the same preparation and size several times. This experiment has not yet been compiled or run in WSL.

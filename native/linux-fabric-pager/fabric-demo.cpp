@@ -69,6 +69,7 @@ int main(int argc,char** argv){try{
         else if(s=="--reserve")opt.prepare=linux_fabric_pager::preparation::reserve;
         else if(s=="--populate")opt.prepare=linux_fabric_pager::preparation::populate;
         else if(s=="--fixed")opt.adaptive=false;
+        else if(s=="--lookahead")opt.lookahead=true;
         else if((s=="--mib"||s=="--stride-pages")&&i+1<argc){auto n=std::stoull(argv[++i]);if(s=="--mib")mib=n;else stride=n;}
         else throw std::runtime_error("unknown argument "+s);
     }
@@ -99,7 +100,7 @@ int main(int argc,char** argv){try{
             for(size_t i=0;i<n/page;i+=stride){if(data[i*page]!=i%251+1||data[(i+1)*page-1]!=i%251+1)valid=false;}
             double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
             auto s=pager.stats();
-            std::cout<<"pass="<<pass<<" validated="<<(valid?"yes":"no")<<" faults="<<s.faults<<" fetched_bytes="<<s.fetched<<" host_bytes="<<pager.host_bytes()<<" elapsed_ms="<<ms<<" prepare_ms="<<s.prepare_ms<<" provider_ms="<<s.transfer_ms<<" map_ms="<<s.map_ms<<" GBps="<<s.fetched/ms/1e6<<std::endl;
+            std::cout<<"pass="<<pass<<" validated="<<(valid?"yes":"no")<<" faults="<<s.faults<<" fetched_bytes="<<s.fetched<<" host_bytes="<<pager.host_bytes()<<" elapsed_ms="<<ms<<" prepare_ms="<<s.prepare_ms<<" provider_ms="<<s.transfer_ms<<" map_ms="<<s.map_ms<<" GBps="<<s.fetched/ms/1e6<<" prepared_hits="<<s.prepared_hits<<" speculative_bytes="<<s.speculative_bytes<<" discarded_bytes="<<s.discarded_bytes<<" speculative_work_ms="<<s.speculative_work_ms<<" speculative_wait_ms="<<s.speculative_wait_ms<<std::endl;
             if(evict&&pass==1){pager.evict_quiescent();std::cout<<"evicted_host_bytes="<<pager.host_bytes()<<std::endl;}
         }
     }
