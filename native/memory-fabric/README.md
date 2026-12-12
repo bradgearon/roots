@@ -338,3 +338,20 @@ ring or physical DMA. Copy time now overlaps submission/wait and is not
 additive in worker mode. publication_wait_ms is the subset of waits that
 returned on the publication event, not exclusively time waiting for CPU.
 Normal inline remains default. Compare only one variable at a time.
+
+### Phase correlation and memory pressure
+
+The split worker verified all 12 full-file runs on the RTX 5080 (best
+6.178 GB/s, 32 MiB/QD8). Inline/worker median GB/s: 6.003/5.988 at
+32/8; 5.414/6.025 at 64/4, with substantial system-state variability.
+One-second NVIDIA samples showed P0, Gen5 x16 and constant 15001 MHz
+memory clock, but framebuffer usage changed by about 3 GiB. The log did
+not identify exact benchmark phases, so residency eviction is not proven.
+
+The benchmark now reports local timestamps and the process ID, optional
+VK_EXT_memory_budget per-heap budget/estimated usage, and Windows
+available physical RAM at allocation, canary, ingress, verification and
+release boundaries. Verification also separates GPU copy/fence/readback,
+reference-file reads and CPU comparison. These estimates do not establish
+physical placement; use WDDM VidMm ETW traces if precise residency is
+needed. Phase queries are outside timed ingress and verification.

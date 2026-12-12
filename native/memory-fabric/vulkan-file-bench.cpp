@@ -21,6 +21,7 @@ bytes number(const wchar_t* s){
 struct gpu {
     VkInstance instance=VK_NULL_HANDLE;VkPhysicalDevice physical=VK_NULL_HANDLE;
     VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
+    bool budget_supported=false;
     ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
     void open(bytes index){
         VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
@@ -32,13 +33,42 @@ struct gpu {
         physical=devices[host_size(index)];VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
         if(props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)throw std::runtime_error("select a discrete GPU");
         std::printf("gpu=%s index=%llu\n",props.deviceName,(unsigned long long)index);
+        uint32_t extension_count=0;
+        if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extension_count,nullptr)==VK_SUCCESS){
+            std::vector<VkExtensionProperties> extensions(extension_count);
+            if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extension_count,extensions.data())==VK_SUCCESS){
+                for(uint32_t i=0;i<extension_count;++i)if(std::strcmp(extensions[i].extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)==0)budget_supported=true;
+            }
+        }
+        std::printf("memory_budget_supported=%d pid=%lu\n",int(budget_supported),(unsigned long)GetCurrentProcessId());
         uint32_t nf=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);std::vector<VkQueueFamilyProperties> q(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,q.data());
         for(uint32_t i=0;i<nf;++i)if(q[i].queueCount&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
         if(family==UINT32_MAX)throw std::runtime_error("no graphics/compute queue");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        const char* extension=VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+        if(budget_supported){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&extension;}
         vk_check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
+    }
+    // Timestamp in the same local time basis as nvidia-smi. Estimates,
+    // not physical residency or process-specific framebuffer counters.
+    void phase(bytes trial,const char* name){
+        SYSTEMTIME t{};GetLocalTime(&t);
+        VkPhysicalDeviceMemoryProperties2 props{};props.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};budget.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        if(budget_supported)props.pNext=&budget;
+        vkGetPhysicalDeviceMemoryProperties2(physical,&props);
+        MEMORYSTATUSEX host{};host.dwLength=sizeof(host);const bool host_ok=GlobalMemoryStatusEx(&host)!=FALSE;
+        std::printf("phase trial=%llu name=%s local_time=%04u-%02u-%02uT%02u:%02u:%02u.%03u memory_budget_supported=%d",(unsigned long long)trial,name,
+            unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),unsigned(t.wMilliseconds),int(budget_supported));
+        if(host_ok)std::printf(" host_available_bytes=%llu host_memory_load_pct=%lu",(unsigned long long)host.ullAvailPhys,(unsigned long)host.dwMemoryLoad);
+        for(uint32_t h=0;h<props.memoryProperties.memoryHeapCount;++h){
+            const auto& heap=props.memoryProperties.memoryHeaps[h];
+            std::printf(" heap%u_local=%d heap%u_size_bytes=%llu",h,int((heap.flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)!=0),h,(unsigned long long)heap.size);
+            if(budget_supported)std::printf(" heap%u_usage_bytes=%llu heap%u_budget_bytes=%llu",h,(unsigned long long)budget.heapUsage[h],h,(unsigned long long)budget.heapBudget[h]);
+        }
+        std::puts("");std::fflush(stdout);
     }
 };
 // One reusable, explicitly non-device-local host readback buffer.
@@ -133,13 +163,16 @@ int wmain(int argc,wchar_t** argv){
             (unsigned long long)n,(unsigned long long)segment,(unsigned long long)count,(unsigned long long)budget);
         std::printf("chunk_mib=%llu queue_depth=%llu staging_budget_mib=%llu\n",(unsigned long long)chunk,(unsigned long long)depth,(unsigned long long)io_budget);
         windows_ingress_context ring;
+        g.phase(0,"before_trials");
         const bytes trials=mode==L"compare"||publication==L"compare"?2*repeats:repeats;
         for(bytes trial=1;trial<=trials;++trial){
             const bool streaming=mode==L"streaming"||(mode==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
             const bool split=publication==L"worker"||(publication==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
             wds_nvme::settings cfg{host_size(depth),host_size(chunk*MiB),host_size(io_budget*MiB),true,streaming,split};
             double poison_ms=0;
+            g.phase(trial,"before_allocation");
             auto initialize=[&](allocation& object,bytes offset,bytes length){
+                g.phase(trial,"before_canary");
                 const auto start=clock_type::now();
                 LARGE_INTEGER zero{};if(!SetFilePointerEx(reference.value,zero,nullptr,FILE_BEGIN))throw std::runtime_error("rewind canary reference");
                 for(bytes at=0;at<length;){
@@ -149,9 +182,12 @@ int wmain(int argc,wchar_t** argv){
                     object.write(offset+at,expected.data(),host_size(k));at+=k;
                 }
                 poison_ms=elapsed(start);
+                g.phase(trial,"before_ingress");
+                poison_ms=elapsed(start); // exclude diagnostic query from adjusted load time
             };
             auto start=clock_type::now();const auto loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
             const auto load_ms=elapsed(start)-poison_ms;const auto stats=pool->stats();
+            g.phase(trial,"after_ingress");
             std::printf("trial=%llu allocation_ms=%.3f ingress_ms=%.3f load_ms=%.3f throughput_gb_s=%.3f unbuffered_bytes=%llu buffered_bytes=%llu requests=%llu copy_ms=%.3f peak_pending=%zu staging_capacity_bytes=%llu reserved_bytes=%llu\n",
                 (unsigned long long)trial,loaded.allocation_ms,loaded.ingress_ms,load_ms,double(n)/loaded.ingress_ms/1e6,
                 (unsigned long long)loaded.unbuffered,(unsigned long long)loaded.buffered,(unsigned long long)loaded.requests,loaded.copy_ms,loaded.peak_pending,
@@ -169,14 +205,19 @@ int wmain(int argc,wchar_t** argv){
             if(!streaming&&loaded.streamed_bytes)throw std::runtime_error("unexpected streaming copy");
             std::fflush(stdout);
             LARGE_INTEGER zero{};if(!SetFilePointerEx(reference.value,zero,nullptr,FILE_BEGIN))throw std::runtime_error("rewind reference");
-            bytes verified=0;std::size_t spans=0;const auto verify_start=clock_type::now();
+            g.phase(trial,"before_verify");
+            bytes verified=0;std::size_t spans=0;double gpu_readback_ms=0,reference_read_ms=0,compare_ms=0;
+            const auto verify_start=clock_type::now();
             f.with_allocation(loaded.location,n,[&](allocation& object,bytes offset,bytes length){
                 object.visit_spans(offset,length,[&](allocation& part,bytes local,bytes len){
                     auto& backing=dynamic_cast<vulkan_allocation&>(backing_allocation(part,local));++spans;
                     for(bytes done=0;done<len;){
-                        auto k=std::min(window,len-done);reader.copy(backing.buffer(),local+done,k);
+                        auto k=std::min(window,len-done);auto stamp=clock_type::now();reader.copy(backing.buffer(),local+done,k);
+                        gpu_readback_ms+=elapsed(stamp);stamp=clock_type::now();
                         DWORD got=0;if(!ReadFile(reference.value,expected.data(),DWORD(k),&got,nullptr)||got!=k)throw std::runtime_error("reference short read");
-                        if(std::memcmp(reader.mapping,expected.data(),host_size(k))){
+                        reference_read_ms+=elapsed(stamp);stamp=clock_type::now();
+                        const int mismatch=std::memcmp(reader.mapping,expected.data(),host_size(k));compare_ms+=elapsed(stamp);
+                        if(mismatch){
                             auto* actual=static_cast<const unsigned char*>(reader.mapping);
                             std::size_t at=0;while(at<k&&actual[at]==expected[at])++at;
                             std::fprintf(stderr,"first_mismatch_offset=%llu\n",(unsigned long long)(verified+at));
@@ -189,6 +230,8 @@ int wmain(int argc,wchar_t** argv){
             if(verified!=n||spans!=count||loaded.unbuffered+loaded.buffered!=n)throw std::runtime_error("incomplete qualification");
             std::printf("trial=%llu verified_bytes=%llu native_spans=%zu verify_ms=%.3f gpu_copy_verified=true\n",
                 (unsigned long long)trial,(unsigned long long)verified,spans,elapsed(verify_start));
+            std::printf("trial=%llu verify_gpu_readback_ms=%.3f verify_reference_read_ms=%.3f verify_compare_ms=%.3f\n",(unsigned long long)trial,gpu_readback_ms,reference_read_ms,compare_ms);
+            g.phase(trial,"after_verify");
             // Retain the empty arena for the next load. No model bytes are
             // considered valid after release. Final trial physically trims.
             if(trial<trials)f.release(loaded.location);
@@ -198,6 +241,7 @@ int wmain(int argc,wchar_t** argv){
                 std::printf("logical_released_bytes=%llu cached_capacity_trimmed_bytes=%llu\n",
                     (unsigned long long)released.logical_released,(unsigned long long)released.cached_capacity_trimmed);
             }
+            g.phase(trial,trial<trials?"after_release_cached":"after_trim");
         }
         ring.trim();
         std::puts("segmented_file_benchmark=passed native_p2p_qualified=false");return 0;
