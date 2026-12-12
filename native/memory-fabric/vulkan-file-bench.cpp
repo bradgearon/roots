@@ -136,7 +136,7 @@ struct readback {
 }
 int wmain(int argc,wchar_t** argv){
     try{
-        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped]");
+        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped|gpu-rolling|gpu-mapped-rolling]");
         const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
         const std::wstring mode=argc>5?argv[5]:L"normal";
         if(mode!=L"normal"&&mode!=L"streaming"&&mode!=L"compare")throw std::invalid_argument("copy mode");
@@ -144,9 +144,10 @@ int wmain(int argc,wchar_t** argv){
         if(!chunk||chunk>64||!depth||depth>32||io_budget<64||io_budget>256||chunk*depth>io_budget)
             throw std::invalid_argument("chunk MiB 1..64, depth 1..32, budget MiB 64..256; chunk*depth must fit budget");
         const std::wstring publication=argc>9?argv[9]:L"inline";
-        if(publication!=L"inline"&&publication!=L"worker"&&publication!=L"compare"&&publication!=L"gpu"&&publication!=L"gpu-mapped")throw std::invalid_argument("publication mode");
-        const bool imported_route=publication==L"gpu";
-        const bool gpu_route=imported_route||publication==L"gpu-mapped";
+        if(publication!=L"inline"&&publication!=L"worker"&&publication!=L"compare"&&publication!=L"gpu"&&publication!=L"gpu-mapped"&&publication!=L"gpu-rolling"&&publication!=L"gpu-mapped-rolling")throw std::invalid_argument("publication mode");
+        const bool rolling=publication==L"gpu-rolling"||publication==L"gpu-mapped-rolling";
+        const bool imported_route=publication==L"gpu"||publication==L"gpu-rolling";
+        const bool gpu_route=imported_route||publication==L"gpu-mapped"||publication==L"gpu-mapped-rolling";
         if(gpu_route&&(mode!=L"normal"||depth<2||depth%2))throw std::invalid_argument("GPU route requires normal mode and even queue depth");
         if(publication==L"compare"&&mode==L"compare")throw std::invalid_argument("compare one variable at a time");
         if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
@@ -175,8 +176,8 @@ int wmain(int argc,wchar_t** argv){
         windows_ingress_context ring;
         std::unique_ptr<vulkan_host_ingress> gpu_ring;
         if(gpu_route){
-            auto start=clock_type::now();gpu_ring=std::make_unique<vulkan_host_ingress>(g.physical,g.device,g.queue,g.family,host_size(chunk*MiB),host_size(depth),io_budget*MiB,imported_route);
-            std::printf("gpu_ring_setup_ms=%.3f imported_bytes=%llu host_committed_bytes=%llu wave_slots=%llu\n",elapsed(start),(unsigned long long)gpu_ring->imported_bytes(),(unsigned long long)gpu_ring->host_committed_bytes(),(unsigned long long)(depth/2));
+            auto start=clock_type::now();gpu_ring=std::make_unique<vulkan_host_ingress>(g.physical,g.device,g.queue,g.family,host_size(chunk*MiB),host_size(depth),io_budget*MiB,imported_route,rolling);
+            std::printf("gpu_ring_setup_ms=%.3f imported_bytes=%llu host_committed_bytes=%llu scheduler=%s io_slot_limit=%llu\n",elapsed(start),(unsigned long long)gpu_ring->imported_bytes(),(unsigned long long)gpu_ring->host_committed_bytes(),rolling?"rolling":"wave",(unsigned long long)(rolling?depth:depth/2));
         }
         g.phase(0,"before_trials");
         const bytes trials=mode==L"compare"||publication==L"compare"?2*repeats:repeats;
@@ -201,8 +202,8 @@ int wmain(int argc,wchar_t** argv){
                 poison_ms=elapsed(start); // exclude diagnostic query from adjusted load time
             };
             auto start=clock_type::now();
-            file_ingress_result loaded{};bytes gpu_bytes=0,gpu_submissions=0;double gpu_submit_ms=0,gpu_wait_ms=0,gpu_reset_ms=0;
-            if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;gpu_reset_ms=r.ring_reset_ms;}
+            file_ingress_result loaded{};bytes gpu_bytes=0,gpu_submissions=0;double gpu_submit_ms=0,gpu_wait_ms=0,gpu_reset_ms=0;std::size_t peak_gpu=0,peak_slots=0;bytes fence_timeouts=0;
+            if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;gpu_reset_ms=r.ring_reset_ms;peak_gpu=r.peak_gpu_pending;peak_slots=r.peak_slots_busy;fence_timeouts=r.fence_timeouts;}
             else loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
             const auto load_ms=elapsed(start)-poison_ms-gpu_reset_ms;const auto stats=pool->stats();
             g.phase(trial,"after_ingress");
@@ -216,9 +217,10 @@ int wmain(int argc,wchar_t** argv){
             std::printf("trial=%llu submit_ms=%.3f wait_ms=%.3f completion_ms=%.3f synchronous_requests=%llu pending_requests=%llu\n",
                 (unsigned long long)trial,loaded.submit_ms,loaded.wait_ms,loaded.completion_ms,(unsigned long long)loaded.synchronous_requests,(unsigned long long)loaded.pending_requests);
             std::printf("trial=%llu publication_mode=%s worker_copies=%llu peak_publishing=%zu publication_wait_ms=%.3f\n",
-                (unsigned long long)trial,gpu_route?(imported_route?"gpu":"gpu-mapped"):split?"worker":"inline",(unsigned long long)loaded.worker_copies,loaded.peak_publishing,loaded.publication_wait_ms);
+                (unsigned long long)trial,gpu_route?(rolling?(imported_route?"gpu-rolling":"gpu-mapped-rolling"):(imported_route?"gpu":"gpu-mapped")):split?"worker":"inline",(unsigned long long)loaded.worker_copies,loaded.peak_publishing,loaded.publication_wait_ms);
             if(gpu_route){
                 std::printf("trial=%llu gpu_copy_bytes=%llu gpu_submissions=%llu gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f ring_reset_ms=%.3f cpu_payload_copy_bytes=0 native_p2p_qualified=false\n",(unsigned long long)trial,(unsigned long long)gpu_bytes,(unsigned long long)gpu_submissions,gpu_submit_ms,gpu_wait_ms,gpu_reset_ms);
+                if(rolling)std::printf("trial=%llu peak_gpu_pending=%zu peak_slots_busy=%zu gpu_fence_timeouts=%llu\n",(unsigned long long)trial,peak_gpu,peak_slots,(unsigned long long)fence_timeouts);
                 if(gpu_bytes!=n||loaded.copy_ms!=0||!gpu_submissions)throw std::runtime_error("GPU path accounting");
             }
             if(split&&!loaded.worker_copies)throw std::runtime_error("publication worker not exercised");

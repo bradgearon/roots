@@ -393,3 +393,21 @@ until full readback passes. It never targets a device-local mapping.
 Both GPU routes reset the RAM ring between qualification trials; reset
 time is reported and excluded from adjusted loading time. Test separately
 rather than automatically substituting one route for the other.
+
+### Rolling GPU publication experiment
+
+Both wave routes passed three full 7,074,929,792-byte transfers on the
+RTX 5080 with zero application payload memcpy. Median GB/s: imported
+4.612, mapped 4.609. Peak 4.672 mapped. Median storage wait about 1368 ms;
+actual I/O depth four despite eight total slots. The rolling variants
+`gpu-rolling` and `gpu-mapped-rolling` retain the same host allocation but
+schedule each slot independently: free -> overlapped read -> GPU command
+and fence -> free. All free slots refill before consuming completions;
+no wave barrier. An individual fence protects reuse. One queue, one
+command buffer/fence per slot; range-specific barriers; no CPU memcpy.
+Mixed GPU/I/O waits use a short (100 us requested) Vulkan wait-any then
+check storage events. Actual wait resolution is implementation-dependent.
+On failure, pending I/O is cancelled/joined and GPU work drained before
+releasing the destination. The rolling path reports peak I/O depth,
+peak GPU pending, combined slot occupancy and fence timeout counts.
+Existing wave and CPU routes remain unchanged for comparison.

@@ -9,6 +9,8 @@
 namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
+    std::size_t peak_gpu_pending=0,peak_slots_busy=0;
+    bytes fence_timeouts=0;
     double gpu_submit_ms=0,gpu_fence_wait_ms=0,ring_reset_ms=0;
     explicit gpu_ingress_result(address a):file_ingress_result{std::move(a)}{}
 };
@@ -24,7 +26,7 @@ class vulkan_host_ingress {
     void* raw_=nullptr;
     unsigned char* host_=nullptr;
     bytes capacity_,imported_=0,committed_=0,buffer_base_=0;
-    bool imported_host_;
+    bool imported_host_,rolling_;
     void* mapped_=nullptr;
     std::size_t chunk_,lanes_;
     wds_nvme::queue reads_;
@@ -35,6 +37,15 @@ class vulkan_host_ingress {
         bool busy=false;
     };
     std::array<wave,2> waves_{};
+    enum class slot_state {free,reading,copying};
+    struct rolling_slot {
+        wave gpu;
+        HANDLE event=nullptr,file=INVALID_HANDLE_VALUE;
+        OVERLAPPED ov{};
+        std::size_t piece_index=0;
+        slot_state state=slot_state::free;
+    };
+    std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
     struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
@@ -45,6 +56,7 @@ class vulkan_host_ingress {
         // No host allocation is released before the last GPU access.
         if(device_&&(waves_[0].busy||waves_[1].busy))(void)vkDeviceWaitIdle(device_);
         for(auto& w:waves_)if(w.fence)vkDestroyFence(device_,w.fence,nullptr);
+        for(auto& s:rolling_slots_){if(s.gpu.fence)vkDestroyFence(device_,s.gpu.fence,nullptr);if(s.event)CloseHandle(s.event);}
         if(pool_)vkDestroyCommandPool(device_,pool_,nullptr);
         if(mapped_)vkUnmapMemory(device_,memory_);
         if(buffer_)vkDestroyBuffer(device_,buffer_,nullptr);
@@ -145,22 +157,136 @@ class vulkan_host_ingress {
         host_=static_cast<unsigned char*>(mapped_)+host_size(buffer_base_);
         committed_=req.size;
     }
+    void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r){
+        const auto depth=lanes_*2;
+        std::size_t next=0,reading=0,copying=0;
+        auto occupancy=[&]{
+            r.peak_pending=std::max(r.peak_pending,reading);
+            r.peak_gpu_pending=std::max(r.peak_gpu_pending,copying);
+            r.peak_slots_busy=std::max(r.peak_slots_busy,reading+copying);
+        };
+        auto submit_copy=[&](std::size_t j){
+            auto& s=rolling_slots_[j];const auto& p=pieces[s.piece_index];
+            const auto t=clock::now();
+            MemoryBarrier();
+            vk_check(vkResetFences(device_,1,&s.gpu.fence));
+            vk_check(vkResetCommandBuffer(s.gpu.cmd,0));
+            VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(s.gpu.cmd,&begin));
+            VkBufferMemoryBarrier barriers[2]{};
+            for(auto& z:barriers){z.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;z.srcQueueFamilyIndex=z.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;}
+            barriers[0].srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;barriers[0].dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            barriers[0].buffer=buffer_;barriers[0].offset=buffer_base_+bytes(j)*chunk_;barriers[0].size=p.length;
+            barriers[1].srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;barriers[1].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            barriers[1].buffer=p.dest;barriers[1].offset=p.dest_offset;barriers[1].size=p.length;
+            vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,2,barriers,0,nullptr);
+            VkBufferCopy region{barriers[0].offset,p.dest_offset,p.length};
+            vkCmdCopyBuffer(s.gpu.cmd,buffer_,p.dest,1,&region);
+            VkBufferMemoryBarrier done{};done.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            done.srcQueueFamilyIndex=done.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;done.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_HOST_READ_BIT;
+            done.buffer=p.dest;done.offset=p.dest_offset;done.size=p.length;
+            vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&done,0,nullptr);
+            vk_check(vkEndCommandBuffer(s.gpu.cmd));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount=1;si.pCommandBuffers=&s.gpu.cmd;
+            vk_check(vkQueueSubmit(queue_,1,&si,s.gpu.fence));
+            s.state=slot_state::copying;++copying;++r.gpu_submissions;
+            r.gpu_submit_ms+=ms(t);occupancy();
+        };
+        auto complete_read=[&](std::size_t j,bool block){
+            auto& s=rolling_slots_[j];const auto& p=pieces[s.piece_index];
+            DWORD got=0;const auto t=clock::now();
+            const BOOL ok=GetOverlappedResult(s.file,&s.ov,&got,block?TRUE:FALSE);
+            const DWORD error=ok?ERROR_SUCCESS:GetLastError();
+            r.completion_ms+=ms(t);
+            if(!ok&&error==ERROR_IO_INCOMPLETE)return false;
+            // This operation has completed (success or failure).
+            s.state=slot_state::free;--reading;
+            if(!ok||got!=p.length)throw std::runtime_error("rolling host read failed: "+std::to_string(ok?ERROR_HANDLE_EOF:error));
+            (p.unbuffered?r.unbuffered:r.buffered)+=got;
+            submit_copy(j);return true;
+        };
+        auto cancel_and_join=[&]() noexcept{
+            for(auto& s:rolling_slots_)if(s.state==slot_state::reading)(void)CancelIoEx(s.file,&s.ov);
+            for(auto& s:rolling_slots_)if(s.state==slot_state::reading){DWORD n=0;(void)GetOverlappedResult(s.file,&s.ov,&n,TRUE);}
+            // Must complete all GPU access before releasing destination or host slots.
+            if(copying)(void)vkDeviceWaitIdle(device_);
+            for(auto& s:rolling_slots_)s.state=slot_state::free;
+        };
+        try{
+            while(next<pieces.size()||reading||copying){
+                bool progress=false;
+                for(std::size_t j=0;j<depth;++j){
+                    auto& s=rolling_slots_[j];
+                    if(s.state==slot_state::copying){
+                        const auto status=vkGetFenceStatus(device_,s.gpu.fence);
+                        if(status==VK_SUCCESS){
+                            r.gpu_bytes+=pieces[s.piece_index].length;
+                            s.state=slot_state::free;--copying;progress=true;
+                        }else if(status!=VK_NOT_READY)vk_check(status);
+                    }
+                }
+                // Refill all free slots before consuming other completions.
+                for(std::size_t j=0;j<depth&&next<pieces.size();++j){
+                    auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
+                    const auto& p=pieces[next];
+                    if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
+                    s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
+                    s.file=p.unbuffered?raw:normal;s.piece_index=next;
+                    const auto t=clock::now();
+                    const BOOL ok=ReadFile(s.file,host_+host_size(bytes(j)*chunk_),DWORD(p.length),nullptr,&s.ov);
+                    const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
+                    if(!ok&&error!=ERROR_IO_PENDING)throw std::runtime_error("rolling ReadFile rejected: "+std::to_string(error));
+                    s.state=slot_state::reading;++reading;++next;++r.requests;progress=true;occupancy();
+                    if(ok){++r.synchronous_requests;complete_read(j,true);}
+                    else ++r.pending_requests;
+                }
+                for(std::size_t j=0;j<depth;++j){
+                    auto& s=rolling_slots_[j];if(s.state!=slot_state::reading)continue;
+                    const DWORD status=WaitForSingleObject(s.event,0);
+                    if(status==WAIT_OBJECT_0){if(complete_read(j,false))progress=true;}
+                    else if(status!=WAIT_TIMEOUT)throw std::runtime_error("rolling read event failed");
+                }
+                if(progress)continue;
+                if(copying){
+                    // Vulkan fences are not Win32 wait handles. Wait briefly
+                    // for ANY GPU slot, then check storage completions again.
+                    // This avoids a 1 ms Win32 polling delay while both run.
+                    std::array<VkFence,wds_nvme::max_depth> fences{};uint32_t count=0;
+                    for(auto& s:rolling_slots_)if(s.state==slot_state::copying)fences[count++]=s.gpu.fence;
+                    const auto t=clock::now();
+                    const auto status=vkWaitForFences(device_,count,fences.data(),VK_FALSE,reading?100000ull:UINT64_MAX);
+                    r.gpu_fence_wait_ms+=ms(t);
+                    if(status==VK_TIMEOUT)++r.fence_timeouts;else vk_check(status);
+                }else if(reading){
+                    std::array<HANDLE,wds_nvme::max_depth> events{};DWORD count=0;
+                    for(auto& s:rolling_slots_)if(s.state==slot_state::reading)events[count++]=s.event;
+                    const auto t=clock::now();const DWORD status=WaitForMultipleObjects(count,events.data(),FALSE,INFINITE);
+                    r.wait_ms+=ms(t);
+                    if(status-WAIT_OBJECT_0>=count)throw std::runtime_error("rolling storage wait failed");
+                }
+            }
+        }catch(...){cancel_and_join();throw;}
+    }
     void initialize(uint32_t family){
         if(imported_host_)initialize_imported();else initialize_mapped();
         VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pi.queueFamilyIndex=family;pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         vk_check(vkCreateCommandPool(device_,&pi,nullptr,&pool_));
-        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=2;
-        VkCommandBuffer cmds[2]{};vk_check(vkAllocateCommandBuffers(device_,&ca,cmds));
-        for(size_t j=0;j<2;++j){
-            waves_[j].cmd=cmds[j];VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-            vk_check(vkCreateFence(device_,&fi,nullptr,&waves_[j].fence));
+        const auto count=rolling_?lanes_*2:2;
+        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=static_cast<uint32_t>(count);
+        std::array<VkCommandBuffer,wds_nvme::max_depth> cmds{};vk_check(vkAllocateCommandBuffers(device_,&ca,cmds.data()));
+        for(size_t j=0;j<count;++j){
+            auto& w=rolling_?rolling_slots_[j].gpu:waves_[j];
+            w.cmd=cmds[j];VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            vk_check(vkCreateFence(device_,&fi,nullptr,&w.fence));
+            if(rolling_){rolling_slots_[j].event=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!rolling_slots_[j].event)throw std::runtime_error("create rolling read event");}
         }
     }
 public:
     // Exclusive synchronized transfer-capable queue. Native caller owns
     // device lifetime, queue ownership and prior GPU access completion.
-    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget,bool import_host=true)
-        :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),chunk_(chunk),lanes_(depth/2){
+    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget,bool import_host=true,bool rolling=false)
+        :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),rolling_(rolling),chunk_(chunk),lanes_(depth/2){
         if(!p||!d||!q||!chunk||chunk>wds_nvme::max_model_request||chunk%65536||
            depth<2||depth>wds_nvme::max_depth||depth%2||budget<64*wds_nvme::MiB||budget>256*wds_nvme::MiB||
            depth>budget/chunk)throw std::invalid_argument("GPU ingress requires even depth 2..32 and aligned bounded chunks");
@@ -217,6 +343,11 @@ public:
                     add(v->buffer(),at+head+mid,count-head-mid,false);
                 });
                 if(file_at!=length)throw std::runtime_error("incomplete GPU ingress spans");
+                if(rolling_){
+                    rolling_read(normal.value,raw.value,pieces,r);
+                    if(r.gpu_bytes!=length||r.unbuffered+r.buffered!=length)throw std::runtime_error("incomplete rolling GPU ingress");
+                    return;
+                }
                 const wds_nvme::settings io{lanes_,chunk_,256*wds_nvme::MiB,false,false,false};
                 for(std::size_t pos=0,batch=0;pos<pieces.size();++batch){
                     const auto half=batch%2;auto& w=waves_[half];
