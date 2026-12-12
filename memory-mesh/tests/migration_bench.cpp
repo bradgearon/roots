@@ -29,6 +29,7 @@ struct gpu {
     VkInstance instance=VK_NULL_HANDLE;
     VkPhysicalDevice physical=VK_NULL_HANDLE;
     VkDevice device=VK_NULL_HANDLE;
+    VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
     ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
     void open(bytes index){
         VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
@@ -43,11 +44,11 @@ struct gpu {
         if(props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)throw std::runtime_error("Select discrete Vulkan GPU");
         uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,nullptr);
         std::vector<VkQueueFamilyProperties> queues(n);vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,queues.data());
-        uint32_t family=UINT32_MAX;for(uint32_t i=0;i<n;++i)if(queues[i].queueCount&&(queues[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
+        family=UINT32_MAX;for(uint32_t i=0;i<n;++i)if(queues[i].queueCount&&(queues[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
         if(family==UINT32_MAX)throw std::runtime_error("No graphics/compute queue");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
-        vk_check(vkCreateDevice(physical,&di,nullptr,&device));
+        vk_check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
         std::cout<<"gpu="<<props.deviceName<<" index="<<index<<"\n";
     }
 };
@@ -77,11 +78,11 @@ int wmain(int argc,wchar_t** argv){
             out.close();if(!out)throw std::runtime_error("fixture close failed");
         }
         policy p;p.arena_mib=size_mib;
-        mesh m(8*MiB);
+        mesh m(use_gpu?64*MiB:8*MiB);
         m.add_device("ram",std::make_shared<ram_provider>(),n);
         m.add_device("file",std::make_shared<mapped_file_provider>(dir,p),n);
 #ifdef ROOTS_MESH_VULKAN
-        if(use_gpu)m.add_device("gpu",std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(g.physical,g.device),256*MiB),n);
+        if(use_gpu){auto rb=std::make_shared<vulkan_readback_context>(g.physical,g.device,g.queue,g.family);m.add_device("gpu",std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(g.physical,g.device,rb),256*MiB),n);}
 #endif
         windows_ingress_context context;
         auto verify=[&](mesh::handle h){
@@ -113,6 +114,6 @@ int wmain(int argc,wchar_t** argv){
         const auto stats=m.metrics();
         std::cout<<"migrations="<<stats.migrations<<" moved_bytes="<<stats.moved<<" ram_allocated="<<m.device_stats("ram").allocated<<" file_allocated="<<m.device_stats("file").allocated;
         if(use_gpu)std::cout<<" gpu_allocated="<<m.device_stats("gpu").allocated;
-        std::cout<<" verification=host_mapped_readback cache_state=uncontrolled\n";
+        std::cout<<" verification=provider_readback cache_state=uncontrolled\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
