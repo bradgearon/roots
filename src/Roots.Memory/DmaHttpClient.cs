@@ -35,10 +35,10 @@ public sealed class DmaHttpClient(HttpClient client,DmaHeap heap)
             throw new ArgumentOutOfRangeException(nameof(chunkBytes));
         var buffers=new List<DmaBuffer>();
         int slotSize=(int)Math.Min(chunkBytes,maxBytes);
+        using var stop=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var staging=ArrayPool<byte>.Shared.Rent(slotSize);
         byte[]? spare=null;
         Task<int>? pending=null;
-        using var stop=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         long total=0;
         try {
             if(pipeline)spare=ArrayPool<byte>.Shared.Rent(slotSize);
@@ -69,7 +69,7 @@ public sealed class DmaHttpClient(HttpClient client,DmaHeap heap)
             cancellationToken.ThrowIfCancellationRequested();
             return new DmaPayload(buffers,total);
         } catch {
-            stop.Cancel();
+            try{stop.Cancel();}catch(AggregateException){}
             // A pending read must finish before its rented array is returned.
             if(pending!=null){try{await pending.ConfigureAwait(false);}catch{}}
             foreach(var b in buffers)b.Dispose();

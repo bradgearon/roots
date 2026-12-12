@@ -19,6 +19,11 @@ jobs:
           dotnet-version: '9.0.x'
       - run: dotnet run --project tests/Roots.MemoryChecks -c Release
       - run: dotnet pack src/Roots.Memory -c Release -o artifacts/nuget
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-memory-managed-${{ matrix.os }}
+          path: artifacts/nuget/*.nupkg
+          if-no-files-found: error
   native-compile:
     runs-on: ubuntu-latest
     steps:
@@ -26,3 +31,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
       - run: cmake -S native/dotnet-memory -B build/dotnet-memory -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build/dotnet-memory
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet pack src/Roots.Memory -c Release -o artifacts/linux-native -p:RootsNativeRid=linux-x64 -p:RootsNativeLibrary="$PWD/build/dotnet-memory/libroots_memory_native.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-memory-linux-native
+          path: artifacts/linux-native/*.nupkg
+          if-no-files-found: error

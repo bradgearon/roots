@@ -90,3 +90,8 @@ Disposal stops new rentals; outstanding owners and native pins retain their
 backing until released. Do not use Memory or Span after its owner is disposed
 or race access with disposal; keep the owner alive while using a native span.
 Use stable DmaBuffer handles for migratable storage instead.
+
+Store copies a complete initialized payload and skips redundant RAM zeroing;
+Allocate and MemoryPool rentals still clear their exposed bytes. CI publishes
+managed-only packages and a Linux native-inclusive package as workflow artifacts.
+The Windows native-inclusive package is built locally with the commands above.

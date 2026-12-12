@@ -135,4 +135,10 @@ Console.WriteLine($"heap allocate+copy+free: {sw.Elapsed.TotalMilliseconds:F2} m
 sw.Restart();
 for(int i=0;i<count;i++){var a=ArrayPool<byte>.Shared.Rent(size);try{payload.AsSpan(0,size).CopyTo(a);}finally{ArrayPool<byte>.Shared.Return(a);}}
 Console.WriteLine($"ArrayPool rent+copy+return (no zeroing): {sw.Elapsed.TotalMilliseconds:F2} ms");
+sw.Restart();
+for(int j=0;j<count;j++){using var b=heap.Store(payload.AsSpan(0,size),false);}
+Console.WriteLine($"heap store+free (full overwrite): {sw.Elapsed.TotalMilliseconds:F2} ms");
+sw.Restart();
+for(int j=0;j<count;j++){var a=ArrayPool<byte>.Shared.Rent(size);try{a.AsSpan(0,size).Clear();payload.AsSpan(0,size).CopyTo(a);}finally{ArrayPool<byte>.Shared.Return(a);}}
+Console.WriteLine($"ArrayPool rent+zero+copy+return: {sw.Elapsed.TotalMilliseconds:F2} ms");
 Console.WriteLine(physical?"Vulkan mapped round-trip passed (not independent GPU readback or NIC DMA)":"RAM and bounded ingress checks passed");

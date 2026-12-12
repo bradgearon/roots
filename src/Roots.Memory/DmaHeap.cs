@@ -107,7 +107,8 @@ public sealed class DmaHeap : IDisposable
     private void Touch(DmaBuffer b) => b.LastUse=++clock;
     private static void Range(DmaBuffer b,int offset,int count)
     { if(offset<0 || offset>b.Length || count>b.Length-offset) throw new ArgumentOutOfRangeException(nameof(offset)); }
-    public DmaBuffer Allocate(int bytes)
+    public DmaBuffer Allocate(int bytes) => AllocateCore(bytes,true);
+    private DmaBuffer AllocateCore(int bytes,bool clear)
     {
         if(bytes<=0) throw new ArgumentOutOfRangeException(nameof(bytes));
         lock(gate) {
@@ -124,7 +125,7 @@ public sealed class DmaHeap : IDisposable
             if(bytes>options.RamBudget-ramBytes) throw new OutOfMemoryException("RAM heap budget exceeded");
             RamBlock ram;
             while(true){
-                try{ram=arena.Rent(bytes);break;}
+                try{ram=arena.Rent(bytes,clear);break;}
                 catch(OutOfMemoryException) when(options.SpillOnRamPressure&&gpu!=null){
                     bool moved=false;
                     foreach(var old in objects.Where(x=>x.Ram!=null&&!x.CpuLeased).OrderBy(x=>x.LastUse).ToArray()){
@@ -151,7 +152,7 @@ public sealed class DmaHeap : IDisposable
                     objects.Add(b);gpuBytes+=bytes.Length;Touch(b);return b;
                 } catch {gpu.Free(id);throw;}
             }
-            var ramBuffer=Allocate(bytes.Length);
+            var ramBuffer=AllocateCore(bytes.Length,false);
             try {Write(ramBuffer,0,bytes);return ramBuffer;}
             catch {Release(ramBuffer);throw;}
         }
