@@ -9,7 +9,15 @@
 #include "async-fabric.h"
 #include "../windows-nvme-bar/wds-overlapped-read.h"
 namespace roots::memory {
-struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;double allocation_ms=0,ingress_ms=0;bytes staging_capacity=0;std::size_t peak_pending=0;};
+struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;double allocation_ms=0,ingress_ms=0;bytes staging_capacity=0;std::size_t peak_pending=0;bytes streamed_bytes=0,staging_allocations=0,retained_staging_bytes=0;double submit_ms=0,wait_ms=0,completion_ms=0;bytes synchronous_requests=0,pending_requests=0;std::size_t peak_publishing=0;bytes worker_copies=0;double publication_wait_ms=0;};
+// One explicitly owned ring, reused across imports.
+class windows_ingress_context {
+public:
+    std::mutex mutex;
+    wds_nvme::queue queue;
+    void trim(){std::lock_guard<std::mutex> lock(mutex);queue.trim_staging();}
+};
+using ingress_initializer=std::function<void(allocation&,bytes,bytes)>;
 namespace file_detail {
 struct handle{HANDLE value=INVALID_HANDLE_VALUE;~handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};
 }
@@ -17,7 +25,8 @@ struct handle{HANDLE value=INVALID_HANDLE_VALUE;~handle(){if(value!=INVALID_HAND
 // Open once, reopen same file for unbuffered operations. A separate
 // buffered tail never spills beyond the object. No direct ReadFile into VRAM.
 inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,const std::filesystem::path& path,
-    wds_nvme::settings cfg={4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false}) {
+    wds_nvme::settings cfg={4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false},
+    windows_ingress_context* context=nullptr,const ingress_initializer& initialize={}) {
     if(!std::filesystem::is_regular_file(path))throw std::invalid_argument("not a regular file");
     file_detail::handle normal;
     normal.value=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
@@ -36,11 +45,16 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
         if(!sector||sector>16*wds_nvme::MiB||(sector&(sector-1)))sector=0;
     }
     cfg.stage_to_destination=true;
+    windows_ingress_context temporary;
+    auto& state=context?*context:temporary;
+    std::lock_guard<std::mutex> ring_lock(state.mutex);
+    const auto ring_before=state.queue.staging_allocations();
     const auto allocation_start=std::chrono::steady_clock::now();
     auto a=f.allocate(hw,n);file_ingress_result result{a};
     result.allocation_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-allocation_start).count();
-    const auto ingress_start=std::chrono::steady_clock::now();
     try {
+        if(initialize)f.with_allocation(a,n,initialize);
+        const auto ingress_start=std::chrono::steady_clock::now();
         f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
             // A logical object can span many independently mapped allocations.
             // Collect the spans before issuing any I/O and keep the fabric
@@ -63,14 +77,18 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
                 at+=count;
             });
             if(at!=length)throw std::runtime_error("incomplete mapped spans");
-            wds_nvme::queue q;wds_nvme::stats st{};
+            auto& q=state.queue;wds_nvme::stats st{};
             auto run=[&](HANDLE file,const std::vector<wds_nvme::range>& ranges,std::size_t align,bytes& completed,bool fallback){
                 for(std::size_t i=0;i<ranges.size();){
                     const auto count=std::min(wds_nvme::max_stream_ranges,ranges.size()-i);
                     const bool ok=q.run_many(file,ranges.data()+i,count,align,cfg,st);
-                    auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;
+                    auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;result.streamed_bytes+=st.streamed_bytes;
                         result.staging_capacity=std::max<bytes>(result.staging_capacity,st.staging_capacity);
-                        result.peak_pending=std::max(result.peak_pending,st.peak_pending);};
+                        result.peak_pending=std::max(result.peak_pending,st.peak_pending);
+                        result.submit_ms+=st.submit_ms;result.wait_ms+=st.wait_ms;result.completion_ms+=st.completion_ms;
+                        result.synchronous_requests+=st.synchronous_requests;result.pending_requests+=st.pending_requests;
+                        result.peak_publishing=std::max(result.peak_publishing,st.peak_publishing);result.worker_copies+=st.worker_copies;
+                        result.publication_wait_ms+=st.publication_wait_ms;};
                     account();
                     if(ok)completed+=st.completed;
                     else if(fallback){
@@ -87,11 +105,14 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
             run(normal.value,buffered_ranges,1,result.buffered,false);
             if(result.unbuffered+result.buffered!=length)throw std::runtime_error("incomplete file ingress");
         });
+        result.ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-ingress_start).count();
     }catch(...){f.release(a);throw;}
-    result.ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-ingress_start).count();
+    result.staging_allocations=state.queue.staging_allocations()-ring_before;
+    result.retained_staging_bytes=state.queue.retained_staging_bytes();
     return result;
 }
-inline auto prefetch_windows(async_fabric& f,std::string hw,std::filesystem::path path,wds_nvme::settings cfg={4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false}) {
-    return f.submit([hw=std::move(hw),path=std::move(path),cfg](fabric& core){return load_windows_file(core,hw,path,cfg);});
+inline auto prefetch_windows(async_fabric& f,std::string hw,std::filesystem::path path,wds_nvme::settings cfg={4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false},
+    std::shared_ptr<windows_ingress_context> context={}) {
+    return f.submit([hw=std::move(hw),path=std::move(path),cfg,context=std::move(context)](fabric& core){return load_windows_file(core,hw,path,cfg,context.get());});
 }
 }

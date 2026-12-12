@@ -5,7 +5,7 @@
 namespace roots::memory::rpc {
 using packet=std::vector<unsigned char>;
 constexpr bytes max_chunk=1024*1024;
-constexpr std::size_t request_size=32,response_size=16;
+constexpr std::size_t request_size=32,response_size=16,max_window=16;
 enum class op:unsigned char {describe=1,read=2,close=3};
 enum class status:unsigned char {ok=0,invalid=1,denied=2,unavailable=3};
 inline void put64(packet& p,std::size_t at,bytes v){for(unsigned i=0;i<8;++i)p.at(at+i)=static_cast<unsigned char>(v>>(i*8));}
@@ -79,6 +79,31 @@ inline address pull(fabric& local,const std::string& hw,bytes lease,const exchan
             local.upload(fabric::offset(a,at),p.data()+response_size,host_size(k));at+=k;
         }
         if(checked_response(send(request(op::close,lease)),0)!=0)throw std::runtime_error("RPC close");
+    }catch(...){local.release(a);throw;}
+    return a;
+}
+ // Ordered window transport: send up to 16 requests before collecting
+ // replies in exactly the same order. A failed exchange abandons the
+ // session. The callback enforces transport byte caps and deadlines.
+using window_exchange=std::function<std::vector<packet>(const std::vector<packet>&)>;
+inline address pull_windowed(fabric& local,const std::string& hw,bytes lease,
+        const window_exchange& send,bytes max_object,bytes chunk=max_chunk,std::size_t width=8){
+    if(!chunk||chunk>max_chunk||!max_object||!width||width>max_window)throw std::invalid_argument("RPC window limit");
+    auto single=[&](packet p){auto r=send({std::move(p)});if(r.size()!=1)throw std::runtime_error("RPC reply count");return std::move(r.front());};
+    const auto n=checked_response(single(request(op::describe,lease)),0);
+    if(!n||n>max_object)throw std::length_error("RPC object too large");
+    auto a=local.allocate(hw,n);
+    try{
+        for(bytes at=0;at<n;){
+            std::vector<packet> requests;std::vector<bytes> sizes;
+            bytes next=at;
+            while(requests.size()<width&&next<n){auto k=std::min(chunk,n-next);requests.push_back(request(op::read,lease,next,k));sizes.push_back(k);next+=k;}
+            auto replies=send(requests);
+            if(replies.size()!=requests.size())throw std::runtime_error("RPC window reply count");
+            for(std::size_t i=0;i<replies.size();++i)if(checked_response(replies[i],sizes[i])!=sizes[i])throw std::runtime_error("RPC window length");
+            for(std::size_t i=0;i<replies.size();++i){local.upload(fabric::offset(a,at),replies[i].data()+response_size,host_size(sizes[i]));at+=sizes[i];}
+        }
+        if(checked_response(single(request(op::close,lease)),0)!=0)throw std::runtime_error("RPC close");
     }catch(...){local.release(a);throw;}
     return a;
 }

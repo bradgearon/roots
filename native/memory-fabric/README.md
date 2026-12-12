@@ -253,6 +253,209 @@ No kernel driver, privileged memory access, GPU eviction or DMA registration.
 NVML correlation, Vulkan UUID crosswalk and deduplicated allocation inventory
 are future extensions. CLI tests validate parsing without requiring a GPU.
 
+### Reusable staging and streaming copy experiment
+
+An optional windows_ingress_context owns a reusable bounded RAM staging
+ring and event slots, serializing imports using that ring. Supply a shared
+context for async jobs; trim releases retained RAM between loads when
+required. Normal copies remain the default. The existing x64 streaming
+store implementation is now selectable in the full-file benchmark:
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 3 compare
+
+Compare runs alternate normal/streaming in ABBA order, with exact byte
+verification on every trial. Before each load a qualification-only hook
+writes the bitwise inverse of the reference file to the destination, so
+old data cannot conceal an incomplete reload. Poison time is excluded
+from ingress and adjusted load time; reference reads affect OS cache
+state. All modes share the same retained RAM ring. Report streamed bytes,
+new staging allocations, retained staging allocation size (including
+alignment slack), and copy time. These changes do not enable direct DMA.
+
+### GPU-native copies and ordered RPC windows
+
+vulkan-copy.h provides a reusable command pool/fence context and explicit
+copy(fabric, source, destination, byte_count), using vkCmdCopyBuffer across
+segmented/arena-backed buffers on the same VkDevice. Caller must supply
+an exclusively synchronized transfer-capable queue and establish prior
+GPU completion and queue ownership. Unsupported, unaligned or overlapping
+ranges return false before submission; callers can then use fabric.transfer
+for its bounded staged memmove semantics. No cross-GPU copy is implied.
+
+rpc::pull_windowed accepts a bounded ordered window exchange callback
+(default 8, maximum 16 one-MiB replies), checks every reply before upload,
+and rolls back incomplete allocations. DesktopMemoryRpcChannel now has a
+matching concurrent writer/reader adapter for dedicated negotiated private
+sessions; server serves frames in order. It is not yet wired to a live Axon
+route or native host bridge. No network speed measured by loopback tests.
+
+### Predictive residency
+
+residency.h wraps an owning async_fabric with a bounded versioned-file
+catalog and logical resident byte budget. Demand callbacks use a resident
+object within the worker, and demand eviction chooses speculative objects
+first then LRU. Explicit prefetch and prefetch_predicted jobs never evict
+previously demanded objects. A bounded 16-target transition counter per
+catalog entry learns the next demanded object; require at least two
+observations and a strict majority before predicting. This is an advisory
+predictor with explicit queued prefetch calls, not an automatic engine
+integration or a priority scheduler. Callers must provide immutable/versioned
+file keys and finish all native work within each callback. Optional loader
+callback can select Windows ingress with a shared staging context. Logical
+budget does not guarantee physical driver budget or arena availability.
+No exported raw handles or remote grants are managed by this cache.
+
+### Queue tuning after the RTX 5080 6.105 GB/s result
+
+Six 7,074,929,792-byte imports passed independent GPU verification with
+inverse-source canaries. Median normal 6.067 GB/s, streaming 6.091 GB/s;
+median copy time 565.621 versus 587.230 ms. Normal remains default.
+Only the first trial allocated RAM staging; all later trials reused it.
+The difference is too small to establish a streaming-store advantage.
+
+Optional trailing benchmark arguments set chunk MiB, queue depth and
+staging budget MiB (defaults 64,4,256). Compare 8/32,16/16,32/8,64/4
+at the same budget. The benchmark now reports caller time spent inside
+ReadFile submission, waiting for events, and retrieving completion,
+plus synchronous and pending request counts. These are CPU-thread wall
+clock durations, not hardware busy counters; I/O may overlap copy time.
+All modes retain the staged path and full GPU verification.
+
+### Experimental split CPU publication
+
+Queue sweep on RTX 5080: all 12 trials verified. Median GB/s at
+8/32,16/16,32/8,64/4 were 5.464,5.819,5.941,5.431. The 64/4 fast run
+had 570 ms copy and 445 ms wait, versus 1118–1170 ms copy and 11–14 ms
+wait in slow runs. Readback and canary durations also varied; the cause
+is not established. Keep existing defaults.
+
+The optional final argument publication=inline|worker|compare enables
+one separate publication thread. IO slots remain bounded by the same
+budget and cannot be reused until their copy is fenced and acknowledged.
+Failed reads cancel and join pending IO and join the publisher before
+returning. Worker startup is included in ingress time; no extra staging
+ring or physical DMA. Copy time now overlaps submission/wait and is not
+additive in worker mode. publication_wait_ms is the subset of waits that
+returned on the publication event, not exclusively time waiting for CPU.
+Normal inline remains default. Compare only one variable at a time.
+
+### Phase correlation and memory pressure
+
+The split worker verified all 12 full-file runs on the RTX 5080 (best
+6.178 GB/s, 32 MiB/QD8). Inline/worker median GB/s: 6.003/5.988 at
+32/8; 5.414/6.025 at 64/4, with substantial system-state variability.
+One-second NVIDIA samples showed P0, Gen5 x16 and constant 15001 MHz
+memory clock, but framebuffer usage changed by about 3 GiB. The log did
+not identify exact benchmark phases, so residency eviction is not proven.
+
+The benchmark now reports local timestamps and the process ID, optional
+VK_EXT_memory_budget per-heap budget/estimated usage, and Windows
+available physical RAM at allocation, canary, ingress, verification and
+release boundaries. Verification also separates GPU copy/fence/readback,
+reference-file reads and CPU comparison. These estimates do not establish
+physical placement; use WDDM VidMm ETW traces if precise residency is
+needed. Phase queries are outside timed ingress and verification.
+
+### Experimental imported host RAM ingress (GPU publication)
+
+The opt-in final argument `gpu` activates vulkan-host-ingress.h. It requires
+VK_EXT_external_memory_host, importable transfer-source buffers and a
+coherent host-visible non-device-local memory type compatible with the
+actual ordinary VirtualAlloc pointer. It does not pass a Vulkan VRAM
+mapping to ReadFile. The imported RAM stays live until the VkDeviceMemory
+is freed. Import failures and read failures are explicit; no CPU fallback.
+
+Two alternating waves divide the same bounded host payload ring in half.
+At QD8/32 MiB this gives four 32 MiB I/O slots per wave. ReadFile completes
+into one half while the GPU can execute vkCmdCopyBuffer from the other.
+Each wave's fence must complete before its slots are overwritten.
+No CPU payload memcpy in this ingress route; CPU still submits I/O and
+GPU commands. The original pointer needs platform coherence and
+synchronization; x64 Windows I/O completion and a host barrier are used.
+Full GPU readback is required before calling the experiment successful.
+No physical peer DMA or copy-engine selection guarantee.
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 3 normal 32 8 256 gpu
+
+Run the normal inline baseline separately. The GPU route keeps one imported
+ring across repeats; setup time is reported outside ingress timing. Actual
+committed RAM includes alignment slack. CPU copy time is zero by route
+design, not a measurement of kernel or driver internal copying. GPU fence
+wait and submit times are host wall times, not GPU execution timestamps.
+The experiment still uses the inverse-source destination canary and full
+independent readback. It is not enabled by default or wired into llama.cpp.
+
+An explicit alternative `gpu-mapped` uses Vulkan-owned, coherent,
+non-device-local host-visible system memory, with an aligned offset inside
+the mapped buffer. It requires no host import extension. The original
+Windows I/O manager still needs to accept the pointer; no claim of support
+until full readback passes. It never targets a device-local mapping.
+Both GPU routes reset the RAM ring between qualification trials; reset
+time is reported and excluded from adjusted loading time. Test separately
+rather than automatically substituting one route for the other.
+
+### Rolling GPU publication experiment
+
+Both wave routes passed three full 7,074,929,792-byte transfers on the
+RTX 5080 with zero application payload memcpy. Median GB/s: imported
+4.612, mapped 4.609. Peak 4.672 mapped. Median storage wait about 1368 ms;
+actual I/O depth four despite eight total slots. The rolling variants
+`gpu-rolling` and `gpu-mapped-rolling` retain the same host allocation but
+schedule each slot independently: free -> overlapped read -> GPU command
+and fence -> free. All free slots refill before consuming completions;
+no wave barrier. An individual fence protects reuse. One queue, one
+command buffer/fence per slot; range-specific barriers; no CPU memcpy.
+Mixed GPU/I/O waits use a short (100 us requested) Vulkan wait-any then
+check storage events. Actual wait resolution is implementation-dependent.
+On failure, pending I/O is cancelled/joined and GPU work drained before
+releasing the destination. The rolling path reports peak I/O depth,
+peak GPU pending, combined slot occupancy and fence timeout counts.
+Existing wave and CPU routes remain unchanged for comparison.
+
+All benchmark routes also report process user/kernel CPU milliseconds sampled
+from immediately after the canary/phase query to completion of ingress.
+This includes worker threads and process-attributed driver calls, excludes
+verification, and does not measure system-wide driver or interrupt CPU time.
+Windows process accounting granularity limits short-run precision.
+
+### Isolated rolling pipeline diagnostics
+
+Hardware results: all 15 rolling loads verified (106,123,946,880 bytes).
+Mapped median GB/s 4.579/4.663/4.722/4.825 at 8/16/32/64 MiB,
+imported 4.727 at 32 MiB. Best 4.827; mapped 64 MiB median process CPU
+78.125 ms. Mixed GPU/I/O fence waits are host waiting, not execution time.
+
+Optional trailing arguments: `diagnose graphics` or `diagnose transfer`.
+These require a rolling GPU route. Diagnostics use the same ring and
+request plan to measure storage-only (no GPU submissions) and GPU-only
+(synthetic repeated RAM contents, no file reads) before the real load.
+Both components are byte-count diagnostics, NOT independently verified
+payload tests; their durations are excluded from the actual ingress and
+adjusted load metrics. They can warm the system, so compare equivalent
+runs. The ring and destination canary are initialized after these tests,
+and the real model is still independently GPU verified. A transfer-only
+queue, if requested and present, is used for all benchmark GPU operations
+including readback; no queue ownership crossing and no guarantee of a
+particular physical DMA engine. Default graphics/compute queue unchanged.
+
+### Transfer-only queue hardware qualification
+
+RTX 5080, 7,074,929,792-byte file, 64 MiB requests, four rolling slots,
+256 MiB staging: six combined runs passed full independent GPU readback.
+Graphics versus transfer-only queue median GB/s: storage 6.058/6.135;
+GPU-only 9.743/26.433; combined 4.781/6.056. Transfer-only peak combined
+6.097 GB/s, GPU-only peak 26.742 GB/s (synthetic, byte-count-only
+microbenchmark). Median process CPU 140.625/93.750 ms and GPU readback
+854.040/297.250 ms. Runs were sequential, not randomized.
+
+Standalone rolling GPU benchmark now defaults to auto queue selection:
+prefer a transfer-only family, else graphics/compute. Explicit graphics
+or transfer remains available; explicit transfer fails if unavailable.
+The general-purpose selection helper is vulkan-transfer-queue.h, with a
+hardware-independent selection contract test. CPU and wave defaults are
+unchanged. No change to engine device creation, cross-family ownership,
+or production routing. The rolling provider remains caller-synchronized.
+
 
 ### Inspector v2: correlated telemetry
 
