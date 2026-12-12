@@ -411,3 +411,9 @@ On failure, pending I/O is cancelled/joined and GPU work drained before
 releasing the destination. The rolling path reports peak I/O depth,
 peak GPU pending, combined slot occupancy and fence timeout counts.
 Existing wave and CPU routes remain unchanged for comparison.
+
+All benchmark routes also report process user/kernel CPU milliseconds sampled
+from immediately after the canary/phase query to completion of ingress.
+This includes worker threads and process-attributed driver calls, excludes
+verification, and does not measure system-wide driver or interrupt CPU time.
+Windows process accounting granularity limits short-run precision.

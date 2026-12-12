@@ -14,6 +14,13 @@ namespace {
 constexpr bytes MiB=1024ull*1024, GiB=1024*MiB, window=16*MiB;
 using clock_type=std::chrono::steady_clock;
 double elapsed(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
+struct cpu_sample {bool valid=false;uint64_t kernel=0,user=0;};
+cpu_sample sample_cpu(){
+    FILETIME created{},exited{},kernel{},user{};
+    if(!GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user))return {};
+    auto ticks=[](FILETIME t){return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+    return {true,ticks(kernel),ticks(user)};
+}
 bytes number(const wchar_t* s){
     bytes n=0;if(!*s)throw std::invalid_argument("empty argument");
     for(;*s;++s){if(*s<L'0'||*s>L'9'||n>(UINT64_MAX-bytes(*s-L'0'))/10)throw std::invalid_argument("invalid integer");n=n*10+bytes(*s-L'0');}
@@ -185,7 +192,7 @@ int wmain(int argc,wchar_t** argv){
             const bool streaming=mode==L"streaming"||(mode==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
             const bool split=publication==L"worker"||(publication==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
             wds_nvme::settings cfg{host_size(depth),host_size(chunk*MiB),host_size(io_budget*MiB),true,streaming,split};
-            double poison_ms=0;
+            double poison_ms=0;cpu_sample cpu_start{};
             g.phase(trial,"before_allocation");
             auto initialize=[&](allocation& object,bytes offset,bytes length){
                 g.phase(trial,"before_canary");
@@ -200,11 +207,13 @@ int wmain(int argc,wchar_t** argv){
                 poison_ms=elapsed(start);
                 g.phase(trial,"before_ingress");
                 poison_ms=elapsed(start); // exclude diagnostic query from adjusted load time
+                cpu_start=sample_cpu();
             };
             auto start=clock_type::now();
             file_ingress_result loaded{};bytes gpu_bytes=0,gpu_submissions=0;double gpu_submit_ms=0,gpu_wait_ms=0,gpu_reset_ms=0;std::size_t peak_gpu=0,peak_slots=0;bytes fence_timeouts=0;
             if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;gpu_reset_ms=r.ring_reset_ms;peak_gpu=r.peak_gpu_pending;peak_slots=r.peak_slots_busy;fence_timeouts=r.fence_timeouts;}
             else loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
+            const auto cpu_end=sample_cpu();
             const auto load_ms=elapsed(start)-poison_ms-gpu_reset_ms;const auto stats=pool->stats();
             g.phase(trial,"after_ingress");
             std::printf("trial=%llu allocation_ms=%.3f ingress_ms=%.3f load_ms=%.3f throughput_gb_s=%.3f unbuffered_bytes=%llu buffered_bytes=%llu requests=%llu copy_ms=%.3f peak_pending=%zu staging_capacity_bytes=%llu reserved_bytes=%llu\n",
@@ -222,6 +231,10 @@ int wmain(int argc,wchar_t** argv){
                 std::printf("trial=%llu gpu_copy_bytes=%llu gpu_submissions=%llu gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f ring_reset_ms=%.3f cpu_payload_copy_bytes=0 native_p2p_qualified=false\n",(unsigned long long)trial,(unsigned long long)gpu_bytes,(unsigned long long)gpu_submissions,gpu_submit_ms,gpu_wait_ms,gpu_reset_ms);
                 if(rolling)std::printf("trial=%llu peak_gpu_pending=%zu peak_slots_busy=%zu gpu_fence_timeouts=%llu\n",(unsigned long long)trial,peak_gpu,peak_slots,(unsigned long long)fence_timeouts);
                 if(gpu_bytes!=n||loaded.copy_ms!=0||!gpu_submissions)throw std::runtime_error("GPU path accounting");
+            }
+            if(cpu_start.valid&&cpu_end.valid&&cpu_end.kernel>=cpu_start.kernel&&cpu_end.user>=cpu_start.user){
+                const double kernel_ms=double(cpu_end.kernel-cpu_start.kernel)/10000.0,user_ms=double(cpu_end.user-cpu_start.user)/10000.0;
+                std::printf("trial=%llu ingress_process_cpu_ms=%.3f ingress_process_kernel_ms=%.3f ingress_process_user_ms=%.3f\n",(unsigned long long)trial,kernel_ms+user_ms,kernel_ms,user_ms);
             }
             if(split&&!loaded.worker_copies)throw std::runtime_error("publication worker not exercised");
             if(!split&&loaded.worker_copies)throw std::runtime_error("unexpected publication worker");
