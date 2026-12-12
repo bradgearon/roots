@@ -213,3 +213,22 @@ is uncontrolled. No true peer DMA, no model inference, and no claim that
 logical allocation size equals physical residency. Only a complete GPU
 verification qualifies a measured run. This is deliberately not a CTest
 or CI workload because it needs a real source file and free VRAM.
+
+### Reusable staging and streaming copy experiment
+
+An optional windows_ingress_context owns a reusable bounded RAM staging
+ring and event slots, serializing imports using that ring. Supply a shared
+context for async jobs; trim releases retained RAM between loads when
+required. Normal copies remain the default. The existing x64 streaming
+store implementation is now selectable in the full-file benchmark:
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 3 compare
+
+Compare runs alternate normal/streaming in ABBA order, with exact byte
+verification on every trial. Before each load a qualification-only hook
+writes the bitwise inverse of the reference file to the destination, so
+old data cannot conceal an incomplete reload. Poison time is excluded
+from ingress and adjusted load time; reference reads affect OS cache
+state. All modes share the same retained RAM ring. Report streamed bytes,
+new staging allocations, retained staging allocation size (including
+alignment slack), and copy time. These changes do not enable direct DMA.

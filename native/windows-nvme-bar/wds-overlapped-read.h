@@ -157,6 +157,7 @@ class queue {
     std::array<slot,max_depth> slots{};
     void * scratch=nullptr;
     size_t scratch_size=0;
+    uint64_t scratch_allocations_=0;
     // Use normal pageable system RAM (the Windows I/O manager pins pages
     // for each unbuffered request). Do not pass a VkDeviceMemory mapping
     // to ReadFile: successful completion did not guarantee its contents.
@@ -167,6 +168,7 @@ class queue {
             if (scratch) VirtualFree(scratch,0,MEM_RELEASE);
             scratch=VirtualAlloc(nullptr,required,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
             scratch_size=scratch?required:0;
+            if(scratch)++scratch_allocations_;
         }
         if (!scratch) return nullptr;
         const auto addr=reinterpret_cast<uintptr_t>(scratch);
@@ -184,6 +186,10 @@ class queue {
     }
 public:
     queue()=default;
+    uint64_t staging_allocations() const noexcept{return scratch_allocations_;}
+    size_t retained_staging_bytes() const noexcept{return scratch_size;}
+    // Only valid between completed runs, when the caller owns the queue.
+    void trim_staging() noexcept {if(scratch)VirtualFree(scratch,0,MEM_RELEASE);scratch=nullptr;scratch_size=0;}
     queue(const queue &)=delete;
     queue & operator=(const queue &)=delete;
     ~queue() {
