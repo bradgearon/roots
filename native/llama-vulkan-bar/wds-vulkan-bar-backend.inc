@@ -95,6 +95,26 @@ static ggml_backend_buffer_t wds_vk_gpu_allocate(ggml_backend_buffer_type_t buft
 // 0 = unsupported before transfer; 1 = complete and visible to compute;
 // -1 = fatal, never allow inference or a partial fallback after submission.
 // Exclusive standalone model loading only (no live inference on this device).
+// The logical device owns at most one cached ring. No strong reference
+// back to vk_device_struct: the queue handle has a weak device reference.
+// Reset before the device destroys its queue handles or VkDevice.
+struct wds_vk_ingress_cache {
+    size_t chunk,depth,budget;
+    std::unique_ptr<roots::memory::vulkan_host_ingress> ring;
+};
+static int wds_vk_gpu_cache_trim(ggml_backend_dev_t device) {
+    if(!device)return 0;
+    auto* ctx=static_cast<ggml_backend_vk_device_context*>(device->context);
+    if(!ctx)return 0;
+    try{
+        auto dev=ggml_vk_get_device(ctx->device);
+        std::lock_guard<std::recursive_mutex> lock(dev->mutex);
+        if(!dev->wds_gpu_ingress_cache)return 0;
+        dev->wds_gpu_ingress_cache.reset();
+        std::fprintf(stderr,"WDS Vulkan GPU ingress cache: trimmed=1\n");std::fflush(stderr);
+        return 1;
+    }catch(...){return -1;}
+}
 static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
     using namespace roots::memory;
@@ -130,17 +150,31 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
     }catch(...){return 0;}
     std::lock_guard<std::recursive_mutex> lock(dev->mutex);
     auto& transfer=*dev->transfer_queue;auto& compute=*dev->compute_queue;
-    auto submit=[&](VkCommandBuffer cmd,VkFence fence){
+    auto submit=[handle=transfer.handle](VkCommandBuffer cmd,VkFence fence){
         vk::CommandBuffer command(cmd);vk::SubmitInfo info{};
         info.commandBufferCount=1;info.pCommandBuffers=&command;
-        transfer.handle->submit(info,vk::Fence(fence));
+        handle->submit(info,vk::Fence(fence));
     };
     const auto setup_start=std::chrono::steady_clock::now();
-    std::unique_ptr<vulkan_host_ingress> ingress;
+    const char* cache_env=std::getenv("WDS_NVME_GPU_PUBLICATION_CACHE");
+    const bool cache_enabled=cache_env&&std::strcmp(cache_env,"1")==0;
+    bool cache_hit=false;
+    std::shared_ptr<wds_vk_ingress_cache> context;
     try{
-        ingress=std::make_unique<vulkan_host_ingress>(static_cast<VkPhysicalDevice>(dev->physical_device),
-            static_cast<VkDevice>(dev->device),static_cast<VkQueue>(transfer.handle->queue),
-            transfer.queue_family_index,chunk,depth,budget,false,true,submit);
+        if(!cache_enabled)dev->wds_gpu_ingress_cache.reset();
+        if(cache_enabled&&dev->wds_gpu_ingress_cache){
+            context=std::static_pointer_cast<wds_vk_ingress_cache>(dev->wds_gpu_ingress_cache);
+            if(context->chunk==chunk&&context->depth==depth&&context->budget==budget)cache_hit=true;
+            else{context.reset();dev->wds_gpu_ingress_cache.reset();}
+        }
+        if(!context){
+            context=std::make_shared<wds_vk_ingress_cache>();
+            context->chunk=chunk;context->depth=depth;context->budget=budget;
+            context->ring=std::make_unique<vulkan_host_ingress>(static_cast<VkPhysicalDevice>(dev->physical_device),
+                static_cast<VkDevice>(dev->device),static_cast<VkQueue>(transfer.handle->queue),
+                transfer.queue_family_index,chunk,depth,budget,false,true,submit);
+            if(cache_enabled)dev->wds_gpu_ingress_cache=context;
+        }
     }catch(const std::exception& e){
         std::fprintf(stderr,"WDS Vulkan GPU ingress unsupported: %s\n",e.what());return 0;
     }catch(...){return 0;}
@@ -153,7 +187,7 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
     try{
         const auto start=std::chrono::steady_clock::now();
         const double setup_ms=std::chrono::duration<double,std::milli>(start-setup_start).count();
-        auto result=ingress->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        auto result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
         // All source slot fences have completed. Signal on the transfer
         // queue, acquire visibility on compute, wait before publishing.
         // Concurrent sharing handles ownership; this semaphore handles
@@ -174,19 +208,20 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
         const auto families=dev->physical_device.getQueueFamilyProperties();
         const auto family=transfer.queue_family_index;
         const auto flags=family<families.size()?static_cast<VkQueueFlags>(families[family].queueFlags):0;
-        std::fprintf(stderr,"WDS Vulkan GPU ingress detail: transfer_family=%u compute_family=%u queue_flags=0x%x dedicated_transfer=%d setup_ms=%.3f rolling_ms=%.3f handoff_ms=%.3f storage_submit_ms=%.3f storage_wait_ms=%.3f gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f peak_io_bytes=%zu peak_gpu_pending=%zu peak_slots_busy=%zu fence_timeouts=%llu\n",
-            family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),setup_ms,result.ingress_ms,
+        std::fprintf(stderr,"WDS Vulkan GPU ingress detail: transfer_family=%u compute_family=%u queue_flags=0x%x dedicated_transfer=%d cache_enabled=%d cache_hit=%d setup_ms=%.3f rolling_ms=%.3f handoff_ms=%.3f storage_submit_ms=%.3f storage_wait_ms=%.3f gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f peak_io_bytes=%zu peak_gpu_pending=%zu peak_slots_busy=%zu fence_timeouts=%llu\n",
+            family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),int(cache_enabled),int(cache_hit),setup_ms,result.ingress_ms,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-handoff_start).count(),result.submit_ms,result.wait_ms,result.gpu_submit_ms,result.gpu_fence_wait_ms,
             result.peak_io_bytes,result.peak_gpu_pending,result.peak_slots_busy,(unsigned long long)result.fence_timeouts);
         std::fflush(stderr);cleanup();return 1;
     }catch(const std::exception& e){
-        (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();
+        (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();
         std::fprintf(stderr,"WDS Vulkan GPU ingress fatal: %s\n",e.what());return -1;
-    }catch(...){(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();return -1;}
+    }catch(...){(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();return -1;}
 }
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
+    if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
     if (name && strcmp(name,"wds_vk_gpu_publish_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);

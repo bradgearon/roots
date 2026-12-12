@@ -841,3 +841,30 @@ or read failures, and token parity. It deliberately reports byte
 qualification false. Rebuild both DLLs: the expanded private stats ABI
 uses a v2 registry name, so mismatched builds cannot overwrite a v1
 stats structure. No physical peer DMA claim.
+
+## Fast engine smoke test and opt-in device-owned staging cache
+
+Fast test on RTX 5080: 1.953 s server ready vs 2.688 s ordinary mapped
+(27.3% lower latency), identical two greedy outputs, all 719 admitted
+weights unbuffered, 4,064,387,072 GPU-published bytes and 3,200 CPU-staged
+EOF bytes. No readback, so not a new byte qualification. Transfer family
+1 (flags 0xc), compute family 2, rolling 1147.853 ms, setup 195.742 ms,
+handoff 0.026 ms, full 256 MiB outstanding. Cache state uncontrolled.
+
+Set WDS_NVME_GPU_PUBLICATION_CACHE=1 to retain one rolling staging ring
+per existing logical Vulkan device across exclusive model loads. Default
+off. The ring is reused only for identical chunk/depth/budget; changing
+the configuration replaces it. The cache has no strong device reference;
+it is destroyed before the Vulkan device, on fatal ingress errors, or by
+the private explicit trim callback. It retains system RAM and Vulkan
+resources, not model contents. The semaphore/fence handoff still occurs
+per transfer. First-load setup is not eliminated. No live inference
+concurrency or automatic server idle trim integration.
+
+Build with -ResidencyCheck, then run:
+    python tests/vulkan-residency-check.py --engine <roots-vulkan-residency-check.exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --pool-only --gpu-publication-cache --fast-reloads
+
+Requires actual GPU publication on every pass, first miss then cache hits,
+existing weight pool reuse, byte qualification on first use, subsequent
+greedy parity and explicit cache trim. This is a same-process smoke test,
+not an isolated cache-on/cache-off performance comparison.

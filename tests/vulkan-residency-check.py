@@ -43,6 +43,8 @@ def parse(log):
         admissions=fields_in("WDS Vulkan NVMe admission: ")
         queues=fields_in("WDS Vulkan NVMe queue: ")
         timings=fields_in("WDS Vulkan NVMe timing: ")
+        gpu_rows=fields_in("WDS Vulkan NVMe gpu_publication: ")
+        gpu_details=fields_in("WDS Vulkan GPU ingress detail: ")
         phases=fields_in("WDS pool phase: ")
         phase=phases[-1] if phases else {}
         metadata_rows=fields_in("WDS Vulkan metadata cache: ")
@@ -73,6 +75,8 @@ def parse(log):
                        "release_ms":float(phase["release_ms"]) if "release_ms" in phase else None,
                        "verify_requested":int(phase["verify"]) if "verify" in phase else None,
                        "metadata_cache":metadata_cache,"init_phases_ms":init_phases,
+                       "gpu_publication_bytes":sum(int(x.get("gpu_publication_bytes",0)) for x in gpu_rows),
+                       "gpu_publication_details":gpu_details,
                        "queue":queue,"pool_events":events,"pool_releases":releases})
     return passes
 
@@ -159,16 +163,19 @@ def main():
     p.add_argument("--pool-mib",type=int,default=4096)
     p.add_argument("--timeout",type=int,default=600)
     p.add_argument("--pool-only",action="store_true",help="Diagnose pool release without repeating the no-pool control; not full A/B qualification")
+    p.add_argument("--gpu-publication-cache",action="store_true",help="Test real GPU publication and staging ring reuse on four exclusive loads; requires --pool-only.")
     p.add_argument("--fast-reloads",action="store_true",help="Verify each model on first use, then benchmark no-readback reloads; separate qualification status")
     p.add_argument("--compare-metadata-cache",action="store_true",help="Same-pool A/B: cache disabled then enabled; requires --pool-only")
     p.add_argument("--no-metadata-cache",action="store_true",help="Disable parsed GGUF/vocabulary caching for this run")
     opt=p.parse_args()
+    if opt.gpu_publication_cache and (not opt.pool_only or opt.compare_metadata_cache):
+        p.error("--gpu-publication-cache requires --pool-only without metadata comparison")
     if opt.compare_metadata_cache and (not opt.pool_only or opt.no_metadata_cache):
         p.error("--compare-metadata-cache requires --pool-only and is incompatible with --no-metadata-cache")
     if not 1<=opt.pool_mib<=65536 or not re.fullmatch(r"Vulkan\d+",opt.device):
         p.error("pool budget 1..65536 MiB and Vulkan device required")
     try:
-        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","64"))
+        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","256" if opt.gpu_publication_cache else "64"))
     except ValueError:
         p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
     if not 64<=budget_mib<=256: p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
@@ -183,6 +190,11 @@ def main():
             args=[str(exe),str(a),str(b),opt.device,str(mib)]
             if opt.fast_reloads: args.append("--fast-reloads")
             env=os.environ.copy()
+            if opt.gpu_publication_cache:
+                env.update({"WDS_NVME_GPU_PUBLICATION":"1","WDS_NVME_GPU_PUBLICATION_FAST":"1","WDS_NVME_GPU_PUBLICATION_CACHE":"1",
+                            "WDS_NVME_INFLIGHT_MIB":str(budget_mib)})
+                env.setdefault("WDS_NVME_CHUNK_KIB","65536")
+                env.setdefault("WDS_NVME_QUEUE_DEPTH","4")
             if cache is not None: env["WDS_NVME_METADATA_CACHE"]="1" if cache else "0"
             elif opt.no_metadata_cache: env["WDS_NVME_METADATA_CACHE"]="0"
             proc=subprocess.run(args,cwd=exe.parent,env=env,
@@ -201,6 +213,8 @@ def main():
     print(probe.stdout,flush=True)
     if probe.returncode or "backend_v7=1" not in probe.stdout:
         p.error("Pool-v7 backend not loaded; rebuild matching binaries with -ResidencyCheck")
+    if opt.gpu_publication_cache and "gpu_ingress_cache=1" not in probe.stdout:
+        p.error("GPU ingress cache support missing; rebuild matching DLLs with -ResidencyCheck")
     if opt.fast_reloads and "fast_reloads=1" not in probe.stdout:
         p.error("Fast reload support missing; rebuild with -ResidencyCheck")
     if (opt.compare_metadata_cache or opt.no_metadata_cache) and "metadata_cache=1" not in probe.stdout:
@@ -212,6 +226,14 @@ def main():
     observed=(check_passes(pooled,opt.fast_reloads) and
               all(x["retained_bytes"]<=opt.pool_mib*2**20 for x in r)
               and r[-1]["hits"]>0 and r[-1]["reused_bytes"]>0)
+    if opt.gpu_publication_cache:
+        details=[row for x in r for row in x["gpu_publication_details"]]
+        cache_ok=(len(r)==4 and all(x["gpu_publication_bytes"]>0 and x["gpu_publication_details"] for x in r)
+                  and bool(details) and all(x.get("cache_enabled")=="1" for x in details)
+                  and details[0].get("cache_hit")=="0" and all(x.get("cache_hit")=="1" for x in details[1:])
+                  and "WDS Vulkan GPU ingress cache: trimmed=1" in Path(pooled["log"]).read_text(encoding="utf-8",errors="replace"))
+        pooled["gpu_ingress_cache_observed"]=cache_ok
+        observed=observed and cache_ok
     comparison_ok=(observed and check_passes(control,opt.fast_reloads) and
                    all(x["model"]==y["model"] and x["candidate_bytes"]==y["candidate_bytes"]
                        and x["tokens"]==y["tokens"] and x["hits"]==0

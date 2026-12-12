@@ -27,7 +27,8 @@ int main(int argc,char ** argv) {
         ggml_backend_load_all();
         auto * reg=ggml_backend_reg_by_name("Vulkan");
         const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
-        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 metadata_cache=1\n",int(ok));
+        const bool gpu_cache=reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_cache_trim_v1");
+        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 metadata_cache=1 gpu_ingress_cache=%d\n",int(ok),int(gpu_cache));
         return ok?0:1;
     }
     const bool fast_reloads=argc==6 && std::strcmp(argv[5],"--fast-reloads")==0;
@@ -130,6 +131,12 @@ int main(int argc,char ** argv) {
         llama_wds_vulkan_pool_trim();
         if(mib && (!llama_wds_vulkan_pool_get_stats(&s) || s.retained_bytes))
             throw std::runtime_error("pool trim failed");
+        const char* cache_env=std::getenv("WDS_NVME_GPU_PUBLICATION_CACHE");
+        if(cache_env&&std::strcmp(cache_env,"1")==0){
+            using trim_fn=int(*)(ggml_backend_dev_t);
+            auto trim=reg?reinterpret_cast<trim_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_cache_trim_v1")):nullptr;
+            if(!trim||trim(dev)!=1||trim(dev)!=0)throw std::runtime_error("GPU staging cache trim failed");
+        }
         std::puts("WDS pool check: repeat token parity passed; pool trimmed.");
         return 0;
     } catch(const std::exception & e) {

@@ -869,3 +869,23 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATIO
 #include "wds-vulkan-bar-backend.inc"
 '@
 }
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'std::shared_ptr<void> wds_gpu_ingress_cache;' {
+    param($s)
+    Replace-One $s 'struct vk_device_struct {' @'
+struct vk_device_struct {
+#ifdef _WIN32
+    std::shared_ptr<void> wds_gpu_ingress_cache;
+#endif
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_CACHE_V1' {
+    param($s)
+    Replace-One $s '    VK_LOG_DEBUG("destroy device " << name);' @'
+    VK_LOG_DEBUG("destroy device " << name);
+#ifdef _WIN32
+    // WDS_VULKAN_GPU_PUBLICATION_CACHE_V1
+    wds_gpu_ingress_cache.reset();
+#endif
+'@
+}
