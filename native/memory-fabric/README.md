@@ -252,3 +252,38 @@ No kernel driver, privileged memory access, GPU eviction or DMA registration.
 --watch polls snapshots (Ctrl+C to stop); no ETW event tracing yet.
 NVML correlation, Vulkan UUID crosswalk and deduplicated allocation inventory
 are future extensions. CLI tests validate parsing without requiring a GPU.
+
+
+### Inspector v2: correlated telemetry
+
+    hardware memory --device gpu0 --processes
+    hardware memory --device gpu0 --process 2864
+    hardware memory --device gpu0 --watch --delta --interval-ms 500 --count 20
+    hardware memory --device gpu0 --activity --interval-ms 500 --count 20
+    hardware memory --device gpu0 --pressure
+    hardware memory --device gpu0 --physical
+    hardware memory --device gpu0 --topology
+    hardware memory --device gpu0 --processes --json
+
+Text defaults to IEC units; --bytes restores raw byte values. JSON schema 2
+uses byte values and null for missing data. Watch/activity JSON is NDJSON.
+Process enumeration uses Windows PDH GPU Process Memory counters, exact
+adapter LUID and physical index 0, and Toolhelp process names (best effort;
+processes can exit or PIDs can be reused between samples). These are attributed
+values, not unique ownership; do not sum them into physical residency.
+The targeted process command combines PDH attribution with native process
+statistics when permitted, retrying with limited query access if full access
+is denied. No privilege escalation. Status codes remain visible.
+
+Activity/watch delta is based on native segment snapshot differences and
+actual elapsed time; first sample has no delta, and counter resets are
+unavailable, not huge unsigned rates. Cumulative eviction is not proof of
+PCIe traffic. Pressure combines inspector-local budgets with OS adapter
+counters and segment statistics, not a prediction of guaranteed free memory.
+Physical is OS adapter-wide accounting plus native segments, not independent
+NVML framebuffer or BAR1 measurements. Topology queries PCI bus/device/function
+where available; domain, BAR resources and complete routing are not yet queried.
+ETW individual allocation lifecycle tracing, NVML and UUID cross-correlation
+remain future work. No transfer, eviction or other mutation is performed.
+The hardware --self-test command verifies LUID matching, counter reset
+handling and JSON string escaping without GPU access.

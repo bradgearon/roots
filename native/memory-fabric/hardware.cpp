@@ -1,130 +1,267 @@
-#include <algorithm>
-#include "windows-memory-inspector.h"
+#include "windows-memory-telemetry.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
 #include <atomic>
-#include <limits>
+#include <cmath>
 using namespace roots::memory::inspection;
 namespace {
 std::atomic<bool> running{true};
-BOOL WINAPI stop(DWORD event){
-    if(event==CTRL_C_EVENT||event==CTRL_BREAK_EVENT){running.store(false);return TRUE;}
-    return FALSE;
-}
+bool json=false, raw=false;
+BOOL WINAPI stop(DWORD e){if(e==CTRL_C_EVENT||e==CTRL_BREAK_EVENT){running.store(false);return TRUE;}return FALSE;}
 void usage(){
-    std::wcout<<L"hardware memory [--device gpuN|LUID] [--segments|--allocations|--process PID|--residency|--watch]\n"
-      L"                [--interval-ms N] [--count N]\n"
-      L"hardware memory --list\nAll sizes in bytes. gpuN uses DXGI high-performance order, not Vulkan order.\n";
+    std::wcout<<L"hardware memory [--device gpuN|LUID] [--segments|--allocations|--process PID|--processes|--residency|--watch|--activity|--pressure|--physical|--topology]\n"
+      L"                [--interval-ms N] [--count N] [--delta] [--json|--bytes]\n"
+      L"hardware memory --list [--json]\n"
+      L"gpuN = DXGI high-performance order. JSON watch is one object per line; all JSON sizes are bytes.\n";
 }
-unsigned number(const std::wstring& text,unsigned min,unsigned max){
-    if(text.empty()||text.find_first_not_of(L"0123456789")!=std::wstring::npos)
-        throw std::invalid_argument("invalid integer");
-    unsigned long long n=std::stoull(text);
-    if(n<min||n>max)throw std::invalid_argument("integer out of range");
-    return static_cast<unsigned>(n);
+unsigned number(const std::wstring& t,unsigned min,unsigned max){
+    if(t.empty()||t.find_first_not_of(L"0123456789")!=std::wstring::npos)throw std::invalid_argument("invalid integer");
+    auto n=std::stoull(t);if(n<min||n>max)throw std::invalid_argument("integer out of range");return static_cast<unsigned>(n);
 }
-void print_budget(const wchar_t* name,const budget& b){
-    std::wcout<<name;
-    if(!b.valid){std::wcout<<L" unavailable status="<<b.status<<L"\n";return;}
-    std::wcout<<L" usage="<<b.usage<<L" budget="<<b.limit
-      <<L" reservation="<<b.reservation<<L" available_for_reservation="<<b.available_for_reservation<<L"\n";
+std::wstring quote(const std::wstring& text){
+    std::wostringstream s;s<<L'"';
+    for(wchar_t c:text){
+        if(c==L'"'||c==L'\\')s<<L'\\'<<c;
+        else if(c<32||c>126)s<<L"\\u"<<std::hex<<std::setw(4)<<std::setfill(L'0')<<static_cast<unsigned>(c)<<std::dec;
+        else s<<c;
+    }
+    s<<L'"';return s.str();
 }
-void print_adapter(const adapter& a,unsigned i){
+std::wstring size(u64 n){
+    if(raw||json)return std::to_wstring(n);
+    if(n==std::numeric_limits<u64>::max())return L"UINT64_MAX";
+    const wchar_t* units[]={L"B",L"KiB",L"MiB",L"GiB",L"TiB",L"PiB",L"EiB"};
+    double v=double(n);unsigned i=0;
+    while(v>=1024&&i<6){v/=1024;++i;}
+    std::wostringstream s;s<<std::fixed<<std::setprecision(i?2:0)<<v<<L' '<<units[i];return s.str();
+}
+std::wstring numeric(double n){std::wostringstream s;s<<std::fixed<<std::setprecision(3)<<n;return s.str();}
+std::wstring value(const counter_value& v){return v.valid?size(v.bytes):(json?L"null":L"unavailable");}
+void budget_out(const budget& b){
+    if(json){
+        std::wcout<<L"{\"status\":"<<b.status<<L",\"usage\":"<<(b.valid?size(b.usage):L"null")
+          <<L",\"budget\":"<<(b.valid?size(b.limit):L"null")
+          <<L",\"reservation\":"<<(b.valid?size(b.reservation):L"null")
+          <<L",\"available_for_reservation\":"<<(b.valid?size(b.available_for_reservation):L"null")<<L'}';
+    }else if(!b.valid)std::wcout<<L"unavailable status="<<b.status;
+    else std::wcout<<L"usage="<<size(b.usage)<<L" budget="<<size(b.limit)<<L" reservation="<<size(b.reservation)
+      <<L" available_for_reservation="<<size(b.available_for_reservation);
+}
+void adapter_out(const adapter& a,unsigned i){
     const auto& d=a.description;
-    std::wcout<<L"gpu"<<i<<L" "<<d.Description<<L" LUID="<<luid_string(d.AdapterLuid)
-      <<L" vendor=0x"<<std::hex<<d.VendorId<<L" device=0x"<<d.DeviceId<<std::dec
-      <<L" dedicated_video="<<d.DedicatedVideoMemory<<L" dedicated_system="<<d.DedicatedSystemMemory
-      <<L" shared_system="<<d.SharedSystemMemory<<L"\n";
+    if(json)std::wcout<<L"{\"index\":"<<i<<L",\"name\":"<<quote(d.Description)<<L",\"luid\":"<<quote(luid_string(d.AdapterLuid))
+      <<L",\"vendor\":"<<d.VendorId<<L",\"device\":"<<d.DeviceId<<L",\"dedicated_video\":"<<d.DedicatedVideoMemory
+      <<L",\"dedicated_system\":"<<d.DedicatedSystemMemory<<L",\"shared_system\":"<<d.SharedSystemMemory<<L'}';
+    else std::wcout<<L"gpu"<<i<<L' '<<d.Description<<L" LUID="<<luid_string(d.AdapterLuid)<<L" vendor=0x"<<std::hex<<d.VendorId
+      <<L" device=0x"<<d.DeviceId<<std::dec<<L" dedicated_video="<<size(d.DedicatedVideoMemory)<<L" shared_system="<<size(d.SharedSystemMemory)<<L'\n';
 }
-bool print_segments(const snapshot& s,const std::wstring& mode){
-    if(!s.segments_available){
-        std::wcout<<L"VidMm segments unavailable status="<<s.segment_status
-          <<L" (requires matching d3dkmthk.h and driver support)\n";return false;
-    }
-    bool ok=true;
-    std::wcout<<L"VidMm segment statistics (experimental; not a deduplicated process inventory)\n";
-    if(mode==L"--allocations")std::wcout<<L"Aggregate allocation counts only; individual resource IDs unavailable.\n";
+bool segments_out(const snapshot& s,const snapshot* previous=nullptr,double elapsed=0){
+    bool any=false;
+    if(json)std::wcout<<L",\"segment_status\":"<<s.segment_status<<L",\"segments\":[";
+    else if(!s.segments_available)std::wcout<<L"VidMm segments unavailable status="<<s.segment_status<<L'\n';
+    else std::wcout<<L"VidMm experimental segment statistics; not unique process ownership\n";
+    bool first=true;
     for(const auto& x:s.segments){
-        std::wcout<<L"segment="<<x.id;
-        if(!x.valid){std::wcout<<L" unavailable status="<<x.status<<L"\n";ok=false;continue;}
-        std::wcout<<L" aperture="<<x.aperture<<L" resident="<<x.resident<<L" committed="<<x.committed
-          <<L" commit_limit="<<x.commit_limit<<L" evicted_total="<<x.evicted_total
-          <<L" allocations_committed="<<x.allocations_committed<<L" allocations_resident="<<x.allocations_resident<<L"\n";
+        if(json){if(!first)std::wcout<<L',';std::wcout<<L"{\"id\":"<<x.id<<L",\"status\":"<<x.status<<L",\"valid\":"<<(x.valid?L"true":L"false");}
+        else std::wcout<<L"segment="<<x.id;
+        first=false;
+        if(x.valid){
+            any=true;
+            if(json)std::wcout<<L",\"aperture\":"<<(x.aperture?L"true":L"false")<<L",\"resident\":"<<x.resident
+              <<L",\"committed\":"<<x.committed<<L",\"commit_limit\":"<<x.commit_limit<<L",\"evicted_total\":"<<x.evicted_total
+              <<L",\"allocations_committed\":"<<x.allocations_committed<<L",\"allocations_resident\":"<<x.allocations_resident;
+            else std::wcout<<L" aperture="<<x.aperture<<L" resident="<<size(x.resident)<<L" committed="<<size(x.committed)
+              <<L" commit_limit="<<size(x.commit_limit)<<L" evicted_total="<<size(x.evicted_total)
+              <<L" allocations_committed="<<x.allocations_committed<<L" allocations_resident="<<x.allocations_resident;
+            if(previous){
+                segment_delta d;
+                for(const auto& old:previous->segments)if(old.id==x.id){d=difference(old,x,elapsed);break;}
+                if(json)std::wcout<<L",\"resident_delta\":"<<(d.valid?numeric(d.resident_change):L"null")
+                  <<L",\"committed_delta\":"<<(d.valid?numeric(d.committed_change):L"null")
+                  <<L",\"eviction_delta\":"<<(d.eviction_valid?std::to_wstring(d.eviction_bytes):L"null")
+                  <<L",\"eviction_bytes_per_second\":"<<(d.eviction_valid?numeric(d.eviction_per_second):L"null");
+                else if(d.valid)std::wcout<<L" resident_delta_MiB="<<numeric(d.resident_change/1048576)
+                  <<L" committed_delta_MiB="<<numeric(d.committed_change/1048576)
+                  <<L" eviction_MiB/s="<<(d.eviction_valid?numeric(d.eviction_per_second/1048576):L"reset/unavailable");
+            }
+        }else if(!json)std::wcout<<L" unavailable status="<<x.status;
+        std::wcout<<(json?L"}":L"\n");
     }
-    return ok&&!s.segments.empty();
+    if(json)std::wcout<<L']';
+    return any;
+}
+void attributed_out(const attributed_process& p){
+    if(json){
+        std::wcout<<L"{\"pid\":"<<p.pid<<L",\"name\":"<<quote(p.name);
+        const wchar_t* keys[]={L"local",L"nonlocal",L"committed",L"dedicated",L"shared"};
+        for(unsigned i=0;i<5;++i)std::wcout<<L",\""<<keys[i]<<L"\":"<<value(p.values[i]);
+        std::wcout<<L'}';
+    }else{
+        std::wcout<<L"PID="<<p.pid<<L' '<<p.name;
+        for(unsigned i=0;i<5;++i)std::wcout<<L" "<<process_counter_names[i]<<L"="<<value(p.values[i]);
+        std::wcout<<L'\n';
+    }
+}
+bool native_process_out(const process_snapshot& s){
+    bool any=s.local.valid||s.nonlocal.valid;
+    if(json){
+        std::wcout<<L",\"native_process\":{\"pid\":"<<s.pid<<L",\"opened\":"<<(s.opened?L"true":L"false")
+          <<L",\"limited_access\":"<<(s.limited_access?L"true":L"false")<<L",\"open_error\":"<<s.open_error
+          <<L",\"full_access_error\":"<<s.full_access_error<<L",\"adapter_status\":"<<s.adapter_status
+          <<L",\"segment_status\":"<<s.segment_status<<L",\"local\":";
+        budget_out(s.local);std::wcout<<L",\"nonlocal\":";budget_out(s.nonlocal);std::wcout<<L",\"segments\":[";
+    }else{
+        std::wcout<<L"Native PID="<<s.pid<<L" opened="<<s.opened<<L" limited_access="<<s.limited_access
+          <<L" full_access_error="<<s.full_access_error<<L" open_error="<<s.open_error<<L'\n';
+        if(s.opened){std::wcout<<L"local ";budget_out(s.local);std::wcout<<L"\nnonlocal ";budget_out(s.nonlocal);std::wcout<<L'\n';}
+    }
+    bool first=true;
+    for(const auto& x:s.segments){
+        if(json){if(!first)std::wcout<<L',';std::wcout<<L"{\"id\":"<<x.id<<L",\"status\":"<<x.status;}
+        else std::wcout<<L"segment="<<x.id;
+        first=false;
+        if(x.valid){
+            any=true;
+            if(json)std::wcout<<L",\"committed\":"<<x.committed<<L",\"allocations_committed\":"<<x.allocations_committed
+              <<L",\"evicted_preparation_total\":"<<x.evicted_preparation;
+            else std::wcout<<L" process_committed="<<size(x.committed)<<L" allocations_committed="<<x.allocations_committed
+              <<L" evicted_preparation_total="<<size(x.evicted_preparation);
+        }else if(!json)std::wcout<<L" unavailable status="<<x.status;
+        std::wcout<<(json?L"}":L"\n");
+    }
+    if(json)std::wcout<<L"]}";
+    return any;
+}
+bool inventory_out(const attributed_inventory& p,unsigned pid){
+    bool first=true,any=false;
+    if(json){
+        std::wcout<<L",\"pdh_process_status\":"<<p.status<<L",\"pdh_counter_status\":[";
+        for(unsigned i=0;i<5;++i)std::wcout<<(i?L",":L"")<<p.counter_status[i];
+        std::wcout<<L"],\"attributed_processes\":[";
+    }else{
+        std::wcout<<L"PDH GPU process attribution (not unique physical residency), status="<<p.status<<L'\n';
+        for(unsigned i=0;i<5;++i)if(p.counter_status[i])std::wcout<<process_counter_names[i]<<L" status="<<p.counter_status[i]<<L'\n';
+    }
+    for(const auto& row:p.processes){
+        if(pid&&row.pid!=pid)continue;
+        if(json&&!first)std::wcout<<L',';
+        attributed_out(row);first=false;any=true;
+    }
+    if(json)std::wcout<<L']';
+    else if(!any)std::wcout<<L"No matching process counter samples\n";
+    return any;
+}
+bool physical_out(const adapter_counters& p){
+    if(json)std::wcout<<L",\"pdh_adapter\":{\"status\":"<<p.status;
+    else std::wcout<<L"PDH adapter-wide accounting status="<<p.status<<L'\n';
+    bool any=false;
+    const wchar_t* keys[]={L"dedicated",L"shared",L"committed"};
+    for(unsigned i=0;i<3;++i){
+        if(json)std::wcout<<L",\""<<keys[i]<<L"\":"<<value(p.values[i])<<L",\""<<keys[i]<<L"_status\":"<<p.counter_status[i];
+        else std::wcout<<adapter_counter_names[i]<<L"="<<value(p.values[i])<<L" status="<<p.counter_status[i]<<L'\n';
+        any=any||p.values[i].valid;
+    }
+    if(json)std::wcout<<L'}';
+    return any;
+}
+bool topology_out(const pci_location& p){
+    if(json){std::wcout<<L",\"pci\":{\"status\":"<<p.status<<L",\"valid\":"<<(p.valid?L"true":L"false");
+      if(p.valid)std::wcout<<L",\"bus\":"<<p.bus<<L",\"device\":"<<p.device<<L",\"function\":"<<p.function;
+      std::wcout<<L'}';
+    }else if(p.valid)std::wcout<<L"PCI bus="<<p.bus<<L" device="<<p.device<<L" function="<<p.function<<L" (domain not queried)\n";
+    else std::wcout<<L"PCI location unavailable status="<<p.status<<L'\n';
+    return p.valid;
+}
+void begin(const adapter& a,unsigned i,const std::wstring& mode){
+    if(json){std::wcout<<L"{\"schema\":2,\"mode\":"<<quote(mode)<<L",\"adapter\":";adapter_out(a,i);}
+    else adapter_out(a,i);
+}
+void finish(){if(json)std::wcout<<L"}\n";std::wcout.flush();}
+bool self_test(){
+    const std::wstring luid=L"0x00000000_0x00019c2a";
+    auto id=match_process_instance(L"pid_2864_luid_"+luid+L"_phys_0",luid);
+    if(!id||*id!=2864||match_process_instance(L"pid_2864_luid_"+luid+L"_phys_1",luid)
+       ||match_process_instance(L"pid_2864_luid_0x00000000_0x00000000_phys_0",luid))return false;
+    segment a,b;a.valid=b.valid=true;a.id=b.id=1;a.resident=100;b.resident=50;a.evicted_total=100;b.evicted_total=300;
+    auto d=difference(a,b,2);if(!d.valid||!d.eviction_valid||d.resident_change!=-50||d.eviction_per_second!=100)return false;
+    b.evicted_total=1;if(difference(a,b,2).eviction_valid||difference(a,b,0).valid)return false;
+    return quote(L"a\"\\\n")==L"\"a\\\"\\\\\\u000a\"";
 }
 }
 int wmain(int argc,wchar_t** argv){
     try{
+        if(argc==2&&std::wstring(argv[1])==L"--self-test")return self_test()?0:1;
         if(argc==2&&(std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h")){usage();return 0;}
         if(argc<2||std::wstring(argv[1])!=L"memory"){usage();return 2;}
         std::wstring mode,device=L"gpu0";unsigned pid=0,interval=1000,count=0;
-        bool list=false,interval_set=false,count_set=false,device_set=false;
+        bool list=false,interval_set=false,count_set=false,device_set=false,delta=false;
         for(int i=2;i<argc;++i){
-            const std::wstring arg=argv[i];
+            std::wstring arg=argv[i];
             auto next=[&](){if(++i>=argc)throw std::invalid_argument("missing option value");return std::wstring(argv[i]);};
             if(arg==L"--help"){usage();return 0;}
             if(arg==L"--device"){if(device_set)throw std::invalid_argument("duplicate device");device_set=true;device=next();}
-            else if(arg==L"--list"){list=true;}
+            else if(arg==L"--list")list=true;
+            else if(arg==L"--json")json=true;
+            else if(arg==L"--bytes")raw=true;
+            else if(arg==L"--delta")delta=true;
             else if(arg==L"--interval-ms"){interval_set=true;interval=number(next(),100,60000);}
             else if(arg==L"--count"){count_set=true;count=number(next(),1,1000000);}
-            else if(arg==L"--segments"||arg==L"--allocations"||arg==L"--process"||arg==L"--watch"||arg==L"--residency"){
+            else if(arg==L"--segments"||arg==L"--allocations"||arg==L"--process"||arg==L"--processes"||arg==L"--watch"||arg==L"--residency"||arg==L"--activity"||arg==L"--pressure"||arg==L"--physical"||arg==L"--topology"){
                 if(!mode.empty())throw std::invalid_argument("select one inspection mode");
                 mode=arg;if(arg==L"--process")pid=number(next(),1,std::numeric_limits<unsigned>::max());
             }else throw std::invalid_argument("unknown option");
         }
-        if((interval_set||count_set)&&mode!=L"--watch")throw std::invalid_argument("watch options require --watch");
+        const bool watch=mode==L"--watch"||mode==L"--activity";
+        if((interval_set||count_set||delta)&&!watch)throw std::invalid_argument("sampling options require watch or activity");
         if(list&&(!mode.empty()||device_set))throw std::invalid_argument("--list is standalone");
         const auto devices=adapters();
-        if(list){for(unsigned i=0;i<devices.size();++i)print_adapter(devices[i],i);return devices.empty()?1:0;}
-        unsigned index=static_cast<unsigned>(devices.size());
-        if(device.rfind(L"gpu",0)==0)index=number(device.substr(3),0,65535);
-        else for(unsigned i=0;i<devices.size();++i)
-            if(_wcsicmp(device.c_str(),luid_string(devices[i].description.AdapterLuid).c_str())==0){index=i;break;}
-        if(index>=devices.size())throw std::invalid_argument("adapter not found; use --list");
-        const auto& a=devices[index];print_adapter(a,index);
-        if(mode==L"--process"){
-            const auto s=inspect_process(a,pid);
-            std::wcout<<L"PID="<<pid<<L" physical_adapter_index=0\n";
-            if(!s.opened){std::wcout<<L"OpenProcess failed Win32="<<s.open_error<<L"\n";return 1;}
-            if(s.budget_backend){
-                print_budget(L"process local",s.local);print_budget(L"process nonlocal",s.nonlocal);
-            }else std::wcout<<L"process budget unavailable adapter_status="<<s.adapter_status<<L"\n";
-            if(!s.segments_available)std::wcout<<L"process segments unavailable status="<<s.segment_status<<L"\n";
-            bool any=s.local.valid||s.nonlocal.valid;
-            for(const auto& x:s.segments){
-                std::wcout<<L"segment="<<x.id;
-                if(x.valid){
-                    any=true;std::wcout<<L" process_committed="<<x.committed<<L" allocations_committed="<<x.allocations_committed
-                     <<L" evicted_preparation_total="<<x.evicted_preparation<<L"\n";
-                }else std::wcout<<L" unavailable status="<<x.status<<L"\n";
-            }
-            std::wcout<<L"Process usage/commitment is attributed, not unique physical ownership.\n";
-            return any?0:1;
+        if(list){
+            if(json)std::wcout<<L"{\"schema\":2,\"adapters\":[";
+            for(unsigned i=0;i<devices.size();++i){if(json&&i)std::wcout<<L',';adapter_out(devices[i],i);}
+            if(json)std::wcout<<L"]}\n";return devices.empty()?1:0;
         }
-        if(mode==L"--watch"){
+        unsigned i=static_cast<unsigned>(devices.size());
+        if(device.rfind(L"gpu",0)==0)i=number(device.substr(3),0,65535);
+        else for(unsigned n=0;n<devices.size();++n)if(_wcsicmp(device.c_str(),luid_string(devices[n].description.AdapterLuid).c_str())==0){i=n;break;}
+        if(i>=devices.size())throw std::invalid_argument("adapter not found; use --list");
+        const auto& a=devices[i];
+        if(mode==L"--process"||mode==L"--processes"){
+            auto p=attributed_processes(a);
+            begin(a,i,mode);bool any=inventory_out(p,pid);
+            if(pid)any=native_process_out(inspect_process(a,pid))||any;
+            finish();return any?0:1;
+        }
+        if(watch){
             if(!SetConsoleCtrlHandler(stop,TRUE))throw std::runtime_error("console handler failed");
-            const auto start=std::chrono::steady_clock::now();
-            bool any=false;
-            for(unsigned i=0;running.load()&&(!count||i<count);++i){
-                const auto s=inspect(a);
-                std::wcout<<L"sample="<<i<<L" elapsed_ms="
-                  <<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count()<<L"\n";
-                print_budget(L"inspector local",s.local);
-                any=print_segments(s,mode)||any;
-                std::wcout.flush();
-                if(count&&i+1>=count)break;
+            struct handler_guard{~handler_guard(){SetConsoleCtrlHandler(stop,FALSE);}} guard;
+            const auto start=std::chrono::steady_clock::now();auto last=start;
+            std::optional<snapshot> previous;bool any=false;
+            for(unsigned n=0;running.load()&&(!count||n<count);++n){
+                auto s=inspect(a);const auto now=std::chrono::steady_clock::now();
+                begin(a,i,mode);
+                const double elapsed=std::chrono::duration<double>(now-last).count();
+                if(json)std::wcout<<L",\"sample\":"<<n<<L",\"elapsed_ms\":"<<std::chrono::duration_cast<std::chrono::milliseconds>(now-start).count()<<L",\"sample_interval_seconds\":"<<numeric(elapsed);
+                else std::wcout<<L"sample="<<n<<L" elapsed_ms="<<std::chrono::duration_cast<std::chrono::milliseconds>(now-start).count()<<L'\n';
+                any=segments_out(s,(delta||mode==L"--activity")&&previous?&*previous:nullptr,elapsed)||any;
+                finish();previous=std::move(s);last=now;
+                if(count&&n+1>=count)break;
                 for(unsigned ms=0;running.load()&&ms<interval;ms+=100)
                     std::this_thread::sleep_for(std::chrono::milliseconds((std::min)(100u,interval-ms)));
             }
-            SetConsoleCtrlHandler(stop,FALSE);return any?0:1;
+            return any?0:1;
         }
-        const auto s=inspect(a);
-        if(mode.empty()){
-            print_budget(L"inspector local",s.local);print_budget(L"inspector nonlocal",s.nonlocal);
-            print_segments(s,mode);return (s.local.valid||s.nonlocal.valid||s.segments_available)?0:1;
+        auto s=inspect(a);begin(a,i,mode.empty()?L"summary":mode);
+        bool any=segments_out(s);
+        if(mode==L"--allocations"&&!json)std::wcout<<L"Aggregate counts only; individual allocation handles not enumerated.\n";
+        if(mode.empty()||mode==L"--pressure"){
+            if(json)std::wcout<<L",\"inspector_local\":";else std::wcout<<L"inspector local ";
+            budget_out(s.local);if(json)std::wcout<<L",\"inspector_nonlocal\":";else std::wcout<<L"\ninspector nonlocal ";
+            budget_out(s.nonlocal);if(!json)std::wcout<<L"\nBudgets belong to this inspector process, not global free VRAM.\n";
+            any=s.local.valid||s.nonlocal.valid||any;
         }
-        return print_segments(s,mode)?0:1;
-    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 2;}
+        if(mode==L"--physical"||mode==L"--pressure")any=physical_out(attributed_adapter(a))||any;
+        if(mode==L"--topology")any=topology_out(locate_pci(a))||any;
+        finish();return any?0:1;
+    }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 2;}
 }

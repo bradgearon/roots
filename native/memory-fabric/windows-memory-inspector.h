@@ -57,7 +57,8 @@ struct snapshot {
 struct process_snapshot {
     unsigned pid=0;
     bool opened=false, budget_backend=false, segments_available=false;
-    unsigned open_error=0;
+    unsigned open_error=0, full_access_error=0;
+    bool limited_access=false;
     long segment_status=0, adapter_status=0;
     budget local, nonlocal;
     std::vector<process_segment> segments;
@@ -175,7 +176,12 @@ inline process_snapshot inspect_process(const adapter& a,unsigned pid) {
     process_snapshot s;s.pid=pid;
     struct process_handle{HANDLE h;~process_handle(){if(h)CloseHandle(h);}};
     process_handle p{OpenProcess(PROCESS_QUERY_INFORMATION,FALSE,pid)};
-    if(!p.h){s.open_error=GetLastError();return s;}
+    if(!p.h){
+        s.full_access_error=GetLastError();
+        p.h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(!p.h){s.open_error=GetLastError();return s;}
+        s.limited_access=true;
+    }
     s.opened=true;
 #if ROOTS_MEMORY_INSPECTOR_KMT
     kmt_backend k;
