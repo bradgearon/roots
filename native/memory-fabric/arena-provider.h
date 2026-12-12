@@ -95,7 +95,7 @@ public:
         for(auto& s:slabs_){std::lock_guard<std::mutex> inner(s->mutex);for(auto& b:s->blocks)if(!b.free)live+=b.size;}
         return {reserved_,live,budget_,slabs_.size()};
     }
-    bytes trim() {
+    bytes trim() override {
         std::lock_guard<std::mutex> lock(mutex_);bytes released=0;
         for(auto i=slabs_.begin();i!=slabs_.end();){
             auto s=*i;bool empty;{std::lock_guard<std::mutex> inner(s->mutex);empty=std::all_of(s->blocks.begin(),s->blocks.end(),[](const auto& b){return b.free;});}
