@@ -141,3 +141,8 @@ protocol of existing Axons, or expose a listener. Physical peer DMA is
 still gated by peer-dma/transfer-address.h and must have real driver
 registration, topology and transfer qualification before a provider can
 claim it. No unqualified direct DMA is enabled.
+
+Staged I/O only requires sector alignment on the file offset/length and
+system-RAM slot. The final destination need not be sector aligned; no
+Win32 I/O request is submitted against it. Direct ordinary-memory probe
+reads retain the original destination alignment requirement.

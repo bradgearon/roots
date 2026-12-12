@@ -43,7 +43,8 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
             if(!ptr)throw std::runtime_error("provider has no mapped ingress; use ordinary load_file");
             struct fence {allocation& a;~fence(){a.finish_mapped_write();}} publish{dest};
             wds_nvme::queue q;wds_nvme::stats st{};
-            const bytes bulk=sector&&reinterpret_cast<uintptr_t>(ptr)%sector==0?n/sector*sector:0;
+            // Only the staging slot, not the final mapped destination, is an I/O buffer.
+            const bytes bulk=sector?n/sector*sector:0;
             auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;};
             if(bulk) {
                 if(q.run(raw.value,0,ptr,host_size(bulk),sector,cfg,st)){result.unbuffered=bulk;account();}

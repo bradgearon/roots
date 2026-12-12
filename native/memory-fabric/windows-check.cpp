@@ -13,7 +13,32 @@ int main(int argc,char** argv){
         auto result=load_windows_file(f,"ram",path);
         f.download(result.location,got.data(),got.size());if(got!=expected||result.unbuffered+result.buffered!=expected.size())throw std::runtime_error("file bytes");
         f.release(result.location);
+        // A deliberately unaligned final destination is legal for staged
+        // reads. Win32 sees only the aligned scratch slot.
+        file_detail::handle input;
+        input.value=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,nullptr);
+        if(input.value!=INVALID_HANDLE_VALUE){
+            FILE_STORAGE_INFO storage{};FILE_ALIGNMENT_INFO align{};
+            if(GetFileInformationByHandleEx(input.value,FileStorageInfo,&storage,sizeof(storage))&&
+               GetFileInformationByHandleEx(input.value,FileAlignmentInfo,&align,sizeof(align))){
+                auto sector=std::max({std::size_t(storage.LogicalBytesPerSector),std::size_t(storage.PhysicalBytesPerSectorForPerformance),
+                    std::size_t(storage.PhysicalBytesPerSectorForAtomicity),std::size_t(align.AlignmentRequirement)+1});
+                if(sector>1&&sector<=1024*1024&&!(sector&(sector-1))){
+                    std::vector<unsigned char> dest(4*1024*1024+sector+2,0xcd);
+                    auto* ptr=dest.data()+1;
+                    if(reinterpret_cast<uintptr_t>(ptr)%sector==0)++ptr;
+                    wds_nvme::queue queue;wds_nvme::stats st{};
+                    const wds_nvme::settings cfg{4,1024*1024,64*wds_nvme::MiB,true,false};
+                    if(!queue.run(input.value,0,ptr,4*1024*1024,sector,cfg,st) ||
+                       st.staged_bytes!=4*1024*1024||std::memcmp(ptr,expected.data(),4*1024*1024)||
+                       ptr[-1]!=0xcd||ptr[4*1024*1024]!=0xcd)throw std::runtime_error("staged unaligned destination");
+                    std::cout<<"unaligned final destination passed unbuffered read\n";
+                }
+            }
+        }
         std::cout<<"file bytes="<<expected.size()<<" unbuffered="<<result.unbuffered<<" buffered="<<result.buffered<<" requests="<<result.requests<<"\n";
+        if(input.value!=INVALID_HANDLE_VALUE){CloseHandle(input.value);input.value=INVALID_HANDLE_VALUE;}
         std::filesystem::remove(path);return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";std::filesystem::remove(path);return 2;}
 }

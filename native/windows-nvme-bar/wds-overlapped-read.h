@@ -231,7 +231,7 @@ public:
                 (r.valid_bytes && (alignment==1 || r.bytes-valid>=alignment)) ||
                 r.offset>uint64_t(INT64_MAX) ||
                 r.bytes>uint64_t(INT64_MAX)-r.offset || r.bytes>UINTPTR_MAX-ptr ||
-                r.bytes%alignment || r.offset%alignment || ptr%alignment ||
+                r.bytes%alignment || r.offset%alignment || (!cfg.stage_to_destination && ptr%alignment) ||
                 valid>UINT64_MAX-expected) {
                 out.error=ERROR_INVALID_PARAMETER; return false;
             }
