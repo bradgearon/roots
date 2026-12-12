@@ -28,12 +28,13 @@
 #include <algorithm>
 #include <mutex>
 #include <future>
+#include <cstring>
 
 namespace roots::memory {
 class linux_fabric_pager {
 public:
     enum class preparation { touch, reserve, populate };
-    struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; bool lookahead=false; };
+    struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; bool lookahead=false; bool tracked_writes=false; };
     struct counters { size_t faults=0, fetched=0; double prepare_ms=0, transfer_ms=0, map_ms=0; size_t prepared_hits=0, speculative_bytes=0, discarded_bytes=0; double speculative_work_ms=0, speculative_wait_ms=0; };
     using reader = std::function<void(size_t, void*, size_t)>;
     using writer = std::function<void(size_t, const void*, size_t)>;
@@ -42,7 +43,7 @@ private:
     options opt_; reader read_; writer write_;
     int uffd_=-1, backing_=-1, stop_=-1;
     unsigned char *alias_=nullptr, *client_=nullptr;
-    std::vector<unsigned char> resident_;
+    std::vector<unsigned char> resident_, dirty_;
     std::thread worker_; mutable std::mutex m_; counters stats_;
     // One background preparation slot, never published before provider completion.
     std::future<double> pending_; size_t pending_off_=0, pending_len_=0;
@@ -122,22 +123,25 @@ private:
             ++stats_.faults;stats_.prepare_ms+=ms(t0,t1);stats_.transfer_ms+=ms(t1,t2);stats_.map_ms+=ms(t2,t3);
         }
     }
-    // Conservative writeback: every published resident page may have been
-    // modified. Never write back speculative, unpublished backing pages.
+    // Raw pointer mode conservatively writes every resident page. Tracked
+    // mode writes only explicitly modified pages. Never publish speculation.
     // On failure retain all local pages so caller can retry; source may have
     // been partially updated. Callers must serialize all source access.
     size_t flush_locked() {
         if(!write_)return 0;
         size_t written=0;
+        const auto needs_write=[this](size_t i){return resident_[i]&&(!opt_.tracked_writes||dirty_[i]);};
         for(size_t i=0;i<resident_.size();){
-            if(!resident_[i]){++i;continue;}
+            if(!needs_write(i)){++i;continue;}
             const size_t first=i;
             const size_t cap=std::min(resident_.size()-first,opt_.max_block/page_);
-            while(i-first<cap&&resident_[i])++i;
+            while(i-first<cap&&needs_write(i))++i;
             const size_t off=first*page_,n=(i-first)*page_;
             write_(off,alias_+off,n);
             written+=n;
         }
+        // Clear only after the complete flush succeeds. Failed writes can retry.
+        if(opt_.tracked_writes)std::fill(dirty_.begin(),dirty_.end(),0);
         return written;
     }
     void cleanup() noexcept {
@@ -155,6 +159,7 @@ public:
             long p=sysconf(_SC_PAGESIZE); if(p<=0)throw std::runtime_error("page size unavailable");page_=size_t(p);
             if(!read_||!bytes_||bytes_%page_||!opt_.max_block||opt_.max_block%page_||bytes_>size_t(std::numeric_limits<off_t>::max()))throw std::invalid_argument("invalid pager geometry");
             resident_.resize(bytes_/page_);
+            if(opt_.tracked_writes){if(!write_)throw std::invalid_argument("tracked writes require a sink");dirty_.resize(resident_.size());}
             uffd_=syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY);check(uffd_>=0,"userfaultfd");
             uffdio_api api{};api.api=UFFD_API;api.features=UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM;
             check(ioctl(uffd_,UFFDIO_API,&api)==0,"UFFDIO_API");if((api.features&(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))!=(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))throw std::runtime_error("missing shmem features");
@@ -171,7 +176,19 @@ public:
     ~linux_fabric_pager(){cleanup();}
     linux_fabric_pager(const linux_fabric_pager&)=delete; linux_fabric_pager& operator=(const linux_fabric_pager&)=delete;
     const unsigned char* data() const noexcept{return client_;}
-    unsigned char* writable_data(){if(!write_)throw std::logic_error("read-only pager");return client_;}
+    unsigned char* writable_data(){if(!write_||opt_.tracked_writes)throw std::logic_error("raw writable pointer unavailable");return client_;}
+    // Single CPU accessor contract. Source must be an ordinary valid
+    // non-overlapping buffer. Do NOT hold m_ during stores: the fault worker
+    // may need it to materialize the destination before memcpy can finish.
+    void write_bytes(size_t off,const void* src,size_t len){
+        if(!opt_.tracked_writes)throw std::logic_error("tracked writes not enabled");
+        if(off>bytes_||len>bytes_-off||(!src&&len))throw std::out_of_range("write range");
+        if(!len)return;
+        std::memcpy(client_+off,src,len);
+        std::lock_guard<std::mutex> lock(m_);
+        const size_t first=off/page_,last=(off+len-1)/page_;
+        for(size_t i=first;i<=last;++i)dirty_[i]=1;
+    }
     // Explicit commit required before destruction. No implicit destructor I/O.
     size_t flush_quiescent(){std::lock_guard<std::mutex> lock(m_);return flush_locked();}
     counters stats() const {std::lock_guard<std::mutex> lock(m_);return stats_;}

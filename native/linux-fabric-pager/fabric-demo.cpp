@@ -60,7 +60,7 @@ public:
 };
 }
 int main(int argc,char** argv){try{
-    bool ram=false,evict=false,writable=false;size_t mib=256,stride=1;
+    bool ram=false,evict=false,writable=false;size_t mib=256,stride=1,write_stride=1;
     linux_fabric_pager::options opt;opt.prepare=linux_fabric_pager::preparation::populate;
     for(int i=1;i<argc;++i){
         std::string s=argv[i];
@@ -71,10 +71,11 @@ int main(int argc,char** argv){try{
         else if(s=="--fixed")opt.adaptive=false;
         else if(s=="--lookahead")opt.lookahead=true;
         else if(s=="--writeback")writable=true;
-        else if((s=="--mib"||s=="--stride-pages")&&i+1<argc){auto n=std::stoull(argv[++i]);if(s=="--mib")mib=n;else stride=n;}
+        else if(s=="--dirty"){writable=true;opt.tracked_writes=true;}
+        else if((s=="--mib"||s=="--stride-pages"||s=="--write-stride")&&i+1<argc){auto n=std::stoull(argv[++i]);if(s=="--mib")mib=n;else if(s=="--stride-pages")stride=n;else write_stride=n;}
         else throw std::runtime_error("unknown argument "+s);
     }
-    if(!mib||mib>2048||!stride||stride>1048576)throw std::invalid_argument("invalid size or stride");
+    if(!mib||mib>2048||!stride||stride>1048576||!write_stride||write_stride>1048576)throw std::invalid_argument("invalid size or stride");
     const size_t n=mib*1024*1024;
     const long ps=sysconf(_SC_PAGESIZE);if(ps<=0)throw std::runtime_error("page size unavailable");const size_t page=static_cast<size_t>(ps);
     if(n%page)throw std::runtime_error("unaligned size");
@@ -92,6 +93,8 @@ int main(int argc,char** argv){try{
         }
     }
     bool valid=true;
+    size_t expected_dirty_bytes=0;
+    for(size_t i=0;i<n/page;i+=stride)if(i%write_stride==0)expected_dirty_bytes+=page;
     {
         linux_fabric_pager::writer sink;
         if(writable)sink=fabric_page_writer(f,a);
@@ -103,9 +106,13 @@ int main(int argc,char** argv){try{
             for(size_t i=0;i<n/page;i+=stride){
                 const auto original=static_cast<unsigned char>(i%251+1);
                 const auto changed=static_cast<unsigned char>(original^0xa5);
-                const auto expected=(writable&&pass==2)?changed:original;
+                const bool modify=writable&&i%write_stride==0;
+                const auto expected=(modify&&pass==2)?changed:original;
                 if(data[i*page]!=expected||data[(i+1)*page-1]!=expected||data[i*page+1]!=original)valid=false;
-                if(writable&&pass==1){auto* dst=static_cast<volatile unsigned char*>(pager.writable_data());dst[i*page]=changed;dst[(i+1)*page-1]=changed;}
+                if(modify&&pass==1){
+                    if(opt.tracked_writes){pager.write_bytes(i*page,&changed,1);pager.write_bytes((i+1)*page-1,&changed,1);}
+                    else{auto* dst=static_cast<volatile unsigned char*>(pager.writable_data());dst[i*page]=changed;dst[(i+1)*page-1]=changed;}
+                }
             }
             double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
             auto s=pager.stats();
@@ -126,11 +133,17 @@ int main(int argc,char** argv){try{
                         for(size_t j=0;j<k;++j){
                             const size_t index=(off+j)/page,within=(off+j)%page;
                             auto expected=static_cast<unsigned char>(index%251+1);
-                            if(index%stride==0&&(within==0||within==page-1))expected=static_cast<unsigned char>(expected^0xa5);
+                            if(index%stride==0&&index%write_stride==0&&(within==0||within==page-1))expected=static_cast<unsigned char>(expected^0xa5);
                             if(verify[j]!=expected)source_valid=false;
                         }
                     }
                     valid=valid&&source_valid;
+                    if(opt.tracked_writes){
+                        const auto repeat=pager.flush_quiescent();
+                        const bool dirty_valid=written==expected_dirty_bytes&&repeat==0;
+                        valid=valid&&dirty_valid;
+                        std::cout<<"expected_dirty_bytes="<<expected_dirty_bytes<<" repeat_flush_bytes="<<repeat<<" dirty_validated="<<(dirty_valid?"yes":"no")<<std::endl;
+                    }
                     std::cout<<"writeback_bytes="<<written<<" writeback_or_evict_ms="<<wbms<<" source_validated="<<(source_valid?"yes":"no")<<std::endl;
                 }
             }
