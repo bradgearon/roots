@@ -109,6 +109,25 @@ using(var pool=new DmaMemoryPool<int>(budget:4096,slabBytes:4096)){
     Require(again.Memory.Length==16,"existing owner survives pool close");
     Throws<ObjectDisposedException>(()=>pool.Rent(1));
 }
+using(var concurrent=new DmaHeap(new HeapOptions{RamBudget=4<<20})){
+    using var a=concurrent.Allocate(1024);
+    using var b=concurrent.Allocate(1024);
+    using var started=new ManualResetEventSlim();
+    using var finish=new ManualResetEventSlim();
+    var worker=Task.Run(()=>a.WithCpuSpan(span=>{
+        started.Set();
+        if(!finish.Wait(TimeSpan.FromSeconds(5)))throw new Exception("lease wait timed out");
+        span[0]=19;
+    }));
+    try{
+        Require(started.Wait(TimeSpan.FromSeconds(5)),"lease starts");
+        b.WithCpuSpan(span=>span[0]=23);
+        Throws<InvalidOperationException>(()=>a.Dispose());
+        Throws<InvalidOperationException>(()=>concurrent.Dispose());
+    }finally{finish.Set();await worker;}
+    var read=new byte[1];a.Read(0,read);Require(read[0]==19,"parallel CPU lease");
+    b.Read(0,read);Require(read[0]==23,"independent lease");
+}
 var sw=Stopwatch.StartNew();
 const int count=100, size=1<<20;
 for(int i=0;i<count;i++){using var b=heap.Allocate(size);b.Write(0,payload.AsSpan(0,size));}

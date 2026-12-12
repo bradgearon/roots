@@ -22,7 +22,7 @@ public sealed class DmaBuffer : IDisposable
     internal RamBlock? Ram;
     internal ulong Gpu;
     internal long LastUse;
-    internal bool Released;
+    internal bool Released, CpuLeased;
     public int Length { get; }
     internal DmaBuffer(DmaHeap owner,int length,RamBlock? ram)
     { Owner=owner; Length=length; Ram=ram; }
@@ -50,7 +50,8 @@ public sealed class DmaHeap : IDisposable
     public long RamReservedBytes => arena.Reserved;
     public long TrimRam() {lock(gate){CheckOpen();return arena.Trim();}}
     private long ramBytes,gpuBytes,clock;
-    private bool disposed,inCallback;
+    private bool disposed;
+    [ThreadStatic] private static bool inCpuCallback;
     public string? GpuUnavailableReason { get; }
     public bool GpuEnabled => gpu != null;
     public DmaHeap(HeapOptions? options = null)
@@ -85,7 +86,7 @@ public sealed class DmaHeap : IDisposable
             if(!target.TryGetTarget(out var owner)){Timer?.Dispose();return;}
             if(!Monitor.TryEnter(owner.gate))return;
             try{
-                if(owner.disposed||owner.inCallback)return;
+                if(owner.disposed)return;
                 owner.RebalanceGpu();
                 Volatile.Write(ref owner.pressureError,null);
             }catch(Exception e){Volatile.Write(ref owner.pressureError,e.Message);}
@@ -95,12 +96,13 @@ public sealed class DmaHeap : IDisposable
     private void CheckOpen()
     {
         ObjectDisposedException.ThrowIf(disposed,this);
-        if(inCallback) throw new InvalidOperationException("Do not reenter the heap from a CPU span callback");
+        if(inCpuCallback) throw new InvalidOperationException("Do not reenter the heap from a CPU span callback");
     }
     private void Check(DmaBuffer b)
     {
         CheckOpen();
         if(b.Released || !ReferenceEquals(b.Owner,this)) throw new ObjectDisposedException(nameof(DmaBuffer));
+        if(b.CpuLeased)throw new InvalidOperationException("Buffer has an active CPU lease");
     }
     private void Touch(DmaBuffer b) => b.LastUse=++clock;
     private static void Range(DmaBuffer b,int offset,int count)
@@ -112,7 +114,7 @@ public sealed class DmaHeap : IDisposable
             CheckOpen();
             if(bytes>options.RamBudget)throw new OutOfMemoryException("Allocation exceeds RAM heap budget");
             if(bytes>options.RamBudget-ramBytes && options.SpillOnRamPressure && gpu!=null){
-                foreach(var old in objects.Where(x=>x.Ram!=null).OrderBy(x=>x.LastUse).ToArray()){
+                foreach(var old in objects.Where(x=>x.Ram!=null&&!x.CpuLeased).OrderBy(x=>x.LastUse).ToArray()){
                     if(bytes<=options.RamBudget-ramBytes)break;
                     // Never demote another GPU buffer just to make RAM room.
                     if(TryCreateGpu(old.Ram!.Span(old.Length),out var id,false))
@@ -125,7 +127,7 @@ public sealed class DmaHeap : IDisposable
                 try{ram=arena.Rent(bytes);break;}
                 catch(OutOfMemoryException) when(options.SpillOnRamPressure&&gpu!=null){
                     bool moved=false;
-                    foreach(var old in objects.Where(x=>x.Ram!=null).OrderBy(x=>x.LastUse).ToArray()){
+                    foreach(var old in objects.Where(x=>x.Ram!=null&&!x.CpuLeased).OrderBy(x=>x.LastUse).ToArray()){
                         if(!TryCreateGpu(old.Ram!.Span(old.Length),out var id,false))continue;
                         CommitPromotion(old,id);moved=true;break;
                     }
@@ -170,10 +172,19 @@ public sealed class DmaHeap : IDisposable
     internal void WithCpuSpan(DmaBuffer b,CpuSpanAction action)
     {
         ArgumentNullException.ThrowIfNull(action);
-        lock(gate){Check(b);
+        RamBlock ram;
+        lock(gate){
+            Check(b);
             if(!Demote(b)) throw new OutOfMemoryException("CPU lease exceeds RAM budget");
-            inCallback=true;
-            try { action(b.Ram!.Span(b.Length)); } finally {inCallback=false;Touch(b);}
+            ram=b.Ram!;b.CpuLeased=true;Touch(b);
+        }
+        // Other allocations may proceed while this allocation remains immovable.
+        inCpuCallback=true;
+        try{action(ram.Span(b.Length));}
+        finally{
+            inCpuCallback=false;
+            lock(gate){b.CpuLeased=false;Touch(b);}
+            GC.KeepAlive(ram);
         }
     }
     private bool Demote(DmaBuffer b)
@@ -277,6 +288,7 @@ public sealed class DmaHeap : IDisposable
     {
         lock(gate){
             if(disposed)return;CheckOpen();
+            if(objects.Any(x=>x.CpuLeased))throw new InvalidOperationException("Release all CPU leases before disposing the heap");
             // Closing the native context also frees cached slabs and any
             // live GPU handles. RAM blocks retain SafeHandle finalizers.
             foreach(var b in objects){b.Ram?.Dispose();b.Ram=null;b.Gpu=0;b.Released=true;}

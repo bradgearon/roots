@@ -45,7 +45,7 @@ initialization failure into an exception.
 
 - RAM blocks use zeroed slices from bounded reusable native slabs, outside the GC. The heap owns their
   lifetime; dispose buffers and heap. The CPU callback is synchronous and
-  exclusive: do not reenter the heap, spawn work that waits on it, or retain
+  exclusive: do not reenter any heap on the callback thread or retain
   pointers. The span is not an asynchronous lease.
 - GPU backend reuses segmented arenas and coherent mapped device-local Vulkan
   memory; data is copied through CPU-visible mappings. Not physical peer DMA,
@@ -60,8 +60,10 @@ initialization failure into an exception.
   configured headroom when supported. A background monitor calls RebalanceGpu every second by default; set
   GpuPressureInterval to TimeSpan.Zero to disable. TrimGpuTo proactively before launching another GPU workload. Native arena
   padding, shared slabs and driver usage differ from logical byte counts.
-- One global heap lock and synchronous native calls; this is a correctness
-  baseline. CPU callbacks hold the lock. RAM uses reusable bounded slabs; RamReservedBytes includes padding and cached slabs. TrimRam releases only empty slabs.
+- GPU transfers and metadata use one heap lock; CPU callbacks on distinct
+  buffers can run concurrently without that lock. Active CPU leases cannot
+  migrate or be released. Same-buffer concurrent operations and disposal
+  of a heap with active leases throw instead of invalidating pointers. RAM uses reusable bounded slabs; RamReservedBytes includes padding and cached slabs. TrimRam releases only empty slabs.
 - HTTP/TLS uses two reusable host staging buffers by default (one read ahead,
   one being copied); set pipeline:false for single-buffer ingress. It writes into
   mapped VRAM when admitted, or falls back to heap RAM. No intermediate heap
