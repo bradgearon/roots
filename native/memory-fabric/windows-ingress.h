@@ -9,7 +9,7 @@
 #include "async-fabric.h"
 #include "../windows-nvme-bar/wds-overlapped-read.h"
 namespace roots::memory {
-struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;double allocation_ms=0,ingress_ms=0;bytes staging_capacity=0;std::size_t peak_pending=0;bytes streamed_bytes=0,staging_allocations=0,retained_staging_bytes=0;};
+struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;double allocation_ms=0,ingress_ms=0;bytes staging_capacity=0;std::size_t peak_pending=0;bytes streamed_bytes=0,staging_allocations=0,retained_staging_bytes=0;double submit_ms=0,wait_ms=0,completion_ms=0;bytes synchronous_requests=0,pending_requests=0;};
 // One explicitly owned ring, reused across imports.
 class windows_ingress_context {
 public:
@@ -84,7 +84,9 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
                     const bool ok=q.run_many(file,ranges.data()+i,count,align,cfg,st);
                     auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;result.streamed_bytes+=st.streamed_bytes;
                         result.staging_capacity=std::max<bytes>(result.staging_capacity,st.staging_capacity);
-                        result.peak_pending=std::max(result.peak_pending,st.peak_pending);};
+                        result.peak_pending=std::max(result.peak_pending,st.peak_pending);
+                        result.submit_ms+=st.submit_ms;result.wait_ms+=st.wait_ms;result.completion_ms+=st.completion_ms;
+                        result.synchronous_requests+=st.synchronous_requests;result.pending_requests+=st.pending_requests;};
                     account();
                     if(ok)completed+=st.completed;
                     else if(fallback){

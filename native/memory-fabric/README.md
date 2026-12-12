@@ -304,3 +304,19 @@ file keys and finish all native work within each callback. Optional loader
 callback can select Windows ingress with a shared staging context. Logical
 budget does not guarantee physical driver budget or arena availability.
 No exported raw handles or remote grants are managed by this cache.
+
+### Queue tuning after the RTX 5080 6.105 GB/s result
+
+Six 7,074,929,792-byte imports passed independent GPU verification with
+inverse-source canaries. Median normal 6.067 GB/s, streaming 6.091 GB/s;
+median copy time 565.621 versus 587.230 ms. Normal remains default.
+Only the first trial allocated RAM staging; all later trials reused it.
+The difference is too small to establish a streaming-store advantage.
+
+Optional trailing benchmark arguments set chunk MiB, queue depth and
+staging budget MiB (defaults 64,4,256). Compare 8/32,16/16,32/8,64/4
+at the same budget. The benchmark now reports caller time spent inside
+ReadFile submission, waiting for events, and retrieving completion,
+plus synchronous and pending request counts. These are CPU-thread wall
+clock durations, not hardware busy counters; I/O may overlap copy time.
+All modes retain the staged path and full GPU verification.

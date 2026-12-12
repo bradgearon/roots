@@ -68,6 +68,8 @@ struct stats {
     uint64_t staged_bytes=0,streamed_bytes=0;
     size_t staging_capacity=0;
     double copy_ms=0;
+    double submit_ms=0,wait_ms=0,completion_ms=0;
+    uint64_t synchronous_requests=0,pending_requests=0;
 };
 // Each entry has its own file offset and actual destination. No merged
 // reads may spill over tensor boundaries or into neighboring allocations.
@@ -266,7 +268,9 @@ public:
         size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0;
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
+            const auto completed_start=std::chrono::steady_clock::now();
             const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);
+            out.completion_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-completed_start).count();
             s.active=false; --pending; pending_bytes-=s.size;
             if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=GetLastError(); return false; }
@@ -301,9 +305,11 @@ public:
                     if (s.size>cfg.budget-pending_bytes) { out.error=ERROR_INVALID_PARAMETER;return abort(); }
                     s.destination=static_cast<unsigned char *>(r.destination)+within;
                     void * target=cfg.stage_to_destination?s.staging:s.destination;
+                    const auto submit_start=std::chrono::steady_clock::now();
                     const BOOL ok=ReadFile(file,target,s.size,nullptr,&s.ov);
+                    const DWORD err=ok?ERROR_SUCCESS:GetLastError();
+                    out.submit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submit_start).count();
                     if (!ok) {
-                        const DWORD err=GetLastError();
                         if (err!=ERROR_IO_PENDING) { out.error=err; return abort(); }
                     }
                     s.active=true; ++pending; ++out.requests; pending_bytes+=s.size;
@@ -311,8 +317,10 @@ public:
                     within+=s.size;
                     if (within==r.bytes) { ++next; within=0; }
                     if (ok) {
+                        ++out.synchronous_requests;
                         if (!finish(s)) return abort();
                     } else {
+                        ++out.pending_requests;
                         out.peak_pending=std::max(out.peak_pending,pending);
                         out.peak_pending_bytes=std::max(out.peak_pending_bytes,pending_bytes);
                         out.peak_ranges=std::max(out.peak_ranges,active_regions);
@@ -326,9 +334,12 @@ public:
             for (size_t i=0;i<depth;++i) if (slots[i].active) {
                 events[ready]=slots[i].event; index[ready]=i; ++ready;
             }
+            const auto wait_start=std::chrono::steady_clock::now();
             const DWORD waited=WaitForMultipleObjects(ready,events.data(),FALSE,INFINITE);
+            const DWORD wait_error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
+            out.wait_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-wait_start).count();
             if (waited-WAIT_OBJECT_0>=ready) {
-                out.error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
+                out.error=wait_error;
                 return abort();
             }
             if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();
