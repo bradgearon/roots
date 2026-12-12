@@ -60,7 +60,7 @@ public:
 };
 }
 int main(int argc,char** argv){try{
-    bool ram=false,evict=false;size_t mib=256,stride=1;
+    bool ram=false,evict=false,writable=false;size_t mib=256,stride=1;
     linux_fabric_pager::options opt;opt.prepare=linux_fabric_pager::preparation::populate;
     for(int i=1;i<argc;++i){
         std::string s=argv[i];
@@ -70,6 +70,7 @@ int main(int argc,char** argv){try{
         else if(s=="--populate")opt.prepare=linux_fabric_pager::preparation::populate;
         else if(s=="--fixed")opt.adaptive=false;
         else if(s=="--lookahead")opt.lookahead=true;
+        else if(s=="--writeback")writable=true;
         else if((s=="--mib"||s=="--stride-pages")&&i+1<argc){auto n=std::stoull(argv[++i]);if(s=="--mib")mib=n;else stride=n;}
         else throw std::runtime_error("unknown argument "+s);
     }
@@ -92,16 +93,47 @@ int main(int argc,char** argv){try{
     }
     bool valid=true;
     {
-        linux_fabric_pager pager(n,fabric_page_reader(f,a),opt);
+        linux_fabric_pager::writer sink;
+        if(writable)sink=fabric_page_writer(f,a);
+        linux_fabric_pager pager(n,fabric_page_reader(f,a),opt,std::move(sink));
         std::cout<<"provider="<<hw<<" registration="<<a.registration_id<<" fabric_bytes="<<f.stats(hw).allocated<<" initial_host_bytes="<<pager.host_bytes()<<std::endl;
         for(int pass=1;pass<=1+int(evict);++pass){
             auto begin=std::chrono::steady_clock::now();
             auto* data=static_cast<const volatile unsigned char*>(pager.data());
-            for(size_t i=0;i<n/page;i+=stride){if(data[i*page]!=i%251+1||data[(i+1)*page-1]!=i%251+1)valid=false;}
+            for(size_t i=0;i<n/page;i+=stride){
+                const auto original=static_cast<unsigned char>(i%251+1);
+                const auto changed=static_cast<unsigned char>(original^0xa5);
+                const auto expected=(writable&&pass==2)?changed:original;
+                if(data[i*page]!=expected||data[(i+1)*page-1]!=expected||data[i*page+1]!=original)valid=false;
+                if(writable&&pass==1){auto* dst=static_cast<volatile unsigned char*>(pager.writable_data());dst[i*page]=changed;dst[(i+1)*page-1]=changed;}
+            }
             double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
             auto s=pager.stats();
             std::cout<<"pass="<<pass<<" validated="<<(valid?"yes":"no")<<" faults="<<s.faults<<" fetched_bytes="<<s.fetched<<" host_bytes="<<pager.host_bytes()<<" elapsed_ms="<<ms<<" prepare_ms="<<s.prepare_ms<<" provider_ms="<<s.transfer_ms<<" map_ms="<<s.map_ms<<" GBps="<<s.fetched/ms/1e6<<" prepared_hits="<<s.prepared_hits<<" speculative_bytes="<<s.speculative_bytes<<" discarded_bytes="<<s.discarded_bytes<<" speculative_work_ms="<<s.speculative_work_ms<<" speculative_wait_ms="<<s.speculative_wait_ms<<std::endl;
-            if(evict&&pass==1){pager.evict_quiescent();std::cout<<"evicted_host_bytes="<<pager.host_bytes()<<std::endl;}
+            if(pass==1&&(evict||writable)){
+                auto start=std::chrono::steady_clock::now();
+                size_t written=evict?pager.evict_quiescent():pager.flush_quiescent();
+                double wbms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                if(evict)std::cout<<"evicted_host_bytes="<<pager.host_bytes()<<std::endl;
+                if(writable){
+                    // Independently read the entire registered source in bounded
+                    // chunks and compare every byte, including untouched pages.
+                    std::vector<unsigned char> verify(std::max(page,size_t(1024*1024)));
+                    bool source_valid=true;
+                    for(size_t off=0;off<n;off+=verify.size()){
+                        const size_t k=std::min(verify.size(),n-off);
+                        f.download(fabric::offset(a,off),verify.data(),k);
+                        for(size_t j=0;j<k;++j){
+                            const size_t index=(off+j)/page,within=(off+j)%page;
+                            auto expected=static_cast<unsigned char>(index%251+1);
+                            if(index%stride==0&&(within==0||within==page-1))expected=static_cast<unsigned char>(expected^0xa5);
+                            if(verify[j]!=expected)source_valid=false;
+                        }
+                    }
+                    valid=valid&&source_valid;
+                    std::cout<<"writeback_bytes="<<written<<" writeback_or_evict_ms="<<wbms<<" source_validated="<<(source_valid?"yes":"no")<<std::endl;
+                }
+            }
         }
     }
     f.release(a);std::cout<<"released_fabric_bytes="<<f.stats(hw).allocated<<std::endl;

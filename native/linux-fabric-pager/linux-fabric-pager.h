@@ -1,6 +1,7 @@
 #pragma once
-// Linux userspace, read-only, immutable backing. One CPU reader; caller must
-// quiesce all accesses before evicting or destroying. Not a kernel/HMM driver.
+// Linux userspace; read-only by default, optional explicit writable mapping.
+// One CPU accessor; no external source mutations while mapped. Quiesce before
+// writeback, eviction or destruction. Not a kernel/HMM driver.
 #include <linux/userfaultfd.h>
 #include <linux/memfd.h>
 #include <linux/falloc.h>
@@ -35,9 +36,10 @@ public:
     struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; bool lookahead=false; };
     struct counters { size_t faults=0, fetched=0; double prepare_ms=0, transfer_ms=0, map_ms=0; size_t prepared_hits=0, speculative_bytes=0, discarded_bytes=0; double speculative_work_ms=0, speculative_wait_ms=0; };
     using reader = std::function<void(size_t, void*, size_t)>;
+    using writer = std::function<void(size_t, const void*, size_t)>;
 private:
     size_t bytes_, page_, end_=0, run_=0;
-    options opt_; reader read_;
+    options opt_; reader read_; writer write_;
     int uffd_=-1, backing_=-1, stop_=-1;
     unsigned char *alias_=nullptr, *client_=nullptr;
     std::vector<unsigned char> resident_;
@@ -120,6 +122,24 @@ private:
             ++stats_.faults;stats_.prepare_ms+=ms(t0,t1);stats_.transfer_ms+=ms(t1,t2);stats_.map_ms+=ms(t2,t3);
         }
     }
+    // Conservative writeback: every published resident page may have been
+    // modified. Never write back speculative, unpublished backing pages.
+    // On failure retain all local pages so caller can retry; source may have
+    // been partially updated. Callers must serialize all source access.
+    size_t flush_locked() {
+        if(!write_)return 0;
+        size_t written=0;
+        for(size_t i=0;i<resident_.size();){
+            if(!resident_[i]){++i;continue;}
+            const size_t first=i;
+            const size_t cap=std::min(resident_.size()-first,opt_.max_block/page_);
+            while(i-first<cap&&resident_[i])++i;
+            const size_t off=first*page_,n=(i-first)*page_;
+            write_(off,alias_+off,n);
+            written+=n;
+        }
+        return written;
+    }
     void cleanup() noexcept {
         if(worker_.joinable()){uint64_t one=1; if(::write(stop_,&one,sizeof one)!=sizeof one)std::abort();worker_.join();}
         if(pending_.valid()){try{pending_.get();}catch(...){/* unpublished backing discarded on destruction */}}
@@ -130,7 +150,7 @@ private:
         if(stop_>=0)close(stop_);
     }
 public:
-    linux_fabric_pager(size_t bytes,reader source,options opt):bytes_(bytes),page_(0),opt_(opt),read_(std::move(source)){
+    linux_fabric_pager(size_t bytes,reader source,options opt,writer sink={}):bytes_(bytes),page_(0),opt_(opt),read_(std::move(source)),write_(std::move(sink)){
         try{
             long p=sysconf(_SC_PAGESIZE); if(p<=0)throw std::runtime_error("page size unavailable");page_=size_t(p);
             if(!read_||!bytes_||bytes_%page_||!opt_.max_block||opt_.max_block%page_||bytes_>size_t(std::numeric_limits<off_t>::max()))throw std::invalid_argument("invalid pager geometry");
@@ -140,7 +160,7 @@ public:
             check(ioctl(uffd_,UFFDIO_API,&api)==0,"UFFDIO_API");if((api.features&(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))!=(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))throw std::runtime_error("missing shmem features");
             backing_=syscall(SYS_memfd_create,"roots-fabric-pages",MFD_CLOEXEC);check(backing_>=0,"memfd_create");check(ftruncate(backing_,bytes_)==0,"ftruncate");
             auto a=mmap(nullptr,bytes_,PROT_READ|PROT_WRITE,MAP_SHARED,backing_,0);check(a!=MAP_FAILED,"alias mmap");alias_=static_cast<unsigned char*>(a);
-            auto c=mmap(nullptr,bytes_,PROT_READ,MAP_SHARED,backing_,0);check(c!=MAP_FAILED,"client mmap");client_=static_cast<unsigned char*>(c);
+            auto c=mmap(nullptr,bytes_,PROT_READ|(write_?PROT_WRITE:0),MAP_SHARED,backing_,0);check(c!=MAP_FAILED,"client mmap");client_=static_cast<unsigned char*>(c);
             uffdio_register reg{};reg.range.start=reinterpret_cast<uintptr_t>(client_);reg.range.len=bytes_;reg.mode=UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_MINOR;
             check(ioctl(uffd_,UFFDIO_REGISTER,&reg)==0,"UFFDIO_REGISTER");if(!(reg.ioctls&(1ULL<<_UFFDIO_CONTINUE)))throw std::runtime_error("CONTINUE unavailable");
             stop_=eventfd(0,EFD_CLOEXEC);check(stop_>=0,"eventfd");
@@ -151,13 +171,19 @@ public:
     ~linux_fabric_pager(){cleanup();}
     linux_fabric_pager(const linux_fabric_pager&)=delete; linux_fabric_pager& operator=(const linux_fabric_pager&)=delete;
     const unsigned char* data() const noexcept{return client_;}
+    unsigned char* writable_data(){if(!write_)throw std::logic_error("read-only pager");return client_;}
+    // Explicit commit required before destruction. No implicit destructor I/O.
+    size_t flush_quiescent(){std::lock_guard<std::mutex> lock(m_);return flush_locked();}
     counters stats() const {std::lock_guard<std::mutex> lock(m_);return stats_;}
     uint64_t host_bytes() const {std::lock_guard<std::mutex> lock(m_);struct stat st{};check(fstat(backing_,&st)==0,"fstat");return uint64_t(st.st_blocks)*512;}
-    // Caller guarantees no concurrent CPU/GPU access and immutable source.
-    void evict_quiescent(){std::lock_guard<std::mutex> lock(m_);if(pending_.valid()){pending_.get();pending_len_=0;}check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,0,bytes_)==0,"punch hole");std::fill(resident_.begin(),resident_.end(),0);end_=run_=0;stats_={};}
+    // Caller guarantees quiescence. Writable pages must be committed before
+    // their backing can be reclaimed. Returns bytes written to the source.
+    size_t evict_quiescent(){std::lock_guard<std::mutex> lock(m_);if(pending_.valid()){pending_.get();pending_len_=0;}auto written=flush_locked();check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,0,bytes_)==0,"punch hole");std::fill(resident_.begin(),resident_.end(),0);end_=run_=0;stats_={};return written;}
 };
 // Uses the existing Fabric contract, not unchecked device pointers. Caller
 // retains the Fabric and its registered source until the pager is destroyed.
 template<class Fabric,class Address>
 auto fabric_page_reader(Fabric& fabric, Address source){return [&fabric,source](size_t offset,void* dst,size_t n){fabric.download(Fabric::offset(source,offset),dst,n);};}
+template<class Fabric,class Address>
+auto fabric_page_writer(Fabric& fabric, Address source){return [&fabric,source](size_t offset,const void* src,size_t n){fabric.upload(Fabric::offset(source,offset),src,n);};}
 }
