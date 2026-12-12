@@ -270,10 +270,11 @@ public:
             DWORD got=0;
             const auto completed_start=std::chrono::steady_clock::now();
             const BOOL ok=GetOverlappedResult(file,&s.ov,&got,TRUE);
+            const DWORD completion_error=ok?ERROR_SUCCESS:GetLastError();
             out.completion_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-completed_start).count();
             s.active=false; --pending; pending_bytes-=s.size;
             if (--outstanding[s.region]==0) --active_regions;
-            if (!ok) { out.error=GetLastError(); return false; }
+            if (!ok) { out.error=completion_error; return false; }
             if (got!=s.expected) { out.error=ERROR_HANDLE_EOF; return false; }
             if (cfg.stage_to_destination) {
                 // Only copy bytes from a completed request with an exact
