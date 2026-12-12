@@ -226,6 +226,9 @@ struct gpu_state {
         vk(vkCreateBuffer(device,&bi,nullptr,&buffer),"create Vulkan weight buffer");
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device,buffer,&req);
+        std::puts("route_phase=select_memory_type");
+        std::printf("route_memory_compatibility memory_type_bits=0x%08x required_bytes=%llu alignment=%llu\n",req.memoryTypeBits,(unsigned long long)req.size,(unsigned long long)req.alignment);
+        std::fflush(stdout);
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(physical,&mp);
         for (uint32_t i=0;i<mp.memoryTypeCount;++i)

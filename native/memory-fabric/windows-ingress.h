@@ -39,24 +39,47 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
     auto a=f.allocate(hw,n);file_ingress_result result{a};
     try {
         f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
-            auto* ptr=static_cast<unsigned char*>(dest.mapped_write(offset,length));
-            if(!ptr)throw std::runtime_error("provider has no mapped ingress; use ordinary load_file");
+            // A logical object can span many independently mapped allocations.
+            // Collect the spans before issuing any I/O and keep the fabric
+            // lock until all requests have completed and stores are fenced.
+            std::vector<wds_nvme::range> direct_ranges,buffered_ranges;
             struct fence {allocation& a;~fence(){a.finish_mapped_write();}} publish{dest};
+            bytes at=0;
+            dest.visit_spans(offset,length,[&](allocation& part,bytes local,bytes count){
+                if(!count||count>length-at)throw std::runtime_error("invalid mapped span");
+                auto* ptr=static_cast<unsigned char*>(part.mapped_write(local,count));
+                if(!ptr)throw std::runtime_error("provider has no mapped ingress; use ordinary load_file");
+                // Only aligned file portions use unbuffered I/O. Head/tail
+                // bytes at segment boundaries never spill into neighbors.
+                const bytes head=sector?std::min(count,(sector-at%sector)%sector):count;
+                const bytes middle=sector?(count-head)/sector*sector:0;
+                if(head)buffered_ranges.push_back({at,ptr,host_size(head)});
+                if(middle)direct_ranges.push_back({at+head,ptr+host_size(head),host_size(middle)});
+                const bytes tail=count-head-middle;
+                if(tail)buffered_ranges.push_back({at+head+middle,ptr+host_size(head+middle),host_size(tail)});
+                at+=count;
+            });
+            if(at!=length)throw std::runtime_error("incomplete mapped spans");
             wds_nvme::queue q;wds_nvme::stats st{};
-            // Only the staging slot, not the final mapped destination, is an I/O buffer.
-            const bytes bulk=sector?n/sector*sector:0;
-            auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;};
-            if(bulk) {
-                if(q.run(raw.value,0,ptr,host_size(bulk),sector,cfg,st)){result.unbuffered=bulk;account();}
-                else {account();result.unbuffered=0;}
-            }
-            // On failed unbuffered transfer overwrite the entire object.
-            const bytes tail=n-result.unbuffered;
-            if(tail){
-                if(!q.run(normal.value,result.unbuffered,ptr+host_size(result.unbuffered),host_size(tail),1,cfg,st))
-                    throw std::runtime_error("buffered file ingress failed");
-                result.buffered=tail;account();
-            }
+            auto run=[&](HANDLE file,const std::vector<wds_nvme::range>& ranges,std::size_t align,bytes& completed,bool fallback){
+                for(std::size_t i=0;i<ranges.size();){
+                    const auto count=std::min(wds_nvme::max_stream_ranges,ranges.size()-i);
+                    const bool ok=q.run_many(file,ranges.data()+i,count,align,cfg,st);
+                    result.requests+=st.requests;result.copy_ms+=st.copy_ms;
+                    if(ok)completed+=st.completed;
+                    else if(fallback){
+                        // Overwrite every byte of this failed batch, including
+                        // ranges which completed before cancellation.
+                        if(!q.run_many(normal.value,ranges.data()+i,count,1,cfg,st))
+                            throw std::runtime_error("buffered recovery failed");
+                        result.requests+=st.requests;result.copy_ms+=st.copy_ms;result.buffered+=st.completed;
+                    }else throw std::runtime_error("buffered file ingress failed");
+                    i+=count;
+                }
+            };
+            run(raw.value,direct_ranges,sector?sector:1,result.unbuffered,true);
+            run(normal.value,buffered_ranges,1,result.buffered,false);
+            if(result.unbuffered+result.buffered!=length)throw std::runtime_error("incomplete file ingress");
         });
     }catch(...){f.release(a);throw;}
     return result;

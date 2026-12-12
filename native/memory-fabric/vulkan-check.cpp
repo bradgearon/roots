@@ -1,5 +1,6 @@
 #include "vulkan-provider.h"
 #include "arena-provider.h"
+#include "segmented-provider.h"
 #include <iostream>
 using namespace roots::memory;
 int main() {
@@ -43,6 +44,17 @@ int main() {
             if(f.release_and_trim(x).cached_capacity_trimmed!=0)throw std::runtime_error("trim freed a live slab");
             f.download(y,out.data(),out.size());if(in!=out)throw std::runtime_error("live neighbor damaged");
             if(f.release_and_trim(y).cached_capacity_trimmed!=4*1024*1024||arena->stats().reserved)throw std::runtime_error("empty Vulkan slab retained");
+            auto segmented=std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(selected,device),256*1024);
+            f.add_device("segmented",segmented,8*1024*1024);
+            auto z=f.allocate("segmented",in.size());
+            f.upload(z,in.data(),in.size());f.download(z,out.data(),out.size());
+            if(in!=out)throw std::runtime_error("segmented Vulkan round trip");
+            f.with_allocation(z,in.size(),[](allocation& a,bytes o,bytes n){
+                unsigned count=0;
+                a.visit_spans(o,n,[&](allocation& p,bytes,bytes k){if(!dynamic_cast<vulkan_allocation&>(p).buffer()||k!=256*1024)throw std::runtime_error("native segment");++count;});
+                if(count!=4)throw std::runtime_error("segment count");
+            });
+            f.release(z);
         }
         std::cout<<"Vulkan mapped allocation and byte round-trip passed (not GPU readback or peer DMA qualification)\n";result=0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";}

@@ -1,5 +1,6 @@
 #include "windows-ingress.h"
 #include "arena-provider.h"
+#include "segmented-provider.h"
 #include <iostream>
 using namespace roots::memory;
 int main(int argc,char** argv){
@@ -13,6 +14,11 @@ int main(int argc,char** argv){
         auto result=load_windows_file(f,"ram",path);
         f.download(result.location,got.data(),got.size());if(got!=expected||result.unbuffered+result.buffered!=expected.size())throw std::runtime_error("file bytes");
         f.release(result.location);
+        f.add_device("seg",std::make_shared<segmented_provider>(std::make_shared<ram_provider>(),3*1024*1024+17),32*1024*1024);
+        auto segmented=load_windows_file(f,"seg",path);
+        f.download(segmented.location,got.data(),got.size());
+        if(got!=expected||segmented.unbuffered+segmented.buffered!=expected.size())throw std::runtime_error("segmented ingress bytes");
+        f.release(segmented.location);
         // A deliberately unaligned final destination is legal for staged
         // reads. Win32 sees only the aligned scratch slot.
         file_detail::handle input;

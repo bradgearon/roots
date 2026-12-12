@@ -158,3 +158,37 @@ Staged I/O only requires sector alignment on the file offset/length and
 system-RAM slot. The final destination need not be sector aligned; no
 Win32 I/O request is submitted against it. Direct ordinary-memory probe
 reads retain the original destination alignment requirement.
+
+## Segmented logical objects
+
+Wrap the provider with segmented_provider (default 1 GiB segments),
+optionally over an arena_provider with a matching slab size. A single
+logical object has one region ID and 64-bit offsets, but its backing
+buffers need not be contiguous. Reads, writes, replication, RPC pulls
+and file imports work across boundaries. For native GPU dispatch, use
+allocation::visit_spans and unwrap arena slices using backing_allocation;
+a cross-segment pointer or single VkBuffer descriptor is not available.
+A kernel expecting one contiguous buffer must be adapted to consume
+segments; this is not transparent GPU virtual-address remapping.
+
+    auto slabs = std::make_shared<arena_provider>(
+        std::make_shared<vulkan_provider>(physical,device),1ull<<30,8ull<<30);
+    memory.add_device("gpu0",std::make_shared<segmented_provider>(slabs),8ull<<30);
+    auto a = memory.allocate("gpu0",5ull<<30);
+
+Windows ingress gathers mapped spans and issues aligned ranges through
+one bounded overlapped reader (64 MiB/QD4/256 MiB default). Unaligned
+file heads/tails use buffered reads; failed unbuffered batches are
+fully overwritten using buffered recovery. All I/O stays RAM-staged;
+experimental raw mapped reads remain excluded. Partial allocation
+failure releases acquired slices; cached arena slabs can be trimmed.
+Logical capacity still depends on GPU budget and driver availability.
+
+Physical 5080 results: 2 and 3 GiB all 12 trials verified. 3 GiB direct
+median 5.773 GB/s and 125 ms process CPU versus staged 5.631 GB/s and
+273.438 ms. At 4092 and 4096 MiB the buffer exists but no compatible
+coherent host-visible device-local type is selected, despite memory
+type 4 being enumerated. maxMemoryAllocationSize reported UINT64_MAX;
+not evidence of unlimited capacity. VK_NV_external_memory_rdma absent.
+Probe now logs memoryTypeBits and requirement size before selection.
+Direct experiments remain unqualified as physical peer DMA.

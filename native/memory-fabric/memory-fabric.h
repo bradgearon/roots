@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -36,6 +37,10 @@ public:
     // Trusted synchronous ingress only. Never pass a GPU mapping directly to ReadFile.
     virtual void* mapped_write(bytes,bytes) { return nullptr; }
     virtual void finish_mapped_write() noexcept {}
+    // Visit contiguous native subranges in logical byte order. The visitor
+    // is synchronous and cannot retain references or reenter the fabric.
+    using span_visitor=std::function<void(allocation&,bytes,bytes)>;
+    virtual void visit_spans(bytes o,bytes n,const span_visitor& visit) {visit(*this,o,n);}
 };
 class provider {
 public:

@@ -29,6 +29,10 @@ def parse(log, code, route, size):
     out = {"valid": False, "exit": code, "native_p2p_qualified": False, "last_phase": phase}
     limits = fields(log, "route_allocation_limits")
     req = fields(log, "route_allocation_requirements")
+    compatibility = fields(log, "route_memory_compatibility")
+    if "memory_type_bits" in compatibility:
+        out["allocation_memory_type_bits"] = compatibility["memory_type_bits"]
+        out["allocation_required_bytes"] = int(compatibility["required_bytes"])
     for key, value in {**limits, **req}.items():
         if key in ("requested_bytes", "max_memory_allocation_bytes", "max_storage_buffer_range", "alignment", "memory_type", "bytes"):
             try:

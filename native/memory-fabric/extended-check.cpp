@@ -1,4 +1,5 @@
 #include "arena-provider.h"
+#include "segmented-provider.h"
 #include "async-fabric.h"
 #include "memory-rpc.h"
 #include <iostream>
@@ -44,6 +45,40 @@ int main(int argc,char** argv){
      const auto freed=queue.release_and_trim(loaded).get();CHECK(freed.logical_released==data.size()&&freed.cached_capacity_trimmed==0);
      CHECK(queue.trim("ram").get()==0);
      rejects([&]{queue.download(loaded,1).get();});}
+    {
+        fabric segments(37);
+        auto arena=std::make_shared<arena_provider>(std::make_shared<ram_provider>(),256,4096,16);
+        auto segmented=std::make_shared<segmented_provider>(arena,128);
+        segments.add_device("seg",segmented,4096);
+        auto obj=segments.allocate("seg",389);
+        std::vector<unsigned char> input(389),actual(389);
+        for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<unsigned char>(i%251);
+        segments.upload(obj,input.data(),input.size());
+        segments.with_allocation(obj,input.size(),[&](allocation& a,bytes o,bytes n){
+            CHECK(dynamic_cast<segmented_allocation&>(a).segment_count()==4);
+            CHECK(a.mapped_write(120,16)==nullptr);
+            bytes count=0,total=0;
+            a.visit_spans(o,n,[&](allocation&,bytes,bytes k){++count;total+=k;});
+            CHECK(count==4&&total==n);
+        });
+        std::memmove(input.data()+19,input.data(),350);
+        segments.transfer(obj,fabric::offset(obj,19),350);
+        segments.download(obj,actual.data(),actual.size());CHECK(input==actual);
+        std::memmove(input.data(),input.data()+19,350);
+        segments.transfer(fabric::offset(obj,19),obj,350);
+        segments.download(obj,actual.data(),actual.size());CHECK(input==actual);
+        auto replica=segments.replicate(obj,"seg",input.size());
+        segments.download(replica,actual.data(),actual.size());CHECK(input==actual);
+        auto exported=rpc::service(segments);
+        auto token=exported.grant("peer-A",replica,input.size(),std::chrono::seconds(60));
+        auto received=rpc::pull(segments,"seg",token,[&](const rpc::packet& p){return exported.handle("peer-A",p);},1024,79);
+        segments.download(received,actual.data(),actual.size());CHECK(input==actual);
+        segments.release(obj);segments.release(replica);
+        CHECK(segments.release_and_trim(received).cached_capacity_trimmed>0);
+        CHECK(arena->stats().reserved==0);
+        auto loaded=segments.load_file("seg",path);segments.download(loaded,out.data(),out.size());CHECK(out==data);
+        segments.release_and_trim(loaded);
+    }
     std::filesystem::remove(path);
     std::cout<<"arena, async and authenticated RPC contract checks passed\n";
 }
