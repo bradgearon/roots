@@ -213,3 +213,42 @@ is uncontrolled. No true peer DMA, no model inference, and no claim that
 logical allocation size equals physical residency. Only a complete GPU
 verification qualifies a measured run. This is deliberately not a CTest
 or CI workload because it needs a real source file and free VRAM.
+
+## Hardware memory inspector (Windows x64)
+
+A second standalone tool, independent of the file benchmark and Vulkan.
+Build with MSVC and Windows 10/11 SDK; the native statistics backend also
+requires the matching SDK/WDK d3dkmthk.h. If it is not on the include path,
+configure ROOTS_MEMORY_INSPECTOR_WDK_INCLUDE with the containing directory.
+Without that header the tool still provides DXGI adapter/current-process
+budget queries; missing native modes return unavailable, not zero usage.
+Set ROOTS_MEMORY_INSPECTOR_KMT=OFF to disable experimental statistics.
+
+    cmake -S native/memory-fabric -B build/memory-fabric
+    cmake --build build/memory-fabric --config Release --target hardware
+    .\build\memory-fabric\Release\hardware.exe memory --list
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0 --segments
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0 --allocations
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0 --process 2864
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0 --watch --interval-ms 1000 --count 10
+    .\build\memory-fabric\Release\hardware.exe memory --device gpu0 --residency
+
+GPU indices use DXGI high-performance order, not Vulkan or NVML indices.
+Use --list and the reported LUID for exact adapter selection during a boot.
+All numbers are bytes except allocation counts and explicit time fields.
+DXGI budget is scoped to the inspector process, not global free VRAM.
+Native segment data includes aperture, residency, commitment, commit limit,
+allocation counts and cumulative eviction bytes. Aperture is not necessarily
+a physical VRAM segment; do not sum all segments into physical GPU use.
+Process mode uses an authorized process handle and reports attributed budget
+usage and per-segment commitment, not unique resident ownership. Physical
+adapter index 0 is used for budget queries; linked adapters are not yet
+fully supported. Queries can fail independently and are labeled unavailable.
+Microsoft marks D3DKMTQueryStatistics reserved for system use; this is an
+experimental read-only diagnostic, not a stable production dependency.
+No kernel driver, privileged memory access, GPU eviction or DMA registration.
+--allocations reports per-segment aggregate counts, not individual handles.
+--watch polls snapshots (Ctrl+C to stop); no ETW event tracing yet.
+NVML correlation, Vulkan UUID crosswalk and deduplicated allocation inventory
+are future extensions. CLI tests validate parsing without requiring a GPU.
