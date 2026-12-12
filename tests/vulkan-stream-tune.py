@@ -186,6 +186,10 @@ def main():
             row["storage_ms_saved_vs_reference"]=reference["median_storage_ms"]-row["median_storage_ms"]
             row["throughput_gain_pct_vs_reference"]=100*(row["median_throughput_gb_s"]/reference["median_throughput_gb_s"]-1)
             row["ready_ms_saved_vs_reference"]=reference["median_ready_ms"]-row["median_ready_ms"]
+            if not opt.copy_sweep:
+                # Preserve report compatibility for existing queue sweeps.
+                for metric in ("storage_ms_saved","throughput_gain_pct","ready_ms_saved"):
+                    row[metric+"_vs_16mib"]=row[metric+"_vs_reference"]
     report={"sweep":"copy" if opt.copy_sweep else "request-size" if opt.request_size_sweep else "inflight" if opt.inflight_sweep else "custom" if opt.config else "default",
             "reference":choice(reference) if reference and reference["qualified"] else None,
             "mapped_output_timings":[x.get("timings") for x in mapped["outputs"]],
