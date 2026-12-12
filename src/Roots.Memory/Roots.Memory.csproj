@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PackageId>Roots.Memory</PackageId>
+    <Version>0.1.0-alpha.1</Version>
+    <Description>Bounded heterogeneous buffer heap with optional Roots Vulkan memory fabric.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="README.md" Pack="true" PackagePath="/" />
+    <None Include="$(RootsNativeLibrary)" Condition="'$(RootsNativeLibrary)' != '' and Exists('$(RootsNativeLibrary)')" Pack="true" PackagePath="runtimes/$(RootsNativeRid)/native/" />
+  </ItemGroup>
+</Project>

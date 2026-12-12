@@ -1,0 +1,179 @@
+namespace Roots.Memory;
+
+public enum MemoryTier { Ram, Gpu }
+public sealed record HeapOptions
+{
+    public long RamBudget { get; init; } = 512L << 20;
+    public long VramBudget { get; init; }
+    public long GpuHeadroom { get; init; } = 512L << 20;
+    public int SlabBytes { get; init; } = 64 << 20;
+    public uint DeviceIndex { get; init; }
+    public bool RequireGpu { get; init; }
+}
+public readonly record struct HeapStats(long RamBytes, long GpuBytes, int Objects, ulong? GpuAvailable);
+public delegate void CpuSpanAction(Span<byte> bytes);
+
+public sealed class DmaBuffer : IDisposable
+{
+    internal readonly DmaHeap Owner;
+    internal RamBlock? Ram;
+    internal ulong Gpu;
+    internal long LastUse;
+    internal bool Released;
+    public int Length { get; }
+    internal DmaBuffer(DmaHeap owner,int length,RamBlock ram)
+    { Owner=owner; Length=length; Ram=ram; }
+    public MemoryTier Tier => Owner.Tier(this);
+    public void Write(int offset, ReadOnlySpan<byte> bytes) => Owner.Write(this,offset,bytes);
+    public void Read(int offset, Span<byte> bytes) => Owner.Read(this,offset,bytes);
+    public void WithCpuSpan(CpuSpanAction action) => Owner.WithCpuSpan(this,action);
+    public bool TryPromote() => Owner.TryPromote(this);
+    public bool TryDemote() => Owner.TryDemote(this);
+    public void Dispose() => Owner.Release(this);
+}
+
+/// <summary>Stable handles for reference-free data. Owns all allocations.
+/// No CLR object relocation. All native operations are synchronous.</summary>
+public sealed class DmaHeap : IDisposable
+{
+    private readonly object gate = new();
+    private readonly HashSet<DmaBuffer> objects = new();
+    private readonly HeapOptions options;
+    private readonly GpuDevice? gpu;
+    private long ramBytes,gpuBytes,clock;
+    private bool disposed,inCallback;
+    public string? GpuUnavailableReason { get; }
+    public bool GpuEnabled => gpu != null;
+    public DmaHeap(HeapOptions? options = null)
+    {
+        this.options = options ?? new();
+        var o = this.options;
+        if(o.RamBudget <= 0 || o.VramBudget < 0 || o.GpuHeadroom < 0 || o.SlabBytes <= 0 ||
+           o.SlabBytes % 4096 != 0 || (o.VramBudget > 0 && o.VramBudget < o.SlabBytes) ||
+           (o.RequireGpu && o.VramBudget == 0))
+            throw new ArgumentOutOfRangeException(nameof(options));
+        if(o.VramBudget == 0) { GpuUnavailableReason="GPU disabled by configuration"; return; }
+        try { gpu=GpuDevice.Open(o.DeviceIndex,o.VramBudget,o.SlabBytes); }
+        catch(Exception e) when (!o.RequireGpu && (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException))
+        { GpuUnavailableReason=e.Message; }
+    }
+    private void CheckOpen()
+    {
+        ObjectDisposedException.ThrowIf(disposed,this);
+        if(inCallback) throw new InvalidOperationException("Do not reenter the heap from a CPU span callback");
+    }
+    private void Check(DmaBuffer b)
+    {
+        CheckOpen();
+        if(b.Released || !ReferenceEquals(b.Owner,this)) throw new ObjectDisposedException(nameof(DmaBuffer));
+    }
+    private void Touch(DmaBuffer b) => b.LastUse=++clock;
+    private static void Range(DmaBuffer b,int offset,int count)
+    { if(offset<0 || offset>b.Length || count>b.Length-offset) throw new ArgumentOutOfRangeException(nameof(offset)); }
+    public DmaBuffer Allocate(int bytes)
+    {
+        if(bytes<=0) throw new ArgumentOutOfRangeException(nameof(bytes));
+        lock(gate) {
+            CheckOpen();
+            if(bytes>options.RamBudget-ramBytes) throw new OutOfMemoryException("RAM heap budget exceeded");
+            var ram=new RamBlock(bytes);
+            try { var b=new DmaBuffer(this,bytes,ram);objects.Add(b);ramBytes+=bytes;Touch(b);return b; }
+            catch { ram.Dispose();throw; }
+        }
+    }
+    internal MemoryTier Tier(DmaBuffer b) { lock(gate){Check(b);return b.Ram!=null?MemoryTier.Ram:MemoryTier.Gpu;} }
+    internal void Write(DmaBuffer b,int offset,ReadOnlySpan<byte> bytes)
+    {
+        lock(gate){Check(b);Range(b,offset,bytes.Length);
+            if(b.Ram!=null) bytes.CopyTo(b.Ram.Span(b.Length).Slice(offset)); else gpu!.Write(b.Gpu,offset,bytes);
+            Touch(b);}
+    }
+    internal void Read(DmaBuffer b,int offset,Span<byte> bytes)
+    {
+        lock(gate){Check(b);Range(b,offset,bytes.Length);
+            if(b.Ram!=null) b.Ram.Span(b.Length).Slice(offset,bytes.Length).CopyTo(bytes); else gpu!.Read(b.Gpu,offset,bytes);
+            Touch(b);}
+    }
+    internal void WithCpuSpan(DmaBuffer b,CpuSpanAction action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        lock(gate){Check(b);
+            if(!Demote(b)) throw new OutOfMemoryException("CPU lease exceeds RAM budget");
+            inCallback=true;
+            try { action(b.Ram!.Span(b.Length)); } finally {inCallback=false;Touch(b);}
+        }
+    }
+    private bool Demote(DmaBuffer b)
+    {
+        if(b.Ram!=null) return true;
+        if(b.Length>options.RamBudget-ramBytes) return false;
+        var ram=new RamBlock(b.Length);
+        try {gpu!.Read(b.Gpu,0,ram.Span(b.Length));gpu.Free(b.Gpu);}
+        catch {ram.Dispose();throw;}
+        b.Gpu=0;b.Ram=ram;gpuBytes-=b.Length;ramBytes+=b.Length;return true;
+    }
+    internal bool TryDemote(DmaBuffer b)
+    { lock(gate){Check(b);if(!Demote(b))return false;Touch(b);gpu?.Trim();return true;} }
+    private void EvictTo(long target)
+    {
+        foreach(var b in objects.Where(x=>x.Ram==null).OrderBy(x=>x.LastUse).ToArray()) {
+            if(gpuBytes<=target)break;
+            Demote(b);
+        }
+        gpu?.Trim();
+    }
+    public long TrimGpuTo(long targetBytes)
+    {
+        if(targetBytes<0)throw new ArgumentOutOfRangeException(nameof(targetBytes));
+        lock(gate){CheckOpen();EvictTo(targetBytes);return gpuBytes;}
+    }
+    // Admission is conservative when telemetry exists. The driver can
+    // still change its budget at any time; this is not a reservation.
+    internal bool TryPromote(DmaBuffer b)
+    {
+        lock(gate){
+            Check(b);if(b.Ram==null){Touch(b);return true;}
+            if(gpu==null || b.Length>options.VramBudget)return false;
+            ulong id=0;
+            try {
+                EvictTo(options.VramBudget-b.Length);
+                if(b.Length>options.VramBudget-gpuBytes)return false;
+                var available=gpu.Available;
+                ulong required=(ulong)options.GpuHeadroom+(ulong)b.Length;
+                if(available!=ulong.MaxValue && available<required)return false;
+                id=gpu.Allocate(b.Length);
+                gpu.Write(id,0,b.Ram.Span(b.Length));
+            } catch(InvalidOperationException) {
+                if(id!=0)gpu.Free(id);
+                gpu.Trim();return false;
+            }
+            b.Ram.Dispose();b.Ram=null;b.Gpu=id;
+            ramBytes-=b.Length;gpuBytes+=b.Length;Touch(b);return true;
+        }
+    }
+    public HeapStats GetStats()
+    {
+        lock(gate){CheckOpen();var available=gpu?.Available;
+            return new(ramBytes,gpuBytes,objects.Count,available==ulong.MaxValue?null:available);}
+    }
+    internal void Release(DmaBuffer b)
+    {
+        lock(gate){
+            if(b.Released)return;
+            Check(b);
+            if(b.Ram!=null){b.Ram.Dispose();b.Ram=null;ramBytes-=b.Length;}
+            else {gpu!.Free(b.Gpu);b.Gpu=0;gpuBytes-=b.Length;}
+            b.Released=true;objects.Remove(b);
+        }
+    }
+    public void Dispose()
+    {
+        lock(gate){
+            if(disposed)return;CheckOpen();
+            // Closing the native context also frees cached slabs and any
+            // live GPU handles. RAM blocks retain SafeHandle finalizers.
+            foreach(var b in objects){b.Ram?.Dispose();b.Ram=null;b.Gpu=0;b.Released=true;}
+            objects.Clear();gpu?.Dispose();ramBytes=gpuBytes=0;disposed=true;
+        }
+    }
+}

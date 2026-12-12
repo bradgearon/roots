@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(roots_dotnet_memory LANGUAGES CXX)
+find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
+add_library(roots_memory_native SHARED bridge.cpp)
+target_compile_features(roots_memory_native PRIVATE cxx_std_17)
+target_link_libraries(roots_memory_native PRIVATE Vulkan::Vulkan Threads::Threads)
+target_compile_definitions(roots_memory_native PRIVATE NOMINMAX)
