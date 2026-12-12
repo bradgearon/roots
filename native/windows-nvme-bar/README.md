@@ -167,3 +167,36 @@ For real model qualification, continue to use the existing full-model
 acceptance script with --compare-single-tensor. The model reader retains
 mandatory verification and now reports GPU verification and fallback
 copy times separately from the storage queue read time.
+
+## v6: bounded large-allocation route sweep
+
+Reuse the existing Vulkan-only scratch probe rather than re-enable raw
+mapped file reads in the production loader. Each route uses a real
+coherent device-local Vulkan buffer, full canary verification before
+transfer and independent GPU queue readback after timing. Verification
+is windowed at 16 MiB so a 4 GiB GPU allocation does not need a 4 GiB
+reference or readback buffer. Allocation failure is an experimental
+result, not a fallback. All source files remain read-only.
+
+    cmake -S native/windows-nvme-bar -B build/windows-nvme-bar -A x64
+    cmake --build build/windows-nvme-bar --config Release
+    python .\\tests\\vulkan-memory-route-sweep.py --engine .\\build\\windows-nvme-bar\\Release\\roots-nvme-bar-check.exe --model R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf --device 0 --include-direct --repeats 3
+
+Routes: mapped-cpu = ordinary buffered file reads into a 16 MiB host
+window then CPU memcpy to VRAM; queued-staged = current 64 MiB/QD4/256 MiB
+RAM ring with overlapped unbuffered I/O and completed-chunk CPU copy;
+direct-experimental = unbuffered overlapped ReadFile into the GPU mapping
+(no application staging). The last route is explicitly opt-in and stops
+at the first failed attempt unless the caller overrides the guard.
+GPU mismatch is never upgraded by a diagnostic flush. Each trial is a
+separate process, and invalid/failed/timeout results are retained.
+
+Default sizes 4,16,64,256,1024,4096 MiB; sizes beyond source length at
+selected offset are skipped. In particular a ~4.06 decimal GB GGUF
+cannot supply a 4 GiB slice. Use a larger regular NVMe GGUF for that test.
+The report includes wall and process CPU time, copy time, I/O counts,
+staging capacity, verification latency and first failing window. No
+physical bus or DRAM traffic counters are available in this probe.
+Even a successful direct experiment remains native_p2p_qualified=false.
+The shared Windows queue still drains/cancels on error. No changes to
+production route selection or existing llama engine defaults.

@@ -145,7 +145,7 @@ struct gpu_state {
         }
         if (instance) vkDestroyInstance(instance, nullptr);
     }
-    void init(uint32_t selected, DWORD bytes) {
+    void init(uint32_t selected, VkDeviceSize bytes) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Roots native Vulkan NVMe experiment";
         app.apiVersion = VK_API_VERSION_1_1;
@@ -257,7 +257,7 @@ struct gpu_state {
         if (readback_memory) { vkFreeMemory(device,readback_memory,nullptr); readback_memory=VK_NULL_HANDLE; }
     }
     bool verify(const char * stage,const std::vector<unsigned char> & expected,
-                const std::vector<unsigned char> * previous=nullptr) {
+                const std::vector<unsigned char> * previous=nullptr,VkDeviceSize source_offset=0) {
         reset_verification();
         const VkDeviceSize bytes=expected.size();
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -298,7 +298,7 @@ struct gpu_state {
         ready.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED; ready.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
         ready.buffer=buffer; ready.size=VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&ready,0,nullptr);
-        VkBufferCopy region{0,0,bytes};
+        VkBufferCopy region{source_offset,0,bytes};
         vkCmdCopyBuffer(cmd,buffer,readback,1,&region);
         VkBufferMemoryBarrier done{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; done.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
@@ -320,19 +320,130 @@ struct gpu_state {
         return inspect(stage,result,expected,previous);
     }
 };
+// v6: large, isolated route qualification with bounded verification RAM.
+// GPU allocation is the full requested size; reference/canary/readback
+// allocations are bounded to a 16 MiB window. No model data is published.
+enum class transfer_route { none, mapped_cpu, queued_staged, direct_experimental };
+const char* route_name(transfer_route r) {
+    switch(r) {
+        case transfer_route::mapped_cpu:return "mapped_cpu";
+        case transfer_route::queued_staged:return "queued_staged";
+        case transfer_route::direct_experimental:return "direct_experimental";
+        default:return "none";
+    }
+}
+double elapsed(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+}
+uint64_t cpu_ticks() {
+    FILETIME creation{},exit{},kernel{},user{};
+    win(GetProcessTimes(GetCurrentProcess(),&creation,&exit,&kernel,&user)!=FALSE,"process CPU time");
+    auto ticks=[](FILETIME t){return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+    return ticks(kernel)+ticks(user);
+}
+void exact_read(HANDLE file,uint64_t at,std::vector<unsigned char>& b) {
+    seek(file,at);DWORD got=0;
+    win(ReadFile(file,b.data(),DWORD(b.size()),&got,nullptr)!=FALSE,"buffered reference read");
+    if(got!=b.size())fail("short buffered reference read");
+}
+void fill_canary(std::vector<unsigned char>& b,uint64_t at) {
+    for(size_t i=0;i<b.size();++i) b[i]=static_cast<unsigned char>(1+((at+i)*131ull+(at+i)/4096)%255);
+}
+int run_route(gpu_state& gpu,HANDLE reference,HANDLE input,uint64_t offset,uint64_t length,
+              size_t alignment,wds_nvme::settings cfg,transfer_route route) {
+    constexpr size_t window=16*MiB;
+    auto* dst=static_cast<unsigned char*>(gpu.host);
+    std::vector<unsigned char> b,pattern;
+    b.reserve(window);pattern.reserve(window);
+    // Every byte starts with a verified canary, including distant pages.
+    const auto canary_start=std::chrono::steady_clock::now();
+    for(uint64_t at=0;at<length;){
+        auto k=size_t(std::min<uint64_t>(window,length-at));
+        pattern.resize(k);fill_canary(pattern,at);
+        std::memcpy(dst+size_t(at),pattern.data(),k);at+=k;
+    }
+    gpu.flush_host();
+    for(uint64_t at=0;at<length;){
+        auto k=size_t(std::min<uint64_t>(window,length-at));
+        pattern.resize(k);fill_canary(pattern,at);
+        if(!gpu.verify("route_canary_gpu",pattern,nullptr,at))fail("canary GPU copy failed");
+        at+=k;
+    }
+    gpu.reset_verification();
+    std::printf("route_canary_ms=%.3f route=%s allocation_bytes=%llu verification_window_bytes=%zu\n",
+        elapsed(canary_start),route_name(route),(unsigned long long)length,window);
+    std::puts("route_transfer_attempted=true");
+    std::fflush(stdout);
+    wds_nvme::stats io{};
+    const auto cpu=cpu_ticks();
+    const auto begin=std::chrono::steady_clock::now();
+    bool ok=true;
+    double copy_ms=0;
+    if(route==transfer_route::mapped_cpu){
+        for(uint64_t at=0;at<length;){
+            const auto k=size_t(std::min<uint64_t>(window,length-at));
+            b.resize(k);exact_read(reference,offset+at,b);
+            auto start=std::chrono::steady_clock::now();
+            std::memcpy(dst+size_t(at),b.data(),k);
+            copy_ms+=elapsed(start);
+            at+=k;io.completed+=k;++io.requests;
+        }
+        gpu.flush_host();
+    } else {
+        cfg.stage_to_destination=route==transfer_route::queued_staged;
+        cfg.streaming_copy=false;
+        wds_nvme::queue queue;
+        ok=queue.run(input,offset,dst,size_t(length),alignment,cfg,io);
+        copy_ms=io.copy_ms;
+        // queue has joined all requests before releasing any staging.
+    }
+    const double ms=elapsed(begin),cpu_ms=double(cpu_ticks()-cpu)/10000.0;
+    std::printf("route_result=%s requested_bytes=%llu completed_bytes=%llu transfer_ms=%.3f cpu_ms=%.3f copy_ms=%.3f requests=%llu peak_pending=%zu peak_pending_bytes=%zu staging_capacity_bytes=%zu staged_io_bytes=%llu win32_error=%lu native_p2p_qualified=false\n",
+        route_name(route),(unsigned long long)length,(unsigned long long)io.completed,ms,cpu_ms,copy_ms,
+        (unsigned long long)io.requests,io.peak_pending,io.peak_pending_bytes,
+        route==transfer_route::mapped_cpu?window:io.staging_capacity,(unsigned long long)io.staged_bytes,io.error);
+    if(!ok||io.completed!=length)fail("route read rejected or incomplete");
+    // Independent GPU queue readback of every byte. No CPU BAR scan.
+    // A flush after failure is diagnostic only; never upgrade a mismatch.
+    const auto verify_start=std::chrono::steady_clock::now();
+    uint64_t verified=0;
+    for(uint64_t at=0;at<length;){
+        const auto k=size_t(std::min<uint64_t>(window,length-at));
+        b.resize(k);pattern.resize(k);exact_read(reference,offset+at,b);fill_canary(pattern,at);
+        if(!gpu.verify("route_gpu_readback",b,&pattern,at)){
+            std::printf("route_mismatch_window_offset=%llu\n",(unsigned long long)at);
+            break;
+        }
+        verified+=k;at+=k;
+    }
+    std::printf("route_verification=%s verified_bytes=%llu verification_ms=%.3f gpu_copy_verified=%s native_p2p_qualified=false\n",
+        route_name(route),(unsigned long long)verified,elapsed(verify_start),verified==length?"true":"false");
+    return verified==length?0:1;
+}
 }
 
 int wmain(int argc, wchar_t ** argv) {
-    std::puts("Roots NVMe BAR Vulkan-only experiment v5: native_p2p_qualified=false");
+    std::puts("Roots NVMe BAR Vulkan-only experiment v6: native_p2p_qualified=false");
     try {
-        if (argc<2) fail("usage: roots-nvme-bar-check MODEL.gguf [device] [offset] [bytes] [--qd N] [--chunk-kib N] [--sync] [--buffered] [--host-staged] [--cpu-check] [--compare-queues] [--repeats N] [--tensor-kib N]");
+        if (argc<2) fail("usage: roots-nvme-bar-check MODEL.gguf [device] [offset] [bytes] [--qd N] [--chunk-kib N] [--sync] [--buffered] [--host-staged] [--cpu-check] [--compare-queues] [--repeats N] [--tensor-kib N] [--route mapped-cpu|queued-staged|direct-experimental] [--budget-mib N]");
         bool buffered=false, synchronous=false, staged=false, compare=false, cpu_check=false;
+        transfer_route route=transfer_route::none;
         size_t repeats=5, tensor_kib=1024;
         auto config=wds_nvme::from_environment();
         uint64_t positional[]={UINT32_MAX,4*MiB,4*MiB};
         size_t npos=0;
         for (int i=2;i<argc;++i) {
-            if (!std::wcscmp(argv[i],L"--buffered")) buffered=true;
+            if (!std::wcscmp(argv[i],L"--route")) {
+                if(++i>=argc||route!=transfer_route::none)fail("specify one route");
+                if(!std::wcscmp(argv[i],L"mapped-cpu"))route=transfer_route::mapped_cpu;
+                else if(!std::wcscmp(argv[i],L"queued-staged"))route=transfer_route::queued_staged;
+                else if(!std::wcscmp(argv[i],L"direct-experimental"))route=transfer_route::direct_experimental;
+                else fail("unknown route");
+            } else if (!std::wcscmp(argv[i],L"--budget-mib")) {
+                if(++i>=argc)fail("missing budget");
+                auto n=number(argv[i]);if(n<64||n>256)fail("budget must be 64..256 MiB");
+                config.budget=size_t(n)*MiB;
+            } else if (!std::wcscmp(argv[i],L"--buffered")) buffered=true;
             else if (!std::wcscmp(argv[i],L"--sync")) synchronous=true;
             else if (!std::wcscmp(argv[i],L"--host-staged")) staged=true;
             else if (!std::wcscmp(argv[i],L"--cpu-check")) cpu_check=true;
@@ -355,7 +466,7 @@ int wmain(int argc, wchar_t ** argv) {
             } else if (!std::wcscmp(argv[i],L"--chunk-kib")) {
                 if (++i>=argc) fail("missing chunk size");
                 const auto n=number(argv[i]);
-                if (n<4||n>16*1024) fail("chunk size must be 4..16384 KiB");
+                if (n<4||n>64*1024) fail("chunk size must be 4..65536 KiB");
                 config.chunk=size_t(n)*1024;
             } else {
                 if (npos==3) fail("too many positional arguments");
@@ -364,9 +475,15 @@ int wmain(int argc, wchar_t ** argv) {
         }
         if (compare&&(synchronous||buffered||staged||cpu_check)) fail("compare-queues requires unbuffered mapped-GPU mode without CPU inspection");
         const auto device=positional[0],offset=positional[1],length=positional[2];
-        if (device>UINT32_MAX || length<4096 || length>128*MiB || length%4 || offset>INT64_MAX)
-            fail("device/range out of bounds; maximum read is 128 MiB");
-        DWORD bytes = static_cast<DWORD>(length);
+        if(route!=transfer_route::none && (compare||synchronous||buffered||staged||cpu_check))
+            fail("--route is exclusive with legacy mode flags");
+        if(route==transfer_route::none && (config.chunk>16*MiB||config.budget!=64*MiB))
+            fail("legacy modes retain 16 MiB chunk / 64 MiB budget limits");
+        const uint64_t limit=route==transfer_route::none?128*MiB:4096*MiB;
+        if (device>UINT32_MAX || length<4096 || length>limit || length%4 || offset>INT64_MAX)
+            fail("device/range out of bounds (legacy max 128 MiB, route max 4096 MiB)");
+        // Legacy single-read path uses DWORD; large routes return before it.
+        DWORD bytes = length<=MAXDWORD?static_cast<DWORD>(length):0;
         handle reference, input;
         reference.h = CreateFileW(argv[1], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         win(reference.valid(), "open read-only GGUF");
@@ -382,6 +499,7 @@ int wmain(int argc, wchar_t ** argv) {
         win(ReadFile(reference.h, magic.data(), DWORD(magic.size()), &got, nullptr) != FALSE, "GGUF magic");
         if (got != magic.size() || std::memcmp(magic.data(), "GGUF", 4)) fail("not GGUF");
         require_nvme(reference.h);
+        if(route==transfer_route::mapped_cpu)buffered=true;
         input.h = ReOpenFile(reference.h, GENERIC_READ, FILE_SHARE_READ,
             (buffered?0:FILE_FLAG_NO_BUFFERING)|(synchronous?0:FILE_FLAG_OVERLAPPED));
         win(input.valid(), buffered ? "open buffered GGUF" : "open unbuffered GGUF");
@@ -397,12 +515,14 @@ int wmain(int argc, wchar_t ** argv) {
         if (!buffered && (!sectors.LogicalBytesPerSector || !sector || offset % sector || length % sector))
             fail("read offset and size must be sector aligned");
         gpu_state gpu;
-        gpu.init(static_cast<uint32_t>(device), bytes);
+        gpu.init(static_cast<uint32_t>(device), length);
         auto residue=reinterpret_cast<uintptr_t>(gpu.host)%pointer_alignment;
         std::printf("read_mode=%s sector_bytes=%llu pointer_alignment=%llu pointer_residue=%llu\n",
             buffered?"buffered":"unbuffered",static_cast<unsigned long long>(sector),
             static_cast<unsigned long long>(pointer_alignment),static_cast<unsigned long long>(residue));
-        if (!buffered && residue) fail("BAR mapping not aligned for direct I/O");
+        if (!buffered && residue && route!=transfer_route::queued_staged) fail("BAR mapping not aligned for direct I/O");
+        if(route!=transfer_route::none)
+            return run_route(gpu,reference.h,input.h,offset,length,size_t(pointer_alignment),config,route);
         // Initialize every byte to a nonzero varying canary. Confirm CPU
         // stores and GPU copy are correct BEFORE attempting external I/O.
         // No expected GGUF bytes are copied to the destination here.
