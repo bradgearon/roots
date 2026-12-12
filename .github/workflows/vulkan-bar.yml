@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'scripts/Resolve-VulkanShaderBuild.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Build-PoeticQuest.ps1', 'scripts/Apply-LlamaInferenceStream.ps1', 'tests/check-inference-stream-patch.ps1', 'scripts/Resolve-VulkanShaderBuild.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,6 +15,7 @@ jobs:
         run: |
           ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
           ./scripts/Build-PoeticQuest.ps1 -Source "$PWD/build/llama-vulkan-b11960" -Backend Vulkan -PatchOnly
+          ./tests/check-inference-stream-patch.ps1 -SourceDir build/llama-vulkan-b11960
           git -C build/llama-vulkan-b11960 diff --check
           if ($LASTEXITCODE -ne 0) { throw "Patch check failed" }
           $loader=Get-Content build/llama-vulkan-b11960/src/llama-model-loader.cpp -Raw

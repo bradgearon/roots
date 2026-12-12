@@ -4,9 +4,15 @@ $ErrorActionPreference='Stop'
 # model loader ABI or bypass GGML's graph allocator / synchronization.
 function Edit-Exact($Path,$Marker,$Old,$New){
     $p=Join-Path $SourceDir $Path
+    # Normalize BOTH source and here-string literals. Git autocrlf can
+    # otherwise make a valid multiline anchor impossible to match.
     $s=[IO.File]::ReadAllText($p).Replace("`r`n","`n")
+    $Old=$Old.Replace("`r`n","`n")
+    $New=$New.Replace("`r`n","`n")
     if($s.Contains($Marker)){return}
-    if($s.IndexOf($Old) -lt 0 -or $s.IndexOf($Old) -ne $s.LastIndexOf($Old)){throw "Inference stream patch anchor mismatch: $Path"}
+    $first=$s.IndexOf($Old,[StringComparison]::Ordinal)
+    $last=$s.LastIndexOf($Old,[StringComparison]::Ordinal)
+    if($first -lt 0 -or $first -ne $last){throw "Inference stream patch anchor mismatch: $Path (marker=$Marker first=$first last=$last)"}
     [IO.File]::WriteAllText($p,$s.Replace($Old,$New),[Text.UTF8Encoding]::new($false))
 }
 # Expose ONLY the explicit Vulkan host buffer, not every backend's host buffer.
