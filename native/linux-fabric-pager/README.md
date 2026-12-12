@@ -52,3 +52,17 @@ Run `./heap-demo --mib 64`, `./heap-demo --mib 64 --dense`, `./heap-demo --ram -
 Build: `g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror execution-demo.cpp -ldl -o execution-demo`
 
 Run `./execution-demo --mib 64 --rounds 16` or `./execution-demo --mib 256 --rounds 32`. The demo uses a dynamically JIT-compiled CUDA PTX kernel to increment every 32-bit word on the registered GPU allocation, compares a single-thread native RAM loop, verifies every word, and checks CPU writes survive the explicit handoff and subsequent GPU operation. No CUDA toolkit required; a compatible driver and PTX JIT are required. Timings distinguish allocation, kernel module setup, synchronized kernel execution, whole operation, and CPU verification/refault. Logical bandwidth counts one read plus one write per word per round; it is not measured physical memory bandwidth. The first launch may include initialization overhead. This is a synthetic GPU-suitable workload, not a general CPU or OS speedup benchmark. No changes to default placement policy, paging defaults or core DMA. Compilation, PTX JIT and runtime need validation on target WSL.
+
+## Execution router and context-local kernel caching
+
+`linux-execution-router.h` exposes a synchronous increment_u32 operation with automatic, CPU and native policies. Register native callbacks by exact device ID and operation. GPU-resident allocations prefer an available native backend, small fully cached workloads may use CPU, and ordinary RAM uses CPU. The minimum work threshold is configurable (bytes times rounds); no calibrated crossover, automatic migration, Vulkan backend, generic instruction translation, or multi-core CPU scheduling yet. Unsupported forced native operations reject before mutation; errors do not rerun potentially mutating work. Existing exclusive-access rules apply.
+
+`router-demo.cpp` uses a demo-local CUDA provider with one module/function cached per context. The context owns module cleanup. The test checks repeated GPU dispatch without host cache, CPU fallback when the registered device budget is full, a small CPU allocation, unavailable native rejection, full-buffer validation and a CPU-to-GPU handoff. Existing execution-demo remains unchanged. Build and run:
+
+```sh
+g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror router-demo.cpp -ldl -o router-demo
+./router-demo --mib 64 --rounds 16 --batches 5
+./router-demo --mib 256 --rounds 32 --batches 3
+```
+
+First-batch module setup may involve driver JIT; later batches should report cache hits. Module caching is process/context local, not a daemon or cross-process cache. Compilation and runtime are pending target validation.

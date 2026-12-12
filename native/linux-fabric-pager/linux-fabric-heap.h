@@ -104,6 +104,18 @@ public:
         f_.with_allocation(*b.source,b.requested,std::forward<F>(fn));
         return written;
     }
+    struct allocation_info {
+        size_t requested;
+        std::string device;
+        address_space space;
+        bytes cached_host;
+    };
+    allocation_info describe(const unsigned char* ptr) const {
+        const auto& b=*blocks_.at(const_cast<unsigned char*>(ptr));
+        return {b.requested,b.source?b.source->hardware_id:std::string{},
+            b.source?b.source->space:address_space::system_memory,
+            b.pager?b.pager->host_bytes():0};
+    }
     bool is_paged(const unsigned char* ptr) const {
         return bool(blocks_.at(const_cast<unsigned char*>(ptr))->pager);
     }
