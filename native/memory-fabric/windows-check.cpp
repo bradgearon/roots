@@ -20,9 +20,15 @@ int main(int argc,char** argv){
         auto again=load_windows_file(f,"ram",path,streaming,&ring);
         f.download(again.location,got.data(),got.size());
         if(got!=expected||!again.streamed_bytes||again.staging_allocations||!again.retained_staging_bytes)throw std::runtime_error("reusable streaming ring");
-        f.release(again.location);ring.trim();
+        f.release(again.location);
+        auto split=normal;split.split_publication=true;
+        auto piped=load_windows_file(f,"ram",path,split,&ring);
+        f.download(piped.location,got.data(),got.size());
+        if(got!=expected||!piped.worker_copies||!piped.peak_publishing||piped.staging_allocations)throw std::runtime_error("split publication");
+        f.release(piped.location);ring.trim();
         f.add_device("seg",std::make_shared<segmented_provider>(std::make_shared<ram_provider>(),3*1024*1024+17),32*1024*1024);
-        auto segmented=load_windows_file(f,"seg",path);
+        split.streaming_copy=true;
+        auto segmented=load_windows_file(f,"seg",path,split,&ring);
         f.download(segmented.location,got.data(),got.size());
         if(got!=expected||segmented.unbuffered+segmented.buffered!=expected.size())throw std::runtime_error("segmented ingress bytes");
         f.release(segmented.location);

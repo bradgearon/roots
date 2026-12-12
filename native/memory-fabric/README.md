@@ -320,3 +320,21 @@ ReadFile submission, waiting for events, and retrieving completion,
 plus synchronous and pending request counts. These are CPU-thread wall
 clock durations, not hardware busy counters; I/O may overlap copy time.
 All modes retain the staged path and full GPU verification.
+
+### Experimental split CPU publication
+
+Queue sweep on RTX 5080: all 12 trials verified. Median GB/s at
+8/32,16/16,32/8,64/4 were 5.464,5.819,5.941,5.431. The 64/4 fast run
+had 570 ms copy and 445 ms wait, versus 1118–1170 ms copy and 11–14 ms
+wait in slow runs. Readback and canary durations also varied; the cause
+is not established. Keep existing defaults.
+
+The optional final argument publication=inline|worker|compare enables
+one separate publication thread. IO slots remain bounded by the same
+budget and cannot be reused until their copy is fenced and acknowledged.
+Failed reads cancel and join pending IO and join the publisher before
+returning. Worker startup is included in ingress time; no extra staging
+ring or physical DMA. Copy time now overlaps submission/wait and is not
+additive in worker mode. publication_wait_ms is the subset of waits that
+returned on the publication event, not exclusively time waiting for CPU.
+Normal inline remains default. Compare only one variable at a time.

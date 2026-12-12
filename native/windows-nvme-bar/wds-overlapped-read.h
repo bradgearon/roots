@@ -13,6 +13,8 @@
 #include <utility>
 #include <cstring>
 #include <chrono>
+#include <atomic>
+#include <thread>
 #include <immintrin.h>
 
 namespace wds_nvme {
@@ -29,6 +31,7 @@ struct settings {
     size_t budget=max_inflight;
     bool stage_to_destination=false; // ordinary RAM callers may read directly
     bool streaming_copy=false; // experimental x64 non-temporal publication
+    bool split_publication=false; // experimental: one separate CPU copy worker
 };
 inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
     const char * p=std::getenv(name);
@@ -70,6 +73,9 @@ struct stats {
     double copy_ms=0;
     double submit_ms=0,wait_ms=0,completion_ms=0;
     uint64_t synchronous_requests=0,pending_requests=0;
+    size_t peak_publishing=0;
+    uint64_t worker_copies=0;
+    double publication_wait_ms=0;
 };
 // Each entry has its own file offset and actual destination. No merged
 // reads may spill over tensor boundaries or into neighboring allocations.
@@ -157,6 +163,68 @@ class queue {
         bool active=false;
     };
     std::array<slot,max_depth> slots{};
+    // Each slot has a single owner: IO thread -> publication worker -> IO
+    // thread. The worker never calls ReadFile or reuses a slot. Its release
+    // store follows the CPU store fence, and the IO thread acquires it.
+    struct publisher {
+        std::array<slot,max_depth>& slots;
+        std::array<std::atomic<unsigned>,max_depth> states;
+        std::atomic<bool> stopping{false};
+        HANDLE work=nullptr,done=nullptr;
+        std::thread thread;
+        uint64_t streamed=0,staged=0,copies=0;
+        double ms=0;
+        explicit publisher(std::array<slot,max_depth>& s):slots(s){
+            for(auto& v:states)v.store(0,std::memory_order_relaxed);
+        }
+        publisher(const publisher&)=delete;
+        ~publisher(){join();if(work)CloseHandle(work);if(done)CloseHandle(done);}
+        bool start(size_t depth,bool streaming,DWORD& error) noexcept{
+            work=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if(!work){error=GetLastError();return false;}
+            done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if(!done){error=GetLastError();return false;}
+            try {
+                thread=std::thread([this,depth,streaming]{
+                    for(;;){
+                        // Observe stop before scanning: all jobs were queued
+                        // before the owner's release-store of stop.
+                        const bool stop=stopping.load(std::memory_order_acquire);
+                        for(size_t j=0;j<depth;++j){
+                            if(states[j].load(std::memory_order_acquire)!=1)continue;
+                            auto& s=slots[j];
+                            auto t=std::chrono::steady_clock::now();
+                            streamed+=copy_completed(s.destination,s.staging,s.expected,streaming);
+                            _mm_sfence(); // fence on the actual writer core
+                            ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+                            staged+=s.expected;++copies;
+                            states[j].store(2,std::memory_order_release);
+                            SetEvent(done);
+                        }
+                        if(stop)return;
+                        WaitForSingleObject(work,INFINITE);
+                    }
+                });
+            }catch(...){error=ERROR_NOT_ENOUGH_MEMORY;return false;}
+            return true;
+        }
+        void submit(size_t j) noexcept{
+            states[j].store(1,std::memory_order_release);SetEvent(work);
+        }
+        bool busy(size_t j) const noexcept{return states[j].load(std::memory_order_acquire)!=0;}
+        bool reap(size_t j) noexcept{
+            if(states[j].load(std::memory_order_acquire)!=2)return false;
+            states[j].store(0,std::memory_order_relaxed);return true;
+        }
+        void join() noexcept{
+            if(thread.joinable()){stopping.store(true,std::memory_order_release);SetEvent(work);thread.join();}
+        }
+        void account(stats& out) noexcept{
+            join();out.streamed_bytes+=streamed;out.staged_bytes+=staged;
+            out.completed+=staged;out.copy_ms+=ms;out.worker_copies+=copies;
+            streamed=staged=copies=0;ms=0;
+        }
+    };
     void * scratch=nullptr;
     size_t scratch_size=0;
     uint64_t scratch_allocations_=0;
@@ -265,7 +333,10 @@ public:
             out.staging_capacity=capacity;
             for (size_t i=0;i<depth;++i) slots[i].staging=base+i*largest_request;
         }
-        size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0;
+        const bool split=cfg.stage_to_destination&&cfg.split_publication;
+        publisher worker(slots);
+        if(split&&!worker.start(depth,cfg.streaming_copy,out.error))return false;
+        size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0,publishing=0;
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
             const auto completed_start=std::chrono::steady_clock::now();
@@ -276,6 +347,10 @@ public:
             if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=completion_error; return false; }
             if (got!=s.expected) { out.error=ERROR_HANDLE_EOF; return false; }
+            if(split){
+                ++publishing;out.peak_publishing=std::max(out.peak_publishing,publishing);
+                worker.submit(static_cast<size_t>(&s-slots.data()));return true;
+            }
             if (cfg.stage_to_destination) {
                 // Only copy bytes from a completed request with an exact
                 // length. The slot is not resubmitted until this copy ends.
@@ -287,12 +362,13 @@ public:
             out.completed+=got;
             return true;
         };
-        auto abort=[&]()->bool { drain(file); if (cfg.stage_to_destination) _mm_sfence(); return false; };
-        while (next<count || pending) {
+        auto abort=[&]()->bool { drain(file); if(split)worker.account(out); if (cfg.stage_to_destination) _mm_sfence(); return false; };
+        while (next<count || pending || publishing) {
+            if(split)for(size_t j=0;j<depth;++j)if(worker.reap(j))--publishing;
             for (size_t i=0;i<depth && next<count;++i) {
                 auto & s=slots[i];
-                if (s.active) continue;
-                while (!s.active && next<count) {
+                if (s.active || (split&&worker.busy(i))) continue;
+                while (!s.active && !(split&&worker.busy(i)) && next<count) {
                     if (!ResetEvent(s.event)) { out.error=GetLastError(); return abort(); }
                     const auto & r=regions[next];
                     s.ov={}; s.ov.hEvent=s.event;
@@ -328,23 +404,29 @@ public:
                     }
                 }
             }
-            if (!pending) continue;
-            std::array<HANDLE,max_depth> events{};
+            if (!pending&&!publishing) continue;
+            std::array<HANDLE,max_depth+1> events{};
             std::array<size_t,max_depth> index{};
             DWORD ready=0;
             for (size_t i=0;i<depth;++i) if (slots[i].active) {
                 events[ready]=slots[i].event; index[ready]=i; ++ready;
             }
+            const DWORD io_events=ready;
+            if(split&&publishing)events[ready++]=worker.done;
             const auto wait_start=std::chrono::steady_clock::now();
             const DWORD waited=WaitForMultipleObjects(ready,events.data(),FALSE,INFINITE);
             const DWORD wait_error=waited==WAIT_FAILED?GetLastError():ERROR_GEN_FAILURE;
-            out.wait_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-wait_start).count();
+            const auto waited_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-wait_start).count();
+            out.wait_ms+=waited_ms;
+            if(waited-WAIT_OBJECT_0==io_events&&io_events<ready)out.publication_wait_ms+=waited_ms;
             if (waited-WAIT_OBJECT_0>=ready) {
                 out.error=wait_error;
                 return abort();
             }
-            if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();
+            if(waited-WAIT_OBJECT_0<io_events){if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();}
+            // A publication event only wakes the owner; reap at loop top.
         }
+        if(split)worker.account(out);
         // Publish all CPU stores to write-combined mappings before return.
         if (cfg.stage_to_destination) _mm_sfence();
         if (out.completed!=expected) { out.error=ERROR_HANDLE_EOF; return false; }

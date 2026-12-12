@@ -99,13 +99,16 @@ struct readback {
 }
 int wmain(int argc,wchar_t** argv){
     try{
-        if(argc<2||argc>9)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256]");
+        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare]");
         const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
         const std::wstring mode=argc>5?argv[5]:L"normal";
         if(mode!=L"normal"&&mode!=L"streaming"&&mode!=L"compare")throw std::invalid_argument("copy mode");
         const auto chunk=argc>6?number(argv[6]):64,depth=argc>7?number(argv[7]):4,io_budget=argc>8?number(argv[8]):256;
         if(!chunk||chunk>64||!depth||depth>32||io_budget<64||io_budget>256||chunk*depth>io_budget)
             throw std::invalid_argument("chunk MiB 1..64, depth 1..32, budget MiB 64..256; chunk*depth must fit budget");
+        const std::wstring publication=argc>9?argv[9]:L"inline";
+        if(publication!=L"inline"&&publication!=L"worker"&&publication!=L"compare")throw std::invalid_argument("publication mode");
+        if(publication==L"compare"&&mode==L"compare")throw std::invalid_argument("compare one variable at a time");
         if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
         std::filesystem::path path(argv[1]);
         if(!std::filesystem::is_regular_file(path))throw std::runtime_error("regular file required");
@@ -130,10 +133,11 @@ int wmain(int argc,wchar_t** argv){
             (unsigned long long)n,(unsigned long long)segment,(unsigned long long)count,(unsigned long long)budget);
         std::printf("chunk_mib=%llu queue_depth=%llu staging_budget_mib=%llu\n",(unsigned long long)chunk,(unsigned long long)depth,(unsigned long long)io_budget);
         windows_ingress_context ring;
-        const bytes trials=mode==L"compare"?2*repeats:repeats;
+        const bytes trials=mode==L"compare"||publication==L"compare"?2*repeats:repeats;
         for(bytes trial=1;trial<=trials;++trial){
             const bool streaming=mode==L"streaming"||(mode==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
-            wds_nvme::settings cfg{host_size(depth),host_size(chunk*MiB),host_size(io_budget*MiB),true,streaming};
+            const bool split=publication==L"worker"||(publication==L"compare"&&((trial-1)%4==1||(trial-1)%4==2));
+            wds_nvme::settings cfg{host_size(depth),host_size(chunk*MiB),host_size(io_budget*MiB),true,streaming,split};
             double poison_ms=0;
             auto initialize=[&](allocation& object,bytes offset,bytes length){
                 const auto start=clock_type::now();
@@ -157,6 +161,10 @@ int wmain(int argc,wchar_t** argv){
                 (unsigned long long)loaded.staging_allocations,(unsigned long long)loaded.retained_staging_bytes,poison_ms);
             std::printf("trial=%llu submit_ms=%.3f wait_ms=%.3f completion_ms=%.3f synchronous_requests=%llu pending_requests=%llu\n",
                 (unsigned long long)trial,loaded.submit_ms,loaded.wait_ms,loaded.completion_ms,(unsigned long long)loaded.synchronous_requests,(unsigned long long)loaded.pending_requests);
+            std::printf("trial=%llu publication_mode=%s worker_copies=%llu peak_publishing=%zu publication_wait_ms=%.3f\n",
+                (unsigned long long)trial,split?"worker":"inline",(unsigned long long)loaded.worker_copies,loaded.peak_publishing,loaded.publication_wait_ms);
+            if(split&&!loaded.worker_copies)throw std::runtime_error("publication worker not exercised");
+            if(!split&&loaded.worker_copies)throw std::runtime_error("unexpected publication worker");
             if(streaming&&!loaded.streamed_bytes)throw std::runtime_error("streaming copy was not exercised");
             if(!streaming&&loaded.streamed_bytes)throw std::runtime_error("unexpected streaming copy");
             std::fflush(stdout);
