@@ -6,6 +6,7 @@
 #include "segmented-provider.h"
 #include "vulkan-provider.h"
 #include "vulkan-host-ingress.h"
+#include "vulkan-transfer-queue.h"
 #include <cstdio>
 #include <cwchar>
 #include <limits>
@@ -31,7 +32,7 @@ struct gpu {
     VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
     bool budget_supported=false,host_import_supported=false;
     ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
-    void open(bytes index,bool want_host_import,bool transfer_only=false){
+    void open(bytes index,bool want_host_import,transfer_queue_policy policy=transfer_queue_policy::graphics){
         VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
         vk_check(vkCreateInstance(&ci,nullptr,&instance));
@@ -55,14 +56,12 @@ struct gpu {
         if(want_host_import&&!host_import_supported)throw std::runtime_error("VK_EXT_external_memory_host unavailable; GPU ingress not supported");
         uint32_t nf=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);std::vector<VkQueueFamilyProperties> q(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,q.data());
-        for(uint32_t i=0;i<nf;++i){
+        for(uint32_t i=0;i<nf;++i)
             std::printf("queue_family=%u flags=0x%x queues=%u\n",i,unsigned(q[i].queueFlags),q[i].queueCount);
-            const auto graphics_compute=VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT;
-            const bool match=transfer_only?((q[i].queueFlags&VK_QUEUE_TRANSFER_BIT)&&!(q[i].queueFlags&graphics_compute)):(q[i].queueFlags&graphics_compute)!=0;
-            if(family==UINT32_MAX&&q[i].queueCount&&match)family=i;
-        }
-        if(family==UINT32_MAX)throw std::runtime_error(transfer_only?"no transfer-only Vulkan queue family":"no graphics/compute queue");
-        std::printf("selected_queue_family=%u transfer_only=%d\n",family,int(transfer_only));
+        family=select_transfer_family(q,policy);
+        if(family==UINT32_MAX)throw std::runtime_error("no compatible Vulkan queue family");
+        std::printf("selected_queue_family=%u transfer_only=%d queue_policy=%s\n",family,int(dedicated_transfer(q[family])),
+            policy==transfer_queue_policy::automatic?"auto":policy==transfer_queue_policy::transfer?"transfer":"graphics");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
         std::vector<const char*> extensions;
@@ -149,7 +148,7 @@ struct readback {
 }
 int wmain(int argc,wchar_t** argv){
     try{
-        if(argc<2||argc>12)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped|gpu-rolling|gpu-mapped-rolling] [diagnostics=none|diagnose] [queue=graphics|transfer]");
+        if(argc<2||argc>12)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped|gpu-rolling|gpu-mapped-rolling] [diagnostics=none|diagnose] [queue=auto|graphics|transfer]");
         const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
         const std::wstring mode=argc>5?argv[5]:L"normal";
         if(mode!=L"normal"&&mode!=L"streaming"&&mode!=L"compare")throw std::invalid_argument("copy mode");
@@ -161,11 +160,13 @@ int wmain(int argc,wchar_t** argv){
         const bool rolling=publication==L"gpu-rolling"||publication==L"gpu-mapped-rolling";
         const bool imported_route=publication==L"gpu"||publication==L"gpu-rolling";
         const bool gpu_route=imported_route||publication==L"gpu-mapped"||publication==L"gpu-mapped-rolling";
-        const std::wstring diagnostics=argc>10?argv[10]:L"none",queue_mode=argc>11?argv[11]:L"graphics";
+        const std::wstring diagnostics=argc>10?argv[10]:L"none",queue_mode=argc>11?argv[11]:(rolling?L"auto":L"graphics");
         if(diagnostics!=L"none"&&diagnostics!=L"diagnose")throw std::invalid_argument("diagnostics mode");
-        if(queue_mode!=L"graphics"&&queue_mode!=L"transfer")throw std::invalid_argument("queue mode");
-        const bool diagnose=diagnostics==L"diagnose",transfer_only=queue_mode==L"transfer";
-        if((diagnose||transfer_only)&&!rolling)throw std::invalid_argument("diagnostics and transfer queue require rolling GPU route");
+        if(queue_mode!=L"graphics"&&queue_mode!=L"transfer"&&queue_mode!=L"auto")throw std::invalid_argument("queue mode");
+        const bool diagnose=diagnostics==L"diagnose";
+        const auto policy=queue_mode==L"auto"?transfer_queue_policy::automatic:
+            queue_mode==L"transfer"?transfer_queue_policy::transfer:transfer_queue_policy::graphics;
+        if((diagnose||policy!=transfer_queue_policy::graphics)&&!rolling)throw std::invalid_argument("diagnostics and transfer queue require rolling GPU route");
         if(gpu_route&&(mode!=L"normal"||depth<2||depth%2))throw std::invalid_argument("GPU route requires normal mode and even queue depth");
         if(publication==L"compare"&&mode==L"compare")throw std::invalid_argument("compare one variable at a time");
         if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
@@ -183,7 +184,7 @@ int wmain(int argc,wchar_t** argv){
         // of source bytes. Keep this explicit acceptance test bounded.
         if(n%4||n>12*GiB)throw std::runtime_error("benchmark requires file length divisible by 4 and at most 12 GiB");
         const bytes count=1+(n-1)/segment,budget=count*segment;
-        gpu g;g.open(index,imported_route,transfer_only);
+        gpu g;g.open(index,imported_route,policy);
         readback reader(g);reader.init();
         fabric f;auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(g.physical,g.device),segment,budget);
         f.add_device("gpu0",std::make_shared<segmented_provider>(pool,segment),budget);

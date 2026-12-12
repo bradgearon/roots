@@ -437,3 +437,21 @@ and the real model is still independently GPU verified. A transfer-only
 queue, if requested and present, is used for all benchmark GPU operations
 including readback; no queue ownership crossing and no guarantee of a
 particular physical DMA engine. Default graphics/compute queue unchanged.
+
+### Transfer-only queue hardware qualification
+
+RTX 5080, 7,074,929,792-byte file, 64 MiB requests, four rolling slots,
+256 MiB staging: six combined runs passed full independent GPU readback.
+Graphics versus transfer-only queue median GB/s: storage 6.058/6.135;
+GPU-only 9.743/26.433; combined 4.781/6.056. Transfer-only peak combined
+6.097 GB/s, GPU-only peak 26.742 GB/s (synthetic, byte-count-only
+microbenchmark). Median process CPU 140.625/93.750 ms and GPU readback
+854.040/297.250 ms. Runs were sequential, not randomized.
+
+Standalone rolling GPU benchmark now defaults to auto queue selection:
+prefer a transfer-only family, else graphics/compute. Explicit graphics
+or transfer remains available; explicit transfer fails if unavailable.
+The general-purpose selection helper is vulkan-transfer-queue.h, with a
+hardware-independent selection contract test. CPU and wave defaults are
+unchanged. No change to engine device creation, cross-family ownership,
+or production routing. The rolling provider remains caller-synchronized.
