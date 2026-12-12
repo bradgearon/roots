@@ -40,6 +40,8 @@ def storage(text):
     s["metadata_cache"]=[{k:float(v) if "." in v else int(v)
                           for k,v in row.items()}
                          for row in fields(text,"WDS Vulkan metadata cache: ")]
+    s["gpu_publication_bytes"]=sum(int(row.get("gpu_publication_bytes",0)) for row in fields(text,"WDS Vulkan NVMe gpu_publication: "))
+    s["gpu_publication_details"]=fields(text,"WDS Vulkan GPU ingress detail: ")
     return s
 
 def good_storage(s,verify,expected=None,budget=64*2**20):
@@ -66,13 +68,14 @@ def main():
     p.add_argument("--warm-seconds",type=int,default=8)
     p.add_argument("--port",type=int,default=18082)
     p.add_argument("--timeout",type=int,default=120)
+    p.add_argument("--gpu-publication-cache",action="store_true",help="Require actual GPU publication and staging reuse across warm and expired wakes; RAM ring remains device-owned after weight-pool expiry.")
     p.add_argument("--fast",action="store_true",help="No-readback performance run; not full byte qualification")
     opt=p.parse_args()
     if (not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.pool_mib<=65536
         or not 1<=opt.idle_seconds<=60 or not 3<=opt.warm_seconds<=120):
         p.error("Expected explicit Vulkan device, 1..65536 MiB pool, 1..60 s idle, 3..120 s warm retention")
     try:
-        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","64"))
+        budget_mib=int(os.environ.get("WDS_NVME_INFLIGHT_MIB","256" if opt.gpu_publication_cache else "64"))
     except ValueError:
         p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
     if not 64<=budget_mib<=256: p.error("WDS_NVME_INFLIGHT_MIB must be 64..256")
@@ -93,6 +96,13 @@ def main():
                 "WDS_NVME_SECTOR_LAYOUT":"1","WDS_NVME_STREAM":"1","WDS_NVME_PACK_SECTORS":"1",
                 "WDS_NVME_COALESCE":"1","WDS_NVME_METADATA_CACHE":"1","WDS_NVME_TRACE":"0",
                 "WDS_NVME_SERVER_POOL_MIB":str(opt.pool_mib),"WDS_NVME_SERVER_WARM_SECONDS":str(opt.warm_seconds)})
+    env.update({"WDS_NVME_GPU_PUBLICATION":"1" if opt.gpu_publication_cache else "0",
+                "WDS_NVME_GPU_PUBLICATION_FAST":"1" if opt.gpu_publication_cache and opt.fast else "0",
+                "WDS_NVME_GPU_PUBLICATION_CACHE":"1" if opt.gpu_publication_cache else "0"})
+    if opt.gpu_publication_cache:
+        env["WDS_NVME_INFLIGHT_MIB"]=str(budget_mib)
+        env.setdefault("WDS_NVME_CHUNK_KIB","65536")
+        env.setdefault("WDS_NVME_QUEUE_DEPTH","4")
     args=[str(exe),"-m",str(model),"--host","127.0.0.1","--port",str(opt.port),
           "--api-key",secret,"--load-mode","mmap","-ngl","all","--device",opt.device,
           "--split-mode","none","--main-gpu","0","--fit","off","--no-warmup",
@@ -100,7 +110,7 @@ def main():
           "--sleep-idle-seconds",str(opt.idle_seconds),"--no-webui"]
     report={"engine":str(exe),"model":str(model),"pool_mib":opt.pool_mib,
             "idle_seconds":opt.idle_seconds,"warm_seconds":opt.warm_seconds,"fast":opt.fast,
-            "inflight_budget_mib":budget_mib,
+            "inflight_budget_mib":budget_mib,"gpu_publication_cache_requested":opt.gpu_publication_cache,
             "qualified":False,"fast_observed":False,"native_p2p_qualified":False,"log":str(log)}
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(route,payload=None,timeout=2):
@@ -189,7 +199,14 @@ def main():
             parity=report["initial"]["tokens"]==report["warm_wake"]["tokens"]==report["expired_wake"]["tokens"]
             report["identical_tokens"]=parity;report["full_weight_coverage"]=clean
             report["metadata_hits"]=hits
-            success=clean and hits and parity
+            cache_ok=True
+            if opt.gpu_publication_cache:
+                details=[row for r in reports for row in r["gpu_publication_details"]]
+                cache_ok=(all(r["gpu_publication_bytes"]>0 and r["gpu_publication_details"] for r in reports)
+                          and bool(details) and all(row.get("cache_enabled")=="1" and row.get("dedicated_transfer")=="1" for row in details)
+                          and details[0].get("cache_hit")=="0" and all(row.get("cache_hit")=="1" for row in details[1:]))
+                report["gpu_ingress_cache_observed"]=cache_ok
+            success=clean and hits and parity and cache_ok
             report["qualified"]=success and not opt.fast
             report["fast_observed"]=success and opt.fast
         except (RuntimeError,OSError,ValueError,KeyError,StopIteration) as e:

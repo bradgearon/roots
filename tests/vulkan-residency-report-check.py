@@ -10,7 +10,7 @@ spec.loader.exec_module(r)
 def fixture(fast_reloads,metadata=False):
     text=[]
     for i,model in enumerate(("A","B","A","A"),1):
-        verify=int(not fast_reloads or i<=2)
+        verify=int(not fast_reloads)
         n=4096
         hit=int(metadata and i>2)
         text.extend((
@@ -38,6 +38,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert run["passes"][-1]["allocation_ms"]==0.024
         assert run["passes"][-1]["verified_unbuffered"] is not fast
         assert run["passes"][-1]["fast_unbuffered"] is fast
+        assert all(x["verify_requested"]==int(not fast) for x in run["passes"])
+        assert all(x["verified_bytes"]== (0 if fast else 4096) for x in run["passes"])
+        if fast:
+            run["passes"][0]["verify_requested"]=1
+            assert not r.check_passes(run,True)
+            run["passes"][0]["verify_requested"]=0
         assert not r.check_passes(run,not fast)
     log.write_text(fixture(True).replace("tokens=123,456,","tokens=123,457,",1),encoding="utf-8")
     assert not r.check_passes({"exit_code":0,"passes":r.parse(log)},True)

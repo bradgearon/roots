@@ -28,7 +28,7 @@ int main(int argc,char ** argv) {
         auto * reg=ggml_backend_reg_by_name("Vulkan");
         const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
         const bool gpu_cache=reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_cache_trim_v1");
-        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 metadata_cache=1 gpu_ingress_cache=%d\n",int(ok),int(gpu_cache));
+        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 fast_initial_load=1 metadata_cache=1 gpu_ingress_cache=%d\n",int(ok),int(gpu_cache));
         return ok?0:1;
     }
     const bool fast_reloads=argc==6 && std::strcmp(argv[5],"--fast-reloads")==0;
@@ -40,10 +40,10 @@ int main(int argc,char ** argv) {
         const std::string name=argc>3?argv[3]:"Vulkan0";
         const uint64_t mib=argc>4?std::stoull(argv[4]):4096;
         if(mib>65536) throw std::runtime_error("pool-MiB must be 0..65536");
-        // Preserve full verification by default. Fast reload mode still
-        // verifies each distinct model on its first load in this process.
+        // Verification is a separate diagnostic mode. Fast mode skips
+        // readback from the first load onward, including distinct models.
         _putenv_s("WDS_LLAMA_VULKAN_BAR","1");
-        _putenv_s("WDS_LLAMA_VULKAN_BAR_VERIFY","1");
+        _putenv_s("WDS_LLAMA_VULKAN_BAR_VERIFY",fast_reloads?"0":"1");
         _putenv_s("WDS_NVME_SECTOR_LAYOUT","1");
         _putenv_s("WDS_NVME_STREAM","1");
         _putenv_s("WDS_NVME_PACK_SECTORS","1");
@@ -66,7 +66,7 @@ int main(int argc,char ** argv) {
         std::vector<std::string> sequence={argv[1],argv[2],argv[1],argv[1]};
         std::map<std::string,std::vector<llama_token>> expected;
         for(size_t i=0;i<sequence.size();++i) {
-            const bool verify=!fast_reloads || expected.find(sequence[i])==expected.end();
+            const bool verify=!fast_reloads;
             if(_putenv_s("WDS_LLAMA_VULKAN_BAR_VERIFY",verify?"1":"0")!=0)
                 throw std::runtime_error("cannot select readback policy");
             auto p=llama_model_default_params();

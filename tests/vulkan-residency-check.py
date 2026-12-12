@@ -2,9 +2,9 @@
 
 Runs only the supplied native test executable. Each pass must load the
 entire admitted payload with unbuffered reads and match greedy tokens.
-Default mode verifies all bytes on every load. Optional fast reloads
-verify the first load of each model in each process, then compare later
-no-readback reloads. No model file is modified.
+Diagnostic mode verifies all bytes on every load. Fast reload mode
+skips readback on every pass, including the first load, and compares
+repeated greedy tokens. No model file is modified.
 """
 import argparse
 import json
@@ -87,7 +87,7 @@ def check_passes(run, fast_reloads):
     for i,x in enumerate(run["passes"],1):
         if x["pass"]!=i or not x["tokens"]: return False
         first=x["model"] not in reference
-        expected_verify=not fast_reloads or first
+        expected_verify=not fast_reloads
         if not x["verified_unbuffered" if expected_verify else "fast_unbuffered"]:
             return False
         if fast_reloads and x["verify_requested"]!=int(expected_verify): return False
@@ -164,7 +164,7 @@ def main():
     p.add_argument("--timeout",type=int,default=600)
     p.add_argument("--pool-only",action="store_true",help="Diagnose pool release without repeating the no-pool control; not full A/B qualification")
     p.add_argument("--gpu-publication-cache",action="store_true",help="Test real GPU publication and staging ring reuse on four exclusive loads; requires --pool-only.")
-    p.add_argument("--fast-reloads",action="store_true",help="Verify each model on first use, then benchmark no-readback reloads; separate qualification status")
+    p.add_argument("--fast-reloads",action="store_true",help="Skip full byte readback on every load, including the initial load; compare repeated greedy tokens.")
     p.add_argument("--compare-metadata-cache",action="store_true",help="Same-pool A/B: cache disabled then enabled; requires --pool-only")
     p.add_argument("--no-metadata-cache",action="store_true",help="Disable parsed GGUF/vocabulary caching for this run")
     opt=p.parse_args()
@@ -215,8 +215,8 @@ def main():
         p.error("Pool-v7 backend not loaded; rebuild matching binaries with -ResidencyCheck")
     if opt.gpu_publication_cache and "gpu_ingress_cache=1" not in probe.stdout:
         p.error("GPU ingress cache support missing; rebuild matching DLLs with -ResidencyCheck")
-    if opt.fast_reloads and "fast_reloads=1" not in probe.stdout:
-        p.error("Fast reload support missing; rebuild with -ResidencyCheck")
+    if opt.fast_reloads and ("fast_reloads=1" not in probe.stdout or "fast_initial_load=1" not in probe.stdout):
+        p.error("All-pass fast loading support missing; rebuild with -ResidencyCheck")
     if (opt.compare_metadata_cache or opt.no_metadata_cache) and "metadata_cache=1" not in probe.stdout:
         p.error("Metadata-cache support missing; rebuild with -ResidencyCheck")
     control=None if opt.pool_only else run("control",0)
@@ -244,7 +244,7 @@ def main():
             "fast_reloads":opt.fast_reloads,"fast_reload_observed":observed and opt.fast_reloads,
             "fast_reload_qualified":fast_reload_qualified,"control":control,"pooled":pooled,
             "metadata_cache_observed":observed and metadata_hits(pooled),
-            "native_p2p_qualified":False,"note":"Exclusive same-process session. No KV, live inference paging or reuse of weight contents. Fast reloads skip byte readback only after a verified first load and must match its greedy tokens. Cache/driver contention uncontrolled."}
+            "native_p2p_qualified":False,"note":"Exclusive same-process session. No KV, live inference paging or reuse of weight contents. Fast mode skips byte readback on every load; repeated greedy tokens must match the first observed output for each model. Token parity is not byte qualification. Cache/driver contention uncontrolled."}
     if observed:
         warm=[x for x in r if x["hits"]>0 and (not opt.fast_reloads or x["fast_unbuffered"])]
         if warm:

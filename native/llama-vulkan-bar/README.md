@@ -882,3 +882,29 @@ of the device struct to preserve previous member offsets. This is a
 preventive layout change, not proof that an incremental-build mismatch
 caused the failure. No hardware limits are raised or bypassed; an
 individual tensor above the real limit still cannot be allocated.
+
+## Warm GPU publication result and all-pass fast policy
+
+RTX 5080 same-model four-pass pool test completed; first load verified
+4,064,368,808 bytes; all three subsequent no-readback passes matched
+tokens and reused four GPU buffers, the staging ring, GGUF metadata and
+vocabulary. Explicit staging cache trim passed. Median warm load
+714.255 ms, storage 676.751 ms (6.006 GB/s weight throughput), nonstorage
+37.504 ms, allocation 0.029 ms, staging setup 0.020 ms, decode completion
+886.974 ms. No weight-content reuse. This pool-only test did not include
+a no-pool control; fast reloads were not independently byte verified.
+
+Updated policy: --fast-reloads skips readback on ALL loads, including
+the first and any distinct model. It still requires complete successful
+storage accounting, repeated greedy parity, and requested cache hits.
+Use the separate diagnostic mode without --fast-reloads only when
+explicitly testing byte equality. The native capability probe now
+requires fast_initial_load=1 to prevent running an old executable.
+
+The existing real server lifecycle test can also exercise GPU staging:
+    python tests/vulkan-server-residency-check.py --engine <llama-server.exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --gpu-publication-cache --fast
+
+All three server loads skip readback in this mode. The device-owned
+256 MiB RAM staging ring is expected to survive weight pool expiry;
+this test does not implement automatic staging expiry or live inference
+paging. No physical peer DMA claim.
