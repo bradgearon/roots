@@ -261,6 +261,38 @@ int main() {
     if(!q.run(big_in.h,0,big_dst.data(),big_n,1,staged,stats) ||
        stats.staged_bytes!=big_n || std::memcmp(big_dst.data(),big_src.data(),big_n)) return 55;
     for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 56;
+    // Exercise actual FILE_FLAG_NO_BUFFERING with aligned ordinary RAM.
+    // Use 64 KiB alignment (at least the supported physical sector size)
+    // and complete sectors only, so filesystem-specific short-EOF
+    // behavior cannot make the bulk transfer test ambiguous.
+    constexpr size_t disk_align=64*1024;
+    constexpr size_t bulk_n=257*wds_nvme::MiB;
+    struct bulk_memory {
+        void * p=VirtualAlloc(nullptr,bulk_n+disk_align,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        ~bulk_memory(){if(p) VirtualFree(p,0,MEM_RELEASE);}
+    } bulk_dst;
+    if(!bulk_dst.p || reinterpret_cast<uintptr_t>(bulk_dst.p)%disk_align) return 57;
+    file unbuffered_in;
+    unbuffered_in.h=CreateFileW(large.path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,nullptr);
+    if(unbuffered_in.h==INVALID_HANDLE_VALUE) return 58;
+    auto * bulk=static_cast<unsigned char *>(bulk_dst.p);
+    // Nonzero file offsets and reversed submission order exercise the
+    // independent file-offset / destination-offset contract.
+    const wds_nvme::range disk_ranges[]={
+        {128*wds_nvme::MiB,bulk+128*wds_nvme::MiB,128*wds_nvme::MiB},
+        {disk_align,bulk+disk_align,128*wds_nvme::MiB-disk_align}
+    };
+    for(size_t request_mib:{8u,16u,32u,64u}) {
+        const wds_nvme::settings cfg{256/request_mib,request_mib*wds_nvme::MiB,256*wds_nvme::MiB,true};
+        std::memset(bulk,0xcd,bulk_n+disk_align);
+        if(!q.run_many(unbuffered_in.h,disk_ranges,2,disk_align,cfg,stats) ||
+           stats.completed!=256*wds_nvme::MiB-disk_align ||
+           stats.staged_bytes!=stats.completed || stats.staging_capacity>cfg.budget ||
+           std::memcmp(bulk+disk_align,big_src.data()+disk_align,256*wds_nvme::MiB-disk_align)) return 59;
+        for(size_t i=0;i<disk_align;++i) if(bulk[i]!=0xcd) return 60;
+        for(size_t i=256*wds_nvme::MiB;i<bulk_n+disk_align;++i) if(bulk[i]!=0xcd) return 61;
+    }
     std::puts("Overlapped queue, staged publication, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }
