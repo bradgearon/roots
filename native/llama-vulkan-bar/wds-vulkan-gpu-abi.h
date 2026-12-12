@@ -6,6 +6,6 @@
 struct wds_vk_gpu_range { void * owner; std::uint64_t file_offset; std::size_t buffer_offset,bytes; };
 struct wds_vk_gpu_stats {
     std::uint64_t completed=0,requests=0,submissions=0;
-    std::size_t peak_pending=0,capacity=0;
+    std::size_t peak_pending=0,capacity=0,peak_pending_bytes=0;
     double ingress_ms=0;
 };

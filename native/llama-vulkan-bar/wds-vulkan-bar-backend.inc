@@ -135,6 +135,7 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
         info.commandBufferCount=1;info.pCommandBuffers=&command;
         transfer.handle->submit(info,vk::Fence(fence));
     };
+    const auto setup_start=std::chrono::steady_clock::now();
     std::unique_ptr<vulkan_host_ingress> ingress;
     try{
         ingress=std::make_unique<vulkan_host_ingress>(static_cast<VkPhysicalDevice>(dev->physical_device),
@@ -151,11 +152,13 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
     }catch(...){cleanup();return 0;}
     try{
         const auto start=std::chrono::steady_clock::now();
+        const double setup_ms=std::chrono::duration<double,std::milli>(start-setup_start).count();
         auto result=ingress->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
         // All source slot fences have completed. Signal on the transfer
         // queue, acquire visibility on compute, wait before publishing.
         // Concurrent sharing handles ownership; this semaphore handles
         // memory availability/visibility between queues.
+        const auto handoff_start=std::chrono::steady_clock::now();
         vk::SubmitInfo signal{};signal.signalSemaphoreCount=1;signal.pSignalSemaphores=&semaphore;
         transfer.handle->submit(signal,{});
         vk::PipelineStageFlags stage=vk::PipelineStageFlagBits::eAllCommands;
@@ -167,7 +170,15 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
         stats->completed=result.gpu_bytes;stats->requests=result.requests;stats->submissions=result.gpu_submissions;
         stats->peak_pending=result.peak_pending;stats->capacity=static_cast<size_t>(result.staging_capacity);
         stats->ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        cleanup();return 1;
+        stats->peak_pending_bytes=result.peak_io_bytes;
+        const auto families=dev->physical_device.getQueueFamilyProperties();
+        const auto family=transfer.queue_family_index;
+        const auto flags=family<families.size()?static_cast<VkQueueFlags>(families[family].queueFlags):0;
+        std::fprintf(stderr,"WDS Vulkan GPU ingress detail: transfer_family=%u compute_family=%u queue_flags=0x%x dedicated_transfer=%d setup_ms=%.3f rolling_ms=%.3f handoff_ms=%.3f storage_submit_ms=%.3f storage_wait_ms=%.3f gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f peak_io_bytes=%zu peak_gpu_pending=%zu peak_slots_busy=%zu fence_timeouts=%llu\n",
+            family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),setup_ms,result.ingress_ms,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-handoff_start).count(),result.submit_ms,result.wait_ms,result.gpu_submit_ms,result.gpu_fence_wait_ms,
+            result.peak_io_bytes,result.peak_gpu_pending,result.peak_slots_busy,(unsigned long long)result.fence_timeouts);
+        std::fflush(stderr);cleanup();return 1;
     }catch(const std::exception& e){
         (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();
         std::fprintf(stderr,"WDS Vulkan GPU ingress fatal: %s\n",e.what());return -1;
@@ -176,7 +187,7 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
-    if (name && strcmp(name,"wds_vk_gpu_publish_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
+    if (name && strcmp(name,"wds_vk_gpu_publish_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);
     if (name && strcmp(name,"wds_vk_bar_pool_reusable_v6")==0) return reinterpret_cast<void *>(wds_vk_bar_pool_reusable);

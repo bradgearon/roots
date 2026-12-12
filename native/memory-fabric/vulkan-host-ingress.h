@@ -9,7 +9,7 @@
 namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
-    std::size_t peak_gpu_pending=0,peak_slots_busy=0;
+    std::size_t peak_gpu_pending=0,peak_slots_busy=0,peak_io_bytes=0;
     bytes fence_timeouts=0;
     double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;
     bytes storage_only_bytes=0,gpu_only_bytes=0,storage_only_unbuffered=0;
@@ -168,6 +168,10 @@ class vulkan_host_ingress {
             r.peak_pending=std::max(r.peak_pending,reading);
             r.peak_gpu_pending=std::max(r.peak_gpu_pending,copying);
             r.peak_slots_busy=std::max(r.peak_slots_busy,reading+copying);
+            std::size_t io_bytes=0;
+            for(std::size_t j=0;j<depth;++j)if(rolling_slots_[j].state==slot_state::reading)
+                io_bytes+=host_size(pieces[rolling_slots_[j].piece_index].length);
+            r.peak_io_bytes=std::max(r.peak_io_bytes,io_bytes);
         };
         auto submit_copy=[&](std::size_t j){
             auto& s=rolling_slots_[j];const auto& p=pieces[s.piece_index];

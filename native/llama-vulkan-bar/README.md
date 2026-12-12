@@ -816,3 +816,28 @@ admitted-tensor verification and greedy token parity against mapped
 loading. It does not yet prove production concurrency, engine-wide
 residency or safe inference overlap. GPU and CPU staging bytes are
 accounted separately and must sum to physical file bytes.
+
+## First engine hardware qualification and experimental fast mode
+
+RTX 5080: 719 admitted tensors, 4,064,368,808 verified weight bytes,
+4,064,387,072 GPU-published physical bytes, 3,200 CPU-staged EOF bytes,
+62 GPU submissions, zero fallback and storage failures; two greedy
+prompts matched mapped loading. GPU publication 1167.210 ms, total
+storage 1356.788 ms, verification 1570.786 ms, ready 3562 ms versus
+2672 ms ordinary mapped. A single verified run is not a speed benchmark.
+The earlier peak_pending_bytes counter omitted GPU IO; v2 reports the
+actual maximum outstanding read payload. The new per-batch detail logs
+queue family/flags, staging setup, rolling time and semaphore handoff.
+
+An explicit WDS_NVME_GPU_PUBLICATION_FAST=1 permits skipping readback
+only when WDS_NVME_GPU_PUBLICATION=1 and WDS_LLAMA_VULKAN_BAR=1 are
+also enabled. No default changes. Still exclusive standalone loading;
+no engine-wide ring reuse or concurrent live inference guarantee.
+
+    python tests/directstorage-hardware-check.py --vulkan-fast --vulkan-gpu-publication --minimum-vulkan-mib 1024 --minimum-unbuffered-fraction 1 --device Vulkan0 --engine <exe> --model <gguf>
+
+The fast experiment requires GPU publication bytes, no weight fallback
+or read failures, and token parity. It deliberately reports byte
+qualification false. Rebuild both DLLs: the expanded private stats ABI
+uses a v2 registry name, so mismatched builds cannot overwrite a v1
+stats structure. No physical peer DMA claim.

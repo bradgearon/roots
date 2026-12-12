@@ -56,6 +56,8 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
     env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
+    env["WDS_NVME_GPU_PUBLICATION"] = "0"
+    env["WDS_NVME_GPU_PUBLICATION_FAST"] = "0"
     env.setdefault("WDS_NVME_TRACE", "0")
     # Fresh-process tests must not inherit a standalone server's warm
     # retention policy. Use the dedicated residency tests for that.
@@ -183,6 +185,8 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
                 else:
                     values[key] = values.get(key,0)+n
         portable[target] = values
+    portable["gpu_publication_details"]=[dict(re.findall(r"(\w+)=([^\s]+)",line))
+        for line in re.findall(r"WDS Vulkan GPU ingress detail: ([^\r\n]+)",text)]
     staging=portable["staging"]
     if staging.get("enabled") and (staging.get("direct_gpu_io_bytes") or
             staging.get("staged_io_bytes",0)+portable["gpu_publication"].get("gpu_publication_bytes",0)!=portable["stream"].get("physical_io_bytes",0)):
@@ -279,7 +283,7 @@ def main():
     parser.add_argument("--gds-probe", action="store_true", help="Load actual CUDA model weights and query NVIDIA driver capabilities; never qualify native storage DMA.")
     parser.add_argument("--vulkan-bar", action="store_true", help="Verify native Vulkan model loading into mapped GPU memory.")
     parser.add_argument("--mapped-only", action="store_true", help="Run only ordinary mapped loading on the same Vulkan device, with experimental storage disabled.")
-    parser.add_argument("--vulkan-gpu-publication", action="store_true", help="Require verified GPU publication via the backend transfer queue; requires --vulkan-bar.")
+    parser.add_argument("--vulkan-gpu-publication", action="store_true", help="Require actual GPU publication via the backend transfer queue; use --vulkan-bar for byte qualification or --vulkan-fast for no-readback smoke testing.")
     parser.add_argument("--vulkan-fast", action="store_true", help="Compare experimental Vulkan loading WITHOUT full GPU readback against ordinary mapped loading; never mark byte-qualified.")
     parser.add_argument("--compare-fast", action="store_true", help="With --vulkan-bar, also benchmark fast mode without readback.")
     parser.add_argument("--compare-private-sectors",action="store_true",help="A/B optimized fast stream against prior private-sector batches; requires --vulkan-fast or --compare-fast.")
@@ -291,8 +295,8 @@ def main():
     parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
     parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()
-    if opt.vulkan_gpu_publication and (not opt.vulkan_bar or opt.compare_fast or opt.compare_single_tensor or opt.compare_private_sectors):
-        parser.error("--vulkan-gpu-publication requires a verified standalone --vulkan-bar run")
+    if opt.vulkan_gpu_publication and (not (opt.vulkan_bar or opt.vulkan_fast) or opt.compare_fast or opt.compare_single_tensor or opt.compare_private_sectors):
+        parser.error("--vulkan-gpu-publication requires --vulkan-bar or --vulkan-fast without additional comparison modes")
     if opt.compare_private_sectors and not (opt.vulkan_fast or (opt.vulkan_bar and opt.compare_fast)):
         parser.error("--compare-private-sectors requires a fast Vulkan run")
     if not 0 <= opt.minimum_unbuffered_fraction <= 1:
@@ -333,7 +337,8 @@ def main():
             parser.error("require a positive byte threshold and Vulkan device name")
         mode="vulkan-fast" if opt.vulkan_fast else "vulkan-bar"
         experimental = run(engine, model, folder / (mode+".log"), mode, opt.port, opt.timeout, opt.device,
-                           overrides={"WDS_NVME_GPU_PUBLICATION":"1" if opt.vulkan_gpu_publication else "0"})
+                           overrides={"WDS_NVME_GPU_PUBLICATION":"1" if opt.vulkan_gpu_publication else "0",
+                                      "WDS_NVME_GPU_PUBLICATION_FAST":"1" if opt.vulkan_gpu_publication and opt.vulkan_fast else "0"})
         mapped = run(engine, model, folder / "vulkan-mapped.log", "mapped", opt.port, opt.timeout, opt.device)
         parity = [x["tokens"] for x in experimental["outputs"]] == [x["tokens"] for x in mapped["outputs"]]
         if opt.vulkan_fast:
@@ -342,6 +347,9 @@ def main():
                       and storage["completed_bytes"]>=opt.minimum_vulkan_mib*2**20
                       and storage["verified_bytes"]==0 and mapped["portable_vulkan_storage"]["completed_bytes"]==0
                       and parity)
+            if opt.vulkan_gpu_publication:
+                publication=storage["gpu_publication"]
+                observed=observed and publication.get("gpu_publication_bytes",0)>=opt.minimum_vulkan_mib*2**20 and publication.get("gpu_publication_submissions",0)>0 and storage["fallback_bytes"]==0 and storage["unbuffered_failures"]==0 and storage["buffered_failures"]==0
             coverage_met=storage.get("unbuffered_candidate_fraction",0)>=opt.minimum_unbuffered_fraction
             report={"fast_load_observed":observed,"vulkan_read_qualified":False,"native_p2p_qualified":False,
                     "unbuffered_coverage_met":coverage_met,"minimum_unbuffered_fraction":opt.minimum_unbuffered_fraction,

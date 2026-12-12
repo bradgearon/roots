@@ -110,7 +110,7 @@ size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,han
 using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
 using gpu_allocate=ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t,size_t);
 using gpu_publish=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *);
-bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");}
+bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&(enabled("WDS_LLAMA_VULKAN_BAR_VERIFY")||enabled("WDS_NVME_GPU_PUBLICATION_FAST"));}
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 using pool_status=const char * (*)(ggml_backend_buffer_t,size_t *);
@@ -617,7 +617,7 @@ struct wds_vulkan_bar_loader::impl {
             owners.push_back({owner,reinterpret_cast<uintptr_t>(base),n});
         }
         if(!registry)return 0;
-        auto publish=reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(registry,"wds_vk_gpu_publish_v1"));
+        auto publish=reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(registry,"wds_vk_gpu_publish_v2"));
         if(!publish)return 0;
         for(auto& r:ranges){
             // Short final sectors and non-four-byte edges retain existing CPU route.
@@ -634,6 +634,7 @@ struct wds_vulkan_bar_loader::impl {
             uint64_t expected=0;for(auto& r:ranges)expected+=r.bytes;
             if(got.completed!=expected||!got.requests||!got.submissions)throw std::runtime_error("Vulkan GPU publication accounting mismatch");
             stats.completed=got.completed;stats.requests=got.requests;stats.peak_pending=got.peak_pending;
+            stats.peak_pending_bytes=got.peak_pending_bytes;
             stats.staging_capacity=got.capacity;stats.effective_depth=config.depth;stats.chunk_bytes=config.chunk;
             gpu_publication_bytes+=got.completed;gpu_publication_submissions+=got.submissions;++gpu_publication_batches;gpu_publication_ms+=got.ingress_ms;
         }

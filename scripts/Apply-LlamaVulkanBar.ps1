@@ -861,3 +861,11 @@ foreach($name in @('wds-vulkan-gpu-abi.h','wds-vulkan-bar-loader.h','wds-vulkan-
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')
 Write-Host 'Applied pinned portable Windows Vulkan NVMe weight-read adapter with bounded overlapped I/O.'
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V2' {
+    param($s)
+    Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
+// WDS_VULKAN_GPU_PUBLICATION_V2
+#include "wds-vulkan-bar-backend.inc"
+'@
+}
