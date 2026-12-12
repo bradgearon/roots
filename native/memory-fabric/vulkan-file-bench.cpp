@@ -5,6 +5,7 @@
 #include "arena-provider.h"
 #include "segmented-provider.h"
 #include "vulkan-provider.h"
+#include "vulkan-host-ingress.h"
 #include <cstdio>
 #include <cwchar>
 #include <limits>
@@ -21,9 +22,9 @@ bytes number(const wchar_t* s){
 struct gpu {
     VkInstance instance=VK_NULL_HANDLE;VkPhysicalDevice physical=VK_NULL_HANDLE;
     VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
-    bool budget_supported=false;
+    bool budget_supported=false,host_import_supported=false;
     ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
-    void open(bytes index){
+    void open(bytes index,bool want_host_import){
         VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
         vk_check(vkCreateInstance(&ci,nullptr,&instance));
@@ -37,18 +38,24 @@ struct gpu {
         if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extension_count,nullptr)==VK_SUCCESS){
             std::vector<VkExtensionProperties> extensions(extension_count);
             if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&extension_count,extensions.data())==VK_SUCCESS){
-                for(uint32_t i=0;i<extension_count;++i)if(std::strcmp(extensions[i].extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)==0)budget_supported=true;
+                for(uint32_t i=0;i<extension_count;++i){
+                    if(std::strcmp(extensions[i].extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)==0)budget_supported=true;
+                    if(std::strcmp(extensions[i].extensionName,VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)==0)host_import_supported=true;
+                }
             }
         }
-        std::printf("memory_budget_supported=%d pid=%lu\n",int(budget_supported),(unsigned long)GetCurrentProcessId());
+        std::printf("memory_budget_supported=%d external_host_memory_supported=%d pid=%lu\n",int(budget_supported),int(host_import_supported),(unsigned long)GetCurrentProcessId());
+        if(want_host_import&&!host_import_supported)throw std::runtime_error("VK_EXT_external_memory_host unavailable; GPU ingress not supported");
         uint32_t nf=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);std::vector<VkQueueFamilyProperties> q(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,q.data());
         for(uint32_t i=0;i<nf;++i)if(q[i].queueCount&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
         if(family==UINT32_MAX)throw std::runtime_error("no graphics/compute queue");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
-        const char* extension=VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
-        if(budget_supported){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&extension;}
+        std::vector<const char*> extensions;
+        if(budget_supported)extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if(want_host_import)extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        di.enabledExtensionCount=static_cast<uint32_t>(extensions.size());di.ppEnabledExtensionNames=extensions.data();
         vk_check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
     }
     // Timestamp in the same local time basis as nvidia-smi. Estimates,
@@ -129,7 +136,7 @@ struct readback {
 }
 int wmain(int argc,wchar_t** argv){
     try{
-        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare]");
+        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu]");
         const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
         const std::wstring mode=argc>5?argv[5]:L"normal";
         if(mode!=L"normal"&&mode!=L"streaming"&&mode!=L"compare")throw std::invalid_argument("copy mode");
@@ -137,7 +144,9 @@ int wmain(int argc,wchar_t** argv){
         if(!chunk||chunk>64||!depth||depth>32||io_budget<64||io_budget>256||chunk*depth>io_budget)
             throw std::invalid_argument("chunk MiB 1..64, depth 1..32, budget MiB 64..256; chunk*depth must fit budget");
         const std::wstring publication=argc>9?argv[9]:L"inline";
-        if(publication!=L"inline"&&publication!=L"worker"&&publication!=L"compare")throw std::invalid_argument("publication mode");
+        if(publication!=L"inline"&&publication!=L"worker"&&publication!=L"compare"&&publication!=L"gpu")throw std::invalid_argument("publication mode");
+        const bool gpu_route=publication==L"gpu";
+        if(gpu_route&&(mode!=L"normal"||depth<2||depth%2))throw std::invalid_argument("GPU route requires normal mode and even queue depth");
         if(publication==L"compare"&&mode==L"compare")throw std::invalid_argument("compare one variable at a time");
         if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
         std::filesystem::path path(argv[1]);
@@ -154,7 +163,7 @@ int wmain(int argc,wchar_t** argv){
         // of source bytes. Keep this explicit acceptance test bounded.
         if(n%4||n>12*GiB)throw std::runtime_error("benchmark requires file length divisible by 4 and at most 12 GiB");
         const bytes count=1+(n-1)/segment,budget=count*segment;
-        gpu g;g.open(index);
+        gpu g;g.open(index,gpu_route);
         readback reader(g);reader.init();
         fabric f;auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(g.physical,g.device),segment,budget);
         f.add_device("gpu0",std::make_shared<segmented_provider>(pool,segment),budget);
@@ -163,6 +172,11 @@ int wmain(int argc,wchar_t** argv){
             (unsigned long long)n,(unsigned long long)segment,(unsigned long long)count,(unsigned long long)budget);
         std::printf("chunk_mib=%llu queue_depth=%llu staging_budget_mib=%llu\n",(unsigned long long)chunk,(unsigned long long)depth,(unsigned long long)io_budget);
         windows_ingress_context ring;
+        std::unique_ptr<vulkan_host_ingress> gpu_ring;
+        if(gpu_route){
+            auto start=clock_type::now();gpu_ring=std::make_unique<vulkan_host_ingress>(g.physical,g.device,g.queue,g.family,host_size(chunk*MiB),host_size(depth),io_budget*MiB);
+            std::printf("gpu_ring_setup_ms=%.3f imported_bytes=%llu host_committed_bytes=%llu wave_slots=%llu\n",elapsed(start),(unsigned long long)gpu_ring->imported_bytes(),(unsigned long long)gpu_ring->host_committed_bytes(),(unsigned long long)(depth/2));
+        }
         g.phase(0,"before_trials");
         const bytes trials=mode==L"compare"||publication==L"compare"?2*repeats:repeats;
         for(bytes trial=1;trial<=trials;++trial){
@@ -185,7 +199,10 @@ int wmain(int argc,wchar_t** argv){
                 g.phase(trial,"before_ingress");
                 poison_ms=elapsed(start); // exclude diagnostic query from adjusted load time
             };
-            auto start=clock_type::now();const auto loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
+            auto start=clock_type::now();
+            file_ingress_result loaded{};bytes gpu_bytes=0,gpu_submissions=0;double gpu_submit_ms=0,gpu_wait_ms=0;
+            if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;}
+            else loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
             const auto load_ms=elapsed(start)-poison_ms;const auto stats=pool->stats();
             g.phase(trial,"after_ingress");
             std::printf("trial=%llu allocation_ms=%.3f ingress_ms=%.3f load_ms=%.3f throughput_gb_s=%.3f unbuffered_bytes=%llu buffered_bytes=%llu requests=%llu copy_ms=%.3f peak_pending=%zu staging_capacity_bytes=%llu reserved_bytes=%llu\n",
@@ -198,7 +215,11 @@ int wmain(int argc,wchar_t** argv){
             std::printf("trial=%llu submit_ms=%.3f wait_ms=%.3f completion_ms=%.3f synchronous_requests=%llu pending_requests=%llu\n",
                 (unsigned long long)trial,loaded.submit_ms,loaded.wait_ms,loaded.completion_ms,(unsigned long long)loaded.synchronous_requests,(unsigned long long)loaded.pending_requests);
             std::printf("trial=%llu publication_mode=%s worker_copies=%llu peak_publishing=%zu publication_wait_ms=%.3f\n",
-                (unsigned long long)trial,split?"worker":"inline",(unsigned long long)loaded.worker_copies,loaded.peak_publishing,loaded.publication_wait_ms);
+                (unsigned long long)trial,gpu_route?"gpu":split?"worker":"inline",(unsigned long long)loaded.worker_copies,loaded.peak_publishing,loaded.publication_wait_ms);
+            if(gpu_route){
+                std::printf("trial=%llu gpu_copy_bytes=%llu gpu_submissions=%llu gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f cpu_payload_copy_bytes=0 native_p2p_qualified=false\n",(unsigned long long)trial,(unsigned long long)gpu_bytes,(unsigned long long)gpu_submissions,gpu_submit_ms,gpu_wait_ms);
+                if(gpu_bytes!=n||loaded.copy_ms!=0||!gpu_submissions)throw std::runtime_error("GPU path accounting");
+            }
             if(split&&!loaded.worker_copies)throw std::runtime_error("publication worker not exercised");
             if(!split&&loaded.worker_copies)throw std::runtime_error("unexpected publication worker");
             if(streaming&&!loaded.streamed_bytes)throw std::runtime_error("streaming copy was not exercised");
@@ -243,7 +264,7 @@ int wmain(int argc,wchar_t** argv){
             }
             g.phase(trial,trial<trials?"after_release_cached":"after_trim");
         }
-        ring.trim();
+        gpu_ring.reset();ring.trim();
         std::puts("segmented_file_benchmark=passed native_p2p_qualified=false");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"segmented_file_benchmark=failed error=%s\n",e.what());return 1;}
 }

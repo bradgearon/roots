@@ -355,3 +355,32 @@ release boundaries. Verification also separates GPU copy/fence/readback,
 reference-file reads and CPU comparison. These estimates do not establish
 physical placement; use WDDM VidMm ETW traces if precise residency is
 needed. Phase queries are outside timed ingress and verification.
+
+### Experimental imported host RAM ingress (GPU publication)
+
+The opt-in final argument `gpu` activates vulkan-host-ingress.h. It requires
+VK_EXT_external_memory_host, importable transfer-source buffers and a
+coherent host-visible non-device-local memory type compatible with the
+actual ordinary VirtualAlloc pointer. It does not pass a Vulkan VRAM
+mapping to ReadFile. The imported RAM stays live until the VkDeviceMemory
+is freed. Import failures and read failures are explicit; no CPU fallback.
+
+Two alternating waves divide the same bounded host payload ring in half.
+At QD8/32 MiB this gives four 32 MiB I/O slots per wave. ReadFile completes
+into one half while the GPU can execute vkCmdCopyBuffer from the other.
+Each wave's fence must complete before its slots are overwritten.
+No CPU payload memcpy in this ingress route; CPU still submits I/O and
+GPU commands. The original pointer needs platform coherence and
+synchronization; x64 Windows I/O completion and a host barrier are used.
+Full GPU readback is required before calling the experiment successful.
+No physical peer DMA or copy-engine selection guarantee.
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 3 normal 32 8 256 gpu
+
+Run the normal inline baseline separately. The GPU route keeps one imported
+ring across repeats; setup time is reported outside ingress timing. Actual
+committed RAM includes alignment slack. CPU copy time is zero by route
+design, not a measurement of kernel or driver internal copying. GPU fence
+wait and submit times are host wall times, not GPU execution timestamps.
+The experiment still uses the inverse-source destination canary and full
+independent readback. It is not enabled by default or wired into llama.cpp.
