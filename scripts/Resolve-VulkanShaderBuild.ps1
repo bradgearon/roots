@@ -25,9 +25,9 @@ function Resolve-VulkanShaderBuild {
     # Capture the original cache root BEFORE redirecting the configure dir.
     if(!$ShaderCacheRoot){$ShaderCacheRoot=Join-Path $ShaderBuild 'cache'}
     $projectKey=Normalize-ShaderPath $Project
-    $home=Read-ShaderHome $ShaderBuild
-    if($home -and $home -cne $projectKey){
-        if($explicit){throw "Shader build '$ShaderBuild' belongs to '$home'. Choose another -ShaderBuild; reuse -ShaderCacheRoot to preserve the archive."}
+    $cachedSourcePath=Read-ShaderHome $ShaderBuild
+    if($cachedSourcePath -and $cachedSourcePath -cne $projectKey){
+        if($explicit){throw "Shader build '$ShaderBuild' belongs to '$cachedSourcePath'. Choose another -ShaderBuild; reuse -ShaderCacheRoot to preserve the archive."}
         $sha=[Security.Cryptography.SHA256]::Create()
         try{$digest=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($projectKey))).Replace('-','').ToLowerInvariant()}
         finally{$sha.Dispose()}

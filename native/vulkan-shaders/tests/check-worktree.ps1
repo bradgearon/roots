@@ -1,4 +1,7 @@
 $ErrorActionPreference='Stop'
+# HOME is a read-only automatic variable in PowerShell. Exercise the
+# resolver with a conflicting cache without changing that variable.
+$originalHome=$HOME
 . (Join-Path $PSScriptRoot '../../../scripts/Resolve-VulkanShaderBuild.ps1')
 $work=Join-Path ([IO.Path]::GetTempPath()) ('roots-shader-paths-'+[guid]::NewGuid())
 try {
@@ -22,5 +25,6 @@ try {
     $custom=Join-Path $work 'custom'
     $selected=Resolve-VulkanShaderBuild -Project $b -EngineBuild $engine -ShaderBuild $custom -ShaderCacheRoot $first.Cache
     if($selected.Build -ne $custom -or $selected.Cache -ne $first.Cache){throw 'Explicit overrides not preserved'}
+    if($HOME -ne $originalHome){throw 'Resolver modified automatic HOME variable'}
     Write-Host 'Shader worktree isolation contract passed.'
 }finally{Remove-Item -LiteralPath $work -Recurse -Force}
