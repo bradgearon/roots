@@ -165,7 +165,7 @@ public:
             check(ioctl(uffd_,UFFDIO_API,&api)==0,"UFFDIO_API");if((api.features&(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))!=(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))throw std::runtime_error("missing shmem features");
             backing_=syscall(SYS_memfd_create,"roots-fabric-pages",MFD_CLOEXEC);check(backing_>=0,"memfd_create");check(ftruncate(backing_,bytes_)==0,"ftruncate");
             auto a=mmap(nullptr,bytes_,PROT_READ|PROT_WRITE,MAP_SHARED,backing_,0);check(a!=MAP_FAILED,"alias mmap");alias_=static_cast<unsigned char*>(a);
-            auto c=mmap(nullptr,bytes_,PROT_READ|(write_?PROT_WRITE:0),MAP_SHARED,backing_,0);check(c!=MAP_FAILED,"client mmap");client_=static_cast<unsigned char*>(c);
+            auto c=mmap(nullptr,bytes_,PROT_READ|((write_&&!opt_.tracked_writes)?PROT_WRITE:0),MAP_SHARED,backing_,0);check(c!=MAP_FAILED,"client mmap");client_=static_cast<unsigned char*>(c);
             uffdio_register reg{};reg.range.start=reinterpret_cast<uintptr_t>(client_);reg.range.len=bytes_;reg.mode=UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_MINOR;
             check(ioctl(uffd_,UFFDIO_REGISTER,&reg)==0,"UFFDIO_REGISTER");if(!(reg.ioctls&(1ULL<<_UFFDIO_CONTINUE)))throw std::runtime_error("CONTINUE unavailable");
             stop_=eventfd(0,EFD_CLOEXEC);check(stop_>=0,"eventfd");
@@ -184,9 +184,15 @@ public:
         if(!opt_.tracked_writes)throw std::logic_error("tracked writes not enabled");
         if(off>bytes_||len>bytes_-off||(!src&&len))throw std::out_of_range("write range");
         if(!len)return;
-        std::memcpy(client_+off,src,len);
-        std::lock_guard<std::mutex> lock(m_);
+        // The client is genuinely read-only in tracked mode. Fault in each
+        // affected page before taking the lock, then write through the private
+        // alias. Both mappings share the same memfd pages.
         const size_t first=off/page_,last=(off+len-1)/page_;
+        for(size_t i=first;i<=last;++i){
+            (void)static_cast<const volatile unsigned char*>(client_)[i*page_];
+        }
+        std::lock_guard<std::mutex> lock(m_);
+        std::memcpy(alias_+off,src,len);
         for(size_t i=first;i<=last;++i)dirty_[i]=1;
     }
     // Explicit commit required before destruction. No implicit destructor I/O.
