@@ -1,5 +1,6 @@
 #include "roots/windows_arena.hpp"
 #include <shlobj.h>
+#include <dxgi1_4.h>
 #include <string>
 #include <array>
 #include <memory>
@@ -7,7 +8,7 @@ using namespace roots::memory;
 namespace {
 constexpr int save_id=101, test_id=102;
 std::array<HWND,5> edits{};
-HWND status{};
+HWND status{}, telemetry{};
 std::filesystem::path config;
 std::wstring default_dir;
 const wchar_t* keys[]={L"RamMiB",L"GpuMiB",L"ArenaMiB",L"TransferKiB",L"Directory"};
@@ -31,6 +32,33 @@ std::filesystem::path directory() {
 void child(HWND parent,const wchar_t* cls,const wchar_t* value,DWORD style,int x,int y,int w,int h,int id=0) {
     CreateWindowExW(0,cls,value,WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
 }
+void refresh_telemetry() {
+    MEMORYSTATUSEX ram{};ram.dwLength=sizeof(ram);
+    std::wstring s=L"RAM available: ";
+    if(GlobalMemoryStatusEx(&ram))s+=std::to_wstring(ram.ullAvailPhys/MiB)+L" / "+std::to_wstring(ram.ullTotalPhys/MiB)+L" MiB";else s+=L"unavailable";
+    s+=L"\r\nBacking volume free: ";
+    try {ULARGE_INTEGER free{};auto root=directory().root_path();
+        if(GetDiskFreeSpaceExW(root.c_str(),&free,nullptr,nullptr))s+=std::to_wstring(free.QuadPart/MiB)+L" MiB";else s+=L"unavailable";
+    } catch(...) {s+=L"unavailable";}
+    IDXGIFactory1* factory=nullptr;
+    if(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))){
+        for(UINT i=0;;++i){
+            IDXGIAdapter1* adapter=nullptr;
+            if(factory->EnumAdapters1(i,&adapter)!=S_OK)break;
+            DXGI_ADAPTER_DESC1 desc{};IDXGIAdapter3* budget=nullptr;
+            if(SUCCEEDED(adapter->GetDesc1(&desc))&&!(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&budget)))){
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if(SUCCEEDED(budget->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))){
+                    s+=L"\r\n";s+=desc.Description;s+=L": "+std::to_wstring(info.CurrentUsage/MiB)+L" / "+std::to_wstring(info.Budget/MiB)+L" MiB";
+                }
+                budget->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    SetWindowTextW(telemetry,s.c_str());
+}
 LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM w,LPARAM l) {
     switch(msg) {
     case WM_CREATE: {
@@ -46,10 +74,14 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         }
         child(h,L"BUTTON",L"Save settings",WS_TABSTOP,18,235,130,32,save_id);
         child(h,L"BUTTON",L"Test 1 MiB arena",WS_TABSTOP,160,235,155,32,test_id);
-        child(h,L"STATIC",L"Active: Windows file-backed paging. GPU / kernel providers not installed.",0,18,280,520,40);
-        status=CreateWindowW(L"STATIC",L"Ready",WS_CHILD|WS_VISIBLE,18,327,525,60,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+        child(h,L"STATIC",L"File-backed paging active. Fabric migration available in benchmark; no driver.",0,18,280,520,40);
+        status=CreateWindowW(L"STATIC",L"Ready",WS_CHILD|WS_VISIBLE,18,327,525,48,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+        child(h,L"STATIC",L"Live hardware — GPU values scoped to this settings process",0,18,380,525,25);
+        telemetry=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE,18,407,525,115,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+        refresh_telemetry();SetTimer(h,1,2000,nullptr);
         return 0;
     }
+    case WM_TIMER: if(w==1){refresh_telemetry();return 0;}break;
     case WM_COMMAND: if(HIWORD(w)==BN_CLICKED && (LOWORD(w)==save_id || LOWORD(w)==test_id)) {
         try {
             const auto p=read_policy(); const auto dir=directory();
@@ -64,7 +96,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         } catch(const std::exception& e) { MessageBoxA(h,e.what(),"Roots Memory Mesh",MB_OK|MB_ICONERROR); }
         return 0;
     } break;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: KillTimer(h,1); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h,msg,w,l);
 }
@@ -77,6 +109,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     catch(const std::exception& e) { MessageBoxA(nullptr,e.what(),"Roots Memory Mesh",MB_OK|MB_ICONERROR); return 1; }
     WNDCLASSW wc{}; wc.lpfnWndProc=wndproc; wc.hInstance=instance; wc.lpszClassName=L"RootsMemorySettings"; wc.hCursor=LoadCursor(nullptr,IDC_ARROW); wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
     if(!RegisterClassW(&wc)) return 1;
-    HWND h=CreateWindowW(wc.lpszClassName,L"Roots Memory Mesh Settings",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,580,445,nullptr,nullptr,instance,nullptr);
+    HWND h=CreateWindowW(wc.lpszClassName,L"Roots Memory Mesh Settings",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,580,580,nullptr,nullptr,instance,nullptr);
     if(!h) return 1; ShowWindow(h,show); MSG m{}; int r; while((r=GetMessageW(&m,nullptr,0,0))>0) { if(!IsDialogMessageW(h,&m)) { TranslateMessage(&m); DispatchMessageW(&m); } } return r<0?1:static_cast<int>(m.wParam);
 }
