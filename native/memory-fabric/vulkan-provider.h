@@ -1,15 +1,11 @@
 #pragma once
 // Optional adapter. The core does not include or link Vulkan.
-#include "memory-fabric.h"
-#include <vulkan/vulkan.h>
+#include "vulkan-readback.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
 #endif
 
 namespace roots::memory {
-inline void vk_check(VkResult r) {
-    if(r!=VK_SUCCESS) throw std::runtime_error("Vulkan memory fabric: "+std::to_string(static_cast<int>(r)));
-}
 // Caller owns the physical/logical device and must keep them alive longer
 // than the fabric. All use of these buffers is exclusive to the fabric.
 // Native callbacks must submit, synchronize, and make GPU writes visible
@@ -20,16 +16,17 @@ class vulkan_allocation final : public allocation {
     VkDeviceMemory memory_=VK_NULL_HANDLE;
     void* mapping_=nullptr;
     bytes size_;
+    std::shared_ptr<vulkan_readback_context> readback_;
     void cleanup() noexcept {
         if(mapping_) vkUnmapMemory(device_,memory_);
         if(buffer_) vkDestroyBuffer(device_,buffer_,nullptr);
         if(memory_) vkFreeMemory(device_,memory_,nullptr);
     }
 public:
-    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n)
-        :device_(device),size_(n) {
+    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n,std::shared_ptr<vulkan_readback_context> readback={})
+        :device_(device),size_(n),readback_(std::move(readback)) {
         host_size(n);
-        if(!physical || !device || !n) throw std::invalid_argument("invalid Vulkan allocation");
+        if(!physical || !device || !n || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan allocation");
         try {
             VkBufferCreateInfo b{};b.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;b.size=n;
             b.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -60,7 +57,19 @@ public:
 #endif
     }
     void read(bytes o,void* p,std::size_t n) override {
-        check_range(size_,o,n);if(n)std::memcpy(p,static_cast<const unsigned char*>(mapping_)+host_size(o),n);
+        check_range(size_,o,n);if(!n)return;
+        auto* out=static_cast<unsigned char*>(p);
+        const auto* mapped=static_cast<const unsigned char*>(mapping_);
+        if(!readback_){std::memcpy(out,mapped+host_size(o),n);return;}
+        // Copy the aligned interior using GPU commands. Keep arbitrary byte
+        // ranges supported without reading outside the allocation; at most
+        // six edge bytes use the original host-visible mapping.
+        const auto head=std::min<std::size_t>(n,(4-o%4)%4);
+        if(head)std::memcpy(out,mapped+host_size(o),head);
+        const auto middle=(n-head)/4*4;
+        if(middle){finish_mapped_write();readback_->read(buffer_,o+head,out+head,middle);}
+        const auto tail=n-head-middle;
+        if(tail)std::memcpy(out+head+middle,mapped+host_size(o)+head+middle,tail);
     }
     void write(bytes o,const void* p,std::size_t n) override {
         check_range(size_,o,n);if(n)std::memcpy(static_cast<unsigned char*>(mapping_)+host_size(o),p,n);
@@ -72,11 +81,12 @@ public:
 class vulkan_provider final : public provider {
     VkPhysicalDevice physical_;
     VkDevice device_;
+    std::shared_ptr<vulkan_readback_context> readback_;
 public:
-    vulkan_provider(VkPhysicalDevice physical,VkDevice device):physical_(physical),device_(device) {
-        if(!physical || !device) throw std::invalid_argument("invalid Vulkan device");
+    vulkan_provider(VkPhysicalDevice physical,VkDevice device,std::shared_ptr<vulkan_readback_context> readback={}):physical_(physical),device_(device),readback_(std::move(readback)) {
+        if(!physical || !device || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan device");
     }
     address_space space() const noexcept override {return address_space::device_memory;}
-    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n);}
+    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n,readback_);}
 };
 }
