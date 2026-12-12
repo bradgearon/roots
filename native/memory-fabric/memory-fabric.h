@@ -42,6 +42,9 @@ public:
     virtual ~provider() = default;
     virtual address_space space() const noexcept = 0;
     virtual std::unique_ptr<allocation> allocate(bytes n) = 0;
+    // Return unused cached backing capacity; never invalidate live objects.
+    // Dedicated allocations release on destruction and have nothing to trim.
+    virtual bytes trim() { return 0; }
 };
 class ram_allocation final : public allocation {
     std::vector<unsigned char> data_;
@@ -67,6 +70,7 @@ public:
     std::unique_ptr<allocation> allocate(bytes n) override { return std::make_unique<ram_allocation>(n); }
 };
 struct usage { bytes budget, allocated; };
+struct release_result { bytes logical_released, cached_capacity_trimmed; };
 struct transfer_result { bytes moved; bool provider_copy; }; // NOT a peer-DMA claim
 class fabric {
     struct device { std::shared_ptr<provider> impl; bytes budget, used=0; };
@@ -132,6 +136,20 @@ public:
     bytes remaining(const address& a) {std::lock_guard<std::mutex> l(mutex_);return find(a,1,false).bounds.length-a.offset;}
     address allocate(const std::string& hw,bytes n) { std::lock_guard<std::mutex> l(mutex_);return allocate_locked(hw,n); }
     void release(const address& a) { std::lock_guard<std::mutex> l(mutex_);release_locked(a); }
+    // Release the exact live base address and relinquish empty backing slabs.
+    // The counters are payload/cached capacity, not driver residency metrics.
+    release_result release_and_trim(const address& a) {
+        std::lock_guard<std::mutex> l(mutex_);
+        auto& o=find(a,1,true);
+        if(a.offset) throw std::invalid_argument("release requires base address");
+        const auto n=o.bounds.length;
+        auto& d=devices_.at(o.bounds.hardware_id);
+        release_locked(a);
+        return {n,d.impl->trim()};
+    }
+    bytes trim(const std::string& hw) {
+        std::lock_guard<std::mutex> l(mutex_);return devices_.at(hw).impl->trim();
+    }
     usage stats(const std::string& hw) const { std::lock_guard<std::mutex> l(mutex_);const auto& d=devices_.at(hw);return {d.budget,d.used}; }
     static address offset(address a,bytes delta) { if(delta>UINT64_MAX-a.offset) throw std::overflow_error("address offset");a.offset+=delta;return a; }
     void upload(const address& a,const void* src,std::size_t n) {
