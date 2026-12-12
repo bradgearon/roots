@@ -72,3 +72,54 @@ First-batch module setup may involve driver JIT; later batches should report cac
 Build `g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror fabric-runtime.cpp -ldl -o fabric-runtime`. Start `./fabric-runtime serve dev 1024` in a terminal, then run separate clients: `./fabric-runtime call dev alloc 64`, `./fabric-runtime call dev inc 1 16` twice, `./fabric-runtime call dev verify 1 32`, `./fabric-runtime call dev status`, `./fabric-runtime call dev free 1`, `./fabric-runtime call dev stop`. Use returned IDs (1 is the first allocation in a fresh server). `peek ID WORD_INDEX` and `poke ID WORD_INDEX VALUE` access a CPU virtual mapping; `reclaim` writes back and evicts host cache. `verify ID EXPECTED` performs bounded full backing readback (1 MiB scratch), outside the kernel timing. Module/context survive client exits and individual frees; all data is volatile and disappears when the server stops. Handles are server-local, not transferable process pointers. No automatic retries: a disconnected caller may not know whether its mutation completed.
 
 The runtime uses a Linux abstract Unix-domain SOCK_SEQPACKET socket, same-effective-UID SO_PEERCRED checks on both ends, fixed commands, bounded packets, allocation and round limits, and sequential dispatch. All same-user clients share the same trust boundary and handles; this is not multi-tenant or remote execution. No system service installation, kernel changes, persistence, arbitrary client code execution, or mesh transport. Abstract sockets disappear on process exit. The existing verified CUDA adapter is extracted into a shared demo header; router behavior is unchanged. Build and WSL execution still need validation.
+
+## Fused native execution and tracked heap handoff
+
+The 64 MiB / 256 MiB / 1 GiB execution-demo runs validated direct CUDA
+execution without host payload pages, with warm GPU kernel times of
+21.56 ms (256 MiB, 32 rounds) and 102.40 ms (1 GiB, 32 rounds).
+Those comparisons used a single-thread CPU loop and counted logical
+read/write bytes, not physical VRAM bandwidth.
+
+The execution router now supports affine_u32 (repeat x = x * multiplier
++ addend modulo 2^32) and sum_u32 (unsigned 64-bit sum modulo 2^64).
+Affine composition by exponentiation collapses repeated affine operations
+into one equivalent pass; this is not generic arbitrary-kernel fusion.
+The shared runtime-cuda-provider.h caches the PTX module, both functions
+and an eight-byte device accumulator per CUDA context. Sum uses a
+grid-stride scan, shared-memory block reduction and global 64-bit atomic
+add; only the eight-byte result is downloaded (an eight-byte zero is
+uploaded before reduction). No materialization of the input is required.
+Automatic routing retains the existing residency/work heuristic; it
+counts one pass for fused work and sum, not the requested logical rounds.
+CPU fallback handles the same operations; native callbacks remain
+synchronous and exclusively owned. No measured crossover calibration,
+Vulkan compute, instruction translation, or multi-tenant execution yet.
+
+Set heap options.pager.tracked_writes=true to opt into dirty-only
+handoff. The paged pointer is a read-only mapping even though the legacy
+heap API returns unsigned char*. All modifications use
+heap.write_bytes(ptr, offset, data, len); the pager materializes affected
+pages and writes through its private shared alias. Untracked heap
+behavior is unchanged. The native handoff conservatively evicts all
+host pages, but uploads only dirty pages in tracked mode. CPU readers
+and native work must be quiescent, and a failed native callback may have
+partially modified backing. This is explicit dirty tracking, not
+transparent write-fault tracking. CPU fallback uses bounded tracked
+writes when necessary.
+
+Test only the new features:
+```sh
+g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror fused-execution-demo.cpp -ldl -o fused-execution-demo
+./fused-execution-demo --mib 256 --rounds 32 --batches 4
+```
+
+Every batch verifies one native affine launch, expected sum, cache reuse,
+eight-byte result and zero host payload. Full verification deliberately
+materializes the object once; then two word writes must cause exactly
+two system pages of writeback and no resident host payload after handoff.
+The test also checks CPU fallback, forced-native rejection, subsequent
+GPU mutation and refault, and allocation release. No old bandwidth sweep.
+The new PTX JIT, read-only tracked mapping and hardware execution need
+validation in WSL. The GPU provider's context-local cache is not a
+cross-process service. No changes to default heap placement.
