@@ -31,7 +31,7 @@ struct gpu {
     VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
     bool budget_supported=false,host_import_supported=false;
     ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
-    void open(bytes index,bool want_host_import){
+    void open(bytes index,bool want_host_import,bool transfer_only=false){
         VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
         vk_check(vkCreateInstance(&ci,nullptr,&instance));
@@ -55,8 +55,14 @@ struct gpu {
         if(want_host_import&&!host_import_supported)throw std::runtime_error("VK_EXT_external_memory_host unavailable; GPU ingress not supported");
         uint32_t nf=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);std::vector<VkQueueFamilyProperties> q(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,q.data());
-        for(uint32_t i=0;i<nf;++i)if(q[i].queueCount&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
-        if(family==UINT32_MAX)throw std::runtime_error("no graphics/compute queue");
+        for(uint32_t i=0;i<nf;++i){
+            std::printf("queue_family=%u flags=0x%x queues=%u\n",i,unsigned(q[i].queueFlags),q[i].queueCount);
+            const auto graphics_compute=VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT;
+            const bool match=transfer_only?((q[i].queueFlags&VK_QUEUE_TRANSFER_BIT)&&!(q[i].queueFlags&graphics_compute)):(q[i].queueFlags&graphics_compute)!=0;
+            if(family==UINT32_MAX&&q[i].queueCount&&match)family=i;
+        }
+        if(family==UINT32_MAX)throw std::runtime_error(transfer_only?"no transfer-only Vulkan queue family":"no graphics/compute queue");
+        std::printf("selected_queue_family=%u transfer_only=%d\n",family,int(transfer_only));
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
         std::vector<const char*> extensions;
@@ -143,7 +149,7 @@ struct readback {
 }
 int wmain(int argc,wchar_t** argv){
     try{
-        if(argc<2||argc>10)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped|gpu-rolling|gpu-mapped-rolling]");
+        if(argc<2||argc>12)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2] [copy=normal|streaming|compare] [chunk-MiB=64] [queue-depth=4] [budget-MiB=256] [publication=inline|worker|compare|gpu|gpu-mapped|gpu-rolling|gpu-mapped-rolling] [diagnostics=none|diagnose] [queue=graphics|transfer]");
         const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
         const std::wstring mode=argc>5?argv[5]:L"normal";
         if(mode!=L"normal"&&mode!=L"streaming"&&mode!=L"compare")throw std::invalid_argument("copy mode");
@@ -155,6 +161,11 @@ int wmain(int argc,wchar_t** argv){
         const bool rolling=publication==L"gpu-rolling"||publication==L"gpu-mapped-rolling";
         const bool imported_route=publication==L"gpu"||publication==L"gpu-rolling";
         const bool gpu_route=imported_route||publication==L"gpu-mapped"||publication==L"gpu-mapped-rolling";
+        const std::wstring diagnostics=argc>10?argv[10]:L"none",queue_mode=argc>11?argv[11]:L"graphics";
+        if(diagnostics!=L"none"&&diagnostics!=L"diagnose")throw std::invalid_argument("diagnostics mode");
+        if(queue_mode!=L"graphics"&&queue_mode!=L"transfer")throw std::invalid_argument("queue mode");
+        const bool diagnose=diagnostics==L"diagnose",transfer_only=queue_mode==L"transfer";
+        if((diagnose||transfer_only)&&!rolling)throw std::invalid_argument("diagnostics and transfer queue require rolling GPU route");
         if(gpu_route&&(mode!=L"normal"||depth<2||depth%2))throw std::invalid_argument("GPU route requires normal mode and even queue depth");
         if(publication==L"compare"&&mode==L"compare")throw std::invalid_argument("compare one variable at a time");
         if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
@@ -172,7 +183,7 @@ int wmain(int argc,wchar_t** argv){
         // of source bytes. Keep this explicit acceptance test bounded.
         if(n%4||n>12*GiB)throw std::runtime_error("benchmark requires file length divisible by 4 and at most 12 GiB");
         const bytes count=1+(n-1)/segment,budget=count*segment;
-        gpu g;g.open(index,imported_route);
+        gpu g;g.open(index,imported_route,transfer_only);
         readback reader(g);reader.init();
         fabric f;auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(g.physical,g.device),segment,budget);
         f.add_device("gpu0",std::make_shared<segmented_provider>(pool,segment),budget);
@@ -211,10 +222,11 @@ int wmain(int argc,wchar_t** argv){
             };
             auto start=clock_type::now();
             file_ingress_result loaded{};bytes gpu_bytes=0,gpu_submissions=0;double gpu_submit_ms=0,gpu_wait_ms=0,gpu_reset_ms=0;std::size_t peak_gpu=0,peak_slots=0;bytes fence_timeouts=0;
-            if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;gpu_reset_ms=r.ring_reset_ms;peak_gpu=r.peak_gpu_pending;peak_slots=r.peak_slots_busy;fence_timeouts=r.fence_timeouts;}
+            double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;bytes storage_only_bytes=0,gpu_only_bytes=0,storage_only_unbuffered=0;
+            if(gpu_route){auto r=gpu_ring->load(f,"gpu0",path,initialize,diagnose);loaded=r;gpu_bytes=r.gpu_bytes;gpu_submissions=r.gpu_submissions;gpu_submit_ms=r.gpu_submit_ms;gpu_wait_ms=r.gpu_fence_wait_ms;gpu_reset_ms=r.ring_reset_ms;peak_gpu=r.peak_gpu_pending;peak_slots=r.peak_slots_busy;fence_timeouts=r.fence_timeouts;diagnostic_ms=r.diagnostic_ms;storage_only_ms=r.storage_only_ms;gpu_only_ms=r.gpu_only_ms;storage_only_bytes=r.storage_only_bytes;gpu_only_bytes=r.gpu_only_bytes;storage_only_unbuffered=r.storage_only_unbuffered;}
             else loaded=load_windows_file(f,"gpu0",path,cfg,&ring,initialize);
             const auto cpu_end=sample_cpu();
-            const auto load_ms=elapsed(start)-poison_ms-gpu_reset_ms;const auto stats=pool->stats();
+            const auto load_ms=elapsed(start)-poison_ms-gpu_reset_ms-diagnostic_ms;const auto stats=pool->stats();
             g.phase(trial,"after_ingress");
             std::printf("trial=%llu allocation_ms=%.3f ingress_ms=%.3f load_ms=%.3f throughput_gb_s=%.3f unbuffered_bytes=%llu buffered_bytes=%llu requests=%llu copy_ms=%.3f peak_pending=%zu staging_capacity_bytes=%llu reserved_bytes=%llu\n",
                 (unsigned long long)trial,loaded.allocation_ms,loaded.ingress_ms,load_ms,double(n)/loaded.ingress_ms/1e6,
@@ -230,6 +242,7 @@ int wmain(int argc,wchar_t** argv){
             if(gpu_route){
                 std::printf("trial=%llu gpu_copy_bytes=%llu gpu_submissions=%llu gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f ring_reset_ms=%.3f cpu_payload_copy_bytes=0 native_p2p_qualified=false\n",(unsigned long long)trial,(unsigned long long)gpu_bytes,(unsigned long long)gpu_submissions,gpu_submit_ms,gpu_wait_ms,gpu_reset_ms);
                 if(rolling)std::printf("trial=%llu peak_gpu_pending=%zu peak_slots_busy=%zu gpu_fence_timeouts=%llu\n",(unsigned long long)trial,peak_gpu,peak_slots,(unsigned long long)fence_timeouts);
+                if(diagnose)std::printf("trial=%llu diagnostic_ms=%.3f storage_only_ms=%.3f storage_only_bytes=%llu storage_only_unbuffered_bytes=%llu storage_only_gb_s=%.3f gpu_only_ms=%.3f gpu_only_bytes=%llu gpu_only_gb_s=%.3f diagnostic_payload_verified=false\n",(unsigned long long)trial,diagnostic_ms,storage_only_ms,(unsigned long long)storage_only_bytes,(unsigned long long)storage_only_unbuffered,double(storage_only_bytes)/storage_only_ms/1e6,gpu_only_ms,(unsigned long long)gpu_only_bytes,double(gpu_only_bytes)/gpu_only_ms/1e6);
                 if(gpu_bytes!=n||loaded.copy_ms!=0||!gpu_submissions)throw std::runtime_error("GPU path accounting");
             }
             if(cpu_start.valid&&cpu_end.valid&&cpu_end.kernel>=cpu_start.kernel&&cpu_end.user>=cpu_start.user){

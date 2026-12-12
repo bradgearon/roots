@@ -11,6 +11,8 @@ struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
     std::size_t peak_gpu_pending=0,peak_slots_busy=0;
     bytes fence_timeouts=0;
+    double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;
+    bytes storage_only_bytes=0,gpu_only_bytes=0,storage_only_unbuffered=0;
     double gpu_submit_ms=0,gpu_fence_wait_ms=0,ring_reset_ms=0;
     explicit gpu_ingress_result(address a):file_ingress_result{std::move(a)}{}
 };
@@ -157,7 +159,8 @@ class vulkan_host_ingress {
         host_=static_cast<unsigned char*>(mapped_)+host_size(buffer_base_);
         committed_=req.size;
     }
-    void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r){
+    enum class pass {combined,storage_only,gpu_only};
+    void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined){
         const auto depth=lanes_*2;
         std::size_t next=0,reading=0,copying=0;
         auto occupancy=[&]{
@@ -204,7 +207,7 @@ class vulkan_host_ingress {
             s.state=slot_state::free;--reading;
             if(!ok||got!=p.length)throw std::runtime_error("rolling host read failed: "+std::to_string(ok?ERROR_HANDLE_EOF:error));
             (p.unbuffered?r.unbuffered:r.buffered)+=got;
-            submit_copy(j);return true;
+            if(mode!=pass::storage_only)submit_copy(j);return true;
         };
         auto cancel_and_join=[&]() noexcept{
             for(auto& s:rolling_slots_)if(s.state==slot_state::reading)(void)CancelIoEx(s.file,&s.ov);
@@ -230,6 +233,7 @@ class vulkan_host_ingress {
                 for(std::size_t j=0;j<depth&&next<pieces.size();++j){
                     auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
                     const auto& p=pieces[next];
+                    if(mode==pass::gpu_only){s.piece_index=next++;submit_copy(j);progress=true;continue;}
                     if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
                     s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
                     s.file=p.unbuffered?raw:normal;s.piece_index=next;
@@ -298,8 +302,9 @@ public:
     ~vulkan_host_ingress(){cleanup();}
     bytes imported_bytes() const noexcept{return imported_;}
     bytes host_committed_bytes() const noexcept{return committed_;}
-    gpu_ingress_result load(fabric& f,const std::string& hw,const std::filesystem::path& path,const ingress_initializer& init={}){
+    gpu_ingress_result load(fabric& f,const std::string& hw,const std::filesystem::path& path,const ingress_initializer& init={},bool diagnose=false){
         std::lock_guard<std::mutex> lock(mutex_);
+        if(diagnose&&(!rolling_||!init))throw std::invalid_argument("isolated diagnostics require rolling mode and destination initialization");
         if(!std::filesystem::is_regular_file(path))throw std::invalid_argument("regular file required");
         file_detail::handle normal,raw;
         normal.value=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
@@ -318,13 +323,7 @@ public:
         }
         auto t=clock::now();auto a=f.allocate(hw,n);gpu_ingress_result r(a);r.allocation_ms=ms(t);
         r.staging_capacity=capacity_;r.retained_staging_bytes=committed_;
-        // Do not let the previous trial's ring contents mask missing I/O.
-        // This is qualification-only preparation outside ingress timing.
-        if(init){const auto reset=clock::now();std::memset(host_,0xa5,host_size(capacity_));r.ring_reset_ms=ms(reset);}
-        try{
-            if(init)f.with_allocation(a,n,init);
-            const auto start=clock::now();
-            f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
+        auto make_plan=[&](allocation& dest,bytes offset,bytes length){
                 std::vector<piece> pieces;bytes file_at=0;
                 auto add=[&](VkBuffer buf,bytes at,bytes count,bool unbuffered){
                     while(count){
@@ -343,6 +342,39 @@ public:
                     add(v->buffer(),at+head+mid,count-head-mid,false);
                 });
                 if(file_at!=length)throw std::runtime_error("incomplete GPU ingress spans");
+            return pieces;
+        };
+        try{
+            if(diagnose){
+                // Component microbenchmarks deliberately precede the real
+                // destination canary. The GPU-only pass copies synthetic
+                // repeated ring contents, never qualified model bytes.
+                const auto begin=clock::now();
+                f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
+                    const auto pieces=make_plan(dest,offset,length);
+                    gpu_ingress_result storage(a),gpu(a);
+                    auto t0=clock::now();
+                    rolling_read(normal.value,raw.value,pieces,storage,pass::storage_only);
+                    r.storage_only_ms=ms(t0);r.storage_only_bytes=storage.unbuffered+storage.buffered;
+                    r.storage_only_unbuffered=storage.unbuffered;
+                    if(r.storage_only_bytes!=length||storage.gpu_bytes)throw std::runtime_error("storage diagnostic accounting");
+                    // Initialize all slots; do not rely on undefined data
+                    // in slots that did not participate in the read pass.
+                    std::memset(host_,0x69,host_size(capacity_));MemoryBarrier();
+                    t0=clock::now();
+                    rolling_read(normal.value,raw.value,pieces,gpu,pass::gpu_only);
+                    r.gpu_only_ms=ms(t0);r.gpu_only_bytes=gpu.gpu_bytes;
+                    if(r.gpu_only_bytes!=length||gpu.requests)throw std::runtime_error("GPU diagnostic accounting");
+                });
+                r.diagnostic_ms=ms(begin);
+            }
+            // Reset the ring and inverse-source destination canary AFTER
+            // diagnostics, so neither pass can conceal a failed actual load.
+            if(init){const auto reset=clock::now();std::memset(host_,0xa5,host_size(capacity_));r.ring_reset_ms=ms(reset);}
+            if(init)f.with_allocation(a,n,init);
+            const auto start=clock::now();
+            f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
+                auto pieces=make_plan(dest,offset,length);
                 if(rolling_){
                     rolling_read(normal.value,raw.value,pieces,r);
                     if(r.gpu_bytes!=length||r.unbuffered+r.buffered!=length)throw std::runtime_error("incomplete rolling GPU ingress");

@@ -417,3 +417,23 @@ from immediately after the canary/phase query to completion of ingress.
 This includes worker threads and process-attributed driver calls, excludes
 verification, and does not measure system-wide driver or interrupt CPU time.
 Windows process accounting granularity limits short-run precision.
+
+### Isolated rolling pipeline diagnostics
+
+Hardware results: all 15 rolling loads verified (106,123,946,880 bytes).
+Mapped median GB/s 4.579/4.663/4.722/4.825 at 8/16/32/64 MiB,
+imported 4.727 at 32 MiB. Best 4.827; mapped 64 MiB median process CPU
+78.125 ms. Mixed GPU/I/O fence waits are host waiting, not execution time.
+
+Optional trailing arguments: `diagnose graphics` or `diagnose transfer`.
+These require a rolling GPU route. Diagnostics use the same ring and
+request plan to measure storage-only (no GPU submissions) and GPU-only
+(synthetic repeated RAM contents, no file reads) before the real load.
+Both components are byte-count diagnostics, NOT independently verified
+payload tests; their durations are excluded from the actual ingress and
+adjusted load metrics. They can warm the system, so compare equivalent
+runs. The ring and destination canary are initialized after these tests,
+and the real model is still independently GPU verified. A transfer-only
+queue, if requested and present, is used for all benchmark GPU operations
+including readback; no queue ownership crossing and no guarantee of a
+particular physical DMA engine. Default graphics/compute queue unchanged.
