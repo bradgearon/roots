@@ -94,3 +94,50 @@ verification. Fixture upload and byte verification are outside timed
 migration. Fresh VirtualAlloc first-touch faults occur during transfer;
 compare total and release cost, not allocation alone. No old bandwidth
 sweep. Hardware build and qualification pending.
+
+## Imported destination RAM and reusable GPU arenas
+
+The preceding RTX 5080 test verified nine migrations at 256 MiB.
+Median reusable RAM migration 30.81 ms (8.71 GB/s); median transfer
+26.44 ms; source release 4.67 ms. The new experimental provider
+vulkan-imported-ram.h imports aligned VirtualAlloc memory using
+VK_EXT_external_memory_host with transfer-destination support. It
+requires cached coherent host-visible memory on a non-device-local heap.
+The Vulkan mapping returned by vkMapMemory is the CPU interface;
+the original allocation stays alive but is not accessed by CPU while
+imported. A synchronous GPU copy gathers segmented/arena-backed source
+ranges, records one command buffer, fences completion and makes GPU writes
+host-visible. No staging or application payload memcpy in the qualified
+migration route. Not a claim of physical peer DMA or driver-internal copies.
+
+The imported RAM provider caches whole registered blocks by exact payload
+size and scrubs on release. It is separate from the ordinary Windows page
+pool; it retains the buffer and device memory import until trim.
+Logical payload budget, actual committed/imported bytes, reuse and scrub
+counters are separate. GPU source uses existing segmented_provider over
+arena_provider to retain empty slabs between trials. GPU allocation
+contents are undefined until initialized; no cross-tenant reuse. Cached
+GPU capacity is not necessarily physical residency and is retained until
+trim. The caller owns the device and exclusively synchronized queue and
+must finish all native use before migration or release. No VM mapping or
+driver installation; a guest mapping lease must be designed separately.
+
+Test only this new route:
+```powershell
+cmake -S memory-mesh -B build/memory-mesh -DROOTS_MEMORY_MESH_VULKAN=ON
+cmake --build build/memory-mesh --config Release --target roots-memory-imported-bench
+& .\build\memory-mesh\Release\roots-memory-imported-bench.exe 0 256 4
+```
+
+Arguments: Vulkan index, object MiB (1..2048), repeats (2..10).
+First trial is fresh host import and GPU slabs; later trials retain both.
+Reports GPU acquire, import allocation, transfer, logical GPU release,
+destination release (including scrub) and final trim separately. Fixture
+upload and byte verification are outside migration timing. Full byte
+comparison each run, changing data; requires provider copy, zero fabric
+staging, exact GPU-copy byte count, one submission and reuse accounting.
+No existing speed sweep. Import incompatibility is an explicit failure;
+no silent successful staged result in this benchmark. A failed transfer
+preserves the source by the existing fabric replication rollback.
+The provider is opt-in; existing callers and ordinary page pool remain
+unchanged. Windows compilation and hardware qualification pending.
