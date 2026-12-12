@@ -1,0 +1,127 @@
+#pragma once
+// Linux userspace, read-only, immutable backing. One CPU reader; caller must
+// quiesce all accesses before evicting or destroying. Not a kernel/HMM driver.
+#include <linux/userfaultfd.h>
+#include <linux/memfd.h>
+#include <linux/falloc.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/eventfd.h>
+#include <poll.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <vector>
+#include <algorithm>
+#include <mutex>
+
+namespace roots::memory {
+class linux_fabric_pager {
+public:
+    enum class preparation { touch, reserve, populate };
+    struct options { size_t max_block=8*1024*1024; bool adaptive=true; preparation prepare=preparation::touch; };
+    struct counters { size_t faults=0, fetched=0; double prepare_ms=0, transfer_ms=0, map_ms=0; };
+    using reader = std::function<void(size_t, void*, size_t)>;
+private:
+    size_t bytes_, page_, end_=0, run_=0;
+    options opt_; reader read_;
+    int uffd_=-1, backing_=-1, stop_=-1;
+    unsigned char *alias_=nullptr, *client_=nullptr;
+    std::vector<unsigned char> resident_;
+    std::thread worker_; mutable std::mutex m_; counters stats_;
+    static void check(bool yes, const char* what) { if(!yes) throw std::system_error(errno,std::generic_category(),what); }
+    using clock=std::chrono::steady_clock;
+    static double ms(clock::time_point a,clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();}
+    void service() {
+        for(;;){
+            pollfd p[2]={{uffd_,POLLIN,0},{stop_,POLLIN,0}};
+            int rc; do {rc=poll(p,2,-1);} while(rc<0&&errno==EINTR);
+            check(rc>0,"poll"); if(p[1].revents&POLLIN)return;
+            check((p[0].revents&POLLIN)!=0,"poll uffd");
+            uffd_msg msg{}; auto got=::read(uffd_,&msg,sizeof msg); if(got<0&&(errno==EAGAIN||errno==EINTR))continue;
+            if(got!=sizeof msg||msg.event!=UFFD_EVENT_PAGEFAULT||msg.arg.pagefault.flags&UFFD_PAGEFAULT_FLAG_WP)throw std::runtime_error("unexpected UFFD event");
+            auto ptr=msg.arg.pagefault.address; auto base=reinterpret_cast<uintptr_t>(client_);
+            if(ptr<base||ptr-base>=bytes_)throw std::runtime_error("fault outside region");
+            size_t off=(ptr-base)/page_*page_;
+            std::lock_guard<std::mutex> lock(m_);
+            // A resident backing page can still incur a minor fault after the OS drops its PTE.
+            size_t len=page_; bool existing=resident_[off/page_];
+            if(!existing){
+                if(opt_.adaptive){run_=(end_&&off==end_)?std::min<size_t>(run_+1,5):0;const size_t sizes[]={page_,65536,262144,1048576,2097152,8388608};len=std::min(opt_.max_block,std::max(page_,sizes[run_]));}
+                else len=opt_.max_block;
+                len=std::min(len,bytes_-off);
+                for(size_t p=page_;p<len;p+=page_)if(resident_[(off+p)/page_]){len=p;break;}
+                end_=off+len;
+            }
+            auto t0=clock::now();
+            if(!existing){
+                if(opt_.prepare==preparation::reserve) check(::fallocate(backing_,0,off,len)==0,"fallocate prepare");
+                else if(opt_.prepare==preparation::populate){
+#ifdef MADV_POPULATE_WRITE
+                    check(::madvise(alias_+off,len,MADV_POPULATE_WRITE)==0,"MADV_POPULATE_WRITE");
+#else
+                    throw std::runtime_error("MADV_POPULATE_WRITE missing from build headers");
+#endif
+                } else for(size_t i=0;i<len;i+=page_) static_cast<volatile unsigned char*>(alias_)[off+i]=0;
+            }
+            auto t1=clock::now(); if(!existing)read_(off,alias_+off,len); auto t2=clock::now();
+            uffdio_continue c{};c.range.start=base+off;c.range.len=len;
+            check(ioctl(uffd_,UFFDIO_CONTINUE,&c)==0,"UFFDIO_CONTINUE");
+            if(c.mapped!=static_cast<long long>(len))throw std::runtime_error("short page mapping");
+            auto t3=clock::now();
+            if(!existing){for(size_t i=0;i<len;i+=page_)resident_[(off+i)/page_]=1;stats_.fetched+=len;}
+            ++stats_.faults;stats_.prepare_ms+=ms(t0,t1);stats_.transfer_ms+=ms(t1,t2);stats_.map_ms+=ms(t2,t3);
+        }
+    }
+    void cleanup() noexcept {
+        if(worker_.joinable()){uint64_t one=1; if(::write(stop_,&one,sizeof one)!=sizeof one)std::abort();worker_.join();}
+        if(client_)munmap(client_,bytes_);
+        if(alias_)munmap(alias_,bytes_);
+        if(uffd_>=0)close(uffd_);
+        if(backing_>=0)close(backing_);
+        if(stop_>=0)close(stop_);
+    }
+public:
+    linux_fabric_pager(size_t bytes,reader source,options opt):bytes_(bytes),page_(0),opt_(opt),read_(std::move(source)){
+        try{
+            long p=sysconf(_SC_PAGESIZE); if(p<=0)throw std::runtime_error("page size unavailable");page_=size_t(p);
+            if(!read_||!bytes_||bytes_%page_||!opt_.max_block||opt_.max_block%page_||bytes_>size_t(std::numeric_limits<off_t>::max()))throw std::invalid_argument("invalid pager geometry");
+            resident_.resize(bytes_/page_);
+            uffd_=syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY);check(uffd_>=0,"userfaultfd");
+            uffdio_api api{};api.api=UFFD_API;api.features=UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM;
+            check(ioctl(uffd_,UFFDIO_API,&api)==0,"UFFDIO_API");if((api.features&(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))!=(UFFD_FEATURE_MINOR_SHMEM|UFFD_FEATURE_MISSING_SHMEM))throw std::runtime_error("missing shmem features");
+            backing_=syscall(SYS_memfd_create,"roots-fabric-pages",MFD_CLOEXEC);check(backing_>=0,"memfd_create");check(ftruncate(backing_,bytes_)==0,"ftruncate");
+            auto a=mmap(nullptr,bytes_,PROT_READ|PROT_WRITE,MAP_SHARED,backing_,0);check(a!=MAP_FAILED,"alias mmap");alias_=static_cast<unsigned char*>(a);
+            auto c=mmap(nullptr,bytes_,PROT_READ,MAP_SHARED,backing_,0);check(c!=MAP_FAILED,"client mmap");client_=static_cast<unsigned char*>(c);
+            uffdio_register reg{};reg.range.start=reinterpret_cast<uintptr_t>(client_);reg.range.len=bytes_;reg.mode=UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_MINOR;
+            check(ioctl(uffd_,UFFDIO_REGISTER,&reg)==0,"UFFDIO_REGISTER");if(!(reg.ioctls&(1ULL<<_UFFDIO_CONTINUE)))throw std::runtime_error("CONTINUE unavailable");
+            stop_=eventfd(0,EFD_CLOEXEC);check(stop_>=0,"eventfd");
+            // Fail closed on provider failure: no corrupt or uninitialized page is published.
+            worker_=std::thread([this]{try{service();}catch(const std::exception& e){std::fprintf(stderr,"fatal pager failure: %s\n",e.what());std::abort();}catch(...){std::abort();}});
+        }catch(...){cleanup();throw;}
+    }
+    ~linux_fabric_pager(){cleanup();}
+    linux_fabric_pager(const linux_fabric_pager&)=delete; linux_fabric_pager& operator=(const linux_fabric_pager&)=delete;
+    const unsigned char* data() const noexcept{return client_;}
+    counters stats() const {std::lock_guard<std::mutex> lock(m_);return stats_;}
+    uint64_t host_bytes() const {std::lock_guard<std::mutex> lock(m_);struct stat st{};check(fstat(backing_,&st)==0,"fstat");return uint64_t(st.st_blocks)*512;}
+    // Caller guarantees no concurrent CPU/GPU access and immutable source.
+    void evict_quiescent(){std::lock_guard<std::mutex> lock(m_);check(fallocate(backing_,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,0,bytes_)==0,"punch hole");std::fill(resident_.begin(),resident_.end(),0);end_=run_=0;stats_={};}
+};
+// Uses the existing Fabric contract, not unchecked device pointers. Caller
+// retains the Fabric and its registered source until the pager is destroyed.
+template<class Fabric,class Address>
+auto fabric_page_reader(Fabric& fabric, Address source){return [&fabric,source](size_t offset,void* dst,size_t n){fabric.download(Fabric::offset(source,offset),dst,n);};}
+}
