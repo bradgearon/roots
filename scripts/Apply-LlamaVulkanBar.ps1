@@ -806,6 +806,10 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-ram-staging-v1' {
     param($s)
     Replace-One $s 'wds-vulkan-large-request-v1: explicit model WDS_NVME_CHUNK_KIB=4..65536; default unchanged\n' 'wds-vulkan-large-request-v1: explicit model WDS_NVME_CHUNK_KIB=4..65536; default unchanged\nwds-vulkan-ram-staging-v1: aligned system RAM IO, completed-chunk CPU copy to Vulkan mapping\n'
 }
+Edit-Source 'common/arg.cpp' 'wds-vulkan-streaming-copy-v1' {
+    param($s)
+    Replace-One $s 'wds-vulkan-ram-staging-v1: aligned system RAM IO, completed-chunk CPU copy to Vulkan mapping\n' 'wds-vulkan-ram-staging-v1: aligned system RAM IO, completed-chunk CPU copy to Vulkan mapping\nwds-vulkan-streaming-copy-v1: optional WDS_NVME_STREAMING_COPY=1; default memcpy\n'
+}
 foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }

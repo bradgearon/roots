@@ -762,3 +762,30 @@ Recent inference was ~7.4 tokens/s on both the conventional and NVMe
 paths; no causal link to the expanded queue has been established.
 Investigate that separately with matched hardware utilization, clocks,
 device placement and idle conditions.
+
+### Qualified RAM-staged request sweep and next copy experiment
+
+RTX 5080 / R: Gemma E4B Q6_K: after removing direct ReadFile into VRAM,
+all four request profiles verified every admitted weight byte and all 12
+fast runs matched baseline greedy tokens. Median storage at 8/16/32/64 MiB
+was 850.303/809.320/794.843/786.395 ms; median readiness was
+1641/1625/1594/1579 ms, vs one mapped baseline of 2734 ms. The 64 MiB/QD4
+profile issued 63 reads, reached 5.168 GB/s and used 256 MiB staging.
+This is hardware-specific; default queue settings remain unchanged.
+
+Select the measured profile explicitly: WDS_NVME_CHUNK_KIB=65536,
+WDS_NVME_QUEUE_DEPTH=4, WDS_NVME_INFLIGHT_MIB=256. Existing CPU copy
+work is about 490 ms, overlapped with reads, not an additive overhead.
+Optional WDS_NVME_STREAMING_COPY=1 uses x64 SSE2 non-temporal stores
+for complete 64-byte destination lines on copies >=256 KiB, with
+ordinary memcpy for edges and small copies, and a store fence before
+return. It does not bypass the RAM ring or change file I/O semantics.
+Default remains memcpy pending hardware A/B. Compare via:
+
+    python .\\tests\\vulkan-stream-tune.py --engine <llama-server.exe> --model <gguf> --device Vulkan0 --copy-sweep --repeats 3
+
+Both variants use the same request profile and mapped control; full
+byte verification precedes randomized fast timing and token parity.
+The report requires actual streaming-store bytes for that variant and
+zero for the control; no automatic promotion. Requalify warm native
+reload and real server park/wake using the selected environment.

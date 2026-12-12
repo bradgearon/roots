@@ -54,6 +54,12 @@ for c in t.REQUEST_SIZE_CONFIGS:
             wrong=copy.deepcopy(r)
             wrong["portable_vulkan_storage"]["staging"][field]=val
             assert not t.qualify(wrong,mapped,c,verify),field
+        streamed=copy.deepcopy(r)
+        streamed["portable_vulkan_storage"]["staging"].update(streaming_copy=1,streamed_copy_bytes=4*2**30-64)
+        assert t.qualify(streamed,mapped,c,verify,streaming=1)
+        assert not t.qualify(streamed,mapped,c,verify)
+        streamed["portable_vulkan_storage"]["staging"]["streamed_copy_bytes"]=0
+        assert not t.qualify(streamed,mapped,c,verify,streaming=1)
         wrong=copy.deepcopy(r)
         wrong["portable_vulkan_storage"]["fallback_bytes"]=1
         assert not t.qualify(wrong,mapped,c,verify)

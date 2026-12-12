@@ -28,6 +28,7 @@ struct settings {
     size_t chunk=MiB;
     size_t budget=max_inflight;
     bool stage_to_destination=false; // ordinary RAM callers may read directly
+    bool streaming_copy=false; // experimental x64 non-temporal publication
 };
 inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
     const char * p=std::getenv(name);
@@ -53,7 +54,8 @@ inline settings model_settings(bool packed) {
     const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,256)*MiB;
     const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",packed?8192:1024,4,max_model_request/1024)*1024;
     const size_t depth=packed?std::min(max_depth,budget/chunk):32;
-    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget,true};
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget,true,
+        env_uint("WDS_NVME_STREAMING_COPY",0,0,1)==1};
 }
 inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed,size_t budget=max_inflight) noexcept {
     return chunk && budget>=max_inflight && budget<=max_experimental_inflight
@@ -63,7 +65,7 @@ struct stats {
     uint64_t completed=0, requests=0;
     size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0, peak_pending_bytes=0;
     DWORD error=ERROR_SUCCESS;
-    uint64_t staged_bytes=0;
+    uint64_t staged_bytes=0,streamed_bytes=0;
     size_t staging_capacity=0;
     double copy_ms=0;
 };
@@ -110,6 +112,37 @@ inline bool merge_mapped(range & a,const range & b,const void * owner_a,const vo
     if (b.bytes>SIZE_MAX-delta) return false;
     a.bytes=std::max(a.bytes,delta+b.bytes);
     return true;
+}
+// SSE2 is baseline on Windows x64. Use whole destination cache lines
+// for non-temporal stores; small, unaligned edges retain normal memcpy.
+// Return the exact byte count published by streaming stores.
+inline size_t copy_completed(void * destination,const void * source,size_t bytes,bool streaming) noexcept {
+    if (!bytes) return 0;
+    auto * dst=static_cast<unsigned char *>(destination);
+    const auto * src=static_cast<const unsigned char *>(source);
+#if defined(_M_X64) || defined(__x86_64__)
+    if (streaming && bytes>=256*1024) {
+        constexpr size_t line=64;
+        const size_t prefix=(line-reinterpret_cast<uintptr_t>(dst)%line)%line;
+        if (prefix) std::memcpy(dst,src,prefix);
+        dst+=prefix;src+=prefix;
+        const size_t bulk=(bytes-prefix)&~(line-1);
+        for (size_t i=0;i<bulk;i+=line) {
+            _mm_stream_si128(reinterpret_cast<__m128i *>(dst+i),_mm_loadu_si128(reinterpret_cast<const __m128i *>(src+i)));
+            _mm_stream_si128(reinterpret_cast<__m128i *>(dst+i+16),_mm_loadu_si128(reinterpret_cast<const __m128i *>(src+i+16)));
+            _mm_stream_si128(reinterpret_cast<__m128i *>(dst+i+32),_mm_loadu_si128(reinterpret_cast<const __m128i *>(src+i+32)));
+            _mm_stream_si128(reinterpret_cast<__m128i *>(dst+i+48),_mm_loadu_si128(reinterpret_cast<const __m128i *>(src+i+48)));
+        }
+        _mm_sfence();
+        const size_t tail=bytes-prefix-bulk;
+        if (tail) std::memcpy(dst+bulk,src+bulk,tail);
+        return bulk;
+    }
+#else
+    (void)streaming;
+#endif
+    std::memcpy(dst,src,bytes);
+    return 0;
 }
 class queue {
     struct slot {
@@ -233,7 +266,7 @@ public:
                 // Only copy bytes from a completed request with an exact
                 // length. The slot is not resubmitted until this copy ends.
                 const auto start=std::chrono::steady_clock::now();
-                std::memcpy(s.destination,s.staging,got);
+                out.streamed_bytes+=copy_completed(s.destination,s.staging,got,cfg.streaming_copy);
                 out.copy_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
                 out.staged_bytes+=got;
             }

@@ -178,7 +178,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
                 # Counts and durations sum across separate GGML contexts;
                 # configuration fields are maxima, not totals.
                 n = float(value) if "." in value else int(value)
-                if key in ("verify_chunk_bytes","coalescing","enabled","batch_limit","batch_byte_limit","peak_submitted_spans","capacity_bytes"):
+                if key in ("verify_chunk_bytes","coalescing","enabled","batch_limit","batch_byte_limit","peak_submitted_spans","capacity_bytes","streaming_copy"):
                     values[key] = max(values.get(key,0),n)
                 else:
                     values[key] = values.get(key,0)+n
@@ -187,6 +187,8 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
     if staging.get("enabled") and (staging.get("direct_gpu_io_bytes") or
             staging.get("staged_io_bytes",0)!=portable["stream"].get("physical_io_bytes",0)):
         raise RuntimeError(f"Inconsistent Vulkan RAM staging counters; see {log}")
+    if staging.get("streamed_copy_bytes",0)>staging.get("staged_io_bytes",0):
+        raise RuntimeError(f"Inconsistent streaming copy counters; see {log}")
     sector_records = [{k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)}
                       for line in re.findall(r"WDS Vulkan sector allocation: ([^\r\n]+)",text)]
     portable["sector_allocation"] = {

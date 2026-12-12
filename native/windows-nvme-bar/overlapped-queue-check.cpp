@@ -20,7 +20,12 @@ int main() {
     _putenv_s("WDS_NVME_QUEUE_DEPTH","");
     _putenv_s("WDS_NVME_CHUNK_KIB","");
     _putenv_s("WDS_NVME_INFLIGHT_MIB","");
+    _putenv_s("WDS_NVME_STREAMING_COPY","");
     const auto packed_defaults=wds_nvme::model_settings(true);
+    if(packed_defaults.streaming_copy) return 62;
+    _putenv_s("WDS_NVME_STREAMING_COPY","1");
+    if(!wds_nvme::model_settings(true).streaming_copy) return 63;
+    _putenv_s("WDS_NVME_STREAMING_COPY","");
     const auto legacy_defaults=wds_nvme::model_settings(false);
     const auto probe_defaults=wds_nvme::from_environment();
     if(packed_defaults.depth!=8 || packed_defaults.chunk!=8*wds_nvme::MiB ||
@@ -293,6 +298,28 @@ int main() {
         for(size_t i=0;i<disk_align;++i) if(bulk[i]!=0xcd) return 60;
         for(size_t i=256*wds_nvme::MiB;i<bulk_n+disk_align;++i) if(bulk[i]!=0xcd) return 61;
     }
+    // Compare streaming stores and memcpy, including arbitrary residues,
+    // exact end guards and the short EOF path.
+    for(size_t residue:{0u,1u,15u,63u}) {
+        const size_t bytes=1024*1024+13;
+        std::vector<unsigned char> copy_dst(bytes+128,0xcd);
+        const auto streamed=wds_nvme::copy_completed(copy_dst.data()+residue+1,
+            big_src.data()+7,bytes,true);
+        if(!streamed || streamed>bytes || std::memcmp(copy_dst.data()+residue+1,big_src.data()+7,bytes)) return 64;
+        for(size_t i=0;i<=residue;++i) if(copy_dst[i]!=0xcd) return 65;
+        for(size_t i=residue+1+bytes;i<copy_dst.size();++i) if(copy_dst[i]!=0xcd) return 66;
+    }
+    const wds_nvme::settings streaming_cfg{4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,true};
+    std::memset(bulk,0xcd,bulk_n+disk_align);
+    if(!q.run_many(unbuffered_in.h,disk_ranges,2,disk_align,streaming_cfg,stats) ||
+        stats.streamed_bytes!=stats.staged_bytes ||
+        std::memcmp(bulk+disk_align,big_src.data()+disk_align,256*wds_nvme::MiB-disk_align)) return 67;
+    for(size_t i=0;i<disk_align;++i) if(bulk[i]!=0xcd) return 68;
+    for(size_t i=256*wds_nvme::MiB;i<bulk_n+disk_align;++i) if(bulk[i]!=0xcd) return 69;
+    std::memset(mem.p,0xcd,8192);
+    if(!q.run_many(in.h,&final_sector,1,4096,{8,4096,64*wds_nvme::MiB,true,true},stats) ||
+        stats.staged_bytes!=137 || stats.streamed_bytes || std::memcmp(mem.p,src.data()+n-137,137)) return 70;
+    for(size_t i=137;i<8192;++i) if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 71;
     std::puts("Overlapped queue, staged publication, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }

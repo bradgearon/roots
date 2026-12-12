@@ -35,7 +35,7 @@ def parse_config(value):
         raise argparse.ArgumentTypeError("config exceeds 4..65536 KiB, QD1..32 or selected 64..256 MiB budget")
     return k,d,m
 
-def qualify(result, mapped, config, verified, expected_bytes=None):
+def qualify(result, mapped, config, verified, expected_bytes=None, streaming=0):
     s=result["portable_vulkan_storage"]
     n=s["candidate_bytes"]
     tokens=lambda r:[x["tokens"] for x in r["outputs"]]
@@ -53,6 +53,8 @@ def qualify(result, mapped, config, verified, expected_bytes=None):
             and s.get("staging",{}).get("enabled")==1
             and s["staging"].get("staged_io_bytes",0)==s["stream"].get("physical_io_bytes",0)>=n
             and s["staging"].get("direct_gpu_io_bytes")==0
+            and s["staging"].get("streaming_copy",0)==streaming
+            and (0<s["staging"].get("streamed_copy_bytes",0)<=s["staging"]["staged_io_bytes"] if streaming else not s["staging"].get("streamed_copy_bytes",0))
             and 0<s["staging"].get("capacity_bytes",0)<=budget
             and s["sector_allocation"]["planned"]==s["tensors"]
             and bool(actual) and max(r.get("effective_depth",0) for r in actual)==d
@@ -81,7 +83,9 @@ def sample(result):
             "physical_io_bytes":s["stream"].get("physical_io_bytes"),
             "staged_io_bytes":s["staging"].get("staged_io_bytes"),
             "staging_capacity_bytes":s["staging"].get("capacity_bytes"),
-            "staging_copy_ms":s["staging"].get("copy_ms"),"log":result["log"]}
+            "staging_copy_ms":s["staging"].get("copy_ms"),
+            "streaming_copy":s["staging"].get("streaming_copy",0),
+            "streamed_copy_bytes":s["staging"].get("streamed_copy_bytes",0),"log":result["log"]}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -95,12 +99,15 @@ def main():
     mode.add_argument("--config",action="append",type=parse_config,help="Repeatable chunk-KiB:depth[:budget-MiB]; two fields use 64 MiB")
     mode.add_argument("--inflight-sweep",action="store_true",help="Compare 16 MiB/QD4/64 MiB, QD8/128 MiB, QD16/256 MiB")
     mode.add_argument("--request-size-sweep",action="store_true",help="Hold 256 MiB outstanding fixed: 8 MiB/QD32, 16 MiB/QD16, 32 MiB/QD8, 64 MiB/QD4")
+    mode.add_argument("--copy-sweep",action="store_true",help="Compare memcpy and SSE2 streaming stores at 64 MiB/QD4/256 MiB")
     p.add_argument("--seed",type=int,default=42)
     opt=p.parse_args()
     if not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.repeats<=10:
         p.error("Vulkan device and 1..10 repeats required")
     configs=list(dict.fromkeys(opt.config or (REQUEST_SIZE_CONFIGS if opt.request_size_sweep else INFLIGHT_CONFIGS if opt.inflight_sweep else DEFAULT_CONFIGS)))
-    if len(configs)>16: p.error("maximum 16 configurations")
+    if opt.copy_sweep: configs=[(65536,4,256)]
+    cases=[(*c,streaming) for c in configs for streaming in ((0,1) if opt.copy_sweep else (0,))]
+    if len(cases)>16: p.error("maximum 16 configurations")
     engine,model=opt.engine.resolve(strict=True),opt.model.resolve(strict=True)
     help_run=subprocess.run([str(engine),"--help"],cwd=engine.parent,stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
@@ -108,6 +115,8 @@ def main():
         p.error("Requires configurable in-flight budget engine; rebuild Release binaries")
     if "wds-vulkan-ram-staging-v1" not in help_run.stdout:
         p.error("Requires safe system-RAM staged Vulkan engine; rebuild Release binaries")
+    if opt.copy_sweep and "wds-vulkan-streaming-copy-v1" not in help_run.stdout:
+        p.error("Requires streaming copy experiment engine; rebuild Release binaries")
     if any(c[0]>16384 for c in configs) and "wds-vulkan-large-request-v1" not in help_run.stdout:
         p.error("Requires large-request engine; rebuild Release binaries")
     folder=Path(tempfile.mkdtemp(prefix="wds-vulkan-tune-"))
@@ -118,20 +127,21 @@ def main():
     if mapped["portable_vulkan_storage"]["completed_bytes"]:
         raise RuntimeError("Mapped baseline unexpectedly used experimental storage")
     rows={c:{"chunk_kib":c[0],"queue_depth":c[1],"budget_mib":c[2],"max_inflight_mib":c[0]*c[1]/1024,
-             "verified":False,"samples":[],"errors":[]} for c in configs}
+             "streaming_copy":c[3],"verified":False,"samples":[],"errors":[]} for c in cases}
     expected=None
     def run(c,mode,name):
-        k,d,m=c
-        env={**base,"WDS_NVME_CHUNK_KIB":str(k),"WDS_NVME_QUEUE_DEPTH":str(d),
+        k,d,m,streaming=c
+        env={**base,"WDS_NVME_STREAMING_COPY":str(streaming),"WDS_NVME_CHUNK_KIB":str(k),"WDS_NVME_QUEUE_DEPTH":str(d),
              "WDS_NVME_INFLIGHT_MIB":str(m)}
-        print(f"{name}: {k} KiB, QD{d}, budget={m} MiB",flush=True)
-        return hw.run(engine,model,folder/f"{name}-{k}-{d}-{m}.log",mode,opt.port,opt.timeout,opt.device,overrides=env)
-    for c in configs:
+        print(f"{name}: {k} KiB, QD{d}, budget={m} MiB, streaming_copy={streaming}",flush=True)
+        suffix=f"-copy{streaming}" if opt.copy_sweep else ""
+        return hw.run(engine,model,folder/f"{name}-{k}-{d}-{m}{suffix}.log",mode,opt.port,opt.timeout,opt.device,overrides=env)
+    for c in cases:
         row=rows[c]
         try:
             r=run(c,"vulkan-bar","verify")
             row["verification_log"]=r["log"]
-            row["verified"]=qualify(r,mapped,c,True,expected)
+            row["verified"]=qualify(r,mapped,c[:3],True,expected,c[3])
             if row["verified"]:
                 expected=r["portable_vulkan_storage"]["candidate_bytes"]
                 row["verification_sample"]=sample(r)
@@ -140,13 +150,13 @@ def main():
             row["errors"].append(str(e))
     rng=random.Random(opt.seed)
     for i in range(opt.repeats):
-        order=[c for c in configs if rows[c]["verified"] and not rows[c]["errors"]]
+        order=[c for c in cases if rows[c]["verified"] and not rows[c]["errors"]]
         rng.shuffle(order)
         for c in order:
             row=rows[c]
             try:
                 r=run(c,"vulkan-fast",f"fast-{i+1}")
-                if not qualify(r,mapped,c,False,expected):
+                if not qualify(r,mapped,c[:3],False,expected,c[3]):
                     row["errors"].append(f"Fast run {i+1} failed coverage/token qualification: {r['log']}")
                 else:
                     row["samples"].append(sample(r))
@@ -157,7 +167,7 @@ def main():
         row["qualified"]=row["verified"] and not row["errors"] and len(row["samples"])==opt.repeats
         if not row["qualified"]: continue
         samples=row["samples"]
-        for metric in ("ready_ms","storage_ms","allocation_ms","throughput_gb_s","requests","peak_pending","peak_pending_bytes","effective_depth"):
+        for metric in ("ready_ms","storage_ms","allocation_ms","throughput_gb_s","requests","peak_pending","peak_pending_bytes","effective_depth","staging_copy_ms"):
             values=[s[metric] for s in samples]
             row["median_"+metric]=statistics.median(values)
             row["min_"+metric]=min(values)
@@ -166,17 +176,17 @@ def main():
     best_storage=min(valid,key=lambda r:r["median_storage_ms"]) if valid else None
     best_ready=min(valid,key=lambda r:r["median_ready_ms"]) if valid else None
     def choice(row):
-        return {k:row[k] for k in ("chunk_kib","queue_depth","budget_mib","median_ready_ms","median_storage_ms",
+        return {k:row[k] for k in ("chunk_kib","queue_depth","budget_mib","streaming_copy","median_staging_copy_ms","median_ready_ms","median_storage_ms",
                                     "median_throughput_gb_s","median_allocation_ms")} if row else None
-    reference=rows.get(REFERENCE_CONFIG)
+    reference=rows.get((65536,4,256,0) if opt.copy_sweep else (*REFERENCE_CONFIG,0))
     # Compare only within this same-engine experiment. Do not infer a
     # warm-pool result from fresh-process measurements.
     if reference and reference["qualified"]:
         for row in valid:
-            row["storage_ms_saved_vs_16mib"]=reference["median_storage_ms"]-row["median_storage_ms"]
-            row["throughput_gain_pct_vs_16mib"]=100*(row["median_throughput_gb_s"]/reference["median_throughput_gb_s"]-1)
-            row["ready_ms_saved_vs_16mib"]=reference["median_ready_ms"]-row["median_ready_ms"]
-    report={"sweep":"request-size" if opt.request_size_sweep else "inflight" if opt.inflight_sweep else "custom" if opt.config else "default",
+            row["storage_ms_saved_vs_reference"]=reference["median_storage_ms"]-row["median_storage_ms"]
+            row["throughput_gain_pct_vs_reference"]=100*(row["median_throughput_gb_s"]/reference["median_throughput_gb_s"]-1)
+            row["ready_ms_saved_vs_reference"]=reference["median_ready_ms"]-row["median_ready_ms"]
+    report={"sweep":"copy" if opt.copy_sweep else "request-size" if opt.request_size_sweep else "inflight" if opt.inflight_sweep else "custom" if opt.config else "default",
             "reference":choice(reference) if reference and reference["qualified"] else None,
             "mapped_output_timings":[x.get("timings") for x in mapped["outputs"]],
             "engine":str(engine),"model":str(model),"device":opt.device,"repeats":opt.repeats,
@@ -187,7 +197,7 @@ def main():
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")
-    return 0 if len(valid)==len(configs) else 1
+    return 0 if len(valid)==len(cases) else 1
 
 if __name__=="__main__":
     raise SystemExit(main())
