@@ -66,6 +66,31 @@ using(var cts=new CancellationTokenSource()){
     catch(OperationCanceledException){}
 }
 Require(heap.GetStats().Objects==0,"cancel rollback");
+using(var pooledHeap=new DmaHeap(new HeapOptions{RamBudget=8<<20,RamSlabBytes=4<<20})){
+    using(var a=pooledHeap.Allocate(1024)){
+        a.WithCpuSpan(s=>s.Fill(77));
+        Require(pooledHeap.RamReservedBytes==4<<20,"slab reserved");
+    }
+    using(var b=pooledHeap.Allocate(1024)){
+        b.WithCpuSpan(s=>Require(s.IndexOfAnyExcept((byte)0)<0,"reused slice cleared"));
+        Require(pooledHeap.TrimRam()==0,"live slab retained");
+    }
+    Require(pooledHeap.TrimRam()==4<<20,"empty slab trimmed");
+}
+using(var pool=new DmaMemoryPool<int>(budget:4096,slabBytes:4096)){
+    using var owner=pool.Rent(16);
+    owner.Memory.Span.Fill(123);
+    using(var pin=owner.Memory.Pin()){
+        owner.Dispose();
+        Require(pool.Trim()==0,"pin retains slab");
+    }
+    Require(pool.Trim()==4096,"unpin releases disposed owner");
+    using var again=pool.Rent(16);
+    Require(again.Memory.Span.IndexOfAnyExcept(0)<0,"pool clears reused storage");
+    pool.Dispose();
+    Require(again.Memory.Length==16,"existing owner survives pool close");
+    Throws<ObjectDisposedException>(()=>pool.Rent(1));
+}
 var sw=Stopwatch.StartNew();
 const int count=100, size=1<<20;
 for(int i=0;i<count;i++){using var b=heap.Allocate(size);b.Write(0,payload.AsSpan(0,size));}

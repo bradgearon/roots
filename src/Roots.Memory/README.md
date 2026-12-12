@@ -43,7 +43,7 @@ initialization failure into an exception.
 
 ## Ownership and performance contract
 
-- RAM blocks use zeroed native memory, outside the GC. The heap owns their
+- RAM blocks use zeroed slices from bounded reusable native slabs, outside the GC. The heap owns their
   lifetime; dispose buffers and heap. The CPU callback is synchronous and
   exclusive: do not reenter the heap, spawn work that waits on it, or retain
   pointers. The span is not an asynchronous lease.
@@ -57,11 +57,11 @@ initialization failure into an exception.
   skipped if insufficient RAM. TrimGpuTo returns remaining logical GPU bytes;
   it cannot evict another application's allocations.
 - VK_EXT_memory_budget is advisory and optional. Admission observes budget and
-  configured headroom when supported. No background pressure monitor; call
-  RebalanceGpu periodically or TrimGpuTo proactively before launching another GPU workload. Native arena
+  configured headroom when supported. A background monitor calls RebalanceGpu every second by default; set
+  GpuPressureInterval to TimeSpan.Zero to disable. TrimGpuTo proactively before launching another GPU workload. Native arena
   padding, shared slabs and driver usage differ from logical byte counts.
 - One global heap lock and synchronous native calls; this is a correctness
-  baseline. CPU callbacks hold the lock. RAM currently allocates per object.
+  baseline. CPU callbacks hold the lock. RAM uses reusable bounded slabs; RamReservedBytes includes padding and cached slabs. TrimRam releases only empty slabs.
 - HTTP/TLS uses one reusable host staging buffer, then writes directly into
   mapped VRAM when admitted, or falls back to heap RAM. No intermediate heap
   RAM copy on the GPU path. Limits apply to actual streamed bytes even without
@@ -71,3 +71,19 @@ initialization failure into an exception.
   adapters and independent testing. Avoid using this as a general GC replacement.
 - Bench output is a smoke comparison, not a fair allocator benchmark: zeroing
   differs; GPU verification above checks mapped bytes only.
+
+## Standard .NET memory pool
+
+```csharp
+using var pool = new DmaMemoryPool<float>(budget: 64L << 20);
+using var owner = pool.Rent(1024);
+owner.Memory.Span.Fill(1.0f);
+using var pin = owner.Memory.Pin();
+```
+
+The standard pool has an independent RAM budget and CPU-resident leases
+(ordinary Memory<T> can escape, so automatic relocation is unsafe).
+Disposal stops new rentals; outstanding owners and native pins retain their
+backing until released. Do not use Memory or Span after its owner is disposed
+or race access with disposal; keep the owner alive while using a native span.
+Use stable DmaBuffer handles for migratable storage instead.

@@ -3,17 +3,6 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Roots.Memory;
 
-internal sealed class RamBlock : SafeHandleZeroOrMinusOneIsInvalid
-{
-    internal unsafe RamBlock(int length) : base(true)
-    {
-        SetHandle((nint)NativeMemory.AllocZeroed((nuint)length));
-        if (IsInvalid) throw new OutOfMemoryException();
-    }
-    internal unsafe Span<byte> Span(int length) => new((void*)handle, length);
-    protected override unsafe bool ReleaseHandle() { NativeMemory.Free((void*)handle); return true; }
-}
-
 internal sealed class GpuDevice : SafeHandleZeroOrMinusOneIsInvalid
 {
     private GpuDevice(nint value) : base(true) => SetHandle(value);

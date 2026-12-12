@@ -6,6 +6,8 @@ public sealed record HeapOptions
     public long RamBudget { get; init; } = 512L << 20;
     public long VramBudget { get; init; }
     public long GpuHeadroom { get; init; } = 512L << 20;
+    public int RamSlabBytes { get; init; } = 4 << 20;
+    public TimeSpan GpuPressureInterval { get; init; } = TimeSpan.FromSeconds(1);
     public int SlabBytes { get; init; } = 64 << 20;
     public uint DeviceIndex { get; init; }
     public bool RequireGpu { get; init; }
@@ -41,6 +43,12 @@ public sealed class DmaHeap : IDisposable
     private readonly HashSet<DmaBuffer> objects = new();
     private readonly HeapOptions options;
     private readonly GpuDevice? gpu;
+    private readonly RamArena arena;
+    private readonly Timer? pressureTimer;
+    private string? pressureError;
+    public string? LastPressureError => Volatile.Read(ref pressureError);
+    public long RamReservedBytes => arena.Reserved;
+    public long TrimRam() {lock(gate){CheckOpen();return arena.Trim();}}
     private long ramBytes,gpuBytes,clock;
     private bool disposed,inCallback;
     public string? GpuUnavailableReason { get; }
@@ -49,14 +57,40 @@ public sealed class DmaHeap : IDisposable
     {
         this.options = options ?? new();
         var o = this.options;
-        if(o.RamBudget <= 0 || o.VramBudget < 0 || o.GpuHeadroom < 0 || o.SlabBytes <= 0 ||
+        if(o.RamSlabBytes<=0 || o.GpuPressureInterval<TimeSpan.Zero ||
+           o.GpuPressureInterval.TotalMilliseconds>uint.MaxValue-1 ||
+           (o.GpuPressureInterval>TimeSpan.Zero&&o.GpuPressureInterval<TimeSpan.FromMilliseconds(10)) ||
+           o.RamBudget <= 0 || o.VramBudget < 0 || o.GpuHeadroom < 0 || o.SlabBytes <= 0 ||
            o.SlabBytes % 4096 != 0 || (o.VramBudget > 0 && o.VramBudget < o.SlabBytes) ||
            (o.RequireGpu && o.VramBudget == 0))
             throw new ArgumentOutOfRangeException(nameof(options));
+        arena=new RamArena(o.RamBudget,o.RamSlabBytes);
         if(o.VramBudget == 0) { GpuUnavailableReason="GPU disabled by configuration"; return; }
         try { gpu=GpuDevice.Open(o.DeviceIndex,o.VramBudget,o.SlabBytes); }
         catch(Exception e) when (!o.RequireGpu && (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException))
         { GpuUnavailableReason=e.Message; }
+        if(gpu!=null && o.GpuPressureInterval>TimeSpan.Zero){
+            var state=new PressureState(this);
+            pressureTimer=new Timer(static s=>((PressureState)s!).Tick(),state,
+                Timeout.InfiniteTimeSpan,Timeout.InfiniteTimeSpan);
+            state.Timer=pressureTimer;
+            pressureTimer.Change(o.GpuPressureInterval,o.GpuPressureInterval);
+        }
+    }
+    private sealed class PressureState(DmaHeap heap)
+    {
+        private readonly WeakReference<DmaHeap> target=new(heap);
+        internal Timer? Timer;
+        internal void Tick(){
+            if(!target.TryGetTarget(out var owner)){Timer?.Dispose();return;}
+            if(!Monitor.TryEnter(owner.gate))return;
+            try{
+                if(owner.disposed||owner.inCallback)return;
+                owner.RebalanceGpu();
+                Volatile.Write(ref owner.pressureError,null);
+            }catch(Exception e){Volatile.Write(ref owner.pressureError,e.Message);}
+            finally{Monitor.Exit(owner.gate);}
+        }
     }
     private void CheckOpen()
     {
@@ -86,7 +120,18 @@ public sealed class DmaHeap : IDisposable
                 }
             }
             if(bytes>options.RamBudget-ramBytes) throw new OutOfMemoryException("RAM heap budget exceeded");
-            var ram=new RamBlock(bytes);
+            RamBlock ram;
+            while(true){
+                try{ram=arena.Rent(bytes);break;}
+                catch(OutOfMemoryException) when(options.SpillOnRamPressure&&gpu!=null){
+                    bool moved=false;
+                    foreach(var old in objects.Where(x=>x.Ram!=null).OrderBy(x=>x.LastUse).ToArray()){
+                        if(!TryCreateGpu(old.Ram!.Span(old.Length),out var id,false))continue;
+                        CommitPromotion(old,id);moved=true;break;
+                    }
+                    if(!moved)throw;
+                }
+            }
             try { var b=new DmaBuffer(this,bytes,ram);objects.Add(b);ramBytes+=bytes;Touch(b);return b; }
             catch { ram.Dispose();throw; }
         }
@@ -135,7 +180,8 @@ public sealed class DmaHeap : IDisposable
     {
         if(b.Ram!=null) return true;
         if(b.Length>options.RamBudget-ramBytes) return false;
-        var ram=new RamBlock(b.Length);
+        RamBlock ram;
+        try{ram=arena.Rent(b.Length,false);}catch(OutOfMemoryException){return false;}
         try {gpu!.Read(b.Gpu,0,ram.Span(b.Length));gpu.Free(b.Gpu);}
         catch {ram.Dispose();throw;}
         b.Gpu=0;b.Ram=ram;gpuBytes-=b.Length;ramBytes+=b.Length;return true;
@@ -234,7 +280,7 @@ public sealed class DmaHeap : IDisposable
             // Closing the native context also frees cached slabs and any
             // live GPU handles. RAM blocks retain SafeHandle finalizers.
             foreach(var b in objects){b.Ram?.Dispose();b.Ram=null;b.Gpu=0;b.Released=true;}
-            objects.Clear();gpu?.Dispose();ramBytes=gpuBytes=0;disposed=true;
+            objects.Clear();pressureTimer?.Dispose();gpu?.Dispose();arena.Dispose();ramBytes=gpuBytes=0;disposed=true;
         }
     }
 }
