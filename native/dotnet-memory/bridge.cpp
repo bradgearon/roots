@@ -143,7 +143,10 @@ API int rm_load_file(context* c,const wchar_t* path,uint64_t expected,uint32_t c
         if(!path||!*path||!expected||expected>INT32_MAX||chunk<65536||chunk%65536||
            depth<2||depth>32||depth%2||uint64_t(chunk)*depth>256ull*1024*1024)
             throw std::invalid_argument("invalid file ingress arguments");
-        if(c->ingress_chunk!=chunk||c->ingress_depth!=depth){
+        if(expected%4!=0){
+            // Do not retain a 256 MiB rolling ring alongside the mapped fallback.
+            c->trim_ingress();
+        }else if(c->ingress_chunk!=chunk||c->ingress_depth!=depth){
             c->trim_ingress();c->ingress_chunk=chunk;c->ingress_depth=depth;
             try{
                 // Vulkan-owned coherent nonlocal host ring, no external-host
@@ -167,6 +170,7 @@ API int rm_load_file(context* c,const wchar_t* path,uint64_t expected,uint32_t c
             auto r=c->ingress->load(*c->memory,"gpu",std::filesystem::path(path));
             adopt(r);metrics->mode=1;metrics->gpu_bytes=r.gpu_bytes;metrics->submissions=r.gpu_submissions;
         }else{
+            c->ingress.reset();
             if(!c->staged_ingress)c->staged_ingress=std::make_unique<windows_ingress_context>();
             auto r=load_windows_file(*c->memory,"gpu",std::filesystem::path(path),
                 {depth,chunk,256ull*1024*1024,true,false},c->staged_ingress.get());
