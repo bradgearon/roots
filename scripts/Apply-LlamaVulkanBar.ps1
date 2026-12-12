@@ -68,7 +68,53 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_POOL_BACKEND_V
 #include "wds-vulkan-bar-backend.inc"
 '@
 }
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'inline thread_local bool wds_concurrent_weight_scope' {
+    param($s)
+    Replace-One $s 'struct vk_buffer_struct {' @'
+#ifdef _WIN32
+inline thread_local bool wds_concurrent_weight_scope = false;
+#endif
+struct vk_buffer_struct {
+#ifdef _WIN32
+    bool wds_concurrent_weight = false;
+#endif
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' 'buf->wds_concurrent_weight = true;' {
+    param($s)
+    Replace-One $s '    vk::ExternalMemoryBufferCreateInfo external_memory_bci;' @'
+#ifdef _WIN32
+    uint32_t weight_families[2]{};
+    if (wds_concurrent_weight_scope && device->compute_queue && device->transfer_queue) {
+        weight_families[0]=device->compute_queue->queue_family_index;
+        weight_families[1]=device->transfer_queue->queue_family_index;
+        if (weight_families[0]!=weight_families[1]) {
+            buffer_create_info.sharingMode=vk::SharingMode::eConcurrent;
+            buffer_create_info.queueFamilyIndexCount=2;
+            buffer_create_info.pQueueFamilyIndices=weight_families;
+            buf->wds_concurrent_weight = true;
+        }
+    }
+#endif
+    vk::ExternalMemoryBufferCreateInfo external_memory_bci;
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
+    param($s)
+    Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
+// WDS_VULKAN_GPU_PUBLICATION_V1
+#include "wds-vulkan-bar-backend.inc"
+'@
+}
 Copy-Changed (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc')
+Copy-Changed (Join-Path $native 'wds-vulkan-gpu-abi.h') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-gpu-abi.h')
+$rootNative=Split-Path $native -Parent
+$backendNative=Join-Path $source 'ggml/src/ggml-vulkan/roots-native'
+foreach($rel in @('memory-fabric/vulkan-host-ingress.h','memory-fabric/windows-ingress.h','memory-fabric/async-fabric.h','memory-fabric/memory-fabric.h','memory-fabric/vulkan-provider.h','memory-fabric/vulkan-readback.h','memory-fabric/arena-provider.h','peer-dma/transfer-address.h','windows-nvme-bar/wds-overlapped-read.h')){
+    $dest=Join-Path $backendNative $rel
+    New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+    Copy-Changed (Join-Path $rootNative $rel) $dest
+}
 Edit-Source 'src/llama-model-loader.cpp' 'vulkan_bar.enqueue(' {
     param($s)
     $old=@'
@@ -810,7 +856,7 @@ Edit-Source 'common/arg.cpp' 'wds-vulkan-streaming-copy-v1' {
     param($s)
     Replace-One $s 'wds-vulkan-ram-staging-v1: aligned system RAM IO, completed-chunk CPU copy to Vulkan mapping\n' 'wds-vulkan-ram-staging-v1: aligned system RAM IO, completed-chunk CPU copy to Vulkan mapping\nwds-vulkan-streaming-copy-v1: optional WDS_NVME_STREAMING_COPY=1; default memcpy\n'
 }
-foreach($name in @('wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
+foreach($name in @('wds-vulkan-gpu-abi.h','wds-vulkan-bar-loader.h','wds-vulkan-bar-loader.cpp','wds-sector-layout.h','wds-vulkan-pool-api.h','wds-vulkan-residency-check.cpp','wds-vulkan-metadata-cache.h','wds-vulkan-metadata-cache.cpp','wds-server-retention.h','wds-vulkan-server-owner.h')){
     Copy-Changed (Join-Path $native $name) (Join-Path $source "src/$name")
 }
 Copy-Changed (Join-Path (Split-Path $native -Parent) 'windows-nvme-bar/wds-overlapped-read.h') (Join-Path $source 'src/wds-overlapped-read.h')

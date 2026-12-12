@@ -1,4 +1,6 @@
 #ifdef _WIN32
+#include "roots-native/memory-fabric/vulkan-host-ingress.h"
+#include "wds-vulkan-gpu-abi.h"
 // Private load-time callback on an actual Vulkan-owned mapping, never on
 // the synthetic tensor pointer used by GGML's Vulkan buffer interface.
 using wds_vk_bar_reader=bool (*)(void *,void *,size_t,bool);
@@ -79,8 +81,102 @@ static bool wds_vk_bar_pool_reusable(ggml_backend_buffer_t buffer) {
     return buffer && ggml_backend_buffer_get_usage(buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         strcmp(wds_vk_bar_pool_status_v7(buffer,nullptr),"ready")==0;
 }
+// Only the sector allocator calls this function. Do not change sharing
+// for ordinary GGML buffers or compute scratch.
+static ggml_backend_buffer_t wds_vk_gpu_allocate(ggml_backend_buffer_type_t buft,size_t size) {
+    if (!buft || !size) return nullptr;
+    struct scope {
+        bool prior=wds_concurrent_weight_scope;
+        scope(){wds_concurrent_weight_scope=true;}
+        ~scope(){wds_concurrent_weight_scope=prior;}
+    } guard;
+    return ggml_backend_buft_alloc_buffer(buft,size);
+}
+// 0 = unsupported before transfer; 1 = complete and visible to compute;
+// -1 = fatal, never allow inference or a partial fallback after submission.
+// Exclusive standalone model loading only (no live inference on this device).
+static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
+    using namespace roots::memory;
+    if(!stats||!ranges||!count||count>8192||!alignment||!chunk||chunk%alignment)return 0;
+    *stats={};
+    vk_device dev;
+    std::vector<vk_buffer> retained;
+    std::vector<vulkan_host_ingress::native_range> plan;
+    try {
+        for(size_t j=0;j<count;++j){
+            const auto& r=ranges[j];auto owner=static_cast<ggml_backend_buffer_t>(r.owner);
+            if(!owner||!ggml_backend_buffer_is_vk(owner)||!r.bytes||r.bytes%4||r.buffer_offset%4||
+                r.file_offset%alignment||r.bytes%alignment||
+                r.buffer_offset>ggml_backend_buffer_get_size(owner)||r.bytes>ggml_backend_buffer_get_size(owner)-r.buffer_offset||
+                ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS)return 0;
+            auto *ctx=static_cast<ggml_backend_vk_buffer_context *>(owner->context);
+            if(!ctx||!ctx->wds_owned_allocation||!ctx->dev_buffer)return 0;
+            auto buf=ctx->dev_buffer;
+            if(!buf->device||!buf->buffer||!buf->ptr||r.buffer_offset>buf->size||r.bytes>buf->size-r.buffer_offset)return 0;
+            if(!dev)dev=buf->device;
+            if(dev!=buf->device||dev->uma||!dev->transfer_queue||!dev->compute_queue)return 0;
+            if(dev->transfer_queue->queue_family_index!=dev->compute_queue->queue_family_index&&!buf->wds_concurrent_weight)return 0;
+            retained.push_back(buf);plan.push_back({r.file_offset,static_cast<VkBuffer>(buf->buffer),r.buffer_offset,r.bytes});
+        }
+        // No concurrent writes to overlapping physical ranges. The planner
+        // normally unions shared sector envelopes before reaching this hook.
+        auto sorted=plan;
+        std::sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b){
+            return a.buffer==b.buffer?a.buffer_offset<b.buffer_offset:std::less<VkBuffer>{}(a.buffer,b.buffer);
+        });
+        for(size_t j=1;j<sorted.size();++j)if(sorted[j-1].buffer==sorted[j].buffer&&
+            sorted[j].buffer_offset-sorted[j-1].buffer_offset<sorted[j-1].length)return 0;
+    }catch(...){return 0;}
+    std::lock_guard<std::recursive_mutex> lock(dev->mutex);
+    auto& transfer=*dev->transfer_queue;auto& compute=*dev->compute_queue;
+    auto submit=[&](VkCommandBuffer cmd,VkFence fence){
+        vk::CommandBuffer command(cmd);vk::SubmitInfo info{};
+        info.commandBufferCount=1;info.pCommandBuffers=&command;
+        transfer.handle->submit(info,vk::Fence(fence));
+    };
+    std::unique_ptr<vulkan_host_ingress> ingress;
+    try{
+        ingress=std::make_unique<vulkan_host_ingress>(static_cast<VkPhysicalDevice>(dev->physical_device),
+            static_cast<VkDevice>(dev->device),static_cast<VkQueue>(transfer.handle->queue),
+            transfer.queue_family_index,chunk,depth,budget,false,true,submit);
+    }catch(const std::exception& e){
+        std::fprintf(stderr,"WDS Vulkan GPU ingress unsupported: %s\n",e.what());return 0;
+    }catch(...){return 0;}
+    vk::Semaphore semaphore{};vk::Fence fence{};
+    auto cleanup=[&](){if(fence)dev->device.destroyFence(fence);if(semaphore)dev->device.destroySemaphore(semaphore);};
+    try{
+        semaphore=dev->device.createSemaphore(vk::SemaphoreCreateInfo{});
+        fence=dev->device.createFence(vk::FenceCreateInfo{});
+    }catch(...){cleanup();return 0;}
+    try{
+        const auto start=std::chrono::steady_clock::now();
+        auto result=ingress->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        // All source slot fences have completed. Signal on the transfer
+        // queue, acquire visibility on compute, wait before publishing.
+        // Concurrent sharing handles ownership; this semaphore handles
+        // memory availability/visibility between queues.
+        vk::SubmitInfo signal{};signal.signalSemaphoreCount=1;signal.pSignalSemaphores=&semaphore;
+        transfer.handle->submit(signal,{});
+        vk::PipelineStageFlags stage=vk::PipelineStageFlagBits::eAllCommands;
+        vk::SubmitInfo acquire{};acquire.waitSemaphoreCount=1;acquire.pWaitSemaphores=&semaphore;acquire.pWaitDstStageMask=&stage;
+        compute.handle->submit(acquire,fence);
+        const VkFence native_fence=static_cast<VkFence>(fence);
+        if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
+            throw std::runtime_error("compute queue handoff failed");
+        stats->completed=result.gpu_bytes;stats->requests=result.requests;stats->submissions=result.gpu_submissions;
+        stats->peak_pending=result.peak_pending;stats->capacity=static_cast<size_t>(result.staging_capacity);
+        stats->ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        cleanup();return 1;
+    }catch(const std::exception& e){
+        (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();
+        std::fprintf(stderr,"WDS Vulkan GPU ingress fatal: %s\n",e.what());return -1;
+    }catch(...){(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();return -1;}
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
+    if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
+    if (name && strcmp(name,"wds_vk_gpu_publish_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);
     if (name && strcmp(name,"wds_vk_bar_pool_reusable_v6")==0) return reinterpret_cast<void *>(wds_vk_bar_pool_reusable);

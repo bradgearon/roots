@@ -33,6 +33,7 @@ class vulkan_host_ingress {
     std::size_t chunk_,lanes_;
     wds_nvme::queue reads_;
     std::mutex mutex_;
+    std::function<void(VkCommandBuffer,VkFence)> submit_hook_;
     struct wave {
         VkCommandBuffer cmd=VK_NULL_HANDLE;
         VkFence fence=VK_NULL_HANDLE;
@@ -192,7 +193,8 @@ class vulkan_host_ingress {
             vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&done,0,nullptr);
             vk_check(vkEndCommandBuffer(s.gpu.cmd));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount=1;si.pCommandBuffers=&s.gpu.cmd;
-            vk_check(vkQueueSubmit(queue_,1,&si,s.gpu.fence));
+            if(submit_hook_)submit_hook_(s.gpu.cmd,s.gpu.fence);
+            else vk_check(vkQueueSubmit(queue_,1,&si,s.gpu.fence));
             s.state=slot_state::copying;++copying;++r.gpu_submissions;
             r.gpu_submit_ms+=ms(t);occupancy();
         };
@@ -289,8 +291,9 @@ class vulkan_host_ingress {
 public:
     // Exclusive synchronized transfer-capable queue. Native caller owns
     // device lifetime, queue ownership and prior GPU access completion.
-    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget,bool import_host=true,bool rolling=false)
-        :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),rolling_(rolling),chunk_(chunk),lanes_(depth/2){
+    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget,bool import_host=true,bool rolling=false,
+        std::function<void(VkCommandBuffer,VkFence)> submit_hook={})
+        :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),rolling_(rolling),chunk_(chunk),lanes_(depth/2),submit_hook_(std::move(submit_hook)){
         if(!p||!d||!q||!chunk||chunk>wds_nvme::max_model_request||chunk%65536||
            depth<2||depth>wds_nvme::max_depth||depth%2||budget<64*wds_nvme::MiB||budget>256*wds_nvme::MiB||
            depth>budget/chunk)throw std::invalid_argument("GPU ingress requires even depth 2..32 and aligned bounded chunks");
@@ -302,6 +305,34 @@ public:
     ~vulkan_host_ingress(){cleanup();}
     bytes imported_bytes() const noexcept{return imported_;}
     bytes host_committed_bytes() const noexcept{return committed_;}
+    // Trusted backend-owned destination ranges. Caller holds all buffer
+    // references, validates allocation bounds/ownership, and supplies an
+    // exclusive model-load synchronization scope. This does not allocate
+    // destination memory or perform the cross-family compute handoff.
+    struct native_range {bytes file_offset;VkBuffer buffer;bytes buffer_offset,length;};
+    gpu_ingress_result load_native_ranges(HANDLE file,std::size_t alignment,const std::vector<native_range>& ranges){
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!rolling_||!alignment||alignment>chunk_||chunk_%alignment||reinterpret_cast<uintptr_t>(host_)%alignment||
+            !file||file==INVALID_HANDLE_VALUE||ranges.empty())throw std::invalid_argument("native GPU ingress configuration");
+        LARGE_INTEGER size{};
+        if(!GetFileSizeEx(file,&size)||size.QuadPart<=0)throw std::runtime_error("native ingress file length");
+        std::vector<piece> pieces;bytes total=0;
+        for(const auto& r:ranges){
+            if(!r.buffer||!r.length||r.file_offset%alignment||r.length%alignment||r.buffer_offset%4||r.length%4||
+                r.file_offset>bytes(size.QuadPart)||r.length>bytes(size.QuadPart)-r.file_offset||r.length>UINT64_MAX-r.buffer_offset||r.length>UINT64_MAX-total)
+                throw std::invalid_argument("native GPU ingress range");
+            total+=r.length;
+            for(bytes at=0;at<r.length;){
+                auto k=std::min<bytes>(chunk_,r.length-at);
+                if(pieces.size()>=1048576)throw std::length_error("native ingress plan too large");
+                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1});at+=k;
+            }
+        }
+        gpu_ingress_result result(address{});result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
+        auto start=clock::now();rolling_read(file,file,pieces,result);result.ingress_ms=ms(start);
+        if(result.gpu_bytes!=total||result.unbuffered+result.buffered!=total)throw std::runtime_error("native GPU ingress incomplete");
+        return result;
+    }
     gpu_ingress_result load(fabric& f,const std::string& hw,const std::filesystem::path& path,const ingress_initializer& init={},bool diagnose=false){
         std::lock_guard<std::mutex> lock(mutex_);
         if(diagnose&&(!rolling_||!init))throw std::invalid_argument("isolated diagnostics require rolling mode and destination initialization");

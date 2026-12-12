@@ -789,3 +789,30 @@ byte verification precedes randomized fast timing and token parity.
 The report requires actual streaming-store bytes for that variant and
 zero for the control; no automatic promotion. Requalify warm native
 reload and real server park/wake using the selected environment.
+
+## Verified-only GPU publication integration (experimental v1)
+
+Opt in with WDS_NVME_GPU_PUBLICATION=1 and WDS_LLAMA_VULKAN_BAR_VERIFY=1
+alongside the existing WDS_LLAMA_VULKAN_BAR=1 gate. Only standalone,
+exclusive model loading is supported; do not enable on a live shared
+compute device. This initial adapter uses the engine's existing device
+and queue handles and existing sector-allocated weight buffers, with no
+duplicate model arena. Only allocations requested by the sector allocator
+use concurrent sharing across compute and transfer families. The GPU
+route uses the qualified mapped system-RAM rolling scheduler, defaults
+64 MiB / QD4 / 256 MiB, and submits through GGML's queue handle wrapper.
+A binary semaphore transfer-to-compute handoff completes before the
+loader publishes progress or performs verification. CPU route remains
+for unsupported layout, short EOF sectors, older allocations and setup
+failure. A failure during GPU ingress is fatal, not silently accepted.
+Existing fast mode remains CPU-based; GPU fast mode is not yet enabled.
+The staging context is currently per submitted batch, not a persistent
+engine-wide ring. Physical peer DMA remains unqualified.
+
+    python tests/directstorage-hardware-check.py --vulkan-bar --vulkan-gpu-publication --minimum-vulkan-mib 1024 --device Vulkan0 --engine "<rebuilt llama-server.exe>" --model "<GGUF>"
+
+The test requires actual GPU publication bytes/submissions, existing full
+admitted-tensor verification and greedy token parity against mapped
+loading. It does not yet prove production concurrency, engine-wide
+residency or safe inference overlap. GPU and CPU staging bytes are
+accounted separately and must sum to physical file bytes.
