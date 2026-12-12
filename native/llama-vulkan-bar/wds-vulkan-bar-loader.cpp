@@ -45,6 +45,9 @@ bool enabled(const char * key) {
     const char * v = std::getenv(key);
     return v && std::strcmp(v,"1")==0;
 }
+// -1 = outside model load; 0 = off; 1 = legacy opt-in; 2 = native mode.
+thread_local int storage_mode_override=-1;
+thread_local llama_nvme_load_params nvme_options{0,0,0,-1};
 thread_local wds_sector_scope * active_sector_scope=nullptr;
 bool trace_enabled() { return enabled("WDS_NVME_TRACE"); }
 bool same_file(const BY_HANDLE_FILE_INFORMATION & a, const BY_HANDLE_FILE_INFORMATION & b) {
@@ -196,8 +199,33 @@ struct tensor_read {
 // Explicit opt-in to experimental storage. Full readback is diagnostic,
 // not required for fast mode. Completion/bounds/identity remain mandatory.
 // A prior slice test failed byte equality; fast mode is not qualification.
+wds_vulkan_load_scope::wds_vulkan_load_scope(llama_load_mode mode) noexcept
+    : previous(storage_mode_override) {
+    storage_mode_override = mode==LLAMA_LOAD_MODE_VULKAN_NVME ? 2 :
+        int((mode==LLAMA_LOAD_MODE_MMAP || mode==LLAMA_LOAD_MODE_AUTO) &&
+            enabled("WDS_LLAMA_VULKAN_BAR"));
+}
+wds_vulkan_load_scope::~wds_vulkan_load_scope() {
+    storage_mode_override=previous;
+}
+vulkan_nvme_options_scope::vulkan_nvme_options_scope(llama_nvme_load_params options) noexcept
+    : previous(nvme_options) { nvme_options=options; }
+vulkan_nvme_options_scope::~vulkan_nvme_options_scope() { nvme_options=previous; }
 bool wds_vulkan_bar_enabled() {
-    return enabled("WDS_LLAMA_VULKAN_BAR");
+    return storage_mode_override<0 ? enabled("WDS_LLAMA_VULKAN_BAR") : storage_mode_override!=0;
+}
+static wds_nvme::settings model_read_settings(bool packed) {
+    const bool native=storage_mode_override==2;
+    const auto options=native?nvme_options:llama_nvme_load_params{0,0,0,-1};
+    const auto config=wds_nvme::model_settings(packed,native,
+        size_t(options.chunk_kib),size_t(options.queue_depth),size_t(options.inflight_mib));
+    if (native && options.queue_depth && config.depth>config.budget/config.chunk)
+        throw std::invalid_argument("NVMe queue depth exceeds the in-flight budget for the selected chunk size");
+    return config;
+}
+static bool model_verify_enabled() {
+    return storage_mode_override==2 && nvme_options.verify>=0 ?
+        nvme_options.verify!=0 : enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
 }
 extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes) {
     if (active_pool || !wds_vulkan_bar_enabled() || !max_retained_bytes ||
@@ -213,6 +241,14 @@ extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes
         return 1;
     } catch (...) { return 0; }
 }
+extern "C" LLAMA_API int llama_vulkan_pool_begin(uint64_t max_retained_bytes, llama_load_mode mode) {
+    wds_vulkan_load_scope policy(mode);
+    return llama_wds_vulkan_pool_begin(max_retained_bytes);
+}
+// Older exported API remains available for existing engine integrations.
+extern "C" LLAMA_API int llama_wds_vulkan_pool_begin_for_mode(uint64_t max_retained_bytes, llama_load_mode mode) {
+    return llama_vulkan_pool_begin(max_retained_bytes,mode);
+}
 extern "C" LLAMA_API int llama_wds_vulkan_pool_get_stats(llama_wds_vulkan_pool_stats * out) {
     if (!active_pool || !out) return 0;
     *out=active_pool->stats;return 1;
@@ -224,6 +260,11 @@ extern "C" LLAMA_API void llama_wds_vulkan_pool_end() {
     wds_metadata_reset();
     active_pool.reset();
 }
+extern "C" LLAMA_API int llama_vulkan_pool_get_stats(llama_wds_vulkan_pool_stats * out) {
+    return llama_wds_vulkan_pool_get_stats(out);
+}
+extern "C" LLAMA_API void llama_vulkan_pool_trim() { llama_wds_vulkan_pool_trim(); }
+extern "C" LLAMA_API void llama_vulkan_pool_end() { llama_wds_vulkan_pool_end(); }
 uint64_t wds_vulkan_pool_session() { return active_pool?active_pool->id:0; }
 void wds_vulkan_pool_trim_unused(uint64_t session) noexcept {
     if (session && session==wds_vulkan_pool_session()) active_pool->trim();
@@ -495,9 +536,9 @@ struct wds_vulkan_bar_loader::impl {
         wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==1 &&
         wds_nvme::env_uint("WDS_NVME_PACK_SECTORS",1,0,1)==1 &&
         wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
-    const wds_nvme::settings config=wds_nvme::model_settings(packed_defaults);
+    const wds_nvme::settings config=model_read_settings(packed_defaults);
     const bool coalesce=wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
-    const bool verify=enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
+    const bool verify=model_verify_enabled();
     uint64_t examined=0, layout_rejected=0, backend_rejected=0, registry_rejected=0,
         mapping_rejected=0, source_rejected=0, fast_bytes=0, hook_rejected=0;
     const size_t verify_chunk=wds_nvme::env_uint("WDS_NVME_VERIFY_MIB",16,1,64)*MiB;

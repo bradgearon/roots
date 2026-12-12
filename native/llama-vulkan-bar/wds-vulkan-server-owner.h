@@ -22,8 +22,8 @@
 
 namespace wds_server {
 inline void log_pool(const char * event) noexcept {
-    llama_wds_vulkan_pool_stats s{};
-    if(!llama_wds_vulkan_pool_get_stats(&s)) return;
+    llama_vulkan_pool_stats s{};
+    if(!llama_vulkan_pool_get_stats(&s)) return;
     std::fprintf(stderr,"WDS Vulkan server residency: event=%s retained_bytes=%llu hits=%llu misses=%llu reused_bytes=%llu fresh_bytes=%llu evicted_bytes=%llu returned_buffers=%llu\n",
         event,(unsigned long long)s.retained_bytes,(unsigned long long)s.hits,
         (unsigned long long)s.misses,(unsigned long long)s.reused_bytes,
@@ -32,22 +32,23 @@ inline void log_pool(const char * event) noexcept {
     std::fflush(stderr);
 }
 inline bool active() noexcept {
-    llama_wds_vulkan_pool_stats s{};
-    return llama_wds_vulkan_pool_get_stats(&s)!=0;
+    llama_vulkan_pool_stats s{};
+    return llama_vulkan_pool_get_stats(&s)!=0;
 }
 inline void trim(const char * event) noexcept {
     if(!active()) return;
-    llama_wds_vulkan_pool_trim();
+    llama_vulkan_pool_trim();
     log_pool(event);
 }
 inline bool eligible(const common_params & p,bool router_child,bool embedded) noexcept {
-    return !router_child && !embedded && on("WDS_LLAMA_VULKAN_BAR") &&
+    return !router_child && !embedded &&
+        (p.load_mode==LLAMA_LOAD_MODE_VULKAN_NVME ||
+         (p.load_mode==LLAMA_LOAD_MODE_MMAP && on("WDS_LLAMA_VULKAN_BAR"))) &&
         p.sleep_idle_seconds>0 && !p.fit_params && !p.embedding &&
         p.devices.size()==2 && p.devices[0] && !p.devices[1] &&
         ggml_backend_dev_type(p.devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU &&
         std::strncmp(ggml_backend_dev_name(p.devices[0]),"Vulkan",6)==0 &&
         p.n_gpu_layers!=0 && p.split_mode==LLAMA_SPLIT_MODE_NONE &&
-        p.load_mode==LLAMA_LOAD_MODE_MMAP &&
         p.mmproj.empty() && !p.speculative.has_dft() && !p.speculative.has_synth() &&
         std::all_of(p.speculative.types.begin(),p.speculative.types.end(),
                     [](auto t){return t==COMMON_SPECULATIVE_TYPE_NONE;}) &&
@@ -69,7 +70,7 @@ public:
     ~owner() {
         // Declaration precedes server_context, so this runs after all
         // inference/slot/model destruction, on the same lifecycle thread.
-        if(started && active()) {trim("shutdown_trimmed");llama_wds_vulkan_pool_end();}
+        if(started && active()) {trim("shutdown_trimmed");llama_vulkan_pool_end();}
         if(guard!=INVALID_HANDLE_VALUE) CloseHandle(guard);
     }
     bool begin(common_params & p,bool router_child,bool embedded) {
@@ -105,7 +106,7 @@ public:
         auto * reg=ggml_backend_dev_backend_reg(p.devices[0]);
         if(!reg || !ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7"))
             return reject("missing_pool_backend_callback");
-        if(!llama_wds_vulkan_pool_begin(cfg.budget_bytes())) return reject("pool_begin_failed");
+        if(!llama_vulkan_pool_begin(cfg.budget_bytes(),p.load_mode)) return reject("pool_begin_failed");
         started=true;
         std::fprintf(stderr,"WDS Vulkan server residency: event=begin budget_bytes=%llu warm_seconds=%llu\n",
             (unsigned long long)cfg.budget_bytes(),(unsigned long long)cfg.warm_seconds);

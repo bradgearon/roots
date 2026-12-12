@@ -54,7 +54,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
     env["WDS_LLAMA_DIRECTSTORAGE_FINAL"] = "1" if mode == "final" else "0"
     env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1" if enabled else "0"
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
-    env["WDS_LLAMA_VULKAN_BAR"] = "1" if mode in ("vulkan-bar","vulkan-fast") else "0"
+    env["WDS_LLAMA_VULKAN_BAR"] = "0"  # test explicit native mode, not legacy activation
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
     env.setdefault("WDS_NVME_TRACE", "0")
     # Fresh-process tests must not inherit a standalone server's warm
@@ -69,10 +69,17 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
         for key in ("ROOTS_KV_PAGE_MODE", "ROOTS_KV_PAGE_DIR", "ROOTS_QUEST_PAGES"):
             env.pop(key, None)
     args = [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-            "--load-mode", "none" if mode == "final" else "mmap", "-ngl", "all",
+            "--load-mode", "vulkan-nvme" if mode in ("vulkan-bar", "vulkan-fast") else ("none" if mode == "final" else "mmap"), "-ngl", "all",
             "--ctx-size", "2048", "--parallel", "1", "--no-warmup", "--fit", "off"]
     if device is not None:
         args += ["--device", device, "--split-mode", "none", "--main-gpu", "0"]
+    if mode in ("vulkan-bar", "vulkan-fast"):
+        args += ["--nvme-verify", "1" if mode == "vulkan-bar" else "0"]
+        for key, option in (("WDS_NVME_CHUNK_KIB", "--nvme-chunk-kib"),
+                            ("WDS_NVME_QUEUE_DEPTH", "--nvme-queue-depth"),
+                            ("WDS_NVME_INFLIGHT_MIB", "--nvme-inflight-mib")):
+            if env.get(key):
+                args += [option, env[key]]
     print(f"Starting {mode}: model={model} sector_layout={env.get('WDS_NVME_SECTOR_LAYOUT','default')}", flush=True)
     print(f"Native log: {log}", flush=True)
     started = time.monotonic()

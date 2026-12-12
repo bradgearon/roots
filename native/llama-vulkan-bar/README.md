@@ -49,7 +49,85 @@ sweep requires the new route marker and exact staging counters. Direct
 peer DMA remains unqualified. Hardware correctness and performance
 must be retested on the rebuilt Windows engine.
 
-## Experimental storage path
+## Native load mode (new builds)
+
+Select the experimental storage path directly, without the legacy activation
+environment variable:
+
+```powershell
+.\scripts\Build-PoeticQuest.ps1 -Backend Vulkan
+& "<Vulkan llama-server.exe>" -m "<local NVMe GGUF>" --device Vulkan0 --load-mode vulkan-nvme -ngl all --host 127.0.0.1 --port 18081
+```
+
+The latest model reader uses the mandatory aligned system-RAM staging ring
+explained above, not direct Win32 reads into a mapped Vulkan GPU buffer.
+The new mode is a native `llama_load_mode` enum (value 5), supported by
+`--load-mode` / `-lm`, `LLAMA_ARG_LOAD_MODE`, and the native C API
+(`LLAMA_LOAD_MODE_VULKAN_NVME`, name/from-string functions).
+The patched llama-bench accepts it as well. Inference continues through
+the selected Vulkan backend; no CUDA or DirectStorage runtime is required.
+GPU selection is independent of loading mode. On unsupported builds the
+explicit mode logs a warning and uses ordinary mmap. On Windows Vulkan,
+unsupported files/tensors/allocations retain the existing per-tensor fallback.
+The mode is experimental and does not claim physical peer DMA.
+
+Activation is scoped to each synchronous model load; ordinary `dio`,
+`none`, and locked loading are not affected by a previous Vulkan load.
+Existing `mmap` / `auto` plus WDS_LLAMA_VULKAN_BAR=1 remains compatible
+for existing Roots callers. The new mode does not set process-wide env
+flags. Normal explicit mode has no verification readback by default;
+WDS_LLAMA_VULKAN_BAR_VERIFY=1 enables the existing diagnostic.
+The existing explicit server pool budget/idle settings work with the
+new mode, without requiring the legacy activation flag.
+Fallback behavior is unchanged. Vulkan execution is
+portable; the accelerated storage adapter is still Windows x64 only.
+
+### Optimized transfer defaults and public options
+
+The explicit native mode starts with the previous fastest observed RTX 5080
+profile: 16 MiB reads, queue depth 16, 256 MiB outstanding. The earlier
+~5.09 GB/s measurement was from the superseded direct-mapping route;
+its results cannot qualify this corrected staged route. Re-run the
+hardware sweep before claiming a new throughput winner.
+The historical 1 MiB private-sector/probe and 8 MiB packed mmap opt-in
+defaults are unchanged. The new staged implementation requires fresh hardware qualification.
+
+```powershell
+& "<Vulkan llama-server.exe>" -m "<GGUF>" --device Vulkan0 -ngl all --load-mode vulkan-nvme --nvme-chunk-kib 16384 --nvme-queue-depth 16 --nvme-inflight-mib 256 --nvme-verify 0
+```
+
+| Native flag (server, CLI and bench) | Values | Default for native mode |
+|---|---|---|
+| --nvme-chunk-kib | 4..65536 KiB | 16384 |
+| --nvme-queue-depth | 1..32 | min(32, budget / chunk), normally 16 |
+| --nvme-inflight-mib | 64..256 MiB | 256 |
+| --nvme-verify | 0 or 1 | 0 (diagnostic readback optional) |
+
+For common CLI/server, matching LLAMA_ARG_NVME_CHUNK_KIB,
+LLAMA_ARG_NVME_QUEUE_DEPTH, LLAMA_ARG_NVME_INFLIGHT_MIB and
+LLAMA_ARG_NVME_VERIFY environment options are available; the native
+API accepts llama_nvme_load_params via llama_model_load_from_file_with_nvme.
+Explicit options override old WDS environment tuning values. An
+explicit incompatible depth/budget is rejected, and the physical
+reader still caps effective depth by eligible requests and actual
+sector alignment. Compare 32 MiB/QD8 and 64 MiB/QD4 at the same
+256 MiB budget; those sizes require independent hardware qualification.
+Old WDS activation, telemetry and API names remain compatibility
+hooks only. Public new configuration does not require WDS names.
+The server pool uses the unbranded llama_vulkan_pool_* entry points.
+
+Build and test the native API/CLI and benchmark:
+
+```powershell
+.\scripts\Build-PoeticQuest.ps1 -Backend Vulkan -LoadModeTests
+python .\tests\directstorage-hardware-check.py --engine "<Vulkan llama-server.exe>" --model "<GGUF>" --vulkan-bar --compare-fast --device Vulkan0
+```
+
+Hardware scripts exercise the new mode with the legacy activation
+variable set to zero. No new hardware throughput or cross-vendor
+qualification is implied by this API integration.
+
+## Experimental storage path (legacy activation and historical experiments)
 
 Enable once in the environment of the Roots host or standalone server:
 
