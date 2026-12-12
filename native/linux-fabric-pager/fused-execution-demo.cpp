@@ -43,7 +43,7 @@ int main(int argc,char** argv){try{
                 y.result_bytes==8&&y.scalar==uint64_t(expected)*(n/4)&&heap.describe(p).cached_host==0,
                 "scalar reduction mismatch");
         std::cout<<"batch="<<i+1<<" object_bytes="<<n<<" fused_rounds="<<rounds
-                 <<" physical_passes=1 kernel_launches="<<x.native.launches
+                 <<" algorithm_passes=1 kernel_launches="<<x.native.launches
                  <<" setup_ms="<<x.native.setup_ms<<" kernel_ms="<<x.native.execution_ms
                  <<" total_ms="<<x.total_ms<<" module_cache_hit="<<(x.native.cache_hit?"yes":"no")
                  <<" sum_ms="<<y.total_ms<<" scalar="<<y.scalar<<" result_bytes="<<y.result_bytes
