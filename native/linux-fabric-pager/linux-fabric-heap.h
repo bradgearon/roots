@@ -91,6 +91,19 @@ public:
         if(!ptr)return;
         if(!blocks_.erase(ptr))throw std::invalid_argument("unknown heap pointer");
     }
+    // Exclusive synchronous native operation. Flush CPU modifications and
+    // invalidate the entire host cache before native access. Subsequent CPU
+    // loads fault against the updated source. The callback must finish all
+    // device work even on failure, must not reenter Fabric or the heap, and
+    // must not keep native allocation handles. No CPU pointer accesses during
+    // the callback. A throwing callback may have partially modified backing.
+    template<class F> size_t with_backing_quiescent(unsigned char* ptr,F&& fn){
+        auto& b=*blocks_.at(ptr);
+        if(!b.pager||!b.source)throw std::logic_error("no registered backing");
+        const size_t written=b.pager->evict_quiescent();
+        f_.with_allocation(*b.source,b.requested,std::forward<F>(fn));
+        return written;
+    }
     bool is_paged(const unsigned char* ptr) const {
         return bool(blocks_.at(const_cast<unsigned char*>(ptr))->pager);
     }
