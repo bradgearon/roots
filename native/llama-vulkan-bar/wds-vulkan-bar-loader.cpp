@@ -798,7 +798,20 @@ struct wds_vulkan_bar_loader::impl {
                     const size_t n=std::min(actual.size(),r.bytes-at);
                     ggml_backend_tensor_get(r.tensor,actual.data(),at,n);
                     if (std::memcmp(actual.data(),r.reference+at,n)) {
-                        LLAMA_LOG_ERROR("WDS Vulkan storage: weight byte mismatch in %s\n",r.tensor->name);
+                        // Failure-only diagnostics: locate the first bad byte and compare
+                        // the final host mapping with the backend readback. Do not retry
+                        // or qualify a failed configuration as a successful fast load.
+                        size_t bad=0;
+                        while (bad<n && actual[bad]==r.reference[at+bad]) ++bad;
+                        const size_t relative=at+bad;
+                        const size_t window=std::min<size_t>(64,n-bad);
+                        const unsigned char mapped=r.dst[relative];
+                        const bool mapped_matches=std::memcmp(r.dst+relative,r.reference+relative,window)==0;
+                        const bool mapped_matches_readback=std::memcmp(r.dst+relative,actual.data()+bad,window)==0;
+                        LLAMA_LOG_ERROR("WDS Vulkan storage: weight byte mismatch in %s tensor_offset=%zu file_offset=%zu tensor_bytes=%zu expected=%02x backend=%02x mapped=%02x mapped_matches_reference=%d mapped_matches_readback=%d compare_bytes=%zu qd=%zu chunk_bytes=%zu budget_bytes=%zu sector_prefix=%zu\n",
+                            r.tensor->name,relative,r.offset+relative,r.bytes,
+                            unsigned(r.reference[relative]),unsigned(actual[bad]),unsigned(mapped),
+                            int(mapped_matches),int(mapped_matches_readback),window,config.depth,config.chunk,config.budget,r.extent.prefix);
                         throw std::runtime_error("Vulkan storage qualification failed; disable experimental loader");
                     }
                     at+=n;

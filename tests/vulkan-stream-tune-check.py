@@ -3,6 +3,10 @@ import argparse
 import copy
 import importlib.util
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 spec=importlib.util.spec_from_file_location("tune",Path(__file__).with_name("vulkan-stream-tune.py"))
 t=importlib.util.module_from_spec(spec)
@@ -49,4 +53,43 @@ for c in t.REQUEST_SIZE_CONFIGS:
         wrong["portable_vulkan_storage"]["fallback_bytes"]=1
         assert not t.qualify(wrong,mapped,c,verify)
         assert not t.qualify(r,{"outputs":[{"tokens":[2,3]}]},c,verify)
-print("Fixed-budget request-size parsing and qualification checks passed.")
+# Exercise real localhost HTTP while forbidding any SSL context creation.
+class LoopbackHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/health":
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+
+    def do_POST(self):
+        assert self.path == "/completion"
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+with HTTPServer(("127.0.0.1", 0), LoopbackHandler) as server:
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_port
+        with patch("ssl._create_default_https_context", side_effect=AssertionError("unexpected TLS setup")):
+            assert t.hw.request(port, "health") == {"status": "ok"}
+            assert t.hw.request(port, "completion", {"prompt": "test"}) == {"prompt": "test"}
+            try:
+                t.hw.request(port, "not-ready")
+            except HTTPError as error:
+                assert error.code == 503
+                error.close()
+            else:
+                raise AssertionError("HTTP failure was not propagated")
+    finally:
+        server.shutdown()
+        thread.join()
+
+print("Fixed-budget request-size parsing, qualification and loopback HTTP checks passed.")

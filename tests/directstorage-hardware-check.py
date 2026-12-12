@@ -13,11 +13,22 @@ import time
 import urllib.error
 import urllib.request
 
+# The engine is loopback HTTP only. build_opener() installs an HTTPSHandler
+# and eagerly loads Windows root certificates on every call even for HTTP.
+# Use only the handlers required by this local, non-redirecting API.
+def _loopback_opener():
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
 def request(port, route, payload=None, timeout=10):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(f"http://127.0.0.1:{port}/{route}", data=data,
                                  headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _loopback_opener()
     with opener.open(req, timeout=timeout) as response:
         return json.load(response)
 
