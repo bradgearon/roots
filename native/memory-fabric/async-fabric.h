@@ -48,6 +48,8 @@ public:
     auto upload(address d,std::vector<unsigned char> b){return submit([d=std::move(d),b=std::move(b)](fabric& f){f.upload(d,b.data(),b.size());});}
     auto download(address a,bytes n){return submit([a=std::move(a),n](fabric& f){if(!n||n>f.remaining(a))throw std::out_of_range("download");std::vector<unsigned char> b(host_size(n));f.download(a,b.data(),b.size());return b;});}
     auto release(address a){return submit([a=std::move(a)](fabric& f){f.release(a);});}
+    auto release_and_trim(address a){return submit([a=std::move(a)](fabric& f){return f.release_and_trim(a);});}
+    auto trim(std::string hw){return submit([hw=std::move(hw)](fabric& f){return f.trim(hw);});}
     auto publish(std::string name,address a){return submit([name=std::move(name),a=std::move(a)](fabric& f){f.publish(name,a);});}
     auto resolve(std::string name){return submit([name=std::move(name)](fabric& f){return f.resolve(name);});}
 };
