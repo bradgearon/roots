@@ -65,9 +65,13 @@ if($dsEnabled){
 $shaderDir=''
 $shaderCompilerArgs=@()
 if($Backend -eq 'Vulkan' -and !$UpstreamVulkanShaders -and $env:OS -eq 'Windows_NT'){
-    if(!$ShaderBuild){$ShaderBuild=$Build+'-shaders'}
-    if(!$ShaderCacheRoot){$ShaderCacheRoot=Join-Path $ShaderBuild 'cache'}
     $shaderProject=Join-Path (Split-Path $PSScriptRoot -Parent) 'native/vulkan-shaders'
+    . (Join-Path $PSScriptRoot 'Resolve-VulkanShaderBuild.ps1')
+    $shaderPaths=Resolve-VulkanShaderBuild -Project $shaderProject -EngineBuild $Build -ShaderBuild $ShaderBuild -ShaderCacheRoot $ShaderCacheRoot
+    $ShaderBuild=$shaderPaths.Build
+    $ShaderCacheRoot=$shaderPaths.Cache
+    Write-Host "Vulkan shader configure directory: $ShaderBuild"
+    Write-Host "Vulkan shared shader cache: $ShaderCacheRoot"
     $shaderArgs=@("-DLLAMA_SOURCE=$Source","-DWDS_SHADER_CACHE_ROOT=$ShaderCacheRoot")
     # Reuse an existing engine's generator, toolset and shader settings.
     if(Test-Path $cache){
