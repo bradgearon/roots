@@ -29,7 +29,8 @@ int main() {
     if(optimized.chunk!=16*wds_nvme::MiB || optimized.depth!=16 ||
        optimized.budget!=256*wds_nvme::MiB || customized.chunk!=32*wds_nvme::MiB ||
        customized.depth!=8 || customized.budget!=256*wds_nvme::MiB ||
-       derived.depth!=8 || derived.budget!=128*wds_nvme::MiB) return 70;
+       derived.depth!=8 || derived.budget!=128*wds_nvme::MiB ||
+       !optimized.stage_to_destination || !customized.stage_to_destination || probe_defaults.stage_to_destination) return 70;
     if(packed_defaults.depth!=8 || packed_defaults.chunk!=8*wds_nvme::MiB ||
        legacy_defaults.depth!=32 || legacy_defaults.chunk!=wds_nvme::MiB ||
        probe_defaults.depth!=8 || probe_defaults.chunk!=wds_nvme::MiB) return 27;
@@ -164,6 +165,14 @@ int main() {
         stats.completed!=137 || std::memcmp(mem.p,src.data()+n-137,137)) return 20;
     for(size_t i=137;i<8192;++i)
         if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 21;
+    // Staged EOF must copy only the actual completed length, not the
+    // requested sector size; shared padding must remain untouched.
+    std::memset(mem.p,0xcd,8192);
+    if(!q.run_many(in.h,&final_sector,1,4096,{8,4096,64*wds_nvme::MiB,true},stats) ||
+        stats.completed!=137 || stats.staged_bytes!=137 ||
+        stats.staging_capacity!=4096 || std::memcmp(mem.p,src.data()+n-137,137)) return 50;
+    for(size_t i=137;i<8192;++i)
+        if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 51;
     const wds_nvme::range wrong_short{n-137,mem.p,4096,138};
     if(q.run_many(in.h,&wrong_short,1,4096,{8,4096},stats) ||
         stats.error!=ERROR_HANDLE_EOF) return 22;
@@ -244,6 +253,56 @@ int main() {
     if(!q.run(big_in.h,0,big_dst.data(),big_n,1,{4,64*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
        std::memcmp(big_dst.data(),big_src.data(),big_n)) return 48;
     for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 49;
-    std::puts("Overlapped queue, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
+    // Real large ordinary file, staged publication, all request sizes.
+    // A single slot is never reused until its completed bytes are copied.
+    for(size_t request_mib:{8u,16u,32u,64u}) {
+        const wds_nvme::settings cfg{256/request_mib,request_mib*wds_nvme::MiB,256*wds_nvme::MiB,true};
+        std::fill(big_dst.begin(),big_dst.end(),0xcd);
+        if(!q.run(big_in.h,0,big_dst.data(),big_n,1,cfg,stats) ||
+           stats.completed!=big_n || stats.staged_bytes!=big_n ||
+           stats.staging_capacity!=cfg.depth*cfg.chunk ||
+           stats.peak_pending_bytes>cfg.budget ||
+           std::memcmp(big_dst.data(),big_src.data(),big_n)) return 52;
+        for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 53;
+    }
+    const wds_nvme::settings staged{4,64*wds_nvme::MiB,256*wds_nvme::MiB,true};
+    if(q.run(big_in.h,big_n-137,big_dst.data(),128*wds_nvme::MiB,1,staged,stats)) return 54;
+    std::fill(big_dst.begin(),big_dst.end(),0xcd);
+    if(!q.run(big_in.h,0,big_dst.data(),big_n,1,staged,stats) ||
+       stats.staged_bytes!=big_n || std::memcmp(big_dst.data(),big_src.data(),big_n)) return 55;
+    for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 56;
+    // Exercise actual FILE_FLAG_NO_BUFFERING with aligned ordinary RAM.
+    // Use 64 KiB alignment (at least the supported physical sector size)
+    // and complete sectors only, so filesystem-specific short-EOF
+    // behavior cannot make the bulk transfer test ambiguous.
+    constexpr size_t disk_align=64*1024;
+    constexpr size_t bulk_n=257*wds_nvme::MiB;
+    struct bulk_memory {
+        void * p=VirtualAlloc(nullptr,bulk_n+disk_align,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        ~bulk_memory(){if(p) VirtualFree(p,0,MEM_RELEASE);}
+    } bulk_dst;
+    if(!bulk_dst.p || reinterpret_cast<uintptr_t>(bulk_dst.p)%disk_align) return 57;
+    file unbuffered_in;
+    unbuffered_in.h=CreateFileW(large.path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,nullptr);
+    if(unbuffered_in.h==INVALID_HANDLE_VALUE) return 58;
+    auto * bulk=static_cast<unsigned char *>(bulk_dst.p);
+    // Nonzero file offsets and reversed submission order exercise the
+    // independent file-offset / destination-offset contract.
+    const wds_nvme::range disk_ranges[]={
+        {128*wds_nvme::MiB,bulk+128*wds_nvme::MiB,128*wds_nvme::MiB},
+        {disk_align,bulk+disk_align,128*wds_nvme::MiB-disk_align}
+    };
+    for(size_t request_mib:{8u,16u,32u,64u}) {
+        const wds_nvme::settings cfg{256/request_mib,request_mib*wds_nvme::MiB,256*wds_nvme::MiB,true};
+        std::memset(bulk,0xcd,bulk_n+disk_align);
+        if(!q.run_many(unbuffered_in.h,disk_ranges,2,disk_align,cfg,stats) ||
+           stats.completed!=256*wds_nvme::MiB-disk_align ||
+           stats.staged_bytes!=stats.completed || stats.staging_capacity>cfg.budget ||
+           std::memcmp(bulk+disk_align,big_src.data()+disk_align,256*wds_nvme::MiB-disk_align)) return 59;
+        for(size_t i=0;i<disk_align;++i) if(bulk[i]!=0xcd) return 60;
+        for(size_t i=256*wds_nvme::MiB;i<bulk_n+disk_align;++i) if(bulk[i]!=0xcd) return 61;
+    }
+    std::puts("Overlapped queue, staged publication, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }

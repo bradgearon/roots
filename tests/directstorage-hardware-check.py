@@ -178,18 +178,22 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
         "records": queue_records,
     }
     for label, target in (("timing","timing"),("layout","layout"),("envelopes","envelopes"),
-                          ("stream","stream"),("setup","setup"),("model_phase","model_phase")):
+                          ("stream","stream"),("staging","staging"),("setup","setup"),("model_phase","model_phase")):
         values = {}
         for line in re.findall(r"WDS Vulkan NVMe " + label + r": ([^\r\n]+)", text):
             for key, value in re.findall(r"(\w+)=([\d.]+)", line):
                 # Counts and durations sum across separate GGML contexts;
                 # configuration fields are maxima, not totals.
                 n = float(value) if "." in value else int(value)
-                if key in ("verify_chunk_bytes","coalescing","enabled","batch_limit","batch_byte_limit","peak_submitted_spans"):
+                if key in ("verify_chunk_bytes","coalescing","enabled","batch_limit","batch_byte_limit","peak_submitted_spans","capacity_bytes"):
                     values[key] = max(values.get(key,0),n)
                 else:
                     values[key] = values.get(key,0)+n
         portable[target] = values
+    staging=portable["staging"]
+    if staging.get("enabled") and (staging.get("direct_gpu_io_bytes") or
+            staging.get("staged_io_bytes",0)!=portable["stream"].get("physical_io_bytes",0)):
+        raise RuntimeError(f"Inconsistent Vulkan RAM staging counters; see {log}")
     sector_records = [{k:int(v) for k,v in re.findall(r"(\w+)=(\d+)",line)}
                       for line in re.findall(r"WDS Vulkan sector allocation: ([^\r\n]+)",text)]
     portable["sector_allocation"] = {
@@ -287,7 +291,7 @@ def main():
     parser.add_argument("--minimum-vulkan-mib", type=int, default=1)
     parser.add_argument("--minimum-unbuffered-fraction", type=float, default=0.0,
                         help="Required fraction of actual candidate weight bytes read unbuffered (0..1; 1 requires every byte, excludes padding).")
-    parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify final-mapped-destination reads even if unbuffered bytes are below threshold; never claim peer DMA.")
+    parser.add_argument("--allow-buffered-only", action="store_true", help="Qualify Vulkan loading even if unbuffered bytes are below threshold; never claim peer DMA.")
     parser.add_argument("--require-parallel-tensors", action="store_true", help="Require multiple actual tensor ranges simultaneously outstanding; not merely a multi-tensor batch.")
     parser.add_argument("--compare-single-tensor", action="store_true", help="Also run the same verified Vulkan storage path with batch size 1.")
     opt = parser.parse_args()

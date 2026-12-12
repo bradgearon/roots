@@ -1,5 +1,5 @@
 // Windows local NVMe to existing portable Vulkan mapped weights.
-// Experimental: no application staging for accepted aligned reads.
+// Bounded aligned system-RAM reads, then CPU copies to Vulkan mappings.
 // ReadFile completion is NOT proof of physical peer-to-peer DMA.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -553,7 +553,9 @@ struct wds_vulkan_bar_loader::impl {
     const size_t legacy_batch_limit=std::min(batch_limit,wds_nvme::max_ranges);
     const size_t legacy_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",256,1,1024)*MiB;
     size_t transfer_calls=0, peak_submitted_spans=0, effective_depth=0, effective_chunk=0, inflight_limit_bytes=0, peak_pending_bytes=0;
-    uint64_t physical_io_bytes=0;
+    uint64_t physical_io_bytes=0,staged_io_bytes=0;
+    size_t staging_capacity=0;
+    double staging_copy_ms=0;
     std::vector<tensor_read> pending;
     size_t pending_bytes=0;
     int source_fd=-1;
@@ -580,6 +582,8 @@ struct wds_vulkan_bar_loader::impl {
             std::chrono::duration<double,std::milli>(batch_elapsed).count());
         std::fprintf(stderr,"WDS Vulkan NVMe stream: enabled=%d batch_limit=%zu batch_byte_limit=%zu transfer_calls=%zu peak_submitted_spans=%zu physical_io_bytes=%llu\n",
             int(stream),batch_limit,batch_byte_limit,transfer_calls,peak_submitted_spans,(unsigned long long)physical_io_bytes);
+        std::fprintf(stderr,"WDS Vulkan NVMe staging: enabled=1 staged_io_bytes=%llu capacity_bytes=%zu copy_ms=%.3f direct_gpu_io_bytes=0\n",
+            (unsigned long long)staged_io_bytes,staging_capacity,staging_copy_ms);
         std::fprintf(stderr,"WDS Vulkan NVMe envelopes: tensors=%llu weight_bytes=%llu io_bytes=%llu eof_short_reads=%llu eof_edge_fallbacks=%llu\n",
             (unsigned long long)envelope_tensors,(unsigned long long)envelope_weight_bytes,(unsigned long long)envelope_io_bytes,
             (unsigned long long)eof_short_reads,(unsigned long long)eof_edge_fallbacks);
@@ -631,6 +635,9 @@ struct wds_vulkan_bar_loader::impl {
         error=stats.error; requests+=stats.requests;
         ++transfer_calls;peak_submitted_spans=std::max(peak_submitted_spans,ranges.size());
         physical_io_bytes+=stats.completed;
+        staged_io_bytes+=stats.staged_bytes;
+        staging_capacity=std::max(staging_capacity,stats.staging_capacity);
+        staging_copy_ms+=stats.copy_ms;
         effective_depth=std::max(effective_depth,stats.effective_depth);
         peak_pending_bytes=std::max(peak_pending_bytes,stats.peak_pending_bytes);
         effective_chunk=std::max(effective_chunk,stats.chunk_bytes);
@@ -816,8 +823,8 @@ struct wds_vulkan_bar_loader::impl {
                 for (size_t i=s.first;i<s.last;++i) pending[i].loaded=true;
             }
         }
-        // Order our own write-combining CPU edge stores. This is not
-        // a fence for an external PCIe device; I/O completion was joined.
+        // Order our write-combining CPU stores (staged copies and edges).
+        // All ordinary system-RAM I/O completions have been joined.
         _mm_sfence();
         wds_vulkan_trace("batch: IO complete; verification/fallback begin");
         // All IO is complete before optional GPU verification, ordinary fallback,

@@ -20,6 +20,35 @@ installed vendor display drivers are excluded. Roots build size must
 be measured separately.
 https://github.com/ggml-org/llama.cpp/releases/tag/b11960
 
+## Current transfer correctness policy (supersedes historical results below)
+
+Direct Win32 ReadFile into Vulkan device-local host-visible memory is no
+longer used by the model loader. On RTX 5080, successful completion
+returned incorrect zero bytes at page-aligned offsets, including a
+64 MiB outstanding configuration. A verified load could pass while its
+subsequent fast load failed token parity. This does not prove which
+Windows/driver/DMA component failed; it disproves the destination's
+reliability. Vulkan HOST_COHERENT is not a Windows storage DMA contract.
+
+All model reads now target ordinary aligned VirtualAlloc system RAM
+with one reusable slot per outstanding operation. On exact completion,
+only returned bytes are copied to that request's original destination.
+A slot is reused only after the copy finishes. Errors cancel and drain
+before reuse or whole-range fallback. A store fence precedes publication.
+The ring payload is bounded by the configured 64–256 MiB budget
+(plus alignment padding); no full-model staging allocation is added.
+Other reads remain overlapped during each CPU copy. No verification
+readback is required on fast loads; full qualification remains required
+for tuning. The standalone raw device-mapping probes remain experimental.
+
+The `WDS Vulkan NVMe staging` record reports physical bytes copied,
+ring payload capacity, CPU copy time and zero direct-GPU I/O bytes.
+Unbuffered coverage means unbuffered **file** reads, not direct writes
+from NVMe to VRAM. Storage wall time includes the copies. The request
+sweep requires the new route marker and exact staging counters. Direct
+peer DMA remains unqualified. Hardware correctness and performance
+must be retested on the rebuilt Windows engine.
+
 ## Native load mode (new builds)
 
 Select the experimental storage path directly, without the legacy activation
@@ -30,6 +59,8 @@ environment variable:
 & "<Vulkan llama-server.exe>" -m "<local NVMe GGUF>" --device Vulkan0 --load-mode vulkan-nvme -ngl all --host 127.0.0.1 --port 18081
 ```
 
+The latest model reader uses the mandatory aligned system-RAM staging ring
+explained above, not direct Win32 reads into a mapped Vulkan GPU buffer.
 The new mode is a native `llama_load_mode` enum (value 5), supported by
 `--load-mode` / `-lm`, `LLAMA_ARG_LOAD_MODE`, and the native C API
 (`LLAMA_LOAD_MODE_VULKAN_NVME`, name/from-string functions).
@@ -53,11 +84,13 @@ portable; the accelerated storage adapter is still Windows x64 only.
 
 ### Optimized transfer defaults and public options
 
-The explicit native mode now selects the qualified RTX 5080 / NVMe
-profile by default: 16 MiB reads, queue depth 16, 256 MiB outstanding.
+The explicit native mode starts with the previous fastest observed RTX 5080
+profile: 16 MiB reads, queue depth 16, 256 MiB outstanding. The earlier
+~5.09 GB/s measurement was from the superseded direct-mapping route;
+its results cannot qualify this corrected staged route. Re-run the
+hardware sweep before claiming a new throughput winner.
 The historical 1 MiB private-sector/probe and 8 MiB packed mmap opt-in
-defaults are unchanged. This is a hardware-tested profile, not a
-guarantee of the same throughput on every storage stack.
+defaults are unchanged. The new staged implementation requires fresh hardware qualification.
 
 ```powershell
 & "<Vulkan llama-server.exe>" -m "<GGUF>" --device Vulkan0 -ngl all --load-mode vulkan-nvme --nvme-chunk-kib 16384 --nvme-queue-depth 16 --nvme-inflight-mib 256 --nvme-verify 0
@@ -117,12 +150,11 @@ devices, host imports, unsupported memory and tensor views do not enter
 the experimental path. A unified-memory GPU shares system RAM; its
 allocation must not be reported as discrete VRAM.
 
-1. Prefer unbuffered reads into the exact sector-aligned interior when
-   source and mapped destination residues are compatible.
-2. Use buffered ReadFile into the same final mapped GPU destination for
-   incompatible alignment or rejected unbuffered I/O, without a new
-   application-level scratch allocation. Windows can internally stage
-   these bytes. This route is not unbuffered or physical peer DMA.
+1. Prefer unbuffered reads into aligned system RAM, then copy into the
+   exact sector-aligned mapped destination.
+2. Use buffered ReadFile into the same bounded RAM ring for incompatible
+   alignment or rejected unbuffered I/O, then copy completed bytes to
+   the final Vulkan mapping. This route is not unbuffered or peer DMA.
 3. If the file, allocation or I/O is unsupported, the upstream loader
    overwrites the entire tensor. Partial synchronous failures never
    publish a partial tensor. No raw disk access or writes.
