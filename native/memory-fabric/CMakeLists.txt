@@ -28,3 +28,10 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   target_link_libraries(roots-memory-fabric-windows-check PRIVATE roots-memory-fabric)
   add_test(NAME memory-fabric-windows-ingress COMMAND roots-memory-fabric-windows-check "${CMAKE_CURRENT_BINARY_DIR}/fabric-windows.bin")
 endif()
+
+# Explicit multi-GiB physical test. Not run by ordinary ctest or CI.
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND ROOTS_MEMORY_FABRIC_VULKAN)
+  add_executable(roots-memory-fabric-bench vulkan-file-bench.cpp)
+  target_compile_definitions(roots-memory-fabric-bench PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX)
+  target_link_libraries(roots-memory-fabric-bench PRIVATE roots-memory-fabric-vulkan)
+endif()

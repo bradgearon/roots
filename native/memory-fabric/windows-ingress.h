@@ -9,7 +9,7 @@
 #include "async-fabric.h"
 #include "../windows-nvme-bar/wds-overlapped-read.h"
 namespace roots::memory {
-struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;};
+struct file_ingress_result {address location;bytes unbuffered=0,buffered=0;bytes requests=0;double copy_ms=0;double allocation_ms=0,ingress_ms=0;bytes staging_capacity=0;std::size_t peak_pending=0;};
 namespace file_detail {
 struct handle{HANDLE value=INVALID_HANDLE_VALUE;~handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};
 }
@@ -36,7 +36,10 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
         if(!sector||sector>16*wds_nvme::MiB||(sector&(sector-1)))sector=0;
     }
     cfg.stage_to_destination=true;
+    const auto allocation_start=std::chrono::steady_clock::now();
     auto a=f.allocate(hw,n);file_ingress_result result{a};
+    result.allocation_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-allocation_start).count();
+    const auto ingress_start=std::chrono::steady_clock::now();
     try {
         f.with_allocation(a,n,[&](allocation& dest,bytes offset,bytes length){
             // A logical object can span many independently mapped allocations.
@@ -65,14 +68,17 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
                 for(std::size_t i=0;i<ranges.size();){
                     const auto count=std::min(wds_nvme::max_stream_ranges,ranges.size()-i);
                     const bool ok=q.run_many(file,ranges.data()+i,count,align,cfg,st);
-                    result.requests+=st.requests;result.copy_ms+=st.copy_ms;
+                    auto account=[&]{result.requests+=st.requests;result.copy_ms+=st.copy_ms;
+                        result.staging_capacity=std::max<bytes>(result.staging_capacity,st.staging_capacity);
+                        result.peak_pending=std::max(result.peak_pending,st.peak_pending);};
+                    account();
                     if(ok)completed+=st.completed;
                     else if(fallback){
                         // Overwrite every byte of this failed batch, including
                         // ranges which completed before cancellation.
                         if(!q.run_many(normal.value,ranges.data()+i,count,1,cfg,st))
                             throw std::runtime_error("buffered recovery failed");
-                        result.requests+=st.requests;result.copy_ms+=st.copy_ms;result.buffered+=st.completed;
+                        account();result.buffered+=st.completed;
                     }else throw std::runtime_error("buffered file ingress failed");
                     i+=count;
                 }
@@ -82,6 +88,7 @@ inline file_ingress_result load_windows_file(fabric& f,const std::string& hw,con
             if(result.unbuffered+result.buffered!=length)throw std::runtime_error("incomplete file ingress");
         });
     }catch(...){f.release(a);throw;}
+    result.ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-ingress_start).count();
     return result;
 }
 inline auto prefetch_windows(async_fabric& f,std::string hw,std::filesystem::path path,wds_nvme::settings cfg={4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false}) {

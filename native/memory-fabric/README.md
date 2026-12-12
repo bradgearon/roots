@@ -192,3 +192,24 @@ type 4 being enumerated. maxMemoryAllocationSize reported UINT64_MAX;
 not evidence of unlimited capacity. VK_NV_external_memory_rdma absent.
 Probe now logs memoryTypeBits and requirement size before selection.
 Direct experiments remain unqualified as physical peer DMA.
+
+## Physical multi-GiB file acceptance (Windows + Vulkan)
+
+The four ordinary CTest smoke tests passed on the reported Windows RTX 5080
+machine. They do not exercise multi-GiB ingress or independent GPU readback.
+Build with ROOTS_MEMORY_FABRIC_VULKAN=ON, then run the explicit benchmark:
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 2
+
+Arguments: source file, Vulkan enumeration index, segment MiB, repetitions.
+Requires an idle discrete GPU with enough budget for rounded arenas (up to
+12 GiB input; four-byte-aligned file length). The file is read-only and a
+reference handle denies writes. First load allocates slabs; subsequent loads
+reuse empty arenas but still import the complete file. The benchmark times
+allocation and ingress separately, reports buffered/unbuffered bytes and
+queue capacity, and compares every byte via independent 16 MiB GPU-to-host
+readback outside timing. Final release trims the slabs. Windows cache state
+is uncontrolled. No true peer DMA, no model inference, and no claim that
+logical allocation size equals physical residency. Only a complete GPU
+verification qualifies a measured run. This is deliberately not a CTest
+or CI workload because it needs a real source file and free VRAM.

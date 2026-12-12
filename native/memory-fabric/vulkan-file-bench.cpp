@@ -1,0 +1,167 @@
+// Explicit physical Windows/Vulkan file-to-segmented-memory acceptance.
+// Read-only source, bounded host staging and independent GPU copy.
+// No external DMA qualification, no unsafe direct ReadFile into VRAM.
+#include "windows-ingress.h"
+#include "arena-provider.h"
+#include "segmented-provider.h"
+#include "vulkan-provider.h"
+#include <cstdio>
+#include <cwchar>
+#include <limits>
+using namespace roots::memory;
+namespace {
+constexpr bytes MiB=1024ull*1024, GiB=1024*MiB, window=16*MiB;
+using clock_type=std::chrono::steady_clock;
+double elapsed(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
+bytes number(const wchar_t* s){
+    bytes n=0;if(!*s)throw std::invalid_argument("empty argument");
+    for(;*s;++s){if(*s<L'0'||*s>L'9'||n>(UINT64_MAX-bytes(*s-L'0'))/10)throw std::invalid_argument("invalid integer");n=n*10+bytes(*s-L'0');}
+    return n;
+}
+struct gpu {
+    VkInstance instance=VK_NULL_HANDLE;VkPhysicalDevice physical=VK_NULL_HANDLE;
+    VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
+    ~gpu(){if(device){vkDeviceWaitIdle(device);vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
+    void open(bytes index){
+        VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
+        vk_check(vkCreateInstance(&ci,nullptr,&instance));
+        uint32_t n=0;vk_check(vkEnumeratePhysicalDevices(instance,&n,nullptr));if(!n||index>=n)throw std::runtime_error("Vulkan device index");
+        std::vector<VkPhysicalDevice> devices(n);vk_check(vkEnumeratePhysicalDevices(instance,&n,devices.data()));
+        if(index>=n)throw std::runtime_error("Vulkan enumeration changed");
+        physical=devices[host_size(index)];VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
+        if(props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)throw std::runtime_error("select a discrete GPU");
+        std::printf("gpu=%s index=%llu\n",props.deviceName,(unsigned long long)index);
+        uint32_t nf=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,nullptr);std::vector<VkQueueFamilyProperties> q(nf);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical,&nf,q.data());
+        for(uint32_t i=0;i<nf;++i)if(q[i].queueCount&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){family=i;break;}
+        if(family==UINT32_MAX)throw std::runtime_error("no graphics/compute queue");
+        float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
+        VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        vk_check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
+    }
+};
+// One reusable, explicitly non-device-local host readback buffer.
+// GPU reads every byte; CPU compares against an independently read file.
+struct readback {
+    gpu& g;VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;
+    VkCommandBuffer cmd=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;void* mapping=nullptr;bool coherent=false;
+    explicit readback(gpu& state):g(state){}
+    ~readback(){
+        if(g.device)vkDeviceWaitIdle(g.device);
+        if(mapping)vkUnmapMemory(g.device,memory);
+        if(fence)vkDestroyFence(g.device,fence,nullptr);
+        if(pool)vkDestroyCommandPool(g.device,pool,nullptr);
+        if(buffer)vkDestroyBuffer(g.device,buffer,nullptr);
+        if(memory)vkFreeMemory(g.device,memory,nullptr);
+    }
+    void init(){
+        VkBufferCreateInfo b{};b.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;b.size=window;b.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;b.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        vk_check(vkCreateBuffer(g.device,&b,nullptr,&buffer));VkMemoryRequirements req{};vkGetBufferMemoryRequirements(g.device,buffer,&req);
+        VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(g.physical,&props);
+        uint32_t type=UINT32_MAX;int best=-1;
+        for(uint32_t i=0;i<props.memoryTypeCount;++i){
+            auto flags=props.memoryTypes[i].propertyFlags;
+            if(!(req.memoryTypeBits&(1u<<i))||!(flags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)||(flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))continue;
+            const int score=(flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT?2:0)+(flags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT?1:0);
+            if(score>best){best=score;type=i;}
+        }
+        if(type==UINT32_MAX)throw std::runtime_error("no independent system-RAM readback memory");
+        coherent=(props.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;
+        VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;ai.memoryTypeIndex=type;
+        vk_check(vkAllocateMemory(g.device,&ai,nullptr,&memory));vk_check(vkBindBufferMemory(g.device,buffer,memory,0));
+        vk_check(vkMapMemory(g.device,memory,0,VK_WHOLE_SIZE,0,&mapping));
+        VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;pi.queueFamilyIndex=g.family;
+        vk_check(vkCreateCommandPool(g.device,&pi,nullptr,&pool));
+        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
+        vk_check(vkAllocateCommandBuffers(g.device,&ca,&cmd));
+        VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;vk_check(vkCreateFence(g.device,&fi,nullptr,&fence));
+    }
+    void copy(VkBuffer source,bytes offset,bytes n){
+        if(!n||n>window||offset%4||n%4)throw std::invalid_argument("GPU copy range");
+        vk_check(vkResetFences(g.device,1,&fence));vk_check(vkResetCommandBuffer(cmd,0));
+        VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd,&begin));
+        VkBufferMemoryBarrier ready{};ready.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;ready.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+        ready.srcQueueFamilyIndex=ready.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ready.buffer=source;ready.offset=offset;ready.size=n;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&ready,0,nullptr);
+        VkBufferCopy range{offset,0,n};vkCmdCopyBuffer(cmd,source,buffer,1,&range);
+        VkBufferMemoryBarrier done{};done.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;done.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        done.srcQueueFamilyIndex=done.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;done.buffer=buffer;done.size=n;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&done,0,nullptr);
+        vk_check(vkEndCommandBuffer(cmd));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd;
+        vk_check(vkQueueSubmit(g.queue,1,&si,fence));
+        auto status=vkWaitForFences(g.device,1,&fence,VK_TRUE,UINT64_MAX);
+        if(status!=VK_SUCCESS){(void)vkDeviceWaitIdle(g.device);vk_check(status);}
+        if(!coherent){VkMappedMemoryRange r{};r.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;r.memory=memory;r.size=VK_WHOLE_SIZE;vk_check(vkInvalidateMappedMemoryRanges(g.device,1,&r));}
+    }
+};
+}
+int wmain(int argc,wchar_t** argv){
+    try{
+        if(argc<2||argc>5)throw std::invalid_argument("usage: roots-memory-fabric-bench FILE [device-index=0] [segment-MiB=1024] [repeats=2]");
+        const auto index=argc>2?number(argv[2]):0, seg=argc>3?number(argv[3]):1024, repeats=argc>4?number(argv[4]):2;
+        if(seg<16||seg>3072||!repeats||repeats>10)throw std::invalid_argument("segment MiB 16..3072, repeats 1..10");
+        std::filesystem::path path(argv[1]);
+        if(!std::filesystem::is_regular_file(path))throw std::runtime_error("regular file required");
+        // Keep read-only handle open throughout every load and verification:
+        // denies file modifications by new conflicting handles.
+        file_detail::handle reference;
+        reference.value=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+        LARGE_INTEGER size{};
+        if(reference.value==INVALID_HANDLE_VALUE||GetFileType(reference.value)!=FILE_TYPE_DISK||!GetFileSizeEx(reference.value,&size)||size.QuadPart<=0)
+            throw std::runtime_error("open reference file");
+        const bytes n=static_cast<bytes>(size.QuadPart),segment=seg*MiB;
+        // Test copies use 4-byte Vulkan buffer ranges. No implicit padding
+        // of source bytes. Keep this explicit acceptance test bounded.
+        if(n%4||n>12*GiB)throw std::runtime_error("benchmark requires file length divisible by 4 and at most 12 GiB");
+        const bytes count=1+(n-1)/segment,budget=count*segment;
+        gpu g;g.open(index);
+        readback reader(g);reader.init();
+        fabric f;auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(g.physical,g.device),segment,budget);
+        f.add_device("gpu0",std::make_shared<segmented_provider>(pool,segment),budget);
+        std::vector<unsigned char> expected(host_size(window));
+        std::printf("file_bytes=%llu segment_bytes=%llu segments=%llu arena_budget_bytes=%llu native_p2p_qualified=false\n",
+            (unsigned long long)n,(unsigned long long)segment,(unsigned long long)count,(unsigned long long)budget);
+        for(bytes trial=1;trial<=repeats;++trial){
+            auto start=clock_type::now();const auto loaded=load_windows_file(f,"gpu0",path);
+            const auto load_ms=elapsed(start);const auto stats=pool->stats();
+            std::printf("trial=%llu allocation_ms=%.3f ingress_ms=%.3f load_ms=%.3f throughput_gb_s=%.3f unbuffered_bytes=%llu buffered_bytes=%llu requests=%llu copy_ms=%.3f peak_pending=%zu staging_capacity_bytes=%llu reserved_bytes=%llu\n",
+                (unsigned long long)trial,loaded.allocation_ms,loaded.ingress_ms,load_ms,double(n)/loaded.ingress_ms/1e6,
+                (unsigned long long)loaded.unbuffered,(unsigned long long)loaded.buffered,(unsigned long long)loaded.requests,loaded.copy_ms,loaded.peak_pending,
+                (unsigned long long)loaded.staging_capacity,(unsigned long long)stats.reserved);
+            std::fflush(stdout);
+            LARGE_INTEGER zero{};if(!SetFilePointerEx(reference.value,zero,nullptr,FILE_BEGIN))throw std::runtime_error("rewind reference");
+            bytes verified=0;std::size_t spans=0;const auto verify_start=clock_type::now();
+            f.with_allocation(loaded.location,n,[&](allocation& object,bytes offset,bytes length){
+                object.visit_spans(offset,length,[&](allocation& part,bytes local,bytes len){
+                    auto& backing=dynamic_cast<vulkan_allocation&>(backing_allocation(part,local));++spans;
+                    for(bytes done=0;done<len;){
+                        auto k=std::min(window,len-done);reader.copy(backing.buffer(),local+done,k);
+                        DWORD got=0;if(!ReadFile(reference.value,expected.data(),DWORD(k),&got,nullptr)||got!=k)throw std::runtime_error("reference short read");
+                        if(std::memcmp(reader.mapping,expected.data(),host_size(k))){
+                            auto* actual=static_cast<const unsigned char*>(reader.mapping);
+                            std::size_t at=0;while(at<k&&actual[at]==expected[at])++at;
+                            std::fprintf(stderr,"first_mismatch_offset=%llu\n",(unsigned long long)(verified+at));
+                            throw std::runtime_error("GPU byte mismatch");
+                        }
+                        verified+=k;done+=k;
+                    }
+                });
+            });
+            if(verified!=n||spans!=count||loaded.unbuffered+loaded.buffered!=n)throw std::runtime_error("incomplete qualification");
+            std::printf("trial=%llu verified_bytes=%llu native_spans=%zu verify_ms=%.3f gpu_copy_verified=true\n",
+                (unsigned long long)trial,(unsigned long long)verified,spans,elapsed(verify_start));
+            // Retain the empty arena for the next load. No model bytes are
+            // considered valid after release. Final trial physically trims.
+            if(trial<repeats)f.release(loaded.location);
+            else{
+                const auto released=f.release_and_trim(loaded.location);
+                if(released.logical_released!=n||pool->stats().reserved||f.stats("gpu0").allocated)throw std::runtime_error("release accounting");
+                std::printf("logical_released_bytes=%llu cached_capacity_trimmed_bytes=%llu\n",
+                    (unsigned long long)released.logical_released,(unsigned long long)released.cached_capacity_trimmed);
+            }
+        }
+        std::puts("segmented_file_benchmark=passed native_p2p_qualified=false");return 0;
+    }catch(const std::exception& e){std::fprintf(stderr,"segmented_file_benchmark=failed error=%s\n",e.what());return 1;}
+}
