@@ -69,7 +69,7 @@ initialization failure into an exception.
   mapped VRAM when admitted, or falls back to heap RAM. No intermediate heap
   RAM copy on the GPU path. Limits apply to actual streamed bytes even without
   Content-Length. No NIC registration, TLS offload, or direct GPU receive.
-- No arbitrary managed reference graphs, NVMe tier, mesh transport, generic
+- No arbitrary managed reference graphs, remote mesh transport, generic
   collections or GPU query dispatch in this version. These require explicit
   adapters and independent testing. Avoid using this as a general GC replacement.
 - Bench output is a smoke comparison, not a fair allocator benchmark: zeroing
@@ -95,3 +95,48 @@ Store copies a complete initialized payload and skips redundant RAM zeroing;
 Allocate and MemoryPool rentals still clear their exposed bytes. CI publishes
 managed-only packages and a Linux native-inclusive package as workflow artifacts.
 The Windows native-inclusive package is built locally with the commands above.
+
+## Storage tier and current native fabric
+
+Merged windows-native-gds at f431dea2100124f77491bd0d892e316ea3bfe884.
+Vulkan readback uses the fabric's cached host staging and automatic transfer
+queue selection; UsesGpuReadback reports whether the context was established.
+Set GpuReadbackChunkBytes=0 to use mapped reads. Edge bytes may still use
+mapped reads; no physical peer DMA or dedicated copy-engine claim.
+
+On Windows, opt into the existing memory-mesh mapped file provider:
+
+```csharp
+using var heap = new DmaHeap(new HeapOptions {
+    RamBudget = 2L << 30, VramBudget = 4L << 30,
+    StorageBudget = 32L << 30, StorageDirectory = @"R:\roots-spill"
+});
+using var b = heap.Allocate(1 << 20);
+b.TrySpillToStorage();
+b.TryDemote(); // RAM
+```
+
+When RAM is full, eligible allocations spill to GPU then storage; GPU eviction
+can spill to storage when RAM is full. GPU/storage transfers use bounded host
+staging, independent of the heap RAM budget. Storage is temporary mapped files,
+not guaranteed nonresident physical pages, direct NVMe DMA, durable storage or
+an encrypted vault. Choose a private directory on a suitable local volume.
+The OS manages file cache and can report disk-full or mapped I/O failures.
+Storage is opt-in and currently Windows-only; configured storage initialization
+errors are explicit. StorageBudget limits logical backing bytes. Per-buffer
+length remains int-sized; storage is not a transparent CLR heap.
+
+Storage-only build/test without the Vulkan SDK:
+
+```powershell
+cmake -S native/dotnet-memory -B build/dotnet-storage -DROOTS_DOTNET_VULKAN=OFF
+cmake --build build/dotnet-storage --config Release
+$env:PATH = "$(Resolve-Path build/dotnet-storage/Release);$env:PATH"
+dotnet run --project tests/Roots.MemoryChecks -c Release -- --storage
+```
+
+Full native build includes both libraries on Windows. Pass
+-p:RootsStorageLibrary=<path to roots_memory_storage.dll> together with the
+existing Vulkan library packing options. Use --gpu --storage for the combined
+hardware test. GPU readback staging and storage transfer staging are separate
+from logical heap budgets.

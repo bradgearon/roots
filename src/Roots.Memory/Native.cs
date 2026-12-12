@@ -5,9 +5,10 @@ namespace Roots.Memory;
 
 internal sealed class GpuDevice : SafeHandleZeroOrMinusOneIsInvalid
 {
-    private GpuDevice(nint value) : base(true) => SetHandle(value);
+    private GpuDevice(nint value,bool readback) : base(true) {SetHandle(value);UsesGpuReadback=readback;}
+    internal bool UsesGpuReadback {get;}
     private const string Lib = "roots_memory_native";
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int rm_open(uint index, ulong budget, ulong slab, out nint result);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int rm_open_v2(uint index, ulong budget, ulong slab,uint chunk,uint depth,out nint result,out int readback);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void rm_close(nint device);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nint rm_error();
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int rm_available(GpuDevice device, out ulong bytes);
@@ -20,8 +21,8 @@ internal sealed class GpuDevice : SafeHandleZeroOrMinusOneIsInvalid
     {
         if (result != 0) throw new InvalidOperationException(Marshal.PtrToStringUTF8(rm_error()) ?? "Native memory error");
     }
-    internal static GpuDevice Open(uint index, long budget, int slab)
-    { Check(rm_open(index, (ulong)budget, (ulong)slab, out var p)); return new(p); }
+    internal static GpuDevice Open(uint index,long budget,int slab,int chunk,int depth)
+    {Check(rm_open_v2(index,(ulong)budget,(ulong)slab,(uint)chunk,(uint)depth,out var p,out var readback));return new(p,readback!=0);}
     internal ulong Available { get { Check(rm_available(this, out var bytes)); return bytes; } }
     internal ulong Allocate(int length) { Check(rm_alloc(this, (ulong)length, out var id)); return id; }
     internal unsafe void Write(ulong id, int offset, ReadOnlySpan<byte> bytes)

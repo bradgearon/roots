@@ -5,12 +5,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>Roots.Memory</PackageId>
-    <Version>0.1.0-alpha.2</Version>
+    <Version>0.1.0-alpha.3</Version>
     <Description>Bounded heterogeneous buffer heap with optional Roots Vulkan memory fabric.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
     <None Update="README.md" Pack="true" PackagePath="/" />
     <None Include="$(RootsNativeLibrary)" Condition="'$(RootsNativeLibrary)' != '' and Exists('$(RootsNativeLibrary)')" Pack="true" PackagePath="runtimes/$(RootsNativeRid)/native/" />
+    <None Include="$(RootsStorageLibrary)" Condition="'$(RootsStorageLibrary)' != '' and Exists('$(RootsStorageLibrary)')" Pack="true" PackagePath="runtimes/win-x64/native/" />
   </ItemGroup>
 </Project>

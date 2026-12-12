@@ -1,6 +1,7 @@
 #include "../memory-fabric/vulkan-provider.h"
 #include "../memory-fabric/arena-provider.h"
 #include "../memory-fabric/segmented-provider.h"
+#include "../memory-fabric/vulkan-transfer-queue.h"
 #include <limits>
 using namespace roots::memory;
 #if defined(_WIN32)
@@ -21,7 +22,7 @@ struct context {
     VkInstance instance=VK_NULL_HANDLE;
     VkPhysicalDevice physical=VK_NULL_HANDLE;
     VkDevice device=VK_NULL_HANDLE;
-    bool has_budget=false;
+    bool has_budget=false, gpu_readback=false;
     std::unique_ptr<fabric> memory;
     std::unordered_map<uint64_t,address> objects;
     ~context() {
@@ -29,7 +30,7 @@ struct context {
         if(device) vkDestroyDevice(device,nullptr);
         if(instance) vkDestroyInstance(instance,nullptr);
     }
-    void open(uint32_t index,uint64_t budget,uint64_t slab) {
+    void open(uint32_t index,uint64_t budget,uint64_t slab,uint32_t read_chunk=0,uint32_t read_depth=0) {
         VkApplicationInfo app{}; app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
@@ -45,8 +46,8 @@ struct context {
         uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&qn,nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&qn,qs.data());
-        uint32_t q=0;while(q<qn && (!qs[q].queueCount || !(qs[q].queueFlags&VK_QUEUE_COMPUTE_BIT))) ++q;
-        if(q==qn) throw std::runtime_error("no compute queue");
+        uint32_t q=select_transfer_family(qs,transfer_queue_policy::automatic);
+        if(q==UINT32_MAX) throw std::runtime_error("no transfer-capable queue");
         uint32_t en=0;vk_check(vkEnumerateDeviceExtensionProperties(physical,nullptr,&en,nullptr));
         std::vector<VkExtensionProperties> exts(en);
         vk_check(vkEnumerateDeviceExtensionProperties(physical,nullptr,&en,exts.data()));
@@ -57,7 +58,14 @@ struct context {
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
         if(has_budget){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&extension;}
         vk_check(vkCreateDevice(physical,&di,nullptr,&device));
-        auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(physical,device),slab,budget);
+        std::shared_ptr<vulkan_readback_context> readback;
+        if(read_chunk){
+            VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,q,0,&queue);
+            try{readback=std::make_shared<vulkan_readback_context>(physical,device,queue,q,read_chunk,read_depth);}
+            catch(const std::exception&){/* explicit capability flag reports fallback */}
+        }
+        gpu_readback=bool(readback);
+        auto pool=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(physical,device,readback),slab,budget);
         memory=std::make_unique<fabric>();
         memory->add_device("gpu",std::make_shared<segmented_provider>(pool,slab),budget);
     }
@@ -86,6 +94,9 @@ struct context {
 API const char* rm_error() noexcept {return error_text;}
 API int rm_open(uint32_t index,uint64_t budget,uint64_t slab,context** out) noexcept {
     return guard([&]{*out=nullptr;auto c=std::make_unique<context>();c->open(index,budget,slab);*out=c.release();});
+}
+API int rm_open_v2(uint32_t index,uint64_t budget,uint64_t slab,uint32_t chunk,uint32_t depth,context** out,int* readback) noexcept {
+    return guard([&]{*out=nullptr;*readback=0;auto c=std::make_unique<context>();c->open(index,budget,slab,chunk,depth);*readback=c->gpu_readback?1:0;*out=c.release();});
 }
 API void rm_close(context* c) noexcept {delete c;}
 API int rm_available(context* c,uint64_t* out) noexcept {return guard([&]{*out=c->available();});}

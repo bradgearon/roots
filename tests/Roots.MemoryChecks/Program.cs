@@ -128,6 +128,36 @@ using(var concurrent=new DmaHeap(new HeapOptions{RamBudget=4<<20})){
     var read=new byte[1];a.Read(0,read);Require(read[0]==19,"parallel CPU lease");
     b.Read(0,read);Require(read[0]==23,"independent lease");
 }
+if(args.Contains("--storage")){
+    var directory=Path.Combine(Path.GetTempPath(),"roots-memory-check-"+Guid.NewGuid().ToString("N"));
+    try{
+        using(var tiers=new DmaHeap(new HeapOptions{
+            RamBudget=1<<20,RamSlabBytes=1<<20,StorageBudget=4<<20,StorageDirectory=directory,
+            VramBudget=physical?128L<<20:0,SlabBytes=16<<20,GpuHeadroom=64L<<20,RequireGpu=physical,
+            GpuPressureInterval=TimeSpan.Zero
+        })){
+            var expected=new byte[1<<20];new Random(789).NextBytes(expected);
+            using var cold=tiers.Store(expected,false);
+            if(physical)Require(cold.TryPromote(),"GPU before storage");
+            Require(cold.TrySpillToStorage(),"storage migration");
+            Require(cold.Tier==MemoryTier.Storage&&tiers.GetStats().StorageBytes==expected.Length,"storage accounting");
+            using var hot=tiers.Allocate(expected.Length);
+            Require(!cold.TryDemote(),"no RAM for demotion");
+            var actual=new byte[expected.Length];cold.Read(0,actual);
+            Require(actual.SequenceEqual(expected),"storage preserves bytes");
+            cold.Write(1,new byte[]{42});expected[1]=42;
+            if(physical){Require(cold.TryPromote(),"storage to GPU");Require(tiers.TrimGpuTo(0)==0,"GPU eviction with full RAM");}
+            hot.Dispose();Require(cold.TryDemote(),"storage to RAM");
+            cold.Read(0,actual);Require(actual.SequenceEqual(expected),"storage round trip");
+            if(!physical){
+                using var other=tiers.Allocate(expected.Length);
+                Require(cold.Tier==MemoryTier.Storage,"automatic RAM spill");
+            }
+        }
+        Require(!Directory.EnumerateFiles(directory).Any(),"temporary backing removed");
+    }finally{if(Directory.Exists(directory))Directory.Delete(directory,true);}
+    Console.WriteLine("Storage migration checks passed");
+}
 var sw=Stopwatch.StartNew();
 const int count=100, size=1<<20;
 for(int i=0;i<count;i++){using var b=heap.Allocate(size);b.Write(0,payload.AsSpan(0,size));}
