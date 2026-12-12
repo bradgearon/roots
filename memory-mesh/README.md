@@ -58,3 +58,39 @@ GPU-to-RAM mesh migration is measured separately (includes destination
 allocation and generic fabric staging). No file, NVMe or RAM-only
 benchmark is repeated. No physical peer DMA claim. No GPU copy-engine
 selection guarantee; host copy remains. No hardware results yet.
+
+## Direct destination and Windows RAM pool
+
+RTX 5080 measured 11.278 GB/s bulk readback (16 MiB / four slots),
+but full migration took 107.67 ms at 256 MiB. The generic intermediate
+fabric copy is now bypassed for independent device-memory objects
+copied into an explicitly opted-in, contiguous ordinary RAM destination.
+Provider readback still has one host memcpy from its cached Vulkan
+staging buffers; no host import, physical peer DMA, or zero-copy claim.
+Other routes keep prior behavior. Replication metrics report destination
+allocation, transfer and direct/staged bytes; mesh also times source
+release. Existing calls retain source compatibility.
+
+windows-page-pool.h adds bounded whole-block VirtualAlloc RAM reuse,
+rounded to system page size. Fresh memory is OS demand-zero; reused
+blocks are scrubbed before returning to cache. Cached + live committed
+capacity cannot exceed configured rounded budget; trim releases unused
+blocks. Counts are logical committed capacity, not physical residency.
+This is pageable user-mode RAM, not locked physical pages or a WHP
+mapping lease. The pool is explicit opt-in; no system allocator replaced.
+
+Only run the new regression:
+```powershell
+cmake -S memory-mesh -B build/memory-mesh -DROOTS_MEMORY_MESH_VULKAN=ON
+cmake --build build/memory-mesh --config Release --target roots-memory-destination-bench
+& .\build\memory-mesh\Release\roots-memory-destination-bench.exe 0 256 3
+```
+
+The arguments are Vulkan index, object MiB (1..2048), repeats (1..10).
+Each repeat measures vector_fresh, pool_fresh and pool_reused GPU-to-RAM
+migration only. Reports allocation, transfer, source release, destination
+release (including scrub), pool counters, GPU readback phase totals and
+verification. Fixture upload and byte verification are outside timed
+migration. Fresh VirtualAlloc first-touch faults occur during transfer;
+compare total and release cost, not allocation alone. No old bandwidth
+sweep. Hardware build and qualification pending.

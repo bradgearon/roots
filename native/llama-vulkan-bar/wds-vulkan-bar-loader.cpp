@@ -23,6 +23,7 @@
 #include "wds-vulkan-pool-api.h"
 #include "wds-vulkan-metadata-cache.h"
 #include "wds-overlapped-read.h"
+#include "wds-vulkan-gpu-abi.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
 #include "wds-sector-layout.h"
@@ -107,6 +108,9 @@ size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,han
     return alignment;
 }
 using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
+using gpu_allocate=ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t,size_t);
+using gpu_publish=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *);
+bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");}
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 using pool_status=const char * (*)(ggml_backend_buffer_t,size_t *);
@@ -422,6 +426,8 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
     std::fprintf(stderr,"WDS Vulkan sector plan: tensors=%zu ordinary_only=%zu views=%zu padded=%zu incompatible=%zu group_target=%zu backend_alignment=%zu allocation_bytes=%zu packed_neighbors=%zu packing=%d\n",
         placements.size(),ordinary_only,views.size(),padded_count,incompatible,max_size,backend_align,total,packed_neighbors,int(pack));
     std::fflush(stderr);
+    auto allocate_gpu=gpu_publication_requested()?reinterpret_cast<gpu_allocate>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_allocate_v1")):nullptr;
+    auto allocate_weight=[&](size_t n){return allocate_gpu?allocate_gpu(buft,n):ggml_backend_buft_alloc_buffer(buft,n);};
     const auto alloc_start=std::chrono::steady_clock::now();
     size_t actual_total=0,reused_buffers=0;
     std::vector<ggml_backend_buffer_ptr> buffers;
@@ -434,12 +440,12 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
         auto buf=pool_take(buft,sizes[i],group_align[i]);
         if (buf) ++reused_buffers;
         else {
-            buf.reset(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+            buf.reset(allocate_weight(sizes[i]));
             // An idle reservation must not prevent a new model from
             // allocating. Release unused capacity and retry once.
             if (!buf && active_pool && !active_pool->idle.empty()) {
                 active_pool->trim();
-                buf.reset(ggml_backend_buft_alloc_buffer(buft,sizes[i]));
+                buf.reset(allocate_weight(sizes[i]));
             }
             if (buf && active_pool) active_pool->stats.fresh_bytes+=ggml_backend_buffer_get_size(buf.get());
         }
@@ -495,7 +501,15 @@ struct wds_vulkan_bar_loader::impl {
         wds_nvme::env_uint("WDS_NVME_SECTOR_LAYOUT",1,0,1)==1 &&
         wds_nvme::env_uint("WDS_NVME_PACK_SECTORS",1,0,1)==1 &&
         wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
-    const wds_nvme::settings config=wds_nvme::model_settings(packed_defaults);
+    const wds_nvme::settings config=[](bool packed){
+        auto c=wds_nvme::model_settings(packed);
+        if(gpu_publication_requested()){
+            c.chunk=wds_nvme::env_uint("WDS_NVME_CHUNK_KIB",65536,4,65536)*1024;
+            c.budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,256)*MiB;
+            c.depth=wds_nvme::env_uint("WDS_NVME_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
+        }
+        return c;
+    }(packed_defaults);
     const bool coalesce=wds_nvme::env_uint("WDS_NVME_COALESCE",1,0,1)==1;
     const bool verify=enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");
     uint64_t examined=0, layout_rejected=0, backend_rejected=0, registry_rejected=0,
@@ -512,7 +526,9 @@ struct wds_vulkan_bar_loader::impl {
     const size_t legacy_batch_limit=std::min(batch_limit,wds_nvme::max_ranges);
     const size_t legacy_byte_limit=wds_nvme::env_uint("WDS_NVME_BATCH_MIB",256,1,1024)*MiB;
     size_t transfer_calls=0, peak_submitted_spans=0, effective_depth=0, effective_chunk=0, inflight_limit_bytes=0, peak_pending_bytes=0;
-    uint64_t physical_io_bytes=0,staged_io_bytes=0,streamed_copy_bytes=0;
+    uint64_t physical_io_bytes=0,staged_io_bytes=0,streamed_copy_bytes=0,gpu_publication_bytes=0,gpu_publication_submissions=0;
+    uint64_t gpu_publication_batches=0,gpu_publication_unsupported=0;
+    double gpu_publication_ms=0;
     size_t staging_capacity=0;
     double staging_copy_ms=0;
     std::vector<tensor_read> pending;
@@ -543,6 +559,9 @@ struct wds_vulkan_bar_loader::impl {
             int(stream),batch_limit,batch_byte_limit,transfer_calls,peak_submitted_spans,(unsigned long long)physical_io_bytes);
         std::fprintf(stderr,"WDS Vulkan NVMe staging: enabled=1 staged_io_bytes=%llu capacity_bytes=%zu copy_ms=%.3f direct_gpu_io_bytes=0 streaming_copy=%d streamed_copy_bytes=%llu\n",
             (unsigned long long)staged_io_bytes,staging_capacity,staging_copy_ms,int(config.streaming_copy),(unsigned long long)streamed_copy_bytes);
+        std::fprintf(stderr,"WDS Vulkan NVMe gpu_publication: enabled=%d gpu_publication_bytes=%llu gpu_publication_submissions=%llu gpu_publication_batches=%llu gpu_publication_unsupported=%llu gpu_publication_ms=%.3f\n",
+            int(gpu_publication_requested()),(unsigned long long)gpu_publication_bytes,(unsigned long long)gpu_publication_submissions,
+            (unsigned long long)gpu_publication_batches,(unsigned long long)gpu_publication_unsupported,gpu_publication_ms);
         std::fprintf(stderr,"WDS Vulkan NVMe envelopes: tensors=%llu weight_bytes=%llu io_bytes=%llu eof_short_reads=%llu eof_edge_fallbacks=%llu\n",
             (unsigned long long)envelope_tensors,(unsigned long long)envelope_weight_bytes,(unsigned long long)envelope_io_bytes,
             (unsigned long long)eof_short_reads,(unsigned long long)eof_edge_fallbacks);
@@ -582,12 +601,52 @@ struct wds_vulkan_bar_loader::impl {
         source_failed=!source.valid() && !cached_source.valid();
         return !source_failed;
     }
+    int gpu_transfer(HANDLE file,const std::vector<wds_nvme::range>& ranges,size_t align,wds_nvme::stats& stats){
+        if(!gpu_publication_requested()||!align||config.chunk%65536||config.depth<2||config.depth%2||config.depth>config.budget/config.chunk)return 0;
+        struct mapped_owner{ggml_backend_buffer_t owner;uintptr_t base;size_t length;};
+        std::vector<mapped_owner> owners;std::vector<wds_vk_gpu_range> plan;
+        ggml_backend_reg_t registry=nullptr;
+        for(auto& r:pending){
+            auto owner=r.tensor->buffer;
+            if(std::any_of(owners.begin(),owners.end(),[&](auto& x){return x.owner==owner;}))continue;
+            auto reg=pool_registry(ggml_backend_buffer_get_type(owner));
+            if(!reg||(registry&&registry!=reg))return 0;registry=reg;
+            auto map=reinterpret_cast<buffer_map>(ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_buffer_v4"));
+            void* base=nullptr;size_t n=0;
+            if(!map||!map(owner,&base,&n)||!base)return 0;
+            owners.push_back({owner,reinterpret_cast<uintptr_t>(base),n});
+        }
+        if(!registry)return 0;
+        auto publish=reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(registry,"wds_vk_gpu_publish_v1"));
+        if(!publish)return 0;
+        for(auto& r:ranges){
+            // Short final sectors and non-four-byte edges retain existing CPU route.
+            if(r.valid_bytes||!r.bytes||r.bytes%4||r.offset%align||r.bytes%align)return 0;
+            auto ptr=reinterpret_cast<uintptr_t>(r.destination);
+            auto it=std::find_if(owners.begin(),owners.end(),[&](auto& o){return ptr>=o.base&&ptr-o.base<=o.length&&r.bytes<=o.length-(ptr-o.base);});
+            if(it==owners.end()||(ptr-it->base)%4)return 0;
+            plan.push_back({it->owner,r.offset,ptr-it->base,r.bytes});
+        }
+        wds_vk_gpu_stats got{};
+        int status=publish(file,align,plan.data(),plan.size(),config.chunk,config.depth,config.budget,&got);
+        if(status<0)throw std::runtime_error("Vulkan GPU publication failed; disable WDS_NVME_GPU_PUBLICATION");
+        if(status==1){
+            uint64_t expected=0;for(auto& r:ranges)expected+=r.bytes;
+            if(got.completed!=expected||!got.requests||!got.submissions)throw std::runtime_error("Vulkan GPU publication accounting mismatch");
+            stats.completed=got.completed;stats.requests=got.requests;stats.peak_pending=got.peak_pending;
+            stats.staging_capacity=got.capacity;stats.effective_depth=config.depth;stats.chunk_bytes=config.chunk;
+            gpu_publication_bytes+=got.completed;gpu_publication_submissions+=got.submissions;++gpu_publication_batches;gpu_publication_ms+=got.ingress_ms;
+        }
+        return status;
+    }
     bool transfer(HANDLE file,std::vector<wds_nvme::range> & ranges,size_t align,DWORD & error) {
         if (ranges.empty()) return true;
         // The batch planner already sorts spans by actual source offset.
         wds_nvme::stats stats{};
         const auto start=std::chrono::steady_clock::now();
-        bool ok=queue.run_many(file,ranges.data(),ranges.size(),align,config,stats);
+        const int gpu=gpu_transfer(file,ranges,align,stats);
+        if(!gpu&&gpu_publication_requested())++gpu_publication_unsupported;
+        bool ok=gpu==1||queue.run_many(file,ranges.data(),ranges.size(),align,config,stats);
         const auto duration=std::chrono::steady_clock::now()-start;
         elapsed+=duration;
         if (align==1) buffered_elapsed+=duration; else direct_elapsed+=duration;

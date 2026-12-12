@@ -11,6 +11,20 @@ public:
     address_space space() const noexcept override {return address_space::system_memory;}
     std::unique_ptr<allocation> allocate(bytes) override {return std::make_unique<failing_allocation>();}
 };
+// In-memory test double for the device-memory address domain; no GPU
+// hardware claim. This tests selection of the new direct host route.
+class device_test_allocation final : public allocation {
+    std::vector<unsigned char> data_;
+public:
+    explicit device_test_allocation(bytes n):data_(host_size(n)){}
+    void read(bytes o,void* p,std::size_t n) override {check_range(data_.size(),o,n);std::memcpy(p,data_.data()+host_size(o),n);}
+    void write(bytes o,const void* p,std::size_t n) override {check_range(data_.size(),o,n);std::memcpy(data_.data()+host_size(o),p,n);}
+};
+class direct_test_provider final : public provider {
+public:
+    address_space space() const noexcept override {return address_space::device_memory;}
+    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<device_test_allocation>(n);}
+};
 int main(){
     try {
         mesh m(4096);m.add_device("ram",std::make_shared<ram_provider>(),65536);
@@ -36,6 +50,11 @@ int main(){
         if(!stale)return 7;
         auto imported=m.import([](fabric& f){auto a=f.allocate("ram",4);unsigned x=123;try{f.upload(a,&x,4);}catch(...){f.release(a);throw;}return a;});
         unsigned x=0;m.download(imported,0,&x,4);if(x!=123)return 8;m.release(imported);
-        std::cout<<"mesh migration, rollback, budgets, range checks, stale handles and import passed\n";
+        m.add_device("mock-gpu",std::make_shared<direct_test_provider>(),65536);
+        auto d=m.allocate("mock-gpu",in.size());m.upload(d,0,in.data(),in.size());
+        mesh::migration_metrics metrics{};m.migrate(d,"ram",&metrics);
+        if(metrics.replication.direct_host_bytes!=in.size()||metrics.replication.staged_bytes||metrics.replication.provider_copy)return 10;
+        m.download(d,0,out.data(),out.size());if(out!=in)return 11;m.release(d);
+        std::cout<<"mesh migration, direct host route, rollback, budgets, range checks, stale handles and import passed\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 9;}
 }
