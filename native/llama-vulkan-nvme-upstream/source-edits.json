@@ -1,0 +1,209 @@
+{
+  "base_commit": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "edits": [
+    {
+      "path": "include/llama.h",
+      "before": "        LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available",
+      "after": "        LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available\n        LLAMA_LOAD_MODE_VULKAN_NVME = 5, // experimental mapped Vulkan NVMe weights, mmap fallback"
+    },
+    {
+      "path": "src/llama.cpp",
+      "before": "        case LLAMA_LOAD_MODE_DIRECT_IO:\n            return \"dio\";",
+      "after": "        case LLAMA_LOAD_MODE_DIRECT_IO:\n            return \"dio\";\n        case LLAMA_LOAD_MODE_VULKAN_NVME:\n            return \"vulkan-nvme\";"
+    },
+    {
+      "path": "src/llama.cpp",
+      "before": "    if (std::strcmp(str, \"dio\")        == 0) { return LLAMA_LOAD_MODE_DIRECT_IO;  }",
+      "after": "    if (std::strcmp(str, \"dio\")        == 0) { return LLAMA_LOAD_MODE_DIRECT_IO;  }\n    if (std::strcmp(str, \"vulkan-nvme\") == 0) { return LLAMA_LOAD_MODE_VULKAN_NVME; }"
+    },
+    {
+      "path": "src/llama-model-loader.cpp",
+      "before": "|| load_mode == LLAMA_LOAD_MODE_AUTO;",
+      "after": "|| load_mode == LLAMA_LOAD_MODE_AUTO || load_mode == LLAMA_LOAD_MODE_VULKAN_NVME;"
+    },
+    {
+      "path": "common/arg.cpp",
+      "before": "        \"- dio: use DirectIO if available\\n\"",
+      "after": "        \"- dio: use DirectIO if available\\n\"\n        \"- vulkan-nvme: experimental mapped Vulkan NVMe weights (Windows x64 Vulkan; mmap fallback)\\n\"\n"
+    },
+    {
+      "path": "common/arg.cpp",
+      "before": "            else if (value == \"dio\")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }",
+      "after": "            else if (value == \"dio\")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }\n            else if (value == \"vulkan-nvme\") { params.load_mode = LLAMA_LOAD_MODE_VULKAN_NVME; }"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "<auto|none|mmap|mlock|mmap+mlock|dio>",
+      "after": "<auto|none|mmap|mlock|mmap+mlock|dio|vulkan-nvme>"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "                    } else if (m == \"dio\") {\n                        mode = LLAMA_LOAD_MODE_DIRECT_IO;",
+      "after": "                    } else if (m == \"dio\") {\n                        mode = LLAMA_LOAD_MODE_DIRECT_IO;\n                    } else if (m == \"vulkan-nvme\") {\n                        mode = LLAMA_LOAD_MODE_VULKAN_NVME;"
+    },
+    {
+      "path": "tests/test-arg-parser.cpp",
+      "before": "    argv = {\"binary_name\", \"-lm\", \"dio\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);",
+      "after": "    argv = {\"binary_name\", \"-lm\", \"dio\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);\n\n    argv = {\"binary_name\", \"--load-mode\", \"vulkan-nvme\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_VULKAN_NVME);\n    assert(llama_load_mode_from_str(\"vulkan-nvme\") == LLAMA_LOAD_MODE_VULKAN_NVME);\n    assert(std::string(llama_load_mode_name(LLAMA_LOAD_MODE_VULKAN_NVME)) == \"vulkan-nvme\");\n    argv = {\"binary_name\", \"--load-mode\", \"mmap\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_MMAP);"
+    },
+    {
+      "path": "tests/test-arg-parser.cpp",
+      "before": "    setenv(\"LLAMA_ARG_LOAD_MODE\", \"dio\", true);\n    argv = {\"binary_name\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);",
+      "after": "    setenv(\"LLAMA_ARG_LOAD_MODE\", \"dio\", true);\n    argv = {\"binary_name\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);\n\n    setenv(\"LLAMA_ARG_LOAD_MODE\", \"vulkan-nvme\", true);\n    argv = {\"binary_name\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.load_mode == LLAMA_LOAD_MODE_VULKAN_NVME);"
+    },
+    {
+      "path": "ggml/src/ggml-vulkan/ggml-vulkan-types.h",
+      "before": "struct ggml_backend_vk_buffer_context {",
+      "after": "struct ggml_backend_vk_buffer_context {\n    bool nvme_owned_allocation = false;"
+    },
+    {
+      "path": "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+      "before": "    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);",
+      "after": "    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);\n    bufctx->nvme_owned_allocation = true;"
+    },
+    {
+      "path": "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+      "before": "static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {",
+      "after": "#include \"ggml-vulkan-nvme.inc\"\n\nstatic const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {"
+    },
+    {
+      "path": "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+      "before": "    /* .get_proc_address = */ NULL,",
+      "after": "#ifdef _WIN32\n    /* .get_proc_address = */ ggml_vk_nvme_get_proc,\n#else\n    /* .get_proc_address = */ NULL,\n#endif"
+    },
+    {
+      "path": "src/llama-model-loader.cpp",
+      "before": "#include \"llama-model-loader.h\"",
+      "after": "#include \"llama-model-loader.h\"\n#ifdef LLAMA_VULKAN_NVME\n#include \"llama-vulkan-nvme-loader.h\"\n#endif"
+    },
+    {
+      "path": "src/llama-model.cpp",
+      "before": "#include \"llama-model-loader.h\"",
+      "after": "#include \"llama-model-loader.h\"\n#ifdef LLAMA_VULKAN_NVME\n#include \"llama-vulkan-nvme-loader.h\"\n#endif"
+    },
+    {
+      "path": "src/llama.cpp",
+      "before": "#include \"llama-model-loader.h\"",
+      "after": "#include \"llama-model-loader.h\"\n#ifdef LLAMA_VULKAN_NVME\n#include \"llama-vulkan-nvme-loader.h\"\n#endif"
+    },
+    {
+      "path": "src/llama-model-loader.cpp",
+      "before": "    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n    llama_vulkan_nvme_loader nvme;\n    nvme.context(use_mmap,lmlocks!=nullptr,check_tensors);\n#endif\n    std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;"
+    },
+    {
+      "path": "src/llama-model-loader.cpp",
+      "before": "        if (from_mapping) {",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n        if (from_mapping && !lmlocks && !check_tensors && !lazy.has(cur) && weight->tensor &&\n                ggml_nbytes(weight->tensor) == n_size && weight->tensor->type == cur->type &&\n                cur->buffer && cur->data && !ggml_backend_buffer_is_host(cur->buffer)) {\n            const void * reference = static_cast<const uint8_t *>(mappings.at(weight->idx)->addr()) + weight->offs;\n            if (nvme.enqueue(*files.at(weight->idx),weight->offs,cur,n_size,reference,size_done)) {\n                continue;\n            }\n        }\n        nvme.rejected_by_hook();\n        size_done += nvme.flush();\n#endif\n        if (from_mapping) {"
+    },
+    {
+      "path": "src/llama-model-loader.cpp",
+      "before": "    // free temporary resources used for async uploads",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n    size_done += nvme.flush();\n#endif\n    // free temporary resources used for async uploads"
+    },
+    {
+      "path": "src/llama-model.cpp",
+      "before": "    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n    ml.init_mappings(!llama_vulkan_nvme_enabled() || use_mlock, use_mlock ? &pimpl->mlock_mmaps : nullptr);\n#else\n    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);\n#endif"
+    },
+    {
+      "path": "src/llama-model.cpp",
+      "before": "        } else {\n            ggml_backend_buffer_t buf;\n            if (ml.no_alloc) {",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n        } else if (!ctx_key.lazy && !use_mlock && llama_vulkan_nvme_allocate(ml,ctx,buft,bufs)) {\n            // Allocated and bound using file-sector-compatible weight slots.\n#endif\n        } else {\n            ggml_backend_buffer_t buf;\n            if (ml.no_alloc) {"
+    },
+    {
+      "path": "src/llama-model.cpp",
+      "before": "bool llama_model_base::load_tensors(llama_model_loader & ml) {",
+      "after": "bool llama_model_base::load_tensors(llama_model_loader & ml) {\n#ifdef LLAMA_VULKAN_NVME\n    llama_nvme_sector_scope storage_scope;\n#endif"
+    },
+    {
+      "path": "src/llama.cpp",
+      "before": "        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,",
+      "after": "#ifdef LLAMA_VULKAN_NVME\n        llama_vulkan_nvme_load_scope storage_mode(params.load_mode);\n#else\n        if (params.load_mode == LLAMA_LOAD_MODE_VULKAN_NVME && !params.no_alloc) {\n            LLAMA_LOG_WARN(\"%s: Vulkan NVMe loader not built; using mmap fallback\\n\", __func__);\n        }\n#endif\n        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,"
+    },
+    {
+      "path": "include/llama.h",
+      "before": "    LLAMA_API enum llama_load_mode llama_load_mode_from_str(const char * str);",
+      "after": "    LLAMA_API enum llama_load_mode llama_load_mode_from_str(const char * str);\n\n    // Zero selects the native default for numeric fields; verify=-1\n    // keeps the default diagnostic policy (normally off), 0=off, 1=on.\n    struct llama_nvme_load_params {\n        int32_t chunk_kib;\n        int32_t queue_depth;\n        int32_t inflight_mib;\n        int32_t verify;\n    };\n    LLAMA_API bool llama_nvme_load_params_valid(struct llama_nvme_load_params options);"
+    },
+    {
+      "path": "include/llama.h",
+      "before": "    LLAMA_API struct llama_model * llama_model_load_from_file(\n                             const char * path_model,\n              struct llama_model_params   params);",
+      "after": "    LLAMA_API struct llama_model * llama_model_load_from_file(\n                             const char * path_model,\n              struct llama_model_params   params);\n\n    // Per-call NVMe options; other modes keep their ordinary loader.\n    LLAMA_API struct llama_model * llama_model_load_from_file_with_nvme(\n                             const char * path_model,\n              struct llama_model_params   params,\n          struct llama_nvme_load_params   options);"
+    },
+    {
+      "path": "src/llama.cpp",
+      "before": "struct llama_model * llama_model_load_from_splits(",
+      "after": "bool llama_nvme_load_params_valid(struct llama_nvme_load_params o) {\n    if ((o.chunk_kib != 0 && (o.chunk_kib < 4 || o.chunk_kib > 65536)) ||\n        o.queue_depth < 0 || o.queue_depth > 32 ||\n        (o.inflight_mib != 0 && (o.inflight_mib < 64 || o.inflight_mib > 256)) ||\n        o.verify < -1 || o.verify > 1) return false;\n    const int64_t chunk = o.chunk_kib ? o.chunk_kib : 16384;\n    const int64_t budget = int64_t(o.inflight_mib ? o.inflight_mib : 256)*1024;\n    return !o.queue_depth || chunk*o.queue_depth <= budget;\n}\n\nstruct llama_model * llama_model_load_from_file_with_nvme(\n        const char * path_model, struct llama_model_params params,\n        struct llama_nvme_load_params options) {\n    if (!llama_nvme_load_params_valid(options)) {\n        LLAMA_LOG_ERROR(\"%s: invalid NVMe chunk size, queue depth, in-flight budget or verify option\\n\", __func__);\n        return nullptr;\n    }\n#ifdef LLAMA_VULKAN_NVME\n    // Lifetime covers the complete synchronous call, including errors.\n    vulkan_nvme_options_scope scope(options);\n#endif\n    return llama_model_load_from_file(path_model,params);\n}\n\nstruct llama_model * llama_model_load_from_splits("
+    },
+    {
+      "path": "common/common.h",
+      "before": "    enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model",
+      "after": "    enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model\n    llama_nvme_load_params nvme = {0,0,0,-1};"
+    },
+    {
+      "path": "common/common.cpp",
+      "before": "    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);",
+      "after": "    llama_model * model = llama_model_load_from_file_with_nvme(params.model.path.c_str(), mparams, params.nvme);"
+    },
+    {
+      "path": "common/arg.cpp",
+      "before": "    ).set_env(\"LLAMA_ARG_LOAD_MODE\"));",
+      "after": "    ).set_env(\"LLAMA_ARG_LOAD_MODE\"));\n    add_opt(common_arg(\n        {\"--nvme-chunk-kib\"}, \"N\",\n        \"NVMe request size in KiB (4..65536; native default 16384)\",\n        [](common_params & params, int value) {\n            if (value < 4 || value > 65536) throw std::invalid_argument(\"NVMe chunk must be 4..65536 KiB\");\n            params.nvme.chunk_kib = value;\n        }\n    ).set_env(\"LLAMA_ARG_NVME_CHUNK_KIB\"));\n    add_opt(common_arg(\n        {\"--nvme-queue-depth\"}, \"N\",\n        \"NVMe outstanding request count (1..32; native default derived from budget/chunk, normally 16)\",\n        [](common_params & params, int value) {\n            if (value < 1 || value > 32) throw std::invalid_argument(\"NVMe queue depth must be 1..32\");\n            params.nvme.queue_depth = value;\n        }\n    ).set_env(\"LLAMA_ARG_NVME_QUEUE_DEPTH\"));\n    add_opt(common_arg(\n        {\"--nvme-inflight-mib\"}, \"N\",\n        \"NVMe in-flight byte budget in MiB (64..256; native default 256)\",\n        [](common_params & params, int value) {\n            if (value < 64 || value > 256) throw std::invalid_argument(\"NVMe budget must be 64..256 MiB\");\n            params.nvme.inflight_mib = value;\n        }\n    ).set_env(\"LLAMA_ARG_NVME_INFLIGHT_MIB\"));\n    add_opt(common_arg(\n        {\"--nvme-verify\"}, \"0|1\",\n        \"NVMe diagnostic GPU byte readback (default off; 0=off, 1=on)\",\n        [](common_params & params, int value) {\n            if (value < 0 || value > 1) throw std::invalid_argument(\"NVMe verify must be 0 or 1\");\n            params.nvme.verify = value;\n        }\n    ).set_env(\"LLAMA_ARG_NVME_VERIFY\"));"
+    },
+    {
+      "path": "common/arg.cpp",
+      "before": "        if (ctx_arg.params.usage) {",
+      "after": "        if (!llama_nvme_load_params_valid(ctx_arg.params.nvme)) {\n            throw std::invalid_argument(\"NVMe request configuration exceeds the in-flight budget or is invalid\");\n        }\n        if (ctx_arg.params.usage) {"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "    output_formats                   output_format_stderr;",
+      "after": "    output_formats                   output_format_stderr;\n    llama_nvme_load_params            nvme = {0,0,0,-1};"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "    printf(\"  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\\n\", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), \",\").c_str());",
+      "after": "    printf(\"  --nvme-chunk-kib <4..65536>                       (native default: 16384)\\n\");\n    printf(\"  --nvme-queue-depth <1..32>                        (native default: derived, normally 16)\\n\");\n    printf(\"  --nvme-inflight-mib <64..256>                     (native default: 256)\\n\");\n    printf(\"  --nvme-verify <0|1>                              (default: 0)\\n\");\n    printf(\"  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\\n\", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), \",\").c_str());"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "            } else if (arg == \"-lzm\" || arg == \"--lazy-mode\") {",
+      "after": "            } else if (arg == \"--nvme-chunk-kib\" || arg == \"--nvme-queue-depth\" ||\n                       arg == \"--nvme-inflight-mib\" || arg == \"--nvme-verify\") {\n                if (++i >= argc) {\n                    invalid_param = true;\n                    break;\n                }\n                size_t end=0;\n                const std::string value=argv[i];\n                const int n=std::stoi(value,&end);\n                if (end!=value.size()) { invalid_param=true; break; }\n                if (arg==\"--nvme-chunk-kib\" && n>=4 && n<=65536) params.nvme.chunk_kib=n;\n                else if (arg==\"--nvme-queue-depth\" && n>=1 && n<=32) params.nvme.queue_depth=n;\n                else if (arg==\"--nvme-inflight-mib\" && n>=64 && n<=256) params.nvme.inflight_mib=n;\n                else if (arg==\"--nvme-verify\" && n>=0 && n<=1) params.nvme.verify=n;\n                else { invalid_param=true; break; }\n            } else if (arg == \"-lzm\" || arg == \"--lazy-mode\") {"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "    if (invalid_param) {\n        fprintf(stderr, \"error: invalid parameter for argument: %s\\n\", arg.c_str());",
+      "after": "    if (!llama_nvme_load_params_valid(params.nvme)) {\n        fprintf(stderr, \"error: NVMe request configuration exceeds the in-flight budget or is invalid\\n\");\n        exit(1);\n    }\n    if (invalid_param) {\n        fprintf(stderr, \"error: invalid parameter for argument: %s\\n\", arg.c_str());"
+    },
+    {
+      "path": "tools/llama-bench/llama-bench.cpp",
+      "before": "            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);",
+      "after": "            lmodel = llama_model_load_from_file_with_nvme(inst.model.c_str(), mparams, params.nvme);"
+    },
+    {
+      "path": "tests/test-arg-parser.cpp",
+      "before": "    // multi-value args (CSV)",
+      "after": "    argv = {\"binary_name\", \"--load-mode\", \"vulkan-nvme\", \"--nvme-chunk-kib\", \"16384\",\n            \"--nvme-queue-depth\", \"16\", \"--nvme-inflight-mib\", \"256\", \"--nvme-verify\", \"1\"};\n    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n    assert(params.nvme.chunk_kib == 16384 && params.nvme.queue_depth == 16 &&\n           params.nvme.inflight_mib == 256 && params.nvme.verify == 1);\n    assert(llama_nvme_load_params_valid({32768,8,256,0}));\n    assert(llama_nvme_load_params_valid({65536,4,256,0}));\n    assert(!llama_nvme_load_params_valid({65536,8,256,0}));\n    assert(!llama_nvme_load_params_valid({65537,1,256,0}));\n    assert(!llama_nvme_load_params_valid({65536,8,0,0}));\n    assert(!llama_nvme_load_params_valid({0,16,128,0}));\n    assert(llama_nvme_load_params_valid({65536,0,128,0}));\n    argv = {\"binary_name\", \"--nvme-chunk-kib\", \"65536\", \"--nvme-queue-depth\", \"8\", \"--nvme-inflight-mib\", \"256\"};\n    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));\n\n    // multi-value args (CSV)"
+    }
+  ],
+  "append": [
+    {
+      "path": "src/CMakeLists.txt",
+      "text": "\nif (WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)\n    target_sources(llama PRIVATE llama-vulkan-nvme-loader.cpp)\n    set_source_files_properties(llama-vulkan-nvme-loader.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n    target_compile_definitions(llama PRIVATE LLAMA_VULKAN_NVME=1)\nendif()\n"
+    },
+    {
+      "path": "tests/CMakeLists.txt",
+      "text": "\nif (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)\n    add_executable(test-nvme-overlapped-read test-nvme-overlapped-read.cpp)\n    target_compile_features(test-nvme-overlapped-read PRIVATE cxx_std_17)\n    target_compile_definitions(test-nvme-overlapped-read PRIVATE _WIN32_WINNT=0x0A00)\n    target_include_directories(test-nvme-overlapped-read PRIVATE ../src)\n    add_test(NAME test-nvme-overlapped-read COMMAND test-nvme-overlapped-read)\nendif()\nadd_executable(test-nvme-sector-layout test-nvme-sector-layout.cpp)\ntarget_compile_features(test-nvme-sector-layout PRIVATE cxx_std_17)\ntarget_include_directories(test-nvme-sector-layout PRIVATE ../src)\nadd_test(NAME test-nvme-sector-layout COMMAND test-nvme-sector-layout)\n"
+    }
+  ],
+  "files": {
+    "llama-vulkan-nvme-loader.cpp": "src/llama-vulkan-nvme-loader.cpp",
+    "llama-vulkan-nvme-loader.h": "src/llama-vulkan-nvme-loader.h",
+    "llama-nvme-overlapped-read.h": "src/llama-nvme-overlapped-read.h",
+    "llama-nvme-sector-layout.h": "src/llama-nvme-sector-layout.h",
+    "ggml-vulkan-nvme.inc": "ggml/src/ggml-vulkan/ggml-vulkan-nvme.inc",
+    "test-nvme-overlapped-read.cpp": "tests/test-nvme-overlapped-read.cpp",
+    "test-nvme-sector-layout.cpp": "tests/test-nvme-sector-layout.cpp"
+  }
+}

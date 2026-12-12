@@ -1,0 +1,85 @@
+name: Standalone Vulkan NVMe contribution
+
+on:
+  pull_request:
+    paths:
+      - 'native/llama-vulkan-nvme-upstream/**'
+      - '.github/workflows/vulkan-nvme-upstream.yml'
+  push:
+    branches:
+      - 'feature/llama-vulkan-nvme-load-mode'
+    paths:
+      - 'native/llama-vulkan-nvme-upstream/**'
+      - '.github/workflows/vulkan-nvme-upstream.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-vulkan:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      VULKAN_VERSION: '1.4.357.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate standalone upstream patch
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git upstream
+          if ($LASTEXITCODE -ne 0) { throw "Upstream clone failed" }
+          python native/llama-vulkan-nvme-upstream/apply.py upstream --check
+          if ($LASTEXITCODE -ne 0) { throw "Standalone anchor check failed" }
+          python native/llama-vulkan-nvme-upstream/apply.py upstream --patch vulkan-nvme.patch
+          if ($LASTEXITCODE -ne 0) { throw "Patch generation failed" }
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer=Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          curl.exe --fail --location --output $installer "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK download failed" }
+          $install=Start-Process -FilePath $installer -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Vulkan SDK installation failed: $($install.ExitCode)" }
+          $sdk="C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (!(Test-Path "$sdk\Bin\glslc.exe")) { throw "Vulkan SDK missing glslc" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+      - name: Build standalone engine and tests
+        shell: pwsh
+        run: |
+          cmake -S upstream -B build -A x64 -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Configure failed" }
+          cmake --build build --config Release --target llama-server llama-bench test-arg-parser test-nvme-overlapped-read test-nvme-sector-layout --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          ctest --test-dir build -C Release -R '^(test-arg-parser|test-nvme-overlapped-read|test-nvme-sector-layout)$' --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+          $help=(& ./build/bin/Release/llama-server.exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or !$help.Contains('--nvme-chunk-kib') -or !$help.Contains('vulkan-nvme')) { throw "Native option help missing" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-vulkan-nvme-b11960
+          path: |
+            vulkan-nvme.patch
+            build/bin/Release/llama-server.exe
+            build/bin/Release/llama-bench.exe
+            build/bin/Release/*.dll
+          if-no-files-found: error
+          retention-days: 7
+  linux-cpu-fallback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate and apply clean patch
+        run: |
+          git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git upstream
+          python3 native/llama-vulkan-nvme-upstream/apply.py upstream --patch vulkan-nvme.patch
+          git -C upstream diff --check
+          git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp.git verify
+          git -C verify apply --check ../vulkan-nvme.patch
+      - name: Build without Vulkan and exercise parser and sector layout
+        run: |
+          cmake -S upstream -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=OFF -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --target test-arg-parser test-nvme-sector-layout --parallel 2
+          ctest --test-dir build -R '^(test-arg-parser|test-nvme-sector-layout)$' --output-on-failure --no-tests=error

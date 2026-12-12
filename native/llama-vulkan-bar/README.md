@@ -1,5 +1,9 @@
 # Portable Vulkan engine and experimental local NVMe weight reads
 
+For the independent upstream-ready source extraction and clean build, see
+[Standalone Vulkan NVMe contribution](../llama-vulkan-nvme-upstream/README.md).
+The product engine retains its existing compatibility layer and optional lifecycle features.
+
 The default new build is Vulkan on this branch. Explicitly select CUDA
 for existing CUDA-specific kernels or Cpu for a CPU-only engine.
 
