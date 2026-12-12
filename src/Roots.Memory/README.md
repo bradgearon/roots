@@ -62,7 +62,8 @@ initialization failure into an exception.
   padding, shared slabs and driver usage differ from logical byte counts.
 - One global heap lock and synchronous native calls; this is a correctness
   baseline. CPU callbacks hold the lock. RAM uses reusable bounded slabs; RamReservedBytes includes padding and cached slabs. TrimRam releases only empty slabs.
-- HTTP/TLS uses one reusable host staging buffer, then writes directly into
+- HTTP/TLS uses two reusable host staging buffers by default (one read ahead,
+  one being copied); set pipeline:false for single-buffer ingress. It writes into
   mapped VRAM when admitted, or falls back to heap RAM. No intermediate heap
   RAM copy on the GPU path. Limits apply to actual streamed bytes even without
   Content-Length. No NIC registration, TLS offload, or direct GPU receive.

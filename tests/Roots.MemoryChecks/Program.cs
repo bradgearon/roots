@@ -60,6 +60,24 @@ using(var stream=new MemoryStream(payload)){
     catch(IOException){}
 }
 Require(heap.GetStats().Objects==0,"rollback");
+using(var stream=new MemoryStream(payload))
+using(var received=await ingress.ReceiveAsync(stream,payload.Length,false,65536,pipeline:false)){
+    Require(received.Length==payload.Length,"single-buffer ingress");
+    int offset=0;
+    foreach(var b in received.Segments){
+        var data=new byte[b.Length];b.Read(0,data);
+        Require(data.AsSpan().SequenceEqual(payload.AsSpan(offset,data.Length)),"single-buffer data");
+        offset+=data.Length;
+    }
+}
+using(var bounded=new DmaHeap(new HeapOptions{RamBudget=1024,RamSlabBytes=1024})){
+    var reader=new DmaHttpClient(http,bounded);
+    using var stream=new MemoryStream(payload);
+    try{using var fail=await reader.ReceiveAsync(stream,payload.Length,false,1024);throw new Exception("budget not enforced");}
+    catch(OutOfMemoryException){}
+    Require(bounded.GetStats().Objects==0,"pipeline rollback on heap failure");
+}
+
 using(var cts=new CancellationTokenSource()){
     cts.Cancel();using var stream=new MemoryStream(payload);
     try{using var ignored=await ingress.ReceiveAsync(stream,payload.Length,false,cancellationToken:cts.Token);throw new Exception("cancellation not enforced");}
