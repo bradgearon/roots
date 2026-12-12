@@ -52,6 +52,12 @@ public:
     vulkan_allocation& operator=(const vulkan_allocation&)=delete;
     ~vulkan_allocation() override {cleanup();}
     VkBuffer buffer() const noexcept {return buffer_;}
+    void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return static_cast<unsigned char*>(mapping_)+host_size(o);}
+    void finish_mapped_write() noexcept override {
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_sfence();
+#endif
+    }
     void read(bytes o,void* p,std::size_t n) override {
         check_range(size_,o,n);if(n)std::memcpy(p,static_cast<const unsigned char*>(mapping_)+host_size(o),n);
     }

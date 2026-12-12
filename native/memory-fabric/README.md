@@ -81,3 +81,63 @@ not GPU-side execution or independent GPU readback. Skips if no suitable
 device. Next: integrate the qualified Windows reader as an efficient
 file ingress provider, add device-native copies and GPU compute tests,
 then add bounded async leases and authorized Axon ingress.
+
+## Arenas, asynchronous ingress and binary RPC (v2)
+
+Include arena-provider.h to wrap any registered provider in reusable
+slabs (default 4096-byte object alignment). Logical object bounds remain
+independent; release recycles the interval and trim releases empty slabs.
+Use backing_allocation in trusted native callbacks and add its returned
+offset to the descriptor range. Choose alignment satisfying your GPU's
+storage-buffer alignment. A native handle cannot escape a callback.
+Padded live/reserved payload bytes are reported separately from fabric
+logical bytes; driver allocation overhead is additional. No implicit
+migration or eviction of live objects.
+
+async-fabric.h provides one owning FIFO worker, bounded pending job count
+(default 32, plus one executing), futures, prefetch, upload, download,
+transfer, release, publish and resolve. Futures propagate failure. The
+executor drains on destruction. Jobs own captures; no reentrant submission
+or waiting on the same executor. Job count is bounded, not total bytes
+of caller-provided payloads. No speculative predictor or cancellation yet.
+
+windows-ingress.h reuses the proven Windows overlapped queue with the
+64 MiB/QD4/256 MiB profile, staged RAM-to-mapped destination copies,
+validated alignment and exact buffered tails. If an unbuffered request
+fails, the complete object is overwritten by queued buffered reads.
+Only a trusted local regular-file path is accepted, not an RPC path.
+Unbuffered means file I/O, not proof of NVMe media or direct GPU DMA.
+The adapter needs a CPU-writable mapping; other providers use ordinary
+load_file. prefetch_windows submits this operation to async_fabric.
+
+memory-rpc.h implements a bounded, read-only binary service/client.
+Owner grants a peer-specific, expiring range lease to an initialized
+immutable object. The source must keep it live and unchanged until lease
+close; release invalidates its logical address. RPC does not freeze source
+writes or provide a snapshot. A lease ID is not authentication. Bind the
+peer argument to the existing pinned-TLS Axon identity; never trust a
+peer name supplied by the payload. The owner must revoke on disconnect or
+policy change. A grant authorizes repeated reads of its range until expiry;
+max 128 live leases by default. RPC pull rolls back partial allocations.
+No remote allocation/write/execute, raw addresses or arbitrary paths.
+
+Wire (little endian): request exactly 32 bytes: 'RM', version 1, opcode
+(1 describe, 2 read, 3 close), four zero reserved bytes, u64 lease,
+u64 offset, u64 count. Response 16-byte header: same magic/version,
+status (0 OK, 1 malformed, 2 denied, 3 unavailable), four zero reserved,
+u64 value (object size for describe, byte count for read, zero for close),
+followed by read payload only. Cap payload at 1 MiB; enforce frame size
+before allocation, deadlines and authenticated peer identity in exchange.
+A response is correlated by one outstanding request per exchange. TLS
+provides transport integrity; no object content hash or resume yet.
+
+Axon integration plan: a dedicated memory capability on private bound
+peers, owner-approved grants in control plane, and binary frames on the
+existing authenticated DesktopRepChannel or equivalent session. Native
+service/client are transport-independent: the exchange callback can be
+backed by a native adapter or a narrow C ABI bridge to the C# host. This
+commit does not register a live DesktopMeshService route, change the wire
+protocol of existing Axons, or expose a listener. Physical peer DMA is
+still gated by peer-dma/transfer-address.h and must have real driver
+registration, topology and transfer qualification before a provider can
+claim it. No unqualified direct DMA is enabled.

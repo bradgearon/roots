@@ -33,6 +33,9 @@ public:
     // false means unsupported AND no destination modification. true means
     // completed and visible; providers must implement overlap correctly.
     virtual bool copy_from(allocation&, bytes, bytes, bytes) { return false; }
+    // Trusted synchronous ingress only. Never pass a GPU mapping directly to ReadFile.
+    virtual void* mapped_write(bytes,bytes) { return nullptr; }
+    virtual void finish_mapped_write() noexcept {}
 };
 class provider {
 public:
@@ -44,6 +47,7 @@ class ram_allocation final : public allocation {
     std::vector<unsigned char> data_;
 public:
     explicit ram_allocation(bytes n) : data_(host_size(n)) {}
+    void* mapped_write(bytes o,bytes n) override {check_range(data_.size(),o,n);return data_.data()+host_size(o);}
     void read(bytes o, void* p, std::size_t n) override {
         check_range(data_.size(),o,n); if(n) std::memcpy(p,data_.data()+host_size(o),n);
     }
@@ -125,6 +129,7 @@ public:
         if(hw.empty() || !p || !budget || !devices_.emplace(std::move(hw),device{std::move(p),budget}).second)
             throw std::invalid_argument("invalid or duplicate device");
     }
+    bytes remaining(const address& a) {std::lock_guard<std::mutex> l(mutex_);return find(a,1,false).bounds.length-a.offset;}
     address allocate(const std::string& hw,bytes n) { std::lock_guard<std::mutex> l(mutex_);return allocate_locked(hw,n); }
     void release(const address& a) { std::lock_guard<std::mutex> l(mutex_);release_locked(a); }
     usage stats(const std::string& hw) const { std::lock_guard<std::mutex> l(mutex_);const auto& d=devices_.at(hw);return {d.budget,d.used}; }
