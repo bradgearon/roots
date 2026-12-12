@@ -56,11 +56,15 @@ public:
     // Whole-object migration. Destination must fit while source stays live.
     // replicate rolls back on transfer failure; source and logical handle
     // remain valid. Caller must initialize all bytes before migrating.
-    void migrate(handle h,const std::string& destination) {
+    struct migration_metrics {replication_metrics replication;double source_release_ms=0;};
+    void migrate(handle h,const std::string& destination,migration_metrics* metrics=nullptr) {
         std::lock_guard l(lock_);auto& e=get(h);
+        if(metrics)*metrics={};
         if(e.backing.hardware_id==destination)return;
-        auto target=fabric_.replicate(e.backing,destination,e.length);
+        auto target=fabric_.replicate(e.backing,destination,e.length,metrics?&metrics->replication:nullptr);
+        auto start=std::chrono::steady_clock::now();
         fabric_.release(e.backing);
+        if(metrics)metrics->source_release_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         e.backing=std::move(target);
         stats_.moved+=e.length;++stats_.migrations;
     }
