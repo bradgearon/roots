@@ -17,7 +17,7 @@ struct ctx_deleter { void operator()(llama_context * ctx) const { if(ctx){llama_
 using ctx_ptr=std::unique_ptr<llama_context,ctx_deleter>;
 using sampler_ptr=std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)>;
 struct backend_scope { ~backend_scope(){llama_backend_free();} };
-struct pool_scope { ~pool_scope(){llama_wds_vulkan_pool_end();} };
+struct pool_scope { ~pool_scope(){llama_vulkan_pool_end();} };
 static double ms(std::chrono::steady_clock::time_point from) {
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-from).count();
 }
@@ -58,7 +58,7 @@ int main(int argc,char ** argv) {
             throw std::runtime_error("Missing Vulkan pool v7 backend callback; rebuild matching ggml-vulkan.dll and llama.dll");
         ggml_backend_dev_t devices[]={dev,nullptr};
         pool_scope pool;
-        if(mib && !llama_wds_vulkan_pool_begin_for_mode(mib*1024ull*1024,LLAMA_LOAD_MODE_VULKAN_NVME))
+        if(mib && !llama_vulkan_pool_begin(mib*1024ull*1024,LLAMA_LOAD_MODE_VULKAN_NVME))
             throw std::runtime_error("pool session failed");
         // The final A -> A forces an exact allocation-size reuse opportunity
         // even when B's layout differs. Report actual hits; never assume.
@@ -112,8 +112,8 @@ int main(int argc,char ** argv) {
             std::fprintf(stderr,"WDS pool phase: pass=%zu verify=%d context_ms=%.3f inference_ms=%.3f release_ms=%.3f\n",
                 i+1,int(verify),context_ready_ms-load_ms,decode_ready_ms-context_ready_ms,ms(release_start));
             std::fflush(stderr);
-            llama_wds_vulkan_pool_stats s{};
-            if(mib && !llama_wds_vulkan_pool_get_stats(&s)) throw std::runtime_error("pool stats missing");
+            llama_vulkan_pool_stats s{};
+            if(mib && !llama_vulkan_pool_get_stats(&s)) throw std::runtime_error("pool stats missing");
             std::printf("WDS pool check: pass=%zu model=%s load_ms=%.3f decoded_ms=%.3f hits=%llu misses=%llu reused_bytes=%llu fresh_bytes=%llu retained_bytes=%llu evicted_bytes=%llu returned_buffers=%llu tokens=",
                 i+1,sequence[i].c_str(),load_ms,decode_ready_ms,(unsigned long long)s.hits,(unsigned long long)s.misses,
                 (unsigned long long)s.reused_bytes,(unsigned long long)s.fresh_bytes,(unsigned long long)s.retained_bytes,
@@ -124,11 +124,11 @@ int main(int argc,char ** argv) {
             if(mib && i==0 && !s.returned_buffers)
                 throw std::runtime_error("No buffers returned on first release; see WDS Vulkan pool release/event records");
         }
-        llama_wds_vulkan_pool_stats s{};
-        if(mib && (!llama_wds_vulkan_pool_get_stats(&s) || !s.hits))
+        llama_vulkan_pool_stats s{};
+        if(mib && (!llama_vulkan_pool_get_stats(&s) || !s.hits))
             throw std::runtime_error("No actual pool hit; check capacity and backend eligibility");
-        llama_wds_vulkan_pool_trim();
-        if(mib && (!llama_wds_vulkan_pool_get_stats(&s) || s.retained_bytes))
+        llama_vulkan_pool_trim();
+        if(mib && (!llama_vulkan_pool_get_stats(&s) || s.retained_bytes))
             throw std::runtime_error("pool trim failed");
         std::puts("WDS pool check: repeat token parity passed; pool trimmed.");
         return 0;

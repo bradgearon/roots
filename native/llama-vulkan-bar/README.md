@@ -48,8 +48,40 @@ flags. Normal explicit mode has no verification readback by default;
 WDS_LLAMA_VULKAN_BAR_VERIFY=1 enables the existing diagnostic.
 The existing explicit server pool budget/idle settings work with the
 new mode, without requiring the legacy activation flag.
-Queue sizes and fallback behavior are unchanged. Vulkan execution is
+Fallback behavior is unchanged. Vulkan execution is
 portable; the accelerated storage adapter is still Windows x64 only.
+
+### Optimized transfer defaults and public options
+
+The explicit native mode now selects the qualified RTX 5080 / NVMe
+profile by default: 16 MiB reads, queue depth 16, 256 MiB outstanding.
+The historical 1 MiB private-sector/probe and 8 MiB packed mmap opt-in
+defaults are unchanged. This is a hardware-tested profile, not a
+guarantee of the same throughput on every storage stack.
+
+```powershell
+& "<Vulkan llama-server.exe>" -m "<GGUF>" --device Vulkan0 -ngl all --load-mode vulkan-nvme --nvme-chunk-kib 16384 --nvme-queue-depth 16 --nvme-inflight-mib 256 --nvme-verify 0
+```
+
+| Native flag (server, CLI and bench) | Values | Default for native mode |
+|---|---|---|
+| --nvme-chunk-kib | 4..65536 KiB | 16384 |
+| --nvme-queue-depth | 1..32 | min(32, budget / chunk), normally 16 |
+| --nvme-inflight-mib | 64..256 MiB | 256 |
+| --nvme-verify | 0 or 1 | 0 (diagnostic readback optional) |
+
+For common CLI/server, matching LLAMA_ARG_NVME_CHUNK_KIB,
+LLAMA_ARG_NVME_QUEUE_DEPTH, LLAMA_ARG_NVME_INFLIGHT_MIB and
+LLAMA_ARG_NVME_VERIFY environment options are available; the native
+API accepts llama_nvme_load_params via llama_model_load_from_file_with_nvme.
+Explicit options override old WDS environment tuning values. An
+explicit incompatible depth/budget is rejected, and the physical
+reader still caps effective depth by eligible requests and actual
+sector alignment. Compare 32 MiB/QD8 and 64 MiB/QD4 at the same
+256 MiB budget; those sizes require independent hardware qualification.
+Old WDS activation, telemetry and API names remain compatibility
+hooks only. Public new configuration does not require WDS names.
+The server pool uses the unbranded llama_vulkan_pool_* entry points.
 
 Build and test the native API/CLI and benchmark:
 

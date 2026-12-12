@@ -94,7 +94,7 @@ def main():
                 "WDS_NVME_COALESCE":"1","WDS_NVME_METADATA_CACHE":"1","WDS_NVME_TRACE":"0",
                 "WDS_NVME_SERVER_POOL_MIB":str(opt.pool_mib),"WDS_NVME_SERVER_WARM_SECONDS":str(opt.warm_seconds)})
     args=[str(exe),"-m",str(model),"--host","127.0.0.1","--port",str(opt.port),
-          "--api-key",secret,"--load-mode","vulkan-nvme","-ngl","all","--device",opt.device,
+          "--api-key",secret,"--load-mode","vulkan-nvme","--nvme-verify","0" if opt.fast else "1","-ngl","all","--device",opt.device,
           "--split-mode","none","--main-gpu","0","--fit","off","--no-warmup",
           "--ctx-size","2048","--parallel","1","--cache-ram","0","--spec-type","none",
           "--sleep-idle-seconds",str(opt.idle_seconds),"--no-webui"]

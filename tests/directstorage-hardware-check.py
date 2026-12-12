@@ -13,11 +13,22 @@ import time
 import urllib.error
 import urllib.request
 
+# The engine is loopback HTTP only. build_opener() installs an HTTPSHandler
+# and eagerly loads Windows root certificates on every call even for HTTP.
+# Use only the handlers required by this local, non-redirecting API.
+def _loopback_opener():
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
 def request(port, route, payload=None, timeout=10):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(f"http://127.0.0.1:{port}/{route}", data=data,
                                  headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _loopback_opener()
     with opener.open(req, timeout=timeout) as response:
         return json.load(response)
 
@@ -43,7 +54,7 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
     env["WDS_LLAMA_DIRECTSTORAGE_FINAL"] = "1" if mode == "final" else "0"
     env["WDS_LLAMA_DIRECTSTORAGE_VERIFY"] = "1" if enabled else "0"
     env["WDS_LLAMA_GDS_PROBE"] = "1" if mode == "gds-probe" else "0"
-    env["WDS_LLAMA_VULKAN_BAR"] = "0"  # exercise the real load-mode enum
+    env["WDS_LLAMA_VULKAN_BAR"] = "0"  # test explicit native mode, not legacy activation
     env["WDS_LLAMA_VULKAN_BAR_VERIFY"] = "1" if mode == "vulkan-bar" else "0"
     env.setdefault("WDS_NVME_TRACE", "0")
     # Fresh-process tests must not inherit a standalone server's warm
@@ -62,6 +73,13 @@ def run(exe, model, log, mode, port, timeout, device=None, batch_tensors=None, o
             "--ctx-size", "2048", "--parallel", "1", "--no-warmup", "--fit", "off"]
     if device is not None:
         args += ["--device", device, "--split-mode", "none", "--main-gpu", "0"]
+    if mode in ("vulkan-bar", "vulkan-fast"):
+        args += ["--nvme-verify", "1" if mode == "vulkan-bar" else "0"]
+        for key, option in (("WDS_NVME_CHUNK_KIB", "--nvme-chunk-kib"),
+                            ("WDS_NVME_QUEUE_DEPTH", "--nvme-queue-depth"),
+                            ("WDS_NVME_INFLIGHT_MIB", "--nvme-inflight-mib")):
+            if env.get(key):
+                args += [option, env[key]]
     print(f"Starting {mode}: model={model} sector_layout={env.get('WDS_NVME_SECTOR_LAYOUT','default')}", flush=True)
     print(f"Native log: {log}", flush=True)
     started = time.monotonic()

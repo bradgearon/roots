@@ -36,6 +36,15 @@ struct wds_vulkan_load_scope {
 private:
     int previous;
 };
+// Scoped settings used only by the explicit native mode. No global env writes.
+struct vulkan_nvme_options_scope {
+    explicit vulkan_nvme_options_scope(llama_nvme_load_params options) noexcept;
+    ~vulkan_nvme_options_scope();
+    vulkan_nvme_options_scope(const vulkan_nvme_options_scope &)=delete;
+    vulkan_nvme_options_scope & operator=(const vulkan_nvme_options_scope &)=delete;
+private:
+    llama_nvme_load_params previous;
+};
 bool wds_vulkan_bar_enabled();
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;

@@ -22,8 +22,8 @@
 
 namespace wds_server {
 inline void log_pool(const char * event) noexcept {
-    llama_wds_vulkan_pool_stats s{};
-    if(!llama_wds_vulkan_pool_get_stats(&s)) return;
+    llama_vulkan_pool_stats s{};
+    if(!llama_vulkan_pool_get_stats(&s)) return;
     std::fprintf(stderr,"WDS Vulkan server residency: event=%s retained_bytes=%llu hits=%llu misses=%llu reused_bytes=%llu fresh_bytes=%llu evicted_bytes=%llu returned_buffers=%llu\n",
         event,(unsigned long long)s.retained_bytes,(unsigned long long)s.hits,
         (unsigned long long)s.misses,(unsigned long long)s.reused_bytes,
@@ -32,12 +32,12 @@ inline void log_pool(const char * event) noexcept {
     std::fflush(stderr);
 }
 inline bool active() noexcept {
-    llama_wds_vulkan_pool_stats s{};
-    return llama_wds_vulkan_pool_get_stats(&s)!=0;
+    llama_vulkan_pool_stats s{};
+    return llama_vulkan_pool_get_stats(&s)!=0;
 }
 inline void trim(const char * event) noexcept {
     if(!active()) return;
-    llama_wds_vulkan_pool_trim();
+    llama_vulkan_pool_trim();
     log_pool(event);
 }
 inline bool eligible(const common_params & p,bool router_child,bool embedded) noexcept {
@@ -70,7 +70,7 @@ public:
     ~owner() {
         // Declaration precedes server_context, so this runs after all
         // inference/slot/model destruction, on the same lifecycle thread.
-        if(started && active()) {trim("shutdown_trimmed");llama_wds_vulkan_pool_end();}
+        if(started && active()) {trim("shutdown_trimmed");llama_vulkan_pool_end();}
         if(guard!=INVALID_HANDLE_VALUE) CloseHandle(guard);
     }
     bool begin(common_params & p,bool router_child,bool embedded) {
@@ -106,7 +106,7 @@ public:
         auto * reg=ggml_backend_dev_backend_reg(p.devices[0]);
         if(!reg || !ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7"))
             return reject("missing_pool_backend_callback");
-        if(!llama_wds_vulkan_pool_begin_for_mode(cfg.budget_bytes(),p.load_mode)) return reject("pool_begin_failed");
+        if(!llama_vulkan_pool_begin(cfg.budget_bytes(),p.load_mode)) return reject("pool_begin_failed");
         started=true;
         std::fprintf(stderr,"WDS Vulkan server residency: event=begin budget_bytes=%llu warm_seconds=%llu\n",
             (unsigned long long)cfg.budget_bytes(),(unsigned long long)cfg.warm_seconds);

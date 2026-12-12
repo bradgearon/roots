@@ -1,7 +1,7 @@
 name: Vulkan BAR native patch checks
 on:
   pull_request:
-    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Apply-LlamaVulkanLoadMode.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
+    paths: ['native/llama-vulkan-bar/**', 'native/vulkan-shaders/**', 'scripts/Apply-LlamaVulkanShaderCache.ps1', 'native/windows-nvme-bar/**', 'tests/vulkan-nvme-queue-bench.py', 'tests/vulkan-stream-tune.py', 'tests/vulkan-stream-tune-check.py', 'tests/vulkan-residency-check.py', 'tests/vulkan-residency-report-check.py', 'tests/vulkan-server-residency-check.py', 'scripts/Apply-LlamaVulkanBar.ps1', 'scripts/Apply-LlamaVulkanLoadMode.ps1', 'scripts/Apply-LlamaVulkanNvmeOptions.ps1', 'scripts/Build-PoeticQuest.ps1', 'tests/directstorage-hardware-check.py', '.github/workflows/vulkan-bar.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
           $bench=Get-Content build/llama-vulkan-b11960/tools/llama-bench/llama-bench.cpp -Raw
           if ([regex]::Matches($api,'LLAMA_LOAD_MODE_VULKAN_NVME = 5').Count -ne 1 -or
               [regex]::Matches($core,'wds_vulkan_load_scope storage_mode\(params.load_mode\);').Count -ne 1 -or
-              !$arg.Contains('wds-vulkan-load-mode-v1') -or !$bench.Contains('mode = LLAMA_LOAD_MODE_VULKAN_NVME;')) { throw "Native load-mode hooks missing or duplicated" }
+              !$arg.Contains('vulkan-nvme-load-mode-v1') -or !$arg.Contains('vulkan-nvme-options-v1') -or !$bench.Contains('mode = LLAMA_LOAD_MODE_VULKAN_NVME;') -or !$bench.Contains('llama_model_load_from_file_with_nvme(')) { throw "Native load-mode hooks missing or duplicated" }
           python tests/vulkan-stream-tune-check.py
           if ($LASTEXITCODE -ne 0) { throw "Request-size sweep checks failed" }
           python tests/vulkan-residency-report-check.py

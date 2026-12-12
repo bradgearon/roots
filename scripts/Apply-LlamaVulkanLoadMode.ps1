@@ -73,13 +73,17 @@ Edit-Source 'src/llama-model.cpp' 'wds_vulkan_bar_enabled() && !ml.no_alloc ? wd
     param($s)
     Replace-One $s '    pimpl->wds_pool_session_id = wds_vulkan_pool_session();' '    pimpl->wds_pool_session_id = wds_vulkan_bar_enabled() && !ml.no_alloc ? wds_vulkan_pool_session() : 0;'
 }
-Edit-Source 'common/arg.cpp' 'wds-vulkan-load-mode-v1' {
+Edit-Source 'common/arg.cpp' 'vulkan-nvme-load-mode-v1' {
     param($s)
+    if($s.Contains('wds-vulkan-load-mode-v1')){
+        Replace-One $s 'wds-vulkan-load-mode-v1' 'vulkan-nvme-load-mode-v1'
+        return
+    }
     $s=Replace-One $s '        "- dio: use DirectIO if available\n"' @'
         "- dio: use DirectIO if available\n"
         "- vulkan-nvme: experimental mapped Vulkan NVMe weights (Windows x64 Vulkan; mmap fallback)\n"
 #ifdef WDS_ROOTS_VULKAN_BAR_CAPABILITY
-        "wds-vulkan-load-mode-v1: native per-model Vulkan NVMe loading\n"
+        "vulkan-nvme-load-mode-v1: native per-model Vulkan NVMe loading\n"
 #endif
 '@
     Replace-One $s '            else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }' @'

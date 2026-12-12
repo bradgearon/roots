@@ -45,11 +45,17 @@ inline settings from_environment(size_t default_depth=8) {
 // Explicit user settings take precedence; if only chunk size is set,
 // derive a depth that fits the chosen in-flight safety budget. The
 // stand-alone probe keeps its historical 64 MiB configuration.
-inline settings model_settings(bool packed) {
-    const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,256)*MiB;
-    const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",packed?8192:1024,4,max_model_request/1024)*1024;
-    const size_t depth=packed?std::min(max_depth,budget/chunk):32;
-    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget};
+inline settings model_settings(bool packed,bool optimized=false,
+                              size_t chunk_kib=0,size_t queue_depth=0,size_t inflight_mib=0) {
+    // Explicit mode defaults to the qualified 16 MiB / QD16 / 256 MiB.
+    // CLI/API settings override legacy env values; old mmap and probe
+    // defaults are deliberately unchanged.
+    const size_t budget=(inflight_mib?inflight_mib:
+        env_uint("WDS_NVME_INFLIGHT_MIB",optimized?256:64,64,256))*MiB;
+    const size_t chunk=(chunk_kib?chunk_kib:
+        env_uint("WDS_NVME_CHUNK_KIB",optimized?16384:(packed?8192:1024),4,max_model_request/1024))*1024;
+    const size_t depth=(packed||optimized)?std::min(max_depth,budget/chunk):32;
+    return {queue_depth?queue_depth:env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget};
 }
 inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed,size_t budget=max_inflight) noexcept {
     return chunk && budget>=max_inflight && budget<=max_experimental_inflight

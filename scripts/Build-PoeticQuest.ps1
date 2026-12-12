@@ -35,6 +35,7 @@ if(!(Test-Path $Source)){
 & (Join-Path $PSScriptRoot 'Apply-LlamaDirectStorage.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanBar.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanLoadMode.ps1') -SourceDir $Source
+& (Join-Path $PSScriptRoot 'Apply-LlamaVulkanNvmeOptions.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanShaderCache.ps1') -SourceDir $Source
 if($PatchOnly){return}
 if($ShadersOnly -and ($Backend -ne 'Vulkan' -or $UpstreamVulkanShaders)){throw 'ShadersOnly requires the separate Vulkan shader project.'}
@@ -140,7 +141,7 @@ if($dsEnabled){
 if($Backend -eq 'Vulkan'){
     if($env:OS -eq 'Windows_NT'){
         $help=(& $exe.FullName --help 2>&1 | Out-String)
-        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4') -or !$help.Contains('wds-vulkan-stream-v5') -or !$help.Contains('wds-vulkan-server-residency-v1') -or !$help.Contains('wds-vulkan-large-request-v1') -or !$help.Contains('wds-vulkan-load-mode-v1'))){throw 'Built engine did not advertise Vulkan BAR/server residency/large requests.'}
+        if($LASTEXITCODE -ne 0 -or (!$help.Contains('wds-vulkan-bar-fast-v3') -or !$help.Contains('wds-vulkan-sector-v4') -or !$help.Contains('wds-vulkan-stream-v5') -or !$help.Contains('wds-vulkan-server-residency-v1') -or !$help.Contains('wds-vulkan-large-request-v1') -or !$help.Contains('vulkan-nvme-load-mode-v1') -or !$help.Contains('vulkan-nvme-options-v1'))){throw 'Built engine did not advertise Vulkan BAR/server residency/large requests.'}
     }
     if(!$SkipDeviceEnumeration){
         & $exe.FullName --list-devices

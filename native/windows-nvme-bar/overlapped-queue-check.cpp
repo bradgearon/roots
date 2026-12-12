@@ -23,6 +23,13 @@ int main() {
     const auto packed_defaults=wds_nvme::model_settings(true);
     const auto legacy_defaults=wds_nvme::model_settings(false);
     const auto probe_defaults=wds_nvme::from_environment();
+    const auto optimized=wds_nvme::model_settings(true,true);
+    const auto customized=wds_nvme::model_settings(true,true,32768,8,256);
+    const auto derived=wds_nvme::model_settings(true,true,16384,0,128);
+    if(optimized.chunk!=16*wds_nvme::MiB || optimized.depth!=16 ||
+       optimized.budget!=256*wds_nvme::MiB || customized.chunk!=32*wds_nvme::MiB ||
+       customized.depth!=8 || customized.budget!=256*wds_nvme::MiB ||
+       derived.depth!=8 || derived.budget!=128*wds_nvme::MiB) return 70;
     if(packed_defaults.depth!=8 || packed_defaults.chunk!=8*wds_nvme::MiB ||
        legacy_defaults.depth!=32 || legacy_defaults.chunk!=wds_nvme::MiB ||
        probe_defaults.depth!=8 || probe_defaults.chunk!=wds_nvme::MiB) return 27;
@@ -30,6 +37,8 @@ int main() {
     if(wds_nvme::model_settings(true).depth!=4) return 28;
     _putenv_s("WDS_NVME_QUEUE_DEPTH","32");
     const auto explicit_settings=wds_nvme::model_settings(true);
+    const auto cli=wds_nvme::model_settings(true,true,65536,4,256);
+    if(cli.chunk!=64*wds_nvme::MiB || cli.depth!=4 || cli.budget!=256*wds_nvme::MiB) return 71;
     if(explicit_settings.depth!=32 || explicit_settings.chunk!=16*wds_nvme::MiB ||
        wds_nvme::bounded_depth(explicit_settings.depth,explicit_settings.chunk,32)!=4 ||
        wds_nvme::bounded_depth(8,8*wds_nvme::MiB,1)!=1) return 29;
