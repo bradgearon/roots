@@ -152,6 +152,7 @@ if(args.Contains("--storage")){
             if(!physical){
                 using var other=tiers.Allocate(expected.Length);
                 Require(cold.Tier==MemoryTier.Storage,"automatic RAM spill");
+                cold.Dispose();Require(tiers.GetStats().StorageBytes==0,"explicit storage release");
             }
         }
         Require(!Directory.EnumerateFiles(directory).Any(),"temporary backing removed");

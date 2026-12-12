@@ -140,3 +140,7 @@ Full native build includes both libraries on Windows. Pass
 existing Vulkan library packing options. Use --gpu --storage for the combined
 hardware test. GPU readback staging and storage transfer staging are separate
 from logical heap budgets.
+
+The Windows storage CI builds the provider without Vulkan and runs the storage
+contract, including automatic RAM spill and explicit storage release. Mapped
+file I/O faults can be process-fatal; do not use on removable/unreliable media.

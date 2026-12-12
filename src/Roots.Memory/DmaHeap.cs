@@ -366,7 +366,8 @@ public sealed class DmaHeap : IDisposable
             if(b.Released)return;
             Check(b);
             if(b.Ram!=null){b.Ram.Dispose();b.Ram=null;ramBytes-=b.Length;}
-            else {gpu!.Free(b.Gpu);b.Gpu=0;gpuBytes-=b.Length;}
+            else if(b.Gpu!=0){gpu!.Free(b.Gpu);b.Gpu=0;gpuBytes-=b.Length;}
+            else {storage!.Free(b.Storage);b.Storage=0;storageBytes-=b.Length;}
             b.Released=true;objects.Remove(b);
         }
     }
