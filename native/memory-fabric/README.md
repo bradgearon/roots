@@ -384,3 +384,12 @@ design, not a measurement of kernel or driver internal copying. GPU fence
 wait and submit times are host wall times, not GPU execution timestamps.
 The experiment still uses the inverse-source destination canary and full
 independent readback. It is not enabled by default or wired into llama.cpp.
+
+An explicit alternative `gpu-mapped` uses Vulkan-owned, coherent,
+non-device-local host-visible system memory, with an aligned offset inside
+the mapped buffer. It requires no host import extension. The original
+Windows I/O manager still needs to accept the pointer; no claim of support
+until full readback passes. It never targets a device-local mapping.
+Both GPU routes reset the RAM ring between qualification trials; reset
+time is reported and excluded from adjusted loading time. Test separately
+rather than automatically substituting one route for the other.

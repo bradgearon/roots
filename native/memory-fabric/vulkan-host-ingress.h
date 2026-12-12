@@ -9,7 +9,7 @@
 namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
-    double gpu_submit_ms=0,gpu_fence_wait_ms=0;
+    double gpu_submit_ms=0,gpu_fence_wait_ms=0,ring_reset_ms=0;
     explicit gpu_ingress_result(address a):file_ingress_result{std::move(a)}{}
 };
 class vulkan_host_ingress {
@@ -23,7 +23,9 @@ class vulkan_host_ingress {
     VkCommandPool pool_=VK_NULL_HANDLE;
     void* raw_=nullptr;
     unsigned char* host_=nullptr;
-    bytes capacity_,imported_=0,committed_=0;
+    bytes capacity_,imported_=0,committed_=0,buffer_base_=0;
+    bool imported_host_;
+    void* mapped_=nullptr;
     std::size_t chunk_,lanes_;
     wds_nvme::queue reads_;
     std::mutex mutex_;
@@ -44,6 +46,7 @@ class vulkan_host_ingress {
         if(device_&&(waves_[0].busy||waves_[1].busy))(void)vkDeviceWaitIdle(device_);
         for(auto& w:waves_)if(w.fence)vkDestroyFence(device_,w.fence,nullptr);
         if(pool_)vkDestroyCommandPool(device_,pool_,nullptr);
+        if(mapped_)vkUnmapMemory(device_,memory_);
         if(buffer_)vkDestroyBuffer(device_,buffer_,nullptr);
         if(memory_)vkFreeMemory(device_,memory_,nullptr);
         if(raw_)VirtualFree(raw_,0,MEM_RELEASE);
@@ -62,7 +65,7 @@ class vulkan_host_ingress {
             for(auto& w:waves_)w.busy=false;
         }
     }
-    void initialize(uint32_t family){
+    void initialize_imported(){
         const auto handle=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         VkPhysicalDeviceExternalBufferInfo info{};info.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
         info.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;info.handleType=handle;
@@ -111,6 +114,39 @@ class vulkan_host_ingress {
         VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.pNext=&import;ai.allocationSize=imported_;ai.memoryTypeIndex=type;
         vk_check(vkAllocateMemory(device_,&ai,nullptr,&memory_));
         vk_check(vkBindBufferMemory(device_,buffer_,memory_,0));
+    }
+    // Explicit alternative: Vulkan owns the backing SYSTEM memory.
+    // This is not a device-local mapping. No assumed import extension.
+    void initialize_mapped(){
+        constexpr bytes align=65536;
+        VkBufferCreateInfo b{};b.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;b.size=capacity_+align-1;
+        b.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;b.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        vk_check(vkCreateBuffer(device_,&b,nullptr,&buffer_));
+        VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device_,buffer_,&req);
+        if(req.size>capacity_+2*align)throw std::runtime_error("mapped host ring exceeds staging budget");
+        VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(physical_,&props);
+        uint32_t type=UINT32_MAX;
+        const auto required=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for(uint32_t j=0;j<props.memoryTypeCount;++j){
+            auto flags=props.memoryTypes[j].propertyFlags;
+            if((req.memoryTypeBits&(1u<<j))&&(flags&required)==required&&!(flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&
+                !(props.memoryHeaps[props.memoryTypes[j].heapIndex].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)){
+                type=j;if(flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)break;
+            }
+        }
+        if(type==UINT32_MAX)throw std::runtime_error("no coherent nonlocal Vulkan staging memory");
+        VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;ai.memoryTypeIndex=type;
+        vk_check(vkAllocateMemory(device_,&ai,nullptr,&memory_));
+        vk_check(vkBindBufferMemory(device_,buffer_,memory_,0));
+        vk_check(vkMapMemory(device_,memory_,0,VK_WHOLE_SIZE,0,&mapped_));
+        const auto ptr=reinterpret_cast<uintptr_t>(mapped_);
+        if(ptr%4)throw std::runtime_error("unexpected mapped system RAM pointer alignment");
+        buffer_base_=(align-ptr%align)%align;
+        host_=static_cast<unsigned char*>(mapped_)+host_size(buffer_base_);
+        committed_=req.size;
+    }
+    void initialize(uint32_t family){
+        if(imported_host_)initialize_imported();else initialize_mapped();
         VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pi.queueFamilyIndex=family;pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         vk_check(vkCreateCommandPool(device_,&pi,nullptr,&pool_));
         VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=2;
@@ -123,8 +159,8 @@ class vulkan_host_ingress {
 public:
     // Exclusive synchronized transfer-capable queue. Native caller owns
     // device lifetime, queue ownership and prior GPU access completion.
-    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget)
-        :physical_(p),device_(d),queue_(q),capacity_(0),chunk_(chunk),lanes_(depth/2){
+    vulkan_host_ingress(VkPhysicalDevice p,VkDevice d,VkQueue q,uint32_t family,std::size_t chunk,std::size_t depth,bytes budget,bool import_host=true)
+        :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),chunk_(chunk),lanes_(depth/2){
         if(!p||!d||!q||!chunk||chunk>wds_nvme::max_model_request||chunk%65536||
            depth<2||depth>wds_nvme::max_depth||depth%2||budget<64*wds_nvme::MiB||budget>256*wds_nvme::MiB||
            depth>budget/chunk)throw std::invalid_argument("GPU ingress requires even depth 2..32 and aligned bounded chunks");
@@ -155,7 +191,10 @@ public:
             if(!sector||sector<4||sector>chunk_||chunk_%sector||reinterpret_cast<uintptr_t>(host_)%sector||(sector&(sector-1)))sector=0;
         }
         auto t=clock::now();auto a=f.allocate(hw,n);gpu_ingress_result r(a);r.allocation_ms=ms(t);
-        r.staging_capacity=capacity_;r.retained_staging_bytes=imported_;
+        r.staging_capacity=capacity_;r.retained_staging_bytes=committed_;
+        // Do not let the previous trial's ring contents mask missing I/O.
+        // This is qualification-only preparation outside ingress timing.
+        if(init){const auto reset=clock::now();std::memset(host_,0xa5,host_size(capacity_));r.ring_reset_ms=ms(reset);}
         try{
             if(init)f.with_allocation(a,n,init);
             const auto start=clock::now();
@@ -212,7 +251,7 @@ public:
                     vkCmdPipelineBarrier(w.cmd,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&ready,0,nullptr,0,nullptr);
                     bytes moved=0;
                     for(size_t j=0;j<count;++j){
-                        auto& p=pieces[pos+j];VkBufferCopy copy{base+j*chunk_,p.dest_offset,p.length};
+                        auto& p=pieces[pos+j];VkBufferCopy copy{buffer_base_+base+j*chunk_,p.dest_offset,p.length};
                         vkCmdCopyBuffer(w.cmd,buffer_,p.dest,1,&copy);moved+=p.length;
                     }
                     VkMemoryBarrier done{};done.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;done.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_HOST_READ_BIT;
