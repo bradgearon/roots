@@ -249,3 +249,19 @@ and rolls back incomplete allocations. DesktopMemoryRpcChannel now has a
 matching concurrent writer/reader adapter for dedicated negotiated private
 sessions; server serves frames in order. It is not yet wired to a live Axon
 route or native host bridge. No network speed measured by loopback tests.
+
+### Predictive residency
+
+residency.h wraps an owning async_fabric with a bounded versioned-file
+catalog and logical resident byte budget. Demand callbacks use a resident
+object within the worker, and demand eviction chooses speculative objects
+first then LRU. Explicit prefetch and prefetch_predicted jobs never evict
+previously demanded objects. A bounded 16-target transition counter per
+catalog entry learns the next demanded object; require at least two
+observations and a strict majority before predicting. This is an advisory
+predictor with explicit queued prefetch calls, not an automatic engine
+integration or a priority scheduler. Callers must provide immutable/versioned
+file keys and finish all native work within each callback. Optional loader
+callback can select Windows ingress with a shared staging context. Logical
+budget does not guarantee physical driver budget or arena availability.
+No exported raw handles or remote grants are managed by this cache.
