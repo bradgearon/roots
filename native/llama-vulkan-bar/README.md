@@ -868,3 +868,17 @@ Requires actual GPU publication on every pass, first miss then cache hits,
 existing weight pool reuse, byte qualification on first use, subsequent
 greedy parity and explicit cache trim. This is a same-process smoke test,
 not an isolated cache-on/cache-off performance comparison.
+
+### Residency allocation-limit diagnostic
+
+First cached residency run stopped before any ingress: requested
+1,072,910,336-byte sector buffer and 1,072,912,480-byte ordinary fallback
+both exceeded the backend's individual buffer limit. No cache hit/miss
+or transfer was tested. Pinned upstream grouping was bounded by maximum
+allocation size but not maximum buffer size. Clamp the grouping target
+to both and log the effective limits and GGML_VK overrides at device
+initialization and on size rejection. Move the cache member to the end
+of the device struct to preserve previous member offsets. This is a
+preventive layout change, not proof that an incremental-build mismatch
+caused the failure. No hardware limits are raised or bypassed; an
+individual tensor above the real limit still cannot be allocated.

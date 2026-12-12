@@ -889,3 +889,51 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATIO
 #endif
 '@
 }
+
+# Preserve the offsets of all pre-existing device fields. Upgrade the
+# earlier cache-member-at-front patch in both fresh and existing trees.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' '// WDS_GPU_INGRESS_CACHE_TAIL_V2' {
+    param($s)
+    $s=Replace-One $s @'
+struct vk_device_struct {
+#ifdef _WIN32
+    std::shared_ptr<void> wds_gpu_ingress_cache;
+#endif
+'@ 'struct vk_device_struct {'
+    Replace-One $s '    ~vk_device_struct();' @'
+#ifdef _WIN32
+    // WDS_GPU_INGRESS_CACHE_TAIL_V2
+    std::shared_ptr<void> wds_gpu_ingress_cache;
+#endif
+    ~vk_device_struct();
+'@
+}
+# The allocation grouping target must not exceed the actual maximum
+# VkBuffer size, even if the device allocation limit is larger.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_BUFFER_LIMITS_V1' {
+    param($s)
+    Replace-One $s '        device->suballocation_block_size = std::min(device->suballocation_block_size, device->max_memory_allocation_size);' @'
+        device->suballocation_block_size = std::min(device->suballocation_block_size, std::min(device->max_memory_allocation_size, device->max_buffer_size));
+#ifdef _WIN32
+        // WDS_VULKAN_BUFFER_LIMITS_V1
+        std::fprintf(stderr,"WDS Vulkan device limits: max_buffer_bytes=%llu max_allocation_bytes=%llu group_target_bytes=%llu storage_range_bytes=%llu forced_buffer=%s forced_allocation=%s forced_group=%s\n",
+            (unsigned long long)device->max_buffer_size,(unsigned long long)device->max_memory_allocation_size,
+            (unsigned long long)device->suballocation_block_size,(unsigned long long)device->properties.limits.maxStorageBufferRange,
+            GGML_VK_FORCE_MAX_BUFFER_SIZE?GGML_VK_FORCE_MAX_BUFFER_SIZE:"unset",
+            GGML_VK_FORCE_MAX_ALLOCATION_SIZE?GGML_VK_FORCE_MAX_ALLOCATION_SIZE:"unset",
+            GGML_VK_SUBALLOCATION_BLOCK_SIZE?GGML_VK_SUBALLOCATION_BLOCK_SIZE:"unset");
+#endif
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' '// WDS_VULKAN_BUFFER_REJECTION_V1' {
+    param($s)
+    Replace-One $s '    if (size > device->max_buffer_size) {' @'
+    if (size > device->max_buffer_size) {
+#ifdef _WIN32
+        // WDS_VULKAN_BUFFER_REJECTION_V1
+        std::fprintf(stderr,"WDS Vulkan buffer rejected: requested_bytes=%llu max_buffer_bytes=%llu max_allocation_bytes=%llu group_target_bytes=%llu\n",
+            (unsigned long long)size,(unsigned long long)device->max_buffer_size,
+            (unsigned long long)device->max_memory_allocation_size,(unsigned long long)device->suballocation_block_size);
+#endif
+'@
+}
