@@ -31,6 +31,18 @@ using(var small=new DmaHeap(new HeapOptions{RamBudget=4})){
     Throws<OutOfMemoryException>(()=>small.Allocate(1));
     Require(small.GetStats().RamBytes==4,"RAM accounting");
 }
+if(physical){
+    using var spill=new DmaHeap(new HeapOptions{
+        RamBudget=2<<20,VramBudget=64L<<20,SlabBytes=16<<20,
+        GpuHeadroom=64L<<20,RequireGpu=true
+    });
+    using var first=spill.Allocate(2<<20);first.WithCpuSpan(x=>x[0]=123);
+    using var second=spill.Allocate(2<<20);
+    Require(first.Tier==MemoryTier.Gpu,"RAM pressure spill");
+    var result=new byte[1];first.Read(0,result);Require(result[0]==123,"spill preserves bytes");
+    Require(!first.TryDemote(),"RAM full");
+    second.Dispose();Require(first.TryDemote(),"demote after RAM release");
+}
 using var http=new HttpClient();
 var ingress=new DmaHttpClient(http,heap);
 byte[] payload=new byte[3_000_007];new Random(456).NextBytes(payload);

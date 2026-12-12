@@ -1,0 +1,28 @@
+name: Roots Memory Package
+on:
+  push:
+    branches: [feature/dma-managed-heap]
+    paths: ['src/Roots.Memory/**', 'tests/Roots.MemoryChecks/**', 'native/dotnet-memory/**', 'native/memory-fabric/**', '.github/workflows/dotnet-memory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  managed:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet run --project tests/Roots.MemoryChecks -c Release
+      - run: dotnet pack src/Roots.Memory -c Release -o artifacts/nuget
+  native-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - run: cmake -S native/dotnet-memory -B build/dotnet-memory -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/dotnet-memory

@@ -51,7 +51,9 @@ initialization failure into an exception.
   memory; data is copied through CPU-visible mappings. Not physical peer DMA,
   not shader execution, not an independent GPU readback test.
 - Promotion is transactional for the source; a failed upload leaves RAM
-  authoritative. LRU demotion is attempted at the logical GPU limit; it is
+  authoritative. RAM pressure spills least-recently-used eligible buffers into GPU memory
+  (configurable, no GPU eviction during spill). LRU demotion is attempted
+  at the logical GPU limit; it is
   skipped if insufficient RAM. TrimGpuTo returns remaining logical GPU bytes;
   it cannot evict another application's allocations.
 - VK_EXT_memory_budget is advisory and optional. Admission observes budget and

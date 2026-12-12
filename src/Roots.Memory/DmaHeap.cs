@@ -9,6 +9,7 @@ public sealed record HeapOptions
     public int SlabBytes { get; init; } = 64 << 20;
     public uint DeviceIndex { get; init; }
     public bool RequireGpu { get; init; }
+    public bool SpillOnRamPressure { get; init; } = true;
 }
 public readonly record struct HeapStats(long RamBytes, long GpuBytes, int Objects, ulong? GpuAvailable);
 public delegate void CpuSpanAction(Span<byte> bytes);
@@ -75,6 +76,15 @@ public sealed class DmaHeap : IDisposable
         if(bytes<=0) throw new ArgumentOutOfRangeException(nameof(bytes));
         lock(gate) {
             CheckOpen();
+            if(bytes>options.RamBudget)throw new OutOfMemoryException("Allocation exceeds RAM heap budget");
+            if(bytes>options.RamBudget-ramBytes && options.SpillOnRamPressure && gpu!=null){
+                foreach(var old in objects.Where(x=>x.Ram!=null).OrderBy(x=>x.LastUse).ToArray()){
+                    if(bytes<=options.RamBudget-ramBytes)break;
+                    // Never demote another GPU buffer just to make RAM room.
+                    if(TryCreateGpu(old.Ram!.Span(old.Length),out var id,false))
+                        CommitPromotion(old,id);
+                }
+            }
             if(bytes>options.RamBudget-ramBytes) throw new OutOfMemoryException("RAM heap budget exceeded");
             var ram=new RamBlock(bytes);
             try { var b=new DmaBuffer(this,bytes,ram);objects.Add(b);ramBytes+=bytes;Touch(b);return b; }
@@ -147,12 +157,12 @@ public sealed class DmaHeap : IDisposable
     }
     // Admission is conservative when telemetry exists. The driver can
     // still change its budget at any time; this is not a reservation.
-    private bool TryCreateGpu(ReadOnlySpan<byte> source,out ulong id)
+    private bool TryCreateGpu(ReadOnlySpan<byte> source,out ulong id,bool evict=true)
     {
         id=0;
         if(gpu==null || source.Length>options.VramBudget)return false;
         try {
-            EvictTo(options.VramBudget-source.Length);
+            if(evict)EvictTo(options.VramBudget-source.Length);
             if(source.Length>options.VramBudget-gpuBytes)return false;
             ulong available=gpu.Available;
             // Worst-case additional backing slabs (the arena may reuse existing space).
@@ -168,13 +178,17 @@ public sealed class DmaHeap : IDisposable
             gpu.Trim();return false;
         }
     }
+    private void CommitPromotion(DmaBuffer b,ulong id)
+    {
+        b.Ram!.Dispose();b.Ram=null;b.Gpu=id;
+        ramBytes-=b.Length;gpuBytes+=b.Length;Touch(b);
+    }
     internal bool TryPromote(DmaBuffer b)
     {
         lock(gate){
             Check(b);if(b.Ram==null){Touch(b);return true;}
             if(!TryCreateGpu(b.Ram.Span(b.Length),out var id))return false;
-            b.Ram.Dispose();b.Ram=null;b.Gpu=id;
-            ramBytes-=b.Length;gpuBytes+=b.Length;Touch(b);return true;
+            CommitPromotion(b,id);return true;
         }
     }
     /// <summary>Call periodically or before starting another GPU workload.
