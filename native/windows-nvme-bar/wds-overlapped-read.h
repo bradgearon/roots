@@ -211,7 +211,7 @@ public:
         }
         const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
         uint64_t expected=0;
-        size_t needed=0;
+        size_t needed=0, largest_request=0;
         // Validate all destination intervals before submitting any IO.
         // O(n log n) instead of comparing every pair for a model-sized
         // plan. Allocate bookkeeping before issuing requests.
@@ -238,6 +238,7 @@ public:
             // Source bytes may be shared; submitted destinations cannot overlap.
             intervals.emplace_back(ptr,ptr+r.bytes);
             expected+=valid;
+            largest_request=std::max(largest_request,std::min(chunk,r.bytes));
             needed=std::min(max_depth,needed+std::min(max_depth,(r.bytes-1)/chunk+1));
         }
         std::sort(intervals.begin(),intervals.end());
@@ -248,11 +249,13 @@ public:
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
         if (cfg.stage_to_destination) {
-            const size_t capacity=depth*chunk;
+            // Keep configured chunk/depth telemetry unchanged, but do not
+            // reserve a full chunk for a smaller request (including EOF).
+            const size_t capacity=depth*largest_request;
             auto * base=prepare_staging(capacity,alignment);
             if (!base) { out.error=ERROR_NOT_ENOUGH_MEMORY; return false; }
             out.staging_capacity=capacity;
-            for (size_t i=0;i<depth;++i) slots[i].staging=base+i*chunk;
+            for (size_t i=0;i<depth;++i) slots[i].staging=base+i*largest_request;
         }
         size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0;
         auto finish=[&](slot & s)->bool {

@@ -31,3 +31,8 @@ for route in s.ROUTES:
 assert not s.parse(fixture("queued-staged").replace(f"staged_io_bytes={n}","staged_io_bytes=0"),0,"queued-staged",n)["valid"]
 assert not s.parse(fixture("direct-experimental").replace("staged_io_bytes=0",f"staged_io_bytes={n}"),0,"direct-experimental",n)["valid"]
 print("Route report qualification checks passed")
+
+failed=s.parse("route_phase=allocate_memory\nroute_allocation_limits requested_bytes=4294967296 max_memory_allocation_bytes=4294967295 max_storage_buffer_range=4294967295\nExperiment failed/unsupported: requested Vulkan allocation exceeds maxMemoryAllocationSize; use smaller slabs\n",1,"queued-staged",4*1024*s.MIB)
+assert not failed["valid"] and failed["last_phase"]=="allocate_memory"
+assert failed["allocation_max_memory_allocation_bytes"]==4294967295 and "exceeds" in failed["failure"]
+assert failed["log_tail"]

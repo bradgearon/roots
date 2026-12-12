@@ -320,6 +320,15 @@ int main() {
     if(!q.run_many(in.h,&final_sector,1,4096,{8,4096,64*wds_nvme::MiB,true,true},stats) ||
         stats.staged_bytes!=137 || stats.streamed_bytes || std::memcmp(mem.p,src.data()+n-137,137)) return 70;
     for(size_t i=137;i<8192;++i) if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 71;
+    // A 4 MiB request with a 64 MiB configured chunk needs only 4 MiB
+    // of actual staging. Retain exact byte count and configured chunk.
+    {
+        std::vector<unsigned char> small(4*wds_nvme::MiB);
+        const wds_nvme::settings large_chunk{4,64*wds_nvme::MiB,256*wds_nvme::MiB,true,false};
+        if(!q.run(in.h,0,small.data(),small.size(),1,large_chunk,stats)||
+           stats.staging_capacity!=small.size()||stats.chunk_bytes!=64*wds_nvme::MiB||
+           stats.staged_bytes!=small.size()||std::memcmp(small.data(),src.data(),small.size())) return 72;
+    }
     std::puts("Overlapped queue, staged publication, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }

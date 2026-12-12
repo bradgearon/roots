@@ -200,3 +200,23 @@ physical bus or DRAM traffic counters are available in this probe.
 Even a successful direct experiment remains native_p2p_qualified=false.
 The shared Windows queue still drains/cancels on error. No changes to
 production route selection or existing llama engine defaults.
+
+## Physical route sweep follow-up
+
+The RTX 5080 report verified all 45 trials at 4,16,64,256,1024 MiB,
+including all 15 direct mapped attempts, but all seven attempted 4096 MiB
+trials failed without transfer counters. The summary alone does not identify
+which operation failed. Median queued-staged 1 GiB throughput 4.691 GB/s,
+process CPU 140.625 ms; direct experimental 3.770 GB/s and 234.375 ms;
+mapped CPU 3.596 GB/s and 296.875 ms. Small cached/CPU reads won through
+64 MiB; cache state was uncontrolled. No native peer DMA qualification.
+
+The probe now reports Vulkan maxMemoryAllocationSize and required allocation
+size, explicit buffer/create/allocate/bind/map/canary/transfer phases, and
+the report embeds the failure reason and last 12 log lines. Test 2048,
+3072, 4092 and 4096 MiB to distinguish a size limit from transfer failure.
+If the allocation exceeds the reported limit, use multiple smaller arenas
+rather than treating a large logical object as one Vulkan allocation.
+The shared reader now reserves staging slots by maximum actual request
+length rather than configured chunk when the request is smaller; full-size
+model transfers retain the existing request configuration and bounded depth.

@@ -25,7 +25,16 @@ def parse(log, code, route, size):
     a = fields(log, "route_result=")
     v = fields(log, "route_verification=")
     name = route.replace("-", "_")
-    out = {"valid": False, "exit": code, "native_p2p_qualified": False}
+    phase = fields(log, "route_phase=").get("route_phase", "before_gpu_init")
+    out = {"valid": False, "exit": code, "native_p2p_qualified": False, "last_phase": phase}
+    limits = fields(log, "route_allocation_limits")
+    req = fields(log, "route_allocation_requirements")
+    for key, value in {**limits, **req}.items():
+        if key in ("requested_bytes", "max_memory_allocation_bytes", "max_storage_buffer_range", "alignment", "memory_type", "bytes"):
+            try:
+                out["allocation_"+key] = int(value)
+            except ValueError:
+                pass
     try:
         out.update({k: int(a[k]) for k in ("requested_bytes", "completed_bytes", "requests",
             "peak_pending", "peak_pending_bytes", "staging_capacity_bytes", "staged_io_bytes", "win32_error")})
@@ -45,6 +54,11 @@ def parse(log, code, route, size):
             out["throughput_gb_s"] = size / out["transfer_ms"] / 1e6
     except (KeyError, ValueError, OverflowError):
         pass
+    if not out["valid"]:
+        errors = [x for x in log.splitlines() if "Experiment failed/unsupported:" in x or "readfile_rejected" in x]
+        out["failure"] = ("timeout" if code == -1 else "process launch failed" if code == -2
+                          else errors[-1] if errors else "missing or failed qualification")
+        out["log_tail"] = log.splitlines()[-12:]
     return out
 
 def main():
@@ -98,7 +112,8 @@ def main():
                 row=parse(log,code,route,n)
                 row.update(size_mib=mib,route=route,repeat=rep+1,log=str(path))
                 rows.append(row)
-                print(f"{mib} MiB {route} #{rep+1}: "+(f"{row['throughput_gb_s']:.3f} GB/s" if row["valid"] else "FAILED"),flush=True)
+                print(f"{mib} MiB {route} #{rep+1}: "+(f"{row['throughput_gb_s']:.3f} GB/s" if row["valid"] else
+                    f"FAILED [{row['last_phase']}] {row['failure']}"),flush=True)
                 if route=="direct-experimental" and not row["valid"]:direct_failed=True
         for route in routes:
             group=[r for r in rows if r["size_mib"]==mib and r["route"]==route]

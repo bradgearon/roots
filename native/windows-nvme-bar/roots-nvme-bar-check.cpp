@@ -216,6 +216,13 @@ struct gpu_state {
         bi.size=bytes;
         bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        VkPhysicalDeviceMaintenance3Properties maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        limits.pNext=&maintenance;
+        vkGetPhysicalDeviceProperties2(physical,&limits);
+        std::printf("route_allocation_limits requested_bytes=%llu max_memory_allocation_bytes=%llu max_storage_buffer_range=%u\n",
+            (unsigned long long)bytes,(unsigned long long)maintenance.maxMemoryAllocationSize,props.limits.maxStorageBufferRange);
+        std::puts("route_phase=create_buffer");std::fflush(stdout);
         vk(vkCreateBuffer(device,&bi,nullptr,&buffer),"create Vulkan weight buffer");
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device,buffer,&req);
@@ -235,8 +242,15 @@ struct gpu_state {
             static_cast<unsigned long long>(mp.memoryHeaps[mp.memoryTypes[type].heapIndex].size));
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize=req.size; ai.memoryTypeIndex=type;
+        std::printf("route_allocation_requirements bytes=%llu alignment=%llu memory_type=%u\n",
+            (unsigned long long)req.size,(unsigned long long)req.alignment,type);
+        std::puts("route_phase=allocate_memory");std::fflush(stdout);
+        if(maintenance.maxMemoryAllocationSize && req.size>maintenance.maxMemoryAllocationSize)
+            fail("requested Vulkan allocation exceeds maxMemoryAllocationSize; use smaller slabs");
         vk(vkAllocateMemory(device,&ai,nullptr,&memory),"allocate device-local BAR memory");
+        std::puts("route_phase=bind_memory");std::fflush(stdout);
         vk(vkBindBufferMemory(device,buffer,memory,0),"bind weight buffer");
+        std::puts("route_phase=map_memory");std::fflush(stdout);
         vk(vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&host),"map device-local BAR memory");
         std::puts("vulkan_weight_mapping=ok cuda_dependency=none");
     }
@@ -356,6 +370,7 @@ int run_route(gpu_state& gpu,HANDLE reference,HANDLE input,uint64_t offset,uint6
     std::vector<unsigned char> b,pattern;
     b.reserve(window);pattern.reserve(window);
     // Every byte starts with a verified canary, including distant pages.
+    std::puts("route_phase=canary_write");std::fflush(stdout);
     const auto canary_start=std::chrono::steady_clock::now();
     for(uint64_t at=0;at<length;){
         auto k=size_t(std::min<uint64_t>(window,length-at));
@@ -363,6 +378,7 @@ int run_route(gpu_state& gpu,HANDLE reference,HANDLE input,uint64_t offset,uint6
         std::memcpy(dst+size_t(at),pattern.data(),k);at+=k;
     }
     gpu.flush_host();
+    std::puts("route_phase=canary_readback");std::fflush(stdout);
     for(uint64_t at=0;at<length;){
         auto k=size_t(std::min<uint64_t>(window,length-at));
         pattern.resize(k);fill_canary(pattern,at);
@@ -372,6 +388,7 @@ int run_route(gpu_state& gpu,HANDLE reference,HANDLE input,uint64_t offset,uint6
     gpu.reset_verification();
     std::printf("route_canary_ms=%.3f route=%s allocation_bytes=%llu verification_window_bytes=%zu\n",
         elapsed(canary_start),route_name(route),(unsigned long long)length,window);
+    std::puts("route_phase=transfer");
     std::puts("route_transfer_attempted=true");
     std::fflush(stdout);
     wds_nvme::stats io{};
@@ -405,6 +422,7 @@ int run_route(gpu_state& gpu,HANDLE reference,HANDLE input,uint64_t offset,uint6
     if(!ok||io.completed!=length)fail("route read rejected or incomplete");
     // Independent GPU queue readback of every byte. No CPU BAR scan.
     // A flush after failure is diagnostic only; never upgrade a mismatch.
+    std::puts("route_phase=verify");std::fflush(stdout);
     const auto verify_start=std::chrono::steady_clock::now();
     uint64_t verified=0;
     for(uint64_t at=0;at<length;){
@@ -514,6 +532,7 @@ int wmain(int argc, wchar_t ** argv) {
         uint64_t pointer_alignment = std::max(sector, uint64_t(alignment.AlignmentRequirement)+1);
         if (!buffered && (!sectors.LogicalBytesPerSector || !sector || offset % sector || length % sector))
             fail("read offset and size must be sector aligned");
+        std::puts("route_phase=gpu_init");std::fflush(stdout);
         gpu_state gpu;
         gpu.init(static_cast<uint32_t>(device), length);
         auto residue=reinterpret_cast<uintptr_t>(gpu.host)%pointer_alignment;
