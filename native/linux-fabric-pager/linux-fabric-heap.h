@@ -119,6 +119,25 @@ public:
         f_.with_allocation(*b.source,b.requested,std::forward<F>(fn));
         return written;
     }
+    // Exclusive native access across multiple distinct paged objects. Validate all
+    // pointers before eviction; one Fabric lock avoids nested-lock deadlocks.
+    template<class F> size_t with_backings_quiescent(const std::vector<unsigned char*>& ptrs,F&& fn){
+        if(ptrs.empty())throw std::invalid_argument("empty backing list");
+        std::vector<block*> blocks;
+        std::vector<fabric::native_binding> bindings;
+        blocks.reserve(ptrs.size());bindings.reserve(ptrs.size());
+        for(auto* ptr:ptrs){
+            auto& b=*blocks_.at(ptr);
+            if(!b.pager||!b.source)throw std::logic_error("no registered backing");
+            if(std::find(blocks.begin(),blocks.end(),&b)!=blocks.end())
+                throw std::invalid_argument("aliased native objects");
+            blocks.push_back(&b);bindings.push_back({*b.source,b.requested,true});
+        }
+        size_t written=0;
+        for(auto* b:blocks)written+=b->pager->evict_quiescent();
+        f_.with_allocations(bindings,std::forward<F>(fn));
+        return written;
+    }
     struct allocation_info {
         size_t requested;
         std::string device;

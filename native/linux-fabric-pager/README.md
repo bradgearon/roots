@@ -144,3 +144,60 @@ journalctl --user -u roots-fabric-runtime.service -n 40 --no-pager
 ```
 
 Defaults: endpoint dev, 1024 MiB GPU backing budget; optionally set ROOTS_FABRIC_NAME and ROOTS_FABRIC_BUDGET_MIB in ~/.config/roots/fabric-runtime.env before starting. Type=exec indicates process startup, not GPU readiness: check the ready log and status. The service starts with the user manager and does not force WSL to stay alive. No sudo, system-wide installation, or lingering is enabled. Stop via systemctl --user stop roots-fabric-runtime.service; all allocations are lost. The new service and SDK need target compilation/runtime validation.
+
+## Fabric assembly v1: fused integer programs and matrix execution
+
+The portable instruction contract is in ../memory-fabric/fabric-assembly.h.
+A bounded stream of up to 8192 typed ADD, MUL and MAD instructions operates
+on every u32 element of one resident object. The compiler folds all
+instructions exactly modulo 2^32 into a single affine transform. One
+native pass replaces thousands of submissions. This is algebraic fusion,
+not thousands of independent GPU instructions or a general VM. The SDK
+sends a versioned little-endian binary stream with a 48-byte header and
+12 bytes per instruction (60,048 bytes for 5000, 98,352 for 8192). The CLI
+also accepts human-readable text tokens. Both use a 128 KiB packet cap.
+No arbitrary code or client pointers accepted.
+
+    ./fabric-runtime call dev exec ID add:1 mul:3 mad:5:7
+
+GEMM accepts distinct A/B/C handles; row-major packed FP16 A (M by K) and
+B (K by N), and row-major FP32 C (M by N). It overwrites the C matrix
+prefix; remaining bytes are unchanged. Dimensions 1..16384, at most
+2^32 MACs. No implicit conversion of FP32 inputs or general automatic
+tensorization. Auto chooses WMMA when the compute capability and 16-element
+tile geometry permit it. An unavailable WMMA JIT falls back to a scalar
+GPU kernel before launching; tensor forces WMMA and fails rather than
+silently falling back. Scalar is a correctness baseline, not a tuned
+GEMM library. Floating-point accumulation order can differ between routes.
+There are no retries after kernel submission. One context-local module
+per route is reused across calls. No cuBLAS/CUDA toolkit dependency; uses
+the existing dynamically loaded CUDA driver. Vulkan compute and Windows
+runtime integration are not yet implemented.
+
+    ./fabric-runtime call dev gemm A_ID B_ID C_ID M N K auto
+    ./fabric-runtime call dev gemm A_ID B_ID C_ID M N K tensor
+    ./fabric-runtime call dev gemm A_ID B_ID C_ID M N K scalar
+
+All three backings are validated and acquired under one Fabric lock;
+CPU mappings are flushed/evicted at the ownership boundary. No host
+matrix payload staging during kernels. Setup and synchronized execution
+times are separate; kernel_ms includes launch/synchronization overhead.
+Use tensor_jit_error and route to distinguish fallback from actual WMMA.
+A failed native operation can partially modify output; do not publish it.
+
+Build and run on Linux/WSL (separate terminal for server):
+
+    g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror fabric-runtime.cpp -ldl -o fabric-runtime
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror assembly-runtime-demo.cpp -o assembly-runtime-demo
+    ./fabric-runtime serve assembly 1024
+    ./assembly-runtime-demo assembly --require-tensor
+
+The demo verifies 5000-instruction fusion against CPU-computed coefficients,
+full output readback only outside timings, module reuse, a 512x512x64 GEMM
+with exact known results on both routes, untiled fallback, and alias
+rejection. Omit --require-tensor on devices without WMMA. The test creates
+and releases its own objects; it does not stop or restart existing services.
+Use a fresh endpoint rather than restarting a server with live allocations.
+The portable contract is also registered in native/memory-fabric CMake/CTest;
+CI builds the Linux runtime and SDK without needing a GPU. GPU JIT, runtime
+execution and actual performance require target testing.

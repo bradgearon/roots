@@ -61,3 +61,7 @@ if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   add_test(NAME hardware-memory-invalid COMMAND hardware memory --process invalid)
   set_tests_properties(hardware-memory-invalid PROPERTIES WILL_FAIL TRUE)
 endif()
+
+add_executable(roots-fabric-assembly-check fabric-assembly-check.cpp)
+target_link_libraries(roots-fabric-assembly-check PRIVATE roots-memory-fabric)
+add_test(NAME fabric-assembly-contract COMMAND roots-fabric-assembly-check)

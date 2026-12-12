@@ -45,12 +45,14 @@ void packet_send(int s,const std::string& msg){
     auto n=send(s,msg.data(),msg.size(),MSG_NOSIGNAL);
     check_sys(n>=0&&static_cast<size_t>(n)==msg.size(),"send packet");
 }
-std::string packet_receive(int s){
-    char buf[2048];
-    auto n=recv(s,buf,sizeof(buf),MSG_TRUNC);
+std::string packet_receive(int s,size_t limit=2048){
+    // Heap-backed bounded buffer allows thousands of instructions in one packet.
+    std::vector<char> buf(limit);
+
+    auto n=recv(s,buf.data(),buf.size(),MSG_TRUNC);
     check_sys(n>=0,"receive packet");
-    if(n==0||static_cast<size_t>(n)>sizeof(buf))throw std::runtime_error("empty or oversized packet");
-    return std::string(buf,static_cast<size_t>(n));
+    if(n==0||static_cast<size_t>(n)>buf.size())throw std::runtime_error("empty or oversized packet");
+    return std::string(buf.data(),static_cast<size_t>(n));
 }
 uint64_t number(std::string_view s,uint64_t low,uint64_t high){
     uint64_t n=0;
@@ -94,9 +96,36 @@ struct runtime {
                 auto x=dynamic_cast<cuda_allocation&>(a).increment(off,count,req.rounds);
                 return R::native_result{x.setup_ms,x.kernel_ms,x.cache_hit};
             });
+        router.register_backend("cuda0",R::operation::affine_u32,
+            [](allocation& a,bytes off,bytes count,const R::request& req){
+                return dynamic_cast<cuda_allocation&>(a).fused(off,count,req);
+            });
+    }
+    std::string execute_affine(unsigned char* p,const std::vector<assembly::instruction>& program){
+        using clock=std::chrono::steady_clock;
+        auto begin=clock::now();
+        auto plan=assembly::compile(program);
+        const auto compile_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
+        using R=linux_execution_router;
+        R::request req;req.op=R::operation::affine_u32;req.multiplier=plan.mul;req.addend=plan.add;
+        req.preference=R::route::native;
+        auto x=router.execute(p,req);
+        std::ostringstream out;
+        out<<"OK route=native instructions="<<program.size()<<" kernel_launches="<<x.native.launches
+           <<" compile_ms="<<compile_ms<<" cache_hit="<<(x.native.cache_hit?"yes":"no")
+           <<" setup_ms="<<x.native.setup_ms<<" kernel_ms="<<x.native.execution_ms<<" total_ms="<<x.total_ms
+           <<" writeback_bytes="<<x.writeback<<" host_cache_bytes="<<heap.describe(p).cached_host;
+        return out.str();
     }
     std::string handle(const std::string& line){
-        if(line.size()>512||line.find('\0')!=std::string::npos)throw std::invalid_argument("invalid request");
+        if(line.size()>assembly::max_request_bytes)throw std::invalid_argument("invalid request size");
+        if(line.starts_with(assembly::wire_magic)){
+            // Binary SDK requests always carry a session; validate before dispatch.
+            auto program=assembly::decode(line);
+            if(program.session!=session)throw std::invalid_argument("stale runtime session");
+            return execute_affine(objects.at(program.id),program.code);
+        }
+        if(line.find('\0')!=std::string::npos)throw std::invalid_argument("invalid request");
         std::istringstream input(line);
         std::vector<std::string> args;
         for(std::string x;input>>x;)args.push_back(x);
@@ -127,6 +156,41 @@ struct runtime {
             out<<"route=native cache_hit="<<(x.native.cache_hit?"yes":"no")<<" setup_ms="<<x.native.setup_ms
                <<" kernel_ms="<<x.native.execution_ms<<" total_ms="<<x.total_ms
                <<" writeback_bytes="<<x.writeback<<" host_cache_bytes="<<heap.describe(p).cached_host;
+        }else if(cmd=="exec"){
+            if(args.size()<3||args.size()-2>assembly::max_instructions)
+                throw std::invalid_argument("exec ID OP[:OPERAND] ... (1..8192)");
+            auto* p=get();
+            std::vector<assembly::instruction> program;program.reserve(args.size()-2);
+            for(size_t i=2;i<args.size();++i)program.push_back(assembly::parse(args[i]));
+            return execute_affine(p,program);
+        }else if(cmd=="gemm"){
+            exact(8);
+            auto* a=get();
+            auto* b=objects.at(number(args[2],1,UINT64_MAX));
+            auto* c=objects.at(number(args[3],1,UINT64_MAX));
+            assembly::matrix_shape shape{static_cast<uint32_t>(number(args[4],1,16384)),
+                static_cast<uint32_t>(number(args[5],1,16384)),static_cast<uint32_t>(number(args[6],1,16384))};
+            shape.validate();
+            auto route=assembly::parse_route(args[7]);
+            if(a==b||a==c||b==c||heap.describe(a).requested<shape.a_bytes()||
+               heap.describe(b).requested<shape.b_bytes()||heap.describe(c).requested<shape.c_bytes())
+                throw std::invalid_argument("matrix buffers too small or aliased");
+            if(route==assembly::matrix_route::tensor&&!shape.tensor_aligned())
+                throw std::invalid_argument("tensor dimensions must be multiples of 16");
+            cuda_allocation::matrix_execution x;
+            using clock=std::chrono::steady_clock;
+            auto begin=clock::now();
+            const auto written=heap.with_backings_quiescent({a,b,c},[&](const std::vector<fabric::native_span>& s){
+                x=cuda_allocation::gemm(dynamic_cast<cuda_allocation&>(*s[0].data),s[0].offset,
+                    dynamic_cast<cuda_allocation&>(*s[1].data),s[1].offset,
+                    dynamic_cast<cuda_allocation&>(*s[2].data),s[2].offset,shape,route);
+            });
+            const auto total_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
+            out<<"route="<<(x.tensor?"tensor":"scalar")<<" macs="<<shape.macs()<<" kernel_launches=1"
+               <<" cache_hit="<<(x.cache_hit?"yes":"no")<<" tensor_jit_error="<<x.tensor_jit_error
+               <<" setup_ms="<<x.setup_ms<<" kernel_ms="<<x.kernel_ms<<" total_ms="<<total_ms
+               <<" writeback_bytes="<<written<<" host_cache_bytes="<<
+                 heap.describe(a).cached_host+heap.describe(b).cached_host+heap.describe(c).cached_host;
         }else if(cmd=="peek"||cmd=="poke"){
             exact(cmd=="peek"?3:4);auto* p=get();auto n=heap.describe(p).requested;
             const auto word=number(args[2],0,n/4-1);
@@ -180,7 +244,7 @@ int serve(const endpoint& ep,uint64_t mib){
         try{
             timeouts(peer.value,5);
             std::string answer;
-            try{answer=state.handle(packet_receive(peer.value));}
+            try{answer=state.handle(packet_receive(peer.value,assembly::max_request_bytes));}
             catch(const std::exception& e){answer=std::string("ERR ")+e.what();}
             packet_send(peer.value,answer);
         }catch(const std::exception& e){std::cerr<<"connection: "<<e.what()<<'\n';}
@@ -189,7 +253,7 @@ int serve(const endpoint& ep,uint64_t mib){
     std::cout<<"stopped=yes"<<std::endl;return 0;
 }
 int call(const endpoint& ep,const std::string& request){
-    if(request.size()>512)throw std::invalid_argument("request too long");
+    if(request.size()>assembly::max_request_bytes)throw std::invalid_argument("request too long");
     fd peer(socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0));
     timeouts(peer.value,120);
     check_sys(connect(peer.value,reinterpret_cast<const sockaddr*>(&ep.addr),ep.length)==0,"connect");

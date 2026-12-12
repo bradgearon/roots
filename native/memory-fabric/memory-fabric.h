@@ -207,6 +207,21 @@ public:
     template<class F> void with_allocation(const address& a,bytes n,F&& f) {
         std::lock_guard<std::mutex> l(mutex_);auto& o=find(a,n,true);f(*o.data,a.offset,n);
     }
+    // Validate all regions and hold one lock through a multi-object native operation.
+    // The callback must be synchronous, non-reentrant and retain no native handles.
+    struct native_binding {address base;bytes length;bool writable;};
+    struct native_span {allocation* data;bytes offset,length;};
+    template<class F> void with_allocations(const std::vector<native_binding>& bindings,F&& fn) {
+        if(bindings.empty())throw std::invalid_argument("empty native bindings");
+        std::lock_guard<std::mutex> l(mutex_);
+        std::vector<native_span> spans;spans.reserve(bindings.size());
+        for(const auto& b:bindings){
+            if(!b.length)throw std::invalid_argument("empty native span");
+            auto& o=find(b.base,b.length,b.writable);
+            spans.push_back({o.data.get(),b.base.offset,b.length});
+        }
+        fn(spans);
+    }
     // Trusted synchronous paired access for native transfer providers.
     template<class F> void with_pair(const address& src,const address& dst,bytes n,F&& f) {
         std::lock_guard<std::mutex> l(mutex_);auto& s=find(src,n,false);auto& d=find(dst,n,true);

@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <sstream>
+#include "../memory-fabric/fabric-assembly.h"
 
 namespace roots::memory {
 class fabric_runtime_client {
@@ -36,7 +37,7 @@ private:
     };
     static void check(bool ok,const char* what){if(!ok)throw std::system_error(errno,std::generic_category(),what);}
     std::string call(const std::string& request) const {
-        if(request.size()>512)throw std::invalid_argument("request too long");
+        if(request.size()>assembly::max_request_bytes)throw std::invalid_argument("request too long");
         fd peer(socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0));
         timeval timeout{120,0};
         check(setsockopt(peer.value,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))==0,"receive timeout");
@@ -97,6 +98,24 @@ public:
     }
     std::string increment(const handle& h,unsigned rounds=1) const {
         return guarded("inc "+id(h)+" "+std::to_string(rounds));
+    }
+    // Versioned little-endian SDK wire format. Session checked on both ends.
+    std::string execute(const handle& h,const std::vector<assembly::instruction>& program) const {
+        (void)id(h);
+        return call(assembly::encode(session_,h.id,program));
+    }
+    std::string gemm(const handle& a,const handle& b,const handle& c,assembly::matrix_shape shape,
+                     assembly::matrix_route route=assembly::matrix_route::automatic) const {
+        shape.validate();
+        const char* name=nullptr;
+        switch(route){
+        case assembly::matrix_route::automatic:name="auto";break;
+        case assembly::matrix_route::tensor:name="tensor";break;
+        case assembly::matrix_route::scalar:name="scalar";break;
+        default:throw std::invalid_argument("invalid matrix route");
+        }
+        return guarded("gemm "+id(a)+" "+id(b)+" "+id(c)+" "+std::to_string(shape.m)+" "+
+                       std::to_string(shape.n)+" "+std::to_string(shape.k)+" "+name);
     }
     uint32_t peek(const handle& h,uint64_t index) const {
         return static_cast<uint32_t>(integer(guarded("peek "+id(h)+" "+std::to_string(index)),"value"));

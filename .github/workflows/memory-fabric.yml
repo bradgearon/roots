@@ -2,9 +2,9 @@ name: Roots Memory Fabric
 on:
   push:
     branches: [feature/windows-native-gds]
-    paths: ['native/memory-fabric/**', 'native/peer-dma/**', 'native/windows-nvme-bar/**', 'tests/vulkan-memory-route-*.py', '.github/workflows/memory-fabric.yml']
+    paths: ['native/memory-fabric/**', 'native/linux-fabric-pager/**', 'native/peer-dma/**', 'native/windows-nvme-bar/**', 'tests/vulkan-memory-route-*.py', '.github/workflows/memory-fabric.yml']
   pull_request:
-    paths: ['native/memory-fabric/**', 'native/peer-dma/**', 'native/windows-nvme-bar/**', 'tests/vulkan-memory-route-*.py', '.github/workflows/memory-fabric.yml']
+    paths: ['native/memory-fabric/**', 'native/linux-fabric-pager/**', 'native/peer-dma/**', 'native/windows-nvme-bar/**', 'tests/vulkan-memory-route-*.py', '.github/workflows/memory-fabric.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +24,14 @@ jobs:
       - run: cmake -S native/memory-fabric -B build/memory-fabric
       - run: cmake --build build/memory-fabric --config Release
       - run: ctest --test-dir build/memory-fabric -C Release --output-on-failure
+  assembly-linux-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: native/linux-fabric-pager
+        run: |
+          g++ -std=c++20 -O3 -pthread -Wall -Wextra -Werror fabric-runtime.cpp -ldl -o /tmp/fabric-runtime
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror assembly-runtime-demo.cpp -o /tmp/assembly-runtime-demo
   vulkan:
     runs-on: ubuntu-latest
     steps:

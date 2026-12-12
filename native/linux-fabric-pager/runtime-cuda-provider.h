@@ -1,6 +1,8 @@
 #pragma once
 // Demo-local CUDA provider shared by the router and runtime tests.
 #include "linux-execution-router.h"
+#include "../memory-fabric/fabric-assembly.h"
+#include "runtime-matrix-ptx.h"
 #include <dlfcn.h>
 #include <iostream>
 #include <string>
@@ -15,6 +17,10 @@ struct cuda_api {
     void* increment_module=nullptr; void* increment_kernel=nullptr;
     void* fused_module=nullptr;void* affine_kernel=nullptr;void* sum_kernel=nullptr;
     deviceptr scalar_scratch=0;
+    void* matrix_tensor_module=nullptr;void* matrix_tensor_kernel=nullptr;
+    void* matrix_scalar_module=nullptr;void* matrix_scalar_kernel=nullptr;
+    int matrix_tensor_error=0;
+    int compute_major=0;
     result(*set)(context)=nullptr;
     result(*alloc)(deviceptr*,size_t)=nullptr;
     result(*free_mem)(deviceptr)=nullptr;
@@ -35,6 +41,8 @@ struct cuda_api {
             destroy=symbol<decltype(destroy)>("cuCtxDestroy_v2");
             cuda_check(symbol<result(*)(unsigned)>("cuInit")(0));
             int dev=0;cuda_check(symbol<result(*)(int*,int)>("cuDeviceGet")(&dev,0));
+            // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75.
+            cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_major,75,dev));
             cuda_check(symbol<result(*)(context*,unsigned,int)>("cuCtxCreate_v2")(&ctx,0,dev));
             cuda_check(set(nullptr));
         }catch(...){if(ctx)destroy(ctx);dlclose(lib);throw;}
@@ -55,6 +63,61 @@ public:
     void read(bytes o,void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->download(p,ptr_+o,n));}
     void write(bytes o,const void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->upload(ptr_+o,p,n));}
     struct execution {double setup_ms=0, kernel_ms=0;bool cache_hit=false;};
+    struct matrix_execution : execution {bool tensor=false;int tensor_jit_error=0;};
+    static matrix_execution gemm(cuda_allocation& a,bytes ao,cuda_allocation& b,bytes bo,
+                                 cuda_allocation& c,bytes co,assembly::matrix_shape shape,
+                                 assembly::matrix_route route){
+        shape.validate();
+        check_range(a.n_,ao,shape.a_bytes());check_range(b.n_,bo,shape.b_bytes());check_range(c.n_,co,shape.c_bytes());
+        if(&a==&b||&a==&c||&b==&c||a.api_!=b.api_||a.api_!=c.api_||ao%2||bo%2||co%4)
+            throw std::invalid_argument("matrix requires separate compatible GPU allocations");
+        const bool eligible=shape.tensor_aligned()&&a.api_->compute_major>=7&&ao%32==0&&bo%32==0&&co%32==0;
+        if(route==assembly::matrix_route::tensor&&!eligible)
+            throw std::invalid_argument("tensor route requires sm70+, aligned offsets and dimensions divisible by 16");
+        using clock=std::chrono::steady_clock;
+        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
+        auto& api=*a.api_;cuda_api::scope scope(api);
+        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
+        auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
+        auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
+        auto sync=api.symbol<result(*)()>("cuCtxSynchronize");
+        auto prepare=[&](void*& module,void*& kernel,const char* ptx,const char* name){
+            if(kernel)return 0;
+            void* mod=nullptr;void* fn=nullptr;
+            auto status=load(&mod,ptx);
+            if(status)return status;
+            status=get(&fn,mod,name);
+            if(status){cuda_check(unload(mod));return status;}
+            module=mod;kernel=fn;return 0;
+        };
+        matrix_execution out;
+        auto begin=clock::now();
+        if(eligible&&route!=assembly::matrix_route::scalar){
+            out.cache_hit=api.matrix_tensor_kernel!=nullptr;
+            if(!api.matrix_tensor_error)
+                api.matrix_tensor_error=prepare(api.matrix_tensor_module,api.matrix_tensor_kernel,assembly::matrix_tensor_ptx,"matrix_tensor");
+            out.tensor_jit_error=api.matrix_tensor_error;
+            out.tensor=api.matrix_tensor_kernel!=nullptr;
+            if(!out.tensor&&route==assembly::matrix_route::tensor)cuda_check(api.matrix_tensor_error);
+        }
+        if(!out.tensor){
+            out.cache_hit=api.matrix_scalar_kernel!=nullptr;
+            cuda_check(prepare(api.matrix_scalar_module,api.matrix_scalar_kernel,assembly::matrix_scalar_ptx,"matrix_scalar"));
+        }
+        out.setup_ms=ms(begin);
+        auto ap=a.ptr_+ao,bp=b.ptr_+bo,cp=c.ptr_+co;
+        void* args[]={&ap,&bp,&cp,&shape.m,&shape.n,&shape.k};
+        const uint64_t items=out.tensor?uint64_t(shape.m/16)*(shape.n/16):uint64_t(shape.m)*shape.n;
+        const unsigned units=out.tensor?4:256,threads=out.tensor?128:256;
+        auto kernel=out.tensor?api.matrix_tensor_kernel:api.matrix_scalar_kernel;
+        begin=clock::now();
+        try{
+            cuda_check(launch(kernel,static_cast<unsigned>((items+units-1)/units),1,1,threads,1,1,0,nullptr,args,nullptr));
+            cuda_check(sync());out.kernel_ms=ms(begin);
+        }catch(...){if(sync()!=0)std::abort();throw;}
+        return out;
+    }
     execution increment(bytes off,bytes n,unsigned rounds){
         check_range(n_,off,n);
         if(off%4||n%4||!n||n/4>UINT32_MAX||!rounds)throw std::invalid_argument("kernel geometry");
