@@ -1,4 +1,5 @@
 #include "vulkan-provider.h"
+#include "arena-provider.h"
 #include <iostream>
 using namespace roots::memory;
 int main() {
@@ -33,7 +34,15 @@ int main() {
             std::vector<unsigned char> in(1024*1024),out(in.size());for(size_t i=0;i<in.size();++i)in[i]=static_cast<unsigned char>((i*13+i/4096)%251);
             f.upload(a,in.data(),in.size());f.download(a,out.data(),out.size());if(in!=out)throw std::runtime_error("Vulkan byte mismatch");
             f.with_allocation(a,in.size(),[](allocation& b,bytes,bytes){if(!dynamic_cast<vulkan_allocation&>(b).buffer())throw std::runtime_error("missing buffer");});
-            f.release(a);
+            auto released=f.release_and_trim(a);
+            if(released.logical_released!=in.size()||released.cached_capacity_trimmed||f.stats("vk").allocated)throw std::runtime_error("dedicated release accounting");
+            auto arena=std::make_shared<arena_provider>(std::make_shared<vulkan_provider>(selected,device),4*1024*1024,8*1024*1024);
+            f.add_device("pooled",arena,8*1024*1024);
+            auto x=f.allocate("pooled",in.size()),y=f.allocate("pooled",in.size());
+            f.upload(y,in.data(),in.size());
+            if(f.release_and_trim(x).cached_capacity_trimmed!=0)throw std::runtime_error("trim freed a live slab");
+            f.download(y,out.data(),out.size());if(in!=out)throw std::runtime_error("live neighbor damaged");
+            if(f.release_and_trim(y).cached_capacity_trimmed!=4*1024*1024||arena->stats().reserved)throw std::runtime_error("empty Vulkan slab retained");
         }
         std::cout<<"Vulkan mapped allocation and byte round-trip passed (not GPU readback or peer DMA qualification)\n";result=0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";}
