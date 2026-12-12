@@ -40,7 +40,8 @@ private:
             pager.reset();
             if(source){try{f.release(*source);}catch(...){std::terminate();}}
         }
-        unsigned char* data(){return pager?pager->writable_data():host.get();}
+        // In tracked mode the returned address is a read-only view/identity.
+        unsigned char* data(){return pager?const_cast<unsigned char*>(pager->data()):host.get();}
     };
     fabric& f_;
     options opt_;
@@ -55,8 +56,8 @@ public:
         const long p=sysconf(_SC_PAGESIZE);
         if(p<=0)throw std::runtime_error("page size unavailable");
         page_=static_cast<size_t>(p);
-        if(opt_.pager.tracked_writes||!opt_.pager.max_block||opt_.pager.max_block%page_)
-            throw std::invalid_argument("heap requires raw writable, page-aligned pager options");
+        if(!opt_.pager.max_block||opt_.pager.max_block%page_)
+            throw std::invalid_argument("heap requires page-aligned pager options");
     }
     linux_fabric_heap(const linux_fabric_heap&)=delete;
     linux_fabric_heap& operator=(const linux_fabric_heap&)=delete;
@@ -87,6 +88,20 @@ public:
         if(!blocks_.emplace(ptr,std::move(b)).second)throw std::logic_error("duplicate heap address");
         return ptr;
     }
+    // Tracked paged objects must be modified through this method, not raw
+    // stores. Ordinary RAM and legacy untracked mappings retain raw access.
+    void write_bytes(unsigned char* ptr,size_t off,const void* src,size_t n){
+        auto& b=*blocks_.at(ptr);
+        check_range(b.requested,off,n);
+        if(!n)return;
+        if(!src)throw std::invalid_argument("null write source");
+        if(b.pager&&opt_.pager.tracked_writes)b.pager->write_bytes(off,src,n);
+        else std::memcpy(ptr+off,src,n);
+    }
+    bool tracked(const unsigned char* ptr) const {
+        return opt_.pager.tracked_writes&&bool(blocks_.at(const_cast<unsigned char*>(ptr))->pager);
+    }
+    size_t page_size() const noexcept{return page_;}
     void free_quiescent(unsigned char* ptr){
         if(!ptr)return;
         if(!blocks_.erase(ptr))throw std::invalid_argument("unknown heap pointer");
