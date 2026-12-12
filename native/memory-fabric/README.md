@@ -232,3 +232,20 @@ from ingress and adjusted load time; reference reads affect OS cache
 state. All modes share the same retained RAM ring. Report streamed bytes,
 new staging allocations, retained staging allocation size (including
 alignment slack), and copy time. These changes do not enable direct DMA.
+
+### GPU-native copies and ordered RPC windows
+
+vulkan-copy.h provides a reusable command pool/fence context and explicit
+copy(fabric, source, destination, byte_count), using vkCmdCopyBuffer across
+segmented/arena-backed buffers on the same VkDevice. Caller must supply
+an exclusively synchronized transfer-capable queue and establish prior
+GPU completion and queue ownership. Unsupported, unaligned or overlapping
+ranges return false before submission; callers can then use fabric.transfer
+for its bounded staged memmove semantics. No cross-GPU copy is implied.
+
+rpc::pull_windowed accepts a bounded ordered window exchange callback
+(default 8, maximum 16 one-MiB replies), checks every reply before upload,
+and rolls back incomplete allocations. DesktopMemoryRpcChannel now has a
+matching concurrent writer/reader adapter for dedicated negotiated private
+sessions; server serves frames in order. It is not yet wired to a live Axon
+route or native host bridge. No network speed measured by loopback tests.

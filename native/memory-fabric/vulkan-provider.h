@@ -52,6 +52,7 @@ public:
     vulkan_allocation& operator=(const vulkan_allocation&)=delete;
     ~vulkan_allocation() override {cleanup();}
     VkBuffer buffer() const noexcept {return buffer_;}
+    VkDevice device() const noexcept {return device_;}
     void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return static_cast<unsigned char*>(mapping_)+host_size(o);}
     void finish_mapped_write() noexcept override {
 #if defined(_M_X64) || defined(__x86_64__)

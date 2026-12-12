@@ -73,6 +73,22 @@ int main(int argc,char** argv){
         auto token=exported.grant("peer-A",replica,input.size(),std::chrono::seconds(60));
         auto received=rpc::pull(segments,"seg",token,[&](const rpc::packet& p){return exported.handle("peer-A",p);},1024,79);
         segments.download(received,actual.data(),actual.size());CHECK(input==actual);
+        auto lease=exported.grant("peer-A",replica,input.size(),std::chrono::seconds(60));
+        std::size_t max_seen=0;
+        auto exchange=[&](const std::vector<rpc::packet>& requests){
+            max_seen=std::max(max_seen,requests.size());std::vector<rpc::packet> replies;
+            for(auto& p:requests)replies.push_back(exported.handle("peer-A",p));return replies;
+        };
+        auto piped=rpc::pull_windowed(segments,"seg",lease,exchange,1024,31,4);
+        segments.download(piped,actual.data(),actual.size());CHECK(input==actual&&max_seen==4);
+        segments.release(piped);
+        auto malformed=exported.grant("peer-A",replica,input.size(),std::chrono::seconds(60));
+        auto before=segments.stats("seg").allocated;
+        rejects([&]{rpc::pull_windowed(segments,"seg",malformed,[&](const std::vector<rpc::packet>& requests){
+            auto replies=exchange(requests);if(requests.size()>1)replies.pop_back();return replies;
+        },1024,31,4);});
+        CHECK(segments.stats("seg").allocated==before);
+        exported.revoke(malformed);
         segments.release(obj);segments.release(replica);
         CHECK(segments.release_and_trim(received).cached_capacity_trimmed>0);
         CHECK(arena->stats().reserved==0);

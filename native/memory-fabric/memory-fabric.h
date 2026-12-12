@@ -181,6 +181,11 @@ public:
     template<class F> void with_allocation(const address& a,bytes n,F&& f) {
         std::lock_guard<std::mutex> l(mutex_);auto& o=find(a,n,true);f(*o.data,a.offset,n);
     }
+    // Trusted synchronous paired access for native transfer providers.
+    template<class F> void with_pair(const address& src,const address& dst,bytes n,F&& f) {
+        std::lock_guard<std::mutex> l(mutex_);auto& s=find(src,n,false);auto& d=find(dst,n,true);
+        f(*s.data,src.offset,*d.data,dst.offset,n);
+    }
     // Read-only ordinary file import. Bounded staging; no raw-device I/O.
     address load_file(const std::string& hw,const std::filesystem::path& path) {
         std::lock_guard<std::mutex> l(mutex_);std::ifstream in(path,std::ios::binary|std::ios::ate);
