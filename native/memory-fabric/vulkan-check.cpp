@@ -1,6 +1,7 @@
 #include "vulkan-provider.h"
 #include "arena-provider.h"
 #include "segmented-provider.h"
+#include "vulkan-copy.h"
 #include <iostream>
 using namespace roots::memory;
 int main() {
@@ -54,7 +55,16 @@ int main() {
                 a.visit_spans(o,n,[&](allocation& p,bytes,bytes k){if(!dynamic_cast<vulkan_allocation&>(p).buffer()||k!=256*1024)throw std::runtime_error("native segment");++count;});
                 if(count!=4)throw std::runtime_error("segment count");
             });
-            f.release(z);
+            VkQueue native_queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,queue,0,&native_queue);
+            vulkan_copy_context copies(device,native_queue,queue);
+            auto target=f.allocate("segmented",in.size());
+            // Different segment boundaries in the source and destination.
+            if(!copies.copy(f,z,target,in.size()))throw std::runtime_error("native segmented copy unavailable");
+            f.download(target,out.data(),out.size());
+            if(in!=out)throw std::runtime_error("native segmented copy mismatch");
+            if(copies.copy(f,z,fabric::offset(z,4),in.size()-4))throw std::runtime_error("overlap accepted");
+            if(copies.copy(f,fabric::offset(z,1),target,in.size()-4))throw std::runtime_error("unaligned copy accepted");
+            f.release(target);f.release(z);
         }
         std::cout<<"Vulkan mapped allocation and byte round-trip passed (not GPU readback or peer DMA qualification)\n";result=0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";}

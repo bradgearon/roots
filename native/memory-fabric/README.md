@@ -252,3 +252,55 @@ No kernel driver, privileged memory access, GPU eviction or DMA registration.
 --watch polls snapshots (Ctrl+C to stop); no ETW event tracing yet.
 NVML correlation, Vulkan UUID crosswalk and deduplicated allocation inventory
 are future extensions. CLI tests validate parsing without requiring a GPU.
+
+### Reusable staging and streaming copy experiment
+
+An optional windows_ingress_context owns a reusable bounded RAM staging
+ring and event slots, serializing imports using that ring. Supply a shared
+context for async jobs; trim releases retained RAM between loads when
+required. Normal copies remain the default. The existing x64 streaming
+store implementation is now selectable in the full-file benchmark:
+
+    .\\build\\memory-fabric\\Release\\roots-memory-fabric-bench.exe R:\\models\\llm\\gemma-4-E4B-it-Q6_K.gguf 0 1024 3 compare
+
+Compare runs alternate normal/streaming in ABBA order, with exact byte
+verification on every trial. Before each load a qualification-only hook
+writes the bitwise inverse of the reference file to the destination, so
+old data cannot conceal an incomplete reload. Poison time is excluded
+from ingress and adjusted load time; reference reads affect OS cache
+state. All modes share the same retained RAM ring. Report streamed bytes,
+new staging allocations, retained staging allocation size (including
+alignment slack), and copy time. These changes do not enable direct DMA.
+
+### GPU-native copies and ordered RPC windows
+
+vulkan-copy.h provides a reusable command pool/fence context and explicit
+copy(fabric, source, destination, byte_count), using vkCmdCopyBuffer across
+segmented/arena-backed buffers on the same VkDevice. Caller must supply
+an exclusively synchronized transfer-capable queue and establish prior
+GPU completion and queue ownership. Unsupported, unaligned or overlapping
+ranges return false before submission; callers can then use fabric.transfer
+for its bounded staged memmove semantics. No cross-GPU copy is implied.
+
+rpc::pull_windowed accepts a bounded ordered window exchange callback
+(default 8, maximum 16 one-MiB replies), checks every reply before upload,
+and rolls back incomplete allocations. DesktopMemoryRpcChannel now has a
+matching concurrent writer/reader adapter for dedicated negotiated private
+sessions; server serves frames in order. It is not yet wired to a live Axon
+route or native host bridge. No network speed measured by loopback tests.
+
+### Predictive residency
+
+residency.h wraps an owning async_fabric with a bounded versioned-file
+catalog and logical resident byte budget. Demand callbacks use a resident
+object within the worker, and demand eviction chooses speculative objects
+first then LRU. Explicit prefetch and prefetch_predicted jobs never evict
+previously demanded objects. A bounded 16-target transition counter per
+catalog entry learns the next demanded object; require at least two
+observations and a strict majority before predicting. This is an advisory
+predictor with explicit queued prefetch calls, not an automatic engine
+integration or a priority scheduler. Callers must provide immutable/versioned
+file keys and finish all native work within each callback. Optional loader
+callback can select Windows ingress with a shared staging context. Logical
+budget does not guarantee physical driver budget or arena availability.
+No exported raw handles or remote grants are managed by this cache.

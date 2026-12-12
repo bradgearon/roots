@@ -36,6 +36,10 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND ROOTS_MEMORY_FABRIC_VULKAN)
   target_link_libraries(roots-memory-fabric-bench PRIVATE roots-memory-fabric-vulkan)
 endif()
 
+add_executable(roots-memory-fabric-residency-check residency-check.cpp)
+target_link_libraries(roots-memory-fabric-residency-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-residency COMMAND roots-memory-fabric-residency-check "${CMAKE_CURRENT_BINARY_DIR}/residency-fixture")
+
 # Standalone read-only GPU memory diagnostics. No Vulkan/CUDA dependency.
 if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   add_executable(hardware hardware.cpp)
