@@ -1,6 +1,8 @@
 #pragma once
 #include "../peer-dma/transfer-address.h"
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -37,6 +39,10 @@ public:
     // Trusted synchronous ingress only. Never pass a GPU mapping directly to ReadFile.
     virtual void* mapped_write(bytes,bytes) { return nullptr; }
     virtual void finish_mapped_write() noexcept {}
+    // Opt-in ordinary CPU destination, never a device mapping. The caller
+    // holds the fabric lock; pointer must cover the entire range and remain
+    // valid for the synchronous read. Not an OS/DMA registration.
+    virtual void* direct_host_destination(bytes,bytes) {return nullptr;}
     // Visit contiguous native subranges in logical byte order. The visitor
     // is synchronous and cannot retain references or reenter the fabric.
     using span_visitor=std::function<void(allocation&,bytes,bytes)>;
@@ -56,6 +62,7 @@ class ram_allocation final : public allocation {
 public:
     explicit ram_allocation(bytes n) : data_(host_size(n)) {}
     void* mapped_write(bytes o,bytes n) override {check_range(data_.size(),o,n);return data_.data()+host_size(o);}
+    void* direct_host_destination(bytes o,bytes n) override {return mapped_write(o,n);}
     void read(bytes o, void* p, std::size_t n) override {
         check_range(data_.size(),o,n); if(n) std::memcpy(p,data_.data()+host_size(o),n);
     }
@@ -77,6 +84,7 @@ public:
 struct usage { bytes budget, allocated; };
 struct release_result { bytes logical_released, cached_capacity_trimmed; };
 struct transfer_result { bytes moved; bool provider_copy; }; // NOT a peer-DMA claim
+struct replication_metrics {double allocation_ms=0,transfer_ms=0;bytes direct_host_bytes=0,staged_bytes=0;bool provider_copy=false;};
 class fabric {
     struct device { std::shared_ptr<provider> impl; bytes budget, used=0; };
     struct object { region bounds; std::unique_ptr<allocation> data; };
@@ -117,9 +125,20 @@ class fabric {
         }
         objects_.erase(a.registration_id);d.used-=n;
     }
-    transfer_result transfer_locked(const address& src,const address& dst,bytes n) {
+    transfer_result transfer_locked(const address& src,const address& dst,bytes n,replication_metrics* metrics=nullptr) {
         auto& s=find(src,n,false);auto& d=find(dst,n,true);
-        if(d.data->copy_from(*s.data,src.offset,dst.offset,n)) return {n,true};
+        if(d.data->copy_from(*s.data,src.offset,dst.offset,n)) {if(metrics)metrics->provider_copy=true;return {n,true};}
+        // A separate device-memory source and opt-in ordinary RAM destination
+        // have independent backing by provider contract. Do not use this
+        // shortcut for same-object or potentially overlapping CPU copies.
+        if(&s!=&d && s.bounds.space==address_space::device_memory && d.bounds.space==address_space::system_memory){
+            if(auto* ptr=d.data->direct_host_destination(dst.offset,n)){
+                s.data->read(src.offset,ptr,host_size(n));d.data->finish_mapped_write();
+                if(metrics)metrics->direct_host_bytes=n;
+                return {n,false}; // no provider-native copy or peer DMA claim
+            }
+        }
+        if(metrics)metrics->staged_bytes=n;
         std::vector<unsigned char> scratch(host_size(std::min<bytes>(chunk_,n)));
         const bool backward=&s==&d && dst.offset>src.offset && dst.offset-src.offset<n;
         for(bytes done=0;done<n;) {
@@ -166,9 +185,16 @@ public:
         std::lock_guard<std::mutex> l(mutex_);find(a,n,false).data->read(a.offset,dst,n);
     }
     transfer_result transfer(const address& src,const address& dst,bytes n) { std::lock_guard<std::mutex> l(mutex_);return transfer_locked(src,dst,n); }
-    address replicate(const address& src,const std::string& hw,bytes n) {
-        std::lock_guard<std::mutex> l(mutex_);find(src,n,false);auto dst=allocate_locked(hw,n);
-        try { transfer_locked(src,dst,n); } catch(...) { release_locked(dst);throw; } return dst;
+    address replicate(const address& src,const std::string& hw,bytes n,replication_metrics* metrics=nullptr) {
+        using clock=std::chrono::steady_clock;
+        std::lock_guard<std::mutex> l(mutex_);find(src,n,false);
+        if(metrics)*metrics={};
+        auto start=clock::now();auto dst=allocate_locked(hw,n);
+        if(metrics)metrics->allocation_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        start=clock::now();
+        try { transfer_locked(src,dst,n,metrics); } catch(...) { release_locked(dst);throw; }
+        if(metrics)metrics->transfer_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        return dst;
     }
     void publish(std::string name,const address& a) {
         std::lock_guard<std::mutex> l(mutex_);find(a,1,false);
