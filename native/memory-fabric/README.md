@@ -94,6 +94,18 @@ Padded live/reserved payload bytes are reported separately from fabric
 logical bytes; driver allocation overhead is additional. No implicit
 migration or eviction of live objects.
 
+Use `memory.release_and_trim(address)` to invalidate an exact live base
+address and return all empty slabs on that registered provider to its
+backing allocator in the same serialized operation. The result reports
+`logical_released` and `cached_capacity_trimmed` separately; neither is
+an exact driver residency counter. Dedicated Vulkan objects are already
+freed on destruction. Shared slabs remain allocated while any slice is
+live. `memory.trim("gpu0")` trims without releasing live objects. The
+async wrapper exposes both operations as FIFO futures. Interior/stale
+addresses are rejected, published aliases are removed, and all native
+work must have completed before release. These are owner-local operations,
+not raw GPU address or remote free commands.
+
 async-fabric.h provides one owning FIFO worker, bounded pending job count
 (default 32, plus one executing), futures, prefetch, upload, download,
 transfer, release, publish and resolve. Futures propagate failure. The
