@@ -314,6 +314,32 @@ public:
     // exclusive model-load synchronization scope. This does not allocate
     // destination memory or perform the cross-family compute handoff.
     struct native_range {bytes file_offset;VkBuffer buffer;bytes buffer_offset,length;};
+    // Synthetic publication into caller-owned, unused allocations.
+    // No file read, no readback, no retained model contents. Every
+    // destination byte will be replaced by the actual loader.
+    gpu_ingress_result prewarm_native_ranges(const std::vector<native_range>& ranges){
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!rolling_||ranges.empty())throw std::invalid_argument("native prewarm configuration");
+        std::vector<piece> pieces;bytes total=0;
+        for(const auto& r:ranges){
+            if(!r.buffer||!r.length||r.buffer_offset%4||r.length%4||
+               r.length>UINT64_MAX-r.buffer_offset||r.length>UINT64_MAX-total)
+                throw std::invalid_argument("native prewarm range");
+            total+=r.length;
+            for(bytes at=0;at<r.length;){
+                const auto k=std::min<bytes>(chunk_,r.length-at);
+                if(pieces.size()>=1048576)throw std::length_error("native prewarm plan too large");
+                pieces.push_back({0,r.buffer,r.buffer_offset+at,k,false});at+=k;
+            }
+        }
+        gpu_ingress_result result(address{});result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
+        const auto start=clock::now();
+        std::memset(host_,0,host_size(capacity_));
+        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result,pass::gpu_only);
+        result.ingress_ms=ms(start);
+        if(result.gpu_bytes!=total||result.requests)throw std::runtime_error("native prewarm incomplete");
+        return result;
+    }
     gpu_ingress_result load_native_ranges(HANDLE file,std::size_t alignment,const std::vector<native_range>& ranges){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||!alignment||alignment>chunk_||chunk_%alignment||reinterpret_cast<uintptr_t>(host_)%alignment||

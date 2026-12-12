@@ -28,7 +28,7 @@ int main(int argc,char ** argv) {
         auto * reg=ggml_backend_reg_by_name("Vulkan");
         const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
         const bool gpu_cache=reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_cache_trim_v1");
-        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 fast_initial_load=1 metadata_cache=1 gpu_ingress_cache=%d\n",int(ok),int(gpu_cache));
+        std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 fast_initial_load=1 metadata_cache=1 gpu_ingress_cache=%d prewarm=%d\n",int(ok),int(gpu_cache),int(reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_prewarm_v1")));
         return ok?0:1;
     }
     const bool fast_reloads=argc==6 && std::strcmp(argv[5],"--fast-reloads")==0;
@@ -61,6 +61,10 @@ int main(int argc,char ** argv) {
         pool_scope pool;
         if(mib && !llama_wds_vulkan_pool_begin(mib*1024ull*1024))
             throw std::runtime_error("pool session failed");
+        if(const char* profile=std::getenv("WDS_NVME_PREWARM_BUFFER_BYTES")){
+            if(!fast_reloads||!mib||!llama_wds_vulkan_pool_prepare(name.c_str(),profile))
+                throw std::runtime_error("explicit startup prewarm failed");
+        }
         // The final A -> A forces an exact allocation-size reuse opportunity
         // even when B's layout differs. Report actual hits; never assume.
         std::vector<std::string> sequence={argv[1],argv[2],argv[1],argv[1]};

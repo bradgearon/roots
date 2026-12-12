@@ -15,6 +15,10 @@ struct llama_wds_vulkan_pool_stats {
 };
 extern "C" {
 LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes);
+// Optional exclusive startup reservation using exact buffer capacities
+// from a prior layout report. CSV decimal bytes, no model file contents.
+// Requires an empty pool and GPU publication cache; 1 success, 0 failure.
+LLAMA_API int llama_wds_vulkan_pool_prepare(const char * device_name,const char * buffer_bytes_csv);
 LLAMA_API int llama_wds_vulkan_pool_get_stats(struct llama_wds_vulkan_pool_stats * out);
 LLAMA_API void llama_wds_vulkan_pool_trim();
 LLAMA_API void llama_wds_vulkan_pool_end();

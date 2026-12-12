@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -107,6 +108,11 @@ public:
             return reject("missing_pool_backend_callback");
         if(!llama_wds_vulkan_pool_begin(cfg.budget_bytes())) return reject("pool_begin_failed");
         started=true;
+        if(const char* profile=std::getenv("WDS_NVME_PREWARM_BUFFER_BYTES")){
+            if(on("WDS_LLAMA_VULKAN_BAR_VERIFY")||
+               !llama_wds_vulkan_pool_prepare(ggml_backend_dev_name(p.devices[0]),profile))
+                return reject("explicit_startup_prewarm_failed");
+        }
         std::fprintf(stderr,"WDS Vulkan server residency: event=begin budget_bytes=%llu warm_seconds=%llu\n",
             (unsigned long long)cfg.budget_bytes(),(unsigned long long)cfg.warm_seconds);
         std::fflush(stderr);return true;

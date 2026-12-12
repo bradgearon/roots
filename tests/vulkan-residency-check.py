@@ -163,11 +163,16 @@ def main():
     p.add_argument("--pool-mib",type=int,default=4096)
     p.add_argument("--timeout",type=int,default=600)
     p.add_argument("--pool-only",action="store_true",help="Diagnose pool release without repeating the no-pool control; not full A/B qualification")
+    p.add_argument("--prewarm-buffer-bytes",help="CSV of exact prior weight buffer capacities; prepare before timed first load (requires --fast-reloads --gpu-publication-cache --pool-only).")
     p.add_argument("--gpu-publication-cache",action="store_true",help="Test real GPU publication and staging ring reuse on four exclusive loads; requires --pool-only.")
     p.add_argument("--fast-reloads",action="store_true",help="Skip full byte readback on every load, including the initial load; compare repeated greedy tokens.")
     p.add_argument("--compare-metadata-cache",action="store_true",help="Same-pool A/B: cache disabled then enabled; requires --pool-only")
     p.add_argument("--no-metadata-cache",action="store_true",help="Disable parsed GGUF/vocabulary caching for this run")
     opt=p.parse_args()
+    if opt.prewarm_buffer_bytes and (not opt.fast_reloads or not opt.gpu_publication_cache or not opt.pool_only):
+        p.error("--prewarm-buffer-bytes requires --fast-reloads --gpu-publication-cache --pool-only")
+    if opt.prewarm_buffer_bytes and not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*){0,255}",opt.prewarm_buffer_bytes):
+        p.error("prewarm profile must contain positive decimal byte capacities")
     if opt.gpu_publication_cache and (not opt.pool_only or opt.compare_metadata_cache):
         p.error("--gpu-publication-cache requires --pool-only without metadata comparison")
     if opt.compare_metadata_cache and (not opt.pool_only or opt.no_metadata_cache):
@@ -190,6 +195,8 @@ def main():
             args=[str(exe),str(a),str(b),opt.device,str(mib)]
             if opt.fast_reloads: args.append("--fast-reloads")
             env=os.environ.copy()
+            env.pop("WDS_NVME_PREWARM_BUFFER_BYTES",None)
+            if opt.prewarm_buffer_bytes: env["WDS_NVME_PREWARM_BUFFER_BYTES"]=opt.prewarm_buffer_bytes
             if opt.gpu_publication_cache:
                 env.update({"WDS_NVME_GPU_PUBLICATION":"1","WDS_NVME_GPU_PUBLICATION_FAST":"1","WDS_NVME_GPU_PUBLICATION_CACHE":"1",
                             "WDS_NVME_INFLIGHT_MIB":str(budget_mib)})
@@ -213,6 +220,8 @@ def main():
     print(probe.stdout,flush=True)
     if probe.returncode or "backend_v7=1" not in probe.stdout:
         p.error("Pool-v7 backend not loaded; rebuild matching binaries with -ResidencyCheck")
+    if opt.prewarm_buffer_bytes and "prewarm=1" not in probe.stdout:
+        p.error("Prewarm support missing; rebuild with -ResidencyCheck")
     if opt.gpu_publication_cache and "gpu_ingress_cache=1" not in probe.stdout:
         p.error("GPU ingress cache support missing; rebuild matching DLLs with -ResidencyCheck")
     if opt.fast_reloads and ("fast_reloads=1" not in probe.stdout or "fast_initial_load=1" not in probe.stdout):
@@ -228,9 +237,16 @@ def main():
               and r[-1]["hits"]>0 and r[-1]["reused_bytes"]>0)
     if opt.gpu_publication_cache:
         details=[row for x in r for row in x["gpu_publication_details"]]
-        cache_ok=(len(r)==4 and all(x["gpu_publication_bytes"]>0 and x["gpu_publication_details"] for x in r)
+        prewarm_rows=re.findall(r"WDS Vulkan pool prewarm: ([^\r\n]+)",Path(pooled["log"]).read_text(encoding="utf-8",errors="replace"))
+        prewarm=dict(re.findall(r"(\w+)=([\d.]+)",prewarm_rows[0])) if len(prewarm_rows)==1 else {}
+        pooled["prewarm"]=prewarm
+        prewarm_ok=(not opt.prewarm_buffer_bytes or
+                    (bool(prewarm) and int(prewarm.get("bytes",0))==sum(map(int,opt.prewarm_buffer_bytes.split(",")))
+                     and int(prewarm.get("buffers",0))==len(opt.prewarm_buffer_bytes.split(","))
+                     and bool(r) and r[0]["hits"]==int(prewarm["buffers"]) and r[0]["misses"]==0))
+        cache_ok=(prewarm_ok and len(r)==4 and all(x["gpu_publication_bytes"]>0 and x["gpu_publication_details"] for x in r)
                   and bool(details) and all(x.get("cache_enabled")=="1" for x in details)
-                  and details[0].get("cache_hit")=="0" and all(x.get("cache_hit")=="1" for x in details[1:])
+                  and details[0].get("cache_hit")==("1" if opt.prewarm_buffer_bytes else "0") and all(x.get("cache_hit")=="1" for x in details[1:])
                   and "WDS Vulkan GPU ingress cache: trimmed=1" in Path(pooled["log"]).read_text(encoding="utf-8",errors="replace"))
         pooled["gpu_ingress_cache_observed"]=cache_ok
         observed=observed and cache_ok

@@ -908,3 +908,34 @@ All three server loads skip readback in this mode. The device-owned
 256 MiB RAM staging ring is expected to survive weight pool expiry;
 this test does not implement automatic staging expiry or live inference
 paging. No physical peer DMA claim.
+
+## Startup prewarm using existing GGUF allocation profile (opt-in)
+
+All-pass fast run: first model load 2016.098 ms, warm median 702.725 ms,
+peak admitted weight throughput 6.133 GB/s, all four passes completed with
+no readback, identical greedy output and actual ring/pool reuse. The
+first transfer had 264.816 ms ring setup and 1380.428 ms rolling ingress;
+preparation is intended to move some first-use cost ahead of the request.
+
+The new explicit WDS_NVME_PREWARM_BUFFER_BYTES CSV lists exact reusable
+weight allocation capacities (decimal bytes), not a new model format.
+A startup pool owner reserves those buffers within its existing budget,
+creates the same mapped staging ring, and publishes synthetic zeroes via
+the actual transfer queue into the entire unused capacity. No model file
+read, no readback, no verification, no duplicate destination arena. The
+normal loader must overwrite all admitted weight data and still validates
+file identity and transfer completion. No live model memory is touched.
+The preparation cost, synthetic bytes and transfer submissions are logged
+separately. The same-process test excludes prewarm from its first timed
+model load; server initial readiness includes preparation. The profile
+must match the actual layout, is not automatically inferred, and can
+consume up to the configured pool budget before any model is requested.
+
+For the tested RTX 5080 / Gemma E4B profile (four actual returned buffers):
+    python tests/vulkan-residency-check.py --engine <roots-vulkan-residency-check.exe> --model <gguf> --device Vulkan0 --pool-mib 4096 --pool-only --gpu-publication-cache --fast-reloads --prewarm-buffer-bytes 1072910336,1068797952,1068793856,853889024
+
+Server owner supports the same environment profile on eligible standalone
+startup with the existing residency pool and fast GPU cache enabled.
+The server lifecycle test accepts --prewarm-buffer-bytes with --fast
+and --gpu-publication-cache. No live Roots/Astro service integration yet;
+no guarantee of physical residency or cold-load throughput improvement.

@@ -115,10 +115,10 @@ static int wds_vk_gpu_cache_trim(ggml_backend_dev_t device) {
         return 1;
     }catch(...){return -1;}
 }
-static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
-                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
+static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,bool prewarm) {
     using namespace roots::memory;
-    if(!stats||!ranges||!count||count>8192||!alignment||!chunk||chunk%alignment)return 0;
+    if(!stats||!ranges||!count||count>8192||!alignment||!chunk||chunk%alignment||(!prewarm&&!file))return 0;
     *stats={};
     vk_device dev;
     std::vector<vk_buffer> retained;
@@ -129,7 +129,8 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
             if(!owner||!ggml_backend_buffer_is_vk(owner)||!r.bytes||r.bytes%4||r.buffer_offset%4||
                 r.file_offset%alignment||r.bytes%alignment||
                 r.buffer_offset>ggml_backend_buffer_get_size(owner)||r.bytes>ggml_backend_buffer_get_size(owner)-r.buffer_offset||
-                ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS)return 0;
+                (prewarm?ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_ANY:
+                         ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS))return 0;
             auto *ctx=static_cast<ggml_backend_vk_buffer_context *>(owner->context);
             if(!ctx||!ctx->wds_owned_allocation||!ctx->dev_buffer)return 0;
             auto buf=ctx->dev_buffer;
@@ -158,6 +159,7 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
     const auto setup_start=std::chrono::steady_clock::now();
     const char* cache_env=std::getenv("WDS_NVME_GPU_PUBLICATION_CACHE");
     const bool cache_enabled=cache_env&&std::strcmp(cache_env,"1")==0;
+    if(prewarm&&!cache_enabled)return 0;
     bool cache_hit=false;
     std::shared_ptr<wds_vk_ingress_cache> context;
     try{
@@ -187,7 +189,7 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
     try{
         const auto start=std::chrono::steady_clock::now();
         const double setup_ms=std::chrono::duration<double,std::milli>(start-setup_start).count();
-        auto result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        auto result=prewarm?context->ring->prewarm_native_ranges(plan):context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
         // All source slot fences have completed. Signal on the transfer
         // queue, acquire visibility on compute, wait before publishing.
         // Concurrent sharing handles ownership; this semaphore handles
@@ -208,8 +210,8 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
         const auto families=dev->physical_device.getQueueFamilyProperties();
         const auto family=transfer.queue_family_index;
         const auto flags=family<families.size()?static_cast<VkQueueFlags>(families[family].queueFlags):0;
-        std::fprintf(stderr,"WDS Vulkan GPU ingress detail: transfer_family=%u compute_family=%u queue_flags=0x%x dedicated_transfer=%d cache_enabled=%d cache_hit=%d setup_ms=%.3f rolling_ms=%.3f handoff_ms=%.3f storage_submit_ms=%.3f storage_wait_ms=%.3f gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f peak_io_bytes=%zu peak_gpu_pending=%zu peak_slots_busy=%zu fence_timeouts=%llu\n",
-            family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),int(cache_enabled),int(cache_hit),setup_ms,result.ingress_ms,
+        std::fprintf(stderr,"WDS Vulkan GPU %s detail: transfer_family=%u compute_family=%u queue_flags=0x%x dedicated_transfer=%d cache_enabled=%d cache_hit=%d setup_ms=%.3f rolling_ms=%.3f handoff_ms=%.3f storage_submit_ms=%.3f storage_wait_ms=%.3f gpu_submit_ms=%.3f gpu_fence_wait_ms=%.3f peak_io_bytes=%zu peak_gpu_pending=%zu peak_slots_busy=%zu fence_timeouts=%llu\n",
+            prewarm?"prewarm":"ingress",family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),int(cache_enabled),int(cache_hit),setup_ms,result.ingress_ms,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-handoff_start).count(),result.submit_ms,result.wait_ms,result.gpu_submit_ms,result.gpu_fence_wait_ms,
             result.peak_io_bytes,result.peak_gpu_pending,result.peak_slots_busy,(unsigned long long)result.fence_timeouts);
         std::fflush(stderr);cleanup();return 1;
@@ -218,10 +220,19 @@ static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_rang
         std::fprintf(stderr,"WDS Vulkan GPU ingress fatal: %s\n",e.what());return -1;
     }catch(...){(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();return -1;}
 }
+static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
+    return wds_vk_gpu_publish_impl(file,alignment,ranges,count,chunk,depth,budget,stats,false);
+}
+static int wds_vk_gpu_prewarm(void *,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
+    return wds_vk_gpu_publish_impl(nullptr,alignment,ranges,count,chunk,depth,budget,stats,true);
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
+    if (name && strcmp(name,"wds_vk_gpu_prewarm_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prewarm);
     if (name && strcmp(name,"wds_vk_gpu_publish_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);

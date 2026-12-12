@@ -217,6 +217,57 @@ extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes
         return 1;
     } catch (...) { return 0; }
 }
+extern "C" LLAMA_API int llama_wds_vulkan_pool_prepare(const char * device_name,const char * buffer_bytes_csv) {
+    if(!active_pool||!active_pool->idle.empty()||!device_name||!buffer_bytes_csv||!*buffer_bytes_csv||
+        !gpu_publication_requested()||!enabled("WDS_NVME_GPU_PUBLICATION_CACHE"))return 0;
+    try{
+        const auto start=std::chrono::steady_clock::now();
+        auto& p=*active_pool;
+        std::vector<size_t> sizes;uint64_t total=0,n=0;bool digits=false;
+        for(const char* c=buffer_bytes_csv;;++c){
+            if(*c>='0'&&*c<='9'){
+                const unsigned digit=unsigned(*c-'0');
+                if(n>(UINT64_MAX-digit)/10)return 0;
+                n=n*10+digit;digits=true;continue;
+            }
+            if((*c!=','&&*c!='\0')||!digits||!n||n%4||n>SIZE_MAX||n>p.budget-total||sizes.size()>=256)return 0;
+            sizes.push_back(size_t(n));total+=n;n=0;digits=false;
+            if(!*c)break;
+        }
+        auto* dev=ggml_backend_dev_by_name(device_name);
+        if(!dev)return 0;
+        auto* buft=ggml_backend_dev_buffer_type(dev);auto* reg=pool_registry(buft);
+        if(!reg)return 0;
+        auto allocate=reinterpret_cast<gpu_allocate>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_allocate_v1"));
+        auto warm=reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_prewarm_v1"));
+        auto status=get_pool_status(buft);
+        if(!allocate||!warm||!status)return 0;
+        std::vector<ggml_backend_buffer_ptr> buffers;std::vector<wds_vk_gpu_range> plan;
+        buffers.reserve(sizes.size());plan.reserve(sizes.size());
+        for(auto size:sizes){
+            ggml_backend_buffer_ptr buf(allocate(buft,size));
+            if(!buf||ggml_backend_buffer_get_size(buf.get())!=size)return 0;
+            size_t refs=0;const char* reason=status(buf.get(),&refs);
+            if(!reason||std::strcmp(reason,"ready")!=0)return 0;
+            plan.push_back({buf.get(),0,0,size});buffers.push_back(std::move(buf));
+        }
+        const auto chunk=wds_nvme::env_uint("WDS_NVME_CHUNK_KIB",65536,4,65536)*1024;
+        const auto depth=wds_nvme::env_uint("WDS_NVME_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
+        const auto budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,256)*MiB;
+        wds_vk_gpu_stats result{};
+        if(warm(nullptr,4,plan.data(),plan.size(),chunk,depth,budget,&result)!=1||
+            result.completed!=total||result.requests||!result.submissions)return 0;
+        // Commit only after all synthetic writes have completed. Pool
+        // entries are ordinary unused capacity, never valid model data.
+        p.idle=std::move(buffers);
+        p.stats.retained_bytes=total;p.stats.peak_retained_bytes=std::max(p.stats.peak_retained_bytes,total);
+        p.stats.fresh_bytes+=total;
+        std::fprintf(stderr,"WDS Vulkan pool prewarm: buffers=%zu bytes=%llu submissions=%llu gpu_ms=%.3f prepare_ms=%.3f\n",
+            sizes.size(),(unsigned long long)total,(unsigned long long)result.submissions,result.ingress_ms,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        std::fflush(stderr);return 1;
+    }catch(...){return 0;}
+}
 extern "C" LLAMA_API int llama_wds_vulkan_pool_get_stats(llama_wds_vulkan_pool_stats * out) {
     if (!active_pool || !out) return 0;
     *out=active_pool->stats;return 1;
