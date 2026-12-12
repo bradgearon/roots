@@ -34,7 +34,8 @@ def fixture(c,verify):
     return {"outputs":[{"tokens":[1,2,3]}],"portable_vulkan_storage":{
         "candidate_bytes":n,"unbuffered_bytes":n,"completed_bytes":n,
         "verified_bytes":n if verify else 0,"fast_bytes":0 if verify else n,
-        "activation_count":1,"read_ms":800,"stream":{"enabled":1},
+        "activation_count":1,"read_ms":800,"stream":{"enabled":1,"physical_io_bytes":n},
+        "staging":{"enabled":1,"staged_io_bytes":n,"direct_gpu_io_bytes":0,"capacity_bytes":m*2**20},
         "sector_allocation":{"planned":719},"tensors":719,"queue":{"records":[record]}}}
 
 for c in t.REQUEST_SIZE_CONFIGS:
@@ -48,6 +49,10 @@ for c in t.REQUEST_SIZE_CONFIGS:
                           ("inflight_limit_bytes",1)):
             wrong=copy.deepcopy(r)
             wrong["portable_vulkan_storage"]["queue"]["records"][0][field]=val
+            assert not t.qualify(wrong,mapped,c,verify),field
+        for field,val in (("staged_io_bytes",0),("direct_gpu_io_bytes",1),("capacity_bytes",257*2**20)):
+            wrong=copy.deepcopy(r)
+            wrong["portable_vulkan_storage"]["staging"][field]=val
             assert not t.qualify(wrong,mapped,c,verify),field
         wrong=copy.deepcopy(r)
         wrong["portable_vulkan_storage"]["fallback_bytes"]=1

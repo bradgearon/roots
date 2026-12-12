@@ -2,7 +2,7 @@
 // Bounded, completion-driven Windows file reader. The caller owns the
 // actual file handle (FILE_FLAG_OVERLAPPED), destination, alignment and
 // lifetime. Never publish or release destination memory until run returns.
-// No extra data buffers, no raw disk IO, no DirectStorage dependency.
+// Optional bounded ordinary-RAM staging for device destinations. No raw disk IO or DirectStorage dependency.
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <vector>
 #include <utility>
+#include <cstring>
+#include <chrono>
+#include <immintrin.h>
 
 namespace wds_nvme {
 constexpr size_t MiB=1024ull*1024;
@@ -24,6 +27,7 @@ struct settings {
     size_t depth=8;
     size_t chunk=MiB;
     size_t budget=max_inflight;
+    bool stage_to_destination=false; // ordinary RAM callers may read directly
 };
 inline size_t env_uint(const char * name,size_t fallback,size_t lo,size_t hi) {
     const char * p=std::getenv(name);
@@ -49,7 +53,7 @@ inline settings model_settings(bool packed) {
     const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,256)*MiB;
     const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",packed?8192:1024,4,max_model_request/1024)*1024;
     const size_t depth=packed?std::min(max_depth,budget/chunk):32;
-    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget};
+    return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget,true};
 }
 inline size_t bounded_depth(size_t requested,size_t chunk,size_t needed,size_t budget=max_inflight) noexcept {
     return chunk && budget>=max_inflight && budget<=max_experimental_inflight
@@ -59,6 +63,9 @@ struct stats {
     uint64_t completed=0, requests=0;
     size_t peak_pending=0, effective_depth=0, chunk_bytes=0, peak_ranges=0, peak_pending_bytes=0;
     DWORD error=ERROR_SUCCESS;
+    uint64_t staged_bytes=0;
+    size_t staging_capacity=0;
+    double copy_ms=0;
 };
 // Each entry has its own file offset and actual destination. No merged
 // reads may spill over tensor boundaries or into neighboring allocations.
@@ -110,9 +117,28 @@ class queue {
         HANDLE event=nullptr;
         DWORD size=0, expected=0;
         size_t region=0;
+        unsigned char * destination=nullptr;
+        unsigned char * staging=nullptr;
         bool active=false;
     };
     std::array<slot,max_depth> slots{};
+    void * scratch=nullptr;
+    size_t scratch_size=0;
+    // Use normal pageable system RAM (the Windows I/O manager pins pages
+    // for each unbuffered request). Do not pass a VkDeviceMemory mapping
+    // to ReadFile: successful completion did not guarantee its contents.
+    unsigned char * prepare_staging(size_t bytes,size_t alignment) noexcept {
+        if (bytes>SIZE_MAX-(alignment-1)) return nullptr;
+        const size_t required=bytes+alignment-1;
+        if (scratch_size<required) {
+            if (scratch) VirtualFree(scratch,0,MEM_RELEASE);
+            scratch=VirtualAlloc(nullptr,required,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+            scratch_size=scratch?required:0;
+        }
+        if (!scratch) return nullptr;
+        const auto addr=reinterpret_cast<uintptr_t>(scratch);
+        return static_cast<unsigned char *>(scratch)+(alignment-addr%alignment)%alignment;
+    }
     // A ReadFile failure can leave other operations outstanding. Cancel
     // and join EVERY issued operation before returning, including on EOF.
     void drain(HANDLE file) noexcept {
@@ -130,6 +156,7 @@ public:
     ~queue() {
         // run() drains before every return; only event handles remain.
         for (auto & s:slots) if (s.event) CloseHandle(s.event);
+        if (scratch) VirtualFree(scratch,0,MEM_RELEASE);
     }
     bool prepare(size_t depth,DWORD & error) noexcept {
         if (!depth || depth>max_depth) { error=ERROR_INVALID_PARAMETER; return false; }
@@ -187,6 +214,13 @@ public:
         const size_t depth=bounded_depth(cfg.depth,chunk,needed,cfg.budget);
         out.effective_depth=depth; out.chunk_bytes=chunk;
         if (!prepare(depth,out.error)) return false;
+        if (cfg.stage_to_destination) {
+            const size_t capacity=depth*chunk;
+            auto * base=prepare_staging(capacity,alignment);
+            if (!base) { out.error=ERROR_NOT_ENOUGH_MEMORY; return false; }
+            out.staging_capacity=capacity;
+            for (size_t i=0;i<depth;++i) slots[i].staging=base+i*chunk;
+        }
         size_t next=0, within=0, pending=0, active_regions=0, pending_bytes=0;
         auto finish=[&](slot & s)->bool {
             DWORD got=0;
@@ -195,10 +229,18 @@ public:
             if (--outstanding[s.region]==0) --active_regions;
             if (!ok) { out.error=GetLastError(); return false; }
             if (got!=s.expected) { out.error=ERROR_HANDLE_EOF; return false; }
+            if (cfg.stage_to_destination) {
+                // Only copy bytes from a completed request with an exact
+                // length. The slot is not resubmitted until this copy ends.
+                const auto start=std::chrono::steady_clock::now();
+                std::memcpy(s.destination,s.staging,got);
+                out.copy_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                out.staged_bytes+=got;
+            }
             out.completed+=got;
             return true;
         };
-        auto abort=[&]()->bool { drain(file); return false; };
+        auto abort=[&]()->bool { drain(file); if (cfg.stage_to_destination) _mm_sfence(); return false; };
         while (next<count || pending) {
             for (size_t i=0;i<depth && next<count;++i) {
                 auto & s=slots[i];
@@ -215,7 +257,9 @@ public:
                         s.expected-=DWORD(r.bytes-r.valid_bytes);
                     s.region=next;
                     if (s.size>cfg.budget-pending_bytes) { out.error=ERROR_INVALID_PARAMETER;return abort(); }
-                    const BOOL ok=ReadFile(file,static_cast<unsigned char *>(r.destination)+within,s.size,nullptr,&s.ov);
+                    s.destination=static_cast<unsigned char *>(r.destination)+within;
+                    void * target=cfg.stage_to_destination?s.staging:s.destination;
+                    const BOOL ok=ReadFile(file,target,s.size,nullptr,&s.ov);
                     if (!ok) {
                         const DWORD err=GetLastError();
                         if (err!=ERROR_IO_PENDING) { out.error=err; return abort(); }
@@ -247,6 +291,8 @@ public:
             }
             if (!finish(slots[index[waited-WAIT_OBJECT_0]])) return abort();
         }
+        // Publish all CPU stores to write-combined mappings before return.
+        if (cfg.stage_to_destination) _mm_sfence();
         if (out.completed!=expected) { out.error=ERROR_HANDLE_EOF; return false; }
         return true;
     }

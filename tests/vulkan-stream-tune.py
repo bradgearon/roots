@@ -50,6 +50,10 @@ def qualify(result, mapped, config, verified, expected_bytes=None):
             and s["fast_bytes"]==(0 if verified else n)
             and s["activation_count"]>0 and s["read_ms"]>0
             and s["stream"].get("enabled")==1
+            and s.get("staging",{}).get("enabled")==1
+            and s["staging"].get("staged_io_bytes",0)==s["stream"].get("physical_io_bytes",0)>=n
+            and s["staging"].get("direct_gpu_io_bytes")==0
+            and 0<s["staging"].get("capacity_bytes",0)<=budget
             and s["sector_allocation"]["planned"]==s["tensors"]
             and bool(actual) and max(r.get("effective_depth",0) for r in actual)==d
             and all(r["configured_depth"]==d and r["chunk_bytes"]==k*1024
@@ -74,7 +78,10 @@ def sample(result):
             "inflight_limit_bytes":s["queue"].get("inflight_limit_bytes"),
             "inflight_budget_bytes":s["queue"].get("inflight_budget_bytes"),
             "peak_pending_bytes":s["queue"].get("peak_pending_bytes"),
-            "physical_io_bytes":s["stream"].get("physical_io_bytes"),"log":result["log"]}
+            "physical_io_bytes":s["stream"].get("physical_io_bytes"),
+            "staged_io_bytes":s["staging"].get("staged_io_bytes"),
+            "staging_capacity_bytes":s["staging"].get("capacity_bytes"),
+            "staging_copy_ms":s["staging"].get("copy_ms"),"log":result["log"]}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -99,6 +106,8 @@ def main():
                             stderr=subprocess.STDOUT,text=True,errors="replace",timeout=30)
     if help_run.returncode or "wds-vulkan-inflight-v1" not in help_run.stdout:
         p.error("Requires configurable in-flight budget engine; rebuild Release binaries")
+    if "wds-vulkan-ram-staging-v1" not in help_run.stdout:
+        p.error("Requires safe system-RAM staged Vulkan engine; rebuild Release binaries")
     if any(c[0]>16384 for c in configs) and "wds-vulkan-large-request-v1" not in help_run.stdout:
         p.error("Requires large-request engine; rebuild Release binaries")
     folder=Path(tempfile.mkdtemp(prefix="wds-vulkan-tune-"))
@@ -173,7 +182,7 @@ def main():
             "engine":str(engine),"model":str(model),"device":opt.device,"repeats":opt.repeats,
             "candidate_bytes":expected,"mapped_ready_ms":mapped["ready_seconds"]*1000,
             "mapped_log":mapped["log"],"best_storage":choice(best_storage),"best_ready":choice(best_ready),
-            "configurations":list(rows.values()),"native_p2p_qualified":False,
+            "configurations":list(rows.values()),"storage_route":"unbuffered RAM -> CPU copy -> Vulkan mapping","native_p2p_qualified":False,
             "note":"Per-configuration full verification, randomized fast rounds, medians. Cache state and GPU contention uncontrolled. No automatic settings change."}
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))

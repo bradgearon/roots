@@ -155,6 +155,14 @@ int main() {
         stats.completed!=137 || std::memcmp(mem.p,src.data()+n-137,137)) return 20;
     for(size_t i=137;i<8192;++i)
         if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 21;
+    // Staged EOF must copy only the actual completed length, not the
+    // requested sector size; shared padding must remain untouched.
+    std::memset(mem.p,0xcd,8192);
+    if(!q.run_many(in.h,&final_sector,1,4096,{8,4096,64*wds_nvme::MiB,true},stats) ||
+        stats.completed!=137 || stats.staged_bytes!=137 ||
+        stats.staging_capacity!=4096 || std::memcmp(mem.p,src.data()+n-137,137)) return 50;
+    for(size_t i=137;i<8192;++i)
+        if(static_cast<unsigned char *>(mem.p)[i]!=0xcd) return 51;
     const wds_nvme::range wrong_short{n-137,mem.p,4096,138};
     if(q.run_many(in.h,&wrong_short,1,4096,{8,4096},stats) ||
         stats.error!=ERROR_HANDLE_EOF) return 22;
@@ -235,6 +243,24 @@ int main() {
     if(!q.run(big_in.h,0,big_dst.data(),big_n,1,{4,64*wds_nvme::MiB,256*wds_nvme::MiB},stats) ||
        std::memcmp(big_dst.data(),big_src.data(),big_n)) return 48;
     for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 49;
-    std::puts("Overlapped queue, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
+    // Real large ordinary file, staged publication, all request sizes.
+    // A single slot is never reused until its completed bytes are copied.
+    for(size_t request_mib:{8u,16u,32u,64u}) {
+        const wds_nvme::settings cfg{256/request_mib,request_mib*wds_nvme::MiB,256*wds_nvme::MiB,true};
+        std::fill(big_dst.begin(),big_dst.end(),0xcd);
+        if(!q.run(big_in.h,0,big_dst.data(),big_n,1,cfg,stats) ||
+           stats.completed!=big_n || stats.staged_bytes!=big_n ||
+           stats.staging_capacity!=cfg.depth*cfg.chunk ||
+           stats.peak_pending_bytes>cfg.budget ||
+           std::memcmp(big_dst.data(),big_src.data(),big_n)) return 52;
+        for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 53;
+    }
+    const wds_nvme::settings staged{4,64*wds_nvme::MiB,256*wds_nvme::MiB,true};
+    if(q.run(big_in.h,big_n-137,big_dst.data(),128*wds_nvme::MiB,1,staged,stats)) return 54;
+    std::fill(big_dst.begin(),big_dst.end(),0xcd);
+    if(!q.run(big_in.h,0,big_dst.data(),big_n,1,staged,stats) ||
+       stats.staged_bytes!=big_n || std::memcmp(big_dst.data(),big_src.data(),big_n)) return 55;
+    for(size_t i=big_n;i<big_dst.size();++i) if(big_dst[i]!=0xcd) return 56;
+    std::puts("Overlapped queue, staged publication, 719-range plan, 64/128/256 MiB budgets, 8/16/32/64 MiB requests, shared sectors, EOF drain and byte equality passed.");
     return 0;
 }
