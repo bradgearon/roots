@@ -19,6 +19,7 @@ var receiver = new DmaHttpClient(http, heap);
 using var payload = await receiver.GetAsync("https://example.com/data", 64L << 20);
 // Payload.Segments are stable, individually readable and migratable.
 long remainingGpuBytes = heap.TrimGpuTo(0);
+// Alternatively call heap.RebalanceGpu() periodically to recover headroom.
 ```
 
 ## Build / local package
@@ -55,12 +56,13 @@ initialization failure into an exception.
   it cannot evict another application's allocations.
 - VK_EXT_memory_budget is advisory and optional. Admission observes budget and
   configured headroom when supported. No background pressure monitor; call
-  TrimGpuTo proactively before launching another GPU workload. Native arena
+  RebalanceGpu periodically or TrimGpuTo proactively before launching another GPU workload. Native arena
   padding, shared slabs and driver usage differ from logical byte counts.
 - One global heap lock and synchronous native calls; this is a correctness
   baseline. CPU callbacks hold the lock. RAM currently allocates per object.
-- HTTP/TLS uses one reusable host staging buffer, then copies into heap RAM and
-  optionally mapped VRAM. Limits apply to actual streamed bytes even without
+- HTTP/TLS uses one reusable host staging buffer, then writes directly into
+  mapped VRAM when admitted, or falls back to heap RAM. No intermediate heap
+  RAM copy on the GPU path. Limits apply to actual streamed bytes even without
   Content-Length. No NIC registration, TLS offload, or direct GPU receive.
 - No arbitrary managed reference graphs, NVMe tier, mesh transport, generic
   collections or GPU query dispatch in this version. These require explicit

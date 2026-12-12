@@ -50,10 +50,8 @@ public sealed class DmaHttpClient(HttpClient client,DmaHeap heap)
                     if(n==0)break;filled+=n;
                 }
                 if(filled==0)break;
-                var b=heap.Allocate(filled);
+                var b=heap.Store(staging.AsSpan(0,filled),preferGpu);
                 try {
-                    b.Write(0,staging.AsSpan(0,filled));
-                    if(preferGpu)b.TryPromote();
                     buffers.Add(b);
                 } catch {b.Dispose();throw;}
                 total+=filled;

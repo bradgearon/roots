@@ -22,6 +22,15 @@ using(var b=heap.Allocate(2<<20)){
     if(physical){Require(b.TryPromote(),"second promotion");Require(heap.TrimGpuTo(0)==0,"trim");}
 }
 Require(heap.GetStats().Objects==0,"release");
+using(var stored=heap.Store(new byte[]{9,8,7},physical)){
+    Require(stored.Tier==(physical?MemoryTier.Gpu:MemoryTier.Ram),"direct store tier");
+    var check=new byte[3];stored.Read(0,check);Require(check.SequenceEqual(new byte[]{9,8,7}),"direct store");
+}
+using(var small=new DmaHeap(new HeapOptions{RamBudget=4})){
+    using var stored=small.Store(new byte[]{1,2,3,4});
+    Throws<OutOfMemoryException>(()=>small.Allocate(1));
+    Require(small.GetStats().RamBytes==4,"RAM accounting");
+}
 using var http=new HttpClient();
 var ingress=new DmaHttpClient(http,heap);
 byte[] payload=new byte[3_000_007];new Random(456).NextBytes(payload);

@@ -21,7 +21,7 @@ public sealed class DmaBuffer : IDisposable
     internal long LastUse;
     internal bool Released;
     public int Length { get; }
-    internal DmaBuffer(DmaHeap owner,int length,RamBlock ram)
+    internal DmaBuffer(DmaHeap owner,int length,RamBlock? ram)
     { Owner=owner; Length=length; Ram=ram; }
     public MemoryTier Tier => Owner.Tier(this);
     public void Write(int offset, ReadOnlySpan<byte> bytes) => Owner.Write(this,offset,bytes);
@@ -81,6 +81,24 @@ public sealed class DmaHeap : IDisposable
             catch { ram.Dispose();throw; }
         }
     }
+    /// <summary>Store a complete initialized payload; optionally write straight
+    /// from the caller's host span into mapped GPU memory, without heap RAM.</summary>
+    public DmaBuffer Store(ReadOnlySpan<byte> bytes,bool preferGpu=true)
+    {
+        if(bytes.IsEmpty)throw new ArgumentOutOfRangeException(nameof(bytes));
+        lock(gate){
+            CheckOpen();
+            if(preferGpu && gpu!=null && TryCreateGpu(bytes,out var id)){
+                try {
+                    var b=new DmaBuffer(this,bytes.Length,null){Gpu=id};
+                    objects.Add(b);gpuBytes+=bytes.Length;Touch(b);return b;
+                } catch {gpu.Free(id);throw;}
+            }
+            var ramBuffer=Allocate(bytes.Length);
+            try {Write(ramBuffer,0,bytes);return ramBuffer;}
+            catch {Release(ramBuffer);throw;}
+        }
+    }
     internal MemoryTier Tier(DmaBuffer b) { lock(gate){Check(b);return b.Ram!=null?MemoryTier.Ram:MemoryTier.Gpu;} }
     internal void Write(DmaBuffer b,int offset,ReadOnlySpan<byte> bytes)
     {
@@ -129,26 +147,55 @@ public sealed class DmaHeap : IDisposable
     }
     // Admission is conservative when telemetry exists. The driver can
     // still change its budget at any time; this is not a reservation.
+    private bool TryCreateGpu(ReadOnlySpan<byte> source,out ulong id)
+    {
+        id=0;
+        if(gpu==null || source.Length>options.VramBudget)return false;
+        try {
+            EvictTo(options.VramBudget-source.Length);
+            if(source.Length>options.VramBudget-gpuBytes)return false;
+            ulong available=gpu.Available;
+            // Worst-case additional backing slabs (the arena may reuse existing space).
+            ulong slab=(ulong)options.SlabBytes;
+            ulong rounded=(((ulong)source.Length+slab-1)/slab)*slab;
+            ulong required=(ulong)options.GpuHeadroom+rounded;
+            if(available!=ulong.MaxValue && available<required)return false;
+            id=gpu.Allocate(source.Length);
+            gpu.Write(id,0,source);
+            return true;
+        } catch(InvalidOperationException) {
+            if(id!=0){gpu.Free(id);id=0;}
+            gpu.Trim();return false;
+        }
+    }
     internal bool TryPromote(DmaBuffer b)
     {
         lock(gate){
             Check(b);if(b.Ram==null){Touch(b);return true;}
-            if(gpu==null || b.Length>options.VramBudget)return false;
-            ulong id=0;
-            try {
-                EvictTo(options.VramBudget-b.Length);
-                if(b.Length>options.VramBudget-gpuBytes)return false;
-                var available=gpu.Available;
-                ulong required=(ulong)options.GpuHeadroom+(ulong)b.Length;
-                if(available!=ulong.MaxValue && available<required)return false;
-                id=gpu.Allocate(b.Length);
-                gpu.Write(id,0,b.Ram.Span(b.Length));
-            } catch(InvalidOperationException) {
-                if(id!=0)gpu.Free(id);
-                gpu.Trim();return false;
-            }
+            if(!TryCreateGpu(b.Ram.Span(b.Length),out var id))return false;
             b.Ram.Dispose();b.Ram=null;b.Gpu=id;
             ramBytes-=b.Length;gpuBytes+=b.Length;Touch(b);return true;
+        }
+    }
+    /// <summary>Call periodically or before starting another GPU workload.
+    /// Returns remaining logical GPU bytes, including blocks that could not
+    /// be demoted within the RAM budget. Unknown telemetry is not zero.</summary>
+    public long RebalanceGpu()
+    {
+        lock(gate){
+            CheckOpen();
+            if(gpu==null)return 0;
+            gpu.Trim();
+            var available=gpu.Available;
+            if(available!=ulong.MaxValue && available<(ulong)options.GpuHeadroom){
+                // Release old allocations until actual budget headroom recovers.
+                foreach(var b in objects.Where(x=>x.Ram==null).OrderBy(x=>x.LastUse).ToArray()){
+                    if(!Demote(b))continue;
+                    gpu.Trim();
+                    if(gpu.Available>=(ulong)options.GpuHeadroom)break;
+                }
+            }
+            return gpuBytes;
         }
     }
     public HeapStats GetStats()
