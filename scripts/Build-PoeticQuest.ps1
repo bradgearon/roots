@@ -32,6 +32,7 @@ if(!(Test-Path $Source)){
 # Apply after the Roots K/V and append patches; their ABI is unchanged.
 & (Join-Path $PSScriptRoot 'Apply-LlamaDirectStorage.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanBar.ps1') -SourceDir $Source
+& (Join-Path $PSScriptRoot 'Apply-LlamaInferenceStream.ps1') -SourceDir $Source
 & (Join-Path $PSScriptRoot 'Apply-LlamaVulkanShaderCache.ps1') -SourceDir $Source
 if($PatchOnly){return}
 if($ShadersOnly -and ($Backend -ne 'Vulkan' -or $UpstreamVulkanShaders)){throw 'ShadersOnly requires the separate Vulkan shader project.'}

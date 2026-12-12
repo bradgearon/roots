@@ -1,0 +1,51 @@
+# Devstral Q6_K: Windows inference streaming experiment
+
+This is an opt-in inference experiment on the pinned b11960 Vulkan backend,
+not a claim of arbitrary address paging or direct NVMe-to-VRAM DMA.
+
+1. Keep the normal GPU weight allocations, sector loader, GPU publication
+   ring and GGML graph allocator. Host FFN tensors explicitly use Vulkan_Host,
+   so their bytes can be transferred by the upstream pinned-host async-copy
+   path. Preserve mmap for the rest of the model. No first-load readback.
+2. The existing dependency scheduler copies only weights needed by each
+   graph split and reuses its scratch allocations. Use the existing
+   transfer queue; lowering GGML_OP_OFFLOAD_MIN_BATCH to 1 enables the
+   GPU offload policy during single-token decode. The CPU control disables
+   op offload with identical placement.
+3. Compare streaming alone with ngram-mod speculation (no draft VRAM);
+   optionally use a compatible local CPU draft GGUF instead.
+4. Separate diagnostic runs count host-weight copy bytes accepted by the
+   backend async path and synchronous fallback bytes. A successful async
+   enqueue does not establish overlap or dedicated physical DMA. The
+   benchmark does not read back or verify model bytes.
+
+Build:
+
+    .\scripts\Build-PoeticQuest.ps1 -Backend Vulkan -Jobs 8
+
+Run:
+
+    python .\tests\devstral-stream-bench.py --engine "<llama-server.exe>" --model "<Devstral-Small-2-24B-Q6_K.gguf>" --host-layers 16 --trace
+
+Use --draft "<compatible.gguf>" for draft-simple (CPU); --draft-max 4/8/16
+to compare; --host-layers 12/16/20 to fit available VRAM. Start with
+16 and close unrelated GPU applications. The placement count is a
+starting point, not automatic sizing; check server logs for actual
+weights, KV and scratch budgets. Use only Vulkan0 for this initial
+experiment: the upstream Vulkan pinned allocator is device-0 based.
+The Vulkan host allocator can fall back to ordinary CPU memory, which
+must not be counted as an async transfer. Output includes per-prompt
+timings, tokens if provided by the server, draft acceptance if logged,
+and full logs. A failed profile remains in report.json. No profile is
+automatically promoted. Per-copy logging is only for the short trace
+runs; do not compare trace speed with fast runs. The exclusive startup
+pool is disabled because the existing owner rejects tensor placement
+overrides or speculative model configurations.
+
+Remaining work: allocator-aware lookahead with disjoint GPU staging
+ranges and completion fences, budget-aware residency across live
+inference, and hardware throughput qualification. GGML's current
+split allocator can alias scratch ranges across successive splits;
+prefetching directly into a future split's destination could overwrite
+live data, so this change deliberately does not do that. No speed
+target is asserted before actual measurements.
