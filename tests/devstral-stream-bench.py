@@ -10,7 +10,6 @@ import re
 import socket
 import statistics
 import subprocess
-import tempfile
 import time
 import urllib.request
 
@@ -93,6 +92,7 @@ def run(args, profile, trace=False):
                     pass
                 time.sleep(.25)
             ready_ms = (time.perf_counter() - started) * 1000
+            request_log_offset = logpath.stat().st_size
             for prompt in PROMPTS:
                 result = request(port, "/completion", {
                     "prompt": prompt, "n_predict": 32 if trace else args.tokens,
@@ -113,10 +113,11 @@ def run(args, profile, trace=False):
                     proc.kill()
                     proc.wait()
     log = logpath.read_text(encoding="utf-8", errors="replace")
-    accepted = re.findall(r"draft acceptance = [\d.]+ \(\s*(\d+) accepted /\s*(\d+) generated\)", log)
+    request_log = logpath.read_bytes()[request_log_offset:].decode("utf-8", errors="replace")
+    accepted = re.findall(r"draft acceptance = [\d.]+ \(\s*(\d+) accepted /\s*(\d+) generated\)", request_log)
     return {"profile": profile, "trace": trace, "startup_ms": ready_ms, "samples": samples,
             "median_tps": statistics.median(s["timings"]["predicted_per_second"] for s in samples),
-            "copies": copy_stats(log), "draft_accepted": sum(int(a) for a,b in accepted),
+            "copies": copy_stats(request_log), "draft_accepted": sum(int(a) for a,b in accepted),
             "draft_generated": sum(int(b) for a,b in accepted), "log": str(logpath),
             "pinned_allocation_warning": "Failed to allocate pinned memory" in log}
 
@@ -152,7 +153,7 @@ def main():
             try:
                 result = run(args, profile, trace)
                 if trace and not result["copies"]["async_bytes"]:
-                    result["warning"] = "No async host-weight copy observed; DMA streaming not demonstrated."
+                    result["error"] = "No async host-weight copy observed during requests; DMA streaming not demonstrated."
             except Exception as error:
                 result = {"profile": profile, "trace": trace, "error": str(error)}
             results.append(result)
