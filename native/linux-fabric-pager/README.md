@@ -123,3 +123,24 @@ GPU mutation and refault, and allocation release. No old bandwidth sweep.
 The new PTX JIT, read-only tracked mapping and hardware execution need
 validation in WSL. The GPU provider's context-local cache is not a
 cross-process service. No changes to default heap placement.
+
+## User service and session-aware SDK
+
+Rebuild the server before using the SDK: the status response now includes a random per-process session identifier. Legacy CLI commands still work. SDK requests carry the session identifier, which the server validates before dispatch; a client or handle from a restarted server cannot silently target a newly reused numeric ID. This is a lifetime guard, not authentication; same-user socket credentials remain the trust boundary. Handles do not automatically release and mutations are not retried.
+
+`fabric-runtime-client.h` is a Linux-only header with no CUDA link dependency. Build and run `g++ -std=c++20 -O2 -Wall -Wextra -Werror runtime-client-demo.cpp -o runtime-client-demo && ./runtime-client-demo dev` after starting the updated service. The demo uses its returned ID and explicitly releases it.
+
+Optional systemd user service (requires a working user systemd manager; WSL may need systemd enabled). Stop the manually started runtime first **only after saving any needed data**: allocations are volatile and stopping/restarting destroys them. Then, from this folder:
+
+```sh
+g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Werror fabric-runtime.cpp -ldl -o fabric-runtime
+install -D -m 0755 fabric-runtime "$HOME/.local/bin/roots-fabric-runtime"
+install -D -m 0644 roots-fabric-runtime.service "$HOME/.config/systemd/user/roots-fabric-runtime.service"
+systemctl --user daemon-reload
+systemctl --user enable --now roots-fabric-runtime.service
+systemctl --user status roots-fabric-runtime.service
+journalctl --user -u roots-fabric-runtime.service -n 40 --no-pager
+./fabric-runtime call dev status
+```
+
+Defaults: endpoint dev, 1024 MiB GPU backing budget; optionally set ROOTS_FABRIC_NAME and ROOTS_FABRIC_BUDGET_MIB in ~/.config/roots/fabric-runtime.env before starting. Type=exec indicates process startup, not GPU readiness: check the ready log and status. The service starts with the user manager and does not force WSL to stay alive. No sudo, system-wide installation, or lingering is enabled. Stop via systemctl --user stop roots-fabric-runtime.service; all allocations are lost. The new service and SDK need target compilation/runtime validation.

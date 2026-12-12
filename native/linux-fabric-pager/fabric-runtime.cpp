@@ -3,6 +3,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/random.h>
+#include <array>
 #include <charconv>
 #include <sstream>
 #include <cstddef>
@@ -56,6 +58,21 @@ uint64_t number(std::string_view s,uint64_t low,uint64_t high){
     if(p.ec!=std::errc{}||p.ptr!=s.data()+s.size()||n<low||n>high)throw std::invalid_argument("invalid numeric argument");
     return n;
 }
+// Distinguish process lifetimes even if a PID or numeric allocation ID repeats.
+std::string new_session(){
+    std::array<unsigned char,16> random{};
+    size_t done=0;
+    while(done<random.size()){
+        const auto n=getrandom(random.data()+done,random.size()-done,0);
+        if(n<0&&errno==EINTR)continue;
+        check_sys(n>0,"getrandom");
+        done+=static_cast<size_t>(n);
+    }
+    constexpr char hex[]="0123456789abcdef";
+    std::string out;out.reserve(random.size()*2);
+    for(auto v:random){out+=hex[v>>4];out+=hex[v&15];}
+    return out;
+}
 struct runtime {
     fabric f;
     linux_fabric_heap heap;
@@ -64,6 +81,7 @@ struct runtime {
     uint64_t next=1;
     bytes budget;
     bool running=true;
+    const std::string session=new_session();
     static linux_fabric_heap::options config(){
         linux_fabric_heap::options o;o.preferred_device="cuda0";o.host_cache_budget=0;
         o.pager.prepare=linux_fabric_pager::preparation::populate;o.pager.lookahead=true;return o;
@@ -83,6 +101,12 @@ struct runtime {
         std::vector<std::string> args;
         for(std::string x;input>>x;)args.push_back(x);
         if(args.empty())throw std::invalid_argument("empty command");
+        // Guarded SDK requests reject stale handles before any mutation.
+        // Preserve existing CLI commands for manual debugging.
+        if(args[0]=="at"){
+            if(args.size()<3||args[1]!=session)throw std::invalid_argument("stale runtime session");
+            args.erase(args.begin(),args.begin()+2);
+        }
         auto exact=[&](size_t n){if(args.size()!=n)throw std::invalid_argument("wrong argument count");};
         auto get=[&](){return objects.at(number(args.at(1),1,UINT64_MAX));};
         const auto& cmd=args[0];std::ostringstream out;out<<"OK ";
@@ -135,7 +159,7 @@ struct runtime {
         }else if(cmd=="status"){
             exact(1);auto x=heap.stats();
             out<<"pid="<<getpid()<<" allocations="<<x.allocations<<" fabric_bytes="<<x.fabric_backing
-               <<" host_cache_bytes="<<x.cached_host<<" budget_bytes="<<budget;
+               <<" host_cache_bytes="<<x.cached_host<<" budget_bytes="<<budget<<" session="<<session;
         }else if(cmd=="stop"){
             exact(1);running=false;out<<"stopping=yes";
         }else throw std::invalid_argument("unknown command");

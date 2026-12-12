@@ -1,0 +1,16 @@
+[Unit]
+Description=Roots Fabric local GPU runtime
+
+[Service]
+Type=exec
+Environment=ROOTS_FABRIC_NAME=dev
+Environment=ROOTS_FABRIC_BUDGET_MIB=1024
+EnvironmentFile=-%h/.config/roots/fabric-runtime.env
+ExecStart=%h/.local/bin/roots-fabric-runtime serve ${ROOTS_FABRIC_NAME} ${ROOTS_FABRIC_BUDGET_MIB}
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target
