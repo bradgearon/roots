@@ -159,6 +159,22 @@ if(args.Contains("--storage")){
     }finally{if(Directory.Exists(directory))Directory.Delete(directory,true);}
     Console.WriteLine("Storage migration checks passed");
 }
+if(physical&&OperatingSystem.IsWindows()){
+    string fixture=Path.Combine(Path.GetTempPath(),"roots-ingress-"+Guid.NewGuid().ToString("N")+".bin");
+    try{
+        foreach(int length in new[]{8<<20,(1<<20)+3}){
+            var expected=new byte[length];new Random(891).NextBytes(expected);File.WriteAllBytes(fixture,expected);
+            using var loaded=heap.TryLoadGpuFile(fixture,out var metrics)??throw new Exception("GPU file admission failed");
+            Require(loaded.Tier==MemoryTier.Gpu&&loaded.Length==length,"file ingress residency");
+            Require(metrics.Bytes==length&&metrics.UnbufferedBytes+metrics.BufferedBytes==length,"file ingress accounting");
+            var actual=new byte[length];loaded.Read(0,actual);Require(actual.SequenceEqual(expected),"file ingress bytes");
+            if(length%4!=0)Require(metrics.Mode==GpuFileIngressMode.StagedMappedCopy,"unaligned file fallback");
+            Console.WriteLine($"file ingress: mode={metrics.Mode} bytes={metrics.Bytes} GPU-copy={metrics.GpuCopyBytes} submissions={metrics.GpuSubmissions} ingress_ms={metrics.IngressMs:F3} staging={metrics.RetainedStagingBytes}");
+            heap.TrimFileIngress();loaded.Read(0,actual);Require(actual.SequenceEqual(expected),"trim preserves GPU object");
+        }
+    }finally{File.Delete(fixture);}
+    Console.WriteLine($"GPU-command readback enabled: {heap.UsesGpuReadback}");
+}
 var sw=Stopwatch.StartNew();
 const int count=100, size=1<<20;
 for(int i=0;i<count;i++){using var b=heap.Allocate(size);b.Write(0,payload.AsSpan(0,size));}

@@ -17,6 +17,19 @@ internal sealed class GpuDevice : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern unsafe int rm_read(GpuDevice device, ulong id, ulong offset, byte* ptr, nuint length);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int rm_free(GpuDevice device, ulong id);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int rm_trim(GpuDevice device);
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileMetrics
+    {
+        internal ulong Length,Unbuffered,Buffered,GpuBytes,Submissions,StagingBytes,Mode;
+        internal double AllocationMs,IngressMs;
+    }
+    [DllImport(Lib,CallingConvention=CallingConvention.Cdecl,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    private static extern int rm_load_file(GpuDevice device,string path,ulong expected,uint chunk,uint depth,out ulong id,out FileMetrics metrics);
+    [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)]
+    private static extern int rm_trim_ingress(GpuDevice device);
+    internal ulong LoadFile(string path,int length,int chunk,int depth,out FileMetrics metrics)
+    {Check(rm_load_file(this,path,(ulong)length,(uint)chunk,(uint)depth,out var id,out metrics));return id;}
+    internal void TrimIngress()=>Check(rm_trim_ingress(this));
     private static void Check(int result)
     {
         if (result != 0) throw new InvalidOperationException(Marshal.PtrToStringUTF8(rm_error()) ?? "Native memory error");

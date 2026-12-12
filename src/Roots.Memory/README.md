@@ -144,3 +144,31 @@ from logical heap budgets.
 The Windows storage CI builds the provider without Vulkan and runs the storage
 contract, including automatic RAM spill and explicit storage release. Mapped
 file I/O faults can be process-fatal; do not use on removable/unreliable media.
+
+## Rolling file ingress (.NET, Windows)
+
+Merged fabric revision a9c793b290f4f4f795172d0abf3374e2f8127f9f.
+Use the current Windows rolling GPU loader for trusted local files:
+
+```csharp
+using var buffer = heap.TryLoadGpuFile(@"R:\data.bin", out var stats);
+Console.WriteLine(stats);
+heap.TrimFileIngress(); // release cached host ring, not the live allocation
+```
+
+The GPU context uses its existing transfer queue, exclusively synchronized
+under the heap lock. The rolling path reads into reusable Vulkan-owned coherent
+nonlocal host staging and submits GPU copies to device-local allocations.
+Defaults: 32 MiB chunks, eight slots, 256 MiB payload ring. Set
+FileIngressChunkBytes / FileIngressDepth to tune. The ring is lazily allocated
+and reused, independently of the logical RAM budget. On unsupported ring
+creation or non-four-byte file lengths, the existing mapped Windows ingress
+is used instead. Runtime rolling transfer errors propagate rather than silently
+reusing partial data. Mode, actual buffered/unbuffered and GPU-copy bytes,
+submissions, timing and retained staging are reported. File inputs are limited
+to Int32.MaxValue bytes per allocation; this is not the multi-GiB native
+model loader. Null means unsupported platform/GPU or denied budget admission.
+No direct NIC DMA, no GPU-only allocation claim, and no new Linux pager
+interop yet. Ordinary HTTP still uses the separate double-buffered receiver.
+The GPU hardware test now includes aligned and unaligned local file imports,
+byte comparison and staging trim checks. Rebuild the native DLL for this API.

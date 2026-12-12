@@ -12,6 +12,8 @@ public sealed record HeapOptions
     public int TransferChunkBytes { get; init; } = 8 << 20;
     public int GpuReadbackChunkBytes { get; init; } = 16 << 20;
     public int GpuReadbackDepth { get; init; } = 2;
+    public int FileIngressChunkBytes { get; init; } = 32 << 20;
+    public int FileIngressDepth { get; init; } = 8;
     public long GpuHeadroom { get; init; } = 512L << 20;
     public int RamSlabBytes { get; init; } = 4 << 20;
     public TimeSpan GpuPressureInterval { get; init; } = TimeSpan.FromSeconds(1);
@@ -25,6 +27,10 @@ public readonly record struct HeapStats(long RamBytes, long GpuBytes, int Object
     public long StorageBytes { get; init; }
     public bool UsesGpuReadback { get; init; }
 }
+public enum GpuFileIngressMode { RollingGpuCopy=1, StagedMappedCopy=2 }
+public readonly record struct GpuFileIngressStats(GpuFileIngressMode Mode, long Bytes,
+    long UnbufferedBytes,long BufferedBytes,long GpuCopyBytes,long GpuSubmissions,
+    long RetainedStagingBytes,double AllocationMs,double IngressMs);
 public delegate void CpuSpanAction(Span<byte> bytes);
 
 public sealed class DmaBuffer : IDisposable
@@ -73,7 +79,10 @@ public sealed class DmaHeap : IDisposable
     {
         this.options = options ?? new();
         var o = this.options;
-        if(o.StorageBudget<0 || (o.StorageBudget>0&&string.IsNullOrWhiteSpace(o.StorageDirectory)) ||
+        if(o.FileIngressChunkBytes<65536||o.FileIngressChunkBytes%65536!=0||
+           o.FileIngressDepth<2||o.FileIngressDepth>32||o.FileIngressDepth%2!=0||
+           (long)o.FileIngressChunkBytes*o.FileIngressDepth>256L<<20 ||
+           o.StorageBudget<0 || (o.StorageBudget>0&&string.IsNullOrWhiteSpace(o.StorageDirectory)) ||
            o.TransferChunkBytes<=0 || o.TransferChunkBytes>64<<20 ||
            o.GpuReadbackChunkBytes<0 || (o.GpuReadbackChunkBytes!=0&&
            (o.GpuReadbackChunkBytes<4096||o.GpuReadbackChunkBytes>64<<20||o.GpuReadbackChunkBytes%4!=0||
@@ -241,26 +250,52 @@ public sealed class DmaHeap : IDisposable
     }
     // Admission is conservative when telemetry exists. The driver can
     // still change its budget at any time; this is not a reservation.
+    private bool CanAdmitGpu(int length,bool evict=true)
+    {
+        if(gpu==null||length>options.VramBudget)return false;
+        if(evict)EvictTo(options.VramBudget-length);
+        if(length>options.VramBudget-gpuBytes)return false;
+        ulong available=gpu.Available;
+        ulong slab=(ulong)options.SlabBytes;
+        ulong rounded=(((ulong)length+slab-1)/slab)*slab;
+        ulong required=(ulong)options.GpuHeadroom+rounded;
+        return available==ulong.MaxValue||available>=required;
+    }
     private bool TryAllocateGpu(int length,out ulong id,bool evict=true)
     {
         id=0;
-        if(gpu==null || length>options.VramBudget)return false;
         try {
-            if(evict)EvictTo(options.VramBudget-length);
-            if(length>options.VramBudget-gpuBytes)return false;
-            ulong available=gpu.Available;
-            // Worst-case additional backing slabs (the arena may reuse existing space).
-            ulong slab=(ulong)options.SlabBytes;
-            ulong rounded=(((ulong)length+slab-1)/slab)*slab;
-            ulong required=(ulong)options.GpuHeadroom+rounded;
-            if(available!=ulong.MaxValue && available<required)return false;
-            id=gpu.Allocate(length);
-            return true;
-        } catch(InvalidOperationException) {
-            if(id!=0){gpu.Free(id);id=0;}
-            gpu.Trim();return false;
+            if(!CanAdmitGpu(length,evict))return false;
+            id=gpu!.Allocate(length);return true;
+        }catch(InvalidOperationException){gpu?.Trim();return false;}
+    }
+    /// <summary>Import a trusted local regular file directly into an owned GPU
+    /// allocation using the Windows fabric. Null means unsupported or budget
+    /// admission refused; transfer errors are explicit. File length is int-sized.</summary>
+    public DmaBuffer? TryLoadGpuFile(string path,out GpuFileIngressStats stats)
+    {
+        stats=default;
+        if(!OperatingSystem.IsWindows())return null;
+        lock(gate){
+            CheckOpen();
+            if(gpu==null)return null;
+            path=Path.GetFullPath(path);
+            using var source=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+            long length=source.Length;
+            if(length<=0||length>int.MaxValue)throw new ArgumentOutOfRangeException(nameof(path),"File must be 1..Int32.MaxValue bytes");
+            if(!CanAdmitGpu((int)length))return null;
+            ulong id=gpu.LoadFile(path,(int)length,options.FileIngressChunkBytes,options.FileIngressDepth,out var m);
+            try{
+                var b=new DmaBuffer(this,(int)length,null){Gpu=id};
+                stats=new((GpuFileIngressMode)m.Mode,(long)m.Length,(long)m.Unbuffered,(long)m.Buffered,
+                    (long)m.GpuBytes,(long)m.Submissions,(long)m.StagingBytes,m.AllocationMs,m.IngressMs);
+                objects.Add(b);gpuBytes+=length;Touch(b);return b;
+            }catch{gpu.Free(id);throw;}
         }
     }
+    /// <summary>Release cached file-ingress host staging, without releasing live GPU buffers.</summary>
+    public void TrimFileIngress()
+    {lock(gate){CheckOpen();if(OperatingSystem.IsWindows())gpu?.TrimIngress();}}
     private bool TryCreateGpu(ReadOnlySpan<byte> source,out ulong id,bool evict=true)
     {
         if(!TryAllocateGpu(source.Length,out id,evict))return false;
