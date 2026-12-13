@@ -1,6 +1,7 @@
 #pragma once
 #include "native-cuda-provider.h"
 #include "tensor-cuda-ptx.h"
+#include "tensor-transformer-ptx.h"
 #include <map>
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
@@ -9,7 +10,7 @@ struct cuda_binding {uint64_t object;address base;bytes extent;bool writable=tru
 enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
-    size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0;
+    size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -21,6 +22,8 @@ class cuda_executor {
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
     kernel matrix_tensor_,matrix_scalar_;
+    CUmodule transformer_module_=nullptr;
+    std::map<op,CUfunction> transformer_kernels_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
@@ -33,6 +36,7 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
+        if(transformer_module_)(void)cuModuleUnload(transformer_module_);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
         if(code_)(void)cuMemFree(code_);
         if(start_)(void)cuEventDestroy(start_);
@@ -50,6 +54,22 @@ class cuda_executor {
             native_cuda_check(cuModuleGetFunction(&tree,m,"sum_tree"),"resolve parallel sum");
         }catch(...){(void)cuModuleUnload(m);throw;}
         interpreter_=m;pointwise_=point;sum_=sum;tree_=tree;
+    }
+    CUfunction transformer_kernel(op code){
+        if(!transformer_module_){
+            CUmodule m=nullptr;auto source=cuda_detail::transformer_ptx();
+            native_cuda_check(cuModuleLoadData(&m,source.c_str()),"load transformer PTX");
+            try{
+                for(auto item:{std::pair<op,const char*>{op::dequant_q4_k,"dequant_q4"},
+                    {op::matmul_q4_k,"project_q4"},{op::matmul_f32,"project_f32"},{op::matmul_f32_t,"project_f32"},{op::rope,"rope_pairs"},
+                    {op::rmsnorm,"rmsnorm_rows"},{op::softmax,"softmax_rows"}}){
+                    CUfunction fn=nullptr;native_cuda_check(cuModuleGetFunction(&fn,m,item.second),"resolve transformer kernel");
+                    transformer_kernels_.emplace(item.first,fn);
+                }
+            }catch(...){transformer_kernels_.clear();(void)cuModuleUnload(m);throw;}
+            transformer_module_=m;
+        }
+        return transformer_kernels_.at(code);
     }
     CUfunction load_matrix(kernel& k,const char* source,const char* name){
         if(k.function)return k.function;
@@ -157,6 +177,7 @@ public:
             for(auto pass:plan.passes){
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
                 tensor_paths.push_back(false);
+                if(transformer(i.code)){kernels.push_back(transformer_kernel(i.code));continue;}
                 if(i.code==op::matmul){bool use_tensor=false;auto fn=matrix_kernel(p,i,ptr,use_tensor);tensor_paths.back()=use_tensor;kernels.push_back(fn);continue;}
                 if(i.code==op::sum_parallel){kernels.push_back(tree_);continue;}
                 if(i.code==op::sum){kernels.push_back(sum_);continue;}
@@ -186,6 +207,32 @@ public:
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
+                    if(transformer(i.code)){
+                        auto fn=kernels[j];auto& v=reg(p,i.dst);
+                        if(i.code==op::matmul_q4_k){
+                            auto shape=quant_geometry(p,i);
+                            void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k};
+                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"Q4_K resident projection");
+                            ++out.quantized_projections;
+                        }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+                            auto shape=f32_geometry(p,i);uint32_t transposed=i.code==op::matmul_f32_t;
+                            void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&transposed};
+                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"F32 resident projection");
+                        }else if(i.code==op::dequant_q4_k){
+                            void* args[]={&d,&a,&n};
+                            native_cuda_check(cuLaunchKernel(fn,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"Q4_K dequantization");
+                        }else if(i.code==op::rope){
+                            auto pairs=n/2;void* args[]={&d,&a,&b,&pairs};
+                            native_cuda_check(cuLaunchKernel(fn,(pairs+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"RoPE pairs");
+                        }else{
+                            auto rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);auto epsilon=i.imm;
+                            void* args[]={&d,&a,&b,&rows,&width,&epsilon};
+                            native_cuda_check(cuLaunchKernel(fn,(rows+127)/128,1,1,128,1,1,0,stream_,args,nullptr),"transformer row operation");
+                        }
+                        ++out.launches;++out.transformer_passes;
+                        out.logical_bytes+=v.address.bytes+reg(p,i.a).address.bytes+(i.b==none?0:reg(p,i.b).address.bytes);
+                        continue;
+                    }
                     if(i.code==op::matmul){
                         auto shape=matrix_geometry(p,i);
                         void* args[]={&a,&b,&d,&shape.m,&shape.n,&shape.k};

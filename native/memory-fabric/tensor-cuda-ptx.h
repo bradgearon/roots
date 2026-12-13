@@ -10,6 +10,9 @@ inline uint32_t opcode(op o) {
     case op::sub:return 3;case op::mul:return 4;case op::div:return 5;
     case op::scale:return 6;case op::exp:return 7;case op::log:return 8;
     case op::rsqrt:return 9;case op::relu:return 10;case op::sum:return 11;case op::sum_parallel:return 12;case op::matmul:return 13;
+    case op::silu:return 18;case op::rmsnorm:return 19;case op::softmax:return 20;
+    case op::rope:return 21;case op::dequant_q4_k:return 22;case op::matmul_q4_k:return 23;
+    case op::matmul_f32:return 24;case op::matmul_f32_t:return 25;
     }
     throw std::invalid_argument("unsupported CUDA tensor opcode");
 }
@@ -87,6 +90,7 @@ inline const char* body(uint32_t o){
     case 15:return "    sub.rn.f32 %f0,%f0,%f0;\n";
     case 16:return "    mul.rn.f32 %f0,%f0,%f0;\n";
     case 17:return "    div.rn.f32 %f0,%f0,%f0;\n";
+    case 18:return "    neg.f32 %f3,%f0;\n    mul.rn.f32 %f3,%f3,0f3fb8aa3b;\n    ex2.approx.f32 %f3,%f3;\n    add.rn.f32 %f3,%f3,0f3f800000;\n    div.rn.f32 %f0,%f0,%f3;\n";
     default:throw std::invalid_argument("not CUDA pointwise");
     }
 }
@@ -101,9 +105,9 @@ NEXT:
     ld.global.u32 %r9,[%rd9];
     ld.global.b32 %f2,[%rd9+4];
 )PTX";
-    for(uint32_t o=0;o<18;++o)if(o<11||o>=14)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
+    for(uint32_t o=0;o<19;++o)if(o<11||o>=14)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
     s<<"    trap;\n";
-    for(uint32_t o=0;o<18;++o)if(o<11||o>=14)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
+    for(uint32_t o=0;o<19;++o)if(o<11||o>=14)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
     s<<"ADVANCE:\n    add.u32 %r8,%r8,1;\n    bra NEXT;\nSTORE:\n"<<footer;
     s<<R"PTX(
 .visible .entry sum_ordered(.param .u64 dst,.param .u64 src,.param .u32 n){

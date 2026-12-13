@@ -9,15 +9,16 @@ namespace roots::memory::compute::tensor {
 inline constexpr size_t max_registers=256,max_instructions=8192;
 inline constexpr uint64_t max_work=uint64_t(1)<<28;
 inline constexpr uint16_t none=UINT16_MAX;
-enum class dtype { f32, u32, f16 };
-inline uint64_t element_bytes(dtype t){return t==dtype::f16?2:4;}
+enum class dtype { f32, u32, f16, q4_k };
+inline constexpr uint64_t q4_k_values=256,q4_k_bytes=144;
+inline uint64_t element_bytes(dtype t){return t==dtype::f16||t==dtype::q4_k?2:4;}
 struct view {
     range address;
     dtype type=dtype::f32;
     uint8_t rank=1;
     std::array<uint64_t,4> shape{};
     uint64_t elements() const {
-        if(rank<1||rank>shape.size()||(type!=dtype::f32&&type!=dtype::u32&&type!=dtype::f16))
+        if(rank<1||rank>shape.size()||(type!=dtype::f32&&type!=dtype::u32&&type!=dtype::f16&&type!=dtype::q4_k))
             throw std::invalid_argument("invalid tensor type or rank");
         uint64_t n=1;
         for(size_t i=0;i<shape.size();++i){
@@ -26,7 +27,9 @@ struct view {
             n*=shape[i];
         }
         address.validate(element_bytes(type));
-        if(address.bytes!=n*element_bytes(type))throw std::invalid_argument("tensor range must match dense shape");
+        if(type==dtype::q4_k&&(rank!=2||shape[1]%q4_k_values))
+            throw std::invalid_argument("Q4_K requires dense rank-2 rows of 256 values");
+        if(address.bytes!=(type==dtype::q4_k?n/q4_k_values*q4_k_bytes:n*element_bytes(type)))throw std::invalid_argument("tensor range must match dense shape");
         return n;
     }
 };
@@ -37,7 +40,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -46,7 +49,7 @@ struct instruction {
 };
 struct program { std::vector<view> registers;std::vector<instruction> code; };
 inline bool unary(op o) noexcept {
-    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu;
+    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu;
 }
 inline bool binary(op o) noexcept {return o==op::add||o==op::sub||o==op::mul||o==op::div;}
 inline const view& reg(const program& p,uint16_t r) {
@@ -76,6 +79,64 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
         throw std::invalid_argument("matrix tile alignment");
     return s;
 }
+inline bool transformer(op o){
+    return o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::dequant_q4_k||o==op::matmul_q4_k||o==op::matmul_f32||o==op::matmul_f32_t;
+}
+struct q4_geometry {uint32_t m,n,k;};
+inline q4_geometry quant_geometry(const program& p,const instruction& i){
+    const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);const auto& b=reg(p,i.b);
+    if(d.type!=dtype::f32||a.type!=dtype::f32||b.type!=dtype::q4_k||
+       d.rank!=2||a.rank!=2||b.rank!=2||a.shape[1]!=b.shape[1]||
+       d.shape[0]!=a.shape[0]||d.shape[1]!=b.shape[0]||
+       overlaps(d.address,a.address)||overlaps(d.address,b.address))
+        throw std::invalid_argument("Q4_K projection geometry or alias");
+    return {uint32_t(a.shape[0]),uint32_t(b.shape[0]),uint32_t(a.shape[1])};
+}
+inline q4_geometry f32_geometry(const program& p,const instruction& i){
+    const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);const auto& b=reg(p,i.b);
+    bool transposed=i.code==op::matmul_f32_t;
+    if(d.type!=dtype::f32||a.type!=dtype::f32||b.type!=dtype::f32||
+       d.rank!=2||a.rank!=2||b.rank!=2||a.shape[1]!=b.shape[transposed?1:0]||
+       d.shape[0]!=a.shape[0]||d.shape[1]!=b.shape[transposed?0:1]||
+       overlaps(d.address,a.address)||overlaps(d.address,b.address))
+        throw std::invalid_argument("F32 matrix geometry or alias");
+    return {uint32_t(a.shape[0]),uint32_t(d.shape[1]),uint32_t(a.shape[1])};
+}
+inline uint64_t transformer_work(const program& p,const instruction& i){
+    const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);
+    if(i.matrix!=assembly::matrix_route::automatic||d.type!=dtype::f32||d.rank!=2)
+        throw std::invalid_argument("transformer output/policy");
+    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+        if(i.imm!=0)throw std::invalid_argument("F32 matrix immediate");
+        auto s=f32_geometry(p,i);return uint64_t(s.m)*s.n*s.k;
+    }
+    if(i.code==op::matmul_q4_k){
+        if(i.imm!=0)throw std::invalid_argument("quantized matrix immediate");
+        auto s=quant_geometry(p,i);
+        return uint64_t(s.m)*s.n*s.k;
+    }
+    if(i.code!=op::rmsnorm&&i.imm!=0)throw std::invalid_argument("transformer immediate");
+    if(i.code==op::dequant_q4_k){
+        if(i.b!=none||a.type!=dtype::q4_k||a.rank!=2||a.shape!=d.shape||overlaps(d.address,a.address))
+            throw std::invalid_argument("Q4_K dequant geometry");
+        return d.elements();
+    }
+    if(!same_shape(d,a)||(overlaps(d.address,a.address)&&!same_view(d,a)))
+        throw std::invalid_argument("transformer input shape or partial alias");
+    if(i.code==op::rmsnorm){
+        if(!std::isfinite(i.imm)||i.imm<=0)throw std::invalid_argument("RMSNorm epsilon");
+        if(i.b!=none){
+            const auto& w=reg(p,i.b);
+            if(w.type!=dtype::f32||w.rank!=1||w.shape[0]!=d.shape[1]||overlaps(d.address,w.address))
+                throw std::invalid_argument("RMSNorm weights");
+        }
+    }else if(i.code==op::rope){
+        const auto& table=reg(p,i.b);
+        if(d.shape[1]%2||!same_shape(d,table)||overlaps(d.address,table.address))
+            throw std::invalid_argument("RoPE requires disjoint per-row interleaved cos/sin table");
+    }else if(i.b!=none)throw std::invalid_argument("unexpected transformer operand");
+    return d.elements()*(i.code==op::softmax?3:i.code==op::rmsnorm?2:1);
+}
 inline bool reduction(op o){return o==op::sum||o==op::sum_parallel;}
 inline uint64_t validate(const program& p) {
     if(p.registers.empty()||p.registers.size()>max_registers||
@@ -85,6 +146,11 @@ inline uint64_t validate(const program& p) {
     uint64_t work=0;
     for(const auto& i:p.code){
         const auto& d=reg(p,i.dst);
+        if(transformer(i.code)){
+            auto cost=transformer_work(p,i);
+            if(cost>max_work-work)throw std::length_error("tensor work budget");
+            work+=cost;continue;
+        }
         if(i.code==op::matmul){
             if(i.imm!=0)throw std::invalid_argument("matrix immediate");
             auto cost=matrix_geometry(p,i).macs();
@@ -130,7 +196,7 @@ inline execution_plan compile(const program& p,bool fuse=true) {
     for(size_t i=0;i<p.code.size();){
         size_t end=i+1;
         const auto& first=p.code[i];
-        if(fuse&&!reduction(first.code)&&first.code!=op::matmul&&reg(p,first.dst).type==dtype::f32){
+        if(fuse&&!reduction(first.code)&&!transformer(first.code)&&first.code!=op::matmul&&reg(p,first.dst).type==dtype::f32){
             while(end<p.code.size()){
                 const auto& next=p.code[end];
                 if(next.dst!=first.dst||next.a!=first.dst)break;
@@ -195,6 +261,7 @@ inline float evaluate(op o,float a,float b,float imm) {
     case op::log:return rounded(std::log(a));
     case op::rsqrt:return rounded(1.0f/std::sqrt(a));
     case op::relu:return a<0.0f?0.0f:a;
+    case op::silu:return rounded(a/(1.0f+std::exp(-a)));
     default:throw std::invalid_argument("not a pointwise opcode");
     }
 }
@@ -204,6 +271,68 @@ inline float read_f16(const unsigned char* p,uint64_t i){
     float v=e==31?(m?std::numeric_limits<float>::quiet_NaN():std::numeric_limits<float>::infinity()):
         e?std::ldexp(float(1024+m),int(e)-25):std::ldexp(float(m),-24);
     return x&0x8000?-v:v;
+}
+// GGML b11960 block_q4_K: half d,dmin; 12 packed scale/min bytes;
+ // 128 nibbles in four 64-value groups, low half then high half.
+inline float read_q4_k(const unsigned char* src,uint64_t index){
+    auto* b=src+(index/256)*144;
+    unsigned k=unsigned(index%256),g=k/32;
+    auto* s=b+4;unsigned sc,m;
+    if(g<4){sc=s[g]&63;m=s[g+4]&63;}
+    else{sc=(s[g+4]&15)|((s[g-4]>>6)<<4);m=(s[g+4]>>4)|((s[g]>>6)<<4);}
+    unsigned q=b[16+(k/64)*32+k%32];
+    q=(k&32)?q>>4:q&15;
+    return rounded(rounded(rounded(read_f16(b,0)*float(sc))*float(q))-rounded(read_f16(b,1)*float(m)));
+}
+inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
+    const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
+    if(i.code==op::dequant_q4_k){
+        for(uint64_t k=0;k<v.elements();++k)write_f32(d,k,read_q4_k(a,k));return;
+    }
+    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+        auto s=f32_geometry(p,i);auto* b=ptr[i.b];bool transposed=i.code==op::matmul_f32_t;
+        for(uint32_t row=0;row<s.m;++row)for(uint32_t col=0;col<s.n;++col){
+            float acc=0;
+            for(uint32_t k=0;k<s.k;++k)acc=std::fma(read_f32(a,uint64_t(row)*s.k+k),
+                read_f32(b,transposed?uint64_t(col)*s.k+k:uint64_t(k)*s.n+col),acc);
+            write_f32(d,uint64_t(row)*s.n+col,acc);
+        }
+        return;
+    }
+    if(i.code==op::matmul_q4_k){
+        auto s=quant_geometry(p,i);auto* b=ptr[i.b];
+        for(uint32_t row=0;row<s.m;++row)for(uint32_t col=0;col<s.n;++col){
+            float acc=0;
+            for(uint32_t k=0;k<s.k;++k)acc=std::fma(read_f32(a,uint64_t(row)*s.k+k),read_q4_k(b,uint64_t(col)*s.k+k),acc);
+            write_f32(d,uint64_t(row)*s.n+col,acc);
+        }
+        return;
+    }
+    const auto width=v.shape[1];
+    for(uint64_t row=0;row<v.shape[0];++row){
+        auto base=row*width;
+        if(i.code==op::rope){
+            for(uint64_t k=0;k<width;k+=2){
+                auto x=read_f32(a,base+k),y=read_f32(a,base+k+1);
+                auto c=read_f32(ptr[i.b],base+k),s=read_f32(ptr[i.b],base+k+1);
+                write_f32(d,base+k,rounded(rounded(x*c)-rounded(y*s)));
+                write_f32(d,base+k+1,rounded(rounded(x*s)+rounded(y*c)));
+            }
+        }else if(i.code==op::rmsnorm){
+            float sum=0;for(uint64_t k=0;k<width;++k){auto x=read_f32(a,base+k);sum=rounded(sum+rounded(x*x));}
+            float inv=rounded(1.0f/std::sqrt(rounded(rounded(sum/float(width))+i.imm)));
+            for(uint64_t k=0;k<width;++k){
+                float x=rounded(read_f32(a,base+k)*inv);
+                if(i.b!=none)x=rounded(x*read_f32(ptr[i.b],k));
+                write_f32(d,base+k,x);
+            }
+        }else{
+            float mx=-std::numeric_limits<float>::infinity();
+            for(uint64_t k=0;k<width;++k){float x=read_f32(a,base+k);if(x>mx)mx=x;}
+            float sum=0;for(uint64_t k=0;k<width;++k)sum=rounded(sum+std::exp(rounded(read_f32(a,base+k)-mx)));
+            for(uint64_t k=0;k<width;++k)write_f32(d,base+k,rounded(std::exp(rounded(read_f32(a,base+k)-mx))/sum));
+        }
+    }
 }
 inline uint32_t reduction_blocks(uint64_t n){return uint32_t(n>262144?1024:(n+255)/256);}
 template<class Read> inline float tree_block(uint64_t n,uint32_t blocks,uint32_t block,Read read){
@@ -227,6 +356,7 @@ inline execution_stats execute_reference(const program& p,const std::vector<host
     auto ptr=resolve(p,bindings);
     for(auto pass:plan.passes){
         const auto& i=p.code[pass.first];auto* d=ptr[i.dst];
+        if(transformer(i.code)){transformer_reference(p,i,ptr);continue;}
         if(i.code==op::matmul){
             auto s=matrix_geometry(p,i);
             for(uint32_t row=0;row<s.m;++row)for(uint32_t col=0;col<s.n;++col){

@@ -1,0 +1,365 @@
+#pragma once
+#include <sstream>
+namespace roots::memory::compute::tensor::cuda_detail {
+// The decoder is inlined into dequant and projection. r8 = index within
+// block, rd4 = address of 144-byte block; f2 = decoded f32 value.
+inline constexpr const char* q4_decode=R"PTX(
+    shr.u32 %r9,%r8,5;
+    add.u64 %rd5,%rd4,4;
+    setp.lt.u32 %p1,%r9,4;
+    @%p1 bra LOW_SCALE;
+    add.u32 %r10,%r9,4;
+    cvt.u64.u32 %rd6,%r10;
+    add.u64 %rd6,%rd5,%rd6;
+    ld.global.u8 %r11,[%rd6];
+    sub.u32 %r10,%r9,4;
+    cvt.u64.u32 %rd6,%r10;
+    add.u64 %rd6,%rd5,%rd6;
+    ld.global.u8 %r12,[%rd6];
+    cvt.u64.u32 %rd6,%r9;
+    add.u64 %rd6,%rd5,%rd6;
+    ld.global.u8 %r13,[%rd6];
+    and.b32 %r14,%r11,15;
+    shr.u32 %r12,%r12,6;
+    shl.b32 %r12,%r12,4;
+    or.b32 %r14,%r14,%r12;
+    shr.u32 %r15,%r11,4;
+    shr.u32 %r13,%r13,6;
+    shl.b32 %r13,%r13,4;
+    or.b32 %r15,%r15,%r13;
+    bra SCALE_DONE;
+LOW_SCALE:
+    cvt.u64.u32 %rd6,%r9;
+    add.u64 %rd6,%rd5,%rd6;
+    ld.global.u8 %r14,[%rd6];
+    ld.global.u8 %r15,[%rd6+4];
+    and.b32 %r14,%r14,63;
+    and.b32 %r15,%r15,63;
+SCALE_DONE:
+    shr.u32 %r16,%r8,6;
+    shl.b32 %r16,%r16,5;
+    and.b32 %r17,%r8,31;
+    add.u32 %r16,%r16,%r17;
+    cvt.u64.u32 %rd6,%r16;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r18,[%rd6+16];
+    and.b32 %r17,%r8,32;
+    setp.ne.u32 %p2,%r17,0;
+    @%p2 shr.u32 %r18,%r18,4;
+    and.b32 %r18,%r18,15;
+    ld.global.b16 %h0,[%rd4];
+    ld.global.b16 %h1,[%rd4+2];
+    cvt.f32.f16 %f2,%h0;
+    cvt.f32.f16 %f3,%h1;
+    cvt.rn.f32.u32 %f4,%r14;
+    cvt.rn.f32.u32 %f5,%r15;
+    cvt.rn.f32.u32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f4;
+    mul.rn.f32 %f3,%f3,%f5;
+    mul.rn.f32 %f2,%f2,%f6;
+    sub.rn.f32 %f2,%f2,%f3;
+)PTX";
+inline std::string transformer_ptx(){
+    std::ostringstream s;
+    s<<R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry dequant_q4(.param .u64 dst,.param .u64 src,.param .u32 n){
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0,[dst];
+    ld.param.u64 %rd1,[src];
+    ld.param.u32 %r0,[n];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%tid.x;
+    mad.lo.u32 %r3,%r1,256,%r2;
+    setp.ge.u32 %p0,%r3,%r0;
+    @%p0 bra DONE;
+    shr.u32 %r4,%r3,8;
+    and.b32 %r8,%r3,255;
+    mul.wide.u32 %rd3,%r4,144;
+    add.u64 %rd4,%rd1,%rd3;
+)PTX"<<q4_decode<<R"PTX(
+    mul.wide.u32 %rd3,%r3,4;
+    add.u64 %rd3,%rd0,%rd3;
+    st.global.f32 [%rd3],%f2;
+DONE:
+    ret;
+}
+.visible .entry project_q4(.param .u64 dst,.param .u64 src,.param .u64 weights,
+    .param .u32 m,.param .u32 n,.param .u32 k){
+    .reg .pred %p<5>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<16>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<12>;
+    .shared .align 4 .b8 scratch[512];
+    ld.param.u64 %rd0,[dst];
+    ld.param.u64 %rd1,[src];
+    ld.param.u64 %rd2,[weights];
+    ld.param.u32 %r0,[m];
+    ld.param.u32 %r1,[n];
+    ld.param.u32 %r2,[k];
+    mov.u32 %r3,%ctaid.x;
+    mov.u32 %r4,%tid.x;
+    div.u32 %r5,%r3,%r1;
+    rem.u32 %r6,%r3,%r1;
+    mov.u32 %r7,%r4;
+    mov.f32 %f0,0f00000000;
+    mul.lo.u32 %r19,%r5,%r2;
+    shr.u32 %r20,%r2,8;
+    mul.lo.u32 %r20,%r20,%r6;
+QLOOP:
+    setp.ge.u32 %p0,%r7,%r2;
+    @%p0 bra QSTORE;
+    shr.u32 %r21,%r7,8;
+    add.u32 %r21,%r21,%r20;
+    and.b32 %r8,%r7,255;
+    mul.wide.u32 %rd3,%r21,144;
+    add.u64 %rd4,%rd2,%rd3;
+)PTX"<<q4_decode<<R"PTX(
+    add.u32 %r21,%r19,%r7;
+    mul.wide.u32 %rd7,%r21,4;
+    add.u64 %rd7,%rd1,%rd7;
+    ld.global.f32 %f1,[%rd7];
+    fma.rn.f32 %f0,%f1,%f2,%f0;
+    add.u32 %r7,%r7,128;
+    bra QLOOP;
+QSTORE:
+    mov.u64 %rd8,scratch;
+    mul.wide.u32 %rd9,%r4,4;
+    add.u64 %rd9,%rd8,%rd9;
+    st.shared.f32 [%rd9],%f0;
+    bar.sync 0;
+    mov.u32 %r22,64;
+QREDUCE:
+    setp.ge.u32 %p3,%r4,%r22;
+    @%p3 bra QSYNC;
+    add.u32 %r23,%r4,%r22;
+    mul.wide.u32 %rd10,%r23,4;
+    add.u64 %rd10,%rd8,%rd10;
+    ld.shared.f32 %f0,[%rd9];
+    ld.shared.f32 %f1,[%rd10];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%rd9],%f0;
+QSYNC:
+    bar.sync 0;
+    shr.u32 %r22,%r22,1;
+    setp.ne.u32 %p4,%r22,0;
+    @%p4 bra QREDUCE;
+    setp.ne.u32 %p3,%r4,0;
+    @%p3 bra QDONE;
+    ld.shared.f32 %f0,[%rd9];
+    mul.wide.u32 %rd11,%r3,4;
+    add.u64 %rd11,%rd0,%rd11;
+    st.global.f32 [%rd11],%f0;
+QDONE:
+    ret;
+}
+.visible .entry rope_pairs(.param .u64 dst,.param .u64 src,.param .u64 table,.param .u32 pairs){
+    .reg .pred %p;
+    .reg .b32 %r<5>;
+    .reg .b64 %d<8>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %d0,[dst];
+    ld.param.u64 %d1,[src];
+    ld.param.u64 %d2,[table];
+    ld.param.u32 %r0,[pairs];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%tid.x;
+    mad.lo.u32 %r3,%r1,256,%r2;
+    setp.ge.u32 %p,%r3,%r0;
+    @%p bra RDONE;
+    mul.wide.u32 %d3,%r3,8;
+    add.u64 %d4,%d1,%d3;
+    add.u64 %d5,%d2,%d3;
+    add.u64 %d6,%d0,%d3;
+    ld.global.f32 %f0,[%d4];
+    ld.global.f32 %f1,[%d4+4];
+    ld.global.f32 %f2,[%d5];
+    ld.global.f32 %f3,[%d5+4];
+    mul.rn.f32 %f4,%f0,%f2;
+    mul.rn.f32 %f5,%f1,%f3;
+    sub.rn.f32 %f4,%f4,%f5;
+    mul.rn.f32 %f6,%f0,%f3;
+    mul.rn.f32 %f7,%f1,%f2;
+    add.rn.f32 %f6,%f6,%f7;
+    st.global.f32 [%d6],%f4;
+    st.global.f32 [%d6+4],%f6;
+RDONE:
+    ret;
+}
+)PTX";
+    s<<R"PTX(
+.visible .entry project_f32(.param .u64 dst,.param .u64 src,.param .u64 rhs,
+    .param .u32 m,.param .u32 n,.param .u32 k,.param .u32 transposed){
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %d<12>;
+    .reg .f32 %f<4>;
+    .shared .align 4 .b8 scratch[512];
+    ld.param.u64 %d0,[dst];
+    ld.param.u64 %d1,[src];
+    ld.param.u64 %d2,[rhs];
+    ld.param.u32 %r0,[n];
+    ld.param.u32 %r1,[k];
+    ld.param.u32 %r2,[transposed];
+    mov.u32 %r3,%ctaid.x;
+    mov.u32 %r4,%tid.x;
+    div.u32 %r5,%r3,%r0;
+    rem.u32 %r6,%r3,%r0;
+    mov.u32 %r7,%r4;
+    mov.f32 %f0,0f00000000;
+    setp.ne.u32 %p3,%r2,0;
+DOT:
+    setp.ge.u32 %p0,%r7,%r1;
+    @%p0 bra PARTIAL;
+    mad.lo.u32 %r8,%r5,%r1,%r7;
+    mad.lo.u32 %r9,%r7,%r0,%r6;
+    @%p3 mad.lo.u32 %r9,%r6,%r1,%r7;
+    mul.wide.u32 %d3,%r8,4;
+    add.u64 %d3,%d1,%d3;
+    mul.wide.u32 %d4,%r9,4;
+    add.u64 %d4,%d2,%d4;
+    ld.global.f32 %f1,[%d3];
+    ld.global.f32 %f2,[%d4];
+    fma.rn.f32 %f0,%f1,%f2,%f0;
+    add.u32 %r7,%r7,128;
+    bra DOT;
+PARTIAL:
+    mov.u64 %d5,scratch;
+    mul.wide.u32 %d6,%r4,4;
+    add.u64 %d6,%d5,%d6;
+    st.shared.f32 [%d6],%f0;
+    bar.sync 0;
+    mov.u32 %r10,64;
+TREE:
+    setp.ge.u32 %p1,%r4,%r10;
+    @%p1 bra SYNC;
+    add.u32 %r11,%r4,%r10;
+    mul.wide.u32 %d7,%r11,4;
+    add.u64 %d7,%d5,%d7;
+    ld.shared.f32 %f0,[%d6];
+    ld.shared.f32 %f1,[%d7];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%d6],%f0;
+SYNC:
+    bar.sync 0;
+    shr.u32 %r10,%r10,1;
+    setp.ne.u32 %p2,%r10,0;
+    @%p2 bra TREE;
+    setp.ne.u32 %p0,%r4,0;
+    @%p0 bra DONE;
+    ld.shared.f32 %f0,[%d6];
+    mul.wide.u32 %d8,%r3,4;
+    add.u64 %d8,%d0,%d8;
+    st.global.f32 [%d8],%f0;
+DONE:
+    ret;
+}
+)PTX";
+    // One thread per row is the initial deterministic reference GPU kernel.
+    // Its row-wide reductions are intentionally not yet optimized.
+    for(bool soft:{false,true}){
+        s<<".visible .entry "<<(soft?"softmax_rows":"rmsnorm_rows")<<R"PTX((.param .u64 dst,.param .u64 src,.param .u64 weight,
+    .param .u32 rows,.param .u32 width,.param .f32 epsilon){
+    .reg .pred %p<4>;
+    .reg .b32 %r<10>;
+    .reg .b64 %d<10>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %d0,[dst];
+    ld.param.u64 %d1,[src];
+    ld.param.u64 %d2,[weight];
+    ld.param.u32 %r0,[rows];
+    ld.param.u32 %r1,[width];
+    ld.param.f32 %f9,[epsilon];
+    mov.u32 %r2,%ctaid.x;
+    mov.u32 %r3,%tid.x;
+    mad.lo.u32 %r4,%r2,128,%r3;
+    setp.ge.u32 %p0,%r4,%r0;
+    @%p0 bra END;
+    mul.lo.u32 %r5,%r4,%r1;
+    mul.wide.u32 %d3,%r5,4;
+    add.u64 %d4,%d1,%d3;
+    add.u64 %d5,%d0,%d3;
+    mov.u32 %r6,0;
+)PTX";
+        if(soft)s<<R"PTX(
+    mov.f32 %f0,0fff800000;
+MAXLOOP:
+    mul.wide.u32 %d6,%r6,4;
+    add.u64 %d7,%d4,%d6;
+    ld.global.f32 %f1,[%d7];
+    setp.gt.f32 %p1,%f1,%f0;
+    @%p1 mov.f32 %f0,%f1;
+    add.u32 %r6,%r6,1;
+    setp.lt.u32 %p1,%r6,%r1;
+    @%p1 bra MAXLOOP;
+    mov.u32 %r6,0;
+)PTX";
+        s<<R"PTX(
+    mov.f32 %f2,0f00000000;
+ACCLOOP:
+    mul.wide.u32 %d6,%r6,4;
+    add.u64 %d7,%d4,%d6;
+    ld.global.f32 %f1,[%d7];
+)PTX";
+        if(soft)s<<R"PTX(
+    sub.rn.f32 %f1,%f1,%f0;
+    mul.rn.f32 %f1,%f1,0f3fb8aa3b;
+    ex2.approx.f32 %f1,%f1;
+)PTX";
+        else s<<"    mul.rn.f32 %f1,%f1,%f1;\n";
+        s<<R"PTX(
+    add.rn.f32 %f2,%f2,%f1;
+    add.u32 %r6,%r6,1;
+    setp.lt.u32 %p1,%r6,%r1;
+    @%p1 bra ACCLOOP;
+)PTX";
+        if(!soft)s<<R"PTX(
+    cvt.rn.f32.u32 %f3,%r1;
+    div.rn.f32 %f2,%f2,%f3;
+    add.rn.f32 %f2,%f2,%f9;
+    sqrt.rn.f32 %f2,%f2;
+    div.rn.f32 %f2,0f3f800000,%f2;
+)PTX";
+        s<<R"PTX(
+    mov.u32 %r6,0;
+OUTLOOP:
+    mul.wide.u32 %d6,%r6,4;
+    add.u64 %d7,%d4,%d6;
+    ld.global.f32 %f1,[%d7];
+)PTX";
+        if(soft)s<<R"PTX(
+    sub.rn.f32 %f1,%f1,%f0;
+    mul.rn.f32 %f1,%f1,0f3fb8aa3b;
+    ex2.approx.f32 %f1,%f1;
+    div.rn.f32 %f1,%f1,%f2;
+)PTX";
+        else s<<R"PTX(
+    mul.rn.f32 %f1,%f1,%f2;
+    setp.eq.u64 %p2,%d2,0;
+    @%p2 bra STORE;
+    add.u64 %d8,%d2,%d6;
+    ld.global.f32 %f4,[%d8];
+    mul.rn.f32 %f1,%f1,%f4;
+STORE:
+)PTX";
+        s<<R"PTX(
+    add.u64 %d7,%d5,%d6;
+    st.global.f32 [%d7],%f1;
+    add.u32 %r6,%r6,1;
+    setp.lt.u32 %p1,%r6,%r1;
+    @%p1 bra OUTLOOP;
+END:
+    ret;
+}
+)PTX";
+    }
+    return s.str();
+}
+}
