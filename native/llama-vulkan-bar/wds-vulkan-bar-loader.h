@@ -51,6 +51,14 @@ struct wds_early_chain_spec {
     std::vector<ggml_tensor*> qkv;
     wds_early_layer_spec layer;
 };
+// Exact, selected final prompt row. KV stays in the ordinary F32 publication format.
+struct wds_early_logits_result {
+    size_t layer=0;
+    wds_early_chain_spec spec;
+    ggml_tensor* norm_weight=nullptr;
+    ggml_tensor* output_weight=nullptr;
+    std::vector<float> embedding,kv,logits;
+};
 struct wds_rootsmap_host_scope {
     wds_rootsmap_host_scope * previous=nullptr;
     const llama_file * original=nullptr;
@@ -70,6 +78,8 @@ struct wds_rootsmap_host_scope {
     std::vector<float> early_layer_rows;
     std::vector<float> early_prompt_rows;
     const ggml_tensor* early_prompt_weight=nullptr;
+    wds_early_logits_result early_first_logits;
+    void prepare_first_logits();
     void publish_early_prompt(const ggml_tensor* weight);
     void require_publication() const;
     std::chrono::steady_clock::time_point started;
@@ -88,6 +98,9 @@ bool wds_early_chain_trace_lookup(const ggml_tensor*,const int32_t*,size_t,std::
 // Only true while constructing an actual applied request graph, never reserve graphs.
 inline thread_local bool wds_early_prefix_request_graph=false;
 bool wds_early_prefix_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,const wds_early_chain_spec&,std::vector<float>*,std::vector<float>*);
+bool wds_early_first_logits_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,
+    const wds_early_chain_spec&,const ggml_tensor*,const ggml_tensor*,wds_early_logits_result*);
+void wds_early_first_logits_compare(const ggml_tensor*,const int32_t*,size_t,ggml_tensor*);
 bool wds_early_chain_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,std::vector<float>*);
 bool wds_early_layer_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);

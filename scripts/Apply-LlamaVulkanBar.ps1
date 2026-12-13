@@ -3546,3 +3546,136 @@ Edit-Source 'src/llama-context.cpp' 'roots_mistral3_reserve_fast_v1' {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 '@
 }
+
+# Storage publication -> selected final FFN and vocabulary projection.
+# Compare against the ordinary request before using the experimental result.
+Edit-Source 'src/llama-model.cpp' 'roots_early_first_logits_v1' {
+    param($s)
+    $s=Replace-One $s 'for(uint32_t i=1;i+1<hparams.n_layer();++i){' @'
+for(uint32_t i=1;i<hparams.n_layer()&&(i+1<hparams.n_layer()||std::getenv("WDS_NVME_EARLY_FIRST_LOGITS"));++i){
+'@
+    $s=Replace-One $s '                            roots_parallel_host_scope_v1.early_chain.push_back(std::move(stage));' @'
+                            if(i+1==hparams.n_layer()){
+                                if(output_norm&&output&&!output_s){
+                                    auto& f=roots_parallel_host_scope_v1.early_first_logits;
+                                    f.layer=i;f.spec=std::move(stage);
+                                    f.norm_weight=output_norm;f.output_weight=output;
+                                }
+                            }else roots_parallel_host_scope_v1.early_chain.push_back(std::move(stage));
+'@
+    Replace-One $s '    roots_parallel_host_scope_v1.publish_early_prompt(tok_embd);' @'
+    // roots_early_first_logits_v1: all weight tails and postprocessing complete.
+    roots_parallel_host_scope_v1.prepare_first_logits();
+    roots_parallel_host_scope_v1.publish_early_prompt(tok_embd);
+'@
+}
+Edit-Source 'src/llama-context.cpp' 'roots_early_first_logits_compare_v1' {
+    param($s)
+    Replace-One $s @'
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+int llama_context::encode(
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // roots_early_first_logits_compare_v1
+    if(std::getenv("WDS_NVME_EARLY_FIRST_LOGITS")&&!std::getenv("WDS_NVME_EARLY_FIRST_LOGITS_REUSE")&&
+       model.arch==LLM_ARCH_MISTRAL3&&ubatch.token&&ubatch.output&&ubatch.n_tokens>1&&
+       ubatch.output[ubatch.n_tokens-1]&&
+       std::count_if(ubatch.output,ubatch.output+ubatch.n_tokens,[](int8_t v){return v!=0;})==1){
+        ggml_backend_sched_synchronize(sched.get());
+        wds_early_first_logits_compare(model.tok_embd,ubatch.token,ubatch.n_tokens,res->get_logits());
+    }
+#endif
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+int llama_context::encode(
+'@
+}
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_first_logits_input_v1' {
+    param($s)
+    $s=Replace-One $s 'class roots_early_prefix_reuse_v1 final : public llm_graph_input_i {' @'
+class roots_early_first_logits_input_v1 final : public llm_graph_input_i {
+public:
+    std::vector<int32_t> tokens;
+    wds_early_logits_result data;
+    ggml_tensor * k=nullptr,*v=nullptr,*embd=nullptr,*logits=nullptr;
+    void set_input(const llama_ubatch* b) override {
+        if(!b->token||!b->pos||!b->output||b->embd||b->is_mixed()||b->n_seqs_unq!=1||
+           tokens.size()!=b->n_tokens||!std::equal(tokens.begin(),tokens.end(),b->token)||
+           data.embedding.size()*sizeof(float)!=ggml_nbytes(embd)||
+           data.logits.size()*sizeof(float)!=ggml_nbytes(logits)||
+           data.kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))
+            throw std::runtime_error("early first logits input mismatch");
+        for(size_t i=0;i<tokens.size();++i)
+            if(b->pos[i]!=int32_t(i)||bool(b->output[i])!=(i+1==tokens.size()))
+                throw std::runtime_error("early first logits output position mismatch");
+        ggml_backend_tensor_set(k,data.kv.data(),0,ggml_nbytes(k));
+        ggml_backend_tensor_set(v,data.kv.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
+        ggml_backend_tensor_set(embd,data.embedding.data(),0,ggml_nbytes(embd));
+        ggml_backend_tensor_set(logits,data.logits.data(),0,ggml_nbytes(logits));
+        std::fprintf(stderr,"roots early first logits reused: layer=%zu tokens=%u vocab=%zu kv_elements=%zu\\n",
+            data.layer,b->n_tokens,data.logits.size(),data.kv.size());
+    }
+    bool can_reuse(const llm_graph_params&) override {return false;}
+};
+class roots_early_prefix_reuse_v1 final : public llm_graph_input_i {
+'@
+    Replace-One $s @'
+        // First ordinary layer, including the last layer when every earlier
+'@ @'
+        // An exact prompt, complete compact prefix, ordinary single last-row
+        // sampling and the same final model weights are all required.
+        if(roots_prefix_active&&roots_prefix_compact&&roots_prefix_boundary&&
+           roots_prefix_boundary->layer==il-1&&il+1==n_layer&&
+           std::getenv("WDS_NVME_EARLY_FIRST_LOGITS_REUSE")&&n_outputs==1&&
+           ubatch.output&&ubatch.output[n_tokens-1]&&
+           std::count_if(ubatch.output,ubatch.output+n_tokens,[](int8_t v){return v!=0;})==1&&
+           !cparams.embeddings&&!cparams.embeddings_nextn&&
+           std::none_of(cparams.embeddings_layer_inp.begin(),cparams.embeddings_layer_inp.end(),[](bool v){return v;})&&
+           !model.output_s&&cvec->tensor_for(il)==nullptr){
+            const auto& l=model.layers[il];
+            wds_early_chain_spec actual;
+            actual.qkv={l.attn_norm,l.wq,l.wk,l.wv};
+            auto& a=actual.layer;
+            a.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down};
+            if(auto* factors=model.get_rope_factors(cparams,il))a.weights.push_back(factors);
+            a.head_dim=int(n_embd_head);a.heads=int(n_head);a.kv_heads=int(n_head_kv);
+            a.ctx_orig=int(n_ctx_orig);a.eps=norm_rms_eps;a.base=freq_base;a.scale=freq_scale;
+            a.ext_factor=ext_factor;a.attn_factor=attn_factor;a.beta_fast=beta_fast;a.beta_slow=beta_slow;
+            a.kq_scale=kq_scale;a.temp_scale=hparams.f_attn_temp_scale;a.temp_offset=hparams.f_attn_temp_offset;
+            a.temp_length=hparams.n_attn_temp_floor_scale;a.temp_pow=hparams.attn_temp_pow;
+            auto input=std::make_unique<roots_early_first_logits_input_v1>();
+            if(wds_early_first_logits_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,size_t(il),
+                    actual,model.output_norm,model.output,&input->data)){
+                std::vector<float>().swap(roots_prefix_boundary->rows);
+                roots_prefix_boundary=nullptr;
+                input->tokens.assign(ubatch.token,ubatch.token+ubatch.n_tokens);
+                input->k=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                input->v=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                input->embd=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,1);
+                input->logits=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,input->data.logits.size(),1);
+                for(auto* t:{input->k,input->v,input->embd,input->logits})ggml_set_input(t);
+                ggml_build_forward_expand(gf,inp_pos);
+                if(inp_attn_scale)ggml_build_forward_expand(gf,inp_attn_scale);
+                if(inp_out_ids)ggml_build_forward_expand(gf,inp_out_ids);
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_k(ctx0,input->k,inp_attn->get_k_idxs(),il));
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_v(ctx0,input->v,inp_attn->get_v_idxs(),il));
+                res->t_embd=ggml_dup(ctx0,input->embd);
+                cb(res->t_embd,"result_norm",-1);
+                ggml_build_forward_expand(gf,res->t_embd);
+                res->t_logits=ggml_dup(ctx0,input->logits);
+                cb(res->t_logits,"result_output",-1);
+                ggml_build_forward_expand(gf,res->t_logits);
+                res->add_input(std::move(input));
+                return;
+            }
+        }
+        // First ordinary layer, including the last layer when every earlier
+'@
+}

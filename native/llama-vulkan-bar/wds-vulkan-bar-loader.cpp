@@ -147,7 +147,7 @@ struct early_embedding_result {
     std::vector<float> values;
     // Only populated by the opt-in first-divergent-layer trace.
     std::vector<float> trace_qkv,trace_attention,trace_rope;
-    std::vector<float> prefix_kv;
+    std::vector<float> prefix_kv,logits;
 };
 early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::vector<int32_t>& tokens,
         std::chrono::steady_clock::time_point epoch) {
@@ -265,7 +265,10 @@ struct roots_resident_boundary {
 early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         const std::vector<float>& embedding,const std::vector<float>& qkv,size_t n,
         std::chrono::steady_clock::time_point epoch,bool trace=false,ggml_backend_dev_t destination=nullptr,
-        const std::vector<ggml_tensor*>* fused_qkv=nullptr,roots_resident_boundary* resident=nullptr){
+        const std::vector<ggml_tensor*>* fused_qkv=nullptr,roots_resident_boundary* resident=nullptr,
+        const wds_early_logits_result* first_logits=nullptr){
+    if(first_logits&&(!destination||!fused_qkv||trace||resident||!enabled("WDS_NVME_EARLY_PREFIX_REUSE")))
+        throw std::runtime_error("early first logits eligibility");
     if(resident&&(!destination||!fused_qkv||trace))
         throw std::runtime_error("early resident GPU eligibility");
     if(fused_qkv&&(!destination||trace||fused_qkv->size()!=4||!qkv.empty()))
@@ -376,14 +379,39 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     // Ordinary KV-backed build_attn_mha passes zero for n_kv_max.
     ggml_flash_attn_ext_set_n_kv_max(attn,0);
     auto* attn_out=ggml_mul_mat(c,w[0],ggml_reshape_2d(c,attn,d*h,n));
-    auto* residual=ggml_add(c,x,attn_out);
+    // Mistral3 gathers the requested output row BEFORE the final FFN.
+    ggml_tensor* selected=nullptr;
+    auto* residual_input=x;
+    if(first_logits){
+        selected=ggml_new_tensor_1d(c,GGML_TYPE_I32,1);
+        attn_out=ggml_get_rows(c,attn_out,selected);
+        residual_input=ggml_get_rows(c,x,selected);
+    }
+    auto* residual=first_logits?ggml_add(c,attn_out,residual_input):ggml_add(c,x,attn_out);
     auto* norm=ggml_mul(c,ggml_rms_norm(c,residual,spec.eps),w[1]);
     auto* up=ggml_mul_mat(c,w[2],norm);
     auto* gate=ggml_mul_mat(c,w[3],norm);
     auto* ffn=ggml_mul_mat(c,w[4],ggml_swiglu_split(c,gate,up));
-    auto* out=ggml_add(c,residual,ffn);
+    auto* out=first_logits?ggml_add(c,ffn,residual):ggml_add(c,residual,ffn);
+    ggml_tensor* logits=nullptr;
+    if(first_logits){
+        auto* nw=first_logits->norm_weight;
+        auto* ow=first_logits->output_weight;
+        for(auto* t:{nw,ow}){
+            if(!t||!t->buffer||!t->data||t->view_src||t->op!=GGML_OP_NONE||
+               !ggml_is_contiguous(t)||t->ne[0]!=width||t->ne[2]!=1||t->ne[3]!=1||
+               ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer))!=destination||
+               !ggml_backend_supports_buft(backend,ggml_backend_buffer_get_type(t->buffer)))
+                throw std::runtime_error("early first logits weight/device");
+        }
+        if(nw->type!=GGML_TYPE_F32||nw->ne[1]!=1||ow->ne[1]<=0||ow->ne[1]>1048576||
+           ow->type==GGML_TYPE_NVFP4)
+            throw std::runtime_error("early first logits output geometry");
+        out=ggml_mul(c,ggml_rms_norm(c,out,spec.eps),nw);
+        logits=ggml_mul_mat(c,ow,out);
+    }
     auto* graph=ggml_new_graph_custom(c,128,false);
-    ggml_build_forward_expand(graph,out);
+    ggml_build_forward_expand(graph,logits?logits:out);
     for(int i=0;i<ggml_graph_n_nodes(graph);++i){
         auto* op=ggml_graph_node(graph,i);
         if(!ggml_backend_supports_op(backend,op))
@@ -408,6 +436,10 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         positions[i]=int32_t(i);
         for(size_t j=0;j<=i;++j)masks[i*nk+j]=0.0f;
     }
+    if(selected){
+        const int32_t last=int32_t(n-1);
+        ggml_backend_tensor_set(selected,&last,0,sizeof(last));
+    }
     ggml_backend_tensor_set(pos,positions.data(),0,ggml_nbytes(pos));
     ggml_backend_tensor_set(mask32,masks.data(),0,ggml_nbytes(mask32));
     if(temp){
@@ -427,8 +459,14 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS)
         throw std::runtime_error("early layer graph execution");
     result.end_ms=now();
-    result.values.resize(size_t(width)*n);
+    result.values.resize(size_t(width)*(first_logits?1:n));
     ggml_backend_tensor_get(out,result.values.data(),0,ggml_nbytes(out));
+    if(logits){
+        result.logits.resize(size_t(ggml_nelements(logits)));
+        ggml_backend_tensor_get(logits,result.logits.data(),0,ggml_nbytes(logits));
+        for(float value:result.logits)if(!std::isfinite(value))
+            throw std::runtime_error("early first logits nonfinite");
+    }
     if(enabled("WDS_NVME_EARLY_PREFIX_REUSE")){
         // Preserve F32 post-RoPE K and raw V; ordinary set_rows will round
         // to F16 at the actual request's destination indices.
@@ -2236,12 +2274,50 @@ wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     roots_host_scope=previous;
 }
 namespace {
-struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; std::vector<float> trace_qkv,trace_attention,trace_rope; std::vector<wds_early_chain_spec> chain_specs; std::vector<std::vector<float>> prefix_kv; };
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; std::vector<float> trace_qkv,trace_attention,trace_rope; std::vector<wds_early_chain_spec> chain_specs; std::vector<std::vector<float>> prefix_kv; wds_early_logits_result first_logits; };
 struct roots_prompt_registry {
     std::mutex mutex;
     std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
 };
 roots_prompt_registry& prompt_registry(){static roots_prompt_registry r;return r;}
+}
+// All tracked tensor ranges, including unaligned tails, have been published
+// before this entry point. No context, sampler or HTTP request is needed.
+void wds_rootsmap_host_scope::prepare_first_logits(){
+    if(!enabled("WDS_NVME_EARLY_FIRST_LOGITS"))return;
+    auto& f=early_first_logits;
+    if(!shared_used||!early_prompt_weight||early_prompt_tokens.size()<2||
+       !f.norm_weight||!f.output_weight||f.layer==0||
+       early_chain.size()+1!=f.layer||early_chain_rows.size()!=early_chain.size()||
+       early_chain_rows.empty()||early_prefix_kv.size()!=f.layer||
+       f.spec.qkv.size()!=4){
+        std::fprintf(stderr,"roots early first logits rejected: reason=incomplete_prefix_or_head\\n");
+        return;
+    }
+    try{
+        auto* weight=f.output_weight;
+        if(!weight->buffer||ggml_backend_buffer_is_host(weight->buffer))
+            throw std::runtime_error("output not device local");
+        auto* dev=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer));
+        if(!dev||ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU)
+            throw std::runtime_error("output device unavailable");
+        const auto begin=std::chrono::steady_clock::now();
+        auto result=roots_compute_layer(f.spec.layer,early_chain_rows.back(),{},early_prompt_tokens.size(),
+            started,false,dev,&f.spec.qkv,nullptr,&f);
+        if(result.logits.empty()||result.prefix_kv.empty()||result.values.empty())
+            throw std::runtime_error("incomplete first logits result");
+        f.embedding=std::move(result.values);
+        f.kv=std::move(result.prefix_kv);
+        f.logits=std::move(result.logits);
+        const auto finish=std::chrono::steady_clock::now();
+        std::fprintf(stderr,"roots early first logits prepared: layer=%zu tokens=%zu vocab=%zu kv_elements=%zu graph_ms=%.3f stage_ms=%.3f ready_ms=%.3f\\n",
+            f.layer,early_prompt_tokens.size(),f.logits.size(),f.kv.size(),result.end_ms-result.start_ms,
+            std::chrono::duration<double,std::milli>(finish-begin).count(),
+            std::chrono::duration<double,std::milli>(finish-started).count());
+    }catch(const std::exception& ex){
+        f.embedding.clear();f.kv.clear();f.logits.clear();
+        std::fprintf(stderr,"roots early first logits rejected: reason=%s\\n",ex.what());
+    }
 }
 void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(!weight||weight!=early_prompt_weight||early_prompt_tokens.empty()||
@@ -2254,7 +2330,7 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
         std::fprintf(stderr,"roots early prefix published: tokens=%zu layers=%zu kv_layers=%zu chain_specs=%zu\n",
             early_prompt_tokens.size(),early_layer_rows.empty()?size_t(0):early_chain_rows.size()+1,
             early_prefix_kv.size(),early_chain.size());
-    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention),std::move(early_chain_trace_rope),std::move(early_chain),std::move(early_prefix_kv)};
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention),std::move(early_chain_trace_rope),std::move(early_chain),std::move(early_prefix_kv),std::move(early_first_logits)};
 }
 const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
         const ggml_tensor* down,const ggml_tensor* wo,const wds_early_layer_spec& actual){
@@ -2380,6 +2456,53 @@ bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     if(kv)*kv=k;
     std::fprintf(stderr,"roots early prefix lookup: layer=%zu selected=1 reason=accepted\n",il);
     return true;
+}
+bool wds_early_first_logits_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t il,
+        const wds_early_chain_spec& actual,const ggml_tensor* norm,const ggml_tensor* output,wds_early_logits_result* result){
+    if(!weight||!tokens||!result||!norm||!output)return false;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    const auto it=r.entries.find(weight);
+    if(it==r.entries.end())return false;
+    const auto& e=it->second;
+    const auto& f=e.first_logits;
+    const auto& a=f.spec.layer;
+    const auto& b=actual.layer;
+    if(e.tokens.size()!=n||!std::equal(e.tokens.begin(),e.tokens.end(),tokens)||
+       f.layer!=il||e.prefix_kv.size()!=il||f.norm_weight!=norm||f.output_weight!=output||
+       f.spec.qkv!=actual.qkv||a.weights!=b.weights||
+       a.head_dim!=b.head_dim||a.heads!=b.heads||a.kv_heads!=b.kv_heads||a.ctx_orig!=b.ctx_orig||
+       a.eps!=b.eps||a.base!=b.base||a.scale!=b.scale||a.ext_factor!=b.ext_factor||
+       a.attn_factor!=b.attn_factor||a.beta_fast!=b.beta_fast||a.beta_slow!=b.beta_slow||
+       a.kq_scale!=b.kq_scale||a.temp_scale!=b.temp_scale||a.temp_offset!=b.temp_offset||
+       a.temp_length!=b.temp_length||a.temp_pow!=b.temp_pow||
+       f.embedding.size()!=size_t(weight->ne[0])||f.logits.size()!=size_t(output->ne[1])||
+       f.kv.size()!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return false;
+    *result=f;
+    return true;
+}
+void wds_early_first_logits_compare(const ggml_tensor* weight,const int32_t* tokens,size_t n,ggml_tensor* actual){
+    if(!weight||!tokens||!actual||actual->type!=GGML_TYPE_F32||!actual->buffer||!ggml_is_contiguous(actual))return;
+    std::vector<float> expected;
+    {
+        auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+        const auto it=r.entries.find(weight);
+        if(it==r.entries.end()||it->second.tokens.size()!=n||
+           !std::equal(it->second.tokens.begin(),it->second.tokens.end(),tokens))return;
+        expected=it->second.first_logits.logits;
+    }
+    if(expected.empty()||ggml_nbytes(actual)!=expected.size()*sizeof(float))return;
+    std::vector<float> live(expected.size());
+    ggml_backend_tensor_get(actual,live.data(),0,ggml_nbytes(actual));
+    size_t exact=0,nonfinite=0;
+    double max_abs=0;
+    for(size_t i=0;i<live.size();++i){
+        if(!std::isfinite(live[i])||!std::isfinite(expected[i])){++nonfinite;continue;}
+        exact+=live[i]==expected[i];
+        max_abs=std::max(max_abs,std::abs(double(live[i])-expected[i]));
+    }
+    const auto top=[](const std::vector<float>& v){return size_t(std::max_element(v.begin(),v.end())-v.begin());};
+    std::fprintf(stderr,"roots early first logits compare: vocab=%zu exact=%zu nonfinite=%zu max_abs=%.9g early_top=%zu live_top=%zu\\n",
+        live.size(),exact,nonfinite,max_abs,top(expected),top(live));
 }
 bool wds_early_chain_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t layer,std::vector<float>* rows){
     if(!weight||!tokens||!n||n>128||!layer)return false;

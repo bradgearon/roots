@@ -116,6 +116,8 @@ def main():
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
     p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
+    p.add_argument("--early-first-logits",action="store_true",help="Prepare final row and vocabulary logits at storage completion, compare to live output")
+    p.add_argument("--early-first-logits-reuse",action="store_true",help="Consume storage-produced logits and install final KV using normal request cache")
     p.add_argument("--early-gpu-resident",action="store_true",help="Alias consecutive fused GPU activation buffers; retain diagnostic readbacks")
     p.add_argument("--early-gpu-fused",action="store_true",help="Merge GPU QKV and transformer graphs; qualify by live comparison before reuse")
     p.add_argument("--early-gpu-chain-reuse",action="store_true",help="Consume the contiguous retired CPU/GPU prefix and install its ordinary KV cache rows")
@@ -188,6 +190,10 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_first_logits_reuse: a.early_first_logits=True
+    if a.early_first_logits:
+        a.early_prefix_compact=True
+        a.early_gpu_resident=True
     if a.early_prefix_compact: a.early_gpu_chain_reuse=True
     if a.early_gpu_chain_reuse:
         a.early_gpu_chain=True
@@ -367,6 +373,10 @@ def main():
     if a.early_gpu_resident: env["WDS_NVME_EARLY_GPU_RESIDENT"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
+    env.pop("WDS_NVME_EARLY_FIRST_LOGITS",None)
+    env.pop("WDS_NVME_EARLY_FIRST_LOGITS_REUSE",None)
+    if a.early_first_logits: env["WDS_NVME_EARLY_FIRST_LOGITS"]="1"
+    if a.early_first_logits_reuse: env["WDS_NVME_EARLY_FIRST_LOGITS_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_COMPACT",None)
     if a.early_prefix_compact: env["WDS_NVME_EARLY_PREFIX_COMPACT"]="1"
     env.pop("WDS_NVME_MISTRAL3_RESERVE_FAST",None)
@@ -968,6 +978,29 @@ def main():
     if a.early_gpu_resident and not report["early_gpu_resident_observed"]:
         report["fast_observed"]=False
         report["early_gpu_resident_warning"]="Contiguous GPU-local activation aliases not qualified."
+    report["early_first_logits_requested"]=a.early_first_logits
+    report["early_first_logits_reuse_requested"]=a.early_first_logits_reuse
+    report["early_first_logits_prepared_rows"]=[
+        dict(layer=int(l),tokens=int(n),vocab=int(v),kv_elements=int(k),graph_ms=float(g),stage_ms=float(s),ready_ms=float(r))
+        for l,n,v,k,g,s,r in re.findall(r"roots early first logits prepared: layer=(\d+) tokens=(\d+) vocab=(\d+) kv_elements=(\d+) graph_ms=([\d.]+) stage_ms=([\d.]+) ready_ms=([\d.]+)",text)]
+    report["early_first_logits_compare_rows"]=[
+        dict(vocab=int(v),exact=int(e),nonfinite=int(b),max_abs=float(m),early_top=int(t),live_top=int(u))
+        for v,e,b,m,t,u in re.findall(r"roots early first logits compare: vocab=(\d+) exact=(\d+) nonfinite=(\d+) max_abs=([\deE+.-]+) early_top=(\d+) live_top=(\d+)",text)]
+    report["early_first_logits_reused_rows"]=[
+        dict(layer=int(l),tokens=int(n),vocab=int(v),kv_elements=int(k))
+        for l,n,v,k in re.findall(r"roots early first logits reused: layer=(\d+) tokens=(\d+) vocab=(\d+) kv_elements=(\d+)",text)]
+    report["early_first_logits_rejections"]=re.findall(r"roots early first logits rejected: ([^\r\n]+)",text)
+    prepared=report["early_first_logits_prepared_rows"]
+    compared=report["early_first_logits_compare_rows"]
+    reused=report["early_first_logits_reused_rows"]
+    report["early_first_logits_compare_observed"]=bool(prepared and compared and
+        all(r["vocab"]==prepared[-1]["vocab"]==r["exact"] and r["nonfinite"]==0 and r["max_abs"]==0 and
+            r["early_top"]==r["live_top"] for r in compared))
+    report["early_first_logits_reuse_observed"]=bool(prepared and reused and report["request_completed"] and
+        all(all(r[k]==prepared[-1][k] for k in ("layer","tokens","vocab","kv_elements")) for r in reused))
+    if a.early_first_logits and not (report["early_first_logits_reuse_observed"] if a.early_first_logits_reuse else report["early_first_logits_compare_observed"]):
+        report["fast_observed"]=False
+        report["early_first_logits_warning"]="Storage-completion logits were not exactly qualified or consumed."
     report["early_prefix_compact_requested"]=a.early_prefix_compact
     report["early_prefix_compact_rows"]=[
         dict(layer=int(l),activation_bytes=int(a),kv_bytes=int(k),boundary=bool(int(b)))
@@ -978,7 +1011,7 @@ def main():
     report["early_prefix_compact_observed"]=bool(report["early_gpu_prefix_reuse_observed"] and compact and
         [r["layer"] for r in compact]==[r["layer"] for r in prefix] and
         all(r["kv_bytes"]==p["kv_elements"]*4 and
-            r["boundary"]==(i==len(compact)-1) and
+            r["boundary"]==(i==len(compact)-1 and not report["early_first_logits_reuse_observed"]) and
             r["activation_bytes"]==(p["elements"]*4 if r["boundary"] else 0)
             for i,(r,p) in enumerate(zip(compact,prefix))))
     if a.early_prefix_compact and not report["early_prefix_compact_observed"]:
