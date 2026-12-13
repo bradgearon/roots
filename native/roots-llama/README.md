@@ -459,3 +459,17 @@ window and may retire non-current, non-pinned residents with a later
 next use BEFORE any async copy is submitted. Current and predicted
 next-window consumers are protected. All speculative maps still count
 against the physical cap, and the next prepare joins their copy stream.
+
+### Packed VMM weight pages
+
+`--page-pack-b 1` groups tensors whose device allocation extent is at most
+half a VMM granule into shared granule-sized mappings by block prefix.
+Every tensor retains distinct GGML metadata and aligned stable addresses
+within its page; padding is initialized on restore. A page is the atomic
+residency, dependency, pin and prefetch unit. Large tensors remain
+independent. The entire page is restored when any member is required;
+no overlapping storage or partial eviction. DMA still submits per-member
+copies, not one contiguous upload. Reports compare total virtual charges
+against individual allocations and count page operations. Compare with
+packing disabled at the same budget; grouping unused tensors can increase
+logical uploads. No CUDA translation-unit change.

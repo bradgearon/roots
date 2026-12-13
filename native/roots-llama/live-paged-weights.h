@@ -24,16 +24,21 @@ namespace roots::llama_adapter {
 // GGML owns the model metadata and original immutable host storage; this
 // owner owns distinct stable CUDA VMM reservations and mapped pages.
 class live_paged_weights {
-    struct entry {
+    struct piece {
         ggml_tensor* source=nullptr;
         ggml_backend_buffer_t original_buffer=nullptr;
         void* original_data=nullptr;
         ggml_context* metadata=nullptr;
-        ggml_backend_buffer_t buffer=nullptr;
         ggml_tensor* gpu=nullptr;
-        uint64_t charge=0,logical=0,last=0;
+        uint64_t logical=0,extent=0,offset=0;
         bool bound=false;
-        ~entry(){if(buffer)ggml_backend_buffer_free(buffer);if(metadata)ggml_free(metadata);}
+        ~piece(){if(metadata)ggml_free(metadata);}
+    };
+    struct entry {
+        ggml_backend_buffer_t buffer=nullptr;
+        std::vector<std::unique_ptr<piece>> pieces;
+        uint64_t charge=0,logical=0,last=0,extent=0;
+        ~entry(){if(buffer)ggml_backend_buffer_free(buffer);}
         entry()=default;
         entry(const entry&)=delete;
         entry& operator=(const entry&)=delete;
@@ -46,6 +51,8 @@ class live_paged_weights {
     bool executing_plan_=false;
     uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
     bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
+    bool pack_enabled_=false;
+    uint64_t individual_reserved_=0,catalog_tensors_=0;
     uint64_t window_limit_=0,max_node_charge_=0,pin_limit_=0,pin_charge_=0,pin_logical_=0;
     uint64_t pin_hits_=0,pin_restores_=0,pin_demotions_=0,prefetch_evictions_=0;
     bool pins_selected_=false;
@@ -113,9 +120,16 @@ class live_paged_weights {
     }
     static bool within(const ggml_tensor* t,const entry& e){
         if(!t||!t->data)return false;
-        const auto base=reinterpret_cast<uintptr_t>(e.gpu->data);
         const auto addr=reinterpret_cast<uintptr_t>(t->data);
-        return addr>=base&&addr-base<=e.logical&&ggml_nbytes(t)<=e.logical-(addr-base);
+        for(const auto& p:e.pieces){
+            const auto base=reinterpret_cast<uintptr_t>(p->gpu->data);
+            if(addr>=base&&addr-base<=p->logical&&ggml_nbytes(t)<=p->logical-(addr-base))return true;
+        }
+        return false;
+    }
+    static bool exact_source(const ggml_tensor* t,const entry& e){
+        for(const auto& p:e.pieces)if(t==p->source&&t->data==p->gpu->data)return true;
+        return false;
     }
     // Projection mode accepts only plain dense matrix consumers.
     // Catalog mode additionally supports checked immutable read-only
@@ -148,7 +162,7 @@ class live_paged_weights {
                             (metadata_only(t->op)||ggml_backend_get_device(backend)==device_),
                             "unsupported catalog weight consumer");
                     else
-                        require(src==e->source&&!src->view_src&&src->data==e->gpu->data&&
+                        require(exact_source(src,*e)&&!src->view_src&&
                             src->buffer==e->buffer&&t->op==GGML_OP_MUL_MAT&&j==0&&
                             ggml_backend_get_device(backend)==device_,
                             "unsupported live paged weight consumer");
@@ -261,7 +275,7 @@ class live_paged_weights {
         uint64_t physical=0,logical=0;
         for(const auto& p:entries_){
             const auto& e=*p;
-            require(e.bound&&e.source->buffer==e.buffer&&e.source->data==e.gpu->data,
+            for(const auto& m:e.pieces)require(m->bound&&m->source->buffer==e.buffer&&m->source->data==m->gpu->data,
                 "paged virtual binding changed");
             auto n=roots_cuda_weight_vmm_backed(e.buffer);
             require(n==0||n==e.charge,"partial physical tensor backing");
@@ -294,9 +308,12 @@ class live_paged_weights {
         cuda_check(cuStreamCreate(&dma_,CU_STREAM_NON_BLOCKING),"paging DMA stream");
     }
     bool pinned_source(const entry& e)const{
-        unsigned type=0;
-        return cuPointerGetAttribute(&type,CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
-                   reinterpret_cast<CUdeviceptr>(e.original_data))==CUDA_SUCCESS&&type==CU_MEMORYTYPE_HOST;
+        for(const auto& p:e.pieces){
+            unsigned type=0;
+            if(cuPointerGetAttribute(&type,CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                   reinterpret_cast<CUdeviceptr>(p->original_data))!=CUDA_SUCCESS||type!=CU_MEMORYTYPE_HOST)return false;
+        }
+        return true;
     }
     void wait_dma(){
         if(!dma_pending_)return;
@@ -313,19 +330,18 @@ class live_paged_weights {
         // zero padding precedes execution on the independent GGML stream.
         if(async){
             init_dma();
-            const auto addr=reinterpret_cast<CUdeviceptr>(e.gpu->data);
-            const auto extent=ggml_backend_buffer_get_size(e.buffer);
-            require(extent>=e.logical,"paging DMA tensor extent");
-            // Mark in flight before any submission, so exceptional unwind
-            // cannot free mapped pages before the copy stream retires.
             dma_pending_=true;
-            if(extent>e.logical)cuda_check(cuMemsetD8Async(addr+e.logical,0,extent-e.logical,dma_),"paging DMA padding");
-            cuda_check(cuMemcpyHtoDAsync(addr,e.original_data,e.logical,dma_),"paging DMA payload");
+            for(const auto& p:e.pieces){
+                const auto addr=reinterpret_cast<CUdeviceptr>(p->gpu->data);
+                require(p->extent>=p->logical,"paging DMA tensor extent");
+                if(p->extent>p->logical)cuda_check(cuMemsetD8Async(addr+p->logical,0,p->extent-p->logical,dma_),"paging DMA padding");
+                cuda_check(cuMemcpyHtoDAsync(addr,p->original_data,p->logical,dma_),"paging DMA payload");
+            }
             dma_bytes_+=e.logical;
         }else{
             wait_dma();
             ggml_backend_buffer_clear(e.buffer,0);
-            ggml_backend_tensor_set(e.gpu,e.original_data,0,e.logical);
+            for(const auto& p:e.pieces)ggml_backend_tensor_set(p->gpu,p->original_data,0,p->logical);
             if(dma_enabled_)dma_fallback_bytes_+=e.logical;
         }
         backed_+=e.charge;logical_+=e.logical;restore_bytes_+=e.logical;++restores_;
@@ -472,10 +488,10 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
-         window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
+         pack_enabled_(pack),window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -537,6 +553,7 @@ public:
         // physical budget do not require simultaneous physical backing.
         std::set<std::string> selected_names;
         std::set<ggml_tensor*> selected_sources;
+        std::vector<std::unique_ptr<piece>> pieces;
         for(const auto& item:model->tensors_by_name){
             if(!std::regex_match(item.first,selector_))continue;
             selected_names.insert(item.first);
@@ -561,29 +578,67 @@ public:
                 require(!overlap(reinterpret_cast<uintptr_t>(src->data),bytes,
                     reinterpret_cast<uintptr_t>(t->data),ggml_nbytes(t)),"aliased paged source");
             }
-            auto e=std::make_unique<entry>();
-            e->source=src;e->original_buffer=src->buffer;e->original_data=src->data;e->logical=bytes;
-            const auto required=ggml_backend_buft_get_alloc_size(device_buffer_,src);
-            e->charge=roots_cuda_weight_vmm_size(device_buffer_,required);
-            require(e->charge&&e->charge<=budget_,"individual paged tensor exceeds budget");
-            ggml_init_params params{};params.mem_size=ggml_tensor_overhead();params.no_alloc=true;
-            e->metadata=ggml_init(params);require(e->metadata,"paged metadata allocation failed");
-            e->gpu=ggml_dup_tensor(e->metadata,src);require(e->gpu,"paged tensor allocation failed");
-            e->buffer=roots_cuda_weight_vmm_alloc(device_buffer_,required);
+            auto m=std::make_unique<piece>();
+            m->source=src;m->original_buffer=src->buffer;m->original_data=src->data;m->logical=bytes;
+            m->extent=ggml_backend_buft_get_alloc_size(device_buffer_,src);
+            const auto charge=roots_cuda_weight_vmm_size(device_buffer_,m->extent);
+            require(m->extent>=bytes&&charge&&charge<=budget_&&charge<=UINT64_MAX-individual_reserved_,"individual paged tensor exceeds budget");
+            individual_reserved_+=charge;
+            pieces.push_back(std::move(m));
+        }
+        catalog_tensors_=pieces.size();
+        require(catalog_tensors_&&(mode_!="ffn"||catalog_tensors_==size_t(count_)*3),"incomplete paged tensor catalog");
+        // Pack only small tensors into one VMM granule. Group by block
+        // prefix to keep related consumers close; large weights remain
+        // separate. All member offsets meet the backend alignment.
+        const auto gran=roots_cuda_weight_vmm_size(device_buffer_,1);
+        const auto alignment=ggml_backend_buft_get_alignment(device_buffer_);
+        require(gran&&alignment&&gran>=alignment,"invalid VMM packing alignment");
+        auto block=[](const piece& m){
+            std::string name=ggml_get_name(m.source);
+            if(name.compare(0,4,"blk.")==0){auto end=name.find('.',4);if(end!=std::string::npos)return name.substr(0,end);}
+            return std::string("global");
+        };
+        if(pack_enabled_)std::stable_sort(pieces.begin(),pieces.end(),[&](const auto& a,const auto& b){
+            auto x=block(*a),y=block(*b);
+            if(x!=y)return x<y;
+            return a->extent>b->extent;
+        });
+        std::vector<std::unique_ptr<entry>> groups;
+        for(auto& m:pieces){
+            entry* target=nullptr;
+            uint64_t offset=0;
+            if(pack_enabled_&&m->extent<=gran/2){
+                for(auto& group:groups){
+                    if(group->extent>gran||group->pieces.front()->extent>gran/2||block(*group->pieces.front())!=block(*m))continue;
+                    const auto at=((group->extent+alignment-1)/alignment)*alignment;
+                    if(at<=gran&&m->extent<=gran-at){target=group.get();offset=at;break;}
+                }
+            }
+            if(!target){groups.push_back(std::make_unique<entry>());target=groups.back().get();}
+            m->offset=offset;target->extent=offset+m->extent;target->logical+=m->logical;
+            target->pieces.push_back(std::move(m));
+        }
+        for(auto& e:groups){
+            e->charge=roots_cuda_weight_vmm_size(device_buffer_,e->extent);
+            require(e->charge&&e->charge<=budget_,"packed page exceeds budget");
+            e->buffer=roots_cuda_weight_vmm_alloc(device_buffer_,e->extent);
             require(e->buffer&&roots_cuda_weight_vmm_backed(e->buffer)==e->charge,"paged VA allocation failed");
             ggml_backend_buffer_set_usage(e->buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            require(ggml_backend_tensor_alloc(e->buffer,e->gpu,ggml_backend_buffer_get_base(e->buffer))==
-                GGML_STATUS_SUCCESS&&!e->gpu->extra,"paged tensor binding failed");
-            for(int j=0;j<GGML_MAX_DIMS;++j)
-                require(e->gpu->ne[j]==src->ne[j]&&e->gpu->nb[j]==src->nb[j],"paged stride mismatch");
+            for(auto& m:e->pieces){
+                ggml_init_params params{};params.mem_size=ggml_tensor_overhead();params.no_alloc=true;
+                m->metadata=ggml_init(params);require(m->metadata,"paged metadata allocation failed");
+                m->gpu=ggml_dup_tensor(m->metadata,m->source);require(m->gpu,"paged tensor allocation failed");
+                auto* at=static_cast<char*>(ggml_backend_buffer_get_base(e->buffer))+m->offset;
+                require(ggml_backend_tensor_alloc(e->buffer,m->gpu,at)==GGML_STATUS_SUCCESS&&!m->gpu->extra,"paged tensor binding failed");
+                for(int j=0;j<GGML_MAX_DIMS;++j)
+                    require(m->gpu->ne[j]==m->source->ne[j]&&m->gpu->nb[j]==m->source->nb[j],"paged stride mismatch");
+            }
             require(roots_cuda_weight_vmm_resident(e->buffer,false),"initial page retirement failed");
             if(pool_)require(roots_cuda_weight_pool_attach(e->buffer,pool_.get()),"weight pool attach failed");
             require(e->charge<=UINT64_MAX-reserved_,"paged virtual size overflow");
-            reserved_+=e->charge;
-            index_.emplace(e->buffer,entries_.size());
-            entries_.push_back(std::move(e));
+            reserved_+=e->charge;index_.emplace(e->buffer,entries_.size());entries_.push_back(std::move(e));
         }
-        require(!entries_.empty()&&(mode_!="ffn"||entries_.size()==size_t(count_)*3),"incomplete paged tensor catalog");
         if(mode_=="weights"){
             require(selected_names==catalog_,"stock GPU catalog not fully resolved");
             for(const auto& item:model->tensors_by_name){
@@ -594,10 +649,14 @@ public:
             }
         }
         for(auto& p:entries_){
-            auto& e=*p;e.source->buffer=e.buffer;e.source->data=e.gpu->data;e.bound=true;
+            auto& e=*p;for(auto& m:e.pieces){m->source->buffer=e.buffer;m->source->data=m->gpu->data;m->bound=true;}
         }
         speculative_.assign(entries_.size(),false);
         verify();
+        if(pack_enabled_){require(reserved_<=individual_reserved_,"packing increased reservation");
+            std::cout<<"live_page_pack validated=yes tensors="<<catalog_tensors_<<" pages="<<entries_.size()
+                <<" individual_bytes="<<individual_reserved_<<" packed_bytes="<<reserved_
+                <<" saved_bytes="<<individual_reserved_-reserved_<<std::endl;}
         std::cout<<"live_page_setup mode="<<mode_<<" tensors="<<entries_.size()
             <<" reserved_bytes="<<reserved_<<" physical_budget_bytes="<<budget_
             <<" initial_backed_bytes=0 catalog_names="<<selected_names.size()
@@ -614,8 +673,8 @@ public:
             if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
         }
         if(native_ordered_)native_pair_.retire_context();
-        for(auto& p:entries_)if(p->bound){
-            p->source->buffer=p->original_buffer;p->source->data=p->original_data;p->bound=false;
+        for(auto& p:entries_)for(auto& m:p->pieces)if(m->bound){
+            m->source->buffer=m->original_buffer;m->source->data=m->original_data;m->bound=false;
         }
     }
     class binding_guard {
@@ -673,7 +732,7 @@ public:
         require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
             "paged graph byte accounting or coverage");
         std::cout<<"live_page validated=yes model="<<label<<" round="<<round
-            <<" mode="<<mode_<<" catalog_tensors="<<entries_.size()
+            <<" mode="<<mode_<<" catalog_tensors="<<catalog_tensors_<<" catalog_pages="<<entries_.size()
             <<" observed_tensors="<<observed_.size()<<" reserved_bytes="<<reserved_
             <<" physical_budget_bytes="<<budget_<<" peak_backed_bytes="<<peak_
             <<" final_backed_bytes="<<backed_<<" windows="<<windows_

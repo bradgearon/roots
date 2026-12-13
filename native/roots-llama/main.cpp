@@ -29,6 +29,7 @@ struct options {
     int retain_limit_mib=-1;
     std::string page_mode_b,page_mode;
     std::string page_policy_b="lru";
+    bool page_pack_b=false;
     bool page_pool_b=false,page_dma_b=false,page_prefetch_b=false,native_stream_b=false;
     int page_window_b_mib=0,page_pin_b_mib=0;
     std::vector<std::string> page_catalog;
@@ -46,7 +47,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --page-pack-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -59,6 +60,7 @@ options parse(int argc,char** argv){
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
+        else if(k=="--page-pack-b")o.page_pack_b=number(v,0,1)!=0;
         else if(k=="--page-pool-b")o.page_pool_b=number(v,0,1)!=0;
         else if(k=="--page-dma-b")o.page_dma_b=number(v,0,1)!=0;
         else if(k=="--page-prefetch-b")o.page_prefetch_b=number(v,0,1)!=0;
@@ -102,7 +104,7 @@ options parse(int argc,char** argv){
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
     if(o.native_stream_b&&!o.native_pair_b)throw std::invalid_argument("native stream requires native pair");
-    if((o.page_pool_b||o.page_dma_b||o.page_prefetch_b||o.page_window_b_mib||o.page_pin_b_mib)&&
+    if((o.page_pack_b||o.page_pool_b||o.page_dma_b||o.page_prefetch_b||o.page_window_b_mib||o.page_pin_b_mib)&&
        (o.page_mode_b.empty()||o.page_mode_b=="native"))
         throw std::invalid_argument("pool/DMA/lookahead require weight paging");
     if(o.page_prefetch_b&&(!o.page_dma_b||o.page_policy_b!="next-use"))
@@ -282,7 +284,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b);
             paging_->configure(mp,devices[0]);
         }
 #endif
