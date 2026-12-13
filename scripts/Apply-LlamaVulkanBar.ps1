@@ -203,6 +203,67 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_WG_V1' {
 '@
     $s
 }
+# Experimental barrier-free scale loads. Specialization zero preserves the upstream path.
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp' 'ROOTS_Q6_DIRECT_SCALES' {
+    param($s)
+    $s=Replace-One $s @'
+shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
+'@ @'
+layout(constant_id = 3) const uint ROOTS_Q6_DIRECT_SCALES = 0;
+shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
+'@
+    $s=Replace-One $s @'
+            if (i < num_blocks_per_row)
+                sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
+            barrier();
+'@ @'
+            if (ROOTS_Q6_DIRECT_SCALES == 0) {
+                if (i < num_blocks_per_row)
+                    sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
+                barrier();
+            }
+'@
+    $s=Replace-One $s @'
+        if (all_threads) {
+'@ @'
+        if (all_threads && ROOTS_Q6_DIRECT_SCALES == 0) {
+'@
+    $s=Replace-One $s @'
+            temp[j][n] = fma(fma(sum[0], sccache[csel][ix][s_offset], fma(sum[1], sccache[csel][ix][s_offset + 2], fma(sum[2], sccache[csel][ix][s_offset + 4], sum[3] * sccache[csel][ix][s_offset + 6]))), d, temp[j][n]);
+'@ @'
+            if (ROOTS_Q6_DIRECT_SCALES != 0) {
+                temp[j][n] = fma(fma(sum[0], FLOAT_TYPE(data_a[ib0 + i].scales[s_offset]), fma(sum[1], FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 2]), fma(sum[2], FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 4]), sum[3] * FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 6])))), d, temp[j][n]);
+            } else {
+                temp[j][n] = fma(fma(sum[0], sccache[csel][ix][s_offset], fma(sum[1], sccache[csel][ix][s_offset + 2], fma(sum[2], sccache[csel][ix][s_offset + 4], sum[3] * sccache[csel][ix][s_offset + 6]))), d, temp[j][n]);
+            }
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_DIRECT_SCALES_V1' {
+    param($s)
+    $s=Replace-One $s '    uint32_t roots_q6_rows = rm_kq;' @'
+    uint32_t roots_q6_rows = rm_kq;
+    // ROOTS_Q6_DIRECT_SCALES_V1
+    const char * roots_q6_scale_env = getenv("WDS_NVME_Q6_DIRECT_SCALES");
+    const uint32_t roots_q6_direct_scales =
+        device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        roots_q6_scale_env && std::strcmp(roots_q6_scale_env, "1") == 0 ? 1u : 0u;
+    if (roots_q6_direct_scales) {
+        GGML_LOG_INFO("roots q6 direct scales: enabled=1\n");
+    }
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
