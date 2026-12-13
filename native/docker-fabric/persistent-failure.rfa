@@ -1,0 +1,4 @@
+# Failed read job must not reclaim the shared object.
+acquire x shared_data
+check.range x 0 4 8
+release x
