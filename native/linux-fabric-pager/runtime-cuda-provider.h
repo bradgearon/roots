@@ -62,6 +62,20 @@ public:
     ~cuda_allocation() override {if(api_->set(api_->ctx)!=0)std::abort();if(api_->free_mem(ptr_)!=0)std::abort();if(api_->set(nullptr)!=0)std::abort();}
     void read(bytes o,void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->download(p,ptr_+o,n));}
     void write(bytes o,const void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->upload(ptr_+o,p,n));}
+    // Distinct allocations in one context: synchronous device-to-device copy.
+    // Self/overlapping copies use the existing Fabric overlap-safe fallback.
+    bool copy_from(allocation& source,bytes src,bytes dst,bytes n) override{
+        auto* other=dynamic_cast<cuda_allocation*>(&source);
+        if(!other||other==this||other->api_!=api_)return false;
+        check_range(other->n_,src,n);check_range(n_,dst,n);
+        if(!n)return true;
+        cuda_api::scope scope(*api_);
+        auto copy=api_->symbol<result(*)(deviceptr,deviceptr,size_t)>("cuMemcpyDtoD_v2");
+        auto sync=api_->symbol<result(*)()>("cuCtxSynchronize");
+        cuda_check(copy(ptr_+dst,other->ptr_+src,host_size(n)));
+        cuda_check(sync());
+        return true;
+    }
     // Explicit device-side initialization, with no host payload copy.
     void fill_u32(bytes o,bytes n,uint32_t value){
         check_range(n_,o,n);
