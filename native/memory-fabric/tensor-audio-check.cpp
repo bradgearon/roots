@@ -16,7 +16,8 @@ static void check(bool x,const char* why){if(!x)throw std::runtime_error(why);}
 struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
     std::vector<size_t> phase_ends;
-    unsigned repeat_decode=0;
+    unsigned repeat_decode=0,generate_limit=0,generate_eot=0,generate_vocab=0;
+    uint16_t generated_current=t::none;
     std::unique_ptr<a::whisper_checkpoint_ranges> checkpoint;
     std::map<size_t,a::checkpoint_tensor> source_ranges;
     uint64_t object_bytes(size_t i)const{
@@ -181,6 +182,30 @@ struct fixture{
                 <<" warm_ms_per_token="<<median<<" raw_tokens_per_second="<<1000.0/median<<" decode_steps="<<scheduled.size()-1<<"\n";
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
+        if(generate_limit&&route==t::cuda_route::compiled){
+            check(repeat_decode&&scheduled.size()>=2&&generated_current!=t::none,"generation program missing");
+            uint64_t scalar_bytes=0;unsigned count=0;bool eot_seen=false;
+            const auto generation_start=std::chrono::steady_clock::now();
+            auto launch=[&](size_t phase){
+                t::cuda_stats stats{};
+                if(!opts.graph||!prepared[phase].ready()||!exec.replay(mem,prepared[phase],stats))
+                    stats=exec.execute(mem,scheduled[phase],bindings,route,true,opts,nullptr,opts.graph?&prepared[phase]:nullptr);
+                check(!stats.payload_h2d&&!stats.payload_d2h,"generation intermediate payload transfer");
+            };
+            launch(0);
+            for(unsigned i=0;i<generate_limit;++i){
+                if(i)launch(1);
+                float id=-1;auto& v=t::reg(p,generated_current);
+                mem.download(fabric::offset(addresses.at(size_t(v.address.object-1)),v.address.offset),&id,4);scalar_bytes+=4;
+                check(std::isfinite(id)&&id>=0&&id<generate_vocab&&std::floor(id)==id,"invalid generated token");
+                ++count;
+                std::cout<<"whisper_generated_token index="<<count<<" id="<<uint32_t(id)<<"\n";
+                if(uint32_t(id)==generate_eot){eot_seen=true;break;}
+            }
+            std::cout<<"whisper_generation_complete=yes tokens="<<count<<" stop="<<(eot_seen?"eot":"limit")
+                <<" scalar_d2h_bytes="<<scalar_bytes<<" payload_h2d=0 elapsed_ms="
+                <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-generation_start).count()<<"\n";
+        }
         }
 #endif
         if(!gpu_only)data=std::move(ref);
@@ -201,7 +226,7 @@ struct fixture{
     }
 };
 
-static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool gpu_only=false,const std::string& checkpoint_path={}){
+static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool gpu_only=false,const std::string& checkpoint_path={},unsigned generate=0){
     std::ifstream file(path,std::ios::binary);
     check(bool(file),"cannot open real audio fixture");
     char magic[8]{};uint32_t frames=0,mels=0,samples=0;
@@ -248,6 +273,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
     if(incremental){file.read(reinterpret_cast<char*>(&steps),4);check(bool(file)&&(policy||steps>=1)&&steps<=8,"invalid decode steps");}
     uint32_t eot=0;
     if(policy){file.read(reinterpret_cast<char*>(&eot),4);check(bool(file)&&eot<vocab,"invalid EOT");}
+    check(!generate||(policy&&steps&&gpu_only&&!checkpoint_path.empty()),"--generate requires policy fixture, decode steps, --gpu-only and --checkpoint");
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -274,6 +300,14 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         file.seekg(std::streamoff(rows*cols*4),std::ios::cur);check(bool(file),"skip expanded fixture matrix");
         return f.add_source(rows,cols,range);
     };
+    uint32_t capacity=prompt_rows+steps;
+    if(generate){
+        const auto& pos=f.checkpoint->tensor("decoder.positional_embedding");
+        check(pos.type==t::dtype::f32&&pos.shape.size()==2&&pos.shape[1]==width&&pos.shape[0]<=2048&&
+              generate<=pos.shape[0]-prompt_rows+1,"generation exceeds checkpoint position context");
+        capacity=std::max<uint32_t>(capacity,prompt_rows+generate-1);
+        f.generate_limit=generate;f.generate_eot=eot;f.generate_vocab=vocab;
+    }
     auto projection=[&](uint16_t weights){return t::reg(f.p,weights).type==t::dtype::f16?t::op::matmul_f16_weight:t::op::matmul_f32_t;};
     auto input=f.add(1,samples,std::move(pcm)),fr=f.add(frames,400);
     auto w=a::hann_dft(400);
@@ -469,12 +503,12 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             uint16_t attended=t::none;
             if(!decoding){
                 if(steps){
-                    cache.self_k=f.add(prompt_rows+steps,d);cache.self_v=f.add(prompt_rows+steps,d);
+                    cache.self_k=f.add(capacity,d);cache.self_v=f.add(capacity,d);
                     a::append(f.p,[&](t::program& c){
                         auto sk=a::slice(c,cache.self_k,0,nr*d,nr,d),sv=a::slice(c,cache.self_v,0,nr*d,nr,d);
                         a::emit(c,t::op::copy,sk,k);a::emit(c,t::op::copy,sv,v);
                         // Initialize unused tail so repeat verification sees deterministic contents.
-                        auto tk=a::slice(c,cache.self_k,nr*d,steps*d),tv=a::slice(c,cache.self_v,nr*d,steps*d);
+                        auto tk=a::slice(c,cache.self_k,nr*d,(capacity-nr)*d),tv=a::slice(c,cache.self_v,nr*d,(capacity-nr)*d);
                         a::emit(c,t::op::fill,tk);a::emit(c,t::op::fill,tv);
                     });
                 }
@@ -529,9 +563,10 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                 std::copy(pos.begin(),pos.end(),positions.begin()+uint64_t(prompt_rows+step)*d);
                 step_expected.push_back(read(vocab));
             }
-            auto pos_table=f.add(prompt_rows+steps,d,std::move(positions));
+            auto pos_table=generate?f.add_source(f.checkpoint->tensor("decoder.positional_embedding").shape[0],d,f.checkpoint->tensor("decoder.positional_embedding")):f.add(prompt_rows+steps,d,std::move(positions));
             dynamic_pos=f.add(1,1);auto current=f.add(1,1),one=f.add(1,1,{1});
-            auto history=f.add(prompt_rows+steps,vocab),ids=f.add(prompt_rows+steps,1);
+            f.generated_current=current;
+            auto history=f.add(capacity,vocab),ids=f.add(capacity,1);
             a::append(f.p,[&](t::program& c){
                 a::emit(c,t::op::fill,dynamic_pos,t::none,t::none,float(prompt_rows));
                 a::emit(c,t::op::copy,current,selected_token);
@@ -639,21 +674,25 @@ int main(int argc,char** argv){
 #endif
     try{
         if(argc>=3&&std::string(argv[1])=="--fixture"){
-            unsigned repeat=1;bool graph=false,gpu_only=false;std::string checkpoint;
+            unsigned repeat=1,generate=0;bool graph=false,gpu_only=false;std::string checkpoint;
             for(int arg=3;arg<argc;++arg){
                 const std::string flag=argv[arg];
                 if(flag=="--graph"){graph=true;continue;}
                 if(flag=="--gpu-only"){gpu_only=true;continue;}
                 if(flag=="--checkpoint"){check(arg+1<argc,"checkpoint path required");checkpoint=argv[++arg];continue;}
+                if(flag=="--generate"){
+                    check(arg+1<argc,"generation limit required");std::string n=argv[++arg];size_t used=0;auto v=std::stoul(n,&used);
+                    check(used==n.size()&&v>=1&&v<=448,"generation limit must be 1..448");generate=unsigned(v);continue;
+                }
                 check(flag=="--repeat"&&arg+1<argc,"expected --repeat N, --graph or --gpu-only");
                 std::string value=argv[++arg];size_t consumed=0;
                 auto count=std::stoul(value,&consumed);
                 check(consumed==value.size()&&count>=1&&count<=100,"repeat must be 1..100");
                 repeat=static_cast<unsigned>(count);
             }
-            real_fixture(argv[2],repeat,graph,gpu_only,checkpoint);return 0;
+            real_fixture(argv[2],repeat,graph,gpu_only,checkpoint,generate);return 0;
         }
-        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph] [--gpu-only] [--checkpoint MODEL]]");
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph] [--gpu-only] [--checkpoint MODEL] [--generate N]]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
