@@ -169,3 +169,17 @@ on identical workloads. Next: benchmark varying segment sizes, optimize
 multi-segment kernel dispatch and GPU scalar aggregation, then integrate
 identity-bound execution leases and completion-gated asynchronous
 scheduler. Actual v0.6 hardware qualification remains pending.
+
+## Address-table dispatch (v0.7)
+
+Implemented bounded same-context native multi-span affine and integer
+reduction with a trusted 16-byte descriptor layout, one launch per
+multi-region operation and one final reduction scalar. Cache metadata
+is reused only after exact live registration/generation/address
+validation. The owner holds all backing through synchronous completion.
+RAM and serial CUDA routes provide comparisons; no cross-object graph
+parallelism or live Axon routing is claimed. Qualification exercises
+256 and 1024 regions, wraparound, cross-segment operations and descriptor
+cache invalidation after a commit. Next: compare measured warm/cold
+performance, reduce initialization/check overhead, add heterogeneous
+operation descriptors and completion-gated asynchronous graph scheduling.
