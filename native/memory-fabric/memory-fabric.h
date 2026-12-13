@@ -58,21 +58,32 @@ public:
     virtual bytes trim() { return 0; }
 };
 class ram_allocation final : public allocation {
-    std::vector<unsigned char> data_;
+    // Real uint32_t objects permit typed in-place arithmetic without aliasing
+    // byte-vector storage. Preserve the exact logical byte extent for all APIs.
+    bytes length_;
+    std::vector<uint32_t> data_;
+    unsigned char* raw() noexcept {return reinterpret_cast<unsigned char*>(data_.data());}
 public:
-    explicit ram_allocation(bytes n) : data_(host_size(n)) {}
-    void* mapped_write(bytes o,bytes n) override {check_range(data_.size(),o,n);return data_.data()+host_size(o);}
+    explicit ram_allocation(bytes n) : length_(n),data_(host_size(n/4+(n%4!=0))) {}
+    // Internal synchronous arithmetic only, while the fabric validates and
+    // holds the allocation lock. Never return these pointers through the ABI.
+    uint32_t* words(bytes o,bytes n){
+        check_range(length_,o,n);
+        if(o%4||n%4)throw std::invalid_argument("RAM word alignment");
+        return data_.data()+host_size(o/4);
+    }
+    void* mapped_write(bytes o,bytes n) override {check_range(length_,o,n);return raw()+host_size(o);}
     void* direct_host_destination(bytes o,bytes n) override {return mapped_write(o,n);}
     void read(bytes o, void* p, std::size_t n) override {
-        check_range(data_.size(),o,n); if(n) std::memcpy(p,data_.data()+host_size(o),n);
+        check_range(length_,o,n); if(n) std::memcpy(p,raw()+host_size(o),n);
     }
     void write(bytes o, const void* p, std::size_t n) override {
-        check_range(data_.size(),o,n); if(n) std::memcpy(data_.data()+host_size(o),p,n);
+        check_range(length_,o,n); if(n) std::memcpy(raw()+host_size(o),p,n);
     }
     bool copy_from(allocation& a,bytes src,bytes dst,bytes n) override {
         auto* r=dynamic_cast<ram_allocation*>(&a); if(!r) return false;
-        check_range(r->data_.size(),src,n);check_range(data_.size(),dst,n);
-        if(n) std::memmove(data_.data()+host_size(dst),r->data_.data()+host_size(src),host_size(n));
+        check_range(r->length_,src,n);check_range(length_,dst,n);
+        if(n) std::memmove(raw()+host_size(dst),r->raw()+host_size(src),host_size(n));
         return true;
     }
 };
