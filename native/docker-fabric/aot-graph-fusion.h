@@ -11,9 +11,10 @@ inline dead_stats eliminate_dead(plan& p){
     dead_stats stats;std::vector<command> out;out.reserve(p.commands.size());
     for(auto& c:p.commands){
         if(c.code==op::exec){auto f=affine_coefficients(c);if(f.mul==1&&!f.add){++stats.commands_removed;continue;}}
-        if(c.code==op::fill&&!out.empty()){
+        while(c.code==op::fill&&!out.empty()){
             const auto& q=out.back();
             if((q.code==op::fill||q.code==op::exec)&&q.x==c.x&&q.offset==c.offset&&q.size==c.size&&q.chain==c.chain&&q.batch==c.batch){out.pop_back();++stats.commands_removed;}
+            else break;
         }
         out.push_back(std::move(c));
     }
