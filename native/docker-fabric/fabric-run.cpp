@@ -3,6 +3,7 @@
 #include "cpu-dispatch.h"
 #if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 #include "local-job-wire.h"
+#include "memory-watch.h"
 #endif
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
@@ -68,7 +69,7 @@ static std::string new_generation(){
     for(auto b:raw){out.push_back(hex[b>>4]);out.push_back(hex[b&15]);}
     return out;
 }
-struct publication {rv::view data;std::string generation;};
+struct publication {rv::view data;std::string generation;std::string instance{};bytes hot_offset=0,hot_length=0;uint64_t commits=0;};
 static_assert(std::is_nothrow_swappable_v<address>);
 using publications=std::unordered_map<std::string,publication>;
 static bytes retained(const publications& registry){
@@ -463,7 +464,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 auto i=objects.find(c.x);
                 if(i==objects.end())throw std::runtime_error("publication missing");
                 auto generation=new_generation();
-                auto [dst,inserted]=registry.try_emplace(c.y,publication{{},generation});
+                auto [dst,inserted]=registry.try_emplace(c.y,publication{{},generation,generation,0,c.size,0});
                 if(!inserted)throw std::runtime_error("publication exists");
                 using std::swap;swap(dst->second.data,i->second);objects.erase(i);
                 metrics<<" published="<<c.y<<" generation="<<generation<<" retained_bytes="<<c.size;break;
@@ -498,6 +499,11 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 rv::replace(item.data,i->second);
                 using std::swap;swap(item.generation,next);
                 rv::release(memory,i->second);objects.erase(i);
+                // Conservative write hint from the successful lease; not a byte-difference claim.
+                for(auto j=p.commands.rbegin();j!=p.commands.rend();++j)if(j->code==ca::op::acquire_write&&j->x==c.x&&j->y==c.y&&j->generation==c.generation){
+                    item.hot_offset=j->offset;item.hot_length=j->write_length?j->write_length:j->size;break;
+                }
+                ++item.commits;
                 metrics<<" committed="<<c.y<<" generation="<<item.generation<<" replaced_bytes="<<c.copy_bytes;
                 break;
             }
@@ -553,6 +559,12 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
         try{
             job::timeout(peer.value,5);
             auto packet=job::receive(peer.value);
+            if(packet.starts_with(roots::memory::memory_watch::magic)){
+                const auto* enabled=std::getenv("ROOTS_FABRIC_WATCH");
+                if(!enabled||std::string_view(enabled)!="1")job::send(peer.value,"ERR WATCH disabled");
+                else roots::memory::memory_watch::serve(peer.value,packet,memory,registry);
+                continue;
+            }
             if(!packet.starts_with(job::magic))throw std::invalid_argument("invalid RFJ1 header");
             std::string reply;auto id=++job_id;
             try{
