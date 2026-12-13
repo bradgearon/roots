@@ -542,3 +542,38 @@ has been reused across development, not an independent generalization
 test. A failed quality gate leaves the existing profile untouched. A
 new manifest is published only if the candidate passes. No automatic
 retry or historical benchmark suite.
+
+## Fused full-matrix runtime qualification
+
+Run 49147032526 qualified the twelve-matrix hybrid (four sparse, eight
+dense), 314.57M native compressed parameters, 2,468,904,152 combined
+logical bytes, 162.73 decode TPS and 81.25% token agreement. The eight
+dense matrices averaged 2.287 bpw. Keep those exact images and prior
+manifests immutable. The default worker now tests only execution
+optimization, with no re-encoding and no requantization.
+
+ResidentMatrix supports opt-in ROOTS_RCT_MATRIX_MODE=legacy,
+fused-graph, or fused-direct. Legacy remains the default until a
+runtime profile passes qualification. The fused plan stores resident
+tile descriptors and a contiguous per-tile LUT workspace. One launch
+builds both codebook LUTs for every tile; one launch computes all output
+rows, accumulating column tiles in the original order. Base 5-bit and
+dense 4-bit indices are read as aligned packed words directly from
+RCP page views. No expanded weights or index arrays. Fused-graph
+retains stable activation buffers and the original D2D graph copies.
+Fused-direct uses the borrowed GGML activation pointers and issues the
+two kernels directly on GGML's ordered stream, eliminating those copies.
+The LUT workspace is larger; memory is budgeted and reported. Both
+paths keep the same packed weights, not a new quantizer.
+
+Qualification loads the Q4 fallback with the same twelve original
+matrices physically omitted, reuses all checksum-bound RWM1 files,
+and compares three runtime modes on the same 96 teacher-forced tokens.
+Each mode gets an actual GPU/CPU projection audit during warmup.
+Selection requires decoder agreement with the legacy path, the
+existing quality gate, at least 3% faster measured decode throughput,
+and prefill latency no more than 15% above legacy. This is a small
+paired benchmark, not a production latency guarantee. If no optimized
+mode qualifies, retain legacy. Publish only a local hash-bound runtime
+selection; the executable still defaults to legacy without explicit
+mode selection. No historical benchmark sweeps or automatic retries.

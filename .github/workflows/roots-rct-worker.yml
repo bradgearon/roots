@@ -120,7 +120,7 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/whole-model-worker.py || exit /b 1
-      - name: Focused dense residual qualification using cached matrices
+      - name: Focused fused matrix runtime qualification using qualified archives
         if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
@@ -128,7 +128,7 @@ jobs:
         run: |
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
-          "%ROOTS_PYTHON%" -u native/computational-tensor/dense-worker.py || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/runtime-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |

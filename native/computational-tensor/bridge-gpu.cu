@@ -8,6 +8,7 @@
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
+#include <cstdlib>
 namespace roots::rct::assembly {
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 template<class T>struct Device {
@@ -835,20 +836,110 @@ __global__ void rwm_lookup(const GatherTile* tiles,const int32_t* ids,float* out
     unsigned q=scale_at(t.scales,b,t.wide);
     out[index]=ldexpf(float(v)*float(64+(q&127)),int(q>>7)-262);
 }
+// A whole-matrix execution plan: all tile dictionaries share one LUT
+// launch, and every output row is reduced across its column tiles in one
+// kernel. The original RCP streams remain unchanged and addressable.
+struct MatrixFastTile{
+    PageView codes,extra,scales;
+    const I8* dict;const I8* residual;
+    unsigned col,groups,blocks,corrections,extra_bytes,lut_offset;
+    bool wide;
+};
+template<unsigned B>
+__device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,unsigned g){
+    // Base blocks are 40 bytes; dense residual blocks are 32 bytes.
+    // Both start at aligned 32-bit words. Read one word, two only if
+    // the code straddles the boundary; no expanded index plane.
+    unsigned bit=g*B,shift=bit%32,idx=start+bit/32;
+    word v=p.get(idx)>>shift;
+    if(shift+B>32)v|=p.get(idx+1)<<(32-shift);
+    return v&((1u<<B)-1);
+}
+__global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table){
+    const auto t=plan[blockIdx.y];
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=t.groups*48)return;
+    unsigned g=i/48,j=i%48;
+    const I8* d=j<32?t.dict+j*4:t.residual+(j-32)*4;
+    float v=0;
+    for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
+    table[t.lut_offset+i]=v;
+}
+__global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles){
+    unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
+    if(row>=rows)return;
+    unsigned first=(row/2048)*column_tiles,local=row%2048;
+    float total=0;
+    __shared__ float partial[4];
+    for(unsigned c=0;c<column_tiles;++c){
+        auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        float sum=0;
+        for(unsigned b0=warp;b0<t.blocks;b0+=4){
+            unsigned b=local*t.blocks+b0,g=b0*64+lane;
+            unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
+            unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
+            float v=lut[g*48+a]+lut[(g+32)*48+h];
+            if(t.corrections==64){
+                unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
+                unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
+                v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
+            }else{
+                for(unsigned j=lane;j<t.corrections;j+=32){
+                    unsigned id=t.extra.bits(b*t.extra_bytes,j,10);
+                    v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
+                }
+            }
+            for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
+            if(!lane){auto s=scale_at(t.scales,b,t.wide);sum+=ldexpf(v*float(64+(s&127)),int(s>>7)-262);}
+        }
+        if(!lane)partial[warp]=sum;
+        __syncthreads();
+        if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
+        // Preserve legacy column-tile accumulation order, without a
+        // temporary output matrix or per-tile accumulation launch.
+        __syncthreads();
+    }
+    if(!threadIdx.x)out[row]=total;
+}
+enum class MatrixMode{legacy,fused_graph,fused_direct};
+static MatrixMode rwm_mode(){
+    const char* s=std::getenv("ROOTS_RCT_MATRIX_MODE");
+    if(!s||std::string_view(s)=="legacy")return MatrixMode::legacy;
+    if(std::string_view(s)=="fused-graph")return MatrixMode::fused_graph;
+    if(std::string_view(s)=="fused-direct")return MatrixMode::fused_direct;
+    throw std::invalid_argument("unknown ROOTS_RCT_MATRIX_MODE");
+}
 }
 struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
+    MatrixMode mode=MatrixMode::legacy;
+    unsigned column_tiles=0,max_groups=0;
     StreamOwner stream;
     struct Entry{unsigned row,col;std::unique_ptr<ResidentWeights> w;};
     std::vector<Entry> tiles;
     Device<float> input,output,tmp,lut,rlut;
     Device<GatherTile> gather;
+    Device<MatrixFastTile> fast_plan;
+    Device<float> fast_table;
     GraphOwner graph;
-    Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev){
+    Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev),mode(rwm_mode()){
         m.weight_bytes=validate_matrix(p);
         unsigned nl=0,nr=0,mr=0;
-        for(auto& t:p.tiles){auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);}
-        if(ops&1)m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols+mr+nl+nr);
+        std::size_t fast_entries=0;
+        column_tiles=(cols+4095)/4096;
+        for(auto& t:p.tiles){
+            auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
+            max_groups=std::max(max_groups,s.groups());fast_entries+=std::size_t(s.groups())*48;
+        }
+        if(ops&1){
+            m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols);
+            if(mode==MatrixMode::legacy)m.scratch_bytes+=sizeof(float)*std::size_t(mr+nl+nr);
+            else{
+                ffn_require(fast_entries<=UINT32_MAX&&p.tiles.size()<=65535,"RWM1 fused plan extent");
+                m.scratch_bytes+=fast_entries*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+            }
+        }
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
         std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
         ffn_require(m.weight_bytes<=budget&&m.scratch_bytes<=budget-m.weight_bytes&&m.weight_bytes<=free&&m.scratch_bytes<=free-m.weight_bytes,"RWM1 device budget");
@@ -860,10 +951,23 @@ struct ResidentMatrix::Impl{
             gather.alloc(descriptors.size());gather.upload(descriptors);
         }
         if(!(ops&1))return;
-        input.alloc(cols);output.alloc(rows);tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);
+        input.alloc(cols);output.alloc(rows);
+        if(mode==MatrixMode::legacy){tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);}
+        else{
+            std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());unsigned offset=0;
+            for(auto& t:tiles){
+                const auto& o=*t.w;auto sh=o.s;
+                descriptors.push_back({o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,t.col,sh.groups(),sh.tiles(),
+                    sh.corrections,sh.extra_bytes(),offset,o.wide});
+                offset+=sh.groups()*48;
+            }
+            ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
+            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);fast_table.alloc(fast_entries);
+        }
         bool capturing=false;
         try{
             ck(cudaMemsetAsync(input.p,0,cols*sizeof(float),stream.p));submit(stream.p);ck(cudaGetLastError());ck(cudaStreamSynchronize(stream.p));
+            if(mode==MatrixMode::fused_direct)return;
             ck(cudaStreamBeginCapture(stream.p,cudaStreamCaptureModeThreadLocal));capturing=true;
             submit(stream.p);ck(cudaGetLastError());
             auto status=cudaStreamEndCapture(stream.p,&graph.graph);capturing=false;ck(status);
@@ -873,7 +977,13 @@ struct ResidentMatrix::Impl{
             if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
         }
     }
+    void fused(const float* x,float* y,cudaStream_t s){
+        dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
+        rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
+        rwm_fast_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+    }
     void submit(cudaStream_t s){
+        if(mode!=MatrixMode::legacy){fused(input.p,output.p,s);return;}
         ck(cudaMemsetAsync(output.p,0,rows*sizeof(float),s));
         for(const auto& t:tiles){
             auto& o=*t.w;auto sh=o.s;auto* x=input.p+t.col;
@@ -897,12 +1007,18 @@ ResidentMatrix::~ResidentMatrix()=default;
 void ResidentMatrix::matmul(const float* input,float* output,unsigned tokens,void* stream){
     auto& g=*p_;ffn_require((g.ops&1)&&tokens&&tokens<=128&&stream&&input&&output,"RWM1 matmul request");
     ck(cudaSetDevice(g.device));g.ptr(input);g.ptr(output);auto s=reinterpret_cast<cudaStream_t>(stream);
-    for(unsigned j=0;j<tokens;++j){
-        ck(cudaMemcpyAsync(g.input.p,input+std::size_t(j)*g.cols,g.cols*sizeof(float),cudaMemcpyDeviceToDevice,s));
-        ck(cudaGraphLaunch(g.graph.exec,s));
-        ck(cudaMemcpyAsync(output+std::size_t(j)*g.rows,g.output.p,g.rows*sizeof(float),cudaMemcpyDeviceToDevice,s));
+    if(g.mode==MatrixMode::fused_direct){
+        for(unsigned j=0;j<tokens;++j)g.fused(input+std::size_t(j)*g.cols,output+std::size_t(j)*g.rows,s);
+        ck(cudaGetLastError());
+    }else{
+        for(unsigned j=0;j<tokens;++j){
+            ck(cudaMemcpyAsync(g.input.p,input+std::size_t(j)*g.cols,g.cols*sizeof(float),cudaMemcpyDeviceToDevice,s));
+            ck(cudaGraphLaunch(g.graph.exec,s));
+            ck(cudaMemcpyAsync(output+std::size_t(j)*g.rows,g.output.p,g.rows*sizeof(float),cudaMemcpyDeviceToDevice,s));
+        }
+        g.m.graph_replays+=tokens;g.m.d2d_bytes+=std::uint64_t(tokens)*(g.rows+g.cols)*sizeof(float);
     }
-    ++g.m.matmul_calls;g.m.graph_replays+=tokens;g.m.d2d_bytes+=std::uint64_t(tokens)*(g.rows+g.cols)*sizeof(float);
+    ++g.m.matmul_calls;
 }
 void ResidentMatrix::lookup(const int32_t* ids,float* output,unsigned tokens,void* stream){
     auto& g=*p_;ffn_require((g.ops&2)&&tokens&&tokens<=128&&stream&&ids&&output,"RWM1 lookup request");

@@ -242,10 +242,16 @@ static void test(const char* original,const char* q4,const std::vector<Spec>& li
 }
 }
  #include "dense-residual.h"
+#include "runtime-speed.h"
 int main(int argc,char** argv)try{
     require(argc==4||argc==5||argc==7||argc==8,"usage: rct-quality-probe quantize source.gguf q4.gguf | test original q4 selected.txt cache rank.txt output.txt");
     std::string mode=argv[1];
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    if(mode=="runtime-test"){
+        require(argc==7,"runtime test args");
+        llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
+        runtime_speed::test(argv[2],argv[3],specs(argv[4]),argv[5],argv[6]);return 0;
+    }
     if(mode=="dense-capture"){
         require(argc==5,"dense capture args");capture(argv[2],argv[3],argv[4]);return 0;
     }
