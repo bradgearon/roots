@@ -3,6 +3,7 @@
 #include "roots-native/memory-fabric/striped-native-map.h"
 #include "roots-native/memory-fabric/publication-gate.h"
 #include "wds-vulkan-gpu-abi.h"
+#include <map>
 // Private load-time callback on an actual Vulkan-owned mapping, never on
 // the synthetic tensor pointer used by GGML's Vulkan buffer interface.
 using wds_vk_bar_reader=bool (*)(void *,void *,size_t,bool);
@@ -256,6 +257,13 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         };
         size_t early_count=0,pending_at_first=0;
         double first_compute_ms=0,last_compute_ms=0,early_handoff_ms=0;
+        // Rank buckets are range-coverage diagnostics, not tensor/graph
+        // readiness: edge writes, aliases and transforms may remain.
+        struct rank_progress { size_t total=0,remaining=0; };
+        std::map<uint64_t,rank_progress> rank_progress_rows;
+        if(early_acquire)for(const auto& r:plan){
+            auto& progress=rank_progress_rows[r.priority];++progress.total;++progress.remaining;
+        }
         range_retired_callback on_retired;
         if(host_count)on_retired=[&](size_t id,bool host){
             dependencies.retire(id,host);
@@ -268,6 +276,15 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 early_handoff_ms+=std::chrono::duration<double,std::milli>(now-begin).count();
                 if(!early_count){first_compute_ms=last_compute_ms;pending_at_first=dependencies.snapshot().pending;}
                 ++early_count;
+            }
+            if(early_acquire){
+                auto& progress=rank_progress_rows.at(plan.at(id).priority);
+                if(!progress.remaining)throw std::logic_error("rank publication duplicate");
+                if(--progress.remaining==0){
+                    const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                    std::fprintf(stderr,"roots startup rank visible: rank=%llu ranges=%zu pending=%zu elapsed_ms=%.3f graph_ready=0\n",
+                        (unsigned long long)plan[id].priority,progress.total,dependencies.snapshot().pending,elapsed);
+                }
             }
         };
         gpu_ingress_result result(address{});

@@ -95,3 +95,7 @@ if(ROOTS_MEMORY_FABRIC_CUDA)
   add_test(NAME memory-fabric-cuda-destination COMMAND roots-cuda-destination-check)
   set_tests_properties(memory-fabric-cuda-destination PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+add_executable(roots-ranked-range-plan-check ranked-range-plan-check.cpp)
+target_link_libraries(roots-ranked-range-plan-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-ranked-range-plan COMMAND roots-ranked-range-plan-check)

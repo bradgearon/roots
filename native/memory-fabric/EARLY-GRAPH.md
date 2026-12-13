@@ -50,3 +50,15 @@ cmake -S native/memory-fabric -B build/memory-fabric-cuda -DROOTS_MEMORY_FABRIC_
 cmake --build build/memory-fabric-cuda --config Release --target roots-cuda-destination-check
 ctest --test-dir build/memory-fabric-cuda -C Release -R memory-fabric-cuda-destination --output-on-failure
 ```
+
+## Fine range scheduling
+
+Use `--load-order layer-fine --shared-storage --early-range-acquire` to
+partition coalesced GPU ranges at layer-priority boundaries. The partition
+preserves sector coverage and never duplicates a shared sector. Each rank
+bucket reports when its planned ranges are visible, not when the complete
+graph layer is ready. In particular, a sector assigned to an earlier rank
+may also be needed by a later rank, and uncovered tails still publish after
+the ingress call. The ordinary `layer` route remains the throughput control.
+Compare request count, first acquire, rank bucket visibility, and total
+ingress time. Do not infer first-token overlap from these measurements.

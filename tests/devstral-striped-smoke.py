@@ -83,7 +83,7 @@ def main():
     p.add_argument("--host-storage-depth",type=int,default=4,help="Host reader queue depth per physical shard")
     p.add_argument("--host-storage-chunk-kib",type=int,default=16384)
     p.add_argument("--host-storage-inflight-mib",type=int,default=64,help="Host staging budget per shard, separate from GPU ring")
-    p.add_argument("--load-order",choices=("file","layer"),default="file",help="Layer-aware startup range order; does not enable inference before readiness")
+    p.add_argument("--load-order",choices=("file","layer","layer-fine"),default="file",help="Layer-aware startup range order; layer-fine splits coalesced ranges at rank boundaries; does not enable early inference")
     p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
     p.add_argument("--spec",action="store_true")
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
@@ -141,6 +141,8 @@ def main():
                      (a.host_visible_vram=="default" and not a.mapped_gpu and not a.normal_engine))
     if a.shared_storage and (not native or a.normal_engine or not a.striped_cpu or a.original_host or a.mapped_gpu or a.gpu_layers=="0"):
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
+    if a.load_order=="layer-fine" and not a.shared_storage:
+        p.error("layer-fine requires --shared-storage")
     if a.early_range_acquire and not a.shared_storage:
         p.error("--early-range-acquire requires --shared-storage")
     if a.shared_storage: a.parallel_host=True
@@ -263,7 +265,8 @@ def main():
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
-               WDS_NVME_LOAD_LAYER_ORDER="1" if a.load_order=="layer" else "0")
+               WDS_NVME_LOAD_LAYER_ORDER="1" if a.load_order!="file" else "0",
+               WDS_NVME_LOAD_LAYER_FINE="1" if a.load_order=="layer-fine" else "0")
     if disable_visible: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
@@ -537,6 +540,17 @@ def main():
     report["startup_stage_rows"]=re.findall(r"roots startup stage: ([^\r\n]+)",text)
     report["host_storage_rows"]=re.findall(r"roots host storage: ([^\r\n]+)",text)
     report["load_order_rows"]=re.findall(r"roots startup order: ([^\r\n]+)",text)
+    report["fine_range_plan_rows"]=[dict(original=int(a),split=int(b)) for a,b in
+        re.findall(r"roots fine range plan: original=(\d+) split=(\d+)",text)]
+    report["startup_rank_visible_rows"]=[
+        dict(rank=int(rank),ranges=int(n),pending=int(pending),elapsed_ms=float(ms),graph_ready=int(ready))
+        for rank,n,pending,ms,ready in re.findall(
+            r"roots startup rank visible: rank=(\d+) ranges=(\d+) pending=(\d+) elapsed_ms=([\d.]+) graph_ready=([01])",text)]
+    report["fine_range_plan_observed"]=bool(report["fine_range_plan_rows"]) and all(
+        r["split"]>=r["original"] for r in report["fine_range_plan_rows"])
+    if a.load_order=="layer-fine" and not report["fine_range_plan_observed"]:
+        report["fast_observed"]=False
+        report["fine_range_plan_warning"]="Requested fine range plan not qualified."
     report["shared_storage_requested"]=a.shared_storage
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
@@ -564,7 +578,7 @@ def main():
     if a.shared_storage and not report["shared_storage_observed"]:
         report["fast_observed"]=False
         report["shared_storage_warning"]="Shared publication not qualified; inspect readiness and fallback logs."
-    if a.load_order=="layer" and not report["load_order_rows"]:
+    if a.load_order!="file" and not report["load_order_rows"]:
         report["load_order_warning"]="Layer ordering requested but no native ordering telemetry observed."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or

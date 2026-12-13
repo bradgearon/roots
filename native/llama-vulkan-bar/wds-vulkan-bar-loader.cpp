@@ -23,6 +23,7 @@
 #include "wds-vulkan-pool-api.h"
 #include "wds-vulkan-metadata-cache.h"
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/striped-storage.h"
+#include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/ranked-range-plan.h"
 #include "wds-vulkan-gpu-abi.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -860,6 +861,39 @@ struct wds_vulkan_bar_loader::impl {
             }
             merged.push_back(r);
         }
+        const bool fine_order=enabled("WDS_NVME_LOAD_LAYER_FINE")&&enabled("WDS_NVME_LOAD_LAYER_ORDER");
+        if(fine_order&&compatible){
+            const size_t before=merged.size();
+            std::vector<wds_vk_gpu_range> split;
+            for(const auto& m:merged){
+                std::vector<roots::memory::ranked_extent> members;
+                for(const auto& r:pending){
+                    const auto& e=r.extent;
+                    const size_t bulk=e.valid&~(alignment-1);
+                    if(e.owner!=m.owner || !bulk ||
+                        e.gpu_start>=m.buffer_offset+m.bytes ||
+                        m.buffer_offset>=e.gpu_start+bulk)continue;
+                    // An overlapping sector must represent the same file
+                    // mapping; never construct a new destination mapping.
+                    if(e.gpu_start>=m.buffer_offset){
+                        if(e.file_start<m.file_offset ||
+                            e.file_start-m.file_offset!=e.gpu_start-m.buffer_offset)
+                            throw std::runtime_error("ranked destination mapping mismatch");
+                    }else if(m.file_offset<e.file_start ||
+                        m.file_offset-e.file_start!=m.buffer_offset-e.gpu_start)
+                        throw std::runtime_error("ranked destination mapping mismatch");
+                    members.push_back({e.gpu_start,bulk,roots_layer_rank(r.tensor)});
+                }
+                auto parts=roots::memory::partition_ranked_extent(m.buffer_offset,m.bytes,alignment,members);
+                for(const auto& part:parts){
+                    const auto delta=part.offset-m.buffer_offset;
+                    split.push_back({m.owner,m.file_offset+delta,size_t(part.offset),size_t(part.bytes)});
+                }
+            }
+            if(split.empty()||split.size()>8192)throw std::runtime_error("ranked range count outside ingress ABI");
+            merged.swap(split);
+            std::fprintf(stderr,"roots fine range plan: original=%zu split=%zu\n",before,merged.size());
+        }
         std::vector<uint64_t> priorities(merged.size(),0);
         if(enabled("WDS_NVME_LOAD_LAYER_ORDER")){
             // Maintain the already validated and coalesced extents.
@@ -871,8 +905,9 @@ struct wds_vulkan_bar_loader::impl {
                 uint64_t rank=UINT64_MAX;
                 for(const auto & r:pending){
                     const auto & e=r.extent;
-                    if(e.owner!=m.owner || e.file_start>=m.file_offset+m.bytes ||
-                       m.file_offset>=e.file_start+e.valid)continue;
+                    const size_t overlap_bytes=fine_order?(e.valid&~(alignment-1)):e.valid;
+                    if(e.owner!=m.owner || !overlap_bytes || e.file_start>=m.file_offset+m.bytes ||
+                       m.file_offset>=e.file_start+overlap_bytes)continue;
                     rank=std::min(rank,roots_layer_rank(r.tensor));
                 }
                 ranked.emplace_back(rank,m);
