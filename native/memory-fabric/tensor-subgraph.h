@@ -1,6 +1,8 @@
 #pragma once
 #include "tensor-assembly.h"
 #include <algorithm>
+#include <map>
+#include <set>
 namespace roots::memory::compute::tensor {
 // Dependency graph over compiled passes. Edges preserve RAW, WAR, WAW
 // hazards on actual byte intervals, even between different register IDs.
@@ -13,7 +15,8 @@ inline subgraph plan_subgraph(const program& p,bool fuse=true){
     auto compiled=compile(p,fuse);subgraph g;g.work=compiled.work;
     // Bound graph construction cost and dependency storage; large programs
     // continue to execute via the existing linear plan.
-    if(compiled.passes.size()>1024)throw std::length_error("subgraph pass limit");
+    if(compiled.passes.size()>(p.register_budget>max_registers?max_instructions:1024))throw std::length_error("subgraph pass limit");
+    std::map<uint64_t,std::vector<size_t>> history;
     for(auto pass:compiled.passes){
         graph_node node;node.instructions=pass;
         for(size_t i=pass.first;i<pass.first+pass.count;++i){
@@ -27,11 +30,14 @@ inline subgraph plan_subgraph(const program& p,bool fuse=true){
                 if(!found)node.ranges.push_back(item);
             }
         }
-        for(size_t j=0;j<g.nodes.size();++j){
+        std::set<size_t> candidates;
+        for(auto a:node.ranges){auto h=history.find(a.address.object);if(h!=history.end())candidates.insert(h->second.begin(),h->second.end());}
+        for(auto j:candidates){
             bool hazard=false;
             for(auto a:node.ranges)for(auto b:g.nodes[j].ranges)if(conflict(a,b))hazard=true;
             if(hazard){node.predecessors.push_back(j);node.wave=std::max(node.wave,g.nodes[j].wave+1);}
         }
+        for(auto a:node.ranges){auto& h=history[a.address.object];if(h.empty()||h.back()!=g.nodes.size())h.push_back(g.nodes.size());}
         if(g.waves.size()<=node.wave)g.waves.resize(node.wave+1);
         g.waves[node.wave].push_back(g.nodes.size());g.nodes.push_back(std::move(node));
     }
@@ -42,7 +48,7 @@ inline subgraph plan_subgraph(const program& p,bool fuse=true){
 // Waves are ready sets, not a claim of concurrent execution.
 inline program schedule_subgraph(const program& p,bool fuse=true){
     auto g=plan_subgraph(p,fuse);
-    program out;out.registers=p.registers;out.work_budget=p.work_budget;out.code.reserve(p.code.size());
+    program out;out.registers=p.registers;out.work_budget=p.work_budget;out.register_budget=p.register_budget;out.code.reserve(p.code.size());
     for(const auto& wave:g.waves)for(auto id:wave){
         const auto s=g.nodes[id].instructions;
         out.code.insert(out.code.end(),p.code.begin()+s.first,p.code.begin()+s.first+s.count);

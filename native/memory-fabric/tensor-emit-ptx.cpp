@@ -33,6 +33,10 @@ int main(int argc,char** argv){
                 // Common mixed K-format groups and same-format groups.
                 auto common=[](t::dtype x){return x==t::dtype::q4_k||x==t::dtype::q5_k||x==t::dtype::q6_k;};
                 if(other!=type&&!(common(type)&&common(other)))continue;
+                for(bool warp:{false,true}){
+                    add(cd::grouped_gelu_ptx(type,other,warp));
+                    if(type==t::dtype::q6_k&&other==t::dtype::q6_k){add(cd::grouped_gelu_ptx(type,other,warp,true,false));add(cd::grouped_gelu_ptx(type,other,warp,false,true));}
+                }
                 for(bool gated:{false,true})for(bool warp:{false,true}){
                     add(cd::grouped_projection_ptx(type,other,gated,warp));
                     if(type==t::dtype::q6_k&&other==t::dtype::q6_k){

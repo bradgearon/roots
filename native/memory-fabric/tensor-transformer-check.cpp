@@ -1,4 +1,5 @@
 #include "tensor-subgraph.h"
+#include "tensor-batch.h"
 #include "tensor-matrix-plan.h"
 #include "tensor-ggml-lowering.h"
 #include <iostream>
@@ -142,7 +143,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
     t::cuda_executor exec(ctx);
     const bool ff=std::string(label)=="feed_forward";
     const bool fused_ff=std::string(label)=="feed_forward_fused_graph";
-    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(unsigned mode=0;mode<((ff||fused_ff)?3u:2u);++mode){
+    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(unsigned mode=0;mode<((ff||fused_ff||std::string(label)=="geglu")?3u:2u);++mode){
         const bool fuse=mode!=0,epilogue=mode==2;
         std::vector<double> warm_kernel,warm_wall;
         for(unsigned trial=0;trial<(ff?9u:1u);++trial){
@@ -165,6 +166,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
             check(stats.fused_projection_activation==(epilogue?1u:0u),"grouped projection activation epilogue");
             check(stats.launches==(epilogue?3u:fuse?4u:7u),"feed-forward launch reduction");
         }
+        if(std::string(label)=="geglu"&&epilogue)check(stats.fused_geglu==1&&stats.launches==1,"GEGLU projection epilogue");
         if(fused_ff&&fuse){
             check(stats.graph_fused_groups>=2&&stats.grouped_projections==1&&stats.fused_residual==1,"fused graph nodes");
             check(stats.launches==(epilogue?3u:4u),"fused graph launch reduction");
@@ -488,6 +490,27 @@ int main(int argc,char** argv){
             (void)run(short_att,"short_attention");
             t::execution_options att_graph;att_graph.graph=true;att_graph.fuse_graph=true;
             (void)run(short_att,"short_attention",att_graph);
+        }
+        {
+            t::program a,b;
+            a.registers={{{1,0,16},t::dtype::f32,2,{1,4,0,0}},{{2,0,16},t::dtype::f32,2,{1,4,0,0}}};
+            a.code={{op::scale,1,0,t::none,2}};
+            b.registers={a.registers[1],{{3,0,16},t::dtype::f32,2,{1,4,0,0}}};
+            b.code={{op::scale,1,0,t::none,3}};
+            t::program merged;t::append_batch(merged,a);t::append_batch(merged,b);
+            auto dag=t::plan_subgraph(merged);
+            check(dag.nodes.size()==2&&dag.nodes[1].predecessors==std::vector<size_t>{0},"batch cross-stage dependency");
+        }
+        {
+            fixture gf;
+            auto x=gf.add(t::dtype::f32,1,256,false),w1=gf.add(t::dtype::q6_k,8,256,false),w2=gf.add(t::dtype::q6_k,8,256,false);
+            auto g=gf.add(t::dtype::f32,1,8,true),u=gf.add(t::dtype::f32,1,8,true);
+            for(unsigned j=0;j<256;++j)gf.f32(x,j,float(int(j%13)-6)/128);
+            for(unsigned j=0;j<8;++j){gf.packed_block(w1,j,j+1,0x1c00);gf.packed_block(w2,j,j+23,0x1c00);}
+            gf.p.code={{op::matmul_quantized,g,x,w1},{op::matmul_quantized,u,x,w2},{op::gelu,g,g},{op::mul,g,g,u}};
+            (void)run(gf,"geglu");
+            t::execution_options go;go.graph=true;go.fuse_graph=true;
+            (void)run(gf,"geglu",go);
         }
         fixture gemma_math;
         auto gx=gemma_math.add(t::dtype::f32,2,4,false),gt=gemma_math.add(t::dtype::f32,2,4,false);

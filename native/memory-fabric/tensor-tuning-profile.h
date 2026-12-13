@@ -34,7 +34,7 @@ inline std::string tuning_key(const program& p,std::string_view hardware,std::st
     (void)validate(p);
     std::ostringstream s;s.imbue(std::locale::classic());
     s<<"roots-tensor-profile-v1:"<<hardware.size()<<":"<<hardware<<":"<<revision.size()<<":"<<revision
-        <<":"<<p.work_budget<<":"<<max_work<<":"<<p.registers.size()<<":"<<p.code.size();
+        <<":"<<p.work_budget<<":"<<p.register_budget<<":"<<max_work<<":"<<p.registers.size()<<":"<<p.code.size();
     for(auto& v:p.registers){
         // Logical object identity and byte ranges preserve alias topology.
         // No live device pointers or physical allocation IDs in this key.

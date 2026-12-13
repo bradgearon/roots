@@ -29,6 +29,8 @@ class Export:
         self.ranges = {}
         self.row_sources = {}
         self.steps = []
+        self.positions = []
+        self.row_positions = {}
         self.begin()
 
     def begin(self):
@@ -154,6 +156,11 @@ class Export:
                 out.write(f"ROOTS_GGUF_RANGES_V1 {model.stat().st_size} {h:016x} {len(self.ranges)} {len(self.row_sources)}\n")
                 for ident,record in self.ranges.items(): out.write(str(ident)+" "+" ".join(map(str,record))+"\n")
                 for ident,record in self.row_sources.items(): out.write(str(ident)+" "+" ".join(map(str,record))+"\n")
+        if self.positions:
+            with (self.folder/"positions.txt").open("w",encoding="ascii") as out:
+                out.write(f"ROOTS_POSITIONS_V1 {len(self.positions)} {len(self.row_positions)}\n")
+                for position,end,tid in self.positions: out.write(f"{position} {end} {tid}\n")
+                for ident,position in self.row_positions.items(): out.write(f"{ident} {position}\n")
         if self.steps:
             with (self.folder/"steps.txt").open("w",encoding="ascii") as out:
                 out.write(f"ROOTS_GENERATE_V1 {len(self.steps)}\n")
@@ -169,6 +176,7 @@ def main():
     p.add_argument("--all",action="store_true",help="all dense layers and final logits")
     p.add_argument("--reference",action="store_true",help="also generate full-model mathematical reference (slow)")
     p.add_argument("--gguf-direct",action="store_true",help="reference original packed GGUF ranges instead of copying weights")
+    p.add_argument("--fuse-ffn",action="store_true",help="use in-place GEGLU and logit epilogues")
     p.add_argument("--generate",type=int,default=0,help="bounded native autoregressive predictions, implies --all and --gguf-direct")
     a=p.parse_args()
     if a.generate<0 or a.generate>32: p.error("generate must be 0..32")
@@ -257,7 +265,9 @@ def main():
         if width%block or rows!=vocab or not 0<=start<width or count<=0 or start+count>width:
             raise ValueError("token row geometry")
         data=dense_rows(name,tid,1).reshape(-1)[start:start+count]*np.float32(scale) if ex.reference else None
-        return ex.obj(1,count,data=data,source=("row",(int(t.data_offset),width//block*bs,rows,width,typ,start,count,float(scale),tid)))
+        result=ex.obj(1,count,data=data,source=("row",(int(t.data_offset),width//block*bs,rows,width,typ,start,count,float(scale),tid)))
+        ex.row_positions[result[0]]=pos
+        return result
     layers=L if a.all else 1
     caches={}
     for pos,tid in enumerate(a.tokens):
@@ -326,7 +336,11 @@ def main():
             ex.finish()
             z=ex.norm(x,nw("ffn_norm"),eps)
             gate=ex.project(z,w("ffn_gate"));up=ex.project(z,w("ffn_up"))
-            gate=ex.unary("gelu",gate);gate=ex.binary("mul",gate,up);ex.check(gate)
+            if a.fuse_ffn:
+                ex.op("gelu",gate,gate);ex.op("mul",gate,gate,up)
+            else:
+                gate=ex.unary("gelu",gate);gate=ex.binary("mul",gate,up)
+            ex.check(gate)
             down=ex.project(gate,w("ffn_down"));down=ex.norm(down,nw("post_ffw_norm"),eps)
             x=ex.binary("add",x,down);ex.check(x)
             if P:
@@ -354,10 +368,14 @@ def main():
             for at in range(0,vocab,8192):
                 logits=ex.project(x,weight(name,at,min(8192,vocab-at)))
                 if cap:
-                    logits=ex.unary("scale",logits,1/cap);logits=ex.unary("tanh",logits);logits=ex.unary("scale",logits,cap)
+                    if a.fuse_ffn:
+                        ex.op("scale",logits,logits,imm=1/cap);ex.op("tanh",logits,logits);ex.op("scale",logits,logits,imm=cap)
+                    else:
+                        logits=ex.unary("scale",logits,1/cap);logits=ex.unary("tanh",logits);logits=ex.unary("scale",logits,cap)
                 ex.check(logits);ex.logits.append(ex.reg(logits));ex.finish()
             eos=int(meta("tokenizer.ggml.eos_token_id",-1))
             ex.steps.append((ex.stages-1,pos,tid,eos,vocab))
+        ex.positions.append((pos,ex.stages-1,tid))
         print(f"exported token_position={pos} token_id={tid} layers={layers} stages={ex.stages}",flush=True)
     ex.finalize(a.model)
     print(f"fixture={a.directory} mode={'full' if a.all else 'layer0'} reference={ex.reference} objects={len(ex.objects)} stages={ex.stages}")

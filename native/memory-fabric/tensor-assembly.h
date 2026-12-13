@@ -6,7 +6,7 @@
 #include <cstring>
 #include <cstdint>
 namespace roots::memory::compute::tensor {
-inline constexpr size_t max_registers=256,max_instructions=8192;
+inline constexpr size_t max_registers=256,max_batch_registers=16384,max_instructions=8192;
 inline constexpr uint64_t max_work=uint64_t(1)<<28;
 inline constexpr uint16_t none=UINT16_MAX;
 enum class dtype { f32, u32, f16, q4_k, q2_k, q3_k, q5_k, q6_k, q8_0, q4_0, q4_1, q5_0, q5_1 };
@@ -80,7 +80,7 @@ struct instruction {
 // The trusted owner may explicitly authorize a larger bounded work budget.
 // The original default remains unchanged, and tensor extents stay bounded.
 inline constexpr uint64_t max_program_work=uint64_t(1)<<38;
-struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work; };
+struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work;size_t register_budget=max_registers; };
 inline bool unary(op o) noexcept {
     return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu||o==op::gelu||o==op::tanh;
 }
@@ -174,7 +174,7 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
 }
 inline bool reduction(op o){return o==op::sum||o==op::sum_parallel;}
 inline uint64_t validate(const program& p) {
-    if(p.registers.empty()||p.registers.size()>max_registers||
+    if(p.registers.empty()||p.register_budget<max_registers||p.register_budget>max_batch_registers||p.registers.size()>p.register_budget||
        p.code.empty()||p.code.size()>max_instructions)
         throw std::invalid_argument("tensor program size");
     for(const auto& v:p.registers)(void)v.elements();
@@ -254,7 +254,7 @@ inline execution_plan compile(const program& p,bool fuse=true) {
 // exclusive access and live bindings; all ranges are checked before any writes.
 struct host_binding { uint64_t object;unsigned char* data;uint64_t bytes;bool writable=true; };
 inline std::vector<unsigned char*> resolve(const program& p,const std::vector<host_binding>& bindings) {
-    if(bindings.size()>max_registers)throw std::length_error("host binding limit");
+    if(bindings.size()>p.register_budget)throw std::length_error("host binding limit");
     for(size_t i=0;i<bindings.size();++i){
         const auto& b=bindings[i];
         const auto ptr=reinterpret_cast<uintptr_t>(b.data);

@@ -1,5 +1,6 @@
 #pragma once
 #include "tensor-assembly.h"
+#include "tensor-cuda-ptx.h"
 #include <sstream>
 namespace roots::memory::compute::tensor::cuda_detail {
 // The decoder is inlined into dequant and projection. r8 = index within
@@ -597,6 +598,13 @@ GWARP_SYNC:
     return source;
 }
 
+inline std::string grouped_gelu_ptx(dtype a,dtype b,bool warp=false,bool compact=false,bool pair=false){
+    auto source=grouped_projection_ptx(a,b,false,warp,compact,pair);
+    // Same rounding/approximation as the ordinary GELU pointwise kernel.
+    replace_quant_template(source,"    st.global.f32 [%rd14],%f0;",std::string(body(28))+
+        "    mul.rn.f32 %f0,%f0,%f7;\n    st.global.f32 [%rd14],%f0;");
+    return source;
+}
 inline std::string transformer_ptx(dtype type=dtype::q4_k){
     const auto format=format_of(type);
     const auto decode=packed_decoder(type);

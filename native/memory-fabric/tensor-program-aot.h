@@ -46,7 +46,7 @@ inline void emit_program_modules(const std::vector<program>& programs,const std:
             auto pass=plan.passes[j];auto i=p.code[pass.first];
             if(transformer(i.code)||reduction(i.code)||i.code==op::matmul||(i.code==op::copy&&pass.count==1)||pass.count>64)continue;
             add(cuda_detail::compiled_ptx(words,pass.first,pass.count));
-            if(i.code==op::silu&&pass.count==1&&j+1<plan.passes.size()&&plan.passes[j+1].count==1){
+            if((i.code==op::silu||i.code==op::gelu)&&pass.count==1&&j+1<plan.passes.size()&&plan.passes[j+1].count==1){
                 auto next=p.code[plan.passes[j+1].first];
                 if(next.code==op::mul&&next.dst==i.dst&&next.a==i.dst)
                     add(cuda_detail::compiled_ptx(words,pass.first,2));

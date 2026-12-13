@@ -19,7 +19,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
-    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0,grouped_warp_reductions=0,grouped_compact_decodes=0,grouped_paired_decodes=0,grouped_projection_chunks=0;
+    size_t fused_geglu=0,grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0,grouped_warp_reductions=0,grouped_compact_decodes=0,grouped_paired_decodes=0,grouped_projection_chunks=0;
     size_t tune_hits=0,tune_misses=0;
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
@@ -46,6 +46,7 @@ class cuda_executor {
     std::map<std::pair<dtype,dtype>,kernel> grouped_modules_,gated_modules_,grouped_warp_modules_,gated_warp_modules_;
     std::map<std::pair<dtype,dtype>,kernel> grouped_pair_modules_,gated_pair_modules_,grouped_pair_warp_modules_,gated_pair_warp_modules_;
     std::map<std::pair<dtype,dtype>,kernel> grouped_compact_modules_,gated_compact_modules_,grouped_compact_warp_modules_,gated_compact_warp_modules_;
+    std::map<std::tuple<dtype,dtype,bool,bool,bool>,kernel> gelu_modules_;
     std::map<dtype,kernel> residual_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
@@ -62,6 +63,7 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
+        for(auto& item:gelu_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:residual_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:gated_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:grouped_warp_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
@@ -128,6 +130,13 @@ class cuda_executor {
         }catch(...){(void)cuModuleUnload(next.module);throw;}
         return next.function;
     }
+    CUfunction gelu_kernel(dtype a,dtype b,bool warp,bool compact,bool pair){
+        auto key=std::make_tuple(a,b,warp,compact,pair);
+        auto& k=gelu_modules_[key];
+        if(k.function)return k.function;
+        auto source=cuda_detail::grouped_gelu_ptx(a,b,warp,compact,pair);
+        return load_matrix(k,source.c_str(),"grouped_project");
+    }
     CUfunction residual_kernel(dtype type){
         auto found=residual_modules_.find(type);
         if(found!=residual_modules_.end())return found->second.function;
@@ -173,7 +182,7 @@ class cuda_executor {
         return true;
     }
     static bool swiglu_pair(const program& p,const instruction& a,const instruction& b){
-        return a.code==op::silu&&b.code==op::mul&&a.dst==b.dst&&b.a==a.dst&&
+        return (a.code==op::silu||a.code==op::gelu)&&b.code==op::mul&&a.dst==b.dst&&b.a==a.dst&&
             !overlaps(reg(p,b.b).address,reg(p,a.dst).address)&&
             !overlaps(reg(p,b.b).address,reg(p,a.a).address);
     }
@@ -303,11 +312,12 @@ public:
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr){
         const auto begin=clock::now();
         const auto plan=compile(p,fuse);
+        if(!options.graph_cache_limit||options.graph_cache_limit>128)throw std::invalid_argument("graph cache limit");
         if(!options.launch_mac_budget||options.launch_mac_budget>max_work)throw std::invalid_argument("launch MAC budget");
         subgraph dependencies;if(options.graph)dependencies=plan_subgraph(p,fuse);
         if(route!=cuda_route::interpreter&&route!=cuda_route::compiled&&route!=cuda_route::automatic)
             throw std::invalid_argument("tensor CUDA route");
-        if(bindings.empty()||bindings.size()>max_registers)throw std::invalid_argument("tensor CUDA binding count");
+        if(bindings.empty()||bindings.size()>p.register_budget)throw std::invalid_argument("tensor CUDA binding count");
         std::vector<bool> writes(p.registers.size(),false);
         std::vector<cuda_detail::encoded> encoded;encoded.reserve(p.code.size());
         for(const auto& i:p.code){
@@ -319,21 +329,18 @@ public:
             const auto& i=p.code[pass.first+j];
             if(binary(i.code)&&same_view(reg(p,i.b),reg(p,i.dst)))encoded[pass.first+j].code+=12;
         }
+        std::map<uint64_t,const cuda_binding*> by_id;std::set<uint64_t> registrations;
         for(size_t i=0;i<bindings.size();++i){
             const auto& b=bindings[i];
             if(!b.object||!b.extent||b.base.offset%2||b.extent%2||b.base.space!=address_space::device_memory||
                b.extent>UINT64_MAX-b.base.offset)throw std::invalid_argument("invalid CUDA binding");
-            for(size_t j=0;j<i;++j){
-                const auto& a=bindings[j];
-                // Require one logical ID per physical registration, even for disjoint ranges.
-                if(a.object==b.object||a.base.registration_id==b.base.registration_id)
-                    throw std::invalid_argument("duplicate CUDA object registration");
-            }
+            if(!by_id.emplace(b.object,&b).second||!registrations.insert(b.base.registration_id).second)
+                throw std::invalid_argument("duplicate CUDA object registration");
         }
         std::vector<fabric::native_binding> native;native.reserve(p.registers.size());
         for(size_t i=0;i<p.registers.size();++i){
             const auto& v=p.registers[i];const cuda_binding* b=nullptr;
-            for(const auto& candidate:bindings)if(candidate.object==v.address.object){b=&candidate;break;}
+            auto found=by_id.find(v.address.object);if(found!=by_id.end())b=found->second;
             if(!b||v.address.offset>b->extent||v.address.bytes>b->extent-v.address.offset||(writes[i]&&!b->writable))
                 throw std::invalid_argument("CUDA tensor outside authorized binding");
             auto location=fabric::offset(b->base,v.address.offset);
@@ -385,13 +392,15 @@ public:
                         const auto per=shape.m==1?std::min<uint64_t>(options.launch_mac_budget/(2ull*shape.k),1u<<20):uint64_t(shape.n);
                         total_projection_chunks+=(shape.n+per-1)/per;
                         if(total_projection_chunks>65536)throw std::length_error("grouped projection submission chunk limit");
-                        bool gated=false;
+                        bool gated=false,gelu=false;
                         if(options.fuse_projection_activation&&index+3<plan.passes.size()&&
                            plan.passes[index+2].count==1&&plan.passes[index+3].count==1){
                             gated=gated_group(p,i,next,p.code[plan.passes[index+2].first],p.code[plan.passes[index+3].first]);
+                            gelu=gated&&p.code[plan.passes[index+2].first].code==op::gelu;
                         }
-                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated,options.grouped_warp_reduction,options.grouped_compact_decode,options.grouped_pair_values);
-                        paired[index]=gated?5:1;paired[index+1]=3;
+                        fn=gelu?gelu_kernel(reg(p,i.b).type,reg(p,next.b).type,options.grouped_warp_reduction,options.grouped_compact_decode,options.grouped_pair_values):
+                            grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated,options.grouped_warp_reduction,options.grouped_compact_decode,options.grouped_pair_values);
+                        paired[index]=gelu?7:gated?5:1;paired[index+1]=3;
                         if(gated){paired[index+2]=3;paired[index+3]=3;}
                         kernels.push_back(fn);continue;
                     }
@@ -482,7 +491,7 @@ public:
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
                 key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
-                key(p.work_budget);key(p.code.size());key(p.registers.size());
+                key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
                     key(v.type);key(v.rank);for(auto n:v.shape)key(n);
@@ -512,7 +521,7 @@ public:
                 for(size_t j=0;j<plan.passes.size();++j){
                     if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
-                    size_t members=paired[j]==5?4:paired[j]==6?3:paired[j]?2:1;
+                    size_t members=(paired[j]==5||paired[j]==7)?4:paired[j]==6?3:paired[j]?2:1;
                     if(options.graph&&members>1)++out.graph_fused_groups;
                     if(builder)builder->begin(j,i.code==op::sum_parallel,members);
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
@@ -527,7 +536,7 @@ public:
                         for(auto id:{i.a,i.b,i.dst,y.dst,z.b,z.dst})out.logical_bytes+=reg(p,id).address.bytes;
                         continue;
                     }
-                    if(paired[j]==1||paired[j]==5){
+                    if(paired[j]==1||paired[j]==5||paired[j]==7){
                         const auto& next=p.code[plan.passes[j+1].first];
                         auto d2=ptr[next.dst],b2=ptr[next.b];
                         auto shape=quant_geometry(p,i);
@@ -550,6 +559,7 @@ public:
                         }
                         out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
+                        if(paired[j]==7){++out.fused_geglu;++out.fused_projection_activation;}
                         if(options.grouped_warp_reduction)++out.grouped_warp_reductions;
                         if(options.grouped_compact_decode)++out.grouped_compact_decodes;
                         if(options.grouped_pair_values)++out.grouped_paired_decodes;
@@ -570,7 +580,7 @@ public:
                     }
                     if(paired[j]==2){
                         b=ptr[p.code[plan.passes[j+1].first].b];
-                        pass.count=2;++out.fused_swiglu;
+                        pass.count=2;if(i.code==op::gelu)++out.fused_geglu;else ++out.fused_swiglu;
                     }
                     if(transformer(i.code)){
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
@@ -666,7 +676,7 @@ public:
                     if(builder){
                         cached=builder->instantiate();
                         try{
-                            if(graph_cache_.size()>=16){
+                            if(graph_cache_.size()>=options.graph_cache_limit){
                                 for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
                                 graph_cache_.clear();
                             }
