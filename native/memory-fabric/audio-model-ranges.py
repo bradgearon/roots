@@ -125,7 +125,43 @@ def safetensors(path):
     return result
 
 
+
+def gguf(path):
+    # GGUFReader maps the file read-only; only tensor descriptors are visited.
+    # Never access tensor.data or dequantize the weights here.
+    try:
+        from gguf import GGUFReader
+    except ImportError as exc:
+        raise RuntimeError("GGUF inventory requires the gguf Python package (python -m pip install gguf)") from exc
+    reader = GGUFReader(str(path), mode="r")
+    size = path.stat().st_size
+    tensors = []
+    seen = set()
+    ranges = []
+    for tensor in reader.tensors:
+        name = tensor.name
+        need(name not in seen, "duplicate GGUF tensor name")
+        seen.add(name)
+        offset, length = int(tensor.data_offset), int(tensor.n_bytes)
+        shape = [int(d) for d in reversed(tensor.shape)]
+        need(1 <= len(shape) <= 4 and all(d > 0 for d in shape), "invalid GGUF dimensions")
+        need(0 <= offset <= size and 0 < length <= size-offset, "GGUF tensor outside source")
+        dtype = tensor.tensor_type.name
+        entry = item(name, path, offset, length, dtype, shape)
+        if dtype.startswith(("Q", "IQ", "TQ", "MXFP", "NVFP")):
+            entry["layout"] = "ggml-block-packed-row-major"
+        ranges.append((offset, offset+length))
+        tensors.append(entry)
+    previous = 0
+    for lo, hi in sorted(ranges):
+        need(lo >= previous, "overlapping GGUF tensor ranges")
+        previous = hi
+    need(bool(tensors), "no GGUF model weights")
+    return {"format": "qwen-gguf", "tensors": tensors}
+
 def qwen(path):
+    if path.is_file() and path.suffix.lower() == ".gguf":
+        return gguf(path)
     files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
     need(bool(files), "no safetensors checkpoint files")
     tensors = []
@@ -184,6 +220,7 @@ def main():
     result["payload_bytes"] = sum(t["bytes"] for t in result["tensors"])
     sources = {Path(t["file"]).resolve() for t in result["tensors"]}
     need(args.output.resolve() not in sources, "output would overwrite checkpoint")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"tensors={result['tensor_count']} payload_bytes={result['payload_bytes']} output={args.output}")
 
