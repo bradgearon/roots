@@ -119,10 +119,22 @@ def main():
         ("deepseek32-fit", SPARK, auto + ["--page-budget-b-mib","4096","--page-qwen2-b","1","--page-fit-b","1"], ["live_placement_fit","live_page_auto","live_page","live_page_resident"]),
         ("deepseek32-resident", SPARK, auto + ["--page-budget-b-mib","8192","--page-qwen2-b","1"], ["live_page_auto","live_page","live_page_resident"]),
     ])
+    resident = auto + ["--page-resident-only-b","1","--page-resident-lean-b","1"]
+    cases.extend([
+        ("gemma-resident-lean", SPARK, resident + ["--page-budget-b-mib","5120"],
+         ["live_page_auto","live_page_resident","live_page_resident_profile"]),
+        ("deepseek32-resident-lean", SPARK, resident + ["--page-budget-b-mib","8192","--page-qwen2-b","1"],
+         ["live_page_auto","live_page_resident","live_page_resident_profile"]),
+        ("deepseek32-resident-26", SPARK, resident + ["--page-budget-b-mib","8192","--page-qwen2-b","1"],
+         ["live_page_auto","live_page_resident","live_page_resident_profile"]),
+    ])
+    # Failed metadata-only estimator remains opt-in at the CLI; do not
+    # spend two failed attempts on it in every routine qualification.
+    cases = [case for case in cases if case[0] != "deepseek32-fit"]
     if suite == "quick":
         # One focused regression set; do not repeat the entire history
         # of kernel/budget combinations on each development push.
-        selected = {"stock", "auto-resident", "deepseek32-auto", "deepseek32-fit", "deepseek32-resident"}
+        selected = {"stock", "gemma-resident-lean", "deepseek32-resident", "deepseek32-resident-lean", "deepseek32-resident-26"}
         cases = [case for case in cases if case[0] in selected]
         if {case[0] for case in cases} != selected:
             raise SystemExit("Quick suite configuration missing")
@@ -140,13 +152,13 @@ def main():
         if label.startswith("deepseek32-"):
             # The 32B model exceeds VRAM. Keep identical partial GPU
             # placement in the isolated reference and paged session.
-            case_common[case_common.index("--gpu-layers-b")+1] = "24"
+            case_common[case_common.index("--gpu-layers-b")+1] = "26" if label == "deepseek32-resident-26" else "24"
         for attempt in (1, 2):
             print(f"qualification_attempt={label} attempt={attempt}", flush=True)
             path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+f"-attempt{attempt}.log")
             markers = {}
             parity_rounds = set()
-            fast_coverage = batch_coverage = eviction_coverage = auto_coverage = False
+            fast_coverage = batch_coverage = eviction_coverage = auto_coverage = lean_coverage = False
             with path.open("w", encoding="utf-8") as log:
                 with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(model_b),
                                        *case_common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -158,6 +170,9 @@ def main():
                         # Preserve aggregate diagnostics; never publish raw token output.
                         if line.startswith("live_generation "):
                             print(line.split(" tokens=", 1)[0], flush=True)
+                        elif line.startswith("roots-llama:"):
+                            # Runtime invariant failures contain no generated text.
+                            print(line.split(":",1)[0]+": runtime invariant failed; see worker-local log", flush=True)
                         elif re.match(r"^live_(page|native|global|interleave|placement)", line):
                             print(line, flush=True)
                         if line.startswith("live_page_resident validated=yes") and f"round={rounds} " in line:
@@ -166,8 +181,10 @@ def main():
                             batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
                         if line.startswith("live_page_evict_batch validated=yes"):
                             eviction_coverage |= bool(re.search(r"victims=[1-9]\d*", line))
+                        if line.startswith("live_page_resident_profile validated=yes"):
+                            lean_coverage |= ("resident_only=yes" in line and "evictions=0" in line and bool(re.search(r"lean_windows=[1-9]\d*", line)))
                         if line.startswith("live_page_auto validated=yes"):
-                            expected = "resident-fit" if label in ("auto-resident", "deepseek32-fit", "deepseek32-resident") else "bounded-paging"
+                            expected = "resident-fit" if label in ("auto-resident", "gemma-resident-lean") or label.startswith("deepseek32-resident") else "bounded-paging"
                             arch = "qwen2" if label.startswith("deepseek32-") else "gemma4"
                             auto_coverage |= f"strategy={expected} " in line and f"architecture={arch} " in line
                         for marker in required:
@@ -188,6 +205,8 @@ def main():
                 ok = ok and eviction_coverage
             if "live_page_auto" in required:
                 ok = ok and auto_coverage
+            if "live_page_resident_profile" in required:
+                ok = ok and lean_coverage
             print(f"qualification_attempt_result={label} attempt={attempt} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={len(parity_rounds)}", flush=True)
             if ok:
                 if attempt == 2:

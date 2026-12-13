@@ -630,3 +630,23 @@ layer count. This is a conservative estimate, not a total device
 memory guarantee under external load. CPU weights, KV, scratch and
 allocator overhead are outside the weight cap. Five quick cases compare
 24-layer/4 GiB paging, fit-to-4 GiB, and 24-layer/8 GiB residency.
+
+### Resident-first qualification
+
+Run #11 qualified 24-layer DeepSeek at 8 GiB (2.75 t/s; zero evictions),
+while 4 GiB paging was slower (1.44 t/s). Prefer stock kernels and
+`--page-b weights --page-auto-b 1 --page-qwen2-b 1 --gpu-layers-b 24 --page-budget-b-mib 8192`
+for this tested machine/model pairing. Gemma's qualified 5 GiB automatic
+resident configuration remains the other recommended route. The failed
+metadata-only fit estimator is excluded from routine suites, but can
+still be invoked explicitly and now reports actual versus estimated charge.
+
+New opt-in `--page-resident-only-b 1` rejects any catalog larger than its
+cap and prohibits eviction. `--page-resident-lean-b 1` records exact per-node
+preflight dependencies and verifies whole-catalog bindings at the beginning
+and end of a fully resident graph, rather than every split; each window
+still checks its actual dependencies and required mapped bytes. No mapping
+changes, prefetch, native override or peer reclamation in this fast path.
+The quick suite compares stock, Gemma lean, DeepSeek 24-layer control,
+24-layer lean, and a 26-layer candidate with the same 8 GiB cap. The latter
+is experimental and may fail capacity checks. One round, one failure retry.

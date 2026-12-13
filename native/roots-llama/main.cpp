@@ -32,6 +32,7 @@ struct options {
     std::string page_policy_b="lru";
     bool page_pack_b=false,page_batch_b=false,page_resident_fast_b=false,page_evict_batch_b=false;
     bool page_auto_b=false,page_qwen2_b=false,page_fit_b=false;
+    bool page_resident_only_b=false,page_resident_lean_b=false;
     int page_fit_headroom_mib=2048;
     int global_page_mib=0;
     bool global_window=false;
@@ -57,7 +58,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-resident-only-b 0|1 --page-resident-lean-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -76,6 +77,8 @@ options parse(int argc,char** argv){
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
         else if(k=="--global-window")o.global_window=number(v,0,1)!=0;
         else if(k=="--global-page-mib")o.global_page_mib=number(v,1,32768);
+        else if(k=="--page-resident-only-b")o.page_resident_only_b=number(v,0,1)!=0;
+        else if(k=="--page-resident-lean-b")o.page_resident_lean_b=number(v,0,1)!=0;
         else if(k=="--page-fit-b")o.page_fit_b=number(v,0,1)!=0;
         else if(k=="--page-fit-headroom-mib")o.page_fit_headroom_mib=number(v,256,16384);
         else if(k=="--page-auto-b")o.page_auto_b=number(v,0,1)!=0;
@@ -126,6 +129,8 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if((o.page_resident_only_b||o.page_resident_lean_b)&&!o.page_auto_b)
+        throw std::invalid_argument("resident-only and lean routes require automatic local residency");
     if(o.page_fit_b&&(!o.page_auto_b||!o.page_qwen2_b||o.global_page_mib||!o.map.empty()||!o.map_b.empty()||o.layers<=0||o.layers_b<=0))
         throw std::invalid_argument("fit placement requires automatic local Qwen2 paging and positive GPU layer maxima");
     if(o.page_auto_b){
@@ -333,7 +338,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b,opt_.global_page,opt_.native_ffn_down_b,opt_.native_ffn_profile_b,opt_.page_batch_b,opt_.page_resident_fast_b,opt_.native_ffn_gate_b,opt_.page_evict_batch_b,opt_.page_auto_b,opt_.page_qwen2_b);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b,opt_.global_page,opt_.native_ffn_down_b,opt_.native_ffn_profile_b,opt_.page_batch_b,opt_.page_resident_fast_b,opt_.native_ffn_gate_b,opt_.page_evict_batch_b,opt_.page_auto_b,opt_.page_qwen2_b,opt_.page_resident_only_b,opt_.page_resident_lean_b);
             paging_->configure(mp,devices[0]);
         }
 #endif
@@ -540,7 +545,10 @@ void interleave(const options& o){
             b.page_catalog=baseline.stock_gpu_catalog();
             if(o.page_fit_b){
                 const auto actual=baseline.stock_gpu_aligned_bytes();
-                if(!actual||actual>fit.bytes||actual>fit.budget)throw std::runtime_error("fit stock catalog exceeded estimate");
+                if(!actual||actual>fit.bytes||actual>fit.budget){
+                    std::cout<<"live_placement_rejected selected_layers="<<fit.layers<<" estimated_bytes="<<fit.bytes<<" actual_aligned_bytes="<<actual<<" budget_bytes="<<fit.budget<<std::endl;
+                    throw std::runtime_error("fit stock catalog exceeded estimate");
+                }
                 std::cout<<"live_placement_fit validated=yes selected_layers="<<fit.layers<<" estimated_bytes="<<fit.bytes
                     <<" actual_aligned_bytes="<<actual<<" budget_bytes="<<fit.budget<<std::endl;
             }
