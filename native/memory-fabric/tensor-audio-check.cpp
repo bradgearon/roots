@@ -2,6 +2,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstring>
+#include <chrono>
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
 #endif
@@ -25,7 +26,10 @@ struct fixture{
         auto scheduled=t::schedule_subgraph(p);
         auto ref=data;std::vector<t::host_binding> b;
         for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
+        const auto cpu_start=std::chrono::steady_clock::now();
         auto stats=t::execute_reference(scheduled,b);
+        const auto cpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpu_start).count();
+        std::cout<<"cpu_reference_ms="<<cpu_ms<<"\n";
         std::cout<<"instructions="<<stats.instructions<<" passes="<<stats.passes<<" work="<<stats.work<<"\n";
 #ifdef ROOTS_AUDIO_CUDA
         using namespace roots::memory;
@@ -39,7 +43,10 @@ struct fixture{
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
         for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
+        const auto gpu_start=std::chrono::steady_clock::now();
         auto gpu=exec.execute(mem,scheduled,bindings,route,true,opts);
+        const auto gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count();
+        std::cout<<"cuda_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")<<" execute_ms="<<gpu_ms<<"\n";
         check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
@@ -78,8 +85,11 @@ static void real_fixture(const char* path){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    check(bool(file)&&std::memcmp(magic,"RFAUD1\0\0",8)==0&&frames>=1&&frames<=64&&
+    const bool encoder=std::memcmp(magic,"RFAUD2\0\0",8)==0;
+    check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=64&&
           (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
+    uint32_t width=0;
+    if(encoder){file.read(reinterpret_cast<char*>(&width),4);check(bool(file)&&width>=1&&width<=1280,"invalid encoder width");}
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -89,6 +99,9 @@ static void real_fixture(const char* path){
     };
     auto pcm=read(samples),filters=read(201*mels);
     auto expected_power=read(frames*201),expected_mel=read(frames*mels);
+    std::vector<float> w1,b1,y1,w2,b2,y2;
+    if(encoder){w1=read(size_t(3)*mels*width);b1=read(width);y1=read(size_t(frames)*width);
+        w2=read(size_t(3)*width*width);b2=read(width);y2=read(size_t((frames+1)/2)*width);}
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
     fixture f;
     auto input=f.add(1,samples,std::move(pcm)),fr=f.add(frames,400);
@@ -101,7 +114,32 @@ static void real_fixture(const char* path){
     f.p.register_budget=t::max_batch_registers;
     a::frames(f.p,input,fr,160);a::power_spectrum(f.p,{fr,wr,wi,real,imag,power});
     a::logmel(f.p,{power,mel,output,temp,ma,mb,sc,ones});
+    uint16_t enc1=t::none,enc2=t::none;
+    if(encoder){
+        f.p.work_budget=t::max_program_work;
+        auto layer=[&](uint16_t in,uint64_t rows,uint64_t cin,uint64_t stride,std::vector<float> w,std::vector<float> b){
+            auto nout=(rows+stride-1)/stride;
+            auto pad=f.add(rows+2,cin),weights=f.add(3*cin,width,std::move(w));
+            auto bias=f.add(1,width,std::move(b)),ones=f.add(nout,1,std::vector<float>(nout,1));
+            auto patch=f.add(nout,3*cin),dst=f.add(nout,width),tmp=f.add(nout,width);
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::fill,pad);
+                auto interior=a::slice(c,pad,cin,rows*cin,rows,cin);
+                a::emit(c,t::op::copy,interior,in);
+            });
+            a::conv1d(f.p,{pad,weights,patch,dst,bias,ones,tmp},3,stride);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,dst,dst);});
+            return dst;
+        };
+        enc1=layer(output,frames,mels,1,std::move(w1),std::move(b1));
+        enc2=layer(enc1,frames,width,2,std::move(w2),std::move(b2));
+    }
     f.run();
+    if(encoder){
+        f.expect(enc1,y1,.003f,.0005f);f.expect(enc2,y2,.008f,.001f);
+        std::cout<<"whisper_encoder_convolutions_validated=yes width="<<width
+                 <<" output_frames="<<(frames+1)/2<<"\n";
+    }
     f.expect(power,expected_power,.001f,2e-5f);
     f.expect(output,expected_mel,.0005f);
     std::cout<<"real_audio_fixture_validated=yes frames="<<frames<<" mels="<<mels
