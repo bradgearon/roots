@@ -36,7 +36,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -60,6 +60,7 @@ def main():
         p.error("host sweep requires separate CPU and GPU staging rings")
     # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
     host_configs = {}
+    decode_configs = {}
     if a.stage == "allocation":
         configs = [(name, name, a.batch, a.ubatch, 8, 65536) for name in POLICIES]
     elif a.stage == "batch":
@@ -69,6 +70,11 @@ def main():
     elif a.stage == "hybrid":
         configs = [(name,name,a.batch,a.ubatch,12,65536)
                    for name in ("local","mapped","hybrid","hybrid-shared")]
+    elif a.stage == "decode":
+        decode_configs = {"auto":("auto",0), "mmvq-force":("force",0),
+                          "mmvq-disable":("disable",0), "submit-256":("auto",256),
+                          "submit-512":("auto",512)}
+        configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in decode_configs]
     elif a.stage == "host":
         host_configs = {f"h{d}-c{c//1024}": (d,c)
                         for d,c in ((4,16384),(8,16384),(4,32768),(8,32768),(4,65536))}
@@ -100,6 +106,9 @@ def main():
                         "--storage-depth",str(depth),"--storage-chunk-kib",str(chunk),
                         "--storage-inflight-mib",str(max(64,depth*chunk//1024)),
                         "--striped-schedule","adaptive"]
+            mmvq,nodes = decode_configs.get(name,("auto",0))
+            if a.stage == "decode":
+                cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes)]
             hd,hc = host_configs.get(name,(4,16384))
             if a.stage == "host":
                 cmd += ["--host-storage-depth",str(hd),"--host-storage-chunk-kib",str(hc),
@@ -139,6 +148,7 @@ def main():
             host_bytes = r.get("striped_host_bytes")
             host_gbps = host_bytes / host_ms / 1e6 if host_bytes and host_ms and host_ms > 0 else None
             row = dict(config=name, policy=policy, repeat=rep+1, batch=b, ubatch=u,
+                       vk_mmvq=mmvq, vk_submit_nodes=nodes,
                        host_depth=hd, host_chunk_kib=hc, host_read_ms=host_ms, host_ingress_gbps=host_gbps,
                        weight_local_only=r.get("weight_local_only_observed"),
                        depth=depth, chunk_kib=chunk, ok=complete, exit_code=code,
