@@ -89,6 +89,7 @@ def main():
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
+    p.add_argument("--weight-local-only",action="store_true",help="Strict device-local sector weights; leave ordinary Vulkan allocations host-visible eligible")
     p.add_argument("--host-visible-vram",choices=("default","allow","disable"),default="default",
                    help="Independently control Vulkan host-visible VRAM; default preserves legacy behavior")
     p.add_argument("--batch",type=int,default=256,help="Logical prompt batch")
@@ -139,8 +140,12 @@ def main():
         p.error("require 1 <= ubatch <= batch <= context")
     if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
         p.error("host-visible VRAM policy requires Vulkan")
+    if a.weight_local_only and (not native or a.normal_engine or a.mapped_gpu or
+                                not a.device.startswith("Vulkan") or a.gpu_layers in ("0","auto") or
+                                a.host_visible_vram=="disable"):
+        p.error("--weight-local-only requires native Roots Vulkan, explicit nonzero GPU layers, and host-visible VRAM allowed")
     disable_visible=(a.host_visible_vram=="disable" or
-                     (a.host_visible_vram=="default" and not a.mapped_gpu and not a.normal_engine))
+                     (a.host_visible_vram=="default" and not a.mapped_gpu and not a.normal_engine and not a.weight_local_only))
     if a.shared_storage and (not native or a.normal_engine or not a.striped_cpu or a.original_host or a.mapped_gpu or a.gpu_layers=="0"):
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
@@ -275,6 +280,7 @@ def main():
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
                WDS_NVME_LOAD_LAYER_ORDER="1" if a.load_order!="file" else "0",
                WDS_NVME_LOAD_LAYER_FINE="1" if a.load_order=="layer-fine" else "0")
+    if a.weight_local_only: env["WDS_NVME_WEIGHT_LOCAL_ONLY"]="1"
     if disable_visible: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
@@ -330,7 +336,8 @@ def main():
                   gpu_timestamps_requested=a.gpu_timestamps,
                   batch_requested=a.batch,ubatch_requested=a.ubatch,
                   host_visible_vram_requested=a.host_visible_vram,
-                  host_visible_vram_disabled=disable_visible)
+                  host_visible_vram_disabled=disable_visible,
+                  weight_local_only_requested=a.weight_local_only)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
@@ -615,6 +622,16 @@ def main():
            "model buffer" in line.lower() or "offloaded" in line.lower() or
            "offloading" in line.lower() or "compute buffer size" in line.lower() or
            "KV buffer size" in line][:80]
+    report["weight_local_allocation_rows"]=[dict(bytes=int(n),device_local=int(d),host_visible=int(h)) for n,d,h in
+        re.findall(r"roots scoped weight allocation: bytes=(\d+) device_local=([01]) host_visible=([01])",text)]
+    report["weight_local_allocation_bytes"]=sum(row["bytes"] for row in report["weight_local_allocation_rows"])
+    report["weight_local_only_observed"]=bool(report["weight_local_allocation_rows"] and
+        all(row["device_local"] and not row["host_visible"] for row in report["weight_local_allocation_rows"]) and
+        report.get("device_local_observed") and
+        report["weight_local_allocation_bytes"]>=report.get("device_local_gpu_bytes",0)>0)
+    if a.weight_local_only and not report["weight_local_only_observed"]:
+        report["fast_observed"]=False
+        report["weight_local_only_warning"]="Scoped weight allocation not qualified; rebuild and inspect actual allocation/publication logs."
     report["offloaded_layer_rows"]=re.findall(r"offloaded\s+(\d+)/(\d+)\s+layers to GPU",text)
     report["cpu_striped_rows"]=re.findall(r"WDS Vulkan RootsMap CPU: ([^\r\n]+)",text)
     report["cpu_striped_bytes"]=sum(int(n) for n in re.findall(r"WDS Vulkan RootsMap CPU: bytes=(\d+)",text))
