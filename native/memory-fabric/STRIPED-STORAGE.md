@@ -113,3 +113,13 @@ load, with no silent fallback to another route. Allocation/setup costs are
 separate from trial wall_ms and rolling ingress elapsed_ms. Slots are
 TOTAL across all lanes (even 2..32), not per drive. No interprocess pool,
 no llama.cpp striped integration, and no physical peer DMA claim.
+
+Tune the native queue automatically on the current cache:
+    .\scripts\Tune-StripedGpu.ps1 model.rootsmap -Probe
+
+The tuner ranks median repeat throughput after discarding the first trial
+of each configuration. It does not change the layout, and recommendations
+are hardware/run specific. The optional probe measures up to 1 GiB of
+each shard independently with direct unbuffered RAM reads. Use those
+numbers as initial relative preparation weights, not as an assertion of
+concurrent bandwidth. Automatic redistribution is not enabled.

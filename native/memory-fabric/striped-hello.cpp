@@ -188,8 +188,44 @@ static void gpu_native_hello(const fs::path& root){
 }
 #endif
 #endif
+
+#ifdef _WIN32
+static void probe_drives(const ss::layout& m,bytes sample){
+    if(!sample)throw std::invalid_argument("zero probe size");
+    auto sizes=ss::validate(m);
+    for(size_t lane=0;lane<m.files.size();++lane){
+        ss::file in(m.files[lane],false);
+        auto alignment=in.alignment();
+        if(!alignment||64*ss::mib%alignment||!sizes[lane]){
+            std::cout<<"lane="<<lane<<" skipped=unbuffered_unavailable path="<<m.files[lane].string()<<std::endl;
+            continue;
+        }
+        const bytes n=std::min(sample,sizes[lane])/alignment*alignment;
+        if(!n){std::cout<<"lane="<<lane<<" skipped=too_small"<<std::endl;continue;}
+        ss::scratch storage(std::min<bytes>(n,64*ss::mib));wds_nvme::queue q;
+        wds_nvme::settings cfg{8,8*ss::mib,64*ss::mib,false,false,false};
+        bytes done=0;
+        auto start=std::chrono::steady_clock::now();
+        while(done<n){
+            auto k=std::min<bytes>(n-done,64*ss::mib);
+            wds_nvme::stats st{};
+            if(!q.run(in.unbuffered_handle(),done,storage.data(),host_size(k),alignment,cfg,st)||st.completed!=k)
+                throw std::runtime_error("drive probe failed lane="+std::to_string(lane)+" error="+std::to_string(st.error));
+            done+=k;
+        }
+        double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        std::cout<<"lane="<<lane<<" probe_bytes="<<done<<" elapsed_ms="<<ms
+            <<" GBps="<<(ms?done/ms/1e6:0)<<" path="<<m.files[lane].string()<<std::endl;
+    }
+}
+#endif
 int main(int argc,char** argv){
     try{
+#ifdef _WIN32
+        if((argc==3||argc==4)&&std::string(argv[1])=="probe"){
+            probe_drives(ss::read_map(argv[2]),argc==4?std::stoull(argv[3]):1024*ss::mib);return 0;
+        }
+#endif
         if((argc==3||argc==5)&&std::string(argv[1])=="hello-io"){
             hello_io(argv[2],argc==5?argv[3]:argv[2],argc==5?argv[4]:argv[2]);return 0;
         }
