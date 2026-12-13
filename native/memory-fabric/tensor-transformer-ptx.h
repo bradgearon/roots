@@ -265,10 +265,49 @@ inline std::string packed_decoder(dtype type){
  // Two equal-geometry packed projections share one activation load per lane.
  // Each output retains the original 128-thread reduction order; weights may
  // use different trusted block formats. No intermediate or host payload copy.
-inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false,bool warp_reduce=false){
+inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false,bool warp_reduce=false,bool compact_decode=false){
     auto a=format_of(left),b=format_of(right);
-    auto decoder=[](dtype type,const std::string& suffix){
+    auto decoder=[compact_decode](dtype type,const std::string& suffix){
         auto d=packed_decoder(type);
+        if(compact_decode&&type==dtype::q6_k){
+            // ql = (lane & 63) + ((lane & 128) >> 1)
+            // qh = (lane & 31) + ((lane & 128) >> 2)
+            // Bit-field extracts replace the shift-and-mask sequences.
+            d=R"PTX(
+    and.b32 %r9,%r8,128;
+    shr.u32 %r12,%r9,1;
+    and.b32 %r11,%r8,63;
+    add.u32 %r12,%r12,%r11;
+    cvt.u64.u32 %rd5,%r12;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r18,[%rd5];
+    and.b32 %r13,%r8,64;
+    shr.u32 %r13,%r13,4;
+    bfe.u32 %r18,%r18,%r13,4;
+    shr.u32 %r12,%r9,2;
+    and.b32 %r11,%r8,31;
+    add.u32 %r12,%r12,%r11;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r15,[%rd6+128];
+    and.b32 %r13,%r8,96;
+    shr.u32 %r13,%r13,4;
+    bfe.u32 %r15,%r15,%r13,2;
+    shl.b32 %r15,%r15,4;
+    or.b32 %r18,%r18,%r15;
+    sub.s32 %r18,%r18,32;
+    shr.u32 %r12,%r8,4;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.s8 %r14,[%rd6+192];
+    ld.global.b16 %h0,[%rd4+208];
+    cvt.f32.f16 %f2,%h0;
+    cvt.rn.f32.s32 %f4,%r14;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f4;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX";
+        }
         for(const std::string label:{"LOW_SCALE","SCALE_DONE"}){
             size_t at=0;
             while((at=d.find(label,at))!=std::string::npos){
@@ -371,6 +410,28 @@ GDONE:
 }
 )PTX";
     auto source=s.str();
+    if(compact_decode){
+        // Two private loop-invariant row offsets, untouched by all decoders.
+        std::ostringstream hoist;
+        hoist<<"    shr.u32 %r26,%r2,"<<(a.values==32?5:8)<<";\n"
+             <<"    mul.lo.u32 %r26,%r26,%r6;\n"
+             <<"    shr.u32 %r27,%r2,"<<(b.values==32?5:8)<<";\n"
+             <<"    mul.lo.u32 %r27,%r27,%r6;\nGLOOP:";
+        replace_quant_template(source,"GLOOP:",hoist.str());
+        for(unsigned i=0;i<2;++i){
+            const unsigned shift=(i==0?a.values:b.values)==32?5:8;
+            std::ostringstream before,after;
+            before<<"    shr.u32 %r20,%r2,"<<shift<<";\n"
+                  <<"    mul.lo.u32 %r20,%r20,%r6;\n"
+                  <<"    shr.u32 %r21,%r7,"<<shift<<";\n"
+                  <<"    add.u32 %r21,%r21,%r20;";
+            after<<"    shr.u32 %r21,%r7,"<<shift<<";\n"
+                 <<"    add.u32 %r21,%r21,%r"<<26+i<<";";
+            auto at=source.find(before.str());
+            if(at==std::string::npos)throw std::logic_error("grouped row offset pattern missing");
+            source.replace(at,before.str().size(),after.str());
+        }
+    }
     if(warp_reduce){
         replace_quant_template(source,R"PTX(    mov.u32 %r22,64;
 GREDUCE:

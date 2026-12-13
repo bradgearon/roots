@@ -249,8 +249,10 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     std::vector<float> actual(uint64_t(tokens)*rows);
     std::cout<<std::fixed<<std::setprecision(6);
     struct mode_config {const char* name;t::execution_options opts;bool fuse;};
-    t::execution_options generic,automatic,tiled,graph,warp;
+    t::execution_options generic,automatic,tiled,graph,warp,compact,compact_warp;
     warp.grouped_warp_reduction=true;
+    compact.grouped_compact_decode=true;
+    compact_warp=compact;compact_warp.grouped_warp_reduction=true;
     generic.projection=t::projection_policy::generic;
     tiled.projection=t::projection_policy::tiled;
     graph.graph=true;
@@ -259,7 +261,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         modes.push_back({"generic",generic,false});
         modes.push_back({tokens==1?"specialized":"automatic",automatic,false});
         if(!grouped)modes.push_back({"tiled",tiled,false});
-        if(grouped){modes.push_back({"grouped",automatic,true});modes.push_back({"grouped_warp",warp,true});}
+        if(grouped){modes.push_back({"grouped",automatic,true});modes.push_back({"grouped_warp",warp,true});modes.push_back({"grouped_compact",compact,true});modes.push_back({"grouped_compact_warp",compact_warp,true});}
         modes.push_back({"graph",graph,false});
     }else{
         modes.push_back({"automatic",automatic,false});
@@ -287,6 +289,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
             if(!fuse)check(stats.projection_chunks==expected_launches,"model projection chunks");
             check(stats.grouped_projections==(fuse?1u:0u),"model projection grouping");
             check(stats.grouped_warp_reductions==(mode.opts.grouped_warp_reduction?1u:0u),"model grouped warp route");
+            check(stats.grouped_compact_decodes==(mode.opts.grouped_compact_decode?1u:0u),"model compact decode route");
             check(stats.payload_h2d==0&&stats.payload_d2h==0,"model resident payload transfers");
             double max_error=0;
             for(size_t p=0;p<outputs.size();++p){
@@ -303,7 +306,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
                 <<" tokens="<<tokens<<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
                 <<" route="<<mode.name<<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches<<" chunks="<<stats.projection_chunks
                 <<" specialized_gemv="<<stats.specialized_gemv<<" tiled_gemm="<<stats.tiled_gemm
-                <<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
+                <<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" grouped_compact_decodes="<<stats.grouped_compact_decodes<<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
                 <<" packed_bytes="<<packed_bytes<<" work="<<work
                 <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                 <<" packed_GBps="<<(stats.kernel_ms?packed_bytes/stats.kernel_ms/1e6:0)
