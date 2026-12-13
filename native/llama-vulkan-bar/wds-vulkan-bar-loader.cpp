@@ -1702,6 +1702,41 @@ struct wds_vulkan_bar_loader::impl {
                     wds_vk_mixed_stats result{};
                     auto observed=reg?reinterpret_cast<gpu_publish_mixed_v2>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_publish_mixed_v2")):nullptr;
                     if(observed&&enabled("WDS_NVME_EARLY_RANGE_ACQUIRE")){
+                        // Extend the mixed plan with exact EOF suffixes only.
+                        // RootsMap already splits buffered edges into normal
+                        // staging slots; the ordinary transfer/acquire callback
+                        // publishes their visibility. No separate tensor_set.
+                        const size_t bulk_count=merged.size();
+                        if(enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&enabled("WDS_NVME_EARLY_GPU_LAYER")&&
+                           _wgetenv(L"WDS_NVME_ROOTSMAP")&&*_wgetenv(L"WDS_NVME_ROOTSMAP")){
+                            const auto& f=scope->early_first_logits;
+                            for(const auto& r:pending){
+                                const auto& e=r.extent;
+                                const size_t bulk=e.valid&~(alignment-1);
+                                const size_t n=bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
+                                if(!n||n==r.bytes)continue;
+                                const bool required=r.tensor==f.norm_weight||r.tensor==f.output_weight||
+                                    std::find(f.spec.qkv.begin(),f.spec.qkv.end(),r.tensor)!=f.spec.qkv.end()||
+                                    std::find(f.spec.layer.weights.begin(),f.spec.layer.weights.end(),r.tensor)!=f.spec.layer.weights.end();
+                                if(!required)continue;
+                                const size_t tail=r.bytes-n;
+                                const uint64_t lo=e.gpu_start+e.prefix+n,hi=lo+tail;
+                                const auto src=r.offset+n;
+                                const bool disjoint=std::none_of(merged.begin(),merged.end(),[&](const auto& m){
+                                    return m.owner==e.owner&&lo<m.buffer_offset+m.bytes&&m.buffer_offset<hi;
+                                });
+                                if(tail<alignment&&!(lo%alignment)&&!(src%alignment)&&!(tail%4)&&disjoint&&
+                                   r.tensor->buffer==e.owner&&!r.tensor->view_src&&ggml_is_contiguous(r.tensor)&&
+                                   src<=scope->original->size()&&tail<=scope->original->size()-src&&merged.size()<8192){
+                                    merged.push_back({e.owner,src,size_t(lo),tail});
+                                    priorities.push_back(roots_layer_rank(r.tensor));
+                                    early_tails.push_back(r.tensor);
+                                }else{
+                                    std::fprintf(stderr,"roots ingress tail rejected: tensor=%s offset=%zu bytes=%zu disjoint=%d alignment=%zu\n",
+                                        ggml_get_name(r.tensor),n,tail,int(disjoint),alignment);
+                                }
+                            }
+                        }
                         raw_tensor_observer observer(merged.size()+hosts.size());
                         // Map actual tensor bytes to every intersecting range,
                         // not just the earliest rank or a shared sector owner.
@@ -1709,7 +1744,8 @@ struct wds_vulkan_bar_loader::impl {
                         for(const auto& r:pending){
                             const auto& e=r.extent;
                             const size_t bulk=e.valid&~(alignment-1);
-                            const size_t n=bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
+                            const bool ring_tail=std::find(early_tails.begin(),early_tails.end(),r.tensor)!=early_tails.end();
+                            const size_t n=ring_tail?r.bytes:bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
                             const uint64_t lo=e.gpu_start+e.prefix,hi=lo+n;
                             std::vector<size_t> ids;
                             uint64_t covered=0;
@@ -1721,40 +1757,9 @@ struct wds_vulkan_bar_loader::impl {
                                 if(a<b){ids.push_back(i);covered+=b-a;}
                             }
                             if(covered!=n)throw std::runtime_error("tensor range coverage mismatch");
-                            bool tail_ready=n==r.bytes;
-                            // A short EOF sector can leave real tensor bytes outside the
-                            // aligned bulk. Publish only the exact missing suffix, before
-                            // any transfer submissions, through the existing synchronous
-                            // tensor_set path. Never allow an overlapping DMA write.
-                            if(!tail_ready&&n&&r.reference&&enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&
-                               enabled("WDS_NVME_EARLY_GPU_LAYER")){
-                                const auto& f=scope->early_first_logits;
-                                const bool required=r.tensor==f.norm_weight||r.tensor==f.output_weight||
-                                    std::find(f.spec.qkv.begin(),f.spec.qkv.end(),r.tensor)!=f.spec.qkv.end()||
-                                    std::find(f.spec.layer.weights.begin(),f.spec.layer.weights.end(),r.tensor)!=f.spec.layer.weights.end();
-                                const auto tail=r.bytes-n;
-                                const auto tail_end=hi+tail;
-                                const bool disjoint=std::none_of(merged.begin(),merged.end(),[&](const auto& m){
-                                    return m.owner==e.owner&&hi<m.buffer_offset+m.bytes&&m.buffer_offset<tail_end;
-                                });
-                                if(required&&tail<alignment&&!(hi%4)&&!(tail%4)&&disjoint&&
-                                   r.tensor->buffer==e.owner&&!r.tensor->view_src&&ggml_is_contiguous(r.tensor)){
-                                    const auto edge_start=std::chrono::steady_clock::now();
-                                    ggml_backend_tensor_set(r.tensor,r.reference+n,n,tail);
-                                    const auto duration=std::chrono::steady_clock::now()-edge_start;
-                                    edge_elapsed+=duration;
-                                    early_tails.push_back(r.tensor);
-                                    tail_ready=true;
-                                    std::fprintf(stderr,"roots ingress tail prepared: tensor=%s offset=%zu bytes=%zu ms=%.3f\n",
-                                        ggml_get_name(r.tensor),n,tail,std::chrono::duration<double,std::milli>(duration).count());
-                                }else if(required){
-                                    std::fprintf(stderr,"roots ingress tail rejected: tensor=%s offset=%zu bytes=%zu disjoint=%d alignment=%zu\n",
-                                        ggml_get_name(r.tensor),n,tail,int(disjoint),alignment);
-                                }
-                            }
-                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&tail_ready)
+                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&n==r.bytes)
                                 gpu_dependencies.emplace(r.tensor,ids);
-                            observer.dependencies.add(std::move(ids),!tail_ready);
+                            observer.dependencies.add(std::move(ids),n!=r.bytes);
                         }
                         for(size_t i=0;i<hosts.size();++i)
                             observer.dependencies.add({merged.size()+i},false);
@@ -1905,6 +1910,16 @@ struct wds_vulkan_bar_loader::impl {
                             hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
                         const auto ingress_end=std::chrono::duration<double,std::milli>(
                             std::chrono::steady_clock::now()-observer.started).count();
+                        if(status==1){
+                            for(size_t i=bulk_count;i<merged.size();++i){
+                                const auto* t=early_tails.at(i-bulk_count);
+                                std::fprintf(stderr,"roots ingress ring tail: tensor=%s bytes=%zu\n",ggml_get_name(t),merged[i].bytes);
+                            }
+                        }else{
+                            // Unsupported mixed path: restore the original
+                            // aligned plan for the established fallback.
+                            merged.resize(bulk_count);priorities.resize(bulk_count);early_tails.clear();
+                        }
                         // Never join while the Vulkan ingress device lock is held.
                         observer.finish_gpu_worker();
                         if(observer.embedding_task.valid()){

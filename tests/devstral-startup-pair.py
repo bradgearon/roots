@@ -13,7 +13,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
-    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead"),default="placement",
+    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail"),default="placement",
                         help="Compare placement, reserve, activation readback, or ingress configuration")
     parser.add_argument("--candidate-reserve-rank-lookahead",type=int,default=0)
     parser.add_argument("--candidate-gpu-reserved-slots",type=int,default=4)
@@ -32,13 +32,13 @@ def main():
         parser.error("positive repeat and fixed GPU layer count required")
     if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine","--mistral3-reserve-fast") for x in args):
         parser.error("the paired harness owns placement, GPU count and output")
-    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead") and "--early-token-delivery" not in args:
+    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail") and "--early-token-delivery" not in args:
         parser.error("cold-start tests require --early-token-delivery")
-    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
+    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
         parser.error("cold-start tests require --early-kv-resident and --early-gpu-worker on both sides")
-    if a.stage in ("direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead") and not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")):
+    if a.stage in ("direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail") and not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")):
         parser.error("storage experiments require the qualified deferred and async acquire path")
-    if a.stage=="startup-overhead" and (not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")) or
+    if a.stage in ("startup-overhead","ingress-tail") and (not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")) or
             any(x.split("=",1)[0] in ("--startup-prewarm","--startup-plan-cache","--startup-ingress-logits") for x in args)):
         parser.error("startup-overhead owns candidate startup flags and requires qualified shared loading")
     if a.stage=="host-staging" and (not all(any(x.split("=",1)[0]==flag for x in args) for flag in ("--host-copy-workers","--gpu-reserved-slots")) or
@@ -81,7 +81,8 @@ def main():
                    "activation":("readback","deferred"),"ingress":("baseline","candidate"),
                    "acquire":("synchronous","asynchronous"),"direct-host":("staged","direct"),
                    "locality":("rank","locality"),"host-copy":("inline-copy","worker-copy"),
-                   "staging-reserve":("shared-ring","gpu-reserved"),"host-staging":("vulkan-host","ordinary-host"),"startup-overhead":("ordinary-startup","prepared-startup")}[a.stage]
+                   "staging-reserve":("shared-ring","gpu-reserved"),"host-staging":("vulkan-host","ordinary-host"),"startup-overhead":("ordinary-startup","prepared-startup"),
+                   "ingress-tail":("deferred-tail","ring-tail")}[a.stage]
     reference=None
     for i in range(a.repeat):
         pair={}
@@ -92,7 +93,7 @@ def main():
             cmd=[sys.executable,str(smoke),*args,"--placement","native",
                  "--gpu-layers","auto" if label=="auto" else str(a.fixed_gpu_layers),
                  "--out",str(dest)]
-            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead"):
+            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail"):
                 cmd.append("--mistral3-reserve-fast")
             if a.stage=="activation" and label==tuned:
                 cmd.append("--early-defer-activation")
@@ -100,6 +101,9 @@ def main():
                 cmd.append("--early-async-acquire")
             if a.stage=="startup-overhead" and label==tuned:
                 cmd += ["--startup-prewarm","--startup-plan-cache","--startup-ingress-logits"]
+            if a.stage=="ingress-tail":
+                cmd += ["--startup-prewarm","--startup-plan-cache"]
+                if label==tuned:cmd.append("--startup-ingress-logits")
             if a.stage=="host-staging" and label==tuned:
                 cmd.append("--ordinary-host-staging")
             if a.stage=="staging-reserve" and label==tuned:
@@ -143,6 +147,7 @@ def main():
                      startup_ingress_logits=int(bool(report.get("startup_ingress_logits_observed"))),
                      startup_ingress_logits_overlap=int(bool(report.get("startup_ingress_logits_overlapped") and report.get("startup_ingress_logits_observed"))),
                      startup_ingress_tail_bytes=sum(r["bytes"] for r in report.get("startup_ingress_tail_rows",[])),
+                     startup_ingress_ring_tail_bytes=report.get("startup_ingress_ring_tail_bytes",0),
                      startup_ingress_tail_ms=sum(r["ms"] for r in report.get("startup_ingress_tail_rows",[])),
                      startup_ingress_tail_rejections=report.get("startup_ingress_tail_rejections",[]),
                      startup_ingress_logits_fallbacks=report.get("startup_ingress_logits_fallbacks",[]),
@@ -177,13 +182,13 @@ def main():
                 report.get("no_weight_reload") and report.get("tokens") and
                 row["launch_to_first_token_ms"] is not None and
                 (row["gpu_bytes"] or 0)>0 and (row["host_bytes"] or 0)>0)
-            if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead"):
+            if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail"):
                 row["completed"]=bool(row["completed"] and report.get("early_token_delivery_observed") and
                     row["early_token_launch_ms"] is not None)
             if a.stage=="acquire":
                 row["completed"]=bool(row["completed"] and report.get("early_defer_activation_observed") and
                     report.get("early_async_acquire_observed",False)==(label==tuned))
-            if a.stage in ("direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead"):
+            if a.stage in ("direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail"):
                 row["completed"]=bool(row["completed"] and report.get("early_defer_activation_observed") and
                     report.get("early_async_acquire_observed") and
                     row["host_direct_bytes"] is not None and row["host_staged_bytes"] is not None and
@@ -200,6 +205,11 @@ def main():
                 row["completed"]=bool(row["completed"] and report.get("async_host_copy_observed") and
                     report.get("staging_reservation_observed",False)==(label==tuned) and
                     report.get("staging_rank_guard_observed",False)==bool(label==tuned and a.candidate_reserve_rank_lookahead))
+            if a.stage=="ingress-tail":
+                row["completed"]=bool(row["completed"] and report.get("startup_prewarm_observed") and
+                    report.get("startup_plan_cache_observed") and row["startup_ingress_tail_bytes"]==0 and
+                    bool(row["startup_ingress_ring_tail_bytes"])==(label==tuned) and
+                    bool(row["startup_ingress_logits"])==(label==tuned))
             if a.stage=="startup-overhead":
                 row["completed"]=bool(row["completed"] and
                     report.get("startup_prewarm_observed",False)==(label==tuned) and
@@ -211,7 +221,12 @@ def main():
             # Weight placement, exact admitted prefix, output IDs and prompt
             # count must agree before comparing speed. No automatic fallback
             # from a failed fixed placement to auto.
-            signature=(row["gpu_bytes"],row["host_bytes"],row["prefix_layers"],
+            # Ring publication moves the exact same logical suffix from
+            # the fallback upload into storage accounting. Compare aligned
+            # placement bytes separately, retain actual GPU I/O in the row.
+            placement_gpu_bytes=(row["gpu_bytes"]-row["startup_ingress_ring_tail_bytes"]
+                if row["gpu_bytes"] is not None else None)
+            signature=(placement_gpu_bytes,row["host_bytes"],row["prefix_layers"],
                        row["gpu_prefix_layers"],timing.get("prompt_n"),report.get("tokens"),
                        report.get("early_prefix_activation_upload_bytes"),
                        report.get("early_prefix_kv_upload_bytes"))
@@ -228,7 +243,7 @@ def main():
              "async_host_copy_bytes","async_host_copy_peak","async_host_copy_wait_ms",
              "staging_reserved_gpu_admissions","staging_host_loans","staging_host_peak",
              "staging_rank_guard_host_admissions","staging_rank_guard_gpu_admissions",
-             "startup_prepare_ms","startup_join_ms","startup_plan_ms","startup_plan_hits","startup_ingress_logits","startup_ingress_logits_overlap","startup_ingress_tail_bytes","startup_ingress_tail_ms",
+             "startup_prepare_ms","startup_join_ms","startup_plan_ms","startup_plan_hits","startup_ingress_logits","startup_ingress_logits_overlap","startup_ingress_tail_bytes","startup_ingress_tail_ms","startup_ingress_ring_tail_bytes",
              "ordinary_staging_bytes","ordinary_staging_fallback_bytes","ordinary_staging_capacity","ordinary_staging_alloc_ms",
              "range_acquire_ms","acquire_batches","acquire_drain_ms","storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
@@ -238,7 +253,7 @@ def main():
         summary[label]={"qualified":len(good),**{k:statistics.median(r[k] for r in good if r[k] is not None)
             if any(r[k] is not None for r in good) else None for k in metrics}}
     paired_savings=[]
-    metric="early_token_launch_ms" if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead") else "launch_to_first_token_ms"
+    metric="early_token_launch_ms" if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging","startup-overhead","ingress-tail") else "launch_to_first_token_ms"
     for i in range(1,a.repeat+1):
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:

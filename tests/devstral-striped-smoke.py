@@ -837,6 +837,9 @@ def main():
         for d,f,e in re.findall(r"roots ingress logits completed: dispatch_ms=([\d.]+) finish_ms=([\d.]+) ingress_end_ms=([\d.]+)",text)]
     report["startup_ingress_tail_rows"]=[dict(tensor=t,offset=int(o),bytes=int(b),ms=float(m))
         for t,o,b,m in re.findall(r"roots ingress tail prepared: tensor=(\S+) offset=(\d+) bytes=(\d+) ms=([\d.]+)",text)]
+    report["startup_ingress_ring_tail_rows"]=[dict(tensor=t,bytes=int(b))
+        for t,b in re.findall(r"roots ingress ring tail: tensor=(\S+) bytes=(\d+)",text)]
+    report["startup_ingress_ring_tail_bytes"]=sum(r["bytes"] for r in report["startup_ingress_ring_tail_rows"])
     report["startup_ingress_tail_rejections"]=re.findall(r"roots ingress tail rejected: ([^\r\n]+)",text)
     report["startup_ingress_logits_fallbacks"]=re.findall(r"roots ingress logits fallback: ([^\r\n]+)",text)
     report["startup_ingress_logits_prepared"]=bool(a.startup_ingress_logits and report["startup_ingress_logits_rows"])

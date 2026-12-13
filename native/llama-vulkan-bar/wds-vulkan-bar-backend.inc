@@ -185,8 +185,15 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
     try {
         for(size_t j=0;j<count;++j){
             const auto& r=ranges[j];auto owner=static_cast<ggml_backend_buffer_t>(r.owner);
+            // Only observed mixed RootsMap ingress can publish a short
+            // buffered EOF edge. The map validates actual source bounds;
+            // ordinary native/direct ingress remains sector aligned.
+            const auto* tail_flag=std::getenv("WDS_NVME_STARTUP_INGRESS_LOGITS");
+            const auto* map_path=_wgetenv(L"WDS_NVME_ROOTSMAP");
+            const bool buffered_tail=!prewarm&&host_count&&visible&&tail_flag&&std::strcmp(tail_flag,"1")==0&&
+                map_path&&*map_path&&r.bytes<alignment&&r.buffer_offset%alignment==0;
             if(!owner||!ggml_backend_buffer_is_vk(owner)||!r.bytes||r.bytes%4||r.buffer_offset%4||
-                r.file_offset%alignment||r.bytes%alignment||
+                r.file_offset%alignment||(r.bytes%alignment&&!buffered_tail)||
                 r.buffer_offset>ggml_backend_buffer_get_size(owner)||r.bytes>ggml_backend_buffer_get_size(owner)-r.buffer_offset||
                 (prewarm?ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_ANY:
                          ggml_backend_buffer_get_usage(owner)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS))return 0;
