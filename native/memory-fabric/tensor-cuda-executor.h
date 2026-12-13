@@ -40,7 +40,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -61,7 +61,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -566,7 +566,7 @@ public:
                         continue;
                     }
                 }
-                if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+                if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
                     auto s=f32_geometry(p,i);
                     if(s.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
                     auto per=std::min<uint64_t>(options.launch_mac_budget/s.k,1u<<20);
@@ -597,6 +597,7 @@ public:
                 if(options.parallel_rows&&(i.code==op::rmsnorm||i.code==op::softmax)){
                     kernels.push_back(parallel_row_kernel(i.code));continue;
                 }
+                if(i.code==op::matmul_f16_weight){kernels.push_back(load_matrix(f16_weight_,cuda_detail::f16_weight_ptx,"f16_weight"));continue;}
                 if(i.code==op::window_pack){kernels.push_back(load_matrix(window_pack_,cuda_detail::window_pack_ptx,"window_pack"));continue;}
                 if(i.code==op::token_gather){kernels.push_back(load_matrix(token_gather_,cuda_detail::token_gather_ptx,"token_gather"));continue;}
                 if(i.code==op::argmax_token){auto source=cuda_detail::argmax_token_ptx();kernels.push_back(load_matrix(argmax_token_,source.c_str(),"argmax_token"));continue;}
@@ -818,7 +819,7 @@ public:
                             }
                             out.launches+=q.chunks.size()-1;out.projection_chunks+=q.chunks.size();
                             ++out.quantized_projections;
-                        }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+                        }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
                             auto shape=f32_geometry(p,i);uint32_t transposed=i.code==op::matmul_f32_t;
                             uint64_t count=uint64_t(shape.m)*shape.n;
                             if(shape.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
