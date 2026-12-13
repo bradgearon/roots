@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import re
+import tempfile
 
 ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
 BUILD = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-build"
@@ -45,8 +46,11 @@ def main():
                     "-DROOTS_LLAMA_VMM=ON", "-DROOTS_LLAMA_LIVE_GRAPH=ON",
                     "-DCMAKE_CUDA_ARCHITECTURES=120"], cwd=ROOT, env=build_env, check=True)
     subprocess.run([cmake, "--build", str(BUILD), "--config", "Release",
-                    "--target", "roots-llama", "--parallel", "12"], cwd=ROOT, env=build_env, check=True)
+                    "--target", "roots-llama", "roots-llama-map-check", "--parallel", "12"], cwd=ROOT, env=build_env, check=True)
     exe = BUILD / "Release" / "roots-llama.exe"
+    with tempfile.TemporaryDirectory(prefix="roots-map-check-") as tmp:
+        subprocess.run([str(BUILD / "Release" / "roots-llama-map-check.exe"),str(pathlib.Path(tmp)/"fixture")],check=True)
+    subprocess.run([sys.executable,str(ROOT/"scripts/roots-optimize.py"),"self-test"],check=True)
     env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")
     suite = os.environ.get("ROOTS_LLAMA_SUITE") or "quick"
     if suite not in ("quick", "full"):
@@ -134,7 +138,7 @@ def main():
     if suite == "quick":
         # One focused regression set; do not repeat the entire history
         # of kernel/budget combinations on each development push.
-        selected = {"stock", "gemma-resident-lean", "deepseek32-resident", "deepseek32-resident-lean", "deepseek32-resident-26"}
+        selected = {"gemma-resident-lean", "deepseek32-resident-26"}
         cases = [case for case in cases if case[0] in selected]
         if {case[0] for case in cases} != selected:
             raise SystemExit("Quick suite configuration missing")
@@ -220,6 +224,17 @@ def main():
     print(f"qualification_summary cases={len(cases)} recovered_after_retry={len(recovered)} failed={len(failures)}", flush=True)
     if failures:
         raise SystemExit("Failed qualification(s): "+", ".join(failures)+"; raw logs retained locally")
+    # Use existing immutable cache only. Never create or relocate shards
+    # on the worker without an explicit preparation request.
+    map_path=pathlib.Path(os.environ.get("ROOTS_LLAMA_GEMMA_MAP") or GEMMA.with_suffix(".rootsmap"))
+    tune_args=[sys.executable,str(ROOT/"scripts/roots-optimize.py"),"tune","--engine",str(exe),
+               "--model-a",str(SPARK),"--model-b",str(GEMMA),"--architecture","gemma4",
+               "--layers-b","256","--budget-mib","5120","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-optimizer.json")),"--logs",str(local)]
+    if map_path.is_file():
+        tune_args+=["--map-b",str(map_path),"--require-map"]
+    else:
+        print("optimizer_striped_qualification=skipped reason=no_existing_gemma_rootsmap",flush=True)
+    subprocess.run(tune_args,cwd=ROOT,check=True)
     print("grasshoppah_live_llama_validated=yes", flush=True)
 
 if __name__ == "__main__":

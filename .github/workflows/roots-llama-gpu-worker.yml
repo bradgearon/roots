@@ -6,6 +6,9 @@ on:
       - '.github/workflows/roots-llama-gpu-worker.yml'
       - 'tests/roots-llama-gpu-worker.py'
       - 'native/roots-llama/**'
+      - 'native/memory-fabric/rootsmap-reader.h'
+      - 'native/memory-fabric/rootsmap-reader-check.cpp'
+      - 'scripts/roots-optimize.py'
   workflow_dispatch:
     inputs:
       suite:
@@ -39,6 +42,7 @@ jobs:
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
           ROOTS_LLAMA_GEMMA: ${{ vars.ROOTS_LLAMA_GEMMA }}
           ROOTS_LLAMA_DEEPSEEK: ${{ vars.ROOTS_LLAMA_DEEPSEEK }}
+          ROOTS_LLAMA_GEMMA_MAP: ${{ vars.ROOTS_LLAMA_GEMMA_MAP }}
           ROOTS_LLAMA_SUITE: ${{ inputs.suite || 'quick' }}
           PYTHONUNBUFFERED: '1'
         run: |

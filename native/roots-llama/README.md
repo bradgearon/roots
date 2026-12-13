@@ -650,3 +650,43 @@ changes, prefetch, native override or peer reclamation in this fast path.
 The quick suite compares stock, Gemma lean, DeepSeek 24-layer control,
 24-layer lean, and a 26-layer candidate with the same 8 GiB cap. The latter
 is experimental and may fail capacity checks. One round, one failure retry.
+
+
+### Unified storage/residency optimizer
+
+The CLI scripts/roots-optimize.py calibrates the stock CUDA route, the
+qualified packed resident-only/lean route, and (if a matching immutable
+RootsMap is supplied) serial 8 MiB and parallel 128/256 MiB map ingress.
+Each uses the same layer placement, prompt and one inference round.
+Each failed configuration gets at most one retry. Exact greedy parity,
+no session reload, residency invariants and actual parallel reads
+are required before selecting a striped candidate. The default objective
+is minimum model-B startup + decode time among reclaimable resident
+routes, with a 5% challenger threshold. Other objectives may choose stock.
+Timings are single observations, not cold-cache benchmarks or proof of
+a universal optimum. Model bytes are not rehashed, but file identity,
+map digest and shard metadata, engine digest and GPU/driver identity
+are recorded; immutable trusted files remain required. Profiles are local
+and must not be treated as untrusted commands.
+
+    python scripts/roots-optimize.py tune --engine build/roots-llama/Release/roots-llama.exe --model-a A.gguf --model-b B.gguf --map-b B.rootsmap --architecture qwen2 --layers-b 26 --budget-mib 8192 --output deepseek-profile.json
+    python scripts/roots-optimize.py replay --profile deepseek-profile.json --print-command
+    python scripts/roots-optimize.py replay --profile deepseek-profile.json
+
+Omit --map-b for stock-file/residency calibration. A supplied map must be
+from the exact original GGUF. Preparation and relocation continue to use
+Prepare-StripedModel.ps1 and Manage-StripedModel.ps1; tuning never creates,
+rebalances or deletes shards. New --map-parallel and --map-read-mib options
+use one reader per active shard in a bounded staging window; aligned reads
+may use unbuffered IO. GGML tensor uploads remain synchronous. Not direct
+NVMe-to-GPU peer DMA or the existing queued Vulkan ingress engine.
+The existing Vulkan startup tuner can be reached separately through
+python scripts/roots-optimize.py startup -- followed by the options of
+tests/tune-roots-startup-profile.py. Its qualified profiles and engine
+are not modified. Replay is an interleave qualification, not a server.
+
+Worker runs exact serial/parallel reader fixtures and optimizer checks,
+then the two resident regression cases and a short Gemma optimizer
+calibration. It uses ROOTS_LLAMA_GEMMA_MAP or the adjacent .rootsmap
+if present; absent maps are explicitly skipped. Real mapped-paging
+compatibility remains to be established.
