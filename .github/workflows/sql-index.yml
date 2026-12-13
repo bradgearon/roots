@@ -25,3 +25,17 @@ jobs:
         with:
           name: roots-sql-index-${{ matrix.os }}
           path: artifacts/nuget/*.nupkg
+  native-compile:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake g++ git python3 ca-certificates
+      - uses: actions/checkout@v4
+      - run: cmake -S native/sql-index -B build/sql-index -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/sql-index --parallel 2
+      - run: python3 native/sql-index/check-ptx.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-sql-index-linux-native-library
+          path: build/sql-index/libroots_sql_index.so
+          if-no-files-found: error

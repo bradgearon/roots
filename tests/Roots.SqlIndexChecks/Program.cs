@@ -47,4 +47,11 @@ double routeMs=sw.Elapsed.TotalMilliseconds/repeat;
 Console.WriteLine($"resident count CPU={cpuMs:F3} ms route={routeMs:F3} ms speedup={cpuMs/routeMs:F2}x");
 using var empty=SqlIndexSnapshot.Create("empty",[],[],[],new IndexOptions{Backend=IndexBackend.Cpu});
 Require(empty.Count(query,"empty").Count==0,"empty");
+Throws<OutOfMemoryException>(()=>SqlIndexSnapshot.Create("budget",ids.AsSpan(0,3),a.AsSpan(0,3),b.AsSpan(0,3),
+    new IndexOptions{Backend=IndexBackend.Cpu,RamBudget=24,SegmentRows=3}));
+using(var automatic=SqlIndexSnapshot.Create("automatic",ids.AsSpan(0,3),a.AsSpan(0,3),b.AsSpan(0,3),
+    new IndexOptions{Backend=IndexBackend.Automatic,GpuBudget=0,SegmentRows=3})){
+    Require(!automatic.CudaEnabled,"GPU disabled");
+    Require(automatic.Count(new IndexRange(long.MinValue,long.MaxValue),"automatic").Count==3,"automatic CPU route");
+}
 Console.WriteLine("SQL external index checks passed");

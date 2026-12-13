@@ -102,3 +102,10 @@ No production data is used. SQL Server version/edition must support columnstore.
 # Set ROOTS_SQL_BENCH_CONNECTION securely before invoking.
 dotnet run --project tests/Roots.SqlServerBenchmarks -c Release -- --gpu --rows 1000000
 ```
+
+CI includes native Linux compilation and assembly of the exact embedded
+PTX for sm_70 and sm_120 using CUDA 12.8, plus managed Windows/Linux checks.
+This validates compilation only, not actual GPU execution. The native session
+fails closed on an unretirable CUDA stream (can terminate the process, like
+the fabric's native driver engine); production deployments should isolate the
+accelerator in a worker until fault recovery has been qualified.
