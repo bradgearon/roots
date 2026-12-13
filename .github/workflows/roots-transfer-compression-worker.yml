@@ -79,6 +79,29 @@ jobs:
           "%RCP_BUILD%\Release\roots-affine-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
           "%ROOTS_PYTHON%" -u native/computational-tensor/spark-affine-fixture.py "%RCP_BUILD%\spark-second.bin" --exclude blk.0.ffn_down.weight --rows 512 --cols 512 || exit /b 1
           "%RCP_BUILD%\Release\roots-rag-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-second.bin" "%RCP_BUILD%\spark-chain.rag" || exit /b 1
+      - name: Evaluate RAX1 on actual Qwen TTS weight slices
+        env:
+          ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          if not defined ROOTS_AUDIO_MODEL_DIR set "ROOTS_AUDIO_MODEL_DIR=U:\six-stars-solution-2\models"
+          set "ROOTS_LLAMA_SPARK=%ROOTS_AUDIO_MODEL_DIR%\tts\qwen-talker-0.6b-base-Q8_0.gguf"
+          if not exist "%ROOTS_LLAMA_SPARK%" (
+            echo qwen_rax_qualification_skipped=model_not_visible
+            exit /b 0
+          )
+          rem Existing validated shared importer and RAX executor. This is a
+          rem two-slice numerical microbenchmark, not a Qwen FFN or TTS graph.
+          echo qwen_rax_slice_qualification_started=yes
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-affine-fixture.py "%RCP_BUILD%\qwen-first.bin" --rows 512 --cols 512 || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-affine-fixture.py "%RCP_BUILD%\qwen-second.bin" --exclude code_pred.blk.0.ffn_down.weight --rows 512 --cols 512 || exit /b 1
+          "%RCP_BUILD%\Release\roots-rag-spark-check.exe" "%RCP_BUILD%\qwen-first.bin" "%RCP_BUILD%\qwen-second.bin" "%RCP_BUILD%\qwen-chain.rag" || exit /b 1
+          echo qwen_rax_slice_qualification_validated=yes
       - name: Remove temporary local weight fixtures
         if: always()
         run: |
@@ -87,3 +110,6 @@ jobs:
           if exist "%RCP_BUILD%\spark-q8.bin" del "%RCP_BUILD%\spark-q8.bin"
           if exist "%RCP_BUILD%\spark-second.bin" del "%RCP_BUILD%\spark-second.bin"
           if exist "%RCP_BUILD%\spark-chain.rag" del "%RCP_BUILD%\spark-chain.rag"
+          if exist "%RCP_BUILD%\qwen-first.bin" del "%RCP_BUILD%\qwen-first.bin"
+          if exist "%RCP_BUILD%\qwen-second.bin" del "%RCP_BUILD%\qwen-second.bin"
+          if exist "%RCP_BUILD%\qwen-chain.rag" del "%RCP_BUILD%\qwen-chain.rag"
