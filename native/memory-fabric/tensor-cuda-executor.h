@@ -789,7 +789,7 @@ public:
                         }else if(i.code==op::attention_window){
                             uint32_t rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]),heads=uint32_t(i.imm);
                             uint32_t kvrows=uint32_t((reg(p,i.a).shape[0]-v.shape[0])/2);
-                            void* args[]={&d,&a,&rows,&width,&heads,&kvrows};
+                            void* args[]={&d,&a,&rows,&width,&heads,&kvrows,&b};
                             enqueue(fn,rows*heads,128,args);
                         }else if(i.code==op::kv_store){
                             uint32_t rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);void* args[]={&d,&a,&b,&rows,&width};
