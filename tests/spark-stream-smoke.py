@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Spark spark2_5: one real streamed completion, optional pinned host FFN.
+Uses original GGUF, not RootsMap (map-aware tensor adapter is pending).
+No byte readback, synthetic warmup, speculation or idle reload.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--engine",type=Path,required=True)
+    p.add_argument("--model",type=Path,required=True)
+    p.add_argument("--host-layers",type=int,default=1,help="First N FFN layers in Vulkan_Host; 0 keeps all weights GPU-resident.")
+    p.add_argument("--prompt",default="Question: What is 2 + 3?\nAnswer:")
+    p.add_argument("--tokens",type=int,default=16)
+    p.add_argument("--context",type=int,default=2048)
+    p.add_argument("--timeout",type=int,default=120)
+    p.add_argument("--out",type=Path)
+    a=p.parse_args()
+    if not 0<=a.host_layers<=28 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
+        p.error("invalid host layer, context, token or timeout limit")
+    a.engine=a.engine.resolve(strict=True)
+    a.model=a.model.resolve(strict=True)
+    if not a.engine.is_file() or not a.model.is_file() or a.model.suffix.lower()!=".gguf":
+        p.error("use the original local Spark GGUF, not a .rootsmap")
+    folder=a.out.resolve() if a.out else Path(tempfile.mkdtemp(prefix="roots-spark-stream-"))
+    folder.mkdir(parents=True,exist_ok=True)
+    log=folder/"server.log"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    secret=secrets.token_hex(32)
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith("LLAMA_ARG_")}
+    for k in ("WDS_NVME_PREWARM_BUFFER_BYTES","WDS_NVME_SERVER_WARM_SECONDS",
+              "ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES",
+              "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH"):
+        env.pop(k,None)
+    env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
+               WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
+               WDS_NVME_GPU_PUBLICATION="1",WDS_NVME_GPU_PUBLICATION_FAST="1",
+               WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
+               WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
+               WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB="65536",WDS_NVME_QUEUE_DEPTH="4",
+               WDS_NVME_INFLIGHT_MIB="256",WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
+               WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0")
+    cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
+         "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
+         "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
+         "-b","256","-ub","128","--cache-ram","0","--spec-type","none",
+         "--sleep-idle-seconds","-1","--host","127.0.0.1","--port",str(port),
+         "--api-key",secret,"--no-webui"]
+    if a.host_layers:
+        pattern=r"^blk\.("+"|".join(map(str,range(a.host_layers)))+r")\.ffn_(gate|up|down)\.weight$=Vulkan_Host"
+        cmd+=["--override-tensor",pattern,"--op-offload"]
+        env.update(GGML_VK_ASYNC_USE_TRANSFER_QUEUE="1",GGML_OP_OFFLOAD_MIN_BATCH="1")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def request(path,body=None,timeout=2):
+        req=urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
+        return opener.open(req,timeout=timeout)
+    report={"model":str(a.model),"engine":str(a.engine),"source":"original_gguf",
+            "rootsmap_used":False,"host_layers":a.host_layers,"log":str(log),
+            "fast_observed":False,"host_stream_observed":False}
+    print("Spark native log:",log,flush=True)
+    with log.open("wb") as output:
+        started=time.perf_counter()
+        proc=subprocess.Popen(cmd,cwd=a.engine.parent,env=env,stdout=output,stderr=subprocess.STDOUT)
+        try:
+            while True:
+                if proc.poll() is not None: raise RuntimeError(f"engine exited {proc.returncode}")
+                if time.perf_counter()-started>a.timeout: raise TimeoutError("model readiness timeout")
+                try:
+                    with request("/health") as response:
+                        if json.load(response).get("status")=="ok": break
+                except (OSError,ValueError): pass
+                time.sleep(.05)
+            report["ready_ms"]=(time.perf_counter()-started)*1000
+            before=log.read_bytes()
+            offset=len(before)
+            start=time.perf_counter()
+            parts=[];tokens=[];final=None;ttft=None
+            print("Spark: ",end="",flush=True)
+            with request("/completion",{"prompt":a.prompt,"n_predict":a.tokens,
+                         "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
+                         "return_tokens":True},a.timeout) as response:
+                for raw in response:
+                    if not raw.startswith(b"data:"): continue
+                    data=raw[5:].strip()
+                    if data==b"[DONE]": break
+                    event=json.loads(data)
+                    if event.get("error"): raise RuntimeError(str(event["error"]))
+                    if event.get("stop"):
+                        final=event
+                        break
+                    part=event.get("content","")
+                    ids=event.get("tokens",[])
+                    if ttft is None and (part or ids):
+                        ttft=(time.perf_counter()-start)*1000
+                    parts.append(part);tokens.extend(ids)
+                    print(part,end="",flush=True)
+            print(flush=True)
+            report.update(request_ms=(time.perf_counter()-start)*1000,ttft_ms=ttft,
+                          text="".join(parts),tokens=tokens)
+            if final is None or ttft is None or not final.get("tokens_predicted"):
+                raise RuntimeError("missing streamed generation or final timings")
+            report["timings"]=final.get("timings",{})
+            # Allow the native logger to flush through process shutdown.
+            report["stream_completed"]=True
+        except Exception as e:
+            report["error"]=str(e).replace(secret,"[redacted]")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=10)
+                except subprocess.TimeoutExpired: proc.kill();proc.wait()
+            report["owned_process_exited"]=proc.poll() is not None
+    raw=log.read_bytes()
+    if "ready_ms" in report:
+        # Reuse the existing parser; this mixed-placement test deliberately
+        # does not claim full-model GPU coverage (host tensors excluded).
+        spec=importlib.util.spec_from_file_location("residency",Path(__file__).with_name("vulkan-server-residency-check.py"))
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        initial=mod.storage(raw[:offset].decode("utf-8",errors="replace"))
+        later=raw[offset:].decode("utf-8",errors="replace")
+        copies=re.findall(r"roots inference weight copy: bytes=(\d+) async=([01])",later)
+        report["startup_storage"]=initial
+        report["request_host_copy_bytes"]={"async":sum(int(n) for n,x in copies if x=="1"),
+                                          "sync":sum(int(n) for n,x in copies if x=="0"),
+                                          "calls":len(copies)}
+        report["host_stream_observed"]=bool(report["request_host_copy_bytes"]["async"])
+        report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
+        report["fast_observed"]=(bool(report.get("stream_completed")) and
+             mod.good_storage(initial,False,budget=256*2**20) and initial["gpu_publication_bytes"]>0 and
+             report["no_weight_reload"] and (not a.host_layers or report["host_stream_observed"]))
+    report["note"]="Async host-weight copy acceptance is not proof of physical DMA overlap. No byte qualification; no RootsMap interception."
+    (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+    print(json.dumps(report,indent=2))
+    print("Report:",folder/"report.json")
+    return 0 if report["fast_observed"] and not report.get("error") else 1
+
+if __name__=="__main__":
+    raise SystemExit(main())

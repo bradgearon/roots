@@ -49,3 +49,22 @@ split allocator can alias scratch ranges across successive splits;
 prefetching directly into a future split's destination could overwrite
 live data, so this change deliberately does not do that. No speed
 target is asserted before actual measurements.
+
+## Spark smoke test
+
+Spark's pinned spark2_5 implementation uses the same gate/up/down FFN
+names. Test only one host FFN layer initially, with SSE output and one
+short question. The script records startup, first streamed token,
+completion timings and actual request-only async host-copy bytes.
+No byte readback. Host placement intentionally excludes those tensors
+from the GPU startup coverage counters. Use --host-layers 0 for the
+all-resident output-streaming control. Tracing may affect latency.
+
+    python tests/spark-stream-smoke.py --engine <llama-server.exe> --model <Spark.gguf> --host-layers 1
+
+This uses the original GGUF and the existing GPU publication path. The
+ROOTS_STRIPE_1 map library is not yet wired into llama.cpp's tensor
+reader. A .rootsmap is rejected rather than silently claiming a
+multi-disk run. Future integration must translate logical ranges into
+shard offsets, preserve tensor binding and fence completion, and report
+per-lane storage accounting separately from inference host copies.
