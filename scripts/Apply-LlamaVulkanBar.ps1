@@ -264,6 +264,49 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_DIRECT_SCALES_V1
 '@
     $s
 }
+# Packed scale mode uses the existing 16-bit alias of the Q6_K block.
+# Keep the 210-byte block layout, signed scale values and FMA order intact.
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp' 'ROOTS_Q6_PACKED_SCALES_V1' {
+    param($s)
+    $s=Replace-One $s '            if (ROOTS_Q6_DIRECT_SCALES != 0) {' @'
+            // ROOTS_Q6_PACKED_SCALES_V1
+            if (ROOTS_Q6_DIRECT_SCALES == 2) {
+                // s_offset is 0, 1, 8 or 9. Each packed word contains
+                // two signed scale bytes; the four words are consecutive.
+                const uint si = s_offset / 2;
+                const int shift = int((s_offset & 1u) * 8u);
+                const FLOAT_TYPE sc0 = FLOAT_TYPE(bitfieldExtract(int(data_a_packed16[ib0 + i].scales[si]), shift, 8));
+                const FLOAT_TYPE sc1 = FLOAT_TYPE(bitfieldExtract(int(data_a_packed16[ib0 + i].scales[si + 1]), shift, 8));
+                const FLOAT_TYPE sc2 = FLOAT_TYPE(bitfieldExtract(int(data_a_packed16[ib0 + i].scales[si + 2]), shift, 8));
+                const FLOAT_TYPE sc3 = FLOAT_TYPE(bitfieldExtract(int(data_a_packed16[ib0 + i].scales[si + 3]), shift, 8));
+                temp[j][n] = fma(fma(sum[0], sc0, fma(sum[1], sc1, fma(sum[2], sc2, sum[3] * sc3))), d, temp[j][n]);
+            } else if (ROOTS_Q6_DIRECT_SCALES != 0) {
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_PACKED_SCALES_V1' {
+    param($s)
+    $s=Replace-One $s @'
+    const uint32_t roots_q6_direct_scales =
+        device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        roots_q6_scale_env && std::strcmp(roots_q6_scale_env, "1") == 0 ? 1u : 0u;
+    if (roots_q6_direct_scales) {
+        GGML_LOG_INFO("roots q6 direct scales: enabled=1\n");
+    }
+'@ @'
+    // ROOTS_Q6_PACKED_SCALES_V1
+    uint32_t roots_q6_direct_scales = 0;
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && roots_q6_scale_env) {
+        if (std::strcmp(roots_q6_scale_env, "1") == 0) roots_q6_direct_scales = 1;
+        if (std::strcmp(roots_q6_scale_env, "2") == 0) roots_q6_direct_scales = 2;
+    }
+    if (roots_q6_direct_scales) {
+        GGML_LOG_INFO("roots q6 direct scales: enabled=1\n");
+        GGML_LOG_INFO("roots q6 scale mode: mode=%u\n", roots_q6_direct_scales);
+    }
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
