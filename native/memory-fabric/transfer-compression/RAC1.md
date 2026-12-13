@@ -139,3 +139,20 @@ llama.cpp or cuBLAS comparisons. The source is already Q8_0 quantized;
 error is relative to those decoded weights, not the original training
 checkpoint. One matrix and one input vector do not establish inference
 quality or whole-model compression. Tensor cores remain a later step.
+
+## Batched U8 tensor-core arithmetic (experimental)
+
+MATMUL.BATCH takes compressed weight rows and compressed activation rows,
+returning row-major int64 results with a combined exponent. Each 16x16
+output tile uses CUDA WMMA U8 16x16x16 operations to accumulate the
+cross term in int32 per 256-wide codec group, then applies the existing
+affine correction and accumulates in int64. U4 lanes expand only in an
+8 KiB shared operand tile, not global memory. Native U4 MMA is not used.
+A single-launch DP4A backend uses identical operands and result geometry.
+The harness checks exact integer parity across partial tiles, negative
+metadata and constant/U4/U8 modes against an independent dense synthetic
+oracle. The Spark fixture compares both backends for batches of 16
+synthetic activations on the first accepted and predominantly U4 profiles.
+Timings include allocation and synchronous completion, excluding readback.
+This is a correctness-first microkernel, not full inference or a claim
+of single-token speedup.

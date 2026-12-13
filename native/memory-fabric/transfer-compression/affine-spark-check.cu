@@ -1,4 +1,5 @@
 #include "affine-cuda.cuh"
+#include "affine-batch-check.h"
 #include "affine-adaptive.h"
 #include <cuda_fp16.h>
 #include <chrono>
@@ -151,7 +152,7 @@ int main(int argc,char** argv)try{
     struct profile{word bits;double fraction;};
     const profile profiles[]={{8,0},{8,1.0/1024},{8,1.0/512},{8,1.0/256},{8,1.0/128},{8,1.0/64},{8,1.0/32},
                               {4,1.0/32},{4,1.0/16},{4,1.0/8}};
-    word accepted=0;
+    word accepted=0,batch_profiles=0;
     for(const auto p:profiles){
         const double budget=peak*p.fraction;
         const auto begin=clock_type::now();
@@ -196,6 +197,22 @@ int main(int argc,char** argv)try{
             max_error=std::max(max_error,error);e2+=error*error;
             cross+=y*reference[r];new_norm+=y*y;
         }
+        if(batch_profiles==0||(batch_profiles==1&&a.nibble_blocks>blocks(a.tensor.count())*3/4)){
+            constexpr word batch=16;
+            std::vector<std::int32_t> input_batch(size_t(batch)*s.cols);
+            for(word c=0;c<batch;++c)for(word j=0;j<s.cols;++j)
+                input_batch[size_t(c)*s.cols+j]=grid[(j+c*17)%s.cols];
+            auto bx=image::pack(input_batch,-7);
+            device_tensor dbx(bx,stream);
+            auto measurement=batch_check::compare(a.tensor,dw,s.rows,s.cols,bx,dbx,batch,stream);
+            ++batch_profiles;
+            std::cout<<"rac_spark_tensor_core=yes peak_fraction="<<p.fraction<<" rows="<<s.rows
+                     <<" k="<<s.cols<<" batch="<<batch<<" dp4a_ms="<<measurement.dp4a_ms
+                     <<" wmma_u8_ms="<<measurement.tensor_ms<<" speedup="<<measurement.dp4a_ms/measurement.tensor_ms
+                     <<" packed_weight_bytes="<<dw.resident_bytes()
+                     <<" packed_activation_bytes="<<dbx.resident_bytes()
+                     <<" dense_global_input_materialization_bytes=0 integer_parity=yes validated=yes\n";
+        }
         const auto resident=dw.resident_bytes();
         std::cout<<"rac_spark_profile=accept max_bits="<<p.bits<<" peak_fraction="<<p.fraction
                  <<" abs_budget="<<budget<<" exponent="<<a.tensor.transform().get().exponent
@@ -208,7 +225,7 @@ int main(int argc,char** argv)try{
                  <<" pack_cpu_ms="<<pack_ms<<" matvec_ms="<<median(times)
                  <<" dense_materialization_bytes=0 integer_parity=yes validated=yes\n";
     }
-    require(accepted>0,"no Spark precision profile accepted");
+    require(accepted>0&&batch_profiles>0,"no Spark precision/tensor-core profile accepted");
     std::cout<<"rac_spark_accepted_profiles="<<accepted<<" real_weight_slice_qualification=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

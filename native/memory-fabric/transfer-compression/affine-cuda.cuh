@@ -2,6 +2,7 @@
 #include "affine-assembly.h"
 #include "compression-cuda.cuh"
 #include <cub/device/device_reduce.cuh>
+#include <mma.h>
 #include "affine-repack.cuh"
 namespace roots::memory::affine {
 namespace gpu=compression::gpu;
@@ -134,7 +135,88 @@ static __global__ void compact_tiles(descriptor* desc,const word* sizes,const wo
     for(word i=lane;i<size;i+=32)out[offset+i]=provisional[b*slot_words+i];
 }
 
+enum class batch_backend { dp4a, tensor_core };
+static __global__ void batch_dp4a(const descriptor* ad,const word* ap,metadata ma,
+        const descriptor* xd,const word* xp,metadata mx,word batch,word nb,integer* out){
+    const word r=blockIdx.x/batch,c=blockIdx.x%batch,w=threadIdx.x/32;
+    integer partial=0;
+    for(word b=w;b<nb;b+=warps)
+        partial+=warp_dot(ad,ap,r*nb+b,ma,xd,xp,c*nb+b,mx,block_words);
+    __shared__ integer sums[warps];
+    if(threadIdx.x%32==0)sums[w]=partial;
+    __syncthreads();
+    if(!threadIdx.x){
+        integer total=0;for(word i=0;i<warps;++i)total+=sums[i];
+        out[blockIdx.x]=total;
+    }
 }
+// One warp per 16x16 output tile. Each 256-wide RAC1 group has fixed
+// offsets/strides. U4 lanes expand to U8 only in bounded shared tiles.
+static __global__ void batch_tensor_core(const descriptor* ad,const word* ap,metadata ma,
+        const descriptor* xd,const word* xp,metadata mx,word rows,word batch,word nb,
+        word batch_tiles,integer* out){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    namespace wmma=nvcuda::wmma;
+    const word lane=threadIdx.x,first_r=(blockIdx.x/batch_tiles)*16,first_c=(blockIdx.x%batch_tiles)*16;
+    // Each 16x16 subtile starts at a 32-byte aligned address.
+    __shared__ __align__(32) word lhs[16][16][4],rhs[16][16][4];
+    __shared__ __align__(32) int cross[256];
+    __shared__ descriptor a_desc[16],x_desc[16];
+    __shared__ word sa[16],sx[16];
+    integer accum[8]={};
+    for(word b=0;b<nb;++b){
+        if(lane<16){
+            const word r=first_r+lane;
+            a_desc[lane]=r<rows?ad[r*nb+b]:descriptor{};
+        }else{
+            const word c=first_c+lane-16;
+            x_desc[lane-16]=c<batch?xd[c*nb+b]:descriptor{};
+        }
+        __syncwarp();
+        for(word j=lane;j<1024;j+=32){
+            const word row=j/64,g=j%64;
+            lhs[g/4][row][g%4]=lanes(ap,a_desc[row],g);
+            rhs[g/4][row][g%4]=lanes(xp,x_desc[row],g);
+        }
+        __syncwarp();
+        word sum=0;
+        if(lane<16){
+            for(word g=0;g<64;++g)sum=__dp4a(lhs[g/4][lane][g%4],0x01010101u,sum);
+            sa[lane]=sum;
+        }else{
+            for(word g=0;g<64;++g)sum=__dp4a(rhs[g/4][lane-16][g%4],0x01010101u,sum);
+            sx[lane-16]=sum;
+        }
+        __syncwarp();
+        wmma::fragment<wmma::accumulator,16,16,16,int> cf;
+        wmma::fill_fragment(cf,0);
+        for(word k=0;k<16;++k){
+            wmma::fragment<wmma::matrix_a,16,16,16,unsigned char,wmma::row_major> af;
+            wmma::fragment<wmma::matrix_b,16,16,16,unsigned char,wmma::col_major> xf;
+            wmma::load_matrix_sync(af,reinterpret_cast<const unsigned char*>(&lhs[k][0][0]),16);
+            wmma::load_matrix_sync(xf,reinterpret_cast<const unsigned char*>(&rhs[k][0][0]),16);
+            wmma::mma_sync(cf,af,xf,cf);
+        }
+        wmma::store_matrix_sync(cross,cf,16,wmma::mem_row_major);
+        __syncwarp();
+        for(word j=lane;j<256;j+=32){
+            const word r=j/16,c=j%16;
+            if(first_r+r<rows&&first_c+c<batch)
+                accum[j/32]+=correct_dot(a_desc[r],x_desc[c],ma,mx,block_words,sa[r],sx[c],word(cross[j]));
+        }
+        __syncwarp();
+    }
+    for(word j=lane;j<256;j+=32){
+        const word r=first_r+j/16,c=first_c+j%16;
+        if(r<rows&&c<batch)out[size_t(r)*batch+c]=accum[j/32];
+    }
+#else
+    asm volatile("trap;");
+#endif
+}
+
+}
+using batch_backend=kernels::batch_backend;
 struct device_result {
     gpu::buffer<integer> grid;word count;int exponent;int device=-1;bool exact=false;
 };
@@ -209,6 +291,37 @@ public:
             kernels::matrix<<<rows,kernels::threads,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,k,blocks(k),out.grid.get());
             gpu::check(cudaGetLastError(),"RAC1 matvec");
             gpu::check(cudaStreamSynchronize(stream),"RAC1 matvec retired");
+        }catch(...){gpu::retire_on_error(stream);throw;}
+        return out;
+    }
+
+    // X consists of independent activation rows. Result layout [rows,batch].
+    device_result matmul_batch(word rows,word k,word batch,const device_tensor& x,
+                              batch_backend backend,cudaStream_t stream)const{
+        current();x.current();
+        if(!rows||!k||k%block_words||!batch||batch>64||
+           u64(rows)*k!=n_||u64(batch)*k!=x.n_||u64(rows)*batch>max_words)
+            throw std::invalid_argument("RAC1 batch matrix geometry");
+        const auto ma=state_.get(),mx=x.state_.get();dot_bound(ma,mx,k);
+        if(backend!=batch_backend::dp4a&&backend!=batch_backend::tensor_core)
+            throw std::invalid_argument("RAC1 batch backend");
+        if(backend==batch_backend::tensor_core){
+            cudaDeviceProp prop{};
+            gpu::check(cudaGetDeviceProperties(&prop,device_),"RAC1 MMA properties");
+            if(prop.major*10+prop.minor<75)throw std::invalid_argument("RAC1 U8 WMMA requires SM75+");
+        }
+        const word count=rows*batch,nb=blocks(k);
+        device_result out{gpu::buffer<integer>(count),count,ma.exponent+mx.exponent,device_,
+                          state_.error_bound()==0&&x.state_.error_bound()==0};
+        try{
+            if(backend==batch_backend::tensor_core){
+                const word bt=(batch+15)/16,tiles=((rows+15)/16)*bt;
+                kernels::batch_tensor_core<<<tiles,32,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,rows,batch,nb,bt,out.grid.get());
+            }else{
+                kernels::batch_dp4a<<<count,kernels::threads,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,batch,nb,out.grid.get());
+            }
+            gpu::check(cudaGetLastError(),"RAC1 batch matrix");
+            gpu::check(cudaStreamSynchronize(stream),"RAC1 batch retired");
         }catch(...){gpu::retire_on_error(stream);throw;}
         return out;
     }

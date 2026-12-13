@@ -1,4 +1,5 @@
 #include "affine-cuda.cuh"
+#include "affine-batch-check.h"
 #include "affine-adaptive-fixture.h"
 #include <chrono>
 #include <iostream>
@@ -89,6 +90,34 @@ int main()try{
         require(observed<=error&&!output.exact,"adaptive GPU numerical error/provenance");
         std::cout<<"rac_adaptive_gpu_dot_error="<<observed<<" certified_dot_error_bound="<<error
                  <<" dense_materialization_bytes=0 validated=yes\n";
+    }
+    {
+        constexpr word nr=19,nk=512,nc=21;
+        std::vector<std::int32_t> av(nr*nk),xv(nc*nk);
+        auto fill=[](std::vector<std::int32_t>& v){
+            for(word i=0;i<v.size();++i){
+                const word b=i/256,j=i%256;
+                const int base=int(b%11)-8;
+                const int q=b%3==0?0:b%3==1?int(j%16):int(j);
+                v[i]=base+3*q;
+            }
+        };
+        fill(av);fill(xv);
+        auto aa=image::pack(av,-8),xx=image::pack(xv,-7);
+        device_tensor ga(aa,stream),gx(xx,stream);
+        aa.mul_dyadic(-3,-1);aa.add_grid(5);ga.mul_dyadic(-3,-1);ga.add_grid(5);
+        xx.add_grid(-7);gx.add_grid(-7);
+        auto measurement=batch_check::compare(aa,ga,nr,nk,xx,gx,nc,stream);
+        require(measurement.count==nr*nc,"RAC1 tensor core tile tail");
+        auto ref=batch_check::oracle(aa,nr,nk,xx,nc);
+        for(word r=0;r<nr;++r)for(word c=0;c<nc;++c){
+            integer dense=0;
+            for(word j=0;j<nk;++j)dense+=(-3*integer(av[r*nk+j])+5)*(integer(xv[c*nk+j])-7);
+            require(ref[r*nc+c]==dense,"RAC1 batch independent dense integer oracle");
+        }
+        std::cout<<"rac_tensor_core_synthetic=yes rows="<<nr<<" k="<<nk<<" batch="<<nc
+                 <<" dp4a_ms="<<measurement.dp4a_ms<<" wmma_u8_ms="<<measurement.tensor_ms
+                 <<" dense_global_input_materialization_bytes=0 validated=yes\n";
     }
     std::cout<<"RAC1 CUDA floating affine execution passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
