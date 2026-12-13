@@ -26,7 +26,7 @@ struct cuda_stats {
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
     size_t prepared_hits=0,graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0,graph_fused_groups=0;
-    size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0;
+    size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0,vector_gemv_launches=0,multi_row_gemv_launches=0,dynamic_attention_heads=0,dynamic_attention_groups=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -39,7 +39,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,rms_parallel_,soft_parallel_,attention_,multi_attention_,norm_residual_,norm_rope_,kv_store_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -60,7 +60,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&norm_residual_,&norm_rope_,&kv_store_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -191,6 +191,18 @@ class cuda_executor {
         // Preserve all three distinct output views. No fusion across alias
         // hazards even when the individual instructions allow in-place use.
         const std::vector<uint16_t> reads{x.a,x.b,z.b},writes{x.dst,y.dst,z.dst};
+        for(size_t j=0;j<writes.size();++j){
+            for(auto a:reads)if(overlaps(reg(p,writes[j]).address,reg(p,a).address))return false;
+            for(size_t k=0;k<j;++k)if(overlaps(reg(p,writes[j]).address,reg(p,writes[k]).address))return false;
+        }
+        return true;
+    }
+    static bool masked_attention(const program& p,const instruction& x,const instruction& m,const instruction& y,const instruction& z){
+        if(x.code!=op::matmul_f32_t||m.code!=op::add||m.a!=x.dst||m.dst!=x.dst||
+           y.code!=op::softmax||y.a!=x.dst||z.code!=op::matmul_f32||z.a!=y.dst)return false;
+        auto q=f32_geometry(p,x),v=f32_geometry(p,z);
+        if(q.m!=1||v.m!=1||q.n>64||q.k>2048||q.n!=v.k||q.k!=v.n)return false;
+        const std::vector<uint16_t> reads{x.a,x.b,z.b,m.b},writes{x.dst,y.dst,z.dst};
         for(size_t j=0;j<writes.size();++j){
             for(auto a:reads)if(overlaps(reg(p,writes[j]).address,reg(p,a).address))return false;
             for(size_t k=0;k<j;++k)if(overlaps(reg(p,writes[j]).address,reg(p,writes[k]).address))return false;
@@ -431,7 +443,7 @@ public:
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
             std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
             std::vector<projection_plan> projections(plan.passes.size());
-            std::vector<unsigned char> paired(plan.passes.size(),0),head_counts(plan.passes.size(),0);
+            std::vector<unsigned char> paired(plan.passes.size(),0),head_counts(plan.passes.size(),0),vector_rows(plan.passes.size(),0);
             size_t pass_index=0;
             uint64_t total_projection_chunks=0;
             int major=0;CUdevice dev;
@@ -500,6 +512,28 @@ public:
                         kernels.push_back(load_matrix(rope?norm_rope_:norm_residual_,source.c_str(),rope?"rms_rope":"rms_residual"));continue;
                     }
                 }
+                if(fuse&&options.fuse_attention&&options.dynamic_attention&&major>=7&&(!options.graph||options.fuse_graph)&&pass.count==1){
+                    std::vector<operand> prior;uint64_t work=0;unsigned heads=0;
+                    for(;heads<(options.multi_attention?8u:1u)&&index+4*heads+3<plan.passes.size();++heads){
+                        size_t at=index+4*heads;
+                        if(plan.passes[at].count!=1||plan.passes[at+1].count!=1||plan.passes[at+2].count!=1||plan.passes[at+3].count!=1)break;
+                        auto x=p.code[plan.passes[at].first],m=p.code[plan.passes[at+1].first],y=p.code[plan.passes[at+2].first],z=p.code[plan.passes[at+3].first];
+                        if(!masked_attention(p,x,m,y,z))break;
+                        auto shape=f32_geometry(p,i),g=f32_geometry(p,x);if(g.n!=shape.n||g.k!=shape.k)break;
+                        auto extra=transformer_work(p,x)+reg(p,m.dst).elements()+transformer_work(p,y)+transformer_work(p,z);
+                        if(extra>options.launch_mac_budget-work)break;
+                        std::vector<operand> next;
+                        for(auto ins:{x,m,y,z}){auto a=accesses(p,ins);next.insert(next.end(),a.begin(),a.end());}
+                        bool hazard=false;for(auto a:prior)for(auto b:next)if(conflict(a,b))hazard=true;
+                        if(hazard)break;
+                        work+=extra;prior.insert(prior.end(),next.begin(),next.end());
+                    }
+                    if(heads){
+                        paired[index]=10;head_counts[index]=uint8_t(heads);
+                        for(unsigned k=1;k<4*heads;++k)paired[index+k]=3;
+                        auto source=cuda_detail::masked_attention_ptx();kernels.push_back(load_matrix(masked_attention_,source.c_str(),"masked_attention"));continue;
+                    }
+                }
                 if(fuse&&options.fuse_attention&&major>=7&&(!options.graph||options.fuse_graph)&&pass.count==1&&index+2<plan.passes.size()&&
                    plan.passes[index+1].count==1&&plan.passes[index+2].count==1){
                     const auto& y=p.code[plan.passes[index+1].first];const auto& z=p.code[plan.passes[index+2].first];
@@ -554,7 +588,9 @@ public:
                     auto q=plan_projection(geometry,type,selected,major>=7&&ptr[i.dst]%32==0,major>=7);
                     total_projection_chunks+=q.chunks.size();
                     if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
-                    auto fn=projection_kernel(type,q.route,q.token_tile,options.fast_gemv&&major>=7);
+                    bool vector=options.vector_gemv&&!options.tune_gemv&&major>=7&&type==dtype::q6_k&&q.route==projection_route::specialized_gemv&&ptr[i.a]%8==0&&ptr[i.b]%2==0;
+                    if(vector)vector_rows[index]=options.multi_row_gemv?4:1;
+                    auto fn=vector?load_matrix(gemv_q6_vector_,quantized::q6_vector_rows_ptx,"q6_vector_rows"):projection_kernel(type,q.route,q.token_tile,options.fast_gemv&&major>=7);
                     projections[index]=std::move(q);kernels.push_back(fn);continue;
                 }
                 if(options.parallel_rows&&(i.code==op::rmsnorm||i.code==op::softmax)){
@@ -596,7 +632,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
                 key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -606,6 +642,7 @@ public:
                 for(auto fn:kernels)key(fn);
                 for(auto pair:paired)key(pair);
                 for(auto count:head_counts)key(count);
+                for(auto rows:vector_rows)key(rows);
                 for(auto pass:plan.passes){key(pass.first);key(pass.count);}
                 out.graph_waves=dependencies.waves.size();
                 for(auto& wave:dependencies.waves)out.graph_max_width=std::max(out.graph_max_width,wave.size());
@@ -628,7 +665,7 @@ public:
                 for(size_t j=0;j<plan.passes.size();++j){
                     if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
-                    size_t members=(paired[j]==5||paired[j]==7)?4:paired[j]==6?3*head_counts[j]:paired[j]?2:1;
+                    size_t members=(paired[j]==5||paired[j]==7)?4:paired[j]==6?3*head_counts[j]:paired[j]==10?4*head_counts[j]:paired[j]?2:1;
                     if(options.graph&&members>1)++out.graph_fused_groups;
                     if(builder)builder->begin(j,i.code==op::sum_parallel,members);
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
@@ -647,6 +684,21 @@ public:
                         }
                         ++out.launches;out.transformer_passes+=paired[j]==9?2:1;
                         for(auto ins:{i,next})for(auto operand:accesses(p,ins))out.logical_bytes+=operand.address.bytes;
+                        continue;
+                    }
+                    if(paired[j]==10){
+                        auto shape=f32_geometry(p,i);auto heads=head_counts[j];
+                        std::array<CUdeviceptr,56> addresses{};std::array<void*,58> args{};
+                        for(unsigned h=0;h<heads;++h){
+                            auto x=p.code[plan.passes[j+4*h].first],m=p.code[plan.passes[j+4*h+1].first],y=p.code[plan.passes[j+4*h+2].first],z=p.code[plan.passes[j+4*h+3].first];
+                            unsigned k=7*h;addresses[k]=ptr[x.a];addresses[k+1]=ptr[x.b];addresses[k+2]=ptr[z.b];
+                            addresses[k+3]=ptr[x.dst];addresses[k+4]=ptr[y.dst];addresses[k+5]=ptr[z.dst];addresses[k+6]=ptr[m.b];
+                            for(auto ins:{x,m,y,z})for(auto operand:accesses(p,ins))out.logical_bytes+=operand.address.bytes;
+                        }
+                        for(unsigned k=0;k<56;++k)args[k]=&addresses[k];args[56]=&shape.n;args[57]=&shape.k;
+                        enqueue(kernels[j],heads,128,args.data());++out.launches;++out.dynamic_attention_groups;
+                        out.dynamic_attention_heads+=heads;out.fused_attention_heads+=heads;out.transformer_passes+=3*heads;
+                        if(heads>1)++out.multi_attention_groups;
                         continue;
                     }
                     if(paired[j]==6){
@@ -726,7 +778,7 @@ public:
                         }else if(quantized_matmul(i.code)){
                             auto shape=quant_geometry(p,i);
                             const auto& q=projections[j];
-                            if(q.route==projection_route::specialized_gemv){++out.specialized_gemv;if(options.fast_gemv&&major>=7)out.fast_gemv_launches+=q.chunks.size();}
+                            if(q.route==projection_route::specialized_gemv){++out.specialized_gemv;if(options.fast_gemv&&major>=7&&!vector_rows[j])out.fast_gemv_launches+=q.chunks.size();}
                             else if(q.route==projection_route::tiled){++out.tiled_gemm;
                                 if(q.token_tile==4)++out.tile4;else if(q.token_tile==8)++out.tile8;else if(q.token_tile==16)++out.tile16;
                             }
@@ -735,7 +787,11 @@ public:
                                 if(q.route==projection_route::specialized_gemv){
                                     auto w=b+uint64_t(chunk.first)*storage_bytes(reg(p,i.b).type,shape.k);
                                     auto dest=d+uint64_t(chunk.first)*4;
-                                    void* args[]={&w,&a,&dest,&shape.k};enqueue(fn,chunk.blocks,q.threads,args);
+                                    if(vector_rows[j]){
+                                        uint32_t rows=chunk.blocks,warps=vector_rows[j];
+                                        void* args[]={&w,&a,&dest,&shape.k,&rows};enqueue(fn,(rows+warps-1)/warps,32*warps,args);
+                                        ++out.vector_gemv_launches;if(warps>1)++out.multi_row_gemv_launches;
+                                    }else{void* args[]={&w,&a,&dest,&shape.k};enqueue(fn,chunk.blocks,q.threads,args);}
                                 }else{
                                     void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&chunk.first};
                                     enqueue(fn,chunk.blocks,q.threads,args);

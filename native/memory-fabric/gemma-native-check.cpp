@@ -5,6 +5,7 @@
 #include "gguf-cuda-range-loader.h"
 #include "tensor-batch.h"
 #include "tensor-token-ops.h"
+#include "tensor-position-ops.h"
 #include <tuple>
 #include <sstream>
 #include <random>
@@ -56,8 +57,8 @@ static size_t sample_token(const std::vector<float>& logits,double temperature,s
 }
 int main(int argc,char** argv){
     try{
-        require(argc>=2,"usage: roots-gemma-native-check directory [--graph] [--gguf FILE] [--emit-ptx DIR] [--logits FILE] [--temperature N] [--seed N] [--no-attention-fusion] [--whole-token|--batch-stages N] [--stream-load] [--repeat N|--session] [--prepared] [--gpu-embeddings] [--gpu-greedy] [--no-shared-weights] [--fast-gemv] [--fuse-epilogues] [--quiet]");
-        bool graph=false,fuse_attention=true,stream_load=false,session=false,quiet=false,prepared_replay=false,gpu_embeddings=false,gpu_greedy=false,shared_weights=true,fast_gemv=false,fuse_epilogues=false;size_t batch_stages=1,repeats=1;fs::path gguf,emit,logit_file;double temperature=0;uint64_t seed=42;
+        require(argc>=2,"usage: roots-gemma-native-check directory [--graph] [--gguf FILE] [--emit-ptx DIR] [--logits FILE] [--temperature N] [--seed N] [--no-attention-fusion] [--whole-token|--batch-stages N] [--stream-load] [--repeat N|--session] [--prepared] [--gpu-embeddings] [--gpu-greedy] [--no-shared-weights] [--fast-gemv] [--fuse-epilogues] [--vector-gemv] [--multi-row-gemv] [--dynamic-attention] [--gpu-positions] [--quiet]");
+        bool graph=false,fuse_attention=true,stream_load=false,session=false,quiet=false,prepared_replay=false,gpu_embeddings=false,gpu_greedy=false,shared_weights=true,fast_gemv=false,fuse_epilogues=false,vector_gemv=false,multi_row_gemv=false,dynamic_attention=false,gpu_positions=false;size_t batch_stages=1,repeats=1;fs::path gguf,emit,logit_file;double temperature=0;uint64_t seed=42;
         for(int j=2;j<argc;++j){
             std::string flag=argv[j];
             if(flag=="--graph"){graph=true;continue;}
@@ -69,6 +70,10 @@ int main(int argc,char** argv){
             if(flag=="--gpu-greedy"){gpu_greedy=true;continue;}
             if(flag=="--no-shared-weights"){shared_weights=false;continue;}
             if(flag=="--fast-gemv"){fast_gemv=true;continue;}
+            if(flag=="--vector-gemv"){vector_gemv=true;continue;}
+            if(flag=="--multi-row-gemv"){vector_gemv=true;multi_row_gemv=true;continue;}
+            if(flag=="--dynamic-attention"){dynamic_attention=true;continue;}
+            if(flag=="--gpu-positions"){gpu_positions=true;continue;}
             if(flag=="--fuse-epilogues"){fuse_epilogues=true;continue;}
             if(flag=="--whole-token"){batch_stages=128;graph=true;continue;}
             if(flag=="--no-attention-fusion"){fuse_attention=false;continue;}
@@ -238,6 +243,31 @@ int main(int argc,char** argv){
                 require(!kv_objects.empty(),"reusable plan has no dynamic KV stores");
             }
         }
+        if(dynamic_attention){
+            require(reusable,"dynamic attention requires reusable context");
+            size_t masks=0;
+            for(auto& s:stages)for(size_t j=0;j+3<s.p.code.size();++j){
+                auto x=s.p.code[j],m=s.p.code[j+1],y=s.p.code[j+2],z=s.p.code[j+3];
+                if(x.code!=t::op::matmul_f32_t||m.code!=t::op::add||m.a!=x.dst||m.dst!=x.dst||
+                    y.code!=t::op::softmax||y.a!=x.dst||z.code!=t::op::matmul_f32||z.a!=y.dst)continue;
+                auto v=t::reg(s.p,m.b);
+                require(v.address.offset==0&&v.address.bytes==objects[v.address.object].bytes&&v.elements()==capacity&&
+                    position_data.count(v.address.object),"dynamic attention mask source");
+                auto& data=position_data.at(v.address.object);
+                for(size_t pos=0;pos<capacity;++pos){
+                    bool any=false,seen_valid=false,seen_end=false;
+                    for(size_t k=0;k<capacity;++k){
+                        float value=data[pos*capacity+k];
+                        require(value==0.f||value==-1e30f,"dynamic attention mask sentinel");
+                        if(value==0.f){require(k<=pos&&!seen_end,"dynamic mask causal/contiguous");any=true;seen_valid=true;}
+                        else if(seen_valid)seen_end=true;
+                    }
+                    require(any&&data[pos*capacity+pos]==0.f,"dynamic mask current position");
+                }
+                ++masks;
+            }
+            require(masks>0,"no dynamic attention masks");
+        }
         for(auto step:steps)boundaries.insert(step.end);
         if(batch_stages>1){
             for(auto& s:stages)require(s.checks.empty(),"batch mode requires a plan without intermediate oracle checks");
@@ -312,6 +342,15 @@ int main(int argc,char** argv){
             }
         }
         require(shared_bytes<=budget,"shared allocation budget");budget-=shared_bytes;
+        uint64_t position_table_bytes=0;std::map<uint64_t,uint64_t> position_offsets;
+        if(gpu_positions){
+            require(reusable&&!position_data.empty(),"GPU positions require reusable context");
+            for(auto& entry:position_data){
+                position_offsets.emplace(entry.first,position_table_bytes);
+                position_table_bytes+=entry.second.size()*sizeof(float);
+            }
+            require(position_table_bytes<=UINT64_MAX-budget,"position table budget");budget+=position_table_bytes;
+        }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         t::cuda_executor exec(ctx);
@@ -319,6 +358,8 @@ int main(int argc,char** argv){
         if(stream_load||gpu_embeddings){require(bool(source),"stream loading requires original GGUF");loader=std::make_unique<gguf_cuda_range_loader>(ctx);}
         std::unique_ptr<t::resident_token_ops> token_ops;
         if(gpu_embeddings||gpu_greedy)token_ops=std::make_unique<t::resident_token_ops>(ctx);
+        address position_table{};bool position_ready=false;
+        std::unique_ptr<t::resident_position_ops> pos_ops;
         std::vector<int64_t> prompt;
         for(auto id:position_inputs)if(id>=0)prompt.push_back(id);
         size_t requested_predictions=capacity?1:steps.size();
@@ -349,7 +390,7 @@ int main(int argc,char** argv){
                     prompt=std::move(requested);requested_predictions=next_predictions;
                 }
             }
-            uint64_t uploaded=0,checked=0,graph_hits=0,geglu=0,aot_loads=0,ptx_loads=0,graph_launches=0,prepared_hits=0,norm_residual=0,norm_rope=0,fast_gemv_launches=0;
+            uint64_t uploaded=0,checked=0,graph_hits=0,geglu=0,aot_loads=0,ptx_loads=0,graph_launches=0,prepared_hits=0,norm_residual=0,norm_rope=0,fast_gemv_launches=0,vector_launches=0,multi_row_launches=0,dynamic_heads=0,dynamic_groups=0,position_table_upload=0,position_meta=0,position_launches=0,position_aot=0,position_ptx=0;
             double gpu_ms=0,wall_ms=0;
             uint64_t initial_read=source_read,initial_raw=raw_read;
             uint64_t initial_physical=loader?loader->physical_read:0,initial_unbuffered=loader?loader->unbuffered:0;
@@ -390,6 +431,7 @@ int main(int argc,char** argv){
             auto& s=stages[j];std::vector<t::cuda_binding> binds;const auto& ids=stage_ids[j];
             std::map<std::pair<table_key,int64_t>,std::vector<t::embedding_slice>> gathers;
             std::vector<fabric::native_binding> reset_cache;
+            std::vector<t::position_slice> position_slices;
             for(auto id:ids){
                 auto& o=objects[id];
                 if(!o.allocated&&shared_ranges.count(id)){
@@ -400,6 +442,7 @@ int main(int argc,char** argv){
                         auto row=row_sources.find(id);
                         auto range=direct_ranges.find(id);
                         if(row!=row_sources.end()){if(!gpu_embeddings)upload_row(id,row->second,o.a);}
+                        else if(gpu_positions&&position_data.count(id)){} // initialized by resident gather before execution
                         else if(range!=direct_ranges.end()&&loader){
                             loader->load(mem,o.a,o.bytes,*source,range->second,source_bytes);source_read+=o.bytes;uploaded+=o.bytes;
                         }else if(range!=direct_ranges.end()){
@@ -425,7 +468,8 @@ int main(int argc,char** argv){
                 else if(retain&&!gpu_embeddings&&row_sources.count(id))upload_row(id,row_sources.at(id),o.a);
                 if(reusable&&position_data.count(id)){
                     auto& data=position_data.at(id);auto n=host_size(o.bytes);
-                    mem.upload(o.a,data.data()+active_pos*(n/4),n);position_upload_bytes+=n;uploaded+=n;
+                    if(gpu_positions)position_slices.push_back({o.a,position_offsets.at(id),o.bytes});
+                    else{mem.upload(o.a,data.data()+active_pos*(n/4),n);position_upload_bytes+=n;uploaded+=n;}
                 }
                 // Zero stale history at the start of an unrelated request.
                 // Device memset only, no host KV payload.
@@ -434,6 +478,22 @@ int main(int argc,char** argv){
                     auto& row=row_sources.at(id);gathers[{table_of(row),row_token(id,row)}].push_back({o.a,uint32_t(row.first),uint32_t(row.count),row.scale});
                 }
                 binds.push_back({id,o.a,o.bytes,o.writable});
+            }
+            if(gpu_positions){
+                if(!position_ready){
+                    position_table=mem.allocate("gpu",position_table_bytes);
+                    for(auto& entry:position_data){
+                        auto n=entry.second.size()*sizeof(float);
+                        mem.upload(fabric::offset(position_table,position_offsets.at(entry.first)),entry.second.data(),n);
+                        uploaded+=n;position_table_upload+=n;
+                    }
+                    pos_ops=std::make_unique<t::resident_position_ops>(ctx);
+                    position_aot+=pos_ops->aot_loads;position_ptx+=pos_ops->ptx_loads;
+                    position_ready=true;
+                }
+                auto before=pos_ops->metadata_bytes;
+                pos_ops->apply(mem,position_table,position_table_bytes,uint32_t(capacity),uint32_t(active_pos),position_slices);
+                position_meta+=pos_ops->metadata_bytes-before;++position_launches;
             }
             if(!reset_cache.empty())mem.with_allocations(reset_cache,[&](const std::vector<fabric::native_span>& spans){
                 native_cuda_context::scope scope(*ctx);
@@ -452,12 +512,12 @@ int main(int argc,char** argv){
                 token_ops->gather(mem,fabric::offset(table,uint64_t(token)*stride),stride,uint32_t(width),type,dt,group.second);
             }
             peak_resident=std::max<uint64_t>(peak_resident,mem.stats("gpu").allocated);
-            t::execution_options opts;opts.graph=graph;opts.fuse_graph=graph;opts.fuse_attention=fuse_attention;opts.graph_cache_limit=retain?128:16;opts.shared_readonly=!shared_ranges.empty();opts.fast_gemv=fast_gemv;opts.fuse_epilogues=fuse_epilogues;
+            t::execution_options opts;opts.graph=graph;opts.fuse_graph=graph;opts.fuse_attention=fuse_attention;opts.graph_cache_limit=retain?128:16;opts.shared_readonly=!shared_ranges.empty();opts.fast_gemv=fast_gemv;opts.fuse_epilogues=fuse_epilogues;opts.vector_gemv=vector_gemv;opts.multi_row_gemv=multi_row_gemv;opts.dynamic_attention=dynamic_attention;
             t::cuda_stats stats;
             bool prepare=prepared_replay&&retain;
             if(!prepare||!exec.replay(mem,prepared[j],stats))
                 stats=exec.execute(mem,s.p,binds,t::cuda_route::automatic,true,opts,nullptr,prepare?&prepared[j]:nullptr);
-            prepared_hits+=stats.prepared_hits;multi_groups+=stats.multi_attention_groups;norm_residual+=stats.fused_norm_residual;norm_rope+=stats.fused_norm_rope;fast_gemv_launches+=stats.fast_gemv_launches;
+            prepared_hits+=stats.prepared_hits;multi_groups+=stats.multi_attention_groups;norm_residual+=stats.fused_norm_residual;norm_rope+=stats.fused_norm_rope;fast_gemv_launches+=stats.fast_gemv_launches;vector_launches+=stats.vector_gemv_launches;multi_row_launches+=stats.multi_row_gemv_launches;dynamic_heads+=stats.dynamic_attention_heads;dynamic_groups+=stats.dynamic_attention_groups;
             require(!stats.payload_h2d&&!stats.payload_d2h,"execution residency");
             gpu_ms+=stats.kernel_ms;wall_ms+=stats.wall_ms;fused_heads+=stats.fused_attention_heads;launches+=stats.launches;++executed;graph_hits+=stats.graph_hits;graph_launches+=stats.graph_launches;geglu+=stats.fused_geglu;aot_loads+=stats.aot_loads;ptx_loads+=stats.ptx_loads;
             auto download=[&](uint16_t reg){
@@ -526,13 +586,14 @@ int main(int argc,char** argv){
             <<" run="<<run+1<<" stream_physical_bytes="<<(loader?loader->physical_read-initial_physical:0)<<" peak_resident_bytes="<<peak_resident
             <<" fused_attention_heads="<<fused_heads<<" multi_attention_groups="<<multi_groups<<" shared_weight_bytes="<<shared_bytes<<" embedding_table_bytes="<<table_bytes
             <<" token_metadata_bytes="<<(token_ops?token_ops->metadata_bytes-initial_meta:0)<<" token_scalar_bytes="<<(token_ops?token_ops->scalar_bytes-initial_scalar:0)
-            <<" embedding_gathers="<<(token_ops?token_ops->gather_launches-initial_gather:0)<<" greedy_launches="<<(token_ops?token_ops->greedy_launches-initial_greedy:0)<<" fused_norm_residual="<<norm_residual<<" fused_norm_rope="<<norm_rope<<" fast_gemv_launches="<<fast_gemv_launches<<" fused_geglu="<<geglu<<" graph_hits="<<graph_hits<<" prepared_hits="<<prepared_hits<<" graph_launches="<<graph_launches<<" aot_loads="<<aot_loads<<" ptx_loads="<<ptx_loads<<" launches="<<launches<<" reusable_position="<<(reusable?1:0)<<" position_upload_bytes="<<position_upload_bytes<<" context_capacity="<<capacity<<" predictions="<<generated<<" total_run_ms="<<total_ms
+            <<" embedding_gathers="<<(token_ops?token_ops->gather_launches-initial_gather:0)<<" greedy_launches="<<(token_ops?token_ops->greedy_launches-initial_greedy:0)<<" fused_norm_residual="<<norm_residual<<" fused_norm_rope="<<norm_rope<<" fast_gemv_launches="<<fast_gemv_launches<<" vector_gemv_launches="<<vector_launches<<" multi_row_gemv_launches="<<multi_row_launches<<" dynamic_attention_heads="<<dynamic_heads<<" dynamic_attention_groups="<<dynamic_groups<<" fused_geglu="<<geglu<<" graph_hits="<<graph_hits<<" prepared_hits="<<prepared_hits<<" graph_launches="<<graph_launches<<" aot_loads="<<aot_loads<<" ptx_loads="<<ptx_loads<<" launches="<<launches<<" reusable_position="<<(reusable?1:0)<<" position_upload_bytes="<<position_upload_bytes<<" position_table_bytes="<<position_table_bytes<<" position_table_upload_bytes="<<position_table_upload<<" position_metadata_bytes="<<position_meta<<" position_gather_launches="<<position_launches<<" position_aot_loads="<<position_aot<<" position_ptx_loads="<<position_ptx<<" context_capacity="<<capacity<<" predictions="<<generated<<" total_run_ms="<<total_ms
             <<" gpu_ms="<<gpu_ms<<" executor_wall_ms="<<wall_ms<<" logits="<<logit_index;
         if(logit_index)std::cout<<" greedy_token_id="<<best_index<<" greedy_logit="<<best;
         std::cout<<" validated="<<(checked?"reference_checked":"execution_only")<<std::endl;
         if(session)std::cout<<"session_result predictions="<<generated<<" total_ms="<<total_ms<<std::endl;
         }
         exec.clear_graphs();
+        pos_ops.reset();if(position_ready)mem.release(position_table);
         for(auto& item:tables)if(item.second.ready)mem.release(item.second.a);
         for(size_t id=1;id<objects.size();++id)if(objects[id].allocated){if(!shared_ranges.count(id))mem.release(objects[id].a);objects[id].allocated=false;}
         return 0;

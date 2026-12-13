@@ -3,6 +3,7 @@
 #include "tensor-epilogue-ptx.h"
 #include "tensor-kv-ptx.h"
 #include "tensor-token-ptx.h"
+#include "tensor-position-ptx.h"
 #include "tensor-cuda-ptx.h"
 #include "tensor-optimized-ptx.h"
 #include "quantized-cuda-gemv.h"
@@ -23,10 +24,10 @@ int main(int argc,char** argv){
             if(it!=modules.end()){if(it->second!=source)throw std::runtime_error("PTX filename collision");return;}
             modules.emplace(id,std::move(source));
         };
-        add(cd::kv_store_ptx);add(cd::rms_epilogue_ptx(false));add(cd::rms_epilogue_ptx(true));add(cd::greedy_ptx);for(int type:{0,1,30})add(cd::embedding_gather_ptx(type,type==1?t::dtype::f16:t::dtype::f32));
-        add(cd::multi_attention_ptx());add(cd::short_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
+        add(cd::position_gather_ptx);add(cd::kv_store_ptx);add(cd::rms_epilogue_ptx(false));add(cd::rms_epilogue_ptx(true));add(cd::greedy_ptx);for(int type:{0,1,30})add(cd::embedding_gather_ptx(type,type==1?t::dtype::f16:t::dtype::f32));
+        add(cd::masked_attention_ptx());add(cd::multi_attention_ptx());add(cd::short_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
         add(roots::memory::assembly::matrix_tensor_ptx);add(roots::memory::assembly::matrix_scalar_ptx);
-        add(roots::memory::quantized::q4_ptx);add(roots::memory::quantized::q6_ptx);
+        add(roots::memory::quantized::q6_vector_rows_ptx);add(roots::memory::quantized::q4_ptx);add(roots::memory::quantized::q6_ptx);
         for(auto fmt:{roots::memory::quantized::format::q4_k,roots::memory::quantized::format::q6_k})add(roots::memory::quantized::warp_gemv_ptx(fmt));
         const std::vector<t::dtype> types{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,
             t::dtype::q8_0,t::dtype::q4_0,t::dtype::q4_1,t::dtype::q5_0,t::dtype::q5_1};

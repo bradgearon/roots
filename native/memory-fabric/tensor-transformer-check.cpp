@@ -8,6 +8,7 @@
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
 #include "tensor-cuda-executor.h"
 #include "tensor-token-ops.h"
+#include "tensor-position-ops.h"
 #endif
 namespace t=roots::memory::compute::tensor;
 using t::op;
@@ -130,7 +131,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
     t::execute_reference(f.p,f.bindings(linear),false);
     t::execute_reference(scheduled,f.bindings(ref),true);
     for(size_t r=0;r<ref.size();++r)check(ref[r].data==linear[r].data,"scheduled CPU parity");
-    if(std::string(label)=="multi_attention"||std::string(label)=="rms_epilogues")scheduled=f.p; // retain contiguous triplets
+    if(std::string(label)=="multi_attention"||std::string(label)=="rms_epilogues"||std::string(label)=="masked_attention")scheduled=f.p; // retain contiguous triplets
     std::cout<<label<<" instructions="<<f.p.code.size()<<" passes="<<graph.nodes.size()<<" waves="<<graph.waves.size()
         <<" work="<<graph.work<<" cpu_validated=yes"<<std::endl;
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
@@ -200,6 +201,19 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
             native_cuda_check(cuCtxGetDevice(&device),"GEMV device");
             native_cuda_check(cuDeviceGetAttribute(&cap,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"GEMV capability");
             check(stats.fast_gemv_launches==(cap>=7?1u:0u),"warp GEMV selection");
+        }
+        if(std::string(label)=="vector_gemv"||std::string(label)=="masked_attention"){
+            native_cuda_context::scope scope(*ctx);CUdevice device;int cap=0;
+            native_cuda_check(cuCtxGetDevice(&device),"optimized test device");
+            native_cuda_check(cuDeviceGetAttribute(&cap,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"optimized test capability");
+            if(std::string(label)=="vector_gemv"){
+                check(stats.vector_gemv_launches==(cap>=7?1u:0u),"vector GEMV route");
+                check(stats.multi_row_gemv_launches==(cap>=7&&opts.multi_row_gemv?1u:0u),"multi-row GEMV route");
+            }else{
+                bool eligible=fuse&&cap>=7;
+                check(stats.dynamic_attention_heads==(eligible?8u:0u)&&stats.dynamic_attention_groups==(eligible?1u:0u),"masked attention group");
+                if(eligible)check(stats.launches==1,"masked attention launch reduction");
+            }
         }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
@@ -552,6 +566,55 @@ int main(int argc,char** argv){
             rejects([&]{(void)tokens.greedy(mem,{{a,4},{b,4}});});
             mem.release(a);mem.release(b);
             std::cout<<"resident embedding and greedy acceptance passed"<<std::endl;
+        }
+#endif
+        for(unsigned width:{256u,512u,2560u}){
+            fixture f;unsigned rows=7;
+            auto a=f.add(t::dtype::f32,1,width,false),w=f.add(t::dtype::q6_k,rows,width,false),d=f.add(t::dtype::f32,1,rows,true);
+            for(unsigned i=0;i<width;++i)f.f32(a,i,float(int(i%17)-8)/128);
+            for(unsigned i=0;i<rows*width/256;++i)f.packed_block(w,i,i+1,0x1c00);
+            f.p.code={{op::matmul_quantized,d,a,w}};
+            for(bool multi:{false,true}){
+                t::execution_options opts;opts.vector_gemv=true;opts.multi_row_gemv=multi;
+                (void)run(f,"vector_gemv",opts);
+                opts.graph=true;opts.fuse_graph=true;(void)run(f,"vector_gemv",opts);
+            }
+        }
+        for(auto extent:{std::array<unsigned,3>{1,0,1},std::array<unsigned,3>{16,0,5},std::array<unsigned,3>{64,29,44},std::array<unsigned,3>{64,0,64}}){
+            unsigned len=extent[0],first=extent[1],end=extent[2];fixture f;
+            auto k=f.add(t::dtype::f32,len,96,false),v=f.add(t::dtype::f32,len,96,false),mask=f.add(t::dtype::f32,1,len,false);
+            for(unsigned i=0;i<len*96;++i){f.f32(k,i,float(int(i%17)-8)/32);f.f32(v,i,float(int(i%13)-6)/16);}
+            for(unsigned i=0;i<len;++i)f.f32(mask,i,i>=first&&i<end?0.f:-1e30f);
+            for(unsigned h=0;h<8;++h){
+                auto q=f.add(t::dtype::f32,1,96,false),score=f.add(t::dtype::f32,1,len,true),p=f.add(t::dtype::f32,1,len,true),o=f.add(t::dtype::f32,1,96,true);
+                for(unsigned i=0;i<96;++i)f.f32(q,i,float(int((i+h)%11)-5)/16);
+                f.p.code.push_back({op::matmul_f32_t,score,q,k});f.p.code.push_back({op::add,score,score,mask});
+                f.p.code.push_back({op::softmax,p,score});f.p.code.push_back({op::matmul_f32,o,p,v});
+            }
+            t::execution_options opts;opts.dynamic_attention=true;(void)run(f,"masked_attention",opts);
+            opts.graph=true;opts.fuse_graph=true;(void)run(f,"masked_attention",opts);
+        }
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        {
+            using namespace roots::memory;
+            auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+            mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),1u<<20);
+            // Two position-major tables of widths 2 and 3, capacity 3.
+            std::array<float,15> data{1,2,3,4,5,6,11,12,13,21,22,23,31,32,33};
+            auto table=mem.allocate("gpu",sizeof(data)),a=mem.allocate("gpu",8),b=mem.allocate("gpu",12);
+            mem.upload(table,data.data(),sizeof(data));t::resident_position_ops pos(ctx);
+            std::vector<t::position_slice> slices{{a,0,8},{b,24,12}};
+            for(unsigned i:{0u,2u,1u,0u}){
+                pos.apply(mem,table,sizeof(data),3,i,slices);
+                std::array<float,2>x{};std::array<float,3>y{};
+                mem.download(a,x.data(),sizeof(x));mem.download(b,y.data(),sizeof(y));
+                for(unsigned j=0;j<2;++j)check(x[j]==data[i*2+j],"resident position first table");
+                for(unsigned j=0;j<3;++j)check(y[j]==data[6+i*3+j],"resident position second table");
+            }
+            check(pos.metadata_bytes==48&&pos.launches==4,"position descriptor reuse");
+            rejects([&]{pos.apply(mem,table,sizeof(data),3,3,slices);});
+            rejects([&]{pos.apply(mem,table,sizeof(data),3,0,{{table,0,8}});});
+            mem.release(table);mem.release(a);mem.release(b);
         }
 #endif
         for(unsigned len:{1u,3u,32u}){

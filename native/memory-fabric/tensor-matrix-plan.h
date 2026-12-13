@@ -10,6 +10,7 @@ struct execution_options {
     uint64_t launch_mac_budget=max_work;
     bool parallel_rows=true;
     bool fast_gemv=false,shared_readonly=false,fuse_epilogues=false;
+    bool vector_gemv=false,multi_row_gemv=false,dynamic_attention=false;
     bool graph=false;
     bool fuse_graph=false;
     bool fuse_attention=true;

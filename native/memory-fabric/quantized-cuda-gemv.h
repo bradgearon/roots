@@ -243,6 +243,123 @@ CROSS_SYNC:
     tail+="    setp.ne.u32 %p3,%r2,0;\n    @%p3 bra DONE;\n";
     s.replace(start,end-start,tail);return s;
 }
+// Q6_K block stride is 210 bytes (2-aligned); each lane decodes two
+// adjacent values with naturally aligned u16 loads from the low/high
+// planes and a v2.f32 activation load. One independent warp per output
+// row; no cross-warp synchronization or shared-memory reduction.
+inline constexpr const char* q6_vector_rows_ptx=R"PTX(
+.version 7.0
+.target sm_70
+.address_size 64
+.visible .entry q6_vector_rows(.param .u64 weights,.param .u64 input,.param .u64 output,.param .u32 cols,.param .u32 rows){
+.reg .pred %p<4>;
+.reg .b32 %r<40>;
+.reg .b64 %d<16>;
+.reg .b16 %h<2>;
+.reg .f32 %f<16>;
+ld.param.u64 %d0,[weights];
+ld.param.u64 %d1,[input];
+ld.param.u64 %d2,[output];
+ld.param.u32 %r0,[cols];
+ld.param.u32 %r1,[rows];
+mov.u32 %r2,%tid.x;
+mov.u32 %r3,%ctaid.x;
+mov.u32 %r4,%ntid.x;
+shr.u32 %r4,%r4,5;
+shr.u32 %r5,%r2,5;
+mad.lo.u32 %r3,%r3,%r4,%r5;
+setp.ge.u32 %p0,%r3,%r1;
+@%p0 bra DONE;
+and.b32 %r2,%r2,31;
+shr.u32 %r4,%r0,8;
+mul.wide.u32 %d3,%r3,%r4;
+mul.lo.u64 %d3,%d3,210;
+add.u64 %d3,%d0,%d3;
+mov.u32 %r5,0;
+mov.f32 %f0,0f00000000;
+BLOCK:
+mul.wide.u32 %d4,%r5,210;
+add.u64 %d5,%d3,%d4;
+ld.global.b16 %h0,[%d5+208];
+cvt.f32.f16 %f1,%h0;
+shl.b32 %r6,%r2,1;
+PAIR:
+shr.u32 %r7,%r6,7;
+shr.u32 %r8,%r6,5;
+and.b32 %r8,%r8,3;
+and.b32 %r9,%r6,31;
+shl.b32 %r10,%r7,6;
+and.b32 %r11,%r8,1;
+shl.b32 %r11,%r11,5;
+add.u32 %r10,%r10,%r11;
+add.u32 %r10,%r10,%r9;
+cvt.u64.u32 %d6,%r10;
+add.u64 %d6,%d5,%d6;
+ld.global.u16 %r12,[%d6];
+mad.lo.u32 %r13,%r7,32,%r9;
+cvt.u64.u32 %d7,%r13;
+add.u64 %d7,%d5,%d7;
+ld.global.u16 %r14,[%d7+128];
+shr.u32 %r15,%r8,1;
+shl.b32 %r15,%r15,2;
+shl.b32 %r16,%r8,1;
+shr.u32 %r17,%r6,4;
+cvt.u64.u32 %d8,%r17;
+add.u64 %d8,%d5,%d8;
+ld.global.s8 %r18,[%d8+192];
+cvt.rn.f32.s32 %f2,%r18;
+mul.rn.f32 %f2,%f1,%f2;
+mad.lo.u32 %r19,%r5,256,%r6;
+mul.wide.u32 %d9,%r19,4;
+add.u64 %d9,%d1,%d9;
+ld.global.v2.f32 {%f3,%f4},[%d9];
+shr.u32 %r20,%r12,%r15;
+and.b32 %r20,%r20,15;
+shr.u32 %r21,%r14,%r16;
+and.b32 %r21,%r21,3;
+shl.b32 %r21,%r21,4;
+or.b32 %r20,%r20,%r21;
+sub.s32 %r20,%r20,32;
+cvt.rn.f32.s32 %f5,%r20;
+mul.rn.f32 %f5,%f2,%f5;
+fma.rn.f32 %f0,%f5,%f3,%f0;
+add.u32 %r15,%r15,8;
+add.u32 %r16,%r16,8;
+shr.u32 %r20,%r12,%r15;
+and.b32 %r20,%r20,15;
+shr.u32 %r21,%r14,%r16;
+and.b32 %r21,%r21,3;
+shl.b32 %r21,%r21,4;
+or.b32 %r20,%r20,%r21;
+sub.s32 %r20,%r20,32;
+cvt.rn.f32.s32 %f5,%r20;
+mul.rn.f32 %f5,%f2,%f5;
+fma.rn.f32 %f0,%f5,%f4,%f0;
+add.u32 %r6,%r6,64;
+setp.lt.u32 %p1,%r6,256;
+@%p1 bra PAIR;
+add.u32 %r5,%r5,1;
+setp.lt.u32 %p1,%r5,%r4;
+@%p1 bra BLOCK;
+shfl.sync.bfly.b32 %f6,%f0,16,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f6;
+shfl.sync.bfly.b32 %f6,%f0,8,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f6;
+shfl.sync.bfly.b32 %f6,%f0,4,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f6;
+shfl.sync.bfly.b32 %f6,%f0,2,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f6;
+shfl.sync.bfly.b32 %f6,%f0,1,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f6;
+setp.ne.u32 %p0,%r2,0;
+@%p0 bra DONE;
+mul.wide.u32 %d10,%r3,4;
+add.u64 %d10,%d2,%d10;
+st.global.f32 [%d10],%f0;
+DONE:
+ret;
+}
+)PTX";
 struct execution_stats {bytes packed_weight_bytes=0,input_bytes=0,output_bytes=0;double kernel_ms=0,wall_ms=0;};
 class cuda_gemv {
     using clock=std::chrono::steady_clock;

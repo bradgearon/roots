@@ -158,4 +158,53 @@ inline std::string multi_attention_ptx(){
     start=s.find("ld.param.u64 %d0,[q];");end=s.find("ld.param.u32 %r0,[length];",start);
     s.replace(start,end-start,select);return s;
 }
+// Model-owned causal masks are exactly 0 or -1e30. For finite model
+// activations, masked scores round to the sentinel and probabilities
+// underflow to zero. Skip their QK/V traffic. Preserve observable masked
+// score and probability arrays. One CTA per query head (up to eight).
+inline std::string masked_attention_ptx(){
+    std::string s=short_attention_ptx;
+    auto replace=[&](const std::string& a,const std::string& b){
+        auto at=s.find(a);if(at==std::string::npos)throw std::logic_error("masked attention template");s.replace(at,a.size(),b);
+    };
+    std::string params=".visible .entry masked_attention(";
+    for(unsigned h=0;h<8;++h)for(unsigned k=0;k<7;++k)
+        params+=".param .u64 h"+std::to_string(h)+"_"+std::to_string(k)+",";
+    params+=".param .u32 length,.param .u32 width){";
+    auto start=s.find(".visible .entry short_attention("),end=s.find("){",start);
+    s.replace(start,end+2-start,params);
+    std::string select="mov.u32 %r10,%ctaid.x;\n";
+    for(unsigned h=0;h<7;++h)select+="setp.eq.u32 %p6,%r10,"+std::to_string(h)+";\n@%p6 bra HEAD_"+std::to_string(h)+";\n";
+    select+="bra HEAD_7;\n";
+    for(unsigned h=0;h<8;++h){
+        select+="HEAD_"+std::to_string(h)+":\n";
+        for(unsigned k=0;k<7;++k)select+="ld.param.u64 %d"+std::to_string(k==6?18:k)+",[h"+std::to_string(h)+"_"+std::to_string(k)+"];\n";
+        select+="bra HEAD_READY;\n";
+    }
+    select+="HEAD_READY:\n";
+    start=s.find("ld.param.u64 %d0,[q];");end=s.find("ld.param.u32 %r0,[length];",start);
+    s.replace(start,end-start,select);
+    replace("scores[128]","scores[256]");
+    replace("mov.u32 %r5,%r3;\nmov.f32 %f0,0f00000000;",R"PTX(mul.wide.u32 %d19,%r4,4;
+add.u64 %d19,%d18,%d19;
+ld.global.f32 %f8,[%d19];
+setp.eq.f32 %p7,%f8,0ff149f2ca;
+@%p7 bra MASKED;
+mov.u32 %r5,%r3;
+mov.f32 %f0,0f00000000;)PTX");
+    // Exact -1e30 sentinel (validated by the model runner). Other
+    // finite additive-mask values still follow the ordinary arithmetic.
+    replace("setp.ne.u32 %p2,%r3,0;\n@%p2 bra NEXT_SCORE;",R"PTX(add.rn.f32 %f0,%f0,%f8;
+bra STORE_SCORE;
+MASKED:
+mov.f32 %f0,%f8;
+STORE_SCORE:
+setp.ne.u32 %p2,%r3,0;
+@%p2 bra NEXT_SCORE;)PTX");
+    replace("mad.lo.u32 %r9,%r7,%r1,%r8;",R"PTX(setp.eq.f32 %p7,%f4,0f00000000;
+@%p7 bra VALUE_NEXT;
+mad.lo.u32 %r9,%r7,%r1,%r8;)PTX");
+    replace("fma.rn.f32 %f6,%f4,%f7,%f6;\nadd.u32 %r7,%r7,1;","fma.rn.f32 %f6,%f4,%f7,%f6;\nVALUE_NEXT:\nadd.u32 %r7,%r7,1;");
+    return s;
+}
 }

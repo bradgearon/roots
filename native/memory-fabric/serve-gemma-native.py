@@ -19,6 +19,8 @@ class Decoder:
         if a.no_prepared:cmd.remove("--prepared")
         if a.gpu_embeddings:cmd.append("--gpu-embeddings")
         if a.fast_gemv:cmd.append("--fast-gemv")
+        for flag in ("vector_gemv","multi_row_gemv","dynamic_attention","gpu_positions"):
+            if getattr(a,flag):cmd.append("--"+flag.replace("_","-"))
         if a.fuse_epilogues:cmd.append("--fuse-epilogues")
         if a.no_shared_weights:cmd.append("--no-shared-weights")
         if a.gpu_greedy:cmd.append("--gpu-greedy")
@@ -101,6 +103,8 @@ def main():
     p.add_argument("--no-prepared",action="store_true")
     p.add_argument("--fuse-epilogues",action="store_true")
     p.add_argument("--fast-gemv",action="store_true")
+    for flag in ("vector-gemv","multi-row-gemv","dynamic-attention","gpu-positions"):
+        p.add_argument("--"+flag,action="store_true")
     p.add_argument("--no-shared-weights",action="store_true")
     p.add_argument("--gpu-embeddings",action="store_true")
     p.add_argument("--gpu-greedy",action="store_true")
