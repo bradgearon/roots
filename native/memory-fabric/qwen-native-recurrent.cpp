@@ -138,7 +138,7 @@ int main(int argc,char** argv){
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
-        uint64_t position=0;
+        uint64_t position=0,prefix=0;
         auto launch=[&](size_t i){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats))
@@ -166,7 +166,9 @@ int main(int argc,char** argv){
         std::vector<float> value(d),h(d),scores(vocab);
         for(;;){
             char command=0;if(!std::cin.get(command)||command=='Q')break;
-            if(command=='R'){position=0;std::cout.put('K').flush();continue;}
+            if(command=='R'){position=0;prefix=0;std::cout.put('K').flush();continue;}
+            if(command=='M'){require(position>0,"empty session prefix");prefix=position;std::cout.put('K').flush();continue;}
+            if(command=='B'){require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;}
             require(command=='S',"session command");
             uint32_t head=0;require(bool(std::cin.read(reinterpret_cast<char*>(&head),4))&&bool(std::cin.read(reinterpret_cast<char*>(value.data()),d*4)),"truncated session input");
             for(float f:value)require(std::isfinite(f),"nonfinite session input");
