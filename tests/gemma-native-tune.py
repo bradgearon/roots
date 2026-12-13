@@ -6,10 +6,12 @@ Use --max-tokens 0 to preserve the original complete request.
 """
 import argparse
 import csv
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import statistics
+import shutil
 import subprocess
 import sys
 import time
@@ -31,6 +33,36 @@ def median(rows, key):
     vals = [r[key] for r in rows if isinstance(r.get(key), (float, int))]
     return statistics.median(vals) if vals else None
 
+GPU_FIELDS = ("timestamp", "clocks.current.graphics", "clocks.current.memory",
+              "power.draw", "temperature.gpu", "utilization.gpu", "utilization.memory")
+GPU_KEYS = ("graphics_mhz", "memory_mhz", "power_w", "temperature_c",
+            "gpu_util_pct", "memory_util_pct")
+
+def gpu_samples(path, report):
+    # nvidia-smi reports local wall clock; server response end minus
+    # predicted_ms estimates the decode interval, excluding model ingress.
+    start, end = report.get("request_start_epoch_s"), report.get("request_end_epoch_s")
+    predicted = (report.get("timings") or {}).get("predicted_ms")
+    decode_start = max(start, end - predicted/1000) if (
+        isinstance(start,(int,float)) and isinstance(end,(int,float)) and
+        isinstance(predicted,(int,float)) and predicted > 0) else None
+    samples = []
+    for row in csv.reader(path.read_text(encoding="utf-8",errors="replace").splitlines()):
+        if len(row) != len(GPU_FIELDS): continue
+        try:
+            stamp = datetime.strptime(row[0].strip(), "%Y/%m/%d %H:%M:%S.%f").timestamp()
+        except ValueError:
+            continue
+        sample = {"epoch_s":stamp}
+        for key, value in zip(GPU_KEYS,row[1:]):
+            try: sample[key] = float(value.strip())
+            except ValueError: sample[key] = None
+        samples.append(sample)
+    decode = [r for r in samples if decode_start is not None and decode_start <= r["epoch_s"] <= end]
+    result = dict(samples=len(samples), decode_samples=len(decode), estimated_decode_start_epoch_s=decode_start)
+    result.update({"decode_"+key:median(decode,key) for key in GPU_KEYS})
+    return result
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("engine", "model", "map", "request-json"):
@@ -48,7 +80,11 @@ def main():
     p.add_argument("--batch", type=int, default=256)
     p.add_argument("--ubatch", type=int, default=128)
     p.add_argument("--vk-op-profile", action="store_true", help="Diagnostic scale comparison with per-operation timings; not a throughput benchmark")
+    p.add_argument("--gpu-telemetry", action="store_true", help="Sample NVIDIA clocks, power and utilization at 250 ms intervals")
+    p.add_argument("--nvidia-index", default="0", help="nvidia-smi GPU index or UUID; explicitly select the device backing Vulkan0")
     a = p.parse_args()
+    smi = shutil.which("nvidia-smi") if a.gpu_telemetry else None
+    if a.gpu_telemetry and not smi: p.error("nvidia-smi not found in PATH")
     if not (1 <= a.repeat <= 20 and 0 <= a.max_tokens < a.context and a.pause >= 0):
         p.error("invalid repeat, token cap or pause")
     if not 1 <= a.ubatch <= a.batch <= a.context:
@@ -133,10 +169,24 @@ def main():
                         "--host-storage-inflight-mib",str(max(64,hd*hc//1024))]
             print(f"Run {rep+1}/{a.repeat}: {name}", flush=True)
             with (folder/"console.log").open("wb") as log:
-                code = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
+                if smi:
+                    with (folder/"gpu-telemetry.csv").open("wb") as gpu_log:
+                        monitor = subprocess.Popen([smi,"-i",a.nvidia_index,
+                            "--query-gpu="+",".join(GPU_FIELDS),
+                            "--format=csv,noheader,nounits","-lms","250"],
+                            stdout=gpu_log,stderr=subprocess.STDOUT)
+                        try:
+                            code = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
+                        finally:
+                            if monitor.poll() is None: monitor.terminate()
+                            try: monitor.wait(timeout=5)
+                            except subprocess.TimeoutExpired: monitor.kill(); monitor.wait()
+                else:
+                    code = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
             report_path = folder/"report.json"
             r = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
             t = r.get("timings") or {}
+            gpu = gpu_samples(folder/"gpu-telemetry.csv",r) if smi else {}
             startup, request = r.get("ready_ms"), r.get("request_ms")
             complete = bool(code == 0 and r.get("request_completed") and r.get("fast_observed")
                             and not r.get("error") and t.get("prompt_n") and t.get("predicted_n")
@@ -220,8 +270,13 @@ def main():
                        q6_register_pair_observed=r.get("vk_q6_register_pair_observed"),
                        vk_op_profile_blocks=r.get("vk_op_profile_blocks"),
                        vk_op_profile_top=r.get("vk_op_profile_top"),
+                       vk_op_profile_tail_blocks=r.get("vk_op_profile_tail_blocks"),
+                       gpu_telemetry=gpu,
                        error=r.get("error") or (None if complete else "; ".join(reasons)),
                        folder=str(folder))
+            if smi:
+                print("GPU telemetry:",json.dumps(gpu),flush=True)
+                if not gpu.get("decode_samples"): print("WARNING: no timestamped decode samples; inspect gpu-telemetry.csv",flush=True)
             rows.append(row)
             (root/"runs.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
             print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","weight_local_only","host_read_ms","error")}),flush=True)
@@ -233,6 +288,10 @@ def main():
         item = dict(config=name, passed=len(group), attempted=a.repeat, inference_completed=len(observed))
         for key in ("startup_ms","prompt_tps","generation_tps","total_ms","gpu_ingress_gbps","host_read_ms","host_ingress_gbps"):
             item[key] = median(group,key)
+        if smi:
+            telemetry = [r["gpu_telemetry"] for r in group if r["gpu_telemetry"].get("decode_samples")]
+            item["gpu_decode_samples"] = sum(r["decode_samples"] for r in telemetry)
+            for key in GPU_KEYS: item["decode_"+key] = median(telemetry,"decode_"+key)
         item["unqualified_generation_tps"] = median([r for r in observed if not r["ok"]],"generation_tps")
         item["prompt_counts"] = ",".join(map(str,sorted({r["prompt_tokens"] for r in group})))
         item["output_counts"] = ",".join(map(str,sorted({r["output_tokens"] for r in group})))
@@ -247,6 +306,25 @@ def main():
         writer.writerows(summary)
     for item in summary: print(json.dumps(item),flush=True)
     if a.vk_op_profile:
+        profile_rows = []
+        for name,*_ in configs:
+            group = [r for r in rows if r["config"] == name and r["ok"] and r.get("vk_op_profile_tail_blocks")]
+            operations = {}
+            for r in group:
+                for op in r.get("vk_op_profile_top") or []:
+                    operations.setdefault(op["operation"],[]).append(
+                        {"us_per_block":op["sum_us"]/r["vk_op_profile_tail_blocks"],
+                         "calls_per_block":op["calls"]/r["vk_op_profile_tail_blocks"]})
+            for op, values in operations.items():
+                profile_rows.append(dict(config=name,operation=op,runs=len(values),
+                    median_us_per_block=median(values,"us_per_block"),
+                    median_calls_per_block=median(values,"calls_per_block")))
+        if profile_rows:
+            with (root/"operation-summary.csv").open("w",encoding="utf-8",newline="") as out:
+                writer = csv.DictWriter(out,fieldnames=list(profile_rows[0]))
+                writer.writeheader()
+                writer.writerows(profile_rows)
+            print("Operation summary:",root/"operation-summary.csv")
         print("DIAGNOSTIC ONLY: instrumentation affects throughput; inspect runs.json and server.log for operation timings.")
     print("Summary:",root/"summary.csv")
     return 0 if all(item["passed"] == a.repeat for item in summary) else 1
