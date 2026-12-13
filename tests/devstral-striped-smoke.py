@@ -89,6 +89,7 @@ def main():
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
+    p.add_argument("--vk-op-profile",action="store_true",help="Diagnostic Vulkan per-operation timestamps; not a throughput benchmark")
     p.add_argument("--vk-mmvq",choices=("auto","force","disable"),default="auto",help="Vulkan quantized matrix-vector dispatch")
     p.add_argument("--vk-submit-nodes",type=int,default=0,help="Vulkan graph submission node limit; 0 uses engine default")
     p.add_argument("--weight-local-only",action="store_true",help="Strict device-local sector weights; leave ordinary Vulkan allocations host-visible eligible")
@@ -141,7 +142,7 @@ def main():
     native=a.placement=="native"
     if not 0<=a.vk_submit_nodes<=4096:
         p.error("Vulkan submission node limit must be 0..4096")
-    if (a.vk_mmvq!="auto" or a.vk_submit_nodes) and not a.device.startswith("Vulkan"):
+    if (a.vk_mmvq!="auto" or a.vk_submit_nodes or a.vk_op_profile) and not a.device.startswith("Vulkan"):
         p.error("Vulkan dispatch controls require a Vulkan device")
     if not 1<=a.ubatch<=a.batch<=a.context:
         p.error("require 1 <= ubatch <= batch <= context")
@@ -253,7 +254,8 @@ def main():
               "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH",
               "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM","GGML_VK_PREFER_HOST_MEMORY","GGML_VK_ALLOW_SYSMEM_FALLBACK",
               "GGML_VK_DISABLE_FUSION","GGML_VK_DISABLE_GRAPH_OPTIMIZE","GGML_VK_MAX_NODES_PER_SUBMIT",
-              "GGML_VK_FORCE_MMVQ","GGML_VK_DISABLE_MMVQ"):
+              "GGML_VK_FORCE_MMVQ","GGML_VK_DISABLE_MMVQ",
+              "GGML_VK_PERF_LOGGER","GGML_VK_PERF_LOGGER_FREQUENCY","GGML_VK_PERF_LOGGER_CONCURRENT"):
         env.pop(k,None)
     env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
                WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
@@ -300,6 +302,9 @@ def main():
         env["GGML_VK_FORCE_MMVQ" if a.vk_mmvq=="force" else "GGML_VK_DISABLE_MMVQ"]="1"
     if a.vk_submit_nodes:
         env["GGML_VK_MAX_NODES_PER_SUBMIT"]=str(a.vk_submit_nodes)
+    if a.vk_op_profile:
+        env["GGML_VK_PERF_LOGGER"]="1"
+        env["GGML_VK_PERF_LOGGER_FREQUENCY"]="1"
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
         # custom path, including striped host loading and sector allocation.
@@ -356,7 +361,8 @@ def main():
                   host_visible_vram_requested=a.host_visible_vram,
                   host_visible_vram_disabled=disable_visible,
                   weight_local_only_requested=a.weight_local_only,
-                  vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes)
+                  vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes,
+                  vk_op_profile_requested=a.vk_op_profile)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
@@ -654,6 +660,37 @@ def main():
         report["shared_storage_warning"]="Shared publication not qualified; inspect readiness and fallback logs."
     if a.load_order!="file" and not report["load_order_rows"]:
         report["load_order_warning"]="Layer ordering requested but no native ordering telemetry observed."
+    if a.vk_op_profile:
+        # Keep only complete timing blocks. Last blocks describe late
+        # request execution, not necessarily one graph per output token.
+        blocks=[]
+        block=None
+        number=r"[\d.eE+-]+"
+        for line in text.splitlines():
+            if "Vulkan Timings:" in line:
+                block=[]
+            elif block is not None:
+                total=re.search(r"Total time:\s*("+number+r") us\.",line)
+                if total:
+                    blocks.append(block)
+                    block=None
+                    continue
+                op=re.search(r"^(.+?):\s*(\d+)\s*x\s*"+number+r"\s*us\s*=\s*("+number+r")\s*us",line.strip())
+                if op:
+                    block.append((op[1],int(op[2]),float(op[3])))
+        tail=blocks[-32:]
+        sums={}
+        for b in tail:
+            for name,count,us in b:
+                row=sums.setdefault(name,{"operation":name,"calls":0,"sum_us":0.0})
+                row["calls"]+=count
+                row["sum_us"]+=us
+        report["vk_op_profile_blocks"]=len(blocks)
+        report["vk_op_profile_tail_blocks"]=len(tail)
+        report["vk_op_profile_top"]=sorted(sums.values(),key=lambda r:r["sum_us"],reverse=True)[:30]
+        report["vk_op_profile_note"]="Diagnostic only; summed dispatch timings may overlap, tail blocks are not per-token wall times. Raw server.log retains all blocks."
+        if not tail or not sums:
+            report["vk_op_profile_warning"]="No complete Vulkan operation timings parsed; inspect server.log."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
