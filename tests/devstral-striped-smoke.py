@@ -90,6 +90,7 @@ def main():
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
     p.add_argument("--vk-op-profile",action="store_true",help="Diagnostic Vulkan per-operation timestamps; not a throughput benchmark")
+    p.add_argument("--vk-q6-packed-scales",action="store_true",help="Experimental packed signed 16-bit Q6_K scale loads")
     p.add_argument("--vk-q6-direct-scales",action="store_true",help="Experimental NVIDIA Q6_K single-column direct scale loads instead of scale-cache barriers")
     p.add_argument("--vk-q6-wg",choices=("auto","small","large","ffn-large"),default="auto",help="Experimental NVIDIA Q6_K single-column workgroup selection")
     p.add_argument("--vk-q6-rows",type=int,choices=(0,1,2,4),default=0,help="Experimental NVIDIA Q6_K single-column rows per workgroup; 0 uses upstream default")
@@ -154,7 +155,9 @@ def main():
         p.error("require 1 <= ubatch <= batch <= context")
     if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
         p.error("host-visible VRAM policy requires Vulkan")
-    if (a.vk_q6_rows or a.vk_q6_wg!="auto" or a.vk_q6_direct_scales) and (a.normal_engine or not a.device.startswith("Vulkan") or a.vk_mmvq=="force"):
+    if a.vk_q6_packed_scales and a.vk_q6_direct_scales:
+        p.error("choose direct or packed Q6_K scales, not both")
+    if (a.vk_q6_rows or a.vk_q6_wg!="auto" or a.vk_q6_direct_scales or a.vk_q6_packed_scales) and (a.normal_engine or not a.device.startswith("Vulkan") or a.vk_mmvq=="force"):
         p.error("Q6 tuning requires patched Vulkan and non-forced MMVQ")
     if a.weight_local_only and (not native or a.normal_engine or a.mapped_gpu or
                                 not a.device.startswith("Vulkan") or a.gpu_layers in ("0","auto") or
@@ -320,6 +323,7 @@ def main():
     if a.vk_submit_nodes:
         env["GGML_VK_MAX_NODES_PER_SUBMIT"]=str(a.vk_submit_nodes)
     if a.vk_q6_direct_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="1"
+    if a.vk_q6_packed_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="2"
     if a.vk_q6_rows: env["WDS_NVME_Q6_ROWS"]=str(a.vk_q6_rows)
     if a.vk_q6_wg!="auto": env["WDS_NVME_Q6_WG"]=a.vk_q6_wg
     if a.vk_op_profile:
@@ -385,7 +389,8 @@ def main():
                   vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes,
                   vk_op_profile_requested=a.vk_op_profile,vk_q6_rows_requested=a.vk_q6_rows,
                   vk_q6_wg_requested=a.vk_q6_wg,
-                  vk_q6_direct_scales_requested=a.vk_q6_direct_scales)
+                  vk_q6_direct_scales_requested=a.vk_q6_direct_scales,
+                  vk_q6_packed_scales_requested=a.vk_q6_packed_scales)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
@@ -784,6 +789,11 @@ def main():
     if a.vk_q6_direct_scales and not report["vk_q6_direct_scales_configured"]:
         report["fast_observed"]=False
         report["vk_q6_direct_scales_warning"]="Requested direct-scale specialization not configured; rebuild patched shaders and NVIDIA Vulkan engine."
+    report["vk_q6_scale_modes_observed"]=[int(n) for n in re.findall(r"roots q6 scale mode: mode=(\d+)",text)]
+    report["vk_q6_packed_scales_configured"]=2 in report["vk_q6_scale_modes_observed"]
+    if a.vk_q6_packed_scales and not report["vk_q6_packed_scales_configured"]:
+        report["fast_observed"]=False
+        report["vk_q6_packed_scales_warning"]="Requested packed-scale specialization not configured; rebuild patched NVIDIA Vulkan engine and shaders."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
