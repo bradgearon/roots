@@ -26,6 +26,7 @@ inline void frames(program& p,uint16_t pcm,uint16_t dst,uint64_t hop){
     auto n=extent(p,pcm);auto v=reg(p,dst);(void)extent(p,dst);
     require(v.rank==2&&hop&&v.shape[1]<=n&&(v.shape[0]-1)<=(n-v.shape[1])/hop,"audio framing");
     disjoint_scratch(p,{pcm},{dst});
+    if(v.shape[0]>64&&hop<=16777216){append(p,[&](program& c){emit(c,op::window_pack,dst,pcm,none,float(hop));});return;}
     append(p,[&](program& c){for(uint64_t i=0;i<v.shape[0];++i){
         auto a=slice(c,pcm,i*hop,v.shape[1]),d=slice(c,dst,i*v.shape[1],v.shape[1]);emit(c,op::copy,d,a);
     }});
@@ -94,7 +95,8 @@ inline void conv1d(program& p,conv_regs r,uint64_t kernel,uint64_t stride=1,uint
     else require(r.ones==none&&r.bias_temp==none,"unexpected audio bias scratch");
     disjoint_scratch(p,{r.input,r.weights,r.bias,r.ones},scratch);
     append(p,[&](program& c){
-        for(uint64_t i=0;i<rows;++i){
+        if(dilation==1&&rows>64&&stride<=16777216/cin)emit(c,op::window_pack,r.patches,r.input,none,float(stride*cin));
+        else for(uint64_t i=0;i<rows;++i){
             if(dilation==1){auto d=slice(c,r.patches,i*kernel*cin,kernel*cin),a=slice(c,r.input,i*stride*cin,kernel*cin);emit(c,op::copy,d,a);}
             else for(uint64_t k=0;k<kernel;++k){auto d=slice(c,r.patches,(i*kernel+k)*cin,cin),a=slice(c,r.input,(i*stride+k*dilation)*cin,cin);emit(c,op::copy,d,a);}
         }
