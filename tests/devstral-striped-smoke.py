@@ -807,6 +807,12 @@ def main():
     if a.early_layer_chain and not a.early_layer_chain_reuse and not report["early_chain_observed"]:
         report["fast_observed"]=False
         report["early_chain_warning"]="No additional contiguous exact live-equivalent layer retired during ingress."
+    report["early_prefix_publication_rows"]=re.findall(r"roots early prefix published: ([^\r\n]+)",text)
+    report["early_prefix_layer_zero_kv_rows"]=re.findall(r"roots early prefix layer zero KV: ([^\r\n]+)",text)
+    report["early_prefix_admission_rows"]=re.findall(r"roots early prefix admission: ([^\r\n]+)",text)
+    report["early_prefix_lookup_rows"]=re.findall(r"roots early prefix lookup: ([^\r\n]+)",text)
+    report["early_prefix_parameter_rows"]=re.findall(r"roots early prefix parameter: ([^\r\n]+)",text)
+    report["early_prefix_fresh_rejections"]=re.findall(r"roots early prefix fresh reject: ([^\r\n]+)",text)
     report["early_prefix_reuse_requested"]=a.early_layer_chain_reuse
     report["early_prefix_reused_rows"]=[
         dict(layer=int(l),tokens=int(n),elements=int(e),kv_elements=int(k))

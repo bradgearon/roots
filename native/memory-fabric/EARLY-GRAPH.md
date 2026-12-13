@@ -263,3 +263,10 @@ A separate comparison run is required for numerical qualification; a
 reuse run reports actual supplied graph inputs and completed request,
 not new live-equivalence measurements. Compare generated tokens to the
 ordinary control. No GPU-prefix execution or general prefix caching.
+
+The first full-prefix reuse run retired all ten layers but supplied zero
+cached boundaries. Add explicit KV publication counts, layer-zero KV
+reference equality, first failed graph-admission predicate, cache lookup
+and parameter mismatch reasons, and first differing fresh mask/slot.
+Require the ordinary cache index tensors to have one element per token
+before building the temporary index probe. No semantic guard is relaxed.

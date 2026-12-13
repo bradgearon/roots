@@ -3166,3 +3166,85 @@ bool roots_prefix_fresh_mask(const llama_kv_cache_context* kv,const llama_ubatch
         ggml_tensor * inpSA = inpL;
 '@
 }
+
+# Explain every admission rejection without relaxing any semantic guard.
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_admission_v2' {
+    param($s)
+    $s=Replace-One $s @'
+    bool roots_prefix_active=wds_early_prefix_request_graph&&std::getenv("WDS_NVME_EARLY_PREFIX_REUSE")&&
+        ubatch.token&&!ubatch.embd&&!ubatch.is_mixed()&&ubatch.pos&&ubatch.n_seqs_unq==1&&
+        ubatch.n_tokens>1&&ubatch.n_tokens<=128&&cparams.n_seq_max==1&&cparams.causal_attn&&
+        cparams.flash_attn&&!cparams.training&&!cparams.warmup&&!cparams.cb_eval&&
+        !t_cond&&loras&&loras->empty()&&!hdmd&&
+        (!prec_policy||(prec_policy->prec_acc.empty()&&prec_policy->prec_src1.empty()))&&
+        !inp_attn->self_k_rot&&!inp_attn->self_v_rot&&
+        inp_attn->mctx->type_k()==GGML_TYPE_F16&&inp_attn->mctx->type_v()==GGML_TYPE_F16&&
+        res->t_inp_embd&&res->t_inp_embd->op==GGML_OP_NONE&&
+        (res->t_inp_embd->flags&GGML_TENSOR_FLAG_INPUT)&&
+        hparams.f_embedding_scale==0.0f&&hparams.n_embd_inp()==n_embd;
+    if(roots_prefix_active){
+        for(uint32_t i=0;i<ubatch.n_tokens;++i)
+            if(ubatch.pos[i]!=int32_t(i))roots_prefix_active=false;
+        if(roots_prefix_active)roots_prefix_active=roots_prefix_fresh_mask(inp_attn->mctx,ubatch);
+    }
+'@ @'
+    // roots_early_prefix_admission_v2: first failed predicate, actual request only.
+    const char* prefix_reason="accepted";
+    const bool prefix_requested=std::getenv("WDS_NVME_EARLY_PREFIX_REUSE")!=nullptr;
+    if(!prefix_requested)prefix_reason="disabled";
+    else if(!wds_early_prefix_request_graph)prefix_reason="not_request_graph";
+    else if(!ubatch.token||ubatch.embd||ubatch.is_mixed()||!ubatch.pos||
+            ubatch.n_seqs_unq!=1||ubatch.n_tokens<=1||ubatch.n_tokens>128)prefix_reason="batch";
+    else if(cparams.n_seq_max!=1)prefix_reason="n_seq_max";
+    else if(!cparams.causal_attn)prefix_reason="noncausal";
+    else if(!cparams.flash_attn)prefix_reason="flash_attn";
+    else if(cparams.training||cparams.warmup||cparams.cb_eval)prefix_reason="context_mode";
+    else if(t_cond||!loras||!loras->empty()||hdmd)prefix_reason="adapter";
+    else if(prec_policy&&(!prec_policy->prec_acc.empty()||!prec_policy->prec_src1.empty()))prefix_reason="precision";
+    else if(inp_attn->self_k_rot||inp_attn->self_v_rot)prefix_reason="kv_rotation";
+    else if(inp_attn->mctx->type_k()!=GGML_TYPE_F16||inp_attn->mctx->type_v()!=GGML_TYPE_F16)prefix_reason="kv_type";
+    else if(!res->t_inp_embd||res->t_inp_embd->op!=GGML_OP_NONE||
+            !(res->t_inp_embd->flags&GGML_TENSOR_FLAG_INPUT)||
+            hparams.f_embedding_scale!=0.0f||hparams.n_embd_inp()!=n_embd)prefix_reason="embedding";
+    else if(!inp_attn->get_k_idxs()||!inp_attn->get_v_idxs()||
+            inp_attn->get_k_idxs()->ne[0]!=ubatch.n_tokens||
+            inp_attn->get_v_idxs()->ne[0]!=ubatch.n_tokens)prefix_reason="kv_index_shape";
+    else {
+        for(uint32_t i=0;i<ubatch.n_tokens;++i)
+            if(ubatch.pos[i]!=int32_t(i)){prefix_reason="positions";break;}
+        if(std::strcmp(prefix_reason,"accepted")==0&&!roots_prefix_fresh_mask(inp_attn->mctx,ubatch))
+            prefix_reason="fresh_mask";
+    }
+    bool roots_prefix_active=std::strcmp(prefix_reason,"accepted")==0;
+    if(prefix_requested&&ubatch.n_tokens>1)
+        std::fprintf(stderr,"roots early prefix admission: tokens=%u selected=%d reason=%s request_graph=%d n_seq_max=%u kv=%u\n",
+            ubatch.n_tokens,int(roots_prefix_active),prefix_reason,int(wds_early_prefix_request_graph),
+            unsigned(cparams.n_seq_max),unsigned(inp_attn->mctx->get_n_kv()));
+'@
+    $s=Replace-One $s '        if(k[i]!=int64_t(i)||v[i]!=int64_t(i))return false;' @'
+        if(k[i]!=int64_t(i)||v[i]!=int64_t(i)){
+            std::fprintf(stderr,"roots early prefix fresh reject: reason=slots row=%zu k=%lld v=%lld\n",
+                i,(long long)k[i],(long long)v[i]);
+            return false;
+        }
+'@
+    $s=Replace-One $s '            if(m[i*256+j]!=(j<=i?0.0f:-INFINITY))return false;' @'
+            if(m[i*256+j]!=(j<=i?0.0f:-INFINITY)){
+                std::fprintf(stderr,"roots early prefix fresh reject: reason=mask row=%zu col=%zu value=%.9g\n",i,j,double(m[i*256+j]));
+                return false;
+            }
+'@
+    $s=Replace-One $s '    if(!kv||kv->get_n_kv()!=256||!b.n_tokens||b.n_tokens>128)return false;' @'
+    if(!kv||kv->get_n_kv()!=256||!b.n_tokens||b.n_tokens>128){
+        std::fprintf(stderr,"roots early prefix fresh reject: reason=geometry kv=%u tokens=%u\n",
+            kv?kv->get_n_kv():0,b.n_tokens);
+        return false;
+    }
+'@
+    $s=Replace-One $s '            roots_prefix_active=false; // no gaps in the prefix' @'
+            if(cvec->tensor_for(il)!=nullptr)
+                std::fprintf(stderr,"roots early prefix lookup: layer=%d selected=0 reason=control_vector\n",il);
+            roots_prefix_active=false; // no gaps in the prefix
+'@
+    Replace-One $s "#include <algorithm>`nnamespace {" "#include <algorithm>`n#include <cstring>`nnamespace {"
+}

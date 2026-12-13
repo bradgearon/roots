@@ -1467,8 +1467,12 @@ struct wds_vulkan_bar_loader::impl {
                                         early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
                                     if(retired&&match&&(enabled("WDS_NVME_EARLY_LAYER_COMPARE")||enabled("WDS_NVME_EARLY_LAYER_REUSE")||enabled("WDS_NVME_EARLY_PREFIX_REUSE"))){
                                         scope->early_layer_rows=early.values;
-                                        if(enabled("WDS_NVME_EARLY_PREFIX_REUSE")&&!early.prefix_kv.empty()&&early.prefix_kv==reference.prefix_kv)
-                                            scope->early_prefix_kv.push_back(early.prefix_kv);
+                                        if(enabled("WDS_NVME_EARLY_PREFIX_REUSE")){
+                                            const bool kv_match=!early.prefix_kv.empty()&&early.prefix_kv==reference.prefix_kv;
+                                            std::fprintf(stderr,"roots early prefix layer zero KV: elements=%zu reference=%zu match=%d\n",
+                                                early.prefix_kv.size(),reference.prefix_kv.size(),int(kv_match));
+                                            if(kv_match)scope->early_prefix_kv.push_back(early.prefix_kv);
+                                        }
                                     }
                                 }
                             } catch(const std::exception& e){
@@ -2024,6 +2028,10 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(enabled("WDS_NVME_EARLY_QKV_REUSE"))
         std::fprintf(stderr,"roots early QKV published: tokens=%zu weights=%zu elements=%zu\n",
             early_prompt_tokens.size(),early_qkv_weights.size(),early_qkv_rows.size());
+    if(enabled("WDS_NVME_EARLY_PREFIX_REUSE"))
+        std::fprintf(stderr,"roots early prefix published: tokens=%zu layers=%zu kv_layers=%zu chain_specs=%zu\n",
+            early_prompt_tokens.size(),early_layer_rows.empty()?size_t(0):early_chain_rows.size()+1,
+            early_prefix_kv.size(),early_chain.size());
     r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention),std::move(early_chain_trace_rope),std::move(early_chain),std::move(early_prefix_kv)};
 }
 const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
@@ -2061,27 +2069,94 @@ bool wds_early_chain_trace_lookup(const ggml_tensor* weight,const int32_t* token
 }
 bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t il,
         const wds_early_chain_spec& actual,std::vector<float>* rows,std::vector<float>* kv){
-    if(!weight||!tokens||!n||n>128)return false;
+    const auto reject=[&](const char* why){
+        std::fprintf(stderr,"roots early prefix lookup: layer=%zu selected=0 reason=%s\n",il,why);
+        return false;
+    };
+    if(!weight||!tokens||!n||n>128)return reject("invalid_input");
     auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
     const auto it=r.entries.find(weight);
-    if(it==r.entries.end())return false;
+    if(it==r.entries.end())return reject("registry_miss");
     const auto& e=it->second;
-    if(e.tokens.size()!=n||!std::equal(e.tokens.begin(),e.tokens.end(),tokens)||
-       il>=e.prefix_kv.size()||(il&&(il>e.chain_rows.size()||il>e.chain_specs.size())))return false;
+    if(e.tokens.size()!=n||!std::equal(e.tokens.begin(),e.tokens.end(),tokens))return reject("tokens");
+    if(il>=e.prefix_kv.size())return reject("kv_prefix_end");
+    if(il&&(il>e.chain_rows.size()||il>e.chain_specs.size()))return reject("activation_prefix_end");
     const auto& a=il?e.chain_specs[il-1].layer:e.layer_spec;
     const auto& q=il?e.chain_specs[il-1].qkv:e.qkv_weights;
     const auto& b=actual.layer;
     const auto& x=il?e.chain_rows[il-1]:e.layer_rows;
     const auto& k=e.prefix_kv[il];
-    if(q!=actual.qkv||a.weights!=b.weights||a.head_dim!=b.head_dim||a.heads!=b.heads||
-       a.kv_heads!=b.kv_heads||a.ctx_orig!=b.ctx_orig||a.eps!=b.eps||a.base!=b.base||
-       a.scale!=b.scale||a.ext_factor!=b.ext_factor||a.attn_factor!=b.attn_factor||
-       a.beta_fast!=b.beta_fast||a.beta_slow!=b.beta_slow||a.kq_scale!=b.kq_scale||
-       a.temp_scale!=b.temp_scale||a.temp_offset!=b.temp_offset||a.temp_length!=b.temp_length||
-       a.temp_pow!=b.temp_pow||x.size()!=n*size_t(weight->ne[0])||
-       k.size()!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return false;
+    if(q!=actual.qkv)return reject("qkv_identity");
+    if(a.weights!=b.weights)return reject("layer_weight_identity");
+    if(a.head_dim!=b.head_dim){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=head_dim cached=%.9g live=%.9g\n",il,double(a.head_dim),double(b.head_dim));
+        return reject("head_dim");
+    }
+    if(a.heads!=b.heads){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=heads cached=%.9g live=%.9g\n",il,double(a.heads),double(b.heads));
+        return reject("heads");
+    }
+    if(a.kv_heads!=b.kv_heads){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=kv_heads cached=%.9g live=%.9g\n",il,double(a.kv_heads),double(b.kv_heads));
+        return reject("kv_heads");
+    }
+    if(a.ctx_orig!=b.ctx_orig){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=ctx_orig cached=%.9g live=%.9g\n",il,double(a.ctx_orig),double(b.ctx_orig));
+        return reject("ctx_orig");
+    }
+    if(a.eps!=b.eps){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=eps cached=%.9g live=%.9g\n",il,double(a.eps),double(b.eps));
+        return reject("eps");
+    }
+    if(a.base!=b.base){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=base cached=%.9g live=%.9g\n",il,double(a.base),double(b.base));
+        return reject("base");
+    }
+    if(a.scale!=b.scale){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=scale cached=%.9g live=%.9g\n",il,double(a.scale),double(b.scale));
+        return reject("scale");
+    }
+    if(a.ext_factor!=b.ext_factor){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=ext_factor cached=%.9g live=%.9g\n",il,double(a.ext_factor),double(b.ext_factor));
+        return reject("ext_factor");
+    }
+    if(a.attn_factor!=b.attn_factor){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=attn_factor cached=%.9g live=%.9g\n",il,double(a.attn_factor),double(b.attn_factor));
+        return reject("attn_factor");
+    }
+    if(a.beta_fast!=b.beta_fast){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=beta_fast cached=%.9g live=%.9g\n",il,double(a.beta_fast),double(b.beta_fast));
+        return reject("beta_fast");
+    }
+    if(a.beta_slow!=b.beta_slow){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=beta_slow cached=%.9g live=%.9g\n",il,double(a.beta_slow),double(b.beta_slow));
+        return reject("beta_slow");
+    }
+    if(a.kq_scale!=b.kq_scale){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=kq_scale cached=%.9g live=%.9g\n",il,double(a.kq_scale),double(b.kq_scale));
+        return reject("kq_scale");
+    }
+    if(a.temp_scale!=b.temp_scale){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=temp_scale cached=%.9g live=%.9g\n",il,double(a.temp_scale),double(b.temp_scale));
+        return reject("temp_scale");
+    }
+    if(a.temp_offset!=b.temp_offset){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=temp_offset cached=%.9g live=%.9g\n",il,double(a.temp_offset),double(b.temp_offset));
+        return reject("temp_offset");
+    }
+    if(a.temp_length!=b.temp_length){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=temp_length cached=%.9g live=%.9g\n",il,double(a.temp_length),double(b.temp_length));
+        return reject("temp_length");
+    }
+    if(a.temp_pow!=b.temp_pow){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=temp_pow cached=%.9g live=%.9g\n",il,double(a.temp_pow),double(b.temp_pow));
+        return reject("temp_pow");
+    }
+    if(x.size()!=n*size_t(weight->ne[0]))return reject("activation_shape");
+    if(k.size()!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return reject("kv_shape");
     if(rows)*rows=x;
     if(kv)*kv=k;
+    std::fprintf(stderr,"roots early prefix lookup: layer=%zu selected=1 reason=accepted\n",il);
     return true;
 }
 bool wds_early_chain_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t layer,std::vector<float>* rows){
