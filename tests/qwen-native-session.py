@@ -7,6 +7,7 @@ are private. Codec integration uses separately warmed native programs.
 """
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import os
 import pathlib
@@ -305,12 +306,46 @@ def write_wav(path,pcm):
         out.setnchannels(1);out.setsampwidth(2);out.setframerate(24000)
         out.writeframes(np.round(np.clip(pcm,-1,1)*32767).astype("<i2").tobytes())
 
+def cached_voice(a):
+    if a.voice:
+        return np.fromfile(a.voice,dtype="<f4")
+    # A content-addressed local cache. Include the checkpoint and the
+    # native extractor build so model or implementation changes invalidate it.
+    h=hashlib.sha256(b"roots-qwen-speaker-v1")
+    for path in (a.model,a.reference,a.build/"roots-tensor-audio-cuda-check.exe",
+                 ROOT/"tests/prepare-qwen-native-speaker.py"):
+        with path.open("rb") as f:
+            for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    cache=a.work/"voice-cache";cache.mkdir(exist_ok=True)
+    target=cache/(h.hexdigest()+".f32")
+    if target.is_file():
+        v=np.fromfile(target,dtype="<f4")
+        if v.size==1024 and np.isfinite(v).all():
+            print("qwen_voice_cache_hit=yes",flush=True)
+            return v
+    with tempfile.TemporaryDirectory(prefix="voice-",dir=a.work) as name:
+        folder=pathlib.Path(name);fixture=folder/"speaker.bin";embedding=folder/"speaker.f32"
+        with (a.work/"speaker-preparation.log").open("wb") as log:
+            subprocess.run([sys.executable,str(ROOT/"tests/prepare-qwen-native-speaker.py"),
+                "--model",str(a.model),"--reference",str(a.reference),"--output",str(fixture)],
+                check=True,stdout=log,stderr=subprocess.STDOUT)
+        with (a.work/"speaker-extraction.log").open("wb") as log:
+            subprocess.run([str(a.build/"roots-tensor-audio-cuda-check.exe"),"--speaker-fixture",str(fixture),"2",str(embedding)],
+                check=True,stdout=log,stderr=subprocess.STDOUT)
+        v=np.fromfile(embedding,dtype="<f4")
+        if v.size!=1024 or not np.isfinite(v).all(): raise RuntimeError("invalid native speaker cache")
+        os.replace(embedding,target)
+    print("qwen_voice_cache_hit=no extraction_runs=1",flush=True)
+    return v
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build",type=pathlib.Path,required=True,help="directory containing native Release executables")
     p.add_argument("--model",type=pathlib.Path,required=True)
     p.add_argument("--codec",type=pathlib.Path,required=True)
-    p.add_argument("--voice",type=pathlib.Path,required=True,help="private native speaker embedding F32")
+    voice=p.add_mutually_exclusive_group(required=True)
+    voice.add_argument("--voice",type=pathlib.Path,help="private native speaker embedding F32")
+    voice.add_argument("--reference",type=pathlib.Path,help="local 24 kHz reference WAV; extract and cache at startup")
     p.add_argument("--work",type=pathlib.Path,required=True)
     p.add_argument("--text",default="Hello, welcome to the light.")
     p.add_argument("--frames",type=int,default=16)
@@ -320,8 +355,8 @@ def main():
     a=p.parse_args()
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
-    model=Model(a.model);voice=np.fromfile(a.voice,dtype="<f4")
     start=time.perf_counter()
+    model=Model(a.model);voice=cached_voice(a)
     with TTS(a.build,model,a.codec,voice,a.work,a.frames) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         def request(text,number):
