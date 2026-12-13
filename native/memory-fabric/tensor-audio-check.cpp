@@ -31,13 +31,16 @@ struct fixture{
             mem.upload(addr,data[i].data(),n);bindings.push_back({uint64_t(i)+1,addr,n,writable[i]});
         }
         t::cuda_executor exec(ctx);t::execution_options opts;
-        auto gpu=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts);
+        for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
+        for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
+        auto gpu=exec.execute(mem,scheduled,bindings,route,true,opts);
         check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
             for(size_t j=0;j<v.size();++j)check(std::isfinite(v[j])&&std::abs(v[j]-ref[i][j])<.002f,"audio CUDA parity");
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
+        }
 #endif
         data=std::move(ref);
     }
@@ -72,6 +75,12 @@ int main(){
         auto q=f.add(1,2,{1,0}),k=f.add(2,2,{1,0,0,1}),v=f.add(2,1,{2,4});
         auto scores=f.add(1,2),att=f.add(1,1);
         a::cross_attention(f.p,{q,k,v,scores,att});
+        auto nx=f.add(2,2,{1,3,2,4}),ny=f.add(2,2),sq=f.add(2,2),expanded=f.add(2,2);
+        auto rows=f.add(2,1),rowtemp=f.add(2,1),onesc=f.add(1,2,{1,1}),onest=f.add(2,1,{1,1});
+        auto gamma=f.add(1,2,{2,3}),beta=f.add(1,2,{1,-1});
+        a::layer_norm(f.p,{nx,ny,sq,expanded,rows,rowtemp,onesc,onest,gamma,beta});
+        auto sx=f.add(2,2,{0,.5f,1,1.5f}),sy=f.add(2,2),sa=f.add(1,2,{0,0}),sb=f.add(1,2,{0,0}),sat=f.add(2,2),sbt=f.add(2,2);
+        a::snake_beta(f.p,{sx,sy,sa,sb,onest,sat,sbt});
         const auto prior=f.p.code.size();bool rejected=false;
         try{a::frames(f.p,pcm,fr,99);}catch(const std::exception&){rejected=true;}
         check(rejected&&f.p.code.size()==prior,"invalid geometry accepted or mutated plan");
@@ -83,6 +92,10 @@ int main(){
         f.expect(out,expected,.0001f);
         f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
         f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
+        auto inv=1.f/std::sqrt(1.f+1e-5f);
+        f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
+        std::vector<float> snake;for(float v:{0.f,.5f,1.f,1.5f})snake.push_back(v+std::sin(v)*std::sin(v));
+        f.expect(sy,snake);
         std::cout<<"audio_macro_assembly_validated=yes\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }
