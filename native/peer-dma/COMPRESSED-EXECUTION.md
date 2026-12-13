@@ -117,3 +117,26 @@ quality to a full DeepSeek model.
   https://docs.kernel.org/driver-api/dma-buf.html
 - Windows unbuffered I/O alignment:
   https://learn.microsoft.com/windows/win32/fileio/file-buffering
+
+## Real MoE routes (local worker)
+
+A focused owner-only workflow discovers GGUF MoE metadata in R:/models/llm,
+R:/models and a bounded R: traversal, or uses ROOTS_LLAMA_MOE if configured.
+It selects the smallest eligible single-file MoE with a conservative
+physical RAM limit (60% available minus 2 GiB, capped at 64 GiB).
+Stock CPU-only capture uses the pinned llama probe and five fixed prompts.
+Actual selected expert IDs are compared across observed named expert
+projections before grouped replay; an inconsistent grouping rejects.
+Per-layer expert sizes sum the observed GGML packed expert strides.
+Shared/non-routed weights, workspace and KV are not included.
+The original probe is changed only for route capture, but its source hash
+will invalidate the old preferred RFF1 cache on the next preferred build.
+
+The replay compares GPU-demand LRU, cost-selected CPU/GPU placement and
+causal prior-token prefetch with 2/4/8 GiB GPU expert-cache scenarios
+and 16 GiB RAM. Immutable GPU eviction does not write back. Speculation
+does not evict demand residents. Actual source strides and router IDs are
+used; bandwidth, effective kernel rates and activation sizes are explicitly
+assumed scenario inputs. Serial modeled times are not observed inference
+latencies. This does not yet dispatch live compressed expert execution.
+No model is downloaded or modified, and temporary route traces remain local.

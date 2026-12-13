@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <cstring>
+#include <cstdlib>
 #include "row-feedback.h"
 #include "ffn-executable.h"
 namespace ra=roots::rct::assembly;
@@ -205,6 +206,8 @@ struct LayerProbe {
     unsigned prompt=0,step=0;
     std::set<unsigned> seen;
     std::vector<RouteRow> routes;
+    std::map<unsigned,std::map<std::string,std::uint64_t>> route_sizes;
+    std::map<unsigned,std::vector<RouteRow>> route_current;
     std::exception_ptr failure;
     Matrix* match(const ggml_tensor* t){
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return nullptr;
@@ -222,8 +225,14 @@ struct LayerProbe {
         return p>4&&p<name.size()&&name[p]=='.'?int(layer):-1;
     }
     void capture_route(ggml_tensor* t,unsigned layer){
-        if(!seen.insert(layer).second)return;
+        const bool first=seen.insert(layer).second;
         const auto* ids=t->src[2];const auto* w=t->src[0];
+        require(w->ne[3]==1&&w->nb[2]>0&&w->nb[2]<=std::uint64_t(1)<<40,"expert stride geometry");
+        auto& sizes=route_sizes[layer];
+        auto entry=sizes.emplace(ggml_get_name(w),std::uint64_t(w->nb[2]));
+        require(entry.second||entry.first->second==w->nb[2],"expert stride changed");
+        auto& current=route_current[layer];
+        if(first)current.clear();
         require(ids->type==GGML_TYPE_I32&&ids->ne[0]>=1&&ids->ne[0]<=64&&ids->ne[1]>=1&&ids->ne[1]<=128&&
                 ids->ne[2]==1&&ids->ne[3]==1&&ids->nb[0]==4&&w->ne[2]>=ids->ne[0]&&w->ne[2]<=4096,
                 "unsupported real router ID geometry");
@@ -240,7 +249,13 @@ struct LayerProbe {
                 require(id>=0&&unsigned(id)<row.experts&&unique.insert(id).second,"invalid actual expert ID");
                 row.ids.push_back(id);
             }
-            require(routes.size()<20000,"router trace row budget");routes.push_back(std::move(row));
+            if(first){
+                require(routes.size()<20000,"router trace row budget");
+                current.push_back(row);routes.push_back(std::move(row));
+            }else{
+                require(r<current.size()&&row.rows==current[r].rows&&row.experts==current[r].experts&&row.ids==current[r].ids,
+                    "different expert IDs across projections; grouped replay unsupported");
+            }
         }
     }
 
@@ -587,8 +602,23 @@ int main(int argc,char** argv)try{
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[2]={ggml_backend_dev_by_name("CUDA0"),nullptr};
-    require(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
-    mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=256;
+    int gpu_layers=256;
+    // This option changes only the route probe. Default behavior of
+    // the existing Spark calibration/live tests is untouched.
+    if(mode=="routes"){
+        if(const char* value=std::getenv("ROOTS_MOE_GPU_LAYERS")){
+            std::string v(value);std::size_t end=0;gpu_layers=std::stoi(v,&end);
+            require(end==v.size()&&gpu_layers>=0&&gpu_layers<=256,"invalid MoE GPU layers");
+        }
+    }
+    if(gpu_layers){
+        require(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
+        mp.devices=devices;
+    }else{
+        devices[0]=nullptr;mp.devices=devices;
+    }
+    mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=gpu_layers;
+    if(mode=="routes")std::cout<<"rct_router_gpu_layers="<<gpu_layers<<"\n";
     mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(argv[2],mp),llama_model_free);
     require(bool(model),"full FFN model load");
@@ -609,6 +639,16 @@ int main(int argc,char** argv)try{
             for(int id:r.ids)f<<' '<<id;f<<'\n';
         }
         f.close();require(bool(f),"router trace write");
+        std::ofstream sizes(std::string(argv[3])+".bytes",std::ios::trunc);sizes<<"RCTS1\n";
+        for(const auto& layer:p.route_sizes){
+            std::uint64_t total=0;
+            for(const auto& projection:layer.second){
+                require(projection.second<=UINT64_MAX-total,"expert size overflow");
+                total+=projection.second;
+            }
+            sizes<<layer.first<<' '<<total<<' '<<layer.second.size()<<'\n';
+        }
+        sizes.close();require(bool(sizes),"router size manifest write");
         std::cout<<"rct_router_capture=yes actual_model_routes=yes layers="<<layers.size()<<" experts="<<experts
             <<" rows="<<p.routes.size()<<" requests="<<requests<<" prompts=5\n";return 0;
     }
