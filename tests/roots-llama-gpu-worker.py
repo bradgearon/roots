@@ -53,8 +53,13 @@ def main():
     paging = ["--page-b","weights","--page-budget-b-mib","1024",
               "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1"]
     cases = [
+        ("unpacked", SPARK, paging, ["live_page","live_page_dma"]),
         ("packed", SPARK, paging + ["--page-pack-b","1"], ["live_page_pack","live_page","live_page_dma"]),
+        ("stock", SPARK, [], []),
+        ("pair", SPARK, ["--native-pair-b","1","--native-stream-b","1"], ["live_native_pair"]),
         ("ffn", SPARK, ["--native-ffn-b","1"], ["live_native_ffn"]),
+        ("ffn-warp", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","warp"], ["live_native_ffn"]),
+        ("ffn-vector", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","vector"], ["live_native_ffn"]),
         ("global", GEMMA, paging + ["--global-page-mib","1536","--page-pack-b","1"], ["live_global_page","live_page"]),
     ]
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"

@@ -3,6 +3,7 @@
 #include "../memory-fabric/tensor-ggml-bridge.h"
 #include "../memory-fabric/tensor-transformer-ptx.h"
 #include "../memory-fabric/tensor-aot-loader.h"
+#include "../memory-fabric/quantized-cuda-gemv.h"
 #include <cuda.h>
 #include <array>
 #include <map>
@@ -21,7 +22,9 @@ class live_native_pair {
     roots::memory::compute::tensor::tensor_module_loader loader_;
     std::map<std::pair<nt::dtype,nt::dtype>,kernel> modules_;
     std::map<std::pair<nt::dtype,nt::dtype>,kernel> gated_modules_;
-    std::map<nt::dtype,kernel> down_modules_;
+    std::map<std::pair<nt::dtype,int>,kernel> down_modules_;
+    std::string down_route_="generic";
+    uint64_t down_generic_=0,down_warp_=0,down_vector_=0;
     uint64_t ffn_count_=0,ffn_launches_=0;
     CUcontext context_=nullptr;
     CUdevice device_{};
@@ -88,6 +91,7 @@ class live_native_pair {
     }
 public:
     live_native_pair()=default;
+    void set_down_route(std::string route){if(ffn_count_||!down_modules_.empty())throw std::logic_error("FFN route already active");down_route_=std::move(route);}
     live_native_pair(const live_native_pair&)=delete;
     live_native_pair& operator=(const live_native_pair&)=delete;
     ~live_native_pair(){
@@ -206,12 +210,22 @@ public:
                 it=gated_modules_.emplace(key,q).first;}
             catch(...){(void)cuModuleUnload(q.module);throw;}
         }
-        auto di=down_modules_.find(dt);
+        // Route 2 uses the already-qualified vector/multi-row Q6 GEMV.
+        // Fall back to the warp GEMV if the input lacks v2.f32 alignment.
+        int route=down_route_=="generic"?0:1;
+        if(down_route_=="vector"&&dt==nt::dtype::q6_k&&
+           reinterpret_cast<uintptr_t>(g->data)%8==0&&reinterpret_cast<uintptr_t>(dw->data)%2==0)route=2;
+        auto down_key=std::make_pair(dt,route);
+        auto di=down_modules_.find(down_key);
         if(di==down_modules_.end()){
             kernel q;
-            loader_.load(&q.module,nt::cuda_detail::transformer_ptx(dt));
-            try{check(cuModuleGetFunction(&q.fn,q.module,"project_q4"),"FFN down kernel");
-                di=down_modules_.emplace(dt,q).first;}
+            const auto format=dt==nt::dtype::q4_k?roots::memory::quantized::format::q4_k:roots::memory::quantized::format::q6_k;
+            const std::string ptx=route==2?std::string(roots::memory::quantized::q6_vector_rows_ptx):
+                route==1?roots::memory::quantized::warp_gemv_ptx(format):nt::cuda_detail::transformer_ptx(dt);
+            const char* entry=route==2?"q6_vector_rows":route==1?(dt==nt::dtype::q4_k?"q4_gemv":"q6_gemv"):"project_q4";
+            loader_.load(&q.module,ptx);
+            try{check(cuModuleGetFunction(&q.fn,q.module,entry),"FFN down kernel");
+                di=down_modules_.emplace(down_key,q).first;}
             catch(...){(void)cuModuleUnload(q.module);throw;}
         }
         CUdeviceptr out=reinterpret_cast<CUdeviceptr>(g->data),input=reinterpret_cast<CUdeviceptr>(x->data),
@@ -221,9 +235,18 @@ public:
         void* ga[]={&out,&input,&wa,&out,&wb,&n,&k};
         void* da[]={&final,&out,&wd,&m,&dn,&dk};
         auto status=cuLaunchKernel(it->second.fn,n,1,1,128,1,1,0,target,ga,nullptr);
-        if(status==CUDA_SUCCESS)status=cuLaunchKernel(di->second.fn,dn,1,1,128,1,1,0,target,da,nullptr);
+        if(status==CUDA_SUCCESS){
+            if(route==2){
+                void* args[]={&wd,&out,&final,&dk,&dn};
+                status=cuLaunchKernel(di->second.fn,(dn+3)/4,1,1,128,1,1,0,target,args,nullptr);
+            }else if(route==1){
+                void* args[]={&wd,&out,&final,&dk};
+                status=cuLaunchKernel(di->second.fn,dn,1,1,256,1,1,0,target,args,nullptr);
+            }else status=cuLaunchKernel(di->second.fn,dn,1,1,128,1,1,0,target,da,nullptr);
+        }
         if(status!=CUDA_SUCCESS){if(cuStreamSynchronize(target)!=CUDA_SUCCESS)std::abort();check(status,"native FFN launch");}
         ++ffn_count_;ffn_launches_+=2;
+        if(route==2)++down_vector_;else if(route==1)++down_warp_;else ++down_generic_;
         kernel_wall_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     }
     void run(ggml_backend_t backend,ggml_tensor* const* nodes,bool ordered){
@@ -253,16 +276,16 @@ public:
         ++pairs_;++launches_;macs_+=2ull*n*k;
         kernel_wall_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();
     }
-    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=ffn_count_=ffn_launches_=0;kernel_wall_ms_=0;}
+    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=ffn_count_=ffn_launches_=down_generic_=down_warp_=down_vector_=0;kernel_wall_ms_=0;}
     void report(const std::string& label,int round,bool require_ffn=false)const{
-        if(require_ffn&&(!ffn_count_||ffn_launches_!=2*ffn_count_))throw std::runtime_error("native FFN coverage missing");
-        if(require_ffn)std::cout<<"live_native_ffn validated=yes model="<<label<<" round="<<round<<" fused_ffns="<<ffn_count_<<" replaced_nodes="<<4*ffn_count_<<" launches="<<ffn_launches_<<" payload_transfers=0"<<std::endl;
+        if(require_ffn&&(!ffn_count_||ffn_launches_!=2*ffn_count_||down_generic_+down_warp_+down_vector_!=ffn_count_||(down_route_!="generic"&&!down_warp_&&!down_vector_)))throw std::runtime_error("native FFN coverage missing");
+        if(require_ffn)std::cout<<"live_native_ffn validated=yes model="<<label<<" round="<<round<<" fused_ffns="<<ffn_count_<<" replaced_nodes="<<4*ffn_count_<<" launches="<<ffn_launches_<<" down_route="<<down_route_<<" down_generic="<<down_generic_<<" down_warp="<<down_warp_<<" down_vector="<<down_vector_<<" payload_transfers=0"<<std::endl;
         if((!pairs_&&!ffn_count_)||pairs_!=launches_)throw std::runtime_error("native FFN pair dispatch coverage missing");
         std::cout<<"live_native_pair validated=yes model="<<label<<" round="<<round
             <<" fused_pairs="<<pairs_<<" replaced_nodes="<<pairs_*2
             <<" launches="<<launches_<<" macs="<<macs_
             <<" ordered_launches="<<ordered_launches_<<" native_wall_ms="<<kernel_wall_ms_
-            <<" timing="<<(ordered_launches_?"submission":"dispatch_and_retire")<<" aot_loads="<<loader_.aot_loads
+            <<" timing="<<((ordered_launches_||ffn_count_)?"submission":"dispatch_and_retire")<<" aot_loads="<<loader_.aot_loads
             <<" ptx_loads="<<loader_.ptx_loads<<" payload_transfers=0"<<std::endl;
     }
 };

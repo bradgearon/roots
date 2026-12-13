@@ -501,3 +501,15 @@ handle creates/reuses. This is a conservative two-session, single-device
 scheduler with equal local caps, not yet a global per-window optimizer.
 No fixed pins or native overrides in this control. KV/scratch and CPU
 weights remain outside the cap. Requires rebuilding the generated CUDA TU.
+
+### Native FFN down-projection route comparison
+
+`--native-ffn-b 1 --native-ffn-down-b warp` substitutes the existing
+256-thread warp-reduced packed Q4_K/Q6_K GEMV for the generic projection.
+`--native-ffn-down-b vector` uses the four-row Q6_K vector-load GEMV
+when naturally aligned, otherwise warp GEMV. The default generic route
+is unchanged. All three run on the borrowed GGML stream, count actual
+route dispatches and require exact token parity. Submission time is not
+GPU kernel time. The GRASSHOPPAH suite compares stock, ordered pair,
+and all three FFN routes, and packed versus unpacked paging at identical
+budgets. Throughput is a measurement, not a correctness gate.
