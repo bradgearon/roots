@@ -3810,3 +3810,56 @@ Edit-Source 'src/llama-model.cpp' 'roots_qwen2_raw_qkv_probe_v1' {
     // roots_early_qkv_v1: raw Mistral3 first-layer projections only.
 '@
 }
+
+# Qwen2 can consume the exact pre-bias cache. Apply the architecture's
+# ordinary 2D bias additions before reshaping to heads; do not admit the
+# complete early layer/chain until its attention and FFN are qualified.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_raw_qkv_reuse_v1' {
+    param($s)
+    Replace-One $s '        !std::getenv("WDS_NVME_EARLY_QKV_REUSE") && !std::getenv("WDS_NVME_EARLY_LAYER") &&' @'
+        !std::getenv("WDS_NVME_EARLY_LAYER") && // roots_qwen2_raw_qkv_reuse_v1
+'@
+}
+Edit-Source 'src/llama-graph.cpp' 'roots_qwen2_qkv_consumer_v1' {
+    param($s)
+    $s=Replace-One $s @'
+    if (arch==LLM_ARCH_MISTRAL3 && il==0 &&
+        std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
+        const char* reason="accepted"; // roots_qkv_no_layout_v4
+'@ @'
+    if ((arch==LLM_ARCH_MISTRAL3 || arch==LLM_ARCH_QWEN2) && il==0 &&
+        std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
+        const char* reason="accepted"; // roots_qkv_no_layout_v4
+        // roots_qwen2_qkv_consumer_v1: raw projection cache, live biases.
+'@
+    $s=Replace-One $s '        else if (l.wq_b || l.wk_b || l.wv_b || l.wq_s || l.wk_s || l.wv_s) reason="bias_or_scale";' @'
+        else if (l.wq_s || l.wk_s || l.wv_s ||
+                 (arch!=LLM_ARCH_QWEN2 && (l.wq_b || l.wk_b || l.wv_b))) reason="bias_or_scale";
+'@
+    Replace-One $s @'
+            cb(inp->q,"Qcur",il); cb(inp->k,"Kcur",il); cb(inp->v,"Vcur",il);
+            llm_graph_qkv out={inp->q,inp->k,inp->v};
+            res->add_input(std::move(inp));
+            return out;
+'@ @'
+            cb(inp->q,"Qcur",il); cb(inp->k,"Kcur",il); cb(inp->v,"Vcur",il);
+            llm_graph_qkv out={inp->q,inp->k,inp->v};
+            if (arch==LLM_ARCH_QWEN2) {
+                // Match ordinary build_qkv: add the flattened bias before
+                // reshaping. Bias tensors remain live model dependencies.
+                auto add_bias=[&](ggml_tensor* raw,ggml_tensor* bias,
+                                  int64_t head_dim,int64_t heads,const char* name) {
+                    if(!bias) return raw;
+                    auto* flat=ggml_reshape_2d(ctx0,raw,head_dim*heads,n_tokens);
+                    auto* biased=ggml_add(ctx0,flat,bias);
+                    cb(biased,name,il);
+                    return ggml_reshape_3d(ctx0,biased,head_dim,heads,n_tokens);
+                };
+                out={add_bias(inp->q,l.wq_b,n_embd_head_q,n_head_q,"Qcur"),
+                     add_bias(inp->k,l.wk_b,n_embd_head_k,n_head_k,"Kcur"),
+                     add_bias(inp->v,l.wv_b,n_embd_head_v,n_head_v,"Vcur")};
+            }
+            res->add_input(std::move(inp));
+            return out;
+'@
+}
