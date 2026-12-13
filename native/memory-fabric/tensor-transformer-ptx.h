@@ -216,6 +216,117 @@ inline std::string packed_decoder(dtype type){
     default:throw std::invalid_argument("unsupported packed PTX format");
     }
 }
+ // Two equal-geometry packed projections share one activation load per lane.
+ // Each output retains the original 128-thread reduction order; weights may
+ // use different trusted block formats. No intermediate or host payload copy.
+inline std::string grouped_projection_ptx(dtype left,dtype right){
+    auto a=format_of(left),b=format_of(right);
+    auto decoder=[](dtype type,const std::string& suffix){
+        auto d=packed_decoder(type);
+        for(const std::string label:{"LOW_SCALE","SCALE_DONE"}){
+            size_t at=0;
+            while((at=d.find(label,at))!=std::string::npos){
+                d.replace(at,label.size(),label+suffix);at+=label.size()+suffix.size();
+            }
+        }
+        return d;
+    };
+    std::ostringstream s;
+    s<<R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry grouped_project(.param .u64 dst,.param .u64 src,.param .u64 weights,
+    .param .u64 dst2,.param .u64 weights2,.param .u32 n,.param .u32 k){
+    .reg .pred %p<5>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<16>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<12>;
+    .shared .align 4 .b8 scratch[1024];
+    ld.param.u64 %rd0,[dst];
+    ld.param.u64 %rd1,[src];
+    ld.param.u64 %rd2,[weights];
+    ld.param.u64 %rd12,[weights2];
+    ld.param.u64 %rd13,[dst2];
+    ld.param.u32 %r1,[n];
+    ld.param.u32 %r2,[k];
+    mov.u32 %r3,%ctaid.x;
+    mov.u32 %r4,%tid.x;
+    div.u32 %r5,%r3,%r1;
+    rem.u32 %r6,%r3,%r1;
+    mov.u32 %r7,%r4;
+    mov.f32 %f0,0f00000000;
+    mov.f32 %f7,0f00000000;
+    mul.lo.u32 %r19,%r5,%r2;
+GLOOP:
+    setp.ge.u32 %p0,%r7,%r2;
+    @%p0 bra GSTORE;
+    add.u32 %r21,%r19,%r7;
+    mul.wide.u32 %rd7,%r21,4;
+    add.u64 %rd7,%rd1,%rd7;
+    ld.global.f32 %f1,[%rd7];
+)PTX";
+    auto projection=[&](dtype type,decltype(a) fmt,const char* weights,const char* acc,const char* suffix){
+        unsigned shift=fmt.values==32?5:8;
+        s<<"    shr.u32 %r20,%r2,"<<shift<<";\n"
+         <<"    mul.lo.u32 %r20,%r20,%r6;\n"
+         <<"    shr.u32 %r21,%r7,"<<shift<<";\n"
+         <<"    add.u32 %r21,%r21,%r20;\n"
+         <<"    and.b32 %r8,%r7,"<<fmt.values-1<<";\n"
+         <<"    mul.wide.u32 %rd3,%r21,"<<fmt.bytes<<";\n"
+         <<"    add.u64 %rd4,"<<weights<<",%rd3;\n"
+         <<decoder(type,suffix)
+         <<"    fma.rn.f32 "<<acc<<",%f1,%f2,"<<acc<<";\n";
+    };
+    projection(left,a,"%rd2","%f0","_A");
+    projection(right,b,"%rd12","%f7","_B");
+    s<<R"PTX(
+    add.u32 %r7,%r7,128;
+    bra GLOOP;
+GSTORE:
+    mov.u64 %rd8,scratch;
+    mul.wide.u32 %rd9,%r4,4;
+    add.u64 %rd9,%rd8,%rd9;
+    st.shared.f32 [%rd9],%f0;
+    st.shared.f32 [%rd9+512],%f7;
+    bar.sync 0;
+    mov.u32 %r22,64;
+GREDUCE:
+    setp.ge.u32 %p3,%r4,%r22;
+    @%p3 bra GSYNC;
+    add.u32 %r23,%r4,%r22;
+    mul.wide.u32 %rd10,%r23,4;
+    add.u64 %rd10,%rd8,%rd10;
+    ld.shared.f32 %f0,[%rd9];
+    ld.shared.f32 %f1,[%rd10];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%rd9],%f0;
+    ld.shared.f32 %f7,[%rd9+512];
+    ld.shared.f32 %f1,[%rd10+512];
+    add.rn.f32 %f7,%f7,%f1;
+    st.shared.f32 [%rd9+512],%f7;
+GSYNC:
+    bar.sync 0;
+    shr.u32 %r22,%r22,1;
+    setp.ne.u32 %p4,%r22,0;
+    @%p4 bra GREDUCE;
+    setp.ne.u32 %p3,%r4,0;
+    @%p3 bra GDONE;
+    ld.shared.f32 %f0,[%rd9];
+    ld.shared.f32 %f7,[%rd9+512];
+    mul.wide.u32 %rd11,%r3,4;
+    add.u64 %rd14,%rd0,%rd11;
+    add.u64 %rd15,%rd13,%rd11;
+    st.global.f32 [%rd14],%f0;
+    st.global.f32 [%rd15],%f7;
+GDONE:
+    ret;
+}
+)PTX";
+    return s.str();
+}
+
 inline std::string transformer_ptx(dtype type=dtype::q4_k){
     const auto format=format_of(type);
     const auto decode=packed_decoder(type);

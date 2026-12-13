@@ -11,6 +11,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
+    size_t grouped_projections=0,fused_swiglu=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -24,6 +25,7 @@ class cuda_executor {
     kernel matrix_tensor_,matrix_scalar_;
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
+    std::map<std::pair<dtype,dtype>,kernel> grouped_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
@@ -36,6 +38,7 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
+        for(auto& item:grouped_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:transformer_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
         if(code_)(void)cuMemFree(code_);
@@ -74,6 +77,34 @@ class cuda_executor {
             }catch(...){(void)cuModuleUnload(next.module);throw;}
         }
         return found->second.functions.at(code);
+    }
+    CUfunction grouped_kernel(dtype a,dtype b){
+        auto key=std::make_pair(a,b);
+        auto found=grouped_modules_.find(key);
+        if(found!=grouped_modules_.end())return found->second.function;
+        kernel next;
+        auto source=cuda_detail::grouped_projection_ptx(a,b);
+        native_cuda_check(cuModuleLoadData(&next.module,source.c_str()),"load grouped projection PTX");
+        try{
+            native_cuda_check(cuModuleGetFunction(&next.function,next.module,"grouped_project"),"resolve grouped projection");
+            grouped_modules_.emplace(key,next);
+        }catch(...){(void)cuModuleUnload(next.module);throw;}
+        return next.function;
+    }
+    static bool groupable(const program& p,const instruction& a,const instruction& b){
+        if(!quantized_matmul(a.code)||!quantized_matmul(b.code)||
+           !same_view(reg(p,a.a),reg(p,b.a)))return false;
+        auto x=quant_geometry(p,a),y=quant_geometry(p,b);
+        if(x.m!=y.m||x.n!=y.n||x.k!=y.k)return false;
+        // A pair must commute: no read/write or write/write byte-range hazards.
+        for(auto u:accesses(p,a))for(auto v:accesses(p,b))
+            if((u.mode!=access::read||v.mode!=access::read)&&overlaps(u.address,v.address))return false;
+        return true;
+    }
+    static bool swiglu_pair(const program& p,const instruction& a,const instruction& b){
+        return a.code==op::silu&&b.code==op::mul&&a.dst==b.dst&&b.a==a.dst&&
+            !overlaps(reg(p,b.b).address,reg(p,a.dst).address)&&
+            !overlaps(reg(p,b.b).address,reg(p,a.a).address);
     }
     CUfunction load_matrix(kernel& k,const char* source,const char* name){
         if(k.function)return k.function;
@@ -176,11 +207,30 @@ public:
             init();
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
             std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
+            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed
             bool need_metadata=false;
             // All JIT and selection completes before any destination write.
-            for(auto pass:plan.passes){
+            for(size_t j=0;j<plan.passes.size();++j){
+                auto pass=plan.passes[j];
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
                 tensor_paths.push_back(false);
+                if(paired[j]==3){kernels.push_back(nullptr);continue;}
+                if(fuse&&pass.count==1&&j+1<plan.passes.size()&&plan.passes[j+1].count==1){
+                    const auto& next=p.code[plan.passes[j+1].first];
+                    if(groupable(p,i,next)){
+                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type);
+                        paired[j]=1;paired[j+1]=3;kernels.push_back(fn);continue;
+                    }
+                    if(swiglu_pair(p,i,next)){
+                        if(route!=cuda_route::interpreter){
+                            auto source=cuda_detail::compiled_ptx(encoded,pass.first,2);
+                            fn=compiled_kernel(source,out);
+                        }
+                        if(!fn){fn=pointwise_;need_metadata=true;++out.interpreted;}
+                        else ++out.compiled;
+                        paired[j]=2;paired[j+1]=3;kernels.push_back(fn);continue;
+                    }
+                }
                 if(transformer(i.code)){
                     auto type=quantized_matmul(i.code)?reg(p,i.b).type:quantized_dequant(i.code)?reg(p,i.a).type:dtype::q4_k;
                     kernels.push_back(transformer_kernel(i.code,type));continue;
@@ -211,9 +261,25 @@ public:
             try{
                 native_cuda_check(cuEventRecord(start_,stream_),"tensor start");
                 for(size_t j=0;j<plan.passes.size();++j){
+                    if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
+                    if(paired[j]==1){
+                        const auto& next=p.code[plan.passes[j+1].first];
+                        auto d2=ptr[next.dst],b2=ptr[next.b];
+                        auto shape=quant_geometry(p,i);
+                        void* args[]={&d,&a,&b,&d2,&b2,&shape.n,&shape.k};
+                        native_cuda_check(cuLaunchKernel(kernels[j],shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"grouped resident projection");
+                        ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
+                        out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
+                            reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+reg(p,next.b).address.bytes;
+                        continue;
+                    }
+                    if(paired[j]==2){
+                        b=ptr[p.code[plan.passes[j+1].first].b];
+                        pass.count=2;++out.fused_swiglu;
+                    }
                     if(transformer(i.code)){
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
                         if(quantized_matmul(i.code)){

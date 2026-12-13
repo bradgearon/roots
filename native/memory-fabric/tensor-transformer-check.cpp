@@ -128,10 +128,16 @@ static std::vector<object> run(fixture& f,const char* label){
         mem.upload(a,o.data.data(),o.data.size());bindings.push_back({uint64_t(r)+1,a,o.data.size(),o.writable});
     }
     t::cuda_executor exec(ctx);
-    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
+    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(bool fuse:{false,true}){
         for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
             mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
-        auto stats=exec.execute(mem,scheduled,bindings,route,true);
+        auto stats=exec.execute(mem,scheduled,bindings,route,fuse);
+        if(std::string(label)=="feed_forward"){
+            check(stats.quantized_projections==3,"feed-forward projection count");
+            check(stats.grouped_projections==(fuse?1u:0u),"grouped mixed-format projection");
+            check(stats.fused_swiglu==(fuse?1u:0u),"fused SwiGLU");
+            check(stats.launches==(fuse?5u:7u),"feed-forward launch reduction");
+        }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
             std::vector<unsigned char> actual(ref[r].data.size());mem.download(addresses[r],actual.data(),actual.size());
@@ -140,7 +146,8 @@ static std::vector<object> run(fixture& f,const char* label){
                 near(t::read_f32(actual.data(),k),t::read_f32(ref[r].data.data(),k),label);
         }
         std::cout<<label<<" route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
-            <<" launches="<<stats.launches<<" quantized_projections="<<stats.quantized_projections
+            <<" fuse="<<fuse<<" launches="<<stats.launches<<" quantized_projections="<<stats.quantized_projections
+            <<" grouped_projections="<<stats.grouped_projections<<" fused_swiglu="<<stats.fused_swiglu
             <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
             <<" payload_h2d=0 payload_d2h=0 gpu_validated=yes"<<std::endl;
     }
