@@ -2291,7 +2291,7 @@ void wds_rootsmap_host_scope::prepare_first_logits(){
        early_chain.size()+1!=f.layer||early_chain_rows.size()!=early_chain.size()||
        early_chain_rows.empty()||early_prefix_kv.size()!=f.layer||
        f.spec.qkv.size()!=4){
-        std::fprintf(stderr,"roots early first logits rejected: reason=incomplete_prefix_or_head\\n");
+        std::fprintf(stderr,"roots early first logits rejected: reason=incomplete_prefix_or_head\n");
         return;
     }
     try{
@@ -2310,13 +2310,13 @@ void wds_rootsmap_host_scope::prepare_first_logits(){
         f.kv=std::move(result.prefix_kv);
         f.logits=std::move(result.logits);
         const auto finish=std::chrono::steady_clock::now();
-        std::fprintf(stderr,"roots early first logits prepared: layer=%zu tokens=%zu vocab=%zu kv_elements=%zu graph_ms=%.3f stage_ms=%.3f ready_ms=%.3f\\n",
+        std::fprintf(stderr,"roots early first logits prepared: layer=%zu tokens=%zu vocab=%zu kv_elements=%zu graph_ms=%.3f stage_ms=%.3f ready_ms=%.3f\n",
             f.layer,early_prompt_tokens.size(),f.logits.size(),f.kv.size(),result.end_ms-result.start_ms,
             std::chrono::duration<double,std::milli>(finish-begin).count(),
             std::chrono::duration<double,std::milli>(finish-started).count());
     }catch(const std::exception& ex){
         f.embedding.clear();f.kv.clear();f.logits.clear();
-        std::fprintf(stderr,"roots early first logits rejected: reason=%s\\n",ex.what());
+        std::fprintf(stderr,"roots early first logits rejected: reason=%s\n",ex.what());
     }
 }
 void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
@@ -2501,7 +2501,7 @@ void wds_early_first_logits_compare(const ggml_tensor* weight,const int32_t* tok
         max_abs=std::max(max_abs,std::abs(double(live[i])-expected[i]));
     }
     const auto top=[](const std::vector<float>& v){return size_t(std::max_element(v.begin(),v.end())-v.begin());};
-    std::fprintf(stderr,"roots early first logits compare: vocab=%zu exact=%zu nonfinite=%zu max_abs=%.9g early_top=%zu live_top=%zu\\n",
+    std::fprintf(stderr,"roots early first logits compare: vocab=%zu exact=%zu nonfinite=%zu max_abs=%.9g early_top=%zu live_top=%zu\n",
         live.size(),exact,nonfinite,max_abs,top(expected),top(live));
 }
 bool wds_early_chain_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t layer,std::vector<float>* rows){

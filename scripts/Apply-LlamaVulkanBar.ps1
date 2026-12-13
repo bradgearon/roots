@@ -3619,7 +3619,7 @@ public:
         ggml_backend_tensor_set(v,data.kv.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
         ggml_backend_tensor_set(embd,data.embedding.data(),0,ggml_nbytes(embd));
         ggml_backend_tensor_set(logits,data.logits.data(),0,ggml_nbytes(logits));
-        std::fprintf(stderr,"roots early first logits reused: layer=%zu tokens=%u vocab=%zu kv_elements=%zu\\n",
+        std::fprintf(stderr,"roots early first logits reused: layer=%zu tokens=%u vocab=%zu kv_elements=%zu\n",
             data.layer,b->n_tokens,data.logits.size(),data.kv.size());
     }
     bool can_reuse(const llm_graph_params&) override {return false;}
