@@ -152,3 +152,20 @@ revive an old stamp, and retained and job byte accounting returns to zero.
 The next step is identity-bound, expiring read/execute capabilities at
 the Axon boundary; then completion-gated concurrent dispatch and
 range-granular working versions to reduce full-copy overhead.
+
+## Range-declared segmented versions (v0.6)
+
+Implemented opt-in registered segmented allocations and generation-checked
+range leases. Native copy-on-write clones only intersecting segments;
+unmodified registrations are retained across terminal commits. Temporary
+payload budget is the copied segment capacity, not whole object capacity.
+The portable ownership check asserts registration identity and rollback
+under tight budget; the Docker qualification verifies native copy metrics
+and cross-segment behavior with a complete content check.
+The first implementation supports u32 operations and serial ownership.
+Whole-object operations may increase dispatch count, so compare
+contiguous full-copy, sparse segment copy, and future VMM-backed mapping
+on identical workloads. Next: benchmark varying segment sizes, optimize
+multi-segment kernel dispatch and GPU scalar aggregation, then integrate
+identity-bound execution leases and completion-gated asynchronous
+scheduler. Actual v0.6 hardware qualification remains pending.
