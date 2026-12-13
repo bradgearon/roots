@@ -696,3 +696,67 @@ scopes through the reference backend):
 Adjust the absolute source path to your checkout. The O0/O3 compilation
 contract is included in the regular CTest suite. Windows and Linux
 hardware CUBIN qualification remains separate from GPU-free CI.
+
+## RFC 0.3: native libraries, resident contexts and graph fusion
+
+A compiled RFA program may now be built as a Windows DLL and matching MSVC
+import library, or Linux shared object. The same validated plan and optional
+CUBIN images are linked into the library. The versioned C ABI is declared in
+rfc-library.h; it uses opaque context handles, explicit caller-owned buffers
+and integer statuses, not C++ object layouts or cross-CRT allocation.
+
+    python native/docker-fabric/rfc.py native/docker-fabric/rfc-resident-smoke.rfa -O3 --gpu cuda --budget-mib 4 --embed-cubin --arch sm_120,sm_86 --library -o build/roots-resident.dll
+
+On Windows this also produces roots-resident.lib. The name is chosen at link
+time so the import library references the correct DLL. The files are published
+separately, not as an atomic pair. On Linux choose a .so output instead.
+
+Library-only source may declare a prefix of named, contiguous persistent
+parameters with param NAME MIB. They are allocated and zero-initialized once
+per context, count against the full budget for its entire lifetime, and
+remain allocated after the corresponding free instruction (which ends the
+program's logical access). Explicit upload/download through the ABI lets an
+application retain data across invocations. Parameter names cannot be reused;
+ordinary alloc/free and the register bank remain per-invocation. One context
+also retains the CUDA context, cached modules, graph streams/events and
+provider scratch. No automatic sharing between DLLs/contexts. CUDA current
+context is restored after driver calls using the context stack.
+
+The library returns scalar values in source return-instruction order.
+rfc_context_run validates the output capacity before any mutation; the
+last log may be copied into caller-provided storage. Calls on a handle are
+serialized; destroy requires the caller to stop concurrent calls first.
+A failed execution or driver transfer poisons the handle because its
+resident parameters may be partially modified. Destroy and recreate it;
+there is no automatic retry or rollback. The ABI does not expose GPU pointers.
+
+At -O3 adjacent constant-affine operations on exactly the same byte span
+inside one graph are algebraically composed. A fill followed immediately by
+an affine operation on that identical span can become a single fill. No
+observer, reduction, register dependency, lifecycle operation or assertion
+is crossed. Graph stage numbers and source line attribution are preserved
+where possible; empty intermediate stages disappear. The original expanded
+instruction count and removed command/stage counts remain available for
+inspection. Arbitrary graph-wide kernel fusion, CUDA Graph capture/replay
+and native CPU lowering are not implemented.
+
+Hardware qualification on Windows from the repo root:
+
+    cmake -S native/docker-fabric -B build/rfc03-cuda -DROOTS_LIBRARY_ONLY=ON -DROOTS_PROGRAM=rfc-resident-smoke.rfa -DROOTS_BACKEND=cuda -DROOTS_CUBIN_ARCH=sm_120,sm_86 -DROOTS_OPT=3 -DROOTS_TEST_CUDA=ON
+    cmake --build build/rfc03-cuda --config Release
+    ctest --test-dir build/rfc03-cuda -C Release --output-on-failure
+    .\build\rfc03-cuda\Release\rfc-library-check.exe resident
+
+For the GPU-free counterpart, use a fresh build directory, ROOTS_BACKEND=ram
+and omit ROOTS_CUBIN_ARCH and ROOTS_TEST_CUDA. The test uploads 5 into the
+first word of a 1 MiB zeroed parameter, invokes the same library context
+three times, checks the complete reduction and first word after every
+invocation, verifies bounds rejection and retained byte accounting, then
+destroys the context. Expected first-word sequence: 17, 41, 89. The O3 plan
+reduces three pointwise stages to one, followed by a reduction. Use O2 in
+a separate build directory to compare the unfused graph route.
+
+C ABI use from C++: include rfc-library.h, link the generated import library,
+call rfc_context_create, rfc_parameter_write, rfc_context_run,
+rfc_parameter_read, then rfc_context_destroy. In C# the same exports may
+be called using P/Invoke (cdecl, IntPtr handles, fixed-width integers).
