@@ -1,0 +1,116 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Model,
+    [Parameter(Mandatory=$true)][string]$Manifest,
+    [string]$Build=(Join-Path $env:LOCALAPPDATA 'Roots\engines\llama-quest-b11960-vulkan-build'),
+    [string]$Source=(Join-Path $env:LOCALAPPDATA 'Roots\engines\llama-quest-b11960-source'),
+    [long]$HostLayers=16,
+    [long]$LookaheadMiB=1024,
+    [long]$LookaheadSplits=8,
+    [long]$ExecutionSlotsMiB=1024,
+    [int]$Threads=8,
+    [int]$Context=2048,
+    [int]$Tokens=96,
+    [int]$Jobs=8,
+    [int]$Repeats=1,
+    [int]$Timeout=300,
+    [string]$Python='python',
+    [string]$Out,
+    [switch]$Sweep,
+    [switch]$NoBuild
+)
+$ErrorActionPreference='Stop'
+if ($HostLayers -lt 0 -or $LookaheadMiB -le 0 -or $LookaheadSplits -le 0 -or $ExecutionSlotsMiB -le 0 -or
+    $Threads -lt 0 -or $Repeats -lt 1 -or $Timeout -lt 1 -or $Jobs -lt 1 -or $Context -lt 512 -or
+    $Tokens -lt 1 -or $Tokens -ge $Context) { throw 'Invalid numeric settings for execution-slot test.' }
+if ($HostLayers -eq 0) { throw 'This test requires host-resident weights. Use the ordinary smoke test for full residency.' }
+$Model=(Resolve-Path -LiteralPath $Model).Path
+$Manifest=(Resolve-Path -LiteralPath $Manifest).Path
+$root=Split-Path $PSScriptRoot -Parent
+$smoke=Join-Path $root 'tests\devstral-striped-smoke.py'
+if (!$Out) { $Out=Join-Path ([IO.Path]::GetTempPath()) ('roots-devstral-execution-'+[guid]::NewGuid().ToString('N')) }
+$Out=[IO.Path]::GetFullPath($Out)
+if (Test-Path -LiteralPath $Out) { throw 'Choose a new output directory; previous results must not be reused.' }
+New-Item -ItemType Directory -Path $Out | Out-Null
+$Build=[IO.Path]::GetFullPath($Build)
+if (!$NoBuild) {
+    & (Join-Path $PSScriptRoot 'Build-PoeticQuest.ps1') -Backend Vulkan -Jobs $Jobs -Build $Build -Source $Source
+    if ($LASTEXITCODE -ne 0) { throw 'Poetic Quest build failed.' }
+}
+$engine=Join-Path $Build 'bin\Release\llama-server.exe'
+if (!(Test-Path -LiteralPath $engine -PathType Leaf)) { $engine=Join-Path $Build 'bin\llama-server.exe' }
+$engine=(Resolve-Path -LiteralPath $engine).Path
+Write-Host "Testing engine: $engine"
+Write-Host "Results: $Out"
+$profiles=@(
+    [pscustomobject]@{Name='control'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=0; Independent=$false; Cross=$false},
+    [pscustomobject]@{Name='slots'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$false; Cross=$true},
+    [pscustomobject]@{Name='independent'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$true; Cross=$true}
+)
+if ($Sweep) {
+    foreach ($p in @(
+        [pscustomobject]@{Name='independent-768-4'; Look=768; Splits=4; Slots=768; Independent=$true; Cross=$true},
+        [pscustomobject]@{Name='independent-1536-12'; Look=1536; Splits=12; Slots=1536; Independent=$true; Cross=$true},
+        [pscustomobject]@{Name='independent-2048-16'; Look=2048; Splits=16; Slots=2048; Independent=$true; Cross=$true}
+    )) {
+        if (!($profiles | Where-Object { $_.Independent -and $_.Look -eq $p.Look -and $_.Splits -eq $p.Splits -and $_.Slots -eq $p.Slots })) {
+            $profiles+= $p
+        }
+    }
+}
+$rows=@()
+$reference=$null
+for ($i=1; $i -le $Repeats; $i++) {
+    foreach ($p in $profiles) {
+        $folder=Join-Path $Out ($p.Name+'-'+$i)
+        $arguments=@($smoke,'--engine',$engine,'--model',$Model,'--map',$Manifest,
+            '--host-layers',"$HostLayers",'--lookahead-mib',"$($p.Look)",'--lookahead-splits',"$($p.Splits)",
+            '--execution-slots-mib',"$($p.Slots)",'--threads',"$Threads",'--context',"$Context",
+            '--tokens',"$Tokens",'--timeout',"$Timeout",'--out',$folder)
+        if ($p.Cross) { $arguments+='--cross-split-group' }
+        if ($p.Independent) { $arguments+='--independent-dma' }
+        Write-Host "=== $($p.Name) trial $i : lookahead=$($p.Look) MiB splits=$($p.Splits) slots=$($p.Slots) MiB ==="
+        & $Python @arguments
+        $code=$LASTEXITCODE
+        $reportPath=Join-Path $folder 'report.json'
+        $r=$null
+        if (Test-Path -LiteralPath $reportPath -PathType Leaf) {
+            $r=Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+        }
+        $status='failed'
+        $tokensKey=$null
+        if ($r -and $r.stream_completed -and $r.tokens.Count -gt 0) {
+            $tokensKey=($r.tokens -join ',')
+        }
+        if ($r -and $code -eq 0 -and $r.fast_observed -and $tokensKey -and $r.startup_storage.verified_bytes -eq 0) {
+            if (!$r.native_tuning_observed) { $status='stale-engine' }
+            elseif ($p.Name -eq 'control' -and !$reference) { $reference=$tokensKey; $status='control' }
+            elseif (!$reference) { $status='no-reference' }
+            elseif ($tokensKey -ne $reference) { $status='token-mismatch' }
+            elseif ($p.Slots -gt 0 -and (!$r.execution_pool_slots -or !$r.execution_slot_copies)) { $status='slot-fallback' }
+            elseif ($p.Independent -and (!$r.independent_dma_observed -or !$r.slot_dma_copies -or !$r.slot_dma_consumer_waits)) { $status='dma-fallback' }
+            elseif ($p.Independent) { $status='independent-confirmed' }
+            elseif ($p.Slots -gt 0) { $status='slots-confirmed' }
+            else { $status='control' }
+        }
+        $rows += [pscustomobject]@{
+            Profile=$p.Name; Trial=$i; Status=$status; ExitCode=$code
+            LookaheadMiB=$p.Look; RequestedSplits=$p.Splits; ExecutionMiB=$p.Slots
+            ActualSplits=$r.lookahead_max_splits; Slots=$r.execution_pool_slots
+            SlotCopies=$r.execution_slot_copies; DmaCopies=$r.slot_dma_copies
+            DmaWaits=$r.slot_dma_consumer_waits; CrossGroups=$r.cross_split_groups
+            TokensPerSecond=$r.timings.predicted_per_second; ReadyMs=$r.ready_ms
+            FirstTokenMs=$r.ttft_ms; Report=$reportPath
+        }
+        $rows | Export-Csv -LiteralPath (Join-Path $Out 'runs.csv') -NoTypeInformation
+        ConvertTo-Json -InputObject @($rows) -Depth 5 | Set-Content -LiteralPath (Join-Path $Out 'runs.json') -Encoding UTF8
+        if ($status -eq 'stale-engine') { throw "Native tuning telemetry missing. Rebuild the intended engine. See $reportPath" }
+        if ($status -eq 'token-mismatch') { throw "Generated token IDs differ from control. Stop and inspect $reportPath" }
+        if ($p.Name -eq 'control' -and $status -ne 'control') { throw "Control failed; cannot compare slot runs. See $reportPath" }
+    }
+}
+$rows | Format-Table Profile,Trial,Status,ActualSplits,Slots,DmaCopies,DmaWaits,TokensPerSecond -AutoSize
+Write-Host "Results: $Out"
+if (!($rows | Where-Object Status -eq 'independent-confirmed')) {
+    throw 'No independent DMA run qualified. Inspect slot gate, admission and allocation diagnostics in the saved reports.'
+}

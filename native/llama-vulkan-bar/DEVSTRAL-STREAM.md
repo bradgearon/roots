@@ -306,3 +306,17 @@ The request above is illustrative, not a hardware-qualified setting.
 ### Dense-model slot admission fix
 
 The pinned engine installs an expert callback even for dense models. The slot guard rejected it. Opt-in slots now omit the callback only for dense models without an MoE cache. Ordinary and MoE paths retain the callback. Reports distinguish requested slots, actual admission, independent DMA use and stale native tuning telemetry. Native rebuild and hardware qualification required.
+
+### Build and qualify persistent slots
+
+Run scripts/Test-DevstralExecution.ps1 -Model <gguf> -Manifest <rootsmap>.
+It rebuilds the exact Vulkan engine being tested, then runs a matched
+ordinary control, persistent slots with conservative fencing, and
+independent slot DMA. Optional -Sweep adds three additional configurations;
+-LookaheadMiB, -LookaheadSplits, -ExecutionSlotsMiB, -HostLayers and
+-Repeats are caller-controlled. -NoBuild is only for an already rebuilt
+engine. Results are preserved in a new folder (runs.csv and per-run reports).
+A completed ordinary generation is not a qualified slot result: check
+actual slot admissions, DMA copies, consumer waits, native tuning telemetry,
+zero model verification bytes, and matched output tokens. No prewarming
+or model readback. The runner is not a GPU utilization profiler.
