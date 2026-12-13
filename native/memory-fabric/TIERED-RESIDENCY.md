@@ -87,3 +87,16 @@ The tiered report now separates acquisition wall time, native promotion time,
 per-phase transferred bytes and total phase wall time. The latter includes
 all benchmark trials and validation, not just one inference. The owner queue
 remains serialized; these measurements do not demonstrate copy/compute overlap.
+
+## Shared cache switching benchmark
+
+Run `roots-gguf-ffn-check A.rffn --switch B.rffn` with two distinct fixtures
+of identical geometry, formats, token count and epsilon (e.g. adjacent
+Devstral layers). Each has its own source identity and numerical oracle.
+The RAM budget holds both inputs while the device weight budget fits exactly
+one; separate scratch headroom does not participate in weight admission.
+Sequence: A cold/hot, B cold/hot, A return, B return. No explicit device trim
+occurs. Both return phases must promote from retained RAM without reading
+source bytes; all intermediate values are independently checked. Executors
+and graphs are still scoped per phase. This qualifies source switching,
+not full-model sessions, live token generation or copy/compute overlap.

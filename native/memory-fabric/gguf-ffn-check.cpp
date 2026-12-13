@@ -27,10 +27,11 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        const bool tiered=argc==3&&std::string(argv[2])=="--tiered";
+        const bool switching=argc==4&&std::string(argv[2])=="--switch";
+        const bool tiered=switching||(argc==3&&std::string(argv[2])=="--tiered");
         if(argc!=2&&!tiered&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
-            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered]");
-        const bool persistent=argc==4,retune=persistent&&std::string(argv[2])=="--tune";
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn]");
+        const bool persistent=argc==4&&!switching,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
         const auto path=std::filesystem::u8path(argv[1]);
@@ -191,12 +192,32 @@ int main(int argc,char** argv){
         if(!tiered){run(mem,bindings,"resident");for(auto& i:items)mem.release(i.a);return 0;}
         uint64_t input_bytes=0;for(size_t j=0;j<5;++j)input_bytes+=items[j].bytes;
         const auto file_bytes=std::filesystem::file_size(path);
+        std::filesystem::path second;
+        std::vector<std::vector<float>> second_oracle;
+        if(switching){
+            second=std::filesystem::u8path(argv[3]);
+            if(std::filesystem::equivalent(path,second))throw std::invalid_argument("switch requires distinct fixtures");
+            reader first(path),other(second);
+            char h1[36],h2[36];first.read(h1,sizeof(h1));other.read(h2,sizeof(h2));
+            if(std::memcmp(h1,h2,sizeof(h1))||std::filesystem::file_size(second)!=file_bytes)
+                throw std::invalid_argument("switch fixtures require identical geometry, formats and epsilon");
+            if(input_bytes>other.remaining||!other.in.seekg(static_cast<std::streamoff>(input_bytes),std::ios::cur))
+                throw std::runtime_error("switch fixture input extent");
+            other.remaining-=input_bytes;
+            for(size_t j=5;j<items.size();++j){
+                second_oracle.emplace_back(host_size(items[j].bytes/4));
+                other.read(second_oracle.back().data(),items[j].bytes);
+                for(float v:second_oracle.back())if(!std::isfinite(v))throw std::invalid_argument("switch oracle nonfinite");
+            }
+            if(other.remaining)throw std::invalid_argument("switch fixture trailing data");
+        }
         auto engine=std::make_shared<native_cuda_engine>(ctx);
         using tier=tiered_residency::tier;
-        tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),input_bytes,
-            "gpu",std::make_shared<native_cuda_provider>(ctx,false),budget,32,
-            [engine](fabric& f,const address& a,const address& b,bytes n){return engine->promote(f,a,b,n);});
-        cache.register_source("fixture:v1",file_bytes,[path,file_bytes](fabric& f,const std::string& hw,bytes off,bytes n){
+        tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),input_bytes*(switching?2:1),
+            "gpu",std::make_shared<native_cuda_provider>(ctx,false),input_bytes,32,
+            [engine](fabric& f,const address& a,const address& b,bytes n){return engine->promote(f,a,b,n);},budget-input_bytes);
+        auto register_fixture=[&](const std::filesystem::path& path,const std::string& version){
+        cache.register_source(version,file_bytes,[path,file_bytes](fabric& f,const std::string& hw,bytes off,bytes n){
             if(std::filesystem::file_size(path)!=file_bytes)throw std::runtime_error("fixture changed");
             std::ifstream in(path,std::ios::binary);
             if(!in||!in.seekg(static_cast<std::streamoff>(off)))throw std::runtime_error("fixture seek");
@@ -211,9 +232,14 @@ int main(int argc,char** argv){
         }).get();
         std::vector<std::string> keys;uint64_t offset=36;
         for(size_t j=0;j<5;++j){
-            keys.push_back("input:"+std::to_string(j));
-            cache.register_region(keys.back(),"fixture:v1",offset,items[j].bytes,j).get();offset+=items[j].bytes;
+            keys.push_back(version+":input:"+std::to_string(j));
+            cache.register_region(keys.back(),version,offset,items[j].bytes,j).get();offset+=items[j].bytes;
         }
+        return keys;
+        };
+        auto keys=register_fixture(path,"fixture:a");
+        std::vector<std::string> second_keys;
+        if(switching)second_keys=register_fixture(second,"fixture:b");
         auto phase=[&](const char* label){
             using clock=std::chrono::steady_clock;
             const auto begin=clock::now();
@@ -244,13 +270,34 @@ int main(int argc,char** argv){
                 <<" transfer_GBps="<<(transfer_ms>0?transferred/transfer_ms/1e6:0)<<" source_bytes="<<m.source_bytes
                 <<" promoted_bytes="<<m.promoted_bytes<<" ram_bytes="<<m.ram_bytes
                 <<" device_bytes="<<m.device_bytes<<" device_hits="<<m.device_hits
-                <<" provider_copy_bytes="<<m.provider_copy_bytes<<std::endl;
+                <<" provider_copy_bytes="<<m.provider_copy_bytes
+                <<" device_evictions="<<m.device_evictions<<" ram_evictions="<<m.ram_evictions<<std::endl;
             return m;
         };
         auto cold=phase("cold"),hot=phase("hot");
         if(cold.source_bytes!=input_bytes||cold.promoted_bytes!=input_bytes||
             hot.source_bytes!=cold.source_bytes||hot.promoted_bytes!=cold.promoted_bytes||
             hot.device_hits!=cold.device_hits+keys.size())throw std::runtime_error("hot residency contract");
+        if(switching){
+            // Both sources stay in RAM; the weight cache fits only one.
+            // No explicit trim: eviction must happen during demand admission.
+            keys.swap(second_keys);oracle.swap(second_oracle);
+            auto b=phase("b_cold"),bh=phase("b_hot");
+            if(b.source_bytes!=2*input_bytes||b.promoted_bytes!=2*input_bytes||
+                b.device_evictions!=keys.size()||b.ram_evictions||
+                bh.promoted_bytes!=b.promoted_bytes||bh.device_hits!=b.device_hits+keys.size())
+                throw std::runtime_error("switch B residency contract");
+            keys.swap(second_keys);oracle.swap(second_oracle);
+            auto a2=phase("a_return");
+            keys.swap(second_keys);oracle.swap(second_oracle);
+            auto b2=phase("b_return");
+            if(a2.source_bytes!=2*input_bytes||b2.source_bytes!=a2.source_bytes||
+                a2.promoted_bytes!=3*input_bytes||b2.promoted_bytes!=4*input_bytes||
+                b2.provider_copy_bytes!=4*input_bytes||b2.device_evictions!=3*keys.size()||
+                b2.ram_evictions||b2.ram_bytes!=2*input_bytes||b2.device_bytes!=input_bytes)
+                throw std::runtime_error("switch retained RAM contract");
+            std::cout<<"gguf switch validated=yes"<<std::endl;return 0;
+        }
         cache.trim(tier::device).get();
         auto warm=phase("ram_repromotion");
         if(warm.source_bytes!=cold.source_bytes||warm.promoted_bytes!=2*input_bytes||

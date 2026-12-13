@@ -85,6 +85,20 @@ int main(){
         CHECK(failed&&cache.stats().get().device_bytes==0);
         *fail=false;batch({"a","c"},{1,3});
         CHECK(cache.stats().get().source_bytes==before.source_bytes);
+        // A reserved scratch range is usable without displacing cached inputs.
+        tiered_residency reserved("ram",std::make_shared<ram_provider>(),128,
+            "gpu",std::make_shared<fake_device>(),64,16,
+            [](fabric& f,const address& src,const address& dst,bytes n){return f.transfer(src,dst,n);},64);
+        reserved.register_source("reserved:v1",128,loader).get();
+        reserved.register_region("a","reserved:v1",0,64).get();
+        reserved.register_region("b","reserved:v1",64,64).get();
+        for(const char* key:{"a","b","a"}){
+            reserved.use(key,tier::device,[](fabric& f,const address&,bytes n){
+                auto scratch=f.allocate("gpu",n);f.release(scratch);
+            }).get();
+        }
+        auto rm=reserved.stats().get();
+        CHECK(rm.device_bytes==64&&rm.device_evictions==2&&rm.source_bytes==128&&rm.promoted_bytes==192);
         std::cout<<"tiered immutable residency contract passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

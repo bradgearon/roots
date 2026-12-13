@@ -135,11 +135,13 @@ public:
             std::string device_id,std::shared_ptr<provider> device,bytes device_budget,
             size_t catalog_limit=4096,promoter transfer=[](fabric& f,const address& src,const address& dst,bytes n){
                 return f.transfer(src,dst,n);
-            }):s_(std::make_shared<state>(ram_id,device_id,ram_budget,device_budget,catalog_limit,std::move(transfer))),queue_(){
+            },bytes device_scratch_reserve=0):s_(std::make_shared<state>(ram_id,device_id,ram_budget,device_budget,catalog_limit,std::move(transfer))),queue_(){
         if(!ram||ram->space()!=address_space::system_memory||!device||device->space()!=address_space::device_memory)
             throw std::invalid_argument("tiered providers");
         queue_.add_device(std::move(ram_id),std::move(ram),ram_budget).get();
-        queue_.add_device(std::move(device_id),std::move(device),device_budget).get();
+        // Cache admission excludes scratch; the provider budget includes it.
+        if(device_scratch_reserve>UINT64_MAX-device_budget)throw std::length_error("device reserve overflow");
+        queue_.add_device(std::move(device_id),std::move(device),device_budget+device_scratch_reserve).get();
     }
     tiered_residency(const tiered_residency&)=delete;
     tiered_residency& operator=(const tiered_residency&)=delete;
