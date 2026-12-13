@@ -219,3 +219,61 @@ Hardware baseline from the RTX 5080 WSL Docker v0.3 test: six successful
 smoke jobs, then an intentional failed assertion with zero job bytes and
 a successful recovery job on the same owner. Actual WMMA route and
 address-range checks passed. v0.4 requires a new image and owner for testing.
+
+## Versioned writable leases (v0.5)
+
+The owner returns a 128-bit opaque generation stamp in the OK header
+of a successful publish or commit (generation=32 lowercase hex digits).
+Use that exact stamp, not a guessed value, for a writable acquisition:
+
+    acquire.write x shared_data GENERATION
+    exec.range x 4 8 add:5
+    sum x 117440522
+    commit x
+
+The example assumes the 64 MiB object filled with 7 in persistent-publish.rfa.
+Replace GENERATION with the stamp from publication. A writable lease is a
+private full-size working copy, not an in-place mutation of the published
+object. The CUDA provider copies between distinct allocations in the same
+context using cuMemcpyDtoD_v2 and synchronizes before use. RAM uses its
+native copy. The log reports copy_bytes, provider_copy, staged_bytes and
+copy_ms. The original and working allocation both count against the budget.
+A 64 MiB version needs at least 128 MiB of available total budget to update.
+No CPU payload staging is intended for this same-context path.
+
+Commit must be the final instruction, with the write lease as the only
+remaining local object. It consumes the lease (no subsequent release),
+replaces the old allocation after synchronous work and checks complete,
+and issues a fresh generation. Free the working object instead to abort;
+a failed assertion before commit also discards the working object.
+One job can commit one publication. All jobs remain serial; no concurrent
+writer or durable transaction log. A lost response after commit can be
+ambiguous; do not automatically retry. Generation stamps are freshness
+checks, not peer authentication or transferable mesh capabilities.
+
+Read and destroy can optionally require a matching generation:
+
+    acquire x shared_data GENERATION
+    sum.range x 4 8 24
+    release x
+
+    destroy shared_data GENERATION
+
+Existing name-only read and destroy syntax remains available within
+the trusted same-UID owner. Version-aware clients should always include
+the generation. Destroy/republication generates a new stamp, rejecting
+old version-aware requests. Stamps are randomly generated per publication
+and commit, including after owner restart; data remains volatile.
+
+Qualification against a fresh v0.5 owner with at least 128 MiB budget:
+run from repo root after building the image and starting the owner as
+above, using a new socket directory in the Linux home filesystem.
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-versions.sh roots-fabric:v05 "$sock5"
+
+Omit ROOTS_DOCKER_SUDO for an unprivileged Docker CLI. The script submits
+independent clients, verifies failed and explicit aborts, commits a
+range update, verifies unchanged neighbors, rejects stale reads/writes/
+destroy, destroys and republishes the same name, and releases all memory.
+Run it only against a dedicated test owner without a shared_data object.
+The CI counterpart uses a RAM owner; CUDA hardware qualification is separate.
