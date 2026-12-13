@@ -53,6 +53,7 @@ class live_host_ffn {
     bool cache_failed_=false;
     bool direct_=false,parking_=false,parked_=false,adaptive_=false,round_start_parked_=false;
     uint64_t restores_=0,parks_=0,restore_bytes_=0;
+    uint64_t evicted_logical_=0,round_start_logical_=0;
     double restore_ms_=0,park_ms_=0;
     uint64_t direct_upload_=0,direct_calls_=0;
     struct original_binding {
@@ -196,18 +197,58 @@ public:
 #endif
         return used_;
     }
-    void park(){
+    uint64_t logical_backed()const{
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(parking_){
+            uint64_t total=0;
+            for(const auto& e:cache_)if(e.tensor&&roots_cuda_weight_vmm_backed(e.buffer))
+                total+=ggml_nbytes(e.tensor);
+            return total;
+        }
+#endif
+        return 0;
+    }
+    uint64_t logical_charge()const noexcept{return direct_upload_;}
+    uint64_t restored_bytes()const noexcept{return restore_bytes_;}
+    // Select the subset maximizing immutable bytes retained under the
+    // physical cap. Only three tensors: exhaustively enumerate masks.
+    // Caller has retired the entire model slice before changing mappings.
+    void park_except(uint64_t capacity){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
         if(!parking_)return;
         if(parked_){if(backed())throw std::runtime_error("cannot park partially restored set");return;}
+        if(capacity>=used_)return;
         const auto start=std::chrono::steady_clock::now();
         check_direct();
-        for(auto& e:cache_)if(!roots_cuda_weight_vmm_resident(e.buffer,false)||
-            roots_cuda_weight_vmm_backed(e.buffer))throw std::runtime_error("VMM park failed");
+        if(backed()!=used_)throw std::runtime_error("incomplete active set");
+        unsigned keep=0;
+        uint64_t best_logical=0,best_physical=0;
+        for(unsigned mask=0;mask<(1u<<cache_.size());++mask){
+            uint64_t physical=0,logical=0;
+            for(size_t i=0;i<cache_.size();++i)if(mask&(1u<<i)){
+                physical+=cache_[i].physical_charge;
+                logical+=ggml_nbytes(cache_[i].tensor);
+            }
+            if(physical<=capacity&&(logical>best_logical||
+               (logical==best_logical&&physical<best_physical))){
+                keep=mask;best_logical=logical;best_physical=physical;
+            }
+        }
+        for(size_t i=0;i<cache_.size();++i)if(!(keep&(1u<<i))){
+            auto& e=cache_[i];
+            if(!roots_cuda_weight_vmm_resident(e.buffer,false)||roots_cuda_weight_vmm_backed(e.buffer))
+                throw std::runtime_error("VMM park failed");
+            evicted_logical_+=ggml_nbytes(e.tensor);
+        }
         parked_=true;++parks_;
+        if(backed()!=best_physical||logical_backed()!=best_logical)
+            throw std::runtime_error("retained tensor backing mismatch");
         park_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+#else
+        (void)capacity;
 #endif
     }
+    void park(){park_except(0);}
     // Plan only unbacked tensors, with no CUDA calls or metadata writes.
     // Caller reserves this capacity before a worker is launched.
     uint64_t partial_plan(uint64_t available)const{
@@ -342,7 +383,7 @@ public:
         if(!sched)throw std::runtime_error("live scheduler unavailable");
         ggml_backend_sched_set_copy_callback(sched,copy,this);
     }
-    void reset_counts()noexcept{round_start_parked_=parked_;copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;restores_=parks_=restore_bytes_=0;restore_ms_=park_ms_=0;}
+    void reset_counts()noexcept{round_start_parked_=parked_;round_start_logical_=logical_backed();evicted_logical_=0;copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;restores_=parks_=restore_bytes_=0;restore_ms_=park_ms_=0;}
     void report(const std::string& label,int round)const{
         if(!enabled())return;
         if(direct_){
@@ -351,14 +392,17 @@ public:
                 throw std::runtime_error("direct weight copy-free contract failed");
             if(parking_){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
-                if(restore_bytes_!=restores_*direct_upload_||
+                if(round_start_logical_+restore_bytes_!=logical_backed()+evicted_logical_||
                    parks_+uint64_t(round_start_parked_)!=restores_+uint64_t(parked_)||
-                   (!adaptive_&&(!parked_||!parks_||!restores_)))
+                   (!adaptive_&&(!parked_||!parks_||!restores_||
+                     restore_bytes_!=restores_*direct_upload_)))
                     throw std::runtime_error("VMM residency cycle accounting");
-                if(backed()!=(parked_?0:used_))throw std::runtime_error("VMM backing contract");
+                if((parked_?(backed()>=used_):backed()!=used_)||
+                   (!adaptive_&&backed()))throw std::runtime_error("VMM backing contract");
                 std::cout<<"live_vmm validated=yes model="<<label<<" round="<<round
                     <<" reserved_bytes="<<used_<<" backed_bytes="<<backed()<<" parks="<<parks_
                     <<" restores="<<restores_<<" restore_h2d_bytes="<<restore_bytes_
+                    <<" logical_backed_bytes="<<logical_backed()<<" evicted_logical_bytes="<<evicted_logical_
                     <<" restore_ms="<<restore_ms_<<" park_ms="<<park_ms_
                     <<" stable_addresses=yes"<<std::endl;
 #endif

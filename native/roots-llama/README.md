@@ -285,3 +285,20 @@ the intent is to move some off the serial admission path. Use 80 MiB
 as a no-room control (14 MiB spare); 160 MiB is the both-fit control.
 Host overlap is not GPU-event overlap; no performance gain is assumed.
 No change to the generated CUDA source.
+
+### Tensor retention instead of full-set eviction
+
+Use `--shared-retain 1` instead of the two prefetch flags. At admission
+the scheduler keeps the subset of the retired model's three physical
+tensor mappings maximizing logical bytes retained within the remaining
+budget. It only restores missing tensors. This is a separate synchronous
+control, deliberately incompatible with both prefetch options, and leaves
+virtual addresses and independent KV state unchanged. A partially backed
+model is parked and cannot execute until fully restored. The scheduler
+checks actual aligned backing, logical byte conservation, and exact greedy
+parity. Reports distinguish full working-set hits from partial reuse and
+count H2D bytes avoided against an all-or-nothing restore for the same
+misses. With two 66 MiB sets, warm rounds at 96 MiB retain one tensor
+(33.33% fewer restoration bytes); 128 MiB retains two (66.67% fewer).
+80 MiB is the no-retention control and 160 MiB is the all-resident control.
+No CUDA translation-unit changes.
