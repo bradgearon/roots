@@ -747,6 +747,50 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_ISOLATED_PAIR_V1
 '@
     $s
 }
+# Opt-in node-budget scheduling for the measured single-token dense Q6 graph.
+# Keep the normal prefill and other-model policies unchanged.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_DECODE_NODE_BUDGET_V1' {
+    param($s)
+    $s=Replace-One $s '    uint64_t flops_per_submit = std::min(flops_cap, ctx->last_total_flops / 40u);' @'
+    uint64_t flops_per_submit = std::min(flops_cap, ctx->last_total_flops / 40u);
+    // ROOTS_DECODE_NODE_BUDGET_V1
+    static const bool roots_nodes_only_requested = []() {
+        const char * v = getenv("WDS_NVME_DECODE_NODES_ONLY");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    bool roots_nodes_only = false;
+    if (roots_nodes_only_requested && ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        !ctx->device->serialize_submissions) {
+        bool single_column = true;
+        bool target_ffn = false;
+        for (int n = 0; n < cgraph->n_nodes; ++n) {
+            const auto * op = cgraph->nodes[n];
+            if (op->op == GGML_OP_MUL_MAT_ID) { single_column = false; break; }
+            if (op->op != GGML_OP_MUL_MAT || !(op->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
+            if (op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+                single_column = false;
+                break;
+            }
+            target_ffn |= op->src[0] && op->src[0]->type == GGML_TYPE_Q6_K &&
+                op->src[0]->ne[0] == 2560 && op->src[0]->ne[1] == 10240;
+        }
+        roots_nodes_only = single_column && target_ffn;
+        if (roots_nodes_only) flops_per_submit = 0;
+    }
+'@
+    $s=Replace-One $s '    ctx->last_total_flops = total_flops;' @'
+    if (roots_nodes_only) {
+        static const bool reported = [&]() {
+            GGML_LOG_INFO("roots decode node budget: nodes=%d submits=%u max_nodes=%u\n",
+                          cgraph->n_nodes, submit_count, uint32_t(ctx->device->max_nodes_per_submit));
+            return true;
+        }();
+        (void) reported;
+    }
+    ctx->last_total_flops = total_flops;
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
