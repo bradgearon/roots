@@ -88,3 +88,13 @@ target_link_libraries(roots-quant-tile PRIVATE ggml)
 if(WIN32)
   target_compile_definitions(roots-quant-tile PRIVATE NOMINMAX)
 endif()
+
+# Real single-token routed projections, using private native GGML graphs.
+if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
+  add_executable(rct-moe-live-probe ../computational-tensor/moe-live-probe.cpp)
+  target_compile_features(rct-moe-live-probe PRIVATE cxx_std_17)
+  target_link_libraries(rct-moe-live-probe PRIVATE llama ggml ggml-cpu)
+  if(WIN32)
+    target_compile_definitions(rct-moe-live-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+endif()
