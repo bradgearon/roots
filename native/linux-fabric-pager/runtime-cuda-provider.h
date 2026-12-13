@@ -355,7 +355,7 @@ DONE:
             uint64_t max_words=1;
             std::array<bool,slots> reads{},writes{},reductions{};
             for(const auto& o:stage){
-                if(o.opcode>6||o.opcode==3||(o.opcode>=2&&!has_bank)||
+                if(o.opcode>6||(o.opcode>=2&&!has_bank)||
                    (o.opcode>=2&&o.slot>=slots))
                     throw std::invalid_argument("graph opcode or register");
                 if(o.opcode==6){
@@ -375,7 +375,7 @@ DONE:
                    (write&&!b.writable)||s.length>8ull*1024*1024*1024-total)
                     throw std::invalid_argument("graph payload span");
                 total+=s.length;
-                if(o.opcode==2){
+                if(o.opcode==2||o.opcode==3){
                     if(writes[o.slot]&&!reductions[o.slot])throw std::invalid_argument("graph register output collision");
                     writes[o.slot]=reductions[o.slot]=true;
                 }else if(o.opcode>=4)reads[o.slot]=true;
