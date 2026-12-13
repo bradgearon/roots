@@ -23,6 +23,9 @@ def main():
     p.add_argument("--host-layers",type=int,default=16)
     p.add_argument("--lookahead-mib",type=int,default=512)
     p.add_argument("--lookahead-splits",type=int,choices=range(1,5),default=1)
+    p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget (0..1024)")
+    p.add_argument("--independent-dma",action="store_true",help="Use slot retirement events and transfer timeline instead of broad prefetch fences")
+    p.add_argument("--cross-split-group",action="store_true",help="Group eligible copies across consumer splits")
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
     p.add_argument("--threads",type=int,default=0)
     p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
@@ -38,6 +41,9 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if not 0<=a.execution_slots_mib<=1024 or (a.independent_dma and not a.execution_slots_mib):
+        p.error("execution slots must be 0..1024 MiB; independent DMA requires slots")
+    if a.execution_slots_mib and a.mapped_gpu: p.error("execution slots require device-local GPU policy")
     if not 1<=a.draft_max<=32 or (a.draft and a.spec): p.error("choose CPU draft or ngram speculation; draft-max 1..32")
     if a.draft:
         a.draft=a.draft.resolve(strict=True)
@@ -82,7 +88,10 @@ def main():
                WDS_NVME_DEVICE_LOCAL="0" if a.mapped_gpu else "1",
                WDS_NVME_ROOTSMAP_HOST="0" if a.original_host else "1",
                WDS_NVME_LOOKAHEAD_GROUP="0" if a.ungrouped else "1",
-               WDS_NVME_LOOKAHEAD_SPLITS=str(a.lookahead_splits))
+               WDS_NVME_LOOKAHEAD_SPLITS=str(a.lookahead_splits),
+               WDS_NVME_EXECUTION_SLOTS_MIB=str(a.execution_slots_mib),
+               WDS_NVME_INDEPENDENT_DMA="1" if a.independent_dma else "0",
+               WDS_NVME_CROSS_SPLIT_GROUP="1" if a.cross_split_group else "0")
     if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
@@ -106,7 +115,7 @@ def main():
             headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
-            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
+            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"execution_slots_mib":a.execution_slots_mib,"independent_dma_requested":a.independent_dma,"cross_split_group_requested":a.cross_split_group,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
     print("Devstral native log:",log,flush=True)
     with log.open("wb") as output:
@@ -196,6 +205,12 @@ def main():
         report["lookahead_bytes"]=sum(int(b) for n,b in ahead)
         report["cpu_overlap_submissions"]=sum(int(n) for n in re.findall(r"roots inference cpu overlap submissions: copies=(\d+)",later))
         report["lookahead_observed"]=bool(report["lookahead_copies"])
+        pools=re.findall(r"roots inference execution pool: slots=(\d+) bytes=(\d+)",before.decode("utf-8",errors="replace")+"\n"+later)
+        report["execution_pool_slots"]=max((int(n) for n,_ in pools),default=0)
+        report["execution_pool_bytes"]=max((int(n) for _,n in pools),default=0)
+        execution=re.findall(r"roots inference execution: slot_copies=(\d+) retirement_waits=(\d+) independent_splits=(\d+) cross_groups=(\d+)",later)
+        for idx,key in enumerate(("execution_slot_copies","execution_retirement_waits","independent_dma_splits","cross_split_groups")):
+            report[key]=sum(int(row[idx]) for row in execution)
         report["lookahead_max_splits"]=max((int(n) for n in re.findall(r"roots inference lookahead horizon: max_splits=(\d+)",later)),default=0)
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and

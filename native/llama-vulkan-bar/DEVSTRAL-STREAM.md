@@ -242,3 +242,32 @@ intervening graphs and outstanding prefetched destinations. Existing
 conservative fences remain. The default is still one split. Compare
 lookahead_max_splits and actual throughput, not the requested horizon.
 This is not a persistent cross-graph weight cache. No model readback.
+
+### Persistent execution pool, cross-split batching (experimental)
+
+The optional --execution-slots-mib budget allocates scheduler-owned
+device-local buffers and retirement events. The buffers survive graph
+rebuilds; their contents do not. Admit only direct dense FFN weights
+with a unique consumer split after scanning actual graph uses. Use
+nonoverlapping producer-to-consumer intervals to reuse slots. A slot is
+never overwritten before its last compute event retires. Ordinary
+graph-owned copies retain the original path. Pool allocation failure
+falls back to graph allocations. This pool is bounded separately from
+the logical lookahead budget and may increase total VRAM pressure.
+
+--cross-split-group batches eligible future copy destinations sharing
+a producer and backend, with cross-target alias guards. --independent-dma
+opts into skipping broad scheduler fences only for exclusively
+slot-owned early copies, using existing Vulkan transfer timeline waits
+and slot compute retirement events instead. The backend currently
+waits on the latest transfer timeline value, not a distinct per-consumer
+value; ordinary activation copies and graph rebuilds may still synchronize.
+No new worker thread, no weight content cache, no model readback.
+The control is the previous four-split scheduler without these options.
+
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 768 --lookahead-splits 4 --threads 8 --execution-slots-mib 768 --cross-split-group
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 768 --lookahead-splits 4 --threads 8 --execution-slots-mib 768 --cross-split-group --independent-dma
+
+Compare identical output tokens, throughput, execution_pool_slots,
+execution_slot_copies, execution_retirement_waits, independent_dma_splits,
+cross_split_groups. Counters are not GPU utilization measurements.
