@@ -110,3 +110,5 @@ jobs:
           bash native/docker-fabric/qualify-versions.sh roots-fabric:ci "$sock"
 
           bash native/docker-fabric/qualify-segments.sh roots-fabric:ci "$sock"
+
+          bash native/docker-fabric/qualify-address-table.sh roots-fabric:ci "$sock"
