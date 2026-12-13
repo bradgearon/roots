@@ -89,6 +89,8 @@ def main():
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
+    p.add_argument("--vk-mmvq",choices=("auto","force","disable"),default="auto",help="Vulkan quantized matrix-vector dispatch")
+    p.add_argument("--vk-submit-nodes",type=int,default=0,help="Vulkan graph submission node limit; 0 uses engine default")
     p.add_argument("--weight-local-only",action="store_true",help="Strict device-local sector weights; leave ordinary Vulkan allocations host-visible eligible")
     p.add_argument("--host-visible-vram",choices=("default","allow","disable"),default="default",
                    help="Independently control Vulkan host-visible VRAM; default preserves legacy behavior")
@@ -137,6 +139,10 @@ def main():
     elif a.chat_max_tokens is not None or a.chat_seed is not None or a.request_index:
         p.error("chat options require a saved request")
     native=a.placement=="native"
+    if not 0<=a.vk_submit_nodes<=4096:
+        p.error("Vulkan submission node limit must be 0..4096")
+    if (a.vk_mmvq!="auto" or a.vk_submit_nodes) and not a.device.startswith("Vulkan"):
+        p.error("Vulkan dispatch controls require a Vulkan device")
     if not 1<=a.ubatch<=a.batch<=a.context:
         p.error("require 1 <= ubatch <= batch <= context")
     if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
@@ -246,7 +252,8 @@ def main():
               "ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES",
               "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH",
               "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM","GGML_VK_PREFER_HOST_MEMORY","GGML_VK_ALLOW_SYSMEM_FALLBACK",
-              "GGML_VK_DISABLE_FUSION","GGML_VK_DISABLE_GRAPH_OPTIMIZE","GGML_VK_MAX_NODES_PER_SUBMIT"):
+              "GGML_VK_DISABLE_FUSION","GGML_VK_DISABLE_GRAPH_OPTIMIZE","GGML_VK_MAX_NODES_PER_SUBMIT",
+              "GGML_VK_FORCE_MMVQ","GGML_VK_DISABLE_MMVQ"):
         env.pop(k,None)
     env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
                WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
@@ -289,6 +296,10 @@ def main():
                WDS_NVME_LOAD_LAYER_FINE="1" if a.load_order=="layer-fine" else "0")
     if a.weight_local_only: env["WDS_NVME_WEIGHT_LOCAL_ONLY"]="1"
     if disable_visible: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
+    if a.vk_mmvq!="auto":
+        env["GGML_VK_FORCE_MMVQ" if a.vk_mmvq=="force" else "GGML_VK_DISABLE_MMVQ"]="1"
+    if a.vk_submit_nodes:
+        env["GGML_VK_MAX_NODES_PER_SUBMIT"]=str(a.vk_submit_nodes)
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
         # custom path, including striped host loading and sector allocation.
@@ -344,7 +355,8 @@ def main():
                   batch_requested=a.batch,ubatch_requested=a.ubatch,
                   host_visible_vram_requested=a.host_visible_vram,
                   host_visible_vram_disabled=disable_visible,
-                  weight_local_only_requested=a.weight_local_only)
+                  weight_local_only_requested=a.weight_local_only,
+                  vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
