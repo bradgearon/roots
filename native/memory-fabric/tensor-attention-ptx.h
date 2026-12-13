@@ -207,4 +207,150 @@ mad.lo.u32 %r9,%r7,%r1,%r8;)PTX");
     replace("fma.rn.f32 %f6,%f4,%f7,%f6;\nadd.u32 %r7,%r7,1;","fma.rn.f32 %f6,%f4,%f7,%f6;\nVALUE_NEXT:\nadd.u32 %r7,%r7,1;");
     return s;
 }
+// Time-major self-attention: packed [Q plane,K plane,V plane], each
+// [rows,width]. One CTA per (query row,head), no head packing or score
+// materialization in global memory. Bounded exact softmax, not causal.
+inline constexpr const char* window_attention_ptx=R"PTX(
+.version 7.0
+.target sm_70
+.address_size 64
+.visible .entry window_attention(
+.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 width,.param .u32 heads){
+.reg .pred %p<8>;
+.reg .b32 %r<24>;
+.reg .b64 %d<24>;
+.reg .f32 %f<12>;
+.shared .align 4 .b8 scores[8192];
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[src];
+ld.param.u32 %r0,[rows];
+ld.param.u32 %r1,[width];
+ld.param.u32 %r2,[heads];
+mov.u32 %r3,%ctaid.x;
+div.u32 %r4,%r3,%r2;
+rem.u32 %r5,%r3,%r2;
+div.u32 %r6,%r1,%r2;
+mul.lo.u32 %r7,%r5,%r6;
+mov.u32 %r8,%tid.x;
+and.b32 %r9,%r8,31;
+shr.u32 %r10,%r8,5;
+mul.lo.u32 %r11,%r0,%r1;
+mul.wide.u32 %d2,%r11,4;
+add.u64 %d3,%d1,%d2;
+add.u64 %d4,%d3,%d2;
+mad.lo.u32 %r12,%r4,%r1,%r7;
+mul.wide.u32 %d5,%r12,4;
+add.u64 %d6,%d1,%d5;
+add.u64 %d7,%d0,%d5;
+mov.u64 %d8,scores;
+cvt.rn.f32.u32 %f9,%r6;
+rsqrt.approx.f32 %f9,%f9;
+SCORE:
+setp.ge.u32 %p0,%r10,%r0;
+@%p0 bra SCORE_DONE;
+mov.u32 %r13,%r9;
+mov.f32 %f0,0f00000000;
+DOT:
+setp.ge.u32 %p1,%r13,%r6;
+@%p1 bra REDUCE;
+mul.wide.u32 %d9,%r13,4;
+add.u64 %d10,%d6,%d9;
+mad.lo.u32 %r14,%r10,%r1,%r7;
+add.u32 %r14,%r14,%r13;
+mul.wide.u32 %d11,%r14,4;
+add.u64 %d12,%d3,%d11;
+ld.global.f32 %f1,[%d10];
+ld.global.f32 %f2,[%d12];
+fma.rn.f32 %f0,%f1,%f2,%f0;
+add.u32 %r13,%r13,32;
+bra DOT;
+REDUCE:
+shfl.sync.bfly.b32 %f1,%f0,16,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,8,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,4,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,2,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,1,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+setp.ne.u32 %p2,%r9,0;
+@%p2 bra NEXT_SCORE;
+mul.rn.f32 %f0,%f0,%f9;
+mul.wide.u32 %d13,%r10,4;
+add.u64 %d14,%d8,%d13;
+st.shared.f32 [%d14],%f0;
+NEXT_SCORE:
+add.u32 %r10,%r10,4;
+bra SCORE;
+SCORE_DONE:
+bar.sync 0;
+setp.ne.u32 %p3,%r8,0;
+@%p3 bra NORMALIZED;
+mov.u32 %r15,0;
+mov.f32 %f3,0fff800000;
+MAX_LOOP:
+mul.wide.u32 %d13,%r15,4;
+add.u64 %d14,%d8,%d13;
+ld.shared.f32 %f4,[%d14];
+max.f32 %f3,%f3,%f4;
+add.u32 %r15,%r15,1;
+setp.lt.u32 %p4,%r15,%r0;
+@%p4 bra MAX_LOOP;
+mov.u32 %r15,0;
+mov.f32 %f5,0f00000000;
+EXP_LOOP:
+mul.wide.u32 %d13,%r15,4;
+add.u64 %d14,%d8,%d13;
+ld.shared.f32 %f4,[%d14];
+sub.rn.f32 %f4,%f4,%f3;
+mul.rn.f32 %f4,%f4,0f3fb8aa3b;
+ex2.approx.f32 %f4,%f4;
+st.shared.f32 [%d14],%f4;
+add.rn.f32 %f5,%f5,%f4;
+add.u32 %r15,%r15,1;
+setp.lt.u32 %p4,%r15,%r0;
+@%p4 bra EXP_LOOP;
+mov.u32 %r15,0;
+PROB_LOOP:
+mul.wide.u32 %d13,%r15,4;
+add.u64 %d14,%d8,%d13;
+ld.shared.f32 %f4,[%d14];
+div.rn.f32 %f4,%f4,%f5;
+st.shared.f32 [%d14],%f4;
+add.u32 %r15,%r15,1;
+setp.lt.u32 %p4,%r15,%r0;
+@%p4 bra PROB_LOOP;
+NORMALIZED:
+bar.sync 0;
+mov.u32 %r16,%r8;
+COL:
+setp.ge.u32 %p5,%r16,%r6;
+@%p5 bra DONE;
+mov.u32 %r15,0;
+mov.f32 %f6,0f00000000;
+VALUE_LOOP:
+mul.wide.u32 %d13,%r15,4;
+add.u64 %d14,%d8,%d13;
+ld.shared.f32 %f4,[%d14];
+mad.lo.u32 %r17,%r15,%r1,%r7;
+add.u32 %r17,%r17,%r16;
+mul.wide.u32 %d15,%r17,4;
+add.u64 %d16,%d4,%d15;
+ld.global.f32 %f7,[%d16];
+fma.rn.f32 %f6,%f4,%f7,%f6;
+add.u32 %r15,%r15,1;
+setp.lt.u32 %p4,%r15,%r0;
+@%p4 bra VALUE_LOOP;
+mul.wide.u32 %d17,%r16,4;
+add.u64 %d18,%d7,%d17;
+st.global.f32 [%d18],%f6;
+add.u32 %r16,%r16,128;
+bra COL;
+DONE:
+ret;
+}
+)PTX";
+
 }
