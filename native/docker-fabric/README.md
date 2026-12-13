@@ -915,3 +915,87 @@ strategies with fusion disabled/enabled. CPU/GPU placement remains explicit.
 GPU readback coalescing, adaptive routing, multi-entry replay, parallel
 CPU scheduling, AVX-512 and the separate Q4_K paired decode project are
 future work rather than implied by this compiler change.
+
+## RFC 0.5 (first half): integrated scalar retrieval and prepared resident plans
+
+CUDA library graph execution can now enqueue copies of requested graph-defined
+registers to a dedicated 512-byte region in the context-owned pinned graph
+buffer. Adjacent requested slots are grouped into one async DtoH operation;
+nonadjacent slots use separate copy nodes on the same stream. The transfer
+nodes precede the same completion event as the kernels. Capture includes the
+copy nodes, and the replay key includes the readback mask. No asynchronous
+pointer to caller memory is captured. Duplicate observations reuse the
+completed host snapshot. Registers produced by an earlier graph, or observed
+only after additional computational commands, use the existing synchronous
+route. The public call remains synchronous and all source assertions are
+checked before results are published.
+
+The library context also prepares eligible plans at creation. Initially
+admitted programs have a prefix of resident parameter declarations, exactly
+one graph over those parameters (with affine, fill, reduce, register-affine
+and register-add operations), and a terminal suffix of parameter frees,
+register checks and returns. A persistent private register bank is required.
+Temporary allocations, publications, multiple graphs, other operations and
+the CUDA serial compatibility route fall back to the existing interpreter.
+There is no retry after a partially executed plan fails.
+
+The prepared route caches resolved logical bindings, CPU operation sequences
+and coefficients, graph stages and return/check ordering. CPU execution
+holds the fabric lock across the complete sequence, uses existing direct
+RAM/SIMD/fusion functions, and commits private register values to the bank.
+The CUDA provider caches validated descriptor geometry and stage hazards
+after the first invocation. Every subsequent call still resolves allocation
+registrations under lock, checks the actual span identity, range, access
+mode, CUDA context and immutable stage descriptions, and revalidates on a
+mismatch. No host allocation pointer survives the callback. Native binding
+scratch and result-vector capacity are reused. Prepared execution emits a
+compact diagnostic summary rather than per-command interpreter timing;
+it still checks source assertions, output count and allocation accounting.
+The public C ABI is unchanged.
+
+New controls (choose before creating a context):
+- ROOTS_RFC_DISABLE_PREPARED_PLAN=1: use the interpreter.
+- ROOTS_RFC_DISABLE_ASYNC_READBACK=1: retain separate synchronous scalar
+  retrieval, including on a prepared graph.
+- ROOTS_RFC_REQUIRE_PREPARED=1 / ROOTS_RFC_REQUIRE_INTERPRETED=1: checker
+  requires the corresponding route.
+- ROOTS_RFC_REQUIRE_ASYNC_READBACK=1 / ROOTS_RFC_REQUIRE_SYNC_READBACK=1:
+  checker requires the corresponding retrieval route.
+- ROOTS_RFC_REQUIRE_HOST_VALIDATION=1: checker requires every warm CUDA
+  invocation to hit the host validation cache.
+
+Rebuild both existing resident configurations and run CTest. At O3 the
+CUDA resident test requires prepared execution, actual fused graph replay,
+async scalar retrieval and warm host validation hits. Additional tests
+exercise the interpreted and synchronous combinations. The CPU resident
+test requires a prepared plan, with a separate interpreted parity test.
+The separate rfc-prepared-smoke.rfa fixture checks noncontiguous scalar
+slots (16 bytes total), duplicate output ordering, changing parameters,
+failed assertion output isolation and context poisoning on both backends.
+
+    cmake --build build/rfc03-cpu --config Release
+    ctest --test-dir build/rfc03-cpu -C Release --output-on-failure
+    cmake --build build/rfc03-cuda --config Release
+    ctest --test-dir build/rfc03-cuda -C Release --output-on-failure
+
+    python native/docker-fabric/benchmark-rfc05.py --cpu build/rfc03-cpu/Release/rfc-library-check.exe --cuda build/rfc03-cuda/Release/rfc-library-check.exe --iterations 10000 --repeat 3
+
+The benchmark uses two CPU routes and eight CUDA combinations (prepared/
+interpreted, async/sync, descriptor cache/replay), reversing trial order
+on alternate repeats. Each process verifies the complete numerical result
+on every call and enforces actual route counters. Timing includes compact
+logging on prepared routes, so the measured benefit is the combined
+host-dispatch and diagnostic-overhead change. The previous RFC 0.4
+benchmark explicitly disables both new features to retain its baseline.
+
+To qualify the multi-result CUDA fixture separately on Windows PowerShell:
+
+    cmake -S native/docker-fabric -B build/rfc05-multi-cuda "-DROOTS_LIBRARY_ONLY=ON" "-DROOTS_PROGRAM:FILEPATH=U:/roots-vulkan/native/docker-fabric/rfc-prepared-smoke.rfa" "-DROOTS_BACKEND=cuda" "-DROOTS_CUBIN_ARCH=sm_120" "-DROOTS_OPT=3" "-DROOTS_TEST_CUDA=ON"
+    cmake --build build/rfc05-multi-cuda --config Release
+    ctest --test-dir build/rfc05-multi-cuda -C Release --output-on-failure
+
+The initial target is a single synchronization boundary for terminal
+graph-produced scalar observations, zero warm descriptor uploads and
+no repeated source lifecycle interpretation on eligible plans. This is
+not general asynchronous invocation, automatic device placement, a
+persistent worker pool or batching; those remain separate future work.
