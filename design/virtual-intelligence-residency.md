@@ -120,3 +120,16 @@ dedicated transfer queue, token parity, and unchanged storage counters
 across demand. Preparation and request timing are separate. The test
 terminates its own process afterward. It is explicit eager prefetch,
 not an automatic predictor or live concurrent paging implementation.
+
+For manual or supervised startup, Start-VulkanResidentModel.ps1 accepts
+an explicit GGUF, engine and Vulkan device. Set a private
+ROOTS_RESIDENT_API_KEY first. It runs one foreground authenticated
+loopback server with the real weight loader enabled, no synthetic
+profile, no byte readback, and no idle unload. Call /health to establish
+readiness; submit completion requests to the same process. The caller
+or service supervisor owns termination and VRAM admission. Native
+loader fallback can still occur on unsupported storage or layouts;
+use the resident-prefetch benchmark to establish actual GPU publication.
+Do not start another server on the same port or over an admitted GPU
+budget. Automatic Astro/Poetic model prediction is not wired by this
+launcher; existing qualified-only defaults are unchanged.
