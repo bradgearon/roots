@@ -3935,3 +3935,47 @@ Edit-Source 'src/llama-context.cpp' 'roots_qwen2_layer_live_compare_v1' {
        (model.arch!=LLM_ARCH_MISTRAL3 && model.arch!=LLM_ARCH_QWEN2) || // roots_qwen2_layer_live_compare_v1
 '@
 }
+
+# Qwen2 CPU-only chain comparison. Stop at the first unsupported or
+# non-host layer. The native observer resolves every bias and matrix
+# through the actual mixed-plan range dependencies before submission.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_cpu_chain_compare_v1' {
+    param($s)
+    $s=Replace-One $s @'
+          !std::getenv("WDS_NVME_EARLY_CHAIN") &&
+          !std::getenv("WDS_NVME_EARLY_GPU_LAYER") &&
+'@ @'
+          !std::getenv("WDS_NVME_EARLY_CHAIN_TRACE") &&
+          !std::getenv("WDS_NVME_EARLY_GPU_LAYER") &&
+'@
+    Replace-One $s '                    spec.kq_scale=1.0f/std::sqrt(float(spec.head_dim));' @'
+                    spec.kq_scale=1.0f/std::sqrt(float(spec.head_dim));
+                    // roots_qwen2_cpu_chain_compare_v1: all metadata initialized.
+                    if(std::getenv("WDS_NVME_EARLY_CHAIN")){
+                        for(uint32_t i=1;i+1<hparams.n_layer();++i){
+                            const auto& next=layers[i];
+                            const bool supported=next.attn_norm&&next.wq&&next.wk&&next.wv&&!next.wqkv&&
+                                next.wq_b&&next.wk_b&&next.wv_b&&!next.wq_s&&!next.wk_s&&!next.wv_s&&
+                                next.wo&&next.ffn_norm&&next.ffn_up&&next.ffn_gate&&next.ffn_down&&
+                                !next.wo_b&&!next.wo_s&&!next.ffn_gate_inp&&!next.ffn_norm_ada_down&&
+                                !next.ffn_up_b&&!next.ffn_gate_b&&!next.ffn_down_b&&
+                                !next.ffn_up_s&&!next.ffn_gate_s&&!next.ffn_down_s&&
+                                !next.rope_long&&!next.rope_short&&!next.rope_freqs&&
+                                hparams.swiglu_clamp_shexp[i]<=1e-6f&&
+                                hparams.n_head(i)==hparams.n_head()&&hparams.n_head_kv(i)==hparams.n_head_kv()&&
+                                hparams.n_embd_head_k(i)==hparams.n_embd_head_k()&&
+                                hparams.n_embd_head_v(i)==hparams.n_embd_head_v()&&hparams.n_rot(i)==hparams.n_rot();
+                            if(!supported){
+                                std::fprintf(stderr,"roots early chain stop: layer=%u reason=configuration\n",i);
+                                break;
+                            }
+                            wds_early_chain_spec stage;
+                            stage.qkv={next.attn_norm,next.wq,next.wk,next.wv};
+                            stage.layer=spec;
+                            stage.layer.weights={next.wo,next.ffn_norm,next.ffn_up,next.ffn_gate,next.ffn_down,
+                                                 next.wq_b,next.wk_b,next.wv_b};
+                            roots_parallel_host_scope_v1.early_chain.push_back(std::move(stage));
+                        }
+                    }
+'@
+}
