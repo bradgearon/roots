@@ -3770,3 +3770,18 @@ Edit-Source 'src/models/mistral3.cpp' 'roots_early_deferred_activation_install_v
         }
 '@
 }
+
+# Experimental Qwen2 prompt embedding only. Preserve all existing geometry,
+# token-count and graph-input guards. Do not admit Qwen2 to the Mistral3 QKV chain.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_early_prompt_admission_v1' {
+    param($s)
+    Replace-One $s 'const bool supported=arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3;' @'
+const bool supported=arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3 || arch==LLM_ARCH_QWEN2; // roots_qwen2_early_prompt_admission_v1
+'@
+}
+Edit-Source 'src/llama-graph.cpp' 'roots_qwen2_early_prompt_graph_v1' {
+    param($s)
+    Replace-One $s 'const bool roots_early_prompt_graph_v2=(arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3) &&' @'
+const bool roots_early_prompt_graph_v2=(arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3 || arch==LLM_ARCH_QWEN2) && // roots_qwen2_early_prompt_graph_v1
+'@
+}
