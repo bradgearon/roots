@@ -1,0 +1,21 @@
+#include "container-assembly.h"
+#include <iostream>
+using namespace roots::memory::container_assembly;
+void require(bool b){if(!b)throw std::runtime_error("contract check failed");}
+template<class F>void rejects(F f){try{f();}catch(const std::exception&){return;}throw std::runtime_error("invalid plan accepted");}
+int main(){
+    const auto p=compile("alloc x 64\nfill x 0\nrepeat x 5000 mad:3:7\nsum x 69233527144579072\ncheck x 4126639792\nfree x\n",64*mib);
+    require(p.peak_bytes==64*mib&&p.expanded==5000&&p.commands.size()==6);
+    require(a::compile(p.commands[2].instructions).apply(0)==4126639792u);
+    const auto matrix=compile("alloc a 1\nalloc b 1\nalloc c 1\nfill a 0x3c003c00\nfill b 0x40004000\nfill c 0\ngemm a b c 512 512 64 tensor\ncheck c 0x43000000\nfree a\nfree b\nfree c\n",3*mib);
+    require(matrix.peak_bytes==3*mib&&matrix.commands[6].shape.c_bytes()==mib);
+    rejects([]{compile("alloc x 1\nexec x add:1\nfree x",mib);});
+    rejects([]{compile("alloc x 2\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfill x 0\nrepeat x 8193 add:1\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfree x\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfill x 0\ngemm x x x 16 16 16 tensor\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfill x 0",mib);});
+    rejects([]{compile("alloc x 1\nfill x 4294967296\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nalloc x 1\nfree x",2*mib);});
+    std::cout<<"container assembly contract passed\n";
+}
