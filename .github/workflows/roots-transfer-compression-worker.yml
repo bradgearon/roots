@@ -41,4 +41,6 @@ jobs:
           "%RCP_BUILD%\Release\roots-transfer-compression-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-transfer-compression-cuda-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-transfer-stream-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-compressed-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-compressed-cuda-check.exe" || exit /b 1
           echo rcp_gpu_worker_validated=yes

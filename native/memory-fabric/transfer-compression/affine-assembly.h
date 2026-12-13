@@ -1,0 +1,223 @@
+#pragma once
+// RAC1: exact bounded integer algebra over affine-packed dyadic values.
+// No wire ABI; distinct from bit-preserving RCP1 and lossy RCT dictionaries.
+#include "compression-assembly.h"
+#include <cmath>
+#include <numeric>
+#include <limits>
+namespace roots::memory::affine {
+using word=std::uint32_t;
+using integer=std::int64_t;
+using u64=std::uint64_t;
+inline constexpr word block_words=256, max_words=compression::max_words;
+inline constexpr integer grid_limit=2147483647;
+inline constexpr int min_exp=-149,max_exp=127;
+inline u64 magnitude(integer x){return x<0?u64(-(x+1))+1:u64(x);}
+inline void exponent_check(int e){if(e<min_exp||e>max_exp)throw std::invalid_argument("RAC1 exponent range");}
+inline void scalar_check(integer x){if(magnitude(x)>u64(grid_limit))throw std::overflow_error("RAC1 scalar range");}
+inline word blocks(word n){return compression::page_count(n);}
+inline word block_length(word n,word b){return compression::page_length(n,b);}
+struct descriptor {std::int32_t base;word stride,offset,bits;};
+static_assert(sizeof(descriptor)==16);
+struct metadata {integer gain=1,bias=0;u64 bound=0;int exponent=0;};
+struct result {
+    integer grid;int exponent;
+    // The integer result is exact; conversion to binary64 can round once.
+    double real()const{return std::ldexp(static_cast<double>(grid),exponent);}
+};
+class state {
+    metadata m_;
+    u64 original_bound_;
+    double error_;
+    void set(integer gain,integer bias){
+        scalar_check(gain);scalar_check(bias);
+        const u64 bound=magnitude(gain)*original_bound_+magnitude(bias);
+        if(bound>u64(grid_limit))throw std::overflow_error("RAC1 transformed grid envelope");
+        m_.gain=gain;m_.bias=bias;m_.bound=bound;
+    }
+public:
+    state(u64 bound=0,int e=0,double error=0):m_{1,0,bound,e},original_bound_(bound),error_(error){
+        exponent_check(e);
+        if(bound>u64(grid_limit)||!std::isfinite(error)||error<0)throw std::invalid_argument("RAC1 grid bound");
+    }
+    metadata get()const{return m_;}
+    double error_bound()const{return error_;}
+    void add_grid(integer b){scalar_check(b);set(m_.gain,m_.bias+b);}
+    void mul_grid(integer a){scalar_check(a);set(m_.gain*a,m_.bias*a);error_*=double(magnitude(a));}
+    void shift_exponent(int delta){
+        const integer e=integer(m_.exponent)+delta;
+        if(e<min_exp||e>max_exp)throw std::overflow_error("RAC1 shifted exponent");
+        error_=std::ldexp(error_,delta);m_.exponent=int(e);
+    }
+    void mul_dyadic(integer numerator,int shift){
+        auto next=*this;next.mul_grid(numerator);next.shift_exponent(shift);*this=next;
+    }
+};
+inline std::int32_t float_grid(float f,int e,bool exact){
+    exponent_check(e);
+    if(!std::isfinite(f))throw std::invalid_argument("RAC1 finite floats only");
+    const double scaled=std::ldexp(double(f),-e),rounded=std::round(scaled);
+    if(exact&&scaled!=rounded)throw std::invalid_argument("RAC1 float not on exact grid");
+    if(rounded < -double(grid_limit)||rounded>double(grid_limit))throw std::overflow_error("RAC1 float grid range");
+    return std::int32_t(rounded);
+}
+// Finest common binary grid on which all finite FP32 input values are exact.
+// Zero (including -0) has no grid constraint. Actual packing can still reject.
+inline int exact_exponent(const std::vector<float>& values){
+    int e=max_exp;bool nonzero=false;
+    for(float f:values){
+        if(!std::isfinite(f))throw std::invalid_argument("RAC1 finite floats only");
+        if(f==0)continue;
+        int k=0;
+        word sig=word(std::ldexp(std::frexp(std::fabs(double(f)),&k),24));
+        int zeros=0;while(!(sig&1u)){sig>>=1;++zeros;}
+        e=std::min(e,k-24+zeros);nonzero=true;
+    }
+    return nonzero?e:0;
+}
+#if defined(__CUDACC__)
+#define ROOTS_RAC_HD __host__ __device__
+#else
+#define ROOTS_RAC_HD
+#endif
+// Return four unsigned lanes in a register, never a dense array.
+// Last group has zero-padded lanes. Nibbles expand only within the register.
+ROOTS_RAC_HD inline word lanes(const word* data,descriptor d,word group){
+    if(!d.bits)return 0;
+    if(d.bits==8)return data[d.offset+group];
+    const word x=(data[d.offset+group/2]>>((group%2)*16))&0xffffu;
+    return (x&0xfu)|((x&0xf0u)<<4)|((x&0xf00u)<<8)|((x&0xf000u)<<12);
+}
+ROOTS_RAC_HD inline integer correct_dot(descriptor a,descriptor b,metadata ma,metadata mb,
+                                       word n,word sa,word sb,word cross){
+    const integer ba=ma.gain*a.base+ma.bias,bb=mb.gain*b.base+mb.bias;
+    const integer da=ma.gain*a.stride,db=mb.gain*b.stride;
+    return ba*bb*n+da*bb*sa+ba*db*sb+da*db*cross;
+}
+#undef ROOTS_RAC_HD
+inline void dot_bound(metadata a,metadata b,word n){
+    // Conservative absolute bound on every term, every partial sum, and
+    // the complete result, not just the final sum after cancellation.
+    const u64 per=a.bound*b.bound;
+    if(per&&n>u64((std::numeric_limits<integer>::max)())/per)
+        throw std::overflow_error("RAC1 dot accumulator envelope");
+}
+class image {
+    word count_=0;
+    std::vector<descriptor> desc_;
+    std::vector<word> packed_;
+    state state_;
+    image()=default;
+public:
+    static image pack(const std::vector<std::int32_t>& values,int e=0,double error=0){
+        exponent_check(e);
+        if(values.empty()||values.size()>max_words)throw std::invalid_argument("RAC1 input extent");
+        image out;out.count_=word(values.size());u64 bound=0;
+        for(word b=0;b<blocks(out.count_);++b){
+            const word start=b*block_words,n=block_length(out.count_,b);
+            const auto mm=std::minmax_element(values.begin()+start,values.begin()+start+n);
+            const integer base=*mm.first,delta=integer(*mm.second)-base;
+            integer stride=0;
+            for(word j=0;j<n;++j)stride=std::gcd(stride,integer(values[start+j])-base);
+            const integer high=stride?delta/stride:0;
+            if(high>255)throw std::invalid_argument("RAC1 block needs wider/raw fallback");
+            const u64 envelope=magnitude(base)+u64(delta);
+            if(envelope>u64(grid_limit))throw std::overflow_error("RAC1 block grid envelope");
+            bound=std::max(bound,envelope);
+            const word bits=high==0?0:high<=15?4:8;
+            const word offset=word(out.packed_.size());
+            out.desc_.push_back({std::int32_t(base),word(stride),offset,bits});
+            out.packed_.resize(out.packed_.size()+(n*bits+31)/32,0);
+            if(bits)for(word j=0;j<n;++j){
+                const word q=word((integer(values[start+j])-base)/stride);
+                out.packed_[offset+j*bits/32]|=q<<((j*bits)%32);
+            }
+        }
+        out.state_=state(bound,e,error);return out;
+    }
+    static image floats(const std::vector<float>& input,int e,bool exact=true){
+        if(input.empty()||input.size()>max_words)throw std::invalid_argument("RAC1 float extent");
+        std::vector<std::int32_t> grid;grid.reserve(input.size());
+        for(float f:input)grid.push_back(float_grid(f,e,exact));
+        return pack(grid,e,exact?0:std::ldexp(0.5,e));
+    }
+    static image exact_floats(const std::vector<float>& input){return floats(input,exact_exponent(input),true);}
+    word count()const{return count_;}
+    const std::vector<descriptor>& descriptors()const{return desc_;}
+    const std::vector<word>& payload()const{return packed_;}
+    const state& transform()const{return state_;}
+    u64 resident_bytes()const{return u64(desc_.size())*sizeof(descriptor)+u64(packed_.size())*4;}
+    void add_grid(integer b){state_.add_grid(b);}
+    void add_float(float b){state_.add_grid(float_grid(b,state_.get().exponent,true));}
+    void mul_grid(integer a){state_.mul_grid(a);}
+    void shift_exponent(int e){state_.shift_exponent(e);}
+    void mul_dyadic(integer a,int e){state_.mul_dyadic(a,e);}
+    result at(word i)const{
+        if(i>=count_)throw std::out_of_range("RAC1 index");
+        const auto d=desc_[i/block_words];const word j=i%block_words;
+        const word q=(lanes(packed_.data(),d,j/4)>>(8*(j%4)))&255;
+        const auto m=state_.get();
+        return {m.gain*(integer(d.base)+integer(d.stride)*q)+m.bias,m.exponent};
+    }
+    result sum()const{
+        const auto m=state_.get();dot_bound(m,metadata{1,0,1,0},count_);
+        integer total=0;
+        for(word b=0;b<desc_.size();++b){
+            const auto d=desc_[b];const word n=block_length(count_,b);
+            word qsum=0;
+            for(word j=0;j<(n+3)/4;++j){
+                word v=lanes(packed_.data(),d,j);
+                for(word k=0;k<4;++k){qsum+=v&255;v>>=8;}
+            }
+            total+=(m.gain*d.base+m.bias)*n+m.gain*d.stride*qsum;
+        }
+        return {total,m.exponent};
+    }
+};
+inline integer block_dot(const image& a,word ai,const image& b,word bi,word n){
+    const auto da=a.descriptors()[ai],db=b.descriptors()[bi];
+    word sa=0,sb=0,cross=0;
+    for(word j=0;j<(n+3)/4;++j){
+        word x=lanes(a.payload().data(),da,j),y=lanes(b.payload().data(),db,j);
+        for(word k=0;k<4;++k){const word u=x&255,v=y&255;sa+=u;sb+=v;cross+=u*v;x>>=8;y>>=8;}
+    }
+    return correct_dot(da,db,a.transform().get(),b.transform().get(),n,sa,sb,cross);
+}
+inline result dot(const image& a,const image& b){
+    if(a.count()!=b.count())throw std::invalid_argument("RAC1 dot extent");
+    const auto ma=a.transform().get(),mb=b.transform().get();
+    dot_bound(ma,mb,a.count());integer sum=0;
+    for(word i=0;i<blocks(a.count());++i)sum+=block_dot(a,i,b,i,block_length(a.count(),i));
+    return {sum,ma.exponent+mb.exponent};
+}
+inline void matrix_geometry(word count,word rows,word k,word x){
+    if(!rows||!k||k!=x||u64(rows)*k!=count||(rows>1&&k%block_words))
+        throw std::invalid_argument("RAC1 matvec shape: complete row blocks required");
+}
+inline std::vector<result> matvec(const image& a,word rows,word k,const image& x){
+    matrix_geometry(a.count(),rows,k,x.count());
+    const auto ma=a.transform().get(),mx=x.transform().get();
+    dot_bound(ma,mx,k);
+    std::vector<result> out(rows);const word nb=blocks(k);
+    for(word r=0;r<rows;++r){
+        integer sum=0;for(word b=0;b<nb;++b)sum+=block_dot(a,r*nb+b,x,b,block_length(k,b));
+        out[r]={sum,ma.exponent+mx.exponent};
+    }
+    return out;
+}
+// Absolute bound relative to original values (and ideal real transforms).
+// Excludes the final binary64 conversion rounding.
+inline double dot_error_bound(const image& a,const image& b){
+    if(a.count()!=b.count())throw std::invalid_argument("RAC1 dot extent");
+    const auto ma=a.transform().get(),mb=b.transform().get();
+    const long double ea=a.transform().error_bound(),eb=b.transform().error_bound();
+    const long double va=std::ldexp(static_cast<long double>(ma.bound),ma.exponent);
+    const long double vb=std::ldexp(static_cast<long double>(mb.bound),mb.exponent);
+    // Round each positive operation upward, including on MSVC where
+    // long double is binary64. Exact zero error stays zero.
+    const auto up=[](long double v){return v==0?0:std::nextafter(v,(std::numeric_limits<long double>::infinity)());};
+    const long double terms=up(up(up(ea*vb)+up(eb*va))+up(ea*eb));
+    const double converted=static_cast<double>(up(terms*a.count()));
+    return converted==0?0:std::nextafter(converted,(std::numeric_limits<double>::infinity)());
+}
+}

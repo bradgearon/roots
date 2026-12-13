@@ -80,3 +80,5 @@ rejection, then 64, 256 and 1024 MiB synthetic host-to-device-to-host objects
 using 64 MiB ingress chunks and 4 MiB decode windows. Every word is compared.
 This is a synchronous staging adapter, not NVMe direct DMA, asynchronous
 double buffering, or registration with the live fabric object table.
+
+See [RAC1](RAC1.md) for the separate numerical affine/dyadic compressed execution prototype.

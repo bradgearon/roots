@@ -1,0 +1,53 @@
+# RAC1: Roots affine-compressed arithmetic
+
+This experimental typed CPU/CUDA execution layer is distinct from RCP1
+lossless byte transfer and RCT lossy model dictionaries. It does not change
+the existing RFA wire ABI, live DMA allocator or tensor scheduler.
+
+## Numerical format
+Each independent block of up to 256 values has a signed integer base B,
+nonnegative exact GCD stride S, and packed unsigned lane q (constant, 4-bit,
+or 8-bit), with a shared binary exponent e across the tensor.
+The represented real value is (gain*(B+S*q)+bias)*2^e. The immutable base,
+stride and lane arrays are uploaded once; gain, bias and e are passed as
+metadata to kernels. ADD_GRID, MUL_GRID, ADD_FLOAT (exactly aligned), and
+MUL_DYADIC (integer numerator times a power of two) change only metadata.
+SCALE_POW2 changes e. All metadata changes are checked; an invalid change
+leaves the previous state intact. Float packing automatically finds a
+common exact dyadic grid or accepts an explicit e. Float exact mode rejects
+off-grid values; approximate mode rounds to nearest with ties away and
+reports half-grid error per value, propagated under scalar transforms.
+NaN/infinity are rejected; signed zero is numerically canonicalized.
+Wide blocks and excessive signed grid envelopes reject instead of silently
+clipping. Arbitrary FP32 tensors are not guaranteed to fit this format.
+The GPU packer for this numerical format is future work (CPU pack today).
+
+## Direct execution
+For each block, the integer dot is
+  Ba*Bb*n + Sa*Bb*sum(q) + Ba*Sb*sum(r) + Sa*Sb*sum(q*r)
+where B and S have the global affine transformation already applied.
+A conservative envelope bounds all intermediate and final signed int64
+accumulators; unsupported ranges reject. The result is exact as a dyadic
+integer/exponent pair relative to the encoded operands. CPU and CUDA dot
+and matvec implement identical algebra; CPU also supports sum. CUDA
+expands nibble groups only into integer registers, performs unsigned
+DP4A lane dot/reductions, adds offset correction, and writes int64
+results, not an expanded FP32 or int32 weight array. DP4A is packed
+integer arithmetic on CUDA cores, not tensor-core MMA. Results retain
+the exponent sum and can stay on the GPU. A final binary64 conversion
+may round once; this is not identical to arbitrary sequential IEEE
+floating-point operations or a guarantee of model-level quality.
+Approximate mode exposes a local conservative dot-error bound, excluding
+final output conversion rounding. Nonlinear ops, different grids for
+elementwise operations, and requantized output are later gates.
+
+## Qualification
+CPU tests cover exact FP32 grid selection, subnormals, metadata-only
+negative/dyadic transforms, zero, GCD, constant/4/8-bit lanes, tails,
+overflow and rejection, approximate error bound and dot/sum.
+CUDA tests compare exact integer/exponent results to the CPU and compare
+a 1024x4096 dyadic matvec to an independent dense binary64 oracle.
+Measured times include output allocation and synchronous completion;
+uploads are excluded. Storage counts device descriptors and lane payload,
+not allocator granularity, host metadata or result/scratch. The synthetic
+fixture is not model weights or end-to-end tokens/s.
