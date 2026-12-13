@@ -27,6 +27,10 @@ struct wds_sector_scope {
 void wds_vulkan_trace(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
 bool wds_vulkan_bar_enabled();
+struct wds_rootsmap_host_range { size_t offset; ggml_tensor * tensor; };
+// Single-file explicitly selected original/map pair, all destinations
+// already allocated, synchronous completion before the caller publishes.
+bool wds_rootsmap_host_load(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;
 void wds_vulkan_pool_trim_unused(uint64_t session) noexcept;

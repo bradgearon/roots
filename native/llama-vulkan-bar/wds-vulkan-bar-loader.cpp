@@ -22,7 +22,7 @@
 #include "wds-vulkan-bar-loader.h"
 #include "wds-vulkan-pool-api.h"
 #include "wds-vulkan-metadata-cache.h"
-#include "wds-overlapped-read.h"
+#include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/striped-storage.h"
 #include "wds-vulkan-gpu-abi.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -1149,4 +1149,84 @@ void wds_vulkan_bar_loader::context(bool mmap,bool mlock,bool check) {
 }
 void wds_vulkan_bar_loader::rejected_by_hook() {
     if (p) ++p->hook_rejected;
+}
+
+bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_rootsmap_host_range> & ranges) {
+    namespace ss=roots::memory::striped;
+    if(ranges.empty()||!enabled("WDS_NVME_ROOTSMAP_HOST")||enabled("WDS_LLAMA_VULKAN_BAR_VERIFY"))return false;
+    const auto * manifest=_wgetenv(L"WDS_NVME_ROOTSMAP");
+    const auto * model=_wgetenv(L"WDS_NVME_ROOTSMAP_MODEL");
+    if(!manifest||!*manifest||!model||!*model)throw std::runtime_error("RootsMap host requires explicit model and map");
+    handle identity;identity.h=CreateFileW(model,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    BY_HANDLE_FILE_INFORMATION a{},b{};
+    HANDLE actual=reinterpret_cast<HANDLE>(_get_osfhandle(original.file_id()));
+    if(!identity.valid()||!GetFileInformationByHandle(identity.h,&a)||!GetFileInformationByHandle(actual,&b)||!same_file(a,b))
+        throw std::runtime_error("RootsMap host original identity mismatch");
+    const auto m=ss::read_map(ss::fs::path(manifest));const auto sizes=ss::validate(m);
+    if(m.size!=original.size())throw std::runtime_error("RootsMap host source size mismatch");
+    if(m.files.size()>4)throw std::runtime_error("RootsMap host supports up to four lanes with bounded staging");
+    struct span{uintptr_t begin,end;};
+    std::vector<span> destinations;
+    std::vector<std::vector<wds_nvme::range>> lanes(m.files.size());
+    uint64_t expected=0;
+    for(const auto& r:ranges){
+        auto * t=r.tensor;const size_t n=ggml_nbytes(t);
+        if(!t->data||!t->buffer||t->view_src||t->view_offs||!ggml_is_contiguous(t)||
+           !ggml_backend_buffer_is_host(t->buffer)||strcmp(ggml_backend_buffer_name(t->buffer),"Vulkan_Host")||
+           !n||r.offset>m.size||n>m.size-r.offset)throw std::runtime_error("RootsMap host tensor ineligible");
+        const uintptr_t ptr=reinterpret_cast<uintptr_t>(t->data);
+        const uintptr_t base=reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+        const size_t capacity=ggml_backend_buffer_get_size(t->buffer);
+        if(!base||ptr<base||ptr-base>capacity||n>capacity-(ptr-base)||n>UINTPTR_MAX-ptr||n>UINT64_MAX-expected)
+            throw std::runtime_error("RootsMap host tensor bounds");
+        destinations.push_back({ptr,ptr+n});expected+=n;
+        auto it=std::lower_bound(m.regions.begin(),m.regions.end(),r.offset,
+            [](const ss::region& x,uint64_t v){return x.logical+x.length<=v;});
+        uint64_t at=r.offset,end=at+n;
+        while(at<end){
+            if(it==m.regions.end()||at<it->logical||at>=it->logical+it->length)
+                throw std::runtime_error("RootsMap host extent");
+            const auto k=std::min<uint64_t>(end-at,it->logical+it->length-at);
+            lanes[it->lane].push_back({it->physical+at-it->logical,reinterpret_cast<void*>(ptr+at-r.offset),size_t(k)});
+            at+=k;++it;
+        }
+    }
+    std::sort(destinations.begin(),destinations.end(),[](const span& x,const span& y){return x.begin<y.begin;});
+    for(size_t i=1;i<destinations.size();++i)if(destinations[i-1].end>destinations[i].begin)
+        throw std::runtime_error("RootsMap host aliased destinations");
+    const auto stats=ss::parallel(m,[&](size_t lane){
+        ss::io_stats st;ss::file in(m.files[lane],false);LARGE_INTEGER length{};
+        if(!GetFileSizeEx(in.buffered_handle(),&length)||length.QuadPart<0||uint64_t(length.QuadPart)!=sizes[lane])
+            throw std::runtime_error("RootsMap host shard length");
+        // Stage in ordinary aligned RAM even for Vulkan host mappings.
+        // No IO into a GPU BAR mapping, no adjacent tensor padding writes.
+        const size_t align=in.alignment();
+        std::vector<wds_nvme::range> raw,buffered;
+        for(const auto& r:lanes[lane]){
+            auto* p=static_cast<unsigned char*>(r.destination);
+            const size_t head=align?std::min(r.bytes,size_t((align-r.offset%align)%align)):r.bytes;
+            const size_t middle=align?(r.bytes-head)/align*align:0;
+            if(head)buffered.push_back({r.offset,p,head});
+            if(middle)raw.push_back({r.offset+head,p+head,middle});
+            if(r.bytes>head+middle)buffered.push_back({r.offset+head+middle,p+head+middle,r.bytes-head-middle});
+        }
+        wds_nvme::queue q;
+        wds_nvme::settings cfg{4,16*MiB,64*MiB,true,true,false};
+        auto run=[&](const std::vector<wds_nvme::range>& plan,bool direct){
+            for(size_t i=0;i<plan.size();){
+                size_t n=std::min(wds_nvme::max_stream_ranges,plan.size()-i);wds_nvme::stats result{};
+                bool ok=q.run_many(direct?in.unbuffered_handle():in.buffered_handle(),plan.data()+i,n,direct?align:1,cfg,result);
+                if(!ok)throw std::runtime_error("RootsMap host read failed: "+std::to_string(result.error));
+                st.read+=result.completed;st.requests+=result.requests;
+                if(direct)st.raw_read+=result.completed;
+                i+=n;
+            }
+        };
+        run(raw,true);run(buffered,false);return st;
+    });
+    if(stats.read!=expected)throw std::runtime_error("RootsMap host incomplete");
+    std::fprintf(stderr,"WDS Vulkan RootsMap host: bytes=%llu unbuffered=%llu buffered=%llu requests=%llu elapsed_ms=%.3f\n",
+        (unsigned long long)stats.read,(unsigned long long)stats.raw_read,(unsigned long long)(stats.read-stats.raw_read),
+        (unsigned long long)stats.requests,stats.ms);
+    return true;
 }

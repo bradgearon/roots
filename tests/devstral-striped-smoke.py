@@ -26,12 +26,21 @@ def main():
     p.add_argument("--threads",type=int,default=0)
     p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
     p.add_argument("--spec",action="store_true")
+    p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
+    p.add_argument("--draft-max",type=int,default=8)
+    p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU allocation control")
+    p.add_argument("--original-host",action="store_true",help="Load pinned weights from original instead of stripes")
+    p.add_argument("--ungrouped",action="store_true",help="One submission per prefetched matrix control")
     p.add_argument("--prompt",default="Write a complete minimal C++17 Hello World program using std::cout. Output only the C++ code, no explanation.")
     p.add_argument("--tokens",type=int,default=96)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if not 1<=a.draft_max<=32 or (a.draft and a.spec): p.error("choose CPU draft or ngram speculation; draft-max 1..32")
+    if a.draft:
+        a.draft=a.draft.resolve(strict=True)
+        if not a.draft.is_file() or a.draft.suffix.lower()!=".gguf": p.error("draft must be a compatible GGUF")
     try: cpu_layers=sorted(set(int(x) for x in a.cpu_layers.split(",") if x.strip()))
     except ValueError: p.error("invalid CPU layer list")
     if not 0<=a.lookahead_mib<=1024 or a.threads<0 or any(x<0 or x>=a.host_layers for x in cpu_layers):
@@ -54,7 +63,9 @@ def main():
     env={k:v for k,v in os.environ.items() if not k.upper().startswith("LLAMA_ARG_")}
     for k in ("WDS_NVME_PREWARM_BUFFER_BYTES","WDS_NVME_SERVER_WARM_SECONDS",
               "ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES",
-              "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH"):
+              "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH",
+              "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM","GGML_VK_PREFER_HOST_MEMORY","GGML_VK_ALLOW_SYSMEM_FALLBACK",
+              "GGML_VK_DISABLE_FUSION","GGML_VK_DISABLE_GRAPH_OPTIMIZE","GGML_VK_MAX_NODES_PER_SUBMIT"):
         env.pop(k,None)
     env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
                WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
@@ -66,14 +77,20 @@ def main():
                WDS_NVME_INFLIGHT_MIB="256",WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
                WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0",
                WDS_NVME_LOOKAHEAD_MIB=str(a.lookahead_mib), WDS_NVME_LOOKAHEAD_CPU="1" if cpu_layers else "0",
-               WDS_NVME_CPU_FFN_LAYERS=",".join(map(str,cpu_layers)))
+               WDS_NVME_CPU_FFN_LAYERS=",".join(map(str,cpu_layers)),
+               WDS_NVME_DEVICE_LOCAL="0" if a.mapped_gpu else "1",
+               WDS_NVME_ROOTSMAP_HOST="0" if a.original_host else "1",
+               WDS_NVME_LOOKAHEAD_GROUP="0" if a.ungrouped else "1")
+    if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
          "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
-         "-b","256","-ub","128","--cache-ram","0","--spec-type","ngram-mod" if a.spec else "none",
+         "-b","256","-ub","128","--cache-ram","0","--spec-type","draft-simple" if a.draft else "ngram-mod" if a.spec else "none",
          "--sleep-idle-seconds","-1","--host","127.0.0.1","--port",str(port),
          "--api-key",secret,"--no-webui"]
-    if a.spec: cmd += ["--spec-ngram-mod-n-max","8"]
+    if a.spec: cmd += ["--spec-ngram-mod-n-max",str(a.draft_max)]
+    if a.draft: cmd += ["--spec-draft-model",str(a.draft),"--spec-draft-device","none",
+                        "--spec-draft-ngl","0","--spec-draft-n-max",str(a.draft_max)]
     if a.threads: cmd += ["--threads",str(a.threads),"--threads-batch",str(a.threads)]
     if a.host_layers:
         matrices={"all":"gate|up|down","gate-up":"gate|up","down":"down"}[a.host_matrices]
@@ -86,7 +103,7 @@ def main():
             data=None if body is None else json.dumps(body).encode(),
             headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
         return opener.open(req,timeout=timeout)
-    report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host","map":str(a.map),"spec":a.spec,
+    report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
     print("Devstral native log:",log,flush=True)
@@ -155,6 +172,18 @@ def main():
         report["striped_gpu_bytes"]=sum(int(x[0]) for x in map_rows)
         report["striped_unbuffered_bytes"]=sum(int(x[1]) for x in map_rows)
         report["rootsmap_used"]=bool(report["striped_gpu_bytes"])
+        host_rows=re.findall(r"WDS Vulkan RootsMap host: bytes=(\d+) unbuffered=(\d+) buffered=(\d+) requests=(\d+) elapsed_ms=([\d.]+)",before.decode("utf-8",errors="replace"))
+        report["striped_host_bytes"]=sum(int(x[0]) for x in host_rows)
+        report["striped_host_unbuffered_bytes"]=sum(int(x[1]) for x in host_rows)
+        report["striped_host_buffered_bytes"]=sum(int(x[2]) for x in host_rows)
+        report["striped_host_ms"]=sum(float(x[4]) for x in host_rows)
+        local_rows=re.findall(r"WDS Vulkan device-local publication: status=(\d+) tensors=(\d+) gpu_bytes=(\d+)",before.decode("utf-8",errors="replace"))
+        report["device_local_gpu_bytes"]=sum(int(n) for status,_,n in local_rows if status=="1")
+        report["device_local_observed"]=bool(local_rows and all(status=="1" for status,_,_ in local_rows) and
+             report["device_local_gpu_bytes"]>0 and report["device_local_gpu_bytes"]==initial["gpu_publication_bytes"])
+        grouped=re.findall(r"roots inference grouped submission: copies=(\d+)",later)
+        report["grouped_submissions"]=len(grouped)
+        report["grouped_copies"]=sum(map(int,grouped))
         report["startup_storage"]=initial
         report["request_host_copy_bytes"]={"async":sum(int(n) for n,x in copies if x=="1"),
                                           "sync":sum(int(n) for n,x in copies if x=="0"),
@@ -167,7 +196,9 @@ def main():
         report["lookahead_observed"]=bool(report["lookahead_copies"])
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and
-             report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers))
+             report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers)
+             and (a.mapped_gpu or report["device_local_observed"])
+             and (a.original_host or report["striped_host_bytes"]>0))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
@@ -177,7 +208,7 @@ def main():
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:
         report["diagnostic"]="No async host-weight copy observed. Inspect override, actual buffer and scheduling rows; this does not by itself prove CPU execution."
-    report["note"]="RootsMap GPU startup; pinned host weights from original GGUF. Lookahead and CPU overlap counters count submissions, not measured hardware overlap. Compare tokens and throughput to same-placement baseline. No model readback."
+    report["note"]="RootsMap GPU startup and optional striped pinned host startup; original GGUF required for metadata. Lookahead and CPU overlap counters count submissions, not measured hardware overlap. Compare tokens and throughput to same-placement baseline. No model readback."
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")

@@ -970,3 +970,40 @@ if($updated -cne $v){
     [IO.File]::WriteAllText($vkPath,$updated,$utf8)
     Write-Host "Vulkan backend inputs changed: $digest"
 }
+
+# Preload the already allocated pinned-host context as a bounded multi-drive
+# batch. The normal per-tensor loop still accounts logical progress and
+# honors cancellation. Metadata, lazy, imported mmap and validation stay upstream.
+Edit-Source 'src/llama-model-loader.cpp' 'rootsmap_host_batch_v1' {
+    param($s)
+    $s=Replace-One $s '    for (struct ggml_tensor * cur : tensors) {' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // rootsmap_host_batch_v1
+    std::vector<wds_rootsmap_host_range> rootsmap_host;
+    const char * roots_host = getenv("WDS_NVME_ROOTSMAP_HOST");
+    if (roots_host && strcmp(roots_host, "1") == 0 && files.size() == 1 &&
+        use_mmap && !lmlocks && !check_tensors) {
+        for (auto * t : tensors) {
+            const auto * w = get_weight(ggml_get_name(t));
+            if (w && w->idx == 0 && !lazy.has(t) && w->tensor &&
+                ggml_nbytes(w->tensor) == ggml_nbytes(t) && w->tensor->type == t->type &&
+                t->data && t->buffer && !t->view_src && !t->view_offs && ggml_is_contiguous(t) &&
+                ggml_backend_buffer_is_host(t->buffer) &&
+                strcmp(ggml_backend_buffer_name(t->buffer), "Vulkan_Host") == 0) {
+                rootsmap_host.push_back({w->offs,t});
+            }
+        }
+        if (!rootsmap_host.empty() && !wds_rootsmap_host_load(*files.at(0),rootsmap_host)) rootsmap_host.clear();
+    }
+#endif
+    for (struct ggml_tensor * cur : tensors) {
+'@
+    Replace-One $s '        const bool from_mapping = use_mmap || lazy.has(cur);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        bool roots_host_loaded = false;
+        for (const auto & r : rootsmap_host) if (r.tensor == cur) { roots_host_loaded = true; break; }
+        if (roots_host_loaded) { size_done += n_size; continue; }
+#endif
+        const bool from_mapping = use_mmap || lazy.has(cur);
+'@
+}
