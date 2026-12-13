@@ -189,7 +189,8 @@ early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::ve
 // CPU-only, separate Q/K/V Mistral3 projection, using the actual loaded
 // model weights and early prompt activation. No RoPE, KV writes or FFN yet.
 early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weights,float eps,
-        const std::vector<float>& input,size_t tokens,std::chrono::steady_clock::time_point epoch) {
+        const std::vector<float>& input,size_t tokens,std::chrono::steady_clock::time_point epoch,
+        ggml_backend_dev_t destination=nullptr) {
     if(weights.size()!=4||!tokens||tokens>128||!std::isfinite(eps)||eps<=0)
         throw std::runtime_error("early QKV eligibility");
     auto* norm=weights[0];
@@ -197,13 +198,15 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
     if(width<=0||width>65536||input.size()!=size_t(width)*tokens||
        norm->type!=GGML_TYPE_F32||norm->ne[1]!=1||norm->ne[2]!=1||norm->ne[3]!=1)
         throw std::runtime_error("early QKV norm shape");
-    auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if(!dev)throw std::runtime_error("early QKV CPU backend unavailable");
+    auto dev=destination?destination:ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if(!dev)throw std::runtime_error("early QKV backend unavailable");
     ggml_backend_ptr backend(ggml_backend_dev_init(dev,nullptr));
     if(!backend)throw std::runtime_error("early QKV CPU backend init");
     for(auto* w:weights){
         if(!w||!w->buffer||!w->data||w->view_src||w->op!=GGML_OP_NONE||
-           !ggml_is_contiguous(w)||!ggml_backend_buffer_is_host(w->buffer)||
+           !ggml_is_contiguous(w)||
+           (destination?ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer))!=destination:
+                         !ggml_backend_buffer_is_host(w->buffer))||
            !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(w->buffer))||
            w->ne[0]!=width||w->ne[1]<=0||w->ne[1]>65536||w->ne[2]!=1||w->ne[3]!=1)
             throw std::runtime_error("early QKV weight shape/buffer");
@@ -245,7 +248,7 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
 // attention, no mutation of the live request's KV cache.
 early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         const std::vector<float>& embedding,const std::vector<float>& qkv,size_t n,
-        std::chrono::steady_clock::time_point epoch,bool trace=false){
+        std::chrono::steady_clock::time_point epoch,bool trace=false,ggml_backend_dev_t destination=nullptr){
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
     if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
@@ -263,13 +266,15 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
        w[2]->ne[0]!=width||w[3]->ne[0]!=width||w[3]->ne[1]!=ff||
        w[4]->ne[0]!=ff||w[4]->ne[1]!=width)
         throw std::runtime_error("early layer weight shape");
-    auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if(!dev)throw std::runtime_error("early layer CPU backend unavailable");
+    auto dev=destination?destination:ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if(!dev)throw std::runtime_error("early layer backend unavailable");
     ggml_backend_ptr backend(ggml_backend_dev_init(dev,nullptr));
     if(!backend)throw std::runtime_error("early layer CPU backend init");
     for(auto* t:w){
         if(!t||!t->buffer||!t->data||t->view_src||t->op!=GGML_OP_NONE||
-           !ggml_is_contiguous(t)||!ggml_backend_buffer_is_host(t->buffer)||
+           !ggml_is_contiguous(t)||
+           (destination?ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer))!=destination:
+                         !ggml_backend_buffer_is_host(t->buffer))||
            !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(t->buffer)))
             throw std::runtime_error("early layer weight buffer unsupported");
     }
@@ -320,8 +325,11 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     auto* out=ggml_add(c,residual,ffn);
     auto* graph=ggml_new_graph_custom(c,128,false);
     ggml_build_forward_expand(graph,out);
-    for(auto* op:{attn,attn_out,up,gate,ffn,out})
-        if(!ggml_backend_supports_op(backend.get(),op))throw std::runtime_error("early layer CPU op unsupported");
+    for(int i=0;i<ggml_graph_n_nodes(graph);++i){
+        auto* op=ggml_graph_node(graph,i);
+        if(!ggml_backend_supports_op(backend.get(),op))
+            throw std::runtime_error(std::string("early layer op unsupported: ")+ggml_op_name(op->op));
+    }
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(c,backend.get()));
     if(!buffer)throw std::runtime_error("early layer graph allocation");
     ggml_backend_tensor_set(x,embedding.data(),0,ggml_nbytes(x));
@@ -420,6 +428,15 @@ struct raw_tensor_observer {
     size_t layer_pending_at_submit=0;
     std::shared_future<early_embedding_result> layer_task;
     std::vector<roots_chain_stage> chain;
+    // One optional GPU stage. Executed on the ingress owner thread, not an
+    // async worker blocked by the ingress-wide recursive device mutex.
+    wds_early_chain_spec gpu_stage;
+    ggml_backend_dev_t gpu_device=nullptr;
+    std::vector<size_t> gpu_pending;
+    early_embedding_result gpu_result;
+    bool gpu_attempted=false;
+    size_t gpu_pending_at_submit=0;
+    double gpu_dispatch_ms=0,gpu_finish_ms=0;
     explicit raw_tensor_observer(size_t n):dependencies(n){}
     static bool publish(void* opaque,size_t id) noexcept {
         try {
@@ -486,6 +503,27 @@ struct raw_tensor_observer {
                     }).share();
                 }
                 previous=stage.task;
+            }
+            self.gpu_pending.erase(std::remove(self.gpu_pending.begin(),self.gpu_pending.end(),id),self.gpu_pending.end());
+            // Do not wait for CPU futures in the storage callback. Only
+            // dispatch if all preceding work is complete and I/O remains.
+            if(self.gpu_device&&!self.gpu_attempted&&self.gpu_pending.empty()&&
+               previous.valid()&&previous.wait_for(std::chrono::seconds(0))==std::future_status::ready&&
+               self.dependencies.ranges_pending()>0){
+                self.gpu_attempted=true;
+                self.gpu_pending_at_submit=self.dependencies.ranges_pending();
+                const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-self.started).count();};
+                self.gpu_dispatch_ms=now();
+                try{
+                    const auto& x=previous.get().values;
+                    const auto n=self.embedding_tokens.size();
+                    const auto q=roots_compute_qkv(self.gpu_stage.qkv,self.gpu_stage.layer.eps,x,n,self.started,self.gpu_device);
+                    self.gpu_result=roots_compute_layer(self.gpu_stage.layer,x,q.values,n,self.started,false,self.gpu_device);
+                    self.gpu_result.start_ms=q.start_ms;
+                    self.gpu_finish_ms=now();
+                }catch(const std::exception& e){
+                    std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=%s\n",self.chain.size()+1,e.what());
+                }
             }
             return true;
         }catch(...){return false;}
@@ -1312,6 +1350,7 @@ struct wds_vulkan_bar_loader::impl {
                         raw_tensor_observer observer(merged.size()+hosts.size());
                         // Map actual tensor bytes to every intersecting range,
                         // not just the earliest rank or a shared sector owner.
+                        std::unordered_map<const ggml_tensor*,std::vector<size_t>> gpu_dependencies;
                         for(const auto& r:pending){
                             const auto& e=r.extent;
                             const size_t bulk=e.valid&~(alignment-1);
@@ -1327,6 +1366,8 @@ struct wds_vulkan_bar_loader::impl {
                                 if(a<b){ids.push_back(i);covered+=b-a;}
                             }
                             if(covered!=n)throw std::runtime_error("tensor range coverage mismatch");
+                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&n==r.bytes)
+                                gpu_dependencies.emplace(r.tensor,ids);
                             observer.dependencies.add(std::move(ids),n!=r.bytes);
                         }
                         for(size_t i=0;i<hosts.size();++i)
@@ -1404,6 +1445,40 @@ struct wds_vulkan_bar_loader::impl {
                             }
                             std::fprintf(stderr,"roots early chain admission: layers=%zu tokens=%zu\n",
                                 observer.chain.size()+1,observer.embedding_tokens.size());
+                        }
+                        if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&!observer.layer.weights.empty()){
+                            const size_t next=observer.chain.size();
+                            if(next<scope->early_chain.size()){
+                                const auto& spec=scope->early_chain[next];
+                                auto weights=spec.qkv;
+                                weights.insert(weights.end(),spec.layer.weights.begin(),spec.layer.weights.end());
+                                ggml_backend_dev_t device=nullptr;
+                                bool eligible=true;
+                                for(auto* w:weights){
+                                    const auto it=gpu_dependencies.find(w);
+                                    if(!w||!w->buffer||w->view_src||it==gpu_dependencies.end()||
+                                       ggml_backend_buffer_is_host(w->buffer)){
+                                        std::fprintf(stderr,"roots early GPU layer rejected: layer=%zu reason=not_fully_visible_gpu_weight tensor=%s\n",
+                                            next+1,w?ggml_get_name(w):"null");
+                                        eligible=false;break;
+                                    }
+                                    auto* d=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+                                    if(!d||ggml_backend_dev_type(d)!=GGML_BACKEND_DEVICE_TYPE_GPU||(device&&device!=d)){
+                                        std::fprintf(stderr,"roots early GPU layer rejected: layer=%zu reason=device_mismatch\n",next+1);
+                                        eligible=false;break;
+                                    }
+                                    device=d;
+                                    observer.gpu_pending.insert(observer.gpu_pending.end(),it->second.begin(),it->second.end());
+                                }
+                                if(eligible&&device){
+                                    observer.gpu_stage=spec;
+                                    observer.gpu_device=device;
+                                    std::sort(observer.gpu_pending.begin(),observer.gpu_pending.end());
+                                    observer.gpu_pending.erase(std::unique(observer.gpu_pending.begin(),observer.gpu_pending.end()),observer.gpu_pending.end());
+                                    std::fprintf(stderr,"roots early GPU layer admission: layer=%zu ranges=%zu backend=%s\n",
+                                        next+1,observer.gpu_pending.size(),ggml_backend_dev_name(device));
+                                }
+                            }
                         }
                         observer.started=std::chrono::steady_clock::now();
                         status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
@@ -1511,6 +1586,17 @@ struct wds_vulkan_bar_loader::impl {
                             }
                             std::fprintf(stderr,"roots early chain retained: layers=%zu\n",
                                 scope->early_layer_rows.empty()?size_t(0):scope->early_chain_rows.size()+1);
+                        }
+                        if(observer.gpu_device){
+                            const size_t il=observer.chain.size()+1;
+                            const bool retired=status==1&&observer.gpu_attempted&&!observer.gpu_result.values.empty()&&
+                                observer.gpu_pending_at_submit>0&&observer.gpu_finish_ms<=ingress_end;
+                            std::fprintf(stderr,"roots early GPU layer graph: layer=%zu tokens=%zu elements=%zu pending_at_submit=%zu dispatch_ms=%.3f start_ms=%.3f end_ms=%.3f finish_ms=%.3f ingress_end_ms=%.3f retired=%d\n",
+                                il,observer.embedding_tokens.size(),observer.gpu_result.values.size(),observer.gpu_pending_at_submit,
+                                observer.gpu_dispatch_ms,observer.gpu_result.start_ms,observer.gpu_result.end_ms,observer.gpu_finish_ms,ingress_end,int(retired));
+                            // Only publish for diagnostic comparison, never for reuse.
+                            if(retired&&!scope->early_layer_rows.empty()&&scope->early_chain_rows.size()==observer.chain.size())
+                                scope->early_chain_rows.push_back(std::move(observer.gpu_result.values));
                         }
                         if(status==1){
                             const auto& d=observer.dependencies;

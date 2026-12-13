@@ -280,3 +280,21 @@ The entry trace exists outside the backend conditional to distinguish a
 missing feature define from a missing or stale architecture object. This
 is a build/dispatch experiment, not a confirmed root-cause fix. Do not
 relax the existing admission checks.
+
+## First GPU boundary probe
+
+The standalone Mistral3 build qualified all ten host-layer reuse inputs
+and completed the reference token sequence (27 prompt tokens, 215.054 ms
+prompt, 226.052 ms request TTFT). `--early-gpu-layer` extends diagnostic
+chain execution to one fully device-resident layer on the same backend.
+All its tensor extents must be covered by acquired ranges without tails;
+all previous host work must be ready without waiting. Run the independent
+GGML QKV and dense layer graph on the ingress owner thread, using the
+existing device-local weight buffers. No GPU weights are read back;
+small QKV and activation readbacks are part of this experiment. The
+storage callback pauses while the GPU graph runs; already submitted I/O
+may progress. This is not yet independent GPU scheduling. Report actual
+dispatch/compute/finish timestamps and compare the retained GPU boundary
+against the normal live graph. No GPU activation reuse. Unsupported ops,
+mixed placement, missing dependencies or insufficient device memory must
+fall back to ordinary inference; exact live equality is required to qualify.

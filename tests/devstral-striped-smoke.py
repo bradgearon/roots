@@ -114,6 +114,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-gpu-layer",action="store_true",help="Probe first contiguous GPU layer during ingress; compare against normal live graph, no GPU reuse")
     p.add_argument("--early-layer-chain-reuse",action="store_true",help="Reuse the retired host prefix and install its cached K/V via ordinary cache writes")
     p.add_argument("--early-layer-chain-trace",action="store_true",help="Trace raw QKV and attention at the first additional host layer")
     p.add_argument("--early-layer-chain",action="store_true",help="Execute the contiguous host layer prefix during ingress and compare every retired layer to live outputs")
@@ -183,6 +184,10 @@ def main():
         p.error("layer-fine requires --shared-storage")
     if a.early_layer_chain_reuse and (a.early_layer_chain_trace or a.early_layer_compare or a.early_layer_reuse):
         p.error("prefix reuse and comparison/individual layer reuse are separate experiments")
+    if a.early_gpu_layer:
+        if a.early_layer_chain_reuse or a.early_layer_reuse:
+            p.error("GPU ingress probe is diagnostic only; cannot combine with layer reuse")
+        a.early_layer_chain=True
     if a.early_layer_chain_trace: a.early_layer_chain=True
     if a.early_layer_chain_reuse:
         a.early_layer_chain=True
@@ -339,6 +344,8 @@ def main():
     if a.early_layer_reuse: env["WDS_NVME_EARLY_LAYER_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN",None)
     if a.early_layer_chain: env["WDS_NVME_EARLY_CHAIN"]="1"
+    env.pop("WDS_NVME_EARLY_GPU_LAYER",None)
+    if a.early_gpu_layer: env["WDS_NVME_EARLY_GPU_LAYER"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
     if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
@@ -823,6 +830,22 @@ def main():
     report["early_prefix_lookup_rows"]=re.findall(r"roots early prefix lookup: ([^\r\n]+)",text)
     report["early_prefix_parameter_rows"]=re.findall(r"roots early prefix parameter: ([^\r\n]+)",text)
     report["early_prefix_fresh_rejections"]=re.findall(r"roots early prefix fresh reject: ([^\r\n]+)",text)
+    report["early_gpu_layer_requested"]=a.early_gpu_layer
+    report["early_gpu_layer_admissions"]=re.findall(r"roots early GPU layer admission: ([^\r\n]+)",text)
+    report["early_gpu_layer_rejections"]=re.findall(r"roots early GPU layer rejected: ([^\r\n]+)",text)
+    report["early_gpu_layer_failures"]=re.findall(r"roots early GPU layer failure: ([^\r\n]+)",text)
+    report["early_gpu_layer_rows"]=[
+        dict(layer=int(l),tokens=int(n),elements=int(e),pending_at_submit=int(p),dispatch_ms=float(d),start_ms=float(s),
+             end_ms=float(t),finish_ms=float(f),ingress_end_ms=float(i),retired=bool(int(r)))
+        for l,n,e,p,d,s,t,f,i,r in re.findall(r"roots early GPU layer graph: layer=(\d+) tokens=(\d+) elements=(\d+) pending_at_submit=(\d+) dispatch_ms=([\d.]+) start_ms=([\d.]+) end_ms=([\d.]+) finish_ms=([\d.]+) ingress_end_ms=([\d.]+) retired=([01])",text)]
+    report["early_gpu_layer_compare_rows"]=[row for row in report["early_chain_compare_rows"] if
+        any(g["layer"]==row["layer"] and g["retired"] and g["elements"]==row["elements"] for g in report["early_gpu_layer_rows"])]
+    report["early_gpu_layer_observed"]=bool(report.get("request_completed") and any(
+        row["elements"]>0 and row["exact"]==row["elements"] and row["nonfinite"]==0
+        for row in report["early_gpu_layer_compare_rows"]))
+    if a.early_gpu_layer and not report["early_gpu_layer_observed"]:
+        report["fast_observed"]=False
+        report["early_gpu_layer_warning"]="First GPU layer did not retire and match the live graph exactly."
     report["early_prefix_reuse_requested"]=a.early_layer_chain_reuse
     report["early_prefix_reused_rows"]=[
         dict(layer=int(l),tokens=int(n),elements=int(e),kv_elements=int(k))
