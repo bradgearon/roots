@@ -238,6 +238,93 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
     for(float v:result.values)if(!std::isfinite(v))throw std::runtime_error("early QKV nonfinite");
     return result;
 }
+// Full dense layer-zero prefill probe. Independent causal F16 K/V
+// attention, no mutation of the live request's KV cache.
+early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
+        const std::vector<float>& embedding,const std::vector<float>& qkv,size_t n,
+        std::chrono::steady_clock::time_point epoch){
+    const auto& w=spec.weights;
+    const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
+    if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
+       d>1024||h>256||!w[1]||!std::isfinite(spec.eps)||spec.eps<=0)
+        throw std::runtime_error("early layer eligibility");
+    const int64_t width=w[1]->ne[0],ff=w[2]->ne[1];
+    if(width<=0||width>65536||ff<=0||ff>262144||
+       embedding.size()!=size_t(width)*n||qkv.size()!=size_t(d*(h+2*hk))*n||
+       w[1]->type!=GGML_TYPE_F32||w[1]->ne[1]!=1||
+       w[0]->ne[0]!=d*h||w[0]->ne[1]!=width||
+       w[2]->ne[0]!=width||w[3]->ne[0]!=width||w[3]->ne[1]!=ff||
+       w[4]->ne[0]!=ff||w[4]->ne[1]!=width)
+        throw std::runtime_error("early layer weight shape");
+    auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if(!dev)throw std::runtime_error("early layer CPU backend unavailable");
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev,nullptr));
+    if(!backend)throw std::runtime_error("early layer CPU backend init");
+    for(auto* t:w){
+        if(!t||!t->buffer||!t->data||t->view_src||t->op!=GGML_OP_NONE||
+           !ggml_is_contiguous(t)||!ggml_backend_buffer_is_host(t->buffer)||
+           !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(t->buffer)))
+            throw std::runtime_error("early layer weight buffer unsupported");
+    }
+    ggml_context_ptr ctx(ggml_init({96*ggml_tensor_overhead()+ggml_graph_overhead_custom(128,false)+4096,nullptr,true}));
+    if(!ctx)throw std::runtime_error("early layer graph context");
+    auto* c=ctx.get();
+    auto* x=ggml_new_tensor_2d(c,GGML_TYPE_F32,width,n);
+    auto* q0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,h,n);
+    auto* k0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
+    auto* v0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
+    auto* pos=ggml_new_tensor_1d(c,GGML_TYPE_I32,n);
+    auto* mask32=ggml_new_tensor_2d(c,GGML_TYPE_F32,n,n);
+    auto* factors=w.size()==6?w[5]:nullptr;
+    auto rotate=[&](ggml_tensor* t){
+        return ggml_rope_ext(c,t,pos,factors,int(d),GGML_ROPE_TYPE_NORMAL,spec.ctx_orig,
+            spec.base,spec.scale,0.0f,spec.attn_factor,spec.beta_fast,spec.beta_slow);
+    };
+    auto* q=ggml_permute(c,rotate(q0),0,2,1,3);
+    auto* k=ggml_permute(c,ggml_cast(c,rotate(k0),GGML_TYPE_F16),0,2,1,3);
+    auto* v=ggml_permute(c,ggml_cast(c,v0,GGML_TYPE_F16),0,2,1,3);
+    auto* mask=ggml_cast(c,mask32,GGML_TYPE_F16);
+    auto* attn=ggml_flash_attn_ext(c,q,k,v,mask,spec.kq_scale,0.0f,0.0f);
+    ggml_prec_set_acc(attn,GGML_PREC_F32);
+    ggml_flash_attn_ext_set_n_kv_max(attn,int32_t(n));
+    auto* attn_out=ggml_mul_mat(c,w[0],ggml_reshape_2d(c,attn,d*h,n));
+    auto* residual=ggml_add(c,x,attn_out);
+    auto* norm=ggml_mul(c,ggml_rms_norm(c,residual,spec.eps),w[1]);
+    auto* up=ggml_mul_mat(c,w[2],norm);
+    auto* gate=ggml_mul_mat(c,w[3],norm);
+    auto* ffn=ggml_mul_mat(c,w[4],ggml_swiglu_split(c,gate,up));
+    auto* out=ggml_add(c,residual,ffn);
+    auto* graph=ggml_new_graph_custom(c,128,false);
+    ggml_build_forward_expand(graph,out);
+    for(auto* op:{attn,attn_out,up,gate,ffn,out})
+        if(!ggml_backend_supports_op(backend.get(),op))throw std::runtime_error("early layer CPU op unsupported");
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(c,backend.get()));
+    if(!buffer)throw std::runtime_error("early layer graph allocation");
+    ggml_backend_tensor_set(x,embedding.data(),0,ggml_nbytes(x));
+    size_t offset=0;
+    for(auto* t:{q0,k0,v0}){
+        ggml_backend_tensor_set(t,qkv.data()+offset,0,ggml_nbytes(t));
+        offset+=ggml_nbytes(t)/sizeof(float);
+    }
+    std::vector<int32_t> positions(n);
+    std::vector<float> masks(n*n);
+    for(size_t i=0;i<n;++i){
+        positions[i]=int32_t(i);
+        for(size_t j=0;j<n;++j)masks[i*n+j]=j>i?-INFINITY:0.0f;
+    }
+    ggml_backend_tensor_set(pos,positions.data(),0,ggml_nbytes(pos));
+    ggml_backend_tensor_set(mask32,masks.data(),0,ggml_nbytes(mask32));
+    const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-epoch).count();};
+    early_embedding_result result;
+    result.start_ms=now();
+    if(ggml_backend_graph_compute(backend.get(),graph)!=GGML_STATUS_SUCCESS)
+        throw std::runtime_error("early layer graph execution");
+    result.end_ms=now();
+    result.values.resize(size_t(width)*n);
+    ggml_backend_tensor_get(out,result.values.data(),0,ggml_nbytes(out));
+    for(float value:result.values)if(!std::isfinite(value))throw std::runtime_error("early layer nonfinite");
+    return result;
+}
 struct raw_tensor_observer {
     roots::memory::tensor_range_dependencies dependencies;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
@@ -254,7 +341,11 @@ struct raw_tensor_observer {
     std::vector<size_t> qkv_pending_ranges;
     float qkv_eps=0;
     size_t qkv_pending_at_submit=0;
-    std::future<early_embedding_result> qkv_task;
+    std::shared_future<early_embedding_result> qkv_task;
+    wds_early_layer_spec layer;
+    std::vector<size_t> layer_pending_ranges;
+    size_t layer_pending_at_submit=0;
+    std::future<early_embedding_result> layer_task;
     explicit raw_tensor_observer(size_t n):dependencies(n){}
     static bool publish(void* opaque,size_t id) noexcept {
         try {
@@ -286,6 +377,19 @@ struct raw_tensor_observer {
                 const auto epoch=self.started;
                 self.qkv_task=std::async(std::launch::async,[embedding,weights,eps,n,epoch]{
                     return roots_compute_qkv(weights,eps,embedding.get().values,n,epoch);
+                }).share();
+            }
+            auto& lp=self.layer_pending_ranges;
+            lp.erase(std::remove(lp.begin(),lp.end(),id),lp.end());
+            if(!self.layer.weights.empty()&&lp.empty()&&self.qkv_task.valid()&&!self.layer_task.valid()){
+                self.layer_pending_at_submit=self.dependencies.ranges_pending();
+                const auto embedding=self.embedding_task;
+                const auto qkv=self.qkv_task;
+                const auto layer=self.layer;
+                const auto n=self.embedding_tokens.size();
+                const auto epoch=self.started;
+                self.layer_task=std::async(std::launch::async,[embedding,qkv,layer,n,epoch]{
+                    return roots_compute_layer(layer,embedding.get().values,qkv.get().values,n,epoch);
                 });
             }
             return true;
@@ -1166,6 +1270,20 @@ struct wds_vulkan_bar_loader::impl {
                         if(enabled("WDS_NVME_EARLY_QKV"))
                             std::fprintf(stderr,"roots early QKV admission: host_weights=%zu tokens=%zu\n",
                                 observer.qkv_weights.size(),observer.embedding_tokens.size());
+                        if(!scope->early_layer.weights.empty()&&!observer.qkv_weights.empty()){
+                            observer.layer=scope->early_layer;
+                            for(auto* w:observer.layer.weights){
+                                const auto it=std::find_if(scope->plan.begin(),scope->plan.end(),
+                                    [w](const auto& h){return h.tensor==w;});
+                                if(it==scope->plan.end()){
+                                    observer.layer.weights.clear();observer.layer_pending_ranges.clear();break;
+                                }
+                                observer.layer_pending_ranges.push_back(merged.size()+size_t(it-scope->plan.begin()));
+                            }
+                        }
+                        if(enabled("WDS_NVME_EARLY_LAYER"))
+                            std::fprintf(stderr,"roots early layer admission: host_weights=%zu tokens=%zu\n",
+                                observer.layer.weights.size(),observer.embedding_tokens.size());
                         observer.started=std::chrono::steady_clock::now();
                         status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
                             hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
@@ -1209,6 +1327,26 @@ struct wds_vulkan_bar_loader::impl {
                                     std::fprintf(stderr,"roots early QKV prepared: tokens=%zu elements=%zu\n",
                                         observer.embedding_tokens.size(),early.values.size());
                                 }
+                            }
+                        }
+                        if(observer.layer_task.valid()){
+                            // This probe is optional: failures do not invalidate an otherwise
+                            // successful model load or the established QKV reuse cache.
+                            try {
+                                const auto early=observer.layer_task.get();
+                                if(status==1){
+                                    const auto reference=roots_compute_layer(observer.layer,
+                                        observer.embedding_task.get().values,observer.qkv_task.get().values,
+                                        observer.embedding_tokens.size(),observer.started);
+                                    const bool match=early.values==reference.values;
+                                    const bool overlap=observer.layer_pending_at_submit>0&&early.start_ms<ingress_end;
+                                    const bool retired=overlap&&early.end_ms<=ingress_end;
+                                    std::fprintf(stderr,"roots early layer graph: tokens=%zu elements=%zu pending_at_submit=%zu start_ms=%.3f end_ms=%.3f ingress_end_ms=%.3f overlap=%d retired_before_end=%d match=%d reused=0\n",
+                                        observer.embedding_tokens.size(),early.values.size(),observer.layer_pending_at_submit,
+                                        early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
+                                }
+                            } catch(const std::exception& e){
+                                std::fprintf(stderr,"roots early layer probe failed: %s\n",e.what());
                             }
                         }
                         if(status==1){

@@ -38,6 +38,12 @@ bool wds_rootsmap_host_tensor(const ggml_tensor *);
 bool wds_rootsmap_host_load(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
 // Owner-thread scope across all model contexts. Future destruction joins
 // on cancellation/exception, before the model or original file is freed.
+struct wds_early_layer_spec {
+    // wo, ffn_norm, ffn_up, ffn_gate, ffn_down, optional rope_freqs
+    std::vector<ggml_tensor*> weights;
+    int head_dim=0,heads=0,kv_heads=0,ctx_orig=0;
+    float eps=0,base=0,scale=1,attn_factor=1,beta_fast=32,beta_slow=1,kq_scale=0;
+};
 struct wds_rootsmap_host_scope {
     wds_rootsmap_host_scope * previous=nullptr;
     const llama_file * original=nullptr;
@@ -48,6 +54,7 @@ struct wds_rootsmap_host_scope {
     std::vector<int32_t> early_prompt_tokens;
     std::vector<ggml_tensor*> early_qkv_weights;
     float early_qkv_eps=0;
+    wds_early_layer_spec early_layer;
     std::vector<float> early_qkv_rows;
     std::vector<float> early_prompt_rows;
     const ggml_tensor* early_prompt_weight=nullptr;

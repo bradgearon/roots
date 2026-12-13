@@ -154,3 +154,16 @@ result, validates the weighted RMS norm's input identity, and resolves the
 cache using all four layer weight pointers and exact tokens. This avoids a
 new conditional C++ object layout. The dry-run sizing pass must continue to
 work without any cached activations; the original path is retained on miss.
+
+## Full dense layer-zero probe
+
+`--early-layer` implies validated QKV reuse. An independent CPU graph waits
+for all additional host layer-zero weights, then consumes the early QKV
+and embedding activations. It executes RoPE, causal F16 K/V flash attention,
+output projection, residual, RMS norm, SwiGLU, down projection and the final
+residual. The graph is repeated after ingress to check deterministic output.
+Only ordinary/linear RoPE and eligible dense causal configurations enter.
+It is an experimental prefill probe, not an equivalence test against the
+ordinary request graph, and does not install live KV or reuse layer output.
+Unsupported operations are logged and do not invalidate the normal model
+load. GPU-resident weights are not admitted. No graph-context layout changes.
