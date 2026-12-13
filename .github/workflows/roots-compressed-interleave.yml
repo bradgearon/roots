@@ -1,0 +1,40 @@
+name: Roots compressed interleave qualification
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/compressed-interleave/**'
+      - '.github/workflows/roots-compressed-interleave.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compare host and device unwrapping and hybrid execution
+        run: |
+          set "RIX_BUILD=%RUNNER_TEMP%\roots-rix-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "RIX_CMAKE=cmake"
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "CUDA_VISIBLE_DEVICES="
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "RIX_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          "%RIX_CMAKE%" -S native/compressed-interleave -B "%RIX_BUILD%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%RIX_CMAKE%" --build "%RIX_BUILD%" --config Release --target roots-compressed-interleave-check --parallel 4 || exit /b 1
+          "%RIX_BUILD%\Release\roots-compressed-interleave-check.exe" "%RIX_BUILD%\fixture.rix" || exit /b 1
+      - name: Remove local fixture
+        if: always()
+        run: |
+          set "RIX_BUILD=%RUNNER_TEMP%\roots-rix-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          if exist "%RIX_BUILD%\fixture.rix" del "%RIX_BUILD%\fixture.rix"
+          exit /b 0
