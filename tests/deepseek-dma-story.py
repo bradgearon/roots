@@ -63,7 +63,7 @@ def main():
     p.add_argument("--until", default="2026-12-14T00:00:00-06:00")
     p.add_argument("--commits", type=int, default=24)
     p.add_argument("--out", type=Path)
-    p.add_argument("--early-stage", choices=("none", "embedding", "qkv-diagnostic", "logits", "complete"), default="none",
+    p.add_argument("--early-stage", choices=("none", "embedding", "qkv-diagnostic", "qkv-reuse", "logits", "complete"), default="none",
                    help="Separate greedy short-prompt qualification; not the long JSON chat story. Qwen2 only has an experimental embedding port.")
     p.add_argument("--short-prompt", default="Write a four-sentence story about Roots, a developer, and a GPU learning to compute while model weights arrive from three SSDs.")
     p.add_argument("--probe-tokens", type=int, default=34)
@@ -142,6 +142,7 @@ def main():
         stage_flags = {
             "embedding": ["--early-prompt-reuse"],
             "qkv-diagnostic": ["--early-qkv"],
+            "qkv-reuse": ["--early-qkv-reuse"],
             "logits": ["--early-first-logits"],
             "complete": ["--early-first-logits-reuse", "--early-kv-resident", "--early-gpu-worker", "--early-token-delivery"],
         }[a.early_stage]
@@ -168,7 +169,7 @@ def main():
         reports[name] = report
         timings = report.get("timings") or {}
         summaries[name] = {"exit_code": proc.returncode, "request_completed": report.get("request_completed"), "fast_observed": report.get("fast_observed"), "ready_ms": report.get("ready_ms"), "request_ms": report.get("request_ms"), "prompt_tps": timings.get("prompt_per_second"), "generation_tps": timings.get("predicted_per_second"), "offloaded_layer_rows": report.get("offloaded_layer_rows"), "device_local_gpu_bytes": report.get("device_local_gpu_bytes"), "striped_host_bytes": report.get("striped_host_bytes"), "shared_storage_observed": report.get("shared_storage_observed"), "fine_range_plan_observed": report.get("fine_range_plan_observed"), "raw_tensor_visibility_observed": report.get("raw_tensor_visibility_observed"), "early_range_acquire_observed": report.get("early_range_acquire_observed"), "early_range_pending_observed": report.get("early_range_pending_observed"), "no_weight_reload": report.get("no_weight_reload")}
-        for key in ("ttft_ms", "launch_to_first_token_ms", "early_prompt_admission_rows", "early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_admission_rows", "early_qkv_rows", "early_qkv_reuse_observed", "early_first_logits_compare_observed", "early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed", "early_token_delivery", "early_token_delivery_ms", "early_gpu_worker_rows", "early_first_logits_rejections"):
+        for key in ("ttft_ms", "launch_to_first_token_ms", "early_prompt_admission_rows", "early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_admission_rows", "early_qkv_rows", "early_qkv_graph_admission_rows", "early_qkv_prepared_rows", "early_qkv_published_rows", "early_qkv_reused_rows", "early_qkv_reuse_observed", "early_first_logits_compare_observed", "early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed", "early_token_delivery", "early_token_delivery_ms", "early_gpu_worker_rows", "early_first_logits_rejections"):
             summaries[name][key] = report.get(key)
         # Keep all delivery-related fields even if the local harness has newer names.
         summaries[name]["delivery_metrics"] = {k:v for k,v in report.items() if "delivery" in k or "delivered" in k}
@@ -182,7 +183,7 @@ def main():
     if a.early_stage != "none":
         baseline, early = reports.get("dma_control", {}), reports.get("dma_early", {})
         ids = baseline.get("tokens") or []
-        required = {"embedding": ["early_prompt_reuse_observed"], "qkv-diagnostic": ["early_prompt_reuse_observed", "early_qkv_observed"], "logits": ["early_first_logits_compare_observed"], "complete": ["early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed"]}[a.early_stage]
+        required = {"embedding": ["early_prompt_reuse_observed"], "qkv-diagnostic": ["early_prompt_reuse_observed", "early_qkv_observed"], "qkv-reuse": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed"], "logits": ["early_first_logits_compare_observed"], "complete": ["early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed"]}[a.early_stage]
         same_tokens = bool(ids and ids == early.get("tokens"))
         placement_keys = ("offloaded_layer_rows", "device_local_gpu_bytes", "striped_host_bytes")
         same_placement = all(baseline.get(k) == early.get(k) for k in placement_keys) and bool(baseline.get("device_local_gpu_bytes") and baseline.get("striped_host_bytes"))
