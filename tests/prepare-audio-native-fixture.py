@@ -29,9 +29,13 @@ def main():
     p.add_argument("--encoder-convs", action="store_true", help="include actual Whisper convolution weights and parity outputs")
     p.add_argument("--encoder-block", action="store_true", help="include encoder block zero and positional embeddings; implies --encoder-convs")
     p.add_argument("--encoder-blocks", type=int, default=0, help="qualify consecutive encoder blocks starting at zero, 1..32")
+    p.add_argument("--decoder-step", action="store_true", help="append all decoder blocks for one initial token and tied vocabulary logits; requires complete encoder")
+    p.add_argument("--token-id", type=int, default=50258, help="initial decoder token ID")
     a = p.parse_args()
     if not 0 <= a.encoder_blocks <= 32:
         p.error("encoder-blocks must be 1..32 (or 0 to disable)")
+    if a.decoder_step and not a.encoder_blocks:
+        p.error("--decoder-step requires --encoder-blocks equal to model depth")
     if a.encoder_blocks:
         a.encoder_block = True
     if a.encoder_block:
@@ -108,6 +112,8 @@ def main():
             if count > manifest["hparams"]["n_audio_layer"]:
                 p.error("requested blocks exceed checkpoint depth")
             final_norm = bool(a.encoder_blocks and count == manifest["hparams"]["n_audio_layer"])
+            if a.decoder_step and not final_norm:
+                p.error("decoder step requires complete encoder and final norm")
             prefix = ""
             def w(name, shape):
                 value = weight(prefix+name, shape)
@@ -152,17 +158,62 @@ def main():
                 x = norm(x,"ln_post")
                 extra.append(x)
                 print("encoder_final_norm_reference=yes")
+            if a.decoder_step:
+                hp = manifest["hparams"]
+                decoder_layers, decoder_heads, vocab = hp["n_text_layer"],hp["n_text_head"],hp["n_vocab"]
+                if hp["n_text_state"] != width or width % decoder_heads or not 0 <= a.token_id < vocab:
+                    p.error("unsupported decoder dimensions or token")
+                if not 1 <= decoder_layers <= 32 or not 1 <= decoder_heads <= 32:
+                    p.error("unsupported decoder layers or heads")
+                encoded = x
+                token_table = weight("decoder.token_embedding.weight",(vocab,width))
+                position = weight("decoder.positional_embedding",(hp["n_text_ctx"],width))[:1].copy()
+                token = token_table[a.token_id:a.token_id+1].copy()
+                extra.extend((token,position))
+                x = token + position
+                def attention(q,k,v):
+                    dim = width//decoder_heads
+                    qh,kh,vh = [p.reshape(len(p),decoder_heads,dim).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
+                    score = (qh @ kh.transpose(0,2,1))/np.sqrt(dim)
+                    score -= score.max(axis=-1,keepdims=True)
+                    prob = np.exp(score)
+                    prob /= prob.sum(axis=-1,keepdims=True)
+                    return (prob @ vh).transpose(1,0,2).reshape(len(q),width).astype(np.float32)
+                for block in range(decoder_layers):
+                    prefix = f"decoder.blocks.{block}."
+                    z = norm(x,"attn_ln")
+                    q = linear(z,"attn.query",width)
+                    k = linear(z,"attn.key",width,False)
+                    v = linear(z,"attn.value",width)
+                    x = x + linear(attention(q,k,v),"attn.out",width)
+                    z = norm(x,"cross_attn_ln")
+                    q = linear(z,"cross_attn.query",width)
+                    k = linear(encoded,"cross_attn.key",width,False)
+                    v = linear(encoded,"cross_attn.value",width)
+                    x = x + linear(attention(q,k,v),"cross_attn.out",width)
+                    z = norm(x,"mlp_ln")
+                    z = gelu(linear(z,"mlp.0",hidden))
+                    x = x + linear(z,"mlp.2",width)
+                    extra.append(x)
+                    print(f"actual_decoder_block={block} token={a.token_id}")
+                prefix = "decoder."
+                x = norm(x,"ln")
+                logits = (x.astype(np.float64) @ token_table.astype(np.float64).T).astype(np.float32)
+                extra.extend((x,token_table,logits))
+                print(f"decoder_raw_logit_reference=yes vocab={vocab} argmax={int(logits.argmax())}")
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve() in (a.reference.resolve(),a.whisper_model.resolve()):
         p.error("output would overwrite source")
     with a.output.open("wb") as f:
-        f.write(struct.pack("<8sIII",b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
+        f.write(struct.pack("<8sIII",b"RFAUD5\0\0" if a.decoder_step else b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
         if a.encoder_convs:
             f.write(struct.pack("<I",width))
         if a.encoder_block:
             f.write(struct.pack("<I",heads))
         if a.encoder_blocks:
             f.write(struct.pack("<II",count,int(final_norm)))
+        if a.decoder_step:
+            f.write(struct.pack("<IIII",decoder_layers,decoder_heads,vocab,a.token_id))
         for v in (pcm,filters,power,logmel,*extra):
             f.write(np.asarray(v,dtype="<f4",order="C").tobytes())
     print(f"native_audio_fixture={a.output} frames={a.frames} mels={mels} offset={a.offset}s samples={n}")
