@@ -675,7 +675,8 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
 static void dac_fixture(const char* path,unsigned repeat,bool graph){
     std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0;
     file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);
-    check(bool(file)&&!std::memcmp(magic,"RFQDAC1",8)&&rows>=1&&rows<=2,"invalid DAC fixture");
+    const bool upsample=!std::memcmp(magic,"RFQDAC2",8);
+    check(bool(file)&&(upsample||!std::memcmp(magic,"RFQDAC1",8))&&rows>=1&&rows<=2,"invalid DAC fixture");
     auto read=[&](uint64_t n){
         check(n<=t::max_work,"DAC fixture extent");std::vector<float> v(size_t(n),0.f);
         file.read(reinterpret_cast<char*>(v.data()),std::streamsize(n*4));
@@ -711,15 +712,65 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
         auto dest=f.add(nr,nc),ones=f.add(nr,1,std::vector<float>(nr,1)),at=f.add(nr,nc),bt=f.add(nr,nc);
         a::snake_beta(f.p,{input,dest,alpha,beta,ones,at,bt});return dest;
     };
-    auto transconv=[&](uint16_t input,uint64_t oc,uint64_t stride){
-        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],ic=shape[1],k=2*stride;
+    auto transconv=[&](uint16_t input,uint64_t oc,uint64_t stride,uint64_t kernel=0){
+        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],ic=shape[1],k=kernel?kernel:2*stride;
+        check(k==stride||k==2*stride,"DAC transconv kernel");
         auto w=f.add(ic,k*oc,read(ic*k*oc));auto b=read(oc);
-        auto tmp=f.add(nr,k*oc),raw=f.add((nr-1)*stride+k,oc);
-        a::convtranspose1d(f.p,{input,w,tmp,raw},k,stride);
-        auto cropped=f.add(nr*stride,oc),src=a::slice(f.p,raw,0,nr*stride*oc,nr*stride,oc);
-        a::emit(f.p,t::op::copy,cropped,src);return bias(cropped,std::move(b));
+        auto tmp=f.add(nr,k*oc);
+        a::emit(f.p,t::op::matmul_f32,tmp,input,w);
+        uint16_t cropped=t::none;
+        if(k==stride)cropped=a::slice(f.p,tmp,0,nr*stride*oc,nr*stride,oc);
+        else{
+            // Each projected row holds two stride-wide halves. Keep the
+            // first half and add the previous row's second half; discard
+            // the final overlap, exactly matching causal right trim.
+            const uint64_t span=stride*oc;
+            auto first=f.add(nr,span);
+            a::emit(f.p,t::op::window_pack,first,tmp,t::none,float(2*span));
+            if(nr>1){
+                auto tail=a::slice(f.p,tmp,span,(nr-1)*2*span,nr-1,2*span);
+                auto prior=f.add(nr-1,span);
+                a::emit(f.p,t::op::window_pack,prior,tail,t::none,float(2*span));
+                auto dest=a::slice(f.p,first,span,(nr-1)*span,nr-1,span);
+                a::emit(f.p,t::op::add,dest,dest,prior);
+            }
+            cropped=a::slice(f.p,first,0,nr*span,nr*stride,oc);
+        }
+        return bias(cropped,std::move(b));
     };
-    auto x=f.add(rows,1024,read(uint64_t(rows)*1024));x=conv(x,1536,7);capture(x);
+    auto pointwise=[&](uint16_t input,uint64_t oc){
+        auto shape=t::reg(f.p,input).shape;auto weight=f.add(oc,shape[1],read(oc*shape[1]));
+        auto dest=f.add(shape[0],oc);
+        a::emit(f.p,t::op::matmul_f32_t,dest,input,weight);return bias(dest,read(oc));
+    };
+    auto convnext=[&](uint16_t input){
+        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],c=shape[1];
+        auto padded=f.add(nr+6,c),dest=f.add(nr,c),tmp=f.add(nr,c);
+        a::emit(f.p,t::op::fill,padded);
+        auto interior=a::slice(f.p,padded,6*c,nr*c,nr,c);a::emit(f.p,t::op::copy,interior,input);
+        a::emit(f.p,t::op::fill,dest);
+        for(uint64_t j=0;j<7;++j){
+            auto tap=read(c);std::vector<float> repeated;
+            for(uint64_t row=0;row<nr;++row)repeated.insert(repeated.end(),tap.begin(),tap.end());
+            auto w=f.add(nr,c,std::move(repeated)),src=a::slice(f.p,padded,j*c,nr*c,nr,c);
+            a::emit(f.p,t::op::mul,tmp,src,w);a::emit(f.p,t::op::add,dest,dest,tmp);
+        }
+        dest=bias(dest,read(c));
+        auto gamma=f.add(1,c,read(c)),beta=f.add(1,c,read(c));
+        auto normalized=f.add(nr,c),sq=f.add(nr,c),expanded=f.add(nr,c);
+        auto mean=f.add(nr,1),rt=f.add(nr,1),ones_c=f.add(1,c,std::vector<float>(c,1)),ones_t=f.add(nr,1,std::vector<float>(nr,1));
+        a::layer_norm(f.p,{dest,normalized,sq,expanded,mean,rt,ones_c,ones_t,gamma,beta},1e-6f);
+        auto h=pointwise(normalized,4*c);
+        a::emit(f.p,t::op::gelu,h,h);h=pointwise(h,c);
+        auto scale=read(c);std::vector<float> repeated;
+        for(uint64_t row=0;row<nr;++row)repeated.insert(repeated.end(),scale.begin(),scale.end());
+        auto gain=f.add(nr,c,std::move(repeated));
+        a::emit(f.p,t::op::mul,h,h,gain);
+        auto y=f.add(nr,c);a::emit(f.p,t::op::add,y,input,h);return y;
+    };
+    auto x=f.add(rows,1024,read(uint64_t(rows)*1024));
+    if(upsample)for(unsigned i=0;i<2;++i){x=convnext(transconv(x,1024,2,2));capture(x);}
+    x=conv(x,1536,7);capture(x);
     const uint64_t channels[]={768,384,192,96},strides[]={8,5,4,3};
     for(unsigned i=0;i<4;++i){
         auto oc=channels[i];x=transconv(snake(x),oc,strides[i]);
@@ -737,6 +788,7 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
     f.run(repeat,true,graph,true,checks);
     for(size_t i=0;i<taps.size();++i)f.expect(taps[i],expected[i],.015f,.01f);
     std::cout<<"qwen_dac_waveform_validated=yes blocks=4 residual_units=12 samples="<<t::reg(f.p,x).elements()<<" rate=24000\n";
+    if(upsample)std::cout<<"qwen_upsample_dac_validated=yes upsample_blocks=2 samples="<<t::reg(f.p,x).elements()<<" rate=24000\n";
 }
 
 int main(int argc,char** argv){
