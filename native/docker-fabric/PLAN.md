@@ -95,3 +95,31 @@ latency and resident-byte counters. Do not mark the live mesh route complete
 until a real two-peer execution test passes. Only read-only u32 sum is
 remotely exposed at this stage; mutation and graph execution require
 separate grants, dependency validation and completion-gated ownership.
+
+## Shared owner and graph milestone (v0.3)
+
+Implemented an opt-in persistent CUDA owner and GPU-independent
+fabric-submit client using a private filesystem Unix socket. This reuses
+the same typed assembly and Fabric addresses, not a new device allocator.
+The owner retains its context/cache across jobs, scopes all allocations
+to one job, and rejects work beyond admission limits. The same-UID trust
+boundary is intentional for the local prototype; independent tenants,
+identity-bound grants, persistent objects across jobs, fair concurrency
+and live Axon transport remain open. RX1 remains the read-only
+owner-side remote execution contract, separate from local RFJ1 jobs.
+
+The compiler now derives address-span read/write dependencies and
+conservative barrier waves. Execution remains serial until backend
+completion events, lifetime retention, and failure semantics are wired
+to the scheduler. Reuse the retained immutable resident batch planner
+and completion-gated native CUDA pipeline for eligible immutable
+transfer/compute subgraphs; neither provides arbitrary DAG dispatch yet.
+
+CI acceptance: start a RAM owner in one Docker container; submit valid,
+assertion-failing and valid programs from separate clients, verify range
+results, zero remaining allocated bytes and one persistent owner/job
+sequence. Then qualify the identical protocol with the CUDA owner on
+hardware, compare cold vs warm JIT/module setup and socket overhead.
+Next: add explicit persistent object leases and an SDK transport adapter
+for the authenticated Axon route, then schedule independent native work
+with completion-gated ownership rather than merely reporting waves.
