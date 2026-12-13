@@ -4,6 +4,7 @@
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
 #include <iomanip>
+#include <cstdlib>
 #include <sys/random.h>
 #include <type_traits>
 using namespace roots::memory;
@@ -92,9 +93,23 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                     auto fused=assembly::compile(c.instructions);req.op=router::operation::affine_u32;
                     req.multiplier=fused.mul;req.addend=fused.add;
                 }else req.op=router::operation::sum_u32;
-                router::native_result r{};bool first=true;size_t dispatched=0;
+                router::native_result r{};bool first=true;
+                std::vector<fabric::native_binding> bindings;
                 rv::visit(get(c.x),c.offset,c.size,c.code==ca::op::exec,[&](const address& h,bytes length){
-                memory.with_allocations({{h,length,c.code==ca::op::exec}},[&](const std::vector<fabric::native_span>& spans){
+                    bindings.push_back({h,length,c.code==ca::op::exec});
+                });
+                const auto dispatched=bindings.size();
+                // Owner-only A/B switch; default batches multi-region CUDA ops.
+                const auto* serial=std::getenv("ROOTS_FABRIC_SERIAL_SEGMENTS");
+                const bool batched=!ram&&dispatched>1&&!(serial&&std::string_view(serial)=="1");
+                cuda_allocation::table_execution table{};
+                if(batched){
+                    memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+                        table=cuda_allocation::fused_table(spans,bindings,req);
+                    });
+                    r=table.result;
+                }else for(const auto& binding:bindings){
+                memory.with_allocations({binding},[&](const std::vector<fabric::native_span>& spans){
                     const auto& s=spans.front();
                     if(ram){
                         auto begin=clock_type::now();std::vector<uint32_t> chunk(16*1024);
@@ -114,12 +129,16 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                         r.scalar+=q.scalar;r.setup_ms+=q.setup_ms;r.execution_ms+=q.execution_ms;r.launches+=q.launches;
                         r.cache_hit=first?q.cache_hit:r.cache_hit&&q.cache_hit;
                     }
-                    first=false;++dispatched;
-                });});
+                    first=false;
+                });}
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
                 metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
                        <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
-                if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:8*dispatched);
+                metrics<<" dispatch="<<(batched?"address_table":"per_span");
+                if(batched)metrics<<" descriptor_cache_hit="<<(table.descriptor_hit?"yes":"no")
+                                  <<" descriptor_upload_bytes="<<table.descriptor_upload_bytes
+                                  <<" grid_blocks="<<table.blocks;
+                if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:batched?table.scalar_readback_bytes:8*dispatched);
                 break;
             }
             case ca::op::gemm:{
