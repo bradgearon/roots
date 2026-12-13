@@ -351,3 +351,23 @@ input upload bytes and qualify one final boundary plus all KV rows. With
 K/V payload. This is not GPU-resident chaining: loading still uses host
 activation readbacks, and the ordinary graph still uploads K/V. Keep the
 previous mode for comparison, and check generated tokens against reference.
+
+## Startup placement control
+
+Compact mode qualified all 39 layers, one activation boundary (552960
+bytes), and 8626176 bytes of KV input; request prefill 77.184 ms and TTFT
+99.925 ms. Five pre-final model passes total 744.547 ms in logged model
+phases. The metadata cache was disabled (it is pool-session scoped).
+Before broadening its lifetime, compare ordinary auto-fit against a known
+explicit offload count. For b11960, i_gpu_start = n_layer_all + 1 - ngl;
+40 transformer layers with first GPU layer 10 imply ngl=31 including
+output. This is a candidate, not a verified fixed placement. Use
+`tests/devstral-startup-pair.py --fixed-gpu-layers 31 --repeat 3 -- ...`
+with the existing compact smoke arguments (omit placement and gpu-layers).
+The harness alternates order, uses distinct process launches and rejects
+pairs with different host/GPU byte counts, prefix counts, prompt counts,
+activation/KV payloads, or output tokens. Report exact process-launch to
+first-token time including the health-to-request interval, and the sum of
+recorded pre-final model phases. Explicit placement is machine/model/
+context-specific; do not persist or automatically apply it to a changed
+VRAM budget without requalification. No engine changes in this experiment.

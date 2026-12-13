@@ -474,6 +474,7 @@ def main():
             offset=len(before)
             start=time.perf_counter()
             report["request_start_epoch_s"]=time.time()
+            report["request_start_from_launch_ms"]=(start-started)*1000
             if chat_body is not None:
                 with request("/v1/chat/completions",chat_body,a.timeout) as response:
                     result=json.load(response)
@@ -524,6 +525,7 @@ def main():
                 if final is None or ttft is None or not final.get("tokens_predicted"):
                     raise RuntimeError("missing streamed generation or final timings")
                 report["timings"]=final.get("timings",{})
+                report["launch_to_first_token_ms"]=report["request_start_from_launch_ms"]+ttft
                 # Allow the native logger to flush through process shutdown.
                 report["stream_completed"]=True
                 report["request_completed"]=True
@@ -672,6 +674,17 @@ def main():
     report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
     report["startup_model_phase_rows"]=[{"phase":phase,"ms":float(ms)} for phase,ms in
         re.findall(r"WDS Vulkan model phase: phase=(\S+) ms=([\d.]+)",text)]
+    # Each gguf phase begins a separate model-load attempt. Do not
+    # subtract ingress-local timestamps from launch-relative timestamps.
+    passes=[]
+    for row in report["startup_model_phase_rows"]:
+        if row["phase"]=="gguf" or not passes: passes.append([])
+        passes[-1].append(row)
+    report["startup_model_passes"]=[
+        dict(phases=rows,total_ms=sum(row["ms"] for row in rows),
+             vocab_ms=sum(row["ms"] for row in rows if row["phase"]=="vocab"))
+        for rows in passes]
+    report["startup_pre_final_model_phase_ms"]=sum(row["total_ms"] for row in report["startup_model_passes"][:-1])
     report["startup_tensor_phase_ms"]=[float(ms) for ms in
         re.findall(r"WDS Vulkan NVMe model_phase: tensor_phase_ms=([\d.]+)",text)]
     report["startup_stage_rows"]=re.findall(r"roots startup stage: ([^\r\n]+)",text)
