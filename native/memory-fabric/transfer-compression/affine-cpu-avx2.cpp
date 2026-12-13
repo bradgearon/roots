@@ -55,4 +55,36 @@ integer block_avx2(const image& a,word ai,const image& b,word bi,word n){
     // <= 256 * 255 * 255, then use the existing signed int64 correction.
     return correct_dot(da,db,ma,mb,n,suma,sumb,dot);
 }
+// Exact unsigned code conversion; FP64 products and sums. A 32-lane
+// code tile lives in registers, and no dense weight array is allocated.
+double float_block_avx2(const image& w,word b,const float* x,word n,double sum_x){
+    const auto d=w.descriptors()[b];const auto m=w.transform().get();
+    __m256d sum=_mm256_setzero_pd();
+    double tail=0;
+    if(d.bits){
+        word j=0;
+        for(;j+32<=n;j+=32){
+            const auto codes=load_codes(w,d,j,n);
+            const __m128i low=_mm256_castsi256_si128(codes),high=_mm256_extracti128_si256(codes,1);
+            auto chunk=[&](__m128i bytes,const float* in){
+                const __m128i i0=_mm_cvtepu8_epi32(bytes);
+                const __m128i i1=_mm_cvtepu8_epi32(_mm_srli_si128(bytes,4));
+                const __m128i i2=_mm_cvtepu8_epi32(_mm_srli_si128(bytes,8));
+                const __m128i i3=_mm_cvtepu8_epi32(_mm_srli_si128(bytes,12));
+                sum=_mm256_add_pd(sum,_mm256_mul_pd(_mm256_cvtepi32_pd(i0),_mm256_cvtps_pd(_mm_loadu_ps(in))));
+                sum=_mm256_add_pd(sum,_mm256_mul_pd(_mm256_cvtepi32_pd(i1),_mm256_cvtps_pd(_mm_loadu_ps(in+4))));
+                sum=_mm256_add_pd(sum,_mm256_mul_pd(_mm256_cvtepi32_pd(i2),_mm256_cvtps_pd(_mm_loadu_ps(in+8))));
+                sum=_mm256_add_pd(sum,_mm256_mul_pd(_mm256_cvtepi32_pd(i3),_mm256_cvtps_pd(_mm_loadu_ps(in+12))));
+            };
+            chunk(low,x+j);chunk(high,x+j+16);
+        }
+        for(;j<n;j+=4){
+            word q=lanes(w.payload().data(),d,j/4,n);
+            for(word l=0;l<4&&j+l<n;++l){tail+=double(q&255u)*double(x[j+l]);q>>=8;}
+        }
+    }
+    alignas(32) double parts[4];_mm256_store_pd(parts,sum);
+    double qx=tail;for(double p:parts)qx+=p;
+    return std::ldexp(double(m.gain*d.base+m.bias)*sum_x+double(m.gain*d.stride)*qx,m.exponent);
+}
 }

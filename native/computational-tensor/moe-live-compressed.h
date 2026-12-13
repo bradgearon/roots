@@ -14,7 +14,8 @@ class expert {
     wire::binding binding_;
     wire::service service_;
     a::word padded_;
-    std::vector<r::record> records_;
+    struct tile {a::word first,rows;a::image weights;};
+    std::vector<tile> resident_;
     a::u64 sequence_=0;
 public:
     a::u64 native_bytes=0,wire_bytes=0,inner_bytes=0,request_bytes=0,response_bytes=0;
@@ -38,7 +39,7 @@ public:
             max_tile_nrmse=std::max(max_tile_nrmse,encoded.weight_nrmse);
             auto rec=r::record::prepare(first,n,padded_,encoded.encoded.tensor);
             wire_bytes+=rec.wire_bytes()+48;inner_bytes+=rec.flat_bytes();
-            records_.push_back(std::move(rec));
+            resident_.push_back({first,n,std::move(encoded.encoded.tensor)});
         }
     }
     int id()const{return int(binding_.expert);}
@@ -50,18 +51,16 @@ public:
         const auto request=wire::pack(binding_,sequence,false,activation);
         const auto response=service_.call(request,sequence,[&](const std::vector<float>& in){
             std::vector<float> padded(padded_,0);std::copy(in.begin(),in.end(),padded.begin());
-            // Activation quantization is also explicitly bounded; reject
-            // impossible precision or accumulator ranges before publication.
-            a::rate_plan planner(padded,{.01,.20,1u<<20,true});
-            auto x=planner.encode(padded,.01);
+            // REX1 carries original FP32 activations. The resident
+            // executable tensor is retained; no per-request decode,
+            // dense materialization or activation rate-plan search.
             std::vector<float> y(binding_.rows);
-            for(const auto& rec:records_){
-                auto w=rec.decode();
-                const auto z=a::cpu::matvec(w,rec.rows(),padded_,x.encoded.tensor,a::cpu::backend::automatic,1);
-                for(a::word j=0;j<rec.rows();++j){
-                    const float value=float(z[j].real());
+            for(const auto& t:resident_){
+                const auto z=a::cpu::matvec_float(t.weights,t.rows,padded_,padded);
+                for(a::word j=0;j<t.rows;++j){
+                    const float value=float(z[j]);
                     if(!std::isfinite(value))throw std::invalid_argument("live RIX1 nonfinite result");
-                    y[rec.first()+j]=value;
+                    y[t.first+j]=value;
                 }
             }
             return y;

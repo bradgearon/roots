@@ -413,6 +413,7 @@ static result trial(llama_model* model,const char* prompt,dispatch* live,const r
     return out;
 }
 }
+#ifndef ROOTS_MOE_LIVE_NO_MAIN
 int main(int argc,char** argv)try{
     using namespace moe_live;
     require(argc==2,"usage: rct-moe-live-probe gemma.gguf");
@@ -481,3 +482,5 @@ int main(int argc,char** argv)try{
         <<" rix_candidate_bounded_tile_materialization=yes rix_guarded_cpu=yes stock_audit_included=yes validated=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"rct-moe-live-probe: "<<e.what()<<'\n';return 1;}
+
+#endif

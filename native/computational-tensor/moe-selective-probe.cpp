@@ -1,0 +1,293 @@
+// Qualification-only calibrated placement. No global model rewrite.
+#define ROOTS_MOE_LIVE_NO_MAIN
+#include "moe-live-probe.cpp"
+
+namespace selective {
+using namespace moe_live;
+using key_type=int;
+static double nrmse(const float* a,const float* b,size_t n){
+    double e=0,norm=0;
+    for(size_t i=0;i<n;++i){
+        require(std::isfinite(a[i])&&std::isfinite(b[i]),"selective finite projection");
+        const double d=double(a[i])-b[i];e+=d*d;norm+=double(b[i])*b[i];
+    }
+    return std::sqrt(e/std::max(norm,1e-30));
+}
+static void float_self_test(){
+    namespace a=roots::memory::affine;
+    for(unsigned bits=0;bits<=8;++bits)for(unsigned n:{1u,17u,31u,32u,33u,255u,256u,259u,512u}){
+        std::vector<std::int32_t> v(n);
+        std::vector<float> x(n);
+        for(unsigned j=0;j<n;++j){
+            v[j]=int((j*29u+j/7)% (1u<<bits))*3-17;
+            x[j]=std::sin(float(j)*.17f)*0.187f;
+        }
+        auto w=a::image::pack(v,-9,0,true);w.mul_grid(-2);w.add_grid(3);
+        double ref=0,scale=0;
+        for(unsigned j=0;j<n;++j){const double p=w.at(j).real()*double(x[j]);ref+=p;scale+=std::fabs(p);}
+        for(auto b:{a::cpu::backend::scalar,a::cpu::backend::automatic}){
+            const auto got=a::cpu::matvec_float(w,1,n,x,b);
+            require(std::fabs(got[0]-ref)<=1e-12*(1+scale),"float packed projection parity");
+        }
+    }
+    std::cout<<"rac_float_activation_check=yes all_widths=yes tails=yes affine_transform=yes activation_quantization=no validated=yes\n";
+}
+class dispatch {
+    backend_owner gpu_{gpu5080()};
+    struct entry{std::unique_ptr<projection> p;size_t bytes;u64 last;};
+    std::map<int,entry> cache_;
+    std::map<int,unsigned> audited_;
+    std::set<int> banned_;
+    std::unique_ptr<roots::live_rix::expert> rix_;
+    const void* source_=nullptr;
+    size_t budget_=64u*1024u*1024u,used_=0,peak_=0;
+    u64 tick_=0;
+    bool calibrate_=true,prepared_=false;
+    static bool match(const ggml_tensor* t)noexcept{
+        return t&&t->op==GGML_OP_MUL_MAT_ID&&t->src[0]&&t->src[1]&&t->src[2]&&t->ne[2]==1&&
+            std::string_view(ggml_get_name(t->src[0]))=="blk.0.ffn_down_exps.weight";
+    }
+    bool eligible(ggml_backend_t b,const ggml_tensor* t){
+        const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
+        auto d=ggml_backend_get_device(b);
+        return d&&ggml_backend_dev_type(d)==GGML_BACKEND_DEVICE_TYPE_CPU&&w->buffer&&w->data&&
+            ggml_backend_buffer_is_host(w->buffer)&&!w->view_src&&ggml_is_contiguous(w)&&
+            w->type==GGML_TYPE_Q8_0&&w->ne[0]>0&&w->ne[0]<=8192&&w->ne[1]>0&&w->ne[1]<=8192&&
+            w->ne[2]==128&&w->ne[3]==1&&w->nb[2]==size_t(w->ne[1])*ggml_row_size(w->type,w->ne[0])&&
+            ggml_nbytes(w)==128*w->nb[2]&&x->type==GGML_TYPE_F32&&x->nb[0]==4&&x->ne[0]==w->ne[0]&&
+            x->ne[1]>0&&x->ne[2]==1&&x->ne[3]==1&&ids->type==GGML_TYPE_I32&&ids->nb[0]==4&&
+            ids->ne[0]==8&&ids->ne[0]%x->ne[1]==0&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
+            t->type==GGML_TYPE_F32&&t->ne[0]==w->ne[1]&&t->ne[1]==8&&t->ne[3]==1&&ggml_is_contiguous(t);
+    }
+    projection* resident(int id,const ggml_tensor* w){
+        auto found=cache_.find(id);
+        if(found!=cache_.end()){found->second.last=++tick_;++hits;return found->second.p.get();}
+        auto p=std::make_unique<projection>(gpu_.value,w->type,w->ne[0],w->ne[1]);
+        if(!p->supported())return nullptr;
+        const auto need=p->required();
+        if(!need||need>budget_)return nullptr;
+        while(need>budget_-used_){
+            auto v=std::min_element(cache_.begin(),cache_.end(),[](const auto& x,const auto& y){return x.second.last<y.second.last;});
+            require(v!=cache_.end(),"selective eviction");
+            used_-=v->second.bytes;cache_.erase(v);++evictions;
+        }
+        if(!p->allocate(budget_-used_))return nullptr;
+        const auto start=clock_type::now();
+        p->upload(static_cast<const unsigned char*>(w->data)+size_t(id)*w->nb[2],w->nb[2]);
+        fill_ms+=elapsed(start);weight_bytes+=w->nb[2];++fills;
+        const size_t charge=p->charged();used_+=charge;peak_=std::max(peak_,used_);
+        return cache_.emplace(id,entry{std::move(p),charge,++tick_}).first->second.p.get();
+    }
+    // Mask only the temporary expert list. Original IDs, weights and
+    // activation tensors are untouched. The pinned stock CPU kernel
+    // explicitly defines -1 slots as skipped, zero output.
+    static void stock(ggml_backend_t backend,ggml_tensor* t,const std::vector<std::int32_t>& mask,std::vector<float>& out){
+        ggml_init_params p{};p.no_alloc=true;p.mem_size=3*ggml_tensor_overhead()+ggml_graph_overhead_custom(8,false)+4096;
+        std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(p),ggml_free);
+        require(bool(ctx),"masked CPU graph context");
+        auto* ids=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_I32,int64_t(mask.size()),1);
+        auto* y=ggml_mul_mat_id(ctx.get(),t->src[0],t->src[1],ids);
+        std::memcpy(y->op_params,t->op_params,sizeof(y->op_params));
+        auto* graph=ggml_new_graph_custom(ctx.get(),8,false);ggml_graph_add_node(graph,y);
+        using buffer_ptr=std::unique_ptr<std::remove_pointer_t<ggml_backend_buffer_t>,decltype(&ggml_backend_buffer_free)>;
+        buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(),backend),ggml_backend_buffer_free);
+        require(bool(buffer)&&ggml_backend_buffer_get_size(buffer.get())<=1024u*1024u,"masked CPU output allocation");
+        ggml_backend_tensor_set(ids,mask.data(),0,mask.size()*sizeof(std::int32_t));
+        require(ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS,"masked CPU stock graph");
+        ggml_backend_synchronize(backend);
+        require(out.size()*sizeof(float)==ggml_nbytes(y),"masked output geometry");
+        ggml_backend_tensor_get(y,out.data(),0,out.size()*sizeof(float));
+    }
+    bool evaluate(ggml_backend_t b,ggml_tensor* t){
+        if(!eligible(b,t)){++fallback;return false;}
+        auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
+        if(source_)require(source_==w->data,"selective immutable source");
+        else source_=w->data;
+        const size_t k=size_t(w->ne[0]),rows=size_t(w->ne[1]),n=8;
+        std::vector<std::int32_t> selected(n);
+        ggml_backend_tensor_get(ids,selected.data(),0,n*4);
+        std::set<int> unique;
+        for(int id:selected)require(id>=0&&id<128&&unique.insert(id).second,"selective expert ID");
+        std::vector<float> inputs(k*n),out(rows*n),reference(rows*n);
+        for(size_t j=0;j<n;++j){
+            const auto off=(j%size_t(x->ne[1]))*x->nb[1];
+            require(off<=ggml_nbytes(x)&&k*4<=ggml_nbytes(x)-off,"selective activation range");
+            ggml_backend_tensor_get(x,inputs.data()+j*k,off,k*4);
+        }
+        // Full reference only during separate warm/calibration prompts.
+        if(calibrate_){
+            stock(b,t,selected,reference);
+            if(!prepared_){
+                prepared_=true;const auto start=clock_type::now();
+                try{
+                    rix_=std::make_unique<roots::live_rix::expert>(w,selected.front(),
+                        static_cast<const unsigned char*>(w->data)+size_t(selected.front())*w->nb[2]);
+                    std::cout<<"selective_rix_prepared=yes expert="<<rix_->id()<<" native_bytes="<<rix_->native_bytes
+                        <<" archive_bytes="<<rix_->wire_bytes<<" resident_packed_bytes="<<rix_->inner_bytes
+                        <<" build_ms="<<elapsed(start)<<" savings="<<(rix_->savings()?"yes":"no")<<'\n';
+                }catch(const std::invalid_argument& e){std::cout<<"selective_rix_prepared=no reason="<<e.what()<<'\n';}
+            }
+            for(size_t j=0;j<n;++j){
+                const int id=selected[j];
+                if(rix_&&id==rix_->id()){
+                    const auto start=clock_type::now();
+                    const auto result=rix_->compute(std::vector<float>(inputs.begin()+j*k,inputs.begin()+(j+1)*k));
+                    const double err=nrmse(result.data(),reference.data()+j*rows,rows);
+                    ++rix_calls;
+                    std::cout<<"selective_rix_real_activation=yes expert="<<id<<" nrmse_vs_stock="<<err
+                        <<" packed_cpu_ms="<<elapsed(start)<<" request_bytes_total="<<rix_->request_bytes
+                        <<" response_bytes_total="<<rix_->response_bytes<<" publication=no\n";
+                }
+                if(banned_.count(id))continue;
+                auto* g=resident(id,w);if(!g)continue;
+                g->compute(inputs.data()+j*k,out.data()+j*rows);
+                const double err=nrmse(out.data()+j*rows,reference.data()+j*rows,rows);
+                double worst=0,peak=0;
+                for(size_t i=0;i<rows;++i){
+                    worst=std::max(worst,std::fabs(double(out[j*rows+i])-reference[j*rows+i]));
+                    peak=std::max(peak,std::fabs(double(reference[j*rows+i])));
+                }
+                max_calibration_error=std::max(max_calibration_error,err);
+                if(err<=2e-6&&worst<=1e-5*std::max(peak,1e-12))++audited_[id];
+                else banned_.insert(id);
+            }
+            ggml_backend_tensor_set(t,reference.data(),0,reference.size()*4);
+            return true;
+        }
+        ++nodes;
+        // Only pre-calibrated, currently resident experts are eligible.
+        // No allocation or upload of weights during the measured decode.
+        // Unseen experts and evicted experts stay with stock CPU.
+        auto mask=selected;
+        std::vector<size_t> hot;
+        for(size_t j=0;j<n;++j)
+            if(!banned_.count(selected[j])&&audited_[selected[j]]>=2&&cache_.count(selected[j])){
+                mask[j]=-1;hot.push_back(j);
+            }
+        if(hot.empty()){cpu_calls+=n;++stock_nodes;return false;}
+        std::vector<float> cold_out(n*rows),gpu_out(n*rows);
+        const auto start=clock_type::now();
+        // The backend is owned by the decoder thread; run the CUDA
+        // private graphs on the worker, stock CPU on the decoder thread.
+        // Both paths complete before publishing. No shared output writes.
+        auto future=std::async(std::launch::async,[&]{
+            for(size_t j:hot){
+                auto* g=cache_.at(selected[j]).p.get();
+                g->compute(inputs.data()+j*k,gpu_out.data()+j*rows);
+            }
+        });
+        if(hot.size()!=n)stock(b,t,mask,cold_out);
+        future.get();
+        for(size_t j=0;j<n;++j){
+            const auto* src=(mask[j]==-1?gpu_out:cold_out).data()+j*rows;
+            std::copy_n(src,rows,out.data()+j*rows);
+        }
+        ++substituted_nodes;gpu_calls+=hot.size();cpu_calls+=n-hot.size();
+        activation_bytes+=hot.size()*k*4;output_bytes+=hot.size()*rows*4;
+        if(hot.size()!=n)++mixed_nodes;
+        dispatch_ms+=elapsed(start);
+        ggml_backend_tensor_set(t,out.data(),0,out.size()*4);return true;
+    }
+public:
+    roots_live_graph_hook hook;
+    std::exception_ptr failure;
+    u64 hits=0,fills=0,evictions=0,weight_bytes=0,rix_calls=0;
+    u64 nodes=0,substituted_nodes=0,stock_nodes=0,cpu_calls=0,gpu_calls=0,mixed_nodes=0,fallback=0,activation_bytes=0,output_bytes=0;
+    double fill_ms=0,dispatch_ms=0,max_calibration_error=0;
+    explicit dispatch():hook{this,check,window,prepare,run,false}{
+        size_t free=0,total=0;ggml_backend_dev_memory(ggml_backend_get_device(gpu_.value),&free,&total);
+        require(free>budget_+512u*1024u*1024u,"selective GPU headroom");
+    }
+    void freeze(){
+        calibrate_=false;
+        size_t allowed=0;
+        for(const auto& e:cache_)if(!banned_.count(e.first)&&audited_[e.first]>=2)++allowed;
+        std::cout<<"selective_calibration=yes resident="<<cache_.size()<<" allowed="<<allowed<<" banned="<<banned_.size()
+            <<" peak_cache_bytes="<<peak_<<" weight_upload_bytes="<<weight_bytes<<" fills="<<fills
+            <<" fill_ms="<<fill_ms<<" max_calibration_nrmse="<<max_calibration_error<<" rix_real_calls="<<rix_calls<<"\n"<<std::flush;
+        require(allowed>0,"no calibrated resident expert");
+        require(rix_calls>0,"no real RIX1 activation completed");
+    }
+    static bool check(void* u,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{return !static_cast<dispatch*>(u)->failure;}
+    static int window(void*,ggml_backend_t,ggml_tensor* const* n,int count)noexcept{
+        if(count<=0)return 0;
+        if(match(n[0]))return 1;
+        for(int i=1;i<count;++i)if(match(n[i]))return i;
+        return count;
+    }
+    static bool prepare(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return true;}
+    static int run(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+        auto& s=*static_cast<dispatch*>(u);
+        try{return count==1&&match(n[0])&&s.evaluate(b,n[0])?1:0;}
+        catch(...){s.failure=std::current_exception();return -1;}
+    }
+    void decode(llama_context* ctx,std::vector<Token>& input){
+        struct scope{roots_live_graph_hook* previous;~scope(){roots_live_graph_set(previous);}} guard{roots_live_graph_set(&hook)};
+        int status=llama_decode(ctx,llama_batch_get_one(input.data(),int(input.size())));
+        llama_synchronize(ctx);if(failure)std::rethrow_exception(failure);require(status==0,"selective decode");
+    }
+};
+static moe_live::result trial(llama_model* model,const char* prompt,dispatch* live,const moe_live::result* teacher){
+    auto ctx=context(model,nullptr);auto* vocab=llama_model_get_vocab(model);auto input=tokens(vocab,prompt);
+    require(!input.empty()&&input.size()<=128,"selective prompt geometry");
+    decode_checked(ctx.get(),input,nullptr);
+    moe_live::result out;const auto nv=llama_vocab_n_tokens(vocab);
+    for(unsigned i=0;i<12;++i){
+        const auto* logits=llama_get_logits_ith(ctx.get(),-1);require(logits&&nv>0&&nv<1000000,"selective logits");
+        std::vector<float> values(logits,logits+nv);
+        Token next=teacher?teacher->steps.at(i).next:Token(top(values));
+        out.steps.push_back({std::move(values),next});
+        if(i<11){
+            std::vector<Token> one{next};auto start=clock_type::now();
+            if(live)live->decode(ctx.get(),one);else decode_checked(ctx.get(),one,nullptr);
+            out.decode_ms+=elapsed(start);
+        }
+    }
+    return out;
+}
+}
+int main(int argc,char** argv)try{
+    require(argc==2,"usage: rct-moe-selective-probe gemma.gguf");
+    selective::float_self_test();roots::expert_wire::self_test();
+    llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
+    llama_backend_init();struct guard{~guard(){llama_backend_free();}} lifetime;
+    auto mp=llama_model_default_params();ggml_backend_dev_t devices[1]={nullptr};
+    mp.devices=devices;mp.n_gpu_layers=0;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;
+    mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(argv[1],mp),llama_model_free);
+    require(bool(model),"selective model load");
+    selective::dispatch live;
+    // Calibration is outside measured decode. Disjoint held-out prompts.
+    for(const char* prompt:{"Explain why database indexes improve searches.","Write a short explanation of how tides change."})
+        (void)selective::trial(model.get(),prompt,&live,nullptr);
+    live.freeze();
+    const auto fills=live.fills,bytes=live.weight_bytes;
+    double stock_ms=0,fast_ms=0,kl=0,nll=0;unsigned count=0,correct=0;
+    for(const char* prompt:{"Describe how a violin produces sound.","Give a short explanation of an operating system scheduler.",
+                            "Explain how plants use sunlight.","Translate to French: The train arrived early."}){
+        const auto a=selective::trial(model.get(),prompt,nullptr,nullptr),b=selective::trial(model.get(),prompt,&live,&a);
+        stock_ms+=a.decode_ms;fast_ms+=b.decode_ms;
+        for(unsigned i=1;i<a.steps.size();++i){
+            const auto& x=a.steps[i].logits;const auto& y=b.steps[i].logits;
+            require(x.size()==y.size(),"selective held-out logits");
+            const double zx=lse(x),zy=lse(y);unsigned token=unsigned(a.steps[i].next);
+            correct+=top(x)==top(y);++count;nll+=(zy-y[token])-(zx-x[token]);
+            for(size_t j=0;j<x.size();++j)kl+=std::exp(double(x[j])-zx)*(double(x[j])-zx-double(y[j])+zy);
+        }
+    }
+    const double agreement=double(correct)/count,mean_kl=kl/count,delta=nll/count;
+    std::cout<<std::setprecision(9)<<"moe_selective_observed=yes teacher_tokens="<<count
+        <<" top1_agreement="<<agreement<<" mean_kl="<<mean_kl<<" teacher_nll_delta="<<delta
+        <<" stock_decode_tps="<<count*1000/stock_ms<<" selective_decode_tps="<<count*1000/fast_ms
+        <<" routed_nodes="<<live.nodes<<" substituted_nodes="<<live.substituted_nodes<<" stock_nodes="<<live.stock_nodes
+        <<" cpu_experts="<<live.cpu_calls<<" gpu_experts="<<live.gpu_calls<<" mixed_nodes="<<live.mixed_nodes
+        <<" gpu_activation_bytes="<<live.activation_bytes<<" gpu_output_bytes="<<live.output_bytes
+        <<" repeat_weight_upload_bytes="<<live.weight_bytes-bytes<<" dispatch_ms="<<live.dispatch_ms
+        <<" rix_published=no gate_up_stock=yes full_stock_audit_measured=no original_weights_retained=yes\n"<<std::flush;
+    require(count==44&&live.nodes==count&&live.cpu_calls+live.gpu_calls==8*count&&live.gpu_calls&&
+        live.substituted_nodes&&live.fallback==0&&live.fills==fills&&live.weight_bytes==bytes,"selective route coverage");
+    require(std::isfinite(mean_kl)&&std::isfinite(delta)&&agreement>=.90&&mean_kl<=.05&&std::fabs(delta)<=.10,
+        "selective held-out decoder quality gate");
+    std::cout<<"moe_selective_validated=yes\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"rct-moe-selective-probe: "<<e.what()<<'\n';return 1;}

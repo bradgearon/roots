@@ -75,3 +75,31 @@ quality metrics are printed before enforcing the existing final gate.
    transport; no network listener, remote execution, peer identity
    validation or cryptographic authentication is implemented. Local
    test session/generation are fixed, not production model identities.
+
+## Selective down projection and mixed precision
+
+The guarded result was exact but six out of six live RIX activation
+encodes failed. This revision directly multiplies variable-width
+weight codes by FP32 activation values with FP64 accumulation. It
+precomputes each activation block sum and applies the affine offset
+after the code dot; AVX2 processes 32 code lanes at a time. No
+activation quantization or per-call RIX decoding. Keep the packed
+inner weights resident in RAM and record the archive size separately.
+The original guarded test continues to use exact publication.
+
+The new focused selective probe retains gate/up on stock CPU, and
+calibrates Q8_0 down experts on two separate warm prompts. Only
+resident experts with at least two passing numerical audits and no
+failed audit are admitted to the held-out route. Freeze cache after
+calibration; never upload weights during measured decode. Use the
+stock CPU MUL_MAT_ID with a temporary -1 mask for the remaining experts,
+and run the private GPU graphs concurrently. All outputs retire before
+publishing. No original tensor, ID, or model allocation is modified.
+Four held-out prompts compare 44 teacher-forced tokens with the
+unchanged top1/KL/NLL thresholds. Report quality before checking.
+RIX real activation/REX1 loopback is separately exercised during warmup,
+not published by the selective path. The held-out test is experimental,
+not production quality certification. This is first-layer-only with
+CPU-owned model graph and original allocations; actual speedup is not
+guaranteed. The private CPU mask output graph has bounded temporary
+allocation; it does not copy original expert weights.

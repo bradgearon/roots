@@ -1,0 +1,39 @@
+name: Roots selective MoE qualification
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/computational-tensor/moe-selective-probe.cpp'
+      - 'native/computational-tensor/moe-selective-worker.py'
+      - '.github/workflows/roots-moe-selective.yml'
+  workflow_dispatch:
+    inputs:
+      model_path:
+        description: Local Gemma 128-expert GGUF on GRASSHOPPAH
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Verify intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Qualify native masked expert execution and FP32 RIX activation
+        env:
+          ROOTS_LLAMA_MOE: ${{ inputs.model_path || vars.ROOTS_LLAMA_MOE || 'R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf' }}
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/moe-live-worker.py || exit /b 1
