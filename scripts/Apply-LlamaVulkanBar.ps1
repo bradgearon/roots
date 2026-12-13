@@ -2760,3 +2760,121 @@ Edit-Source 'src/llama-context.cpp' 'roots_early_chain_trace_v1' {
             // roots_early_chain_compare_v1: synchronization above covers all
 '@
 }
+
+# Trace the exact attention inputs, including cache rows and padding mask.
+# The original first-layer and normal non-trace execution remain unchanged.
+Edit-Source 'src/llama-graph.cpp' 'roots_early_chain_attention_trace_v2' {
+    param($s)
+    $old=@'
+    ggml_tensor * kq_mask = inp->get_kq_mask();
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    cb(cur, "kqv_out", il);
+'@
+    $new=@'
+    ggml_tensor * kq_mask = inp->get_kq_mask();
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if(arch==LLM_ARCH_MISTRAL3 && il==1 && std::getenv("WDS_NVME_EARLY_CHAIN_TRACE")){
+        // roots_early_chain_attention_trace_v2: capture the actual attention operands.
+        cb(q_cur,"roots_chain_rope_q",il);
+        cb(k_cur,"roots_chain_rope_k",il);
+        cb(k,"roots_chain_cache_k",il);
+        cb(v,"roots_chain_cache_v",il);
+        cb(kq_mask,"roots_chain_mask",il);
+    }
+#endif
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    cb(cur, "kqv_out", il);
+'@
+    # Restrict the anchor to the ordinary KV overload (other overloads can
+    # have identical attention tails).
+    $begin=$s.IndexOf("llm_graph_context::build_attn(`n        llm_graph_input_attn_kv * inp,")
+    if($begin -lt 0){throw 'ordinary KV attention overload not found'}
+    $end=$s.IndexOf('static std::unique_ptr<llm_graph_input_attn_k>', $begin)
+    if($end -lt 0){throw 'ordinary KV attention overload end not found'}
+    $part=$s.Substring($begin,$end-$begin)
+    $s.Substring(0,$begin)+(Replace-One $part $old $new)+$s.Substring($end)
+}
+Edit-Source 'src/llama-context.cpp' 'roots_early_chain_attention_trace_v2' {
+    param($s)
+    $s=Replace-One $s @'
+            std::strcmp(name,"roots_chain_raw_v")==0||std::strcmp(name,"kqv_out")==0))
+'@ @'
+            std::strcmp(name,"roots_chain_raw_v")==0||std::strcmp(name,"kqv_out")==0||
+            std::strcmp(name,"roots_chain_rope_q")==0||std::strcmp(name,"roots_chain_rope_k")==0||
+            std::strcmp(name,"roots_chain_cache_k")==0||std::strcmp(name,"roots_chain_cache_v")==0||
+            std::strcmp(name,"roots_chain_mask")==0))
+'@
+    $s=Replace-One $s @'
+                std::vector<float> qkv,attention;
+                if(wds_early_chain_trace_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,&qkv,&attention)){
+'@ @'
+                std::vector<float> qkv,attention,rope;
+                if(wds_early_chain_trace_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,&qkv,&attention,&rope)){
+'@
+    $s=Replace-One $s @'
+                        if(!elements||elements%n||!t||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||
+                           !(t->flags&GGML_TENSOR_FLAG_OUTPUT)||!t->buffer||
+                           ggml_nbytes(t)!=elements*sizeof(float)){
+'@ @'
+                        const bool cache=std::strncmp(name,"roots_chain_cache_",18)==0;
+                        const bool half=t&&t->type==GGML_TYPE_F16;
+                        const size_t bytes=elements*(half?sizeof(ggml_fp16_t):sizeof(float));
+                        const bool cache_layout=cache&&half&&t&&t->ne[3]==1&&t->ne[2]>=int64_t(n)&&
+                            size_t(t->ne[0]*t->ne[1])==elements/n&&t->nb[0]==sizeof(ggml_fp16_t)&&
+                            t->nb[1]==size_t(t->ne[0])*sizeof(ggml_fp16_t)&&
+                            t->nb[2]==elements/n*sizeof(ggml_fp16_t);
+                        if(!elements||elements%n||!t||!(t->flags&GGML_TENSOR_FLAG_OUTPUT)||!t->buffer||
+                           (cache?(!cache_layout||ggml_nbytes(t)<bytes):
+                            (t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||ggml_nbytes(t)!=bytes))){
+'@
+    $s=Replace-One $s @'
+                        std::vector<float> got(elements);
+                        ggml_backend_tensor_get(t,got.data(),0,ggml_nbytes(t));
+'@ @'
+                        std::vector<float> got(elements);
+                        if(half){
+                            std::vector<ggml_fp16_t> raw(elements);
+                            ggml_backend_tensor_get(t,raw.data(),0,bytes);
+                            for(size_t i=0;i<elements;++i)got[i]=ggml_fp16_to_fp32(raw[i]);
+                        }else{
+                            ggml_backend_tensor_get(t,got.data(),0,bytes);
+                        }
+'@
+    Replace-One $s @'
+                    compare("kqv_out-1",attention.data(),attention.size());
+'@ @'
+                    // roots_early_chain_attention_trace_v2: the first n cache rows
+                    // are compared only for single-sequence contiguous F16 storage.
+                    if(rope.size()==qn+2*kn+vn){
+                        compare("roots_chain_rope_q-1",rope.data(),qn);
+                        compare("roots_chain_rope_k-1",rope.data()+qn,kn);
+                        compare("roots_chain_cache_k-1",rope.data()+qn+kn,kn);
+                        compare("roots_chain_cache_v-1",rope.data()+qn+2*kn,vn);
+                    }
+                    auto* mask=ggml_graph_get_tensor(res->get_gf(),"roots_chain_mask-1");
+                    if(mask&&mask->type==GGML_TYPE_F16&&mask->buffer&&
+                       (mask->flags&GGML_TENSOR_FLAG_OUTPUT)&&ggml_is_contiguous(mask)&&
+                       mask->ne[0]>=int64_t(n)&&mask->ne[1]==int64_t(n)&&mask->ne[2]==1&&mask->ne[3]==1&&
+                       mask->ne[0]<=65536){
+                        const size_t nk=size_t(mask->ne[0]);
+                        std::vector<ggml_fp16_t> data(n*nk);
+                        ggml_backend_tensor_get(mask,data.data(),0,ggml_nbytes(mask));
+                        size_t wrong=0,first_bad=n,visible=0;
+                        for(size_t i=0;i<n;++i){
+                            for(size_t k=0;k<nk;++k){
+                                const float value=ggml_fp16_to_fp32(data[i*nk+k]);
+                                const bool ok=k<=i?value==0.0f:value==-INFINITY;
+                                visible+=std::isfinite(value);
+                                if(!ok){++wrong;if(first_bad==n)first_bad=i;}
+                            }
+                        }
+                        std::fprintf(stderr,"roots early chain mask: tokens=%zu kv=%zu visible=%zu mismatches=%zu first_bad=%zu\n",
+                            n,nk,visible,wrong,first_bad);
+                    }else{
+                        std::fprintf(stderr,"roots early chain trace unavailable: tensor=roots_chain_mask-1\n");
+                    }
+                    compare("kqv_out-1",attention.data(),attention.size());
+'@
+}

@@ -216,3 +216,11 @@ one and pins the corresponding live tensors. It reports exact per-token
 row counts and first divergent row, plus numerical errors. Pinning may
 change graph optimizations, so compare the normal chain result with this
 diagnostic. No later-layer substitution is enabled.
+
+Layer-one raw Q/K/V matched all elements, but attention diverged from
+position one. The same trace flag now pins Q after RoPE/temperature, K
+after RoPE, the first prompt-length rows of the live F16 K/V cache, and
+the padded causal mask. Cache comparison requires single-stream packed
+rows and assumes fresh consecutive slots (the smoke request). Mask
+comparison checks all rows, including padding. No model weight readback
+or unqualified activation substitution is introduced.
