@@ -58,7 +58,7 @@ static std::vector<float> source_tile(const fs::path& dir,unsigned m,const Tile&
     return w;
 }
 #include "mixed-budget.h"
-static void encode_layer(const fs::path& dir){
+static void encode_layer(const fs::path& dir,bool preferred=false){
     auto matrices=catalog(dir);std::uint64_t total=0,small_bytes=0,quality_bytes=0;
     double small_err=0,quality_err=0;
     for(unsigned m=0;m<matrices.size();++m){
@@ -72,12 +72,12 @@ static void encode_layer(const fs::path& dir){
                 auto w=source_tile(dir,m,t);
                 double se=std::numeric_limits<double>::infinity(),qe=se;
                 Packed small,quality;
-                for(unsigned bits:{4u,5u}){
-                    auto variants=compress(w,{t.rows,t.cols,bits,0});
+                for(unsigned bits:preferred?std::vector<unsigned>{5}:std::vector<unsigned>{4,5}){
+                    auto variants=compress(w,{t.rows,t.cols,bits,0},preferred?2:-1);
                     for(auto& v:variants){
                         double bpw=8.0*v.bytes()/w.size();
                         if(bpw>2.35)continue;
-                        if(v.s.corrections<=16||v.s.corrections==64){auto k=mixed_rate::key(v.s.bits,v.s.corrections);auto path=file(dir,k.c_str(),m,t.r,t.c).string();save(v,path.c_str());}
+                        if(!preferred&&(v.s.corrections<=16||v.s.corrections==64)){auto k=mixed_rate::key(v.s.bits,v.s.corrections);auto path=file(dir,k.c_str(),m,t.r,t.c).string();save(v,path.c_str());}
                         const double err=calibrated_error(v,w,samples);
                         if(bpw<=120.0*8/671&&err<se){se=err;small=v;}
                         if(err<qe){qe=err;quality=v;}
@@ -102,7 +102,7 @@ static void encode_layer(const fs::path& dir){
         <<" weighted_tile_calibration_l2_quality="<<quality_err/total<<std::endl;
 }
 
-static void feedback_layer(const fs::path& dir){
+static void feedback_layer(const fs::path& dir,bool preferred=false){
     auto matrices=catalog(dir);
     std::uint64_t weights=0,stored=0,changed=0,scale_changed=0;
     unsigned selected=0,tiles=0;
@@ -125,7 +125,7 @@ static void feedback_layer(const fs::path& dir){
                 std::uint64_t picked_changes=0,picked_scales=0;
                 // Select conservatively using rows not used in the feedback
                 // optimizer. The original budget encoder did see all rows.
-                for(double lambda:{0.5,2.0}){
+                for(double lambda:preferred?std::vector<double>{2.0}:std::vector<double>{0.5,2.0}){
                     auto start=Clock::now();auto trial=feedback::refine(initial,w,train,lambda,2);
                     double val=calibrated_error(trial.p,w,validation);
                     double ratio=trial.after/std::max(trial.before,1e-30);
@@ -435,7 +435,7 @@ static Paired select(const LayerProbe& teacher,const LayerProbe& student,bool va
     for(std::size_t j=0;j<n;++j){const auto k=ix[j*ix.size()/n];out.teacher.push_back(a[k]);out.student.push_back(b[k]);}
     return out;
 }
-static void encode(llama_model* model,const fs::path& dir){
+static void encode(llama_model* model,const fs::path& dir,bool preferred=false){
     auto catalogued=catalog(dir);
     LayerProbe teacher,student;
     teacher.collect_down=true;student.collect_down=true;student.inject=true;
@@ -513,7 +513,7 @@ static void encode(llama_model* model,const fs::path& dir){
             std::vector<double> best_val=p.val_err;
             Packed best_p=p.p;std::uint64_t best_codes=0,best_scales=0;
             const auto original_bytes=p.p.bytes();
-            for(double lambda:{2.0,8.0}){
+            for(double lambda:preferred?std::vector<double>{8.0}:std::vector<double>{2.0,8.0}){
                 auto start=Clock::now();
                 auto trial=feedback::refine(p.p,p.w,p.train.student,lambda,2,&offset);
                 auto e=residual(trial.p,p.val.student,p.val_target);
@@ -579,11 +579,11 @@ static unsigned expert_count(llama_model* model){
 int main(int argc,char** argv)try{
     require(argc>=3,"usage: rct-layer-probe encode|feedback dir | capture|closed-loop model dir | compare|compare-expanded model dir budget|quality|feedback|closed | routes model trace");
     std::string mode=argv[1];
-    if(mode=="encode"){require(argc==3,"encode args");encode_layer(argv[2]);return 0;}
-    if(mode=="feedback"){require(argc==3,"feedback args");feedback_layer(argv[2]);return 0;}
+    if(mode=="encode"||mode=="encode-preferred"){require(argc==3,"encode args");encode_layer(argv[2],mode=="encode-preferred");return 0;}
+    if(mode=="feedback"||mode=="feedback-preferred"){require(argc==3,"feedback args");feedback_layer(argv[2],mode=="feedback-preferred");return 0;}
     if(mode=="mixed"){require(argc==3,"mixed args");mixed_rate::encode(argv[2]);return 0;}
     if(mode=="pack"){require(argc==5,"pack args");pack_layer(argv[2],argv[3],argv[4]);return 0;}
-    require((argc==4&&(mode=="capture"||mode=="routes"||mode=="closed-loop"))||(argc==5&&(mode=="compare"||mode=="compare-expanded"||mode=="compare-native")),"layer probe args");
+    require((argc==4&&(mode=="capture"||mode=="routes"||mode=="closed-loop"||mode=="closed-preferred"))||(argc==5&&(mode=="compare"||mode=="compare-expanded"||mode=="compare-native")),"layer probe args");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[2]={ggml_backend_dev_by_name("CUDA0"),nullptr};
@@ -613,7 +613,7 @@ int main(int argc,char** argv)try{
             <<" rows="<<p.routes.size()<<" requests="<<requests<<" prompts=5\n";return 0;
     }
     fs::path dir=argv[3];
-    if(mode=="closed-loop"){closed_loop::encode(model.get(),dir);return 0;}
+    if(mode=="closed-loop"||mode=="closed-preferred"){closed_loop::encode(model.get(),dir,mode=="closed-preferred");return 0;}
     p.matrices=catalog(dir);
     if(mode=="capture"){
         p.observe_gate=true;

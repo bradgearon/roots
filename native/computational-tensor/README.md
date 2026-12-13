@@ -400,3 +400,35 @@ replacement, full-model inference, or a guarantee of generalization.
    metrics remain small-sample tests. If the observed activation graph
    is unsupported, RFF1 qualification explicitly skips rather than guessing.
    Actual MoE route capture still requires an eligible local model.
+
+## Preferred profile and focused live qualification
+
+Automatic worker pushes now build only rct-live-probe and run the new
+live scheduler test. The prior exhaustive suite is still available by
+manual workflow_dispatch suite=full. For the qualified Spark layer, the
+preferred profile uses 5-bit base indices, exactly two corrections per
+256 weights, two feedback sweeps with ridge 2, and closed-loop ridge 8,
+with the previous conservative validation acceptance checks. No alternate
+bit widths, quotas, mixed-rate optimization, or redundant decoder tiers
+are benchmarked in focused mode. On cache miss, capture and encode once
+using these settings. A local-only single RFF1 file and SHA-256 manifest
+are kept in RUNNER_WORKSPACE/roots-rct-preferred-v1. The key incorporates
+the complete model hash, pinned engine and encoder source hashes. Manual
+rebuild_preferred=true invalidates this cache. Raw weight/activation files
+are removed; no model or archive is uploaded.
+
+The rct-live-probe opts into the already-qualified live graph hook. It
+isolates exactly the named first FFN gate, up and down MUL_MAT windows,
+checks shape and CUDA ownership, and dispatches three pre-captured
+compressed projection graphs. GGML consumes the resulting device tensors
+and evaluates its original activation and remaining graph. The scheduler
+does not launch the stock GEMMs for these windows. D2D copies between
+GGML tensors and private stable graph addresses are counted. Scheduler
+producer synchronization and native stream retirement are required,
+so this is not yet an asynchronous backend integration. The original
+GGUF allocations are still present. Initial warmup checks one real
+projection row per role against the independent CPU reference; subsequent
+96 teacher-forced tokens have no host activation payload transfers.
+Per-decode coverage, exact transfer counters, the existing quality
+regression thresholds, and stock/live decode throughput are reported.
+No claim of speedup or allocation savings is made before measurement.

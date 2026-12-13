@@ -130,7 +130,7 @@ static U16 fit_scale(const float* w,const std::vector<I8>& d,const std::vector<I
     const double s=decode(candidate),p=decode(prev);
     return (s*s*norm-2*s*dot <= p*p*norm-2*p*dot)?candidate:prev;
 }
-static std::vector<Packed> compress(const std::vector<float>& w,Shape shape){
+static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int fixed_quota=-1){
     const auto blocks=w.size()/256;
     std::vector<U16> scales(blocks);
     double mean=0;
@@ -175,7 +175,8 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape){
     samples.resize(samples.size()/2);
     auto residual=train(samples,16,512+shape.bits);
     std::vector<Packed> variants;
-    const std::vector<unsigned> quotas=shape.bits==4?
+    require(fixed_quota>=-1&&fixed_quota<=64,"fixed correction quota");
+    const std::vector<unsigned> quotas=fixed_quota>=0?std::vector<unsigned>{unsigned(fixed_quota)}:shape.bits==4?
         std::vector<unsigned>{0,4,8,16,32,64}:std::vector<unsigned>{0,2,8,16,32,64};
     for(unsigned n:quotas){
         auto sh=shape;sh.corrections=n;

@@ -200,6 +200,13 @@ public:
     ~ResidentFfn();
     ResidentFfn(const ResidentFfn&)=delete;ResidentFfn& operator=(const ResidentFfn&)=delete;
     GraphRun run(const std::vector<float>& input,unsigned repeat,bool replay);
+    // Opt-in three stable projection graphs for the live GGML scheduler.
+    // Caller must retire producers before entry. Method retires consumers
+    // before returning, and verifies pointers belong to the owning GPU.
+    void prepare_device_projections();
+    void project_device(Projection role,const float* input,float* output,unsigned tokens);
+    struct ProjectionMetrics {std::uint64_t calls=0,token_projections=0,device_copy_bytes=0;double wall_ms=0;};
+    ProjectionMetrics projection_metrics()const;
     GraphMetrics metrics()const;
 };
 }

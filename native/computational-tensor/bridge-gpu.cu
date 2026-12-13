@@ -680,6 +680,8 @@ struct ResidentFfn::Impl{
     std::vector<Entry> tiles;
     Device<float> input,gate,up,output,tmp,lut,rlut;
     GraphOwner graph;
+    std::array<std::unique_ptr<GraphOwner>,3> projection_graphs;
+    ResidentFfn::ProjectionMetrics pm;
     Impl(const FfnProgram& p,std::size_t budget,int dev):hidden(p.hidden),inner(p.inner),kind(p.activation),device(dev){
         auto start=Clock::now();
         auto weights=validate_ffn(p,budget);unsigned nl=0,nr=0,mr=0;
@@ -751,4 +753,59 @@ GraphRun ResidentFfn::run(const std::vector<float>& input,unsigned repeat,bool r
     for(float v:result.output)ffn_require(std::isfinite(v),"RFF1 GPU output");return result;
 }
 GraphMetrics ResidentFfn::metrics()const{return p_->m;}
+}
+
+namespace roots::rct::assembly {
+void ResidentFfn::prepare_device_projections(){
+    auto& g=*p_;ck(cudaSetDevice(g.device));
+    if(g.projection_graphs[0]&&g.projection_graphs[1]&&g.projection_graphs[2])return;
+    std::array<std::unique_ptr<GraphOwner>,3> built;
+    bool capturing=false;
+    try{
+        for(auto role:{Projection::gate,Projection::up,Projection::down}){
+            auto index=unsigned(role);auto graph=std::make_unique<GraphOwner>();
+            const bool down=role==Projection::down;
+            const auto* x=down?g.gate.p:g.input.p;
+            auto* y=down?g.output.p:(role==Projection::gate?g.gate.p:g.up.p);
+            unsigned n=down?g.hidden:g.inner;
+            // Full graph warmup has already initialized kernels.
+            ck(cudaStreamBeginCapture(g.stream.p,cudaStreamCaptureModeThreadLocal));capturing=true;
+            g.projection(role,x,y,n);ck(cudaGetLastError());
+            auto status=cudaStreamEndCapture(g.stream.p,&graph->graph);capturing=false;ck(status);
+            ck(cudaGraphInstantiate(&graph->exec,graph->graph,0));
+            built[index]=std::move(graph);
+        }
+        g.projection_graphs=std::move(built);
+    }catch(...){
+        if(capturing){cudaGraph_t abandoned=nullptr;(void)cudaStreamEndCapture(g.stream.p,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);}
+        if(cudaStreamSynchronize(g.stream.p)!=cudaSuccess)std::abort();throw;
+    }
+}
+void ResidentFfn::project_device(Projection role,const float* input,float* output,unsigned tokens){
+    auto& g=*p_;auto index=unsigned(role);
+    ffn_require(index<3&&tokens>=1&&tokens<=128&&input&&output&&g.projection_graphs[index],"RFF1 live projection request");
+    ck(cudaSetDevice(g.device));
+    auto verify=[&](const void* ptr){
+        cudaPointerAttributes a{};ck(cudaPointerGetAttributes(&a,ptr));
+        ffn_require(a.type==cudaMemoryTypeDevice&&a.device==g.device,"RFF1 live device ownership");
+    };
+    verify(input);verify(output);
+    const bool down=role==Projection::down;
+    unsigned nx=down?g.inner:g.hidden,ny=down?g.hidden:g.inner;
+    auto* x=down?g.gate.p:g.input.p;
+    auto* y=down?g.output.p:(role==Projection::gate?g.gate.p:g.up.p);
+    auto start=Clock::now();
+    try{
+        // Borrow GGML's device tensors only for this synchronous call. Stable
+        // graph addresses are private; D2D copies avoid host payload staging.
+        for(unsigned i=0;i<tokens;++i){
+            ck(cudaMemcpyAsync(x,input+std::size_t(i)*nx,nx*sizeof(float),cudaMemcpyDeviceToDevice,g.stream.p));
+            ck(cudaGraphLaunch(g.projection_graphs[index]->exec,g.stream.p));
+            ck(cudaMemcpyAsync(output+std::size_t(i)*ny,y,ny*sizeof(float),cudaMemcpyDeviceToDevice,g.stream.p));
+        }
+        ck(cudaStreamSynchronize(g.stream.p));
+    }catch(...){if(cudaStreamSynchronize(g.stream.p)!=cudaSuccess)std::abort();throw;}
+    ++g.pm.calls;g.pm.token_projections+=tokens;g.pm.device_copy_bytes+=std::uint64_t(tokens)*(nx+ny)*sizeof(float);g.pm.wall_ms+=host_ms(start);
+}
+ResidentFfn::ProjectionMetrics ResidentFfn::projection_metrics()const{return p_->pm;}
 }

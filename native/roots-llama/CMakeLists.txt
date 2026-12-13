@@ -69,3 +69,14 @@ if(ROOTS_LLAMA_RCT_PROBE)
     target_compile_definitions(rct-layer-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   endif()
 endif()
+
+# A targeted native RFF1 live scheduler probe, sharing the pinned hook and
+# standalone CUDA kernels. Keep the normal llama and probe paths unchanged.
+if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
+  enable_language(CUDA)
+  add_executable(rct-live-probe ../computational-tensor/live-ffn-probe.cpp ../computational-tensor/bridge-gpu.cu)
+  target_compile_features(rct-live-probe PRIVATE cxx_std_17)
+  set_target_properties(rct-live-probe PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(rct-live-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(rct-live-probe PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
