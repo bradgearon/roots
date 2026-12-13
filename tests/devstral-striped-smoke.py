@@ -812,6 +812,8 @@ def main():
         report["early_chain_warning"]="No additional contiguous exact live-equivalent layer retired during ingress."
     report["early_prefix_publication_rows"]=re.findall(r"roots early prefix published: ([^\r\n]+)",text)
     report["early_prefix_layer_zero_kv_rows"]=re.findall(r"roots early prefix layer zero KV: ([^\r\n]+)",text)
+    report["early_prefix_graph_entry_rows"]=re.findall(r"roots early prefix graph entry: ([^\r\n]+)",text)
+    report["early_prefix_dispatch_rows"]=re.findall(r"roots early prefix dispatch: ([^\r\n]+)",text)
     report["early_prefix_admission_rows"]=re.findall(r"roots early prefix admission: ([^\r\n]+)",text)
     report["early_prefix_lookup_rows"]=re.findall(r"roots early prefix lookup: ([^\r\n]+)",text)
     report["early_prefix_parameter_rows"]=re.findall(r"roots early prefix parameter: ([^\r\n]+)",text)
@@ -829,7 +831,12 @@ def main():
             for r in prefix))
     if a.early_layer_chain_reuse and not report["early_prefix_reuse_observed"]:
         report["fast_observed"]=False
-        report["early_prefix_warning"]="Contiguous early prefix reuse not observed."
+        if not report["early_prefix_graph_entry_rows"]:
+            report["early_prefix_warning"]="Architecture consumer entry not observed; check compiled Mistral3 source and loaded llama DLL."
+        elif not report["early_prefix_dispatch_rows"]:
+            report["early_prefix_warning"]="Actual request graph dispatch not observed."
+        else:
+            report["early_prefix_warning"]="Contiguous early prefix reuse not observed; inspect admission and lookup rows."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]

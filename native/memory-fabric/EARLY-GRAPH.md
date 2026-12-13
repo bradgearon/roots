@@ -270,3 +270,13 @@ reference equality, first failed graph-admission predicate, cache lookup
 and parameter mismatch reasons, and first differing fresh mask/slot.
 Require the ordinary cache index tensors to have one element per token
 before building the temporary index probe. No semantic guard is relaxed.
+
+The second reuse run published 10 layer outputs and 10 KV states, with
+exact layer-zero KV reference equality, but emitted no architecture
+admission or lookup rows. Compile Mistral3 as a standalone source instead
+of in the model unity batch, explicitly set the Windows Vulkan feature
+define on that source, and trace graph dispatch and architecture entry.
+The entry trace exists outside the backend conditional to distinguish a
+missing feature define from a missing or stale architecture object. This
+is a build/dispatch experiment, not a confirmed root-cause fix. Do not
+relax the existing admission checks.

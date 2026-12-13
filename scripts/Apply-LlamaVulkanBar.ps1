@@ -3248,3 +3248,57 @@ Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_admission_v2' {
 '@
     Replace-One $s "#include <algorithm>`nnamespace {" "#include <algorithm>`n#include <cstring>`nnamespace {"
 }
+
+# Compile the architecture consumer independently of generated unity files.
+# This also forces CMake/MSBuild to rebuild the actual edited translation unit.
+Edit-Source 'src/CMakeLists.txt' 'roots_early_prefix_standalone_v3' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # roots_early_prefix_standalone_v3
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/models/mistral3.cpp"
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/models/mistral3.cpp"
+        APPEND PROPERTY COMPILE_DEFINITIONS WDS_LLAMA_VULKAN_BAR=1)
+endif()
+'@
+}
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_graph_entry_v3' {
+    param($s)
+    $s=Replace-One $s '#include "models.h"' @'
+#include "models.h"
+#include <cstdlib>
+#include <cstdio>
+'@
+    Replace-One $s @'
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+'@ @'
+    // roots_early_prefix_graph_entry_v3: outside the feature guard so even
+    // a consumer compiled without the backend define can be identified.
+    if(std::getenv("WDS_NVME_EARLY_PREFIX_REUSE")){
+#ifdef WDS_LLAMA_VULKAN_BAR
+        std::fprintf(stderr,"roots early prefix graph entry: arch=mistral3 compiled=1 tokens=%u request_graph=%d\n",
+            ubatch.n_tokens,int(wds_early_prefix_request_graph));
+#else
+        std::fprintf(stderr,"roots early prefix graph entry: arch=mistral3 compiled=0 tokens=%u request_graph=0\n",
+            ubatch.n_tokens);
+#endif
+    }
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+'@
+}
+Edit-Source 'src/llama-context.cpp' 'roots_early_prefix_dispatch_v3' {
+    param($s)
+    Replace-One $s @'
+            } guard;
+            gf = model.build_graph(gparams);
+'@ @'
+            } guard;
+            if(std::getenv("WDS_NVME_EARLY_PREFIX_REUSE")&&ubatch.n_tokens>1)
+                std::fprintf(stderr,"roots early prefix dispatch: arch=%d mistral3=%d tokens=%u request_graph=%d\n",
+                    int(model.arch),int(model.arch==LLM_ARCH_MISTRAL3),ubatch.n_tokens,int(wds_early_prefix_request_graph));
+            // roots_early_prefix_dispatch_v3
+            gf = model.build_graph(gparams);
+'@
+}
