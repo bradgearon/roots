@@ -1,8 +1,6 @@
 // Bounded quality recovery: reuse the existing 1.38 bpw matrices,
 // combine a measured subset with a conventional packed Q4_K_M base.
-#define main rct_whole_original_main
-#include "whole-model-probe.cpp"
-#undef main
+#include "rct-whole-shared.h"
 #include "gguf.h"
 
 namespace quality {
