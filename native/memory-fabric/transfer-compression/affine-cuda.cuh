@@ -2,6 +2,7 @@
 #include "affine-assembly.h"
 #include "compression-cuda.cuh"
 #include <cub/device/device_reduce.cuh>
+#include "affine-repack.cuh"
 namespace roots::memory::affine {
 namespace gpu=compression::gpu;
 namespace kernels {
@@ -50,7 +51,7 @@ static __global__ void matrix(const descriptor* ad,const word* ap,metadata ma,
 }
 }
 struct device_result {
-    gpu::buffer<integer> grid;word count;int exponent;
+    gpu::buffer<integer> grid;word count;int exponent;int device=-1;bool exact=false;
 };
 // CPU reference packing + one upload; all subsequent math is GPU-resident.
 // Owner serializes calls, keeps current device/stream alive, and retains
@@ -61,6 +62,9 @@ class device_tensor {
     gpu::buffer<descriptor> desc_;
     gpu::buffer<word> data_;
     u64 bytes_;
+    device_tensor(word n,int device,repacked_device&& p)
+      :n_(n),device_(device),state_(p.transform),desc_(std::move(p.desc)),data_(std::move(p.payload)),
+       bytes_(u64(blocks(n))*sizeof(descriptor)+u64(p.data_words)*4){}
     void current()const{
         int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 current device");
         if(d!=device_)throw std::invalid_argument("RAC1 device mismatch");
@@ -78,6 +82,11 @@ public:
     }
     device_tensor(const device_tensor&)=delete;
     device_tensor& operator=(const device_tensor&)=delete;
+    static device_tensor repack_exact(const device_result& r,repack_op op,cudaStream_t stream){
+        int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 graph device");
+        if(d!=r.device||!r.exact)throw std::invalid_argument("RAC1 exact result provenance or device");
+        return device_tensor(r.count,d,repack_accumulator(r.grid.get(),r.count,r.exponent,op,stream));
+    }
     word count()const{return n_;}
     u64 resident_bytes()const{return bytes_;}
     // No device writes, kernel launches, or payload copies for these operations.
@@ -93,7 +102,7 @@ public:
         dot_bound(astate,bstate,n_);
         const word nb=blocks(n_);
         gpu::buffer<integer> partial(nb);
-        device_result out{gpu::buffer<integer>(1),1,astate.exponent+bstate.exponent};
+        device_result out{gpu::buffer<integer>(1),1,astate.exponent+bstate.exponent,device_,state_.error_bound()==0&&b.state_.error_bound()==0};
         gpu::buffer<unsigned char> scratch;
         try{
             kernels::dot_partials<<<(nb+kernels::warps-1)/kernels::warps,kernels::threads,0,stream>>>(desc_.get(),data_.get(),astate,b.desc_.get(),b.data_.get(),bstate,n_,nb,partial.get());
@@ -110,7 +119,7 @@ public:
         current();x.current();matrix_geometry(n_,rows,k,x.n_);
         const auto ma=state_.get(),mx=x.state_.get();
         dot_bound(ma,mx,k);
-        device_result out{gpu::buffer<integer>(rows),rows,ma.exponent+mx.exponent};
+        device_result out{gpu::buffer<integer>(rows),rows,ma.exponent+mx.exponent,device_,state_.error_bound()==0&&x.state_.error_bound()==0};
         try{
             kernels::matrix<<<rows,kernels::threads,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,k,blocks(k),out.grid.get());
             gpu::check(cudaGetLastError(),"RAC1 matvec");

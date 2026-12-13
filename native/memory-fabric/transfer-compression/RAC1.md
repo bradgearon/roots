@@ -51,3 +51,21 @@ Measured times include output allocation and synchronous completion;
 uploads are excluded. Storage counts device descriptors and lane payload,
 not allocator granularity, host metadata or result/scratch. The synthetic
 fixture is not model weights or end-to-end tokens/s.
+
+## Exact graph chaining (GPU output repack)
+
+REPACK.EXACT consumes the device int64 accumulator from DOT/MATVEC, shifts
+to an explicit target binary exponent, adds an integer bias on that grid,
+optionally applies ReLU, and creates a new compact RAC1 image. The GPU
+analyzes each block in warps, finds exact GCD strides, scans sizes, then
+writes constant/4/8-bit pages. It reads only 12 bytes of validation/bound/
+size metadata to the host; no intermediate tensor payload or dense FP32
+array is materialized. A device int64 accumulator and bounded scan scratch
+are still allocated. The next matvec consumes the new packed image directly.
+Exact mode rejects off-grid, overflow and wide blocks before publication;
+it also rejects approximate-source provenance (graph-wide error propagation
+is not implemented). The input result remains valid after rejection.
+A two-layer 256 -> 768 -> 64 synthetic network tests independent integer
+parity, mixed lane modes, biased ReLU, invalid conversions and tail cases.
+This is a synchronous typed API, not yet generic graph IR/AOT, fully fused
+matvec/repack, arbitrary nonlinear inference or a real model benchmark.
