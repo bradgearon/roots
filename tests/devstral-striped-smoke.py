@@ -95,7 +95,7 @@ def main():
     if a.threads_batch is None: a.threads_batch=a.threads
     if not 0<=a.threads_batch<=1024 or not 0<=a.threads<=1024:
         p.error("thread counts must be 0..1024")
-    for mask,count in ((a.cpu_mask,a.threads),(a.cpu_mask_batch,a.threads_batch)):
+    for mask,count in ((a.cpu_mask,a.threads),(a.cpu_mask_batch or a.cpu_mask,a.threads_batch)):
         if mask is not None:
             if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+",mask) or not int(mask,16):
                 p.error("CPU mask must be nonzero hexadecimal")
