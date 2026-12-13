@@ -62,6 +62,16 @@ public:
     ~cuda_allocation() override {if(api_->set(api_->ctx)!=0)std::abort();if(api_->free_mem(ptr_)!=0)std::abort();if(api_->set(nullptr)!=0)std::abort();}
     void read(bytes o,void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->download(p,ptr_+o,n));}
     void write(bytes o,const void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->upload(ptr_+o,p,n));}
+    // Explicit device-side initialization, with no host payload copy.
+    void fill_u32(bytes o,bytes n,uint32_t value){
+        check_range(n_,o,n);
+        if(!n||o%4||n%4)throw std::invalid_argument("fill geometry");
+        cuda_api::scope scope(*api_);
+        auto fill=api_->symbol<result(*)(deviceptr,unsigned,size_t)>("cuMemsetD32_v2");
+        auto sync=api_->symbol<result(*)()>("cuCtxSynchronize");
+        cuda_check(fill(ptr_+o,value,host_size(n/4)));
+        cuda_check(sync());
+    }
     struct execution {double setup_ms=0, kernel_ms=0;bool cache_hit=false;};
     struct matrix_execution : execution {bool tensor=false;int tensor_jit_error=0;};
     static matrix_execution gemm(cuda_allocation& a,bytes ao,cuda_allocation& b,bytes bo,
