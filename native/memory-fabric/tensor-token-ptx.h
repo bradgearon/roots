@@ -291,4 +291,77 @@ ret;
 }
 )PTX";
 
+inline constexpr const char* f16_weight_ptx=R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry f16_weight(.param .u64 dst,.param .u64 src,.param .u64 rhs,
+.param .u32 m,.param .u32 n,.param .u32 k,.param .u32 transposed,.param .u32 first){
+.reg .pred %p<4>;
+.reg .b32 %r<16>;
+.reg .b64 %d<12>;
+.reg .b16 %h<2>;
+.reg .f32 %f<4>;
+.shared .align 4 .b8 scratch[512];
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[src];
+ld.param.u64 %d2,[rhs];
+ld.param.u32 %r0,[n];
+ld.param.u32 %r1,[k];
+ld.param.u32 %r3,[first];
+mov.u32 %r12,%ctaid.x;
+add.u32 %r3,%r3,%r12;
+mov.u32 %r4,%tid.x;
+div.u32 %r5,%r3,%r0;
+rem.u32 %r6,%r3,%r0;
+mov.u32 %r7,%r4;
+mov.f32 %f0,0f00000000;
+DOT:
+setp.ge.u32 %p0,%r7,%r1;
+@%p0 bra PARTIAL;
+mad.lo.u32 %r8,%r5,%r1,%r7;
+mad.lo.u32 %r9,%r6,%r1,%r7;
+mul.wide.u32 %d3,%r8,4;
+add.u64 %d3,%d1,%d3;
+mul.wide.u32 %d4,%r9,2;
+add.u64 %d4,%d2,%d4;
+ld.global.f32 %f1,[%d3];
+ld.global.b16 %h0,[%d4];
+cvt.f32.f16 %f2,%h0;
+fma.rn.f32 %f0,%f1,%f2,%f0;
+add.u32 %r7,%r7,128;
+bra DOT;
+PARTIAL:
+mov.u64 %d5,scratch;
+mul.wide.u32 %d6,%r4,4;
+add.u64 %d6,%d5,%d6;
+st.shared.f32 [%d6],%f0;
+bar.sync 0;
+mov.u32 %r10,64;
+TREE:
+setp.ge.u32 %p1,%r4,%r10;
+@%p1 bra SYNC;
+add.u32 %r11,%r4,%r10;
+mul.wide.u32 %d7,%r11,4;
+add.u64 %d7,%d5,%d7;
+ld.shared.f32 %f0,[%d6];
+ld.shared.f32 %f1,[%d7];
+add.rn.f32 %f0,%f0,%f1;
+st.shared.f32 [%d6],%f0;
+SYNC:
+bar.sync 0;
+shr.u32 %r10,%r10,1;
+setp.ne.u32 %p2,%r10,0;
+@%p2 bra TREE;
+setp.ne.u32 %p0,%r4,0;
+@%p0 bra DONE;
+ld.shared.f32 %f0,[%d6];
+mul.wide.u32 %d8,%r3,4;
+add.u64 %d8,%d0,%d8;
+st.global.f32 [%d8],%f0;
+DONE:
+ret;
+}
+)PTX";
+
 }
