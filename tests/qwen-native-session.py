@@ -105,9 +105,12 @@ class Recurrent:
             if read_exact(self.proc.stdout,4)!=b"RQT1": raise RuntimeError("native stack readiness")
         except BaseException:
             self.close();raise
-    def reset(self):
-        self.proc.stdin.write(b"R");self.proc.stdin.flush()
-        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native reset")
+    def command(self,value):
+        self.proc.stdin.write(value);self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native session command")
+    def reset(self): self.command(b"R")
+    def mark_prefix(self): self.command(b"M")
+    def restore_prefix(self): self.command(b"B")
     def step(self,x,head=0):
         x=np.asarray(x,dtype="<f4").reshape(self.d)
         self.proc.stdin.write(b"S"+struct.pack("<I",head)+x.tobytes());self.proc.stdin.flush()
@@ -165,6 +168,7 @@ class Acoustic:
             self.special={k:self.project([v])[0] for k,v in self.ts.items()}
             self.languages=dict(zip(model.strings("qwen3-tts.codec.language_names"),model.numbers("qwen3-tts.codec.language_ids")))
             self.capacity=capacity
+            self.prefix_language=None;self.prefix_count=0
         except BaseException:
             self.stack.close();raise
     def project(self,ids):
@@ -182,9 +186,9 @@ class Acoustic:
         rows=list(self.project(role))
         rows.extend(t["pad"]+table[i] for i in prefix)
         rows.extend((t["pad"]+self.voice,t["bos"]+table[c["pad"]]))
-        rows.extend(self.project(ids)+table[c["pad"]])
-        rows.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
-        return rows
+        tail=list(self.project(ids)+table[c["pad"]])
+        tail.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
+        return rows,tail
     def bridge(self,x):
         return x if self.mtp is None else (x@self.mtp.T+self.mtpb).astype(np.float32)
     @staticmethod
@@ -198,10 +202,15 @@ class Acoustic:
         p=np.exp((z[indices]-z[indices].max())/temp);p/=p.sum()
         return int(rng.choice(indices,p=p))
     def generate(self,text,language="english",max_frames=128,seed=42):
-        prompt=self.prompt(text,language)
-        if len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
-        start=time.perf_counter();first=None;stop="limit"
-        self.talker.reset();rng=np.random.default_rng(seed);frames=[];seen=[]
+        start=time.perf_counter();prefix,prompt=self.prompt(text,language)
+        if len(prefix)+len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
+        first=None;stop="limit"
+        if self.prefix_language!=language:
+            self.talker.reset()
+            for x in prefix: self.talker.step(x)
+            self.talker.mark_prefix();self.prefix_language=language;self.prefix_count=len(prefix)
+        else: self.talker.restore_prefix()
+        rng=np.random.default_rng(seed);frames=[];seen=[]
         for x in prompt: h,scores=self.talker.step(x)
         for i in range(max_frames):
             eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score
@@ -314,7 +323,7 @@ def main():
     model=Model(a.model);voice=np.fromfile(a.voice,dtype="<f4")
     start=time.perf_counter()
     with TTS(a.build,model,a.codec,voice,a.work,a.frames) as engine:
-        print(f"qwen_native_tts_ready=yes warmup_utterances=1 cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
+        print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         def request(text,number):
             pcm,stats=engine.synthesize(text,seed=42)
             path=a.output if number==1 else a.output.with_name(a.output.stem+f"-{number}"+a.output.suffix)
