@@ -98,6 +98,9 @@ def main():
                             "--reference",str(audio),"--whisper-model",str(model),"--offset","0","--frames","8",
                             "--encoder-blocks","2",*flags,"--output",str(fixture)],check=True)
             gpu_flags = ["--gpu-only","--graph"] if "cuda" in a.exe.name.lower() and "--decode-steps" in flags else []
+            if gpu_flags and "--text-only" in flags:
+                gpu_flags.extend(["--checkpoint",str(model),"--generate","4"])
+                markers = [*markers,"whisper_generation_complete=yes"]
             result=subprocess.run([str(a.exe.resolve()),"--fixture",str(fixture),"--repeat","2",*gpu_flags],
                                   stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
             print(result.stdout,end="")
