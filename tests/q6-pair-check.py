@@ -23,6 +23,8 @@ def compare(ref, got):
                 max_abs=errors[worst], rms_error=rms,
                 normalized_rms=rms/scale if scale else None,
                 max_reference_abs=max(map(abs,ref)),
+                actual_nonzero=sum(v != 0 for v in got),
+                reference_nonzero=sum(v != 0 for v in ref),
                 worst_index=worst, reference_at_worst=ref[worst],
                 actual_at_worst=got[worst])
 
@@ -60,6 +62,11 @@ def main():
         observed = re.findall(r"roots q6 pair mode: mode=(\d+)",log)
         if mode != "0" and mode not in observed:
             raise RuntimeError(f"{name}: dispatch mode {mode} not observed; inspect log")
+        specialized = re.findall(r"roots q6 pair specialization: mode=(\d+) rows=(\d+) scales=(\d+)",log)
+        if mode != "0" and (not specialized or any(t != (mode,"1","1") for t in specialized)):
+            raise RuntimeError(f"{name}: shader specialization disagrees with host dispatch: {specialized}")
+        if mode == "0" and specialized:
+            raise RuntimeError("reference unexpectedly specialized a paired shader")
         if mode == "0" and "roots q6 pair dispatch: observed=1" in log:
             raise RuntimeError("reference unexpectedly used paired route")
         if "roots q6 direct scales: enabled=1" not in log:
@@ -73,7 +80,7 @@ def main():
             raise RuntimeError(f"{name}: non-finite output")
         outputs[name] = values
         report[name] = dict(sha256=hashlib.sha256(data).hexdigest(),
-                            observed_modes=observed, comparisons=[])
+                            observed_modes=observed, shader_specializations=specialized, comparisons=[])
     for name in ("paired","register-paired"):
         for i, trial in enumerate(TRIALS):
             for j, projection in enumerate(("gate","up")):
