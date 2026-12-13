@@ -6,6 +6,10 @@
 #include <cstring>
 #include <chrono>
 #include <algorithm>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
 #include "gguf-cuda-range-loader.h"
@@ -43,6 +47,51 @@ struct fixture{
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
     struct output_check {uint16_t reg;const std::vector<float>* values;float abs,rel;};
+#ifdef ROOTS_AUDIO_CUDA
+    void serve_dac(uint16_t input,uint16_t output,const std::vector<output_check>& checks){
+        using namespace roots::memory;
+#ifdef _WIN32
+        _setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);
+#endif
+        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+        uint64_t total=0;for(size_t i=0;i<data.size();++i)total+=object_bytes(i);
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+data.size()*65536ull+64ull*1024*1024);
+        std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
+        for(size_t i=0;i<data.size();++i){
+            auto n=object_bytes(i);auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
+            mem.upload(addr,data[i].data(),n);bindings.push_back({i+1,addr,n,writable[i]});
+        }
+        auto addr=[&](uint16_t id){auto v=t::reg(p,id);return fabric::offset(addresses.at(size_t(v.address.object-1)),v.address.offset);};
+        auto scheduled=t::schedule_subgraph(p);t::cuda_executor exec(ctx);
+        t::execution_options opts;opts.graph=true;t::cuda_executor::prepared_graph graph;
+        auto launch=[&](){t::cuda_stats stats{};
+            if(!graph.ready()||!exec.replay(mem,graph,stats))
+                stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts,nullptr,&graph);
+            check(!stats.payload_h2d&&!stats.payload_d2h,"DAC intermediate transfer");
+        };
+        const auto start=std::chrono::steady_clock::now();
+        launch();launch();check(graph.ready(),"DAC graph warmup failed");
+        for(const auto& item:checks){
+            auto v=t::reg(p,item.reg);std::vector<float> actual(v.elements());
+            mem.download(addr(item.reg),actual.data(),v.address.bytes);
+            check(actual.size()==item.values->size(),"DAC oracle extent");
+            for(size_t i=0;i<actual.size();++i)
+                check(std::isfinite(actual[i])&&std::abs(actual[i]-item.values->at(i))<=item.abs+item.rel*std::abs(item.values->at(i)),"DAC warmup numerical mismatch");
+        }
+        std::cerr<<"qwen_dac_ready=yes resident_bytes="<<total<<" warm_ms="
+            <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+        std::cout.write("RQD1",4).flush();
+        std::vector<float> latent(t::reg(p,input).elements()),pcm(t::reg(p,output).elements());
+        for(char command;std::cin.get(command)&&command!='Q';){
+            check(command=='S'&&bool(std::cin.read(reinterpret_cast<char*>(latent.data()),latent.size()*4)),"DAC session input");
+            for(float x:latent)check(std::isfinite(x),"DAC session nonfinite input");
+            mem.upload(addr(input),latent.data(),latent.size()*4);launch();
+            mem.download(addr(output),pcm.data(),pcm.size()*4);
+            for(float x:pcm)check(std::isfinite(x),"DAC session nonfinite output");
+            std::cout.put('K');std::cout.write(reinterpret_cast<char*>(pcm.data()),pcm.size()*4).flush();
+        }
+    }
+#endif
     void run(unsigned repeat=1,bool transformer=false,bool graph=false,bool gpu_only=false,const std::vector<output_check>& checks={}){
 #ifndef ROOTS_AUDIO_CUDA
         check(!gpu_only,"--gpu-only requires CUDA executable");
@@ -675,11 +724,11 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
 // Complete DAC waveform synthesis from a small deterministic latent input.
 // Time-major layout; dilated conv lowered as tap projections and accumulation
 // rather than creating thousands of per-frame slice operations.
-static void dac_fixture(const char* path,unsigned repeat,bool graph){
+static void dac_fixture(const char* path,unsigned repeat,bool graph,bool serve=false){
     std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0;
     file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);
     const bool upsample=!std::memcmp(magic,"RFQDAC2",8);
-    check(bool(file)&&(upsample||!std::memcmp(magic,"RFQDAC1",8))&&rows>=1&&rows<=2,"invalid DAC fixture");
+    check(bool(file)&&(upsample||!std::memcmp(magic,"RFQDAC1",8))&&rows>=1&&rows<=(serve?32:2),"invalid DAC fixture");
     auto read=[&](uint64_t n){
         check(n<=t::max_work,"DAC fixture extent");std::vector<float> v(size_t(n),0.f);
         file.read(reinterpret_cast<char*>(v.data()),std::streamsize(n*4));
@@ -771,7 +820,7 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
         a::emit(f.p,t::op::mul,h,h,gain);
         auto y=f.add(nr,c);a::emit(f.p,t::op::add,y,input,h);return y;
     };
-    auto x=f.add(rows,1024,read(uint64_t(rows)*1024));
+    auto input=f.add(rows,1024,read(uint64_t(rows)*1024));auto x=input;
     if(upsample)for(unsigned i=0;i<2;++i){x=convnext(transconv(x,1024,2,2));capture(x);}
     x=conv(x,1536,7);capture(x);
     const uint64_t channels[]={768,384,192,96},strides[]={8,5,4,3};
@@ -788,6 +837,13 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
     check(file.peek()==std::char_traits<char>::eof(),"trailing DAC fixture bytes");
     std::vector<fixture::output_check> checks;
     for(size_t i=0;i<taps.size();++i)checks.push_back({taps[i],&expected[i],.015f,.01f});
+    if(serve){
+#ifdef ROOTS_AUDIO_CUDA
+        f.serve_dac(input,x,checks);return;
+#else
+        throw std::runtime_error("DAC session requires CUDA");
+#endif
+    }
     f.run(repeat,true,graph,true,checks);
     for(size_t i=0;i<taps.size();++i)f.expect(taps[i],expected[i],.015f,.01f);
     std::cout<<"qwen_dac_waveform_validated=yes blocks=4 residual_units=12 samples="<<t::reg(f.p,x).elements()<<" rate=24000\n";
@@ -795,7 +851,7 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
 }
 
 
-static void speaker_fixture(const char* path,unsigned repeat){
+static void speaker_fixture(const char* path,unsigned repeat,const char* export_path=nullptr){
     std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0,samples=0,emb=0;
     file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);file.read(reinterpret_cast<char*>(&samples),4);file.read(reinterpret_cast<char*>(&emb),4);
     check(bool(file)&&!std::memcmp(magic,"RFSPEAK1",8)&&rows>=16&&rows<=4096&&samples==1024+(rows-1)*256&&emb>=1&&emb<=4096,"speaker fixture geometry");
@@ -922,6 +978,11 @@ static void speaker_fixture(const char* path,unsigned repeat){
     for(size_t i=0;i<taps.size();++i)checks.push_back({taps[i],&expected[i],i==0?.012f:.025f,.01f});
     f.run(repeat,true,true,true,checks);
     for(size_t i=0;i<taps.size();++i)f.expect(taps[i],expected[i],i==0?.012f:.025f,.01f);
+    if(export_path){
+        auto v=t::reg(f.p,embedding);const auto& values=f.data.at(size_t(v.address.object-1));
+        std::ofstream out(std::filesystem::u8path(export_path),std::ios::binary|std::ios::trunc);
+        check(bool(out.write(reinterpret_cast<const char*>(values.data()+v.address.offset/4),v.address.bytes)),"speaker export failed");
+    }
     std::cout<<"qwen_speaker_conditioning_validated=yes frames="<<rows<<" embedding_width="<<emb
         <<" extraction_runs_per_trial=1 resident_prompt_replays="<<requests<<"\n";
 }
@@ -931,13 +992,14 @@ int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
-        if(argc==4&&std::string(argv[1])=="--speaker-fixture"){
+        if((argc==4||argc==5)&&std::string(argv[1])=="--speaker-fixture"){
             auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"speaker repeat must be 1..20");
-            speaker_fixture(argv[2],unsigned(repeat));return 0;
+            speaker_fixture(argv[2],unsigned(repeat),argc==5?argv[4]:nullptr);return 0;
         }
-        if(argc==4&&std::string(argv[1])=="--dac-fixture"){
+        if((argc==4||argc==5)&&std::string(argv[1])=="--dac-fixture"){
             auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"DAC repeat must be 1..20");
-            dac_fixture(argv[2],unsigned(repeat),true);return 0;
+            check(argc==4||std::string(argv[4])=="--serve","DAC session flag");
+            dac_fixture(argv[2],unsigned(repeat),true,argc==5);return 0;
         }
         if(argc>=3&&std::string(argv[1])=="--fixture"){
             unsigned repeat=1,generate=0;bool graph=false,gpu_only=false;std::string checkpoint;
