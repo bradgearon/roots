@@ -112,3 +112,21 @@ new, and trusted local source files must remain immutable. The callback
 causes stock GGML to synchronize backend splits even though it requests
 no tensor contents, so traced timings are not comparable to normal runs.
 Dynamic placement and the native execution path are not enabled by trace.
+
+## Offline live trace placement analysis
+
+    python native/roots-llama/plan-live-placement.py --self-test
+    python native/roots-llama/plan-live-placement.py live-weight-trace.tsv --budget-mib 1024 2048 4096 6144 8192 12288 --copy-gbps 25.43 --output live-placement.json
+
+The analyzer checks TSV structure, decode summary byte totals and node
+ordering. It reports each model's observed host/non-host weight catalog,
+then greedily selects unambiguous non-host weight descriptions by observed
+reuse frequency under a permanent weight budget. Repeated indistinguishable
+descriptions and unnamed tensors cannot be pinned by this plan. It estimates
+streaming bytes assuming one transfer per observed unpinned instance per
+decode, and copy-only time at an explicit bandwidth. Host weights are not
+assumed to be GPU eligible. Output is a new advisory JSON file, not a live
+allocation manifest. Budget excludes KV, scratch, streaming buffers and
+other GPU overhead. First-use traces do not establish safe release times;
+full dependency/lifetime validation and a backend integration are required
+before enabling actual migration. No model execution or weight changes.
