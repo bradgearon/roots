@@ -20,6 +20,9 @@ class live_native_pair {
     struct kernel {CUmodule module=nullptr;CUfunction fn=nullptr;};
     roots::memory::compute::tensor::tensor_module_loader loader_;
     std::map<std::pair<nt::dtype,nt::dtype>,kernel> modules_;
+    std::map<std::pair<nt::dtype,nt::dtype>,kernel> gated_modules_;
+    std::map<nt::dtype,kernel> down_modules_;
+    uint64_t ffn_count_=0,ffn_launches_=0;
     CUcontext context_=nullptr;
     CUdevice device_{};
     CUstream stream_=nullptr;
@@ -92,6 +95,8 @@ public:
         if(cuCtxPushCurrent(context_)!=CUDA_SUCCESS)std::abort();
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& m:modules_)if(m.second.module)(void)cuModuleUnload(m.second.module);
+        for(auto& m:gated_modules_)if(m.second.module)(void)cuModuleUnload(m.second.module);
+        for(auto& m:down_modules_)if(m.second.module)(void)cuModuleUnload(m.second.module);
         if(stream_)(void)cuStreamDestroy(stream_);
         CUcontext popped=nullptr;
         if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
@@ -140,6 +145,87 @@ public:
         }catch(const std::invalid_argument&){return false;}
          catch(const std::length_error&){return false;}
     }
+    // Four-node dense FFN: gate and up projections, split GEGLU,
+    // down projection. Preflight must prove the first two outputs dead
+    // outside the GLU. The two kernels write GLU and down outputs only.
+    bool eligible_ffn(ggml_backend_t backend,ggml_backend_dev_t dev,
+                      ggml_backend_buffer_type_t type,ggml_tensor* const* nodes,int count)const{
+        if(count<4||!eligible(backend,dev,type,nodes,count))return false;
+        auto* a=nodes[0];auto* b=nodes[1];auto* g=nodes[2];auto* d=nodes[3];
+        if(!g||!d||g->op!=GGML_OP_GLU||ggml_get_glu_op(g)!=GGML_GLU_OP_GEGLU||
+           d->op!=GGML_OP_MUL_MAT||d->src[1]!=g||!d->src[0])return false;
+        auto* gate=g->src[0];auto* up=g->src[1];
+        if(!((gate==a&&up==b)||(gate==b&&up==a)))return false;
+        const std::string gn=ggml_get_name(gate->src[0]),un=ggml_get_name(up->src[0]),dn=ggml_get_name(d->src[0]);
+        const std::string gs=".ffn_gate.weight",us=".ffn_up.weight",ds=".ffn_down.weight";
+        if(gn.size()<=gs.size()||gn.compare(gn.size()-gs.size(),gs.size(),gs))return false;
+        const auto prefix=gn.substr(0,gn.size()-gs.size());
+        if(un!=prefix+us||dn!=prefix+ds)return false;
+        auto* w=d->src[0];auto* x=gate->src[1];
+        if(g->type!=GGML_TYPE_F32||d->type!=GGML_TYPE_F32||
+           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q6_K)||
+           g->ne[0]!=gate->ne[0]||g->ne[1]!=1||w->ne[0]!=g->ne[0]||
+           w->ne[0]%256||w->ne[0]>UINT32_MAX||w->ne[1]!=x->ne[0]||
+           w->ne[1]<=0||w->ne[1]>(1<<20)||d->ne[0]!=w->ne[1]||d->ne[1]!=1||
+           uint64_t(w->ne[0])*uint64_t(w->ne[1])>nt::max_work||
+           g->view_src||d->view_src||w->view_src)return false;
+        for(int j=2;j<GGML_MAX_SRC;++j)if(g->src[j]||d->src[j])return false;
+        for(auto* t:{g,d,w})if(!gpu_tensor(t,type))return false;
+        // Actual output allocations must not alias any live input of the
+        // kernel that writes them. Dead gate/up allocations may be reused.
+        for(auto* t:{gate->src[0],up->src[0],x,w})if(overlaps(g,t))return false;
+        if(overlaps(d,g)||overlaps(d,w))return false;
+        return true;
+    }
+    void run_ffn(ggml_backend_t backend,ggml_tensor* const* nodes){
+        const auto start=std::chrono::steady_clock::now();
+        auto* g=nodes[2];auto* d=nodes[3];
+        auto* gate=g->src[0];auto* up=g->src[1];
+        auto* w=gate->src[0];auto* v=up->src[0];auto* x=gate->src[1];auto* dw=d->src[0];
+        auto target=roots_cuda_backend_compute_stream(backend);
+        if(!target)throw std::runtime_error("FFN compute stream unavailable");
+        init();
+        CUstreamCaptureStatus capture=CU_STREAM_CAPTURE_STATUS_NONE;
+        check(cuStreamIsCapturing(target,&capture),"FFN capture state");
+        if(capture!=CU_STREAM_CAPTURE_STATUS_NONE)throw std::runtime_error("FFN launch during CUDA capture");
+        const auto a=nt::ggml_dtype(w->type),b=nt::ggml_dtype(v->type),dt=nt::ggml_dtype(dw->type);
+        auto key=std::make_pair(a,b);
+        auto it=gated_modules_.find(key);
+        if(it==gated_modules_.end()){
+            kernel q;
+            auto ptx=nt::cuda_detail::grouped_gelu_ptx(a,b,true,false,a==nt::dtype::q6_k&&b==nt::dtype::q6_k);
+            // Raw projections are proven dead. Do not overwrite an
+            // allocator-reused GLU output with the raw up projection.
+            const std::string store="    st.global.f32 [%rd15],%f7;";
+            auto at=ptx.find(store);
+            if(at==std::string::npos||ptx.find(store,at+store.size())!=std::string::npos)
+                throw std::runtime_error("FFN epilogue template mismatch");
+            ptx.erase(at,store.size());
+            loader_.load(&q.module,ptx);
+            try{check(cuModuleGetFunction(&q.fn,q.module,"grouped_project"),"FFN gate kernel");
+                it=gated_modules_.emplace(key,q).first;}
+            catch(...){(void)cuModuleUnload(q.module);throw;}
+        }
+        auto di=down_modules_.find(dt);
+        if(di==down_modules_.end()){
+            kernel q;
+            loader_.load(&q.module,nt::cuda_detail::transformer_ptx(dt));
+            try{check(cuModuleGetFunction(&q.fn,q.module,"project_q4"),"FFN down kernel");
+                di=down_modules_.emplace(dt,q).first;}
+            catch(...){(void)cuModuleUnload(q.module);throw;}
+        }
+        CUdeviceptr out=reinterpret_cast<CUdeviceptr>(g->data),input=reinterpret_cast<CUdeviceptr>(x->data),
+            wa=reinterpret_cast<CUdeviceptr>(w->data),wb=reinterpret_cast<CUdeviceptr>(v->data),
+            final=reinterpret_cast<CUdeviceptr>(d->data),wd=reinterpret_cast<CUdeviceptr>(dw->data);
+        uint32_t n=uint32_t(w->ne[1]),k=uint32_t(w->ne[0]),m=1,dn=uint32_t(dw->ne[1]),dk=n;
+        void* ga[]={&out,&input,&wa,&out,&wb,&n,&k};
+        void* da[]={&final,&out,&wd,&m,&dn,&dk};
+        auto status=cuLaunchKernel(it->second.fn,n,1,1,128,1,1,0,target,ga,nullptr);
+        if(status==CUDA_SUCCESS)status=cuLaunchKernel(di->second.fn,dn,1,1,128,1,1,0,target,da,nullptr);
+        if(status!=CUDA_SUCCESS){if(cuStreamSynchronize(target)!=CUDA_SUCCESS)std::abort();check(status,"native FFN launch");}
+        ++ffn_count_;ffn_launches_+=2;
+        kernel_wall_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    }
     void run(ggml_backend_t backend,ggml_tensor* const* nodes,bool ordered){
         using clock=std::chrono::steady_clock;
         const auto start=clock::now();
@@ -167,9 +253,11 @@ public:
         ++pairs_;++launches_;macs_+=2ull*n*k;
         kernel_wall_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();
     }
-    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=0;kernel_wall_ms_=0;}
-    void report(const std::string& label,int round)const{
-        if(!pairs_||pairs_!=launches_)throw std::runtime_error("native FFN pair dispatch coverage missing");
+    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=ffn_count_=ffn_launches_=0;kernel_wall_ms_=0;}
+    void report(const std::string& label,int round,bool require_ffn=false)const{
+        if(require_ffn&&(!ffn_count_||ffn_launches_!=2*ffn_count_))throw std::runtime_error("native FFN coverage missing");
+        if(require_ffn)std::cout<<"live_native_ffn validated=yes model="<<label<<" round="<<round<<" fused_ffns="<<ffn_count_<<" replaced_nodes="<<4*ffn_count_<<" launches="<<ffn_launches_<<" payload_transfers=0"<<std::endl;
+        if((!pairs_&&!ffn_count_)||pairs_!=launches_)throw std::runtime_error("native FFN pair dispatch coverage missing");
         std::cout<<"live_native_pair validated=yes model="<<label<<" round="<<round
             <<" fused_pairs="<<pairs_<<" replaced_nodes="<<pairs_*2
             <<" launches="<<launches_<<" macs="<<macs_

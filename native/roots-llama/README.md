@@ -473,3 +473,17 @@ copies, not one contiguous upload. Reports compare total virtual charges
 against individual allocations and count page operations. Compare with
 packing disabled at the same budget; grouping unused tensors can increase
 logical uploads. No CUDA translation-unit change.
+
+### Native dense FFN fusion
+
+`--native-ffn-b 1` implies native pair and ordered stream. It recognizes
+adjacent single-token gate/up, split GEGLU and down-projection nodes.
+Whole graph preflight counts consumers and requires raw gate/up outputs
+to be dead outside the GLU. The grouped Q4_K/Q6_K kernel writes only
+GEGLU output, and a second native quantized projection writes the down
+output. Both use the borrowed GGML compute stream, with no host payload
+copies. Unsupported graph layouts remain stock/pair execution, but at
+least one complete FFN per round is required for qualification. Gemma's
+post-FFN RMS normalization and residual remain stock, since the residual
+is not adjacent to the down-projection. AOT is used when matching kernels
+exist; otherwise new epilogue PTX is JIT compiled. Greedy parity is mandatory.

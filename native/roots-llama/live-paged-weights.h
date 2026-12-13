@@ -51,7 +51,8 @@ class live_paged_weights {
     bool executing_plan_=false;
     uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
     bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
-    bool pack_enabled_=false;
+    bool pack_enabled_=false,native_ffn_enabled_=false,native_plan_started_=false;
+    std::unordered_map<const ggml_tensor*,size_t> native_consumers_;
     uint64_t individual_reserved_=0,catalog_tensors_=0;
     uint64_t window_limit_=0,max_node_charge_=0,pin_limit_=0,pin_charge_=0,pin_logical_=0;
     uint64_t pin_hits_=0,pin_restores_=0,pin_demotions_=0,prefetch_evictions_=0;
@@ -139,6 +140,15 @@ class live_paged_weights {
     void check(ggml_backend_t backend,ggml_tensor* const* nodes,int n,
                ggml_tensor* const* inputs,int ni){
         require(n>=0&&ni>=0,"invalid graph dimensions");
+        if(native_ffn_enabled_){
+            if(native_plan_started_){native_consumers_.clear();native_plan_started_=false;}
+            for(int i=0;i<ni;++i)++native_consumers_[inputs[i]];
+            for(int i=0;i<n;++i){
+                require(nodes[i]!=nullptr,"null FFN graph node");
+                for(auto* src:nodes[i]->src)if(src)++native_consumers_[src];
+                if(nodes[i]->view_src)++native_consumers_[nodes[i]->view_src];
+            }
+        }
         if(policy_=="next-use"){
             if(executing_plan_){
                 require(consumed_nodes_==planned_nodes_,"incomplete prior paging plan");
@@ -243,14 +253,25 @@ class live_paged_weights {
         auto cap=window_limit_?window_limit_:(prefetch_enabled_?available/2:available);
         return std::min(available,std::max(cap,max_node_charge_));
     }
+    bool full_ffn(ggml_backend_t backend,ggml_tensor* const* nodes,int n)const{
+        if(!native_ffn_enabled_||!native_pair_.eligible_ffn(backend,device_,device_buffer_,nodes,n))return false;
+        for(int i=0;i<2;++i){auto it=native_consumers_.find(nodes[i]);
+            if(it==native_consumers_.end()||it->second!=1||(nodes[i]->flags&GGML_TENSOR_FLAG_OUTPUT))return false;}
+        return true;
+    }
     int window(ggml_backend_t backend,ggml_tensor* const* nodes,int n){
         require(n>0,"empty paged graph window");
-        select_pins();
+        select_pins();native_plan_started_=true;
         std::set<size_t> required;
         uint64_t bytes=0;
         const auto cap=window_cap();
         int at=0;
         for(;at<n;++at){
+            if(full_ffn(backend,nodes+at,n-at)){
+                auto ids=dependencies(nodes+at,4);uint64_t charge=0;
+                for(auto id:ids)if(!pinned(id))charge+=entries_[id]->charge;
+                if(charge<=cap){if(at)return at;return 4;}
+            }
             if(native_pair_enabled_&&native_pair_.eligible(backend,device_,device_buffer_,nodes+at,n-at)){
                 auto pair_ids=dependencies(nodes+at,2);
                 uint64_t pair_charge=0;for(auto id:pair_ids)if(!pinned(id))pair_charge+=entries_[id]->charge;
@@ -481,6 +502,7 @@ class live_paged_weights {
     static int dispatch_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& self=*static_cast<live_paged_weights*>(p);
         try{
+            if(c==4&&self.full_ffn(b,n,c)){self.native_pair_.run_ffn(b,n);return 1;}
             if(!self.native_pair_enabled_||c!=2||!self.native_pair_.eligible(b,self.device_,self.device_buffer_,n,c))return 0;
             self.native_pair_.run(b,n,self.native_ordered_);return 1;
         }catch(...){self.failure_=std::current_exception();return -1;}
@@ -488,10 +510,10 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
-         pack_enabled_(pack),window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
+         pack_enabled_(pack),native_ffn_enabled_(ffn),window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -687,7 +709,7 @@ public:
         roots_live_graph_hook* old_=nullptr;bool active_=false;
     public:
         explicit scope(live_paged_weights* p){
-            if(p){p->failure_=nullptr;if(p->policy_=="next-use")p->begin_plan();old_=roots_live_graph_set(&p->hook_);active_=true;}
+            if(p){p->failure_=nullptr;p->native_consumers_.clear();p->native_plan_started_=false;if(p->policy_=="next-use")p->begin_plan();old_=roots_live_graph_set(&p->hook_);active_=true;}
         }
         ~scope(){if(active_)roots_live_graph_set(old_);}
         scope(const scope&)=delete;scope& operator=(const scope&)=delete;
@@ -727,7 +749,7 @@ public:
                 <<" prefetch_h2d_bytes="<<prefetch_bytes_<<" prefetch_hits="<<prefetch_hits_<<" prefetch_wasted_bytes="<<prefetch_wasted_
                 <<" prefetch_evictions="<<prefetch_evictions_<<std::endl;
         }
-        if(native_pair_enabled_)native_pair_.report(label,round);
+        if(native_pair_enabled_)native_pair_.report(label,round,native_ffn_enabled_);
         if(mode_=="native")return;
         require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
             "paged graph byte accounting or coverage");
