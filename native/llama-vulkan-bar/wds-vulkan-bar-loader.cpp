@@ -256,7 +256,7 @@ extern "C" LLAMA_API int llama_wds_vulkan_pool_prepare(const char * device_name,
         }
         const auto chunk=wds_nvme::env_uint("WDS_NVME_CHUNK_KIB",65536,4,65536)*1024;
         const auto depth=wds_nvme::env_uint("WDS_NVME_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
-        const auto budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,256)*MiB;
+        const auto budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,wds_nvme::max_experimental_inflight/MiB)*MiB;
         wds_vk_gpu_stats result{};
         if(warm(nullptr,4,plan.data(),plan.size(),chunk,depth,budget,&result)!=1||
             result.completed!=total||result.requests||!result.submissions)return 0;
@@ -561,7 +561,7 @@ struct wds_vulkan_bar_loader::impl {
         auto c=wds_nvme::model_settings(packed);
         if(gpu_publication_requested()){
             c.chunk=wds_nvme::env_uint("WDS_NVME_CHUNK_KIB",65536,4,65536)*1024;
-            c.budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,256)*MiB;
+            c.budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,wds_nvme::max_experimental_inflight/MiB)*MiB;
             c.depth=wds_nvme::env_uint("WDS_NVME_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
         }
         return c;

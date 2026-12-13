@@ -71,9 +71,9 @@ def main():
     p.add_argument("--out",type=Path)
     a=p.parse_args()
     if (not 2<=a.storage_depth<=32 or a.storage_depth%2 or not 64<=a.storage_chunk_kib<=65536
-            or a.storage_chunk_kib%64 or not 64<=a.storage_inflight_mib<=256
+            or a.storage_chunk_kib%64 or not 64<=a.storage_inflight_mib<=32*64
             or a.storage_depth*a.storage_chunk_kib>a.storage_inflight_mib*1024):
-        p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..256 MiB; depth times chunk must fit budget")
+        p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..2048 MiB; depth times chunk must fit budget")
     if a.striped_schedule not in ("round-robin","adaptive"):
         p.error("invalid striped scheduler")
     if a.gpu_retirement and not a.independent_dma: p.error("GPU retirement requires --independent-dma")

@@ -336,3 +336,7 @@ The scheduler reports host wall time inside slot-retirement event waits and the 
 ### Startup ingress A/B
 
 The smoke test accepts --storage-depth 8 --storage-chunk-kib 32768 --storage-inflight-mib 256 --striped-schedule adaptive --gpu-timestamps. Compare the actual native queue records and adaptive_lane_rows, not just requested settings. The older defaults remain 12 slots at 16 MiB. Rebuild Vulkan after changes to copied native headers. Startup timestamps are collected after existing fences, not extra model reads or prewarming. Timestamp sums can overlap and are not exclusive GPU busy time. A requested schedule with no native records is unqualified.
+
+### Larger explicit startup staging budgets
+
+The GPU startup path accepts 64..2048 MiB, with the maximum derived from 32 slots times 64 MiB. The default is unchanged (256 MiB for GPU publication). Set --storage-depth 8 --storage-chunk-kib 65536 --storage-inflight-mib 512 to test eight 64 MiB slots. The standalone load-gpu-native command derives its budget from the requested slot count and chunk size (at least 256 MiB). The ring allocates only the requested capacity plus alignment overhead, not the entire configured ceiling. Existing alignment, even slot count, bounded request count and completion checks remain. The separate pinned-host RootsMap phase retains its existing per-lane budget. Larger staging consumes more host RAM and is not necessarily faster. No warmup or model verification changes.

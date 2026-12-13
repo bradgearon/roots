@@ -379,7 +379,7 @@ public:
         std::function<void(VkCommandBuffer,VkFence)> submit_hook={})
         :physical_(p),device_(d),queue_(q),capacity_(0),imported_host_(import_host),rolling_(rolling),chunk_(chunk),lanes_(depth/2),submit_hook_(std::move(submit_hook)){
         if(!p||!d||!q||!chunk||chunk>wds_nvme::max_model_request||chunk%65536||
-           depth<2||depth>wds_nvme::max_depth||depth%2||budget<64*wds_nvme::MiB||budget>256*wds_nvme::MiB||
+           depth<2||depth>wds_nvme::max_depth||depth%2||budget<64*wds_nvme::MiB||budget>wds_nvme::max_experimental_inflight||
            depth>budget/chunk)throw std::invalid_argument("GPU ingress requires even depth 2..32 and aligned bounded chunks");
         capacity_=bytes(chunk)*depth;
         try{initialize(family);}catch(...){cleanup();throw;}
@@ -580,7 +580,7 @@ public:
                     if(r.gpu_bytes!=length||r.unbuffered+r.buffered!=length)throw std::runtime_error("incomplete rolling GPU ingress");
                     return;
                 }
-                const wds_nvme::settings io{lanes_,chunk_,256*wds_nvme::MiB,false,false,false};
+                const wds_nvme::settings io{lanes_,chunk_,host_size(std::max<bytes>(64*wds_nvme::MiB,capacity_)),false,false,false};
                 for(std::size_t pos=0,batch=0;pos<pieces.size();++batch){
                     const auto half=batch%2;auto& w=waves_[half];
                     wait(w,r);

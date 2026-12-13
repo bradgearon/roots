@@ -156,7 +156,8 @@ static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slot
             std::make_shared<vulkan_provider>(physical,device,std::shared_ptr<vulkan_readback_context>{},local),256*ss::mib),length);
         auto t=clock::now();auto dest=f.allocate("gpu",length);const auto allocation_ms=ms(t);
         t=clock::now();
-        ss::vulkan_striped_ingress ingress(m,physical,device,queue,family,chunk,slots);
+        const bytes staging_budget=std::max<bytes>(256*ss::mib,bytes(slots)*chunk);
+        ss::vulkan_striped_ingress ingress(m,physical,device,queue,family,chunk,slots,staging_budget);
         const auto ring_ms=ms(t);
         std::cout<<"route=vulkan_native_queue slots_total="<<slots<<" chunk_bytes="<<chunk
             <<" allocation_ms="<<allocation_ms<<" ring_setup_ms="<<ring_ms
@@ -261,8 +262,8 @@ int main(int argc,char** argv){
             auto m=ss::read_map(argv[2]);auto offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
             auto slots=argc>5?std::stoull(argv[5]):24,chunk=argc>6?std::stoull(argv[6]):8,repeats=argc>7?std::stoull(argv[7]):3;
             auto queue=argc>8?std::string(argv[8]):"auto";
-            if(slots<2||slots>32||slots%2||!chunk||chunk>64||slots*chunk>256||!repeats||repeats>100||
-                (queue!="auto"&&queue!="transfer"&&queue!="graphics"))throw std::invalid_argument("native slots even 2..32, chunk MiB 1..64, total <=256 MiB, repeats 1..100, queue auto|transfer|graphics");
+            if(slots<2||slots>32||slots%2||!chunk||chunk>64||slots*chunk>wds_nvme::max_experimental_inflight/ss::mib||!repeats||repeats>100||
+                (queue!="auto"&&queue!="transfer"&&queue!="graphics"))throw std::invalid_argument("native slots even 2..32, chunk MiB 1..64, total <=2048 MiB, repeats 1..100, queue auto|transfer|graphics");
             auto policy=queue=="auto"?transfer_queue_policy::automatic:queue=="transfer"?transfer_queue_policy::transfer:transfer_queue_policy::graphics;
             if(argc==10&&std::string(argv[9])!="prewarm")throw std::invalid_argument("last argument must be prewarm");
             gpu_native(m,offset,length,host_size(slots),host_size(chunk*ss::mib),host_size(repeats),policy,false,argc==10);return 0;

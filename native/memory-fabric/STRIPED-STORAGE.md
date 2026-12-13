@@ -192,3 +192,7 @@ is not necessarily the first submitted copy. Zero samples means timing
 unavailable. Use the same map/slots/chunk for both destination modes and
 separate processes, compare actual first transfers including allocation
 and ring setup. No synthetic prewarm or weight readback.
+
+### Larger native GPU staging rings
+
+The load-gpu-native command supports up to 32 even slots at up to 64 MiB each (2 GiB maximum). Its budget grows to match the explicitly requested slot capacity. For example, 8 64 uses 512 MiB and 16 64 uses 1 GiB. Other benchmark and striped cache preparation defaults remain unchanged. Actual allocation failures still fail the requested operation.

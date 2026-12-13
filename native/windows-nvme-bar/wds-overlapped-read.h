@@ -23,8 +23,9 @@ constexpr size_t max_depth=32;
 constexpr size_t max_ranges=64; // historical small-batch limit/default
 constexpr size_t max_stream_ranges=8192; // bounded metadata; not IO depth
 constexpr size_t max_inflight=64*MiB; // historical/default budget
-constexpr size_t max_experimental_inflight=256*MiB;
 constexpr size_t max_model_request=64*MiB;
+// Explicit opt-in budget bounded by the physical slot array and request size.
+constexpr size_t max_experimental_inflight=max_depth*max_model_request;
 struct settings {
     size_t depth=8;
     size_t chunk=MiB;
@@ -54,7 +55,7 @@ inline settings from_environment(size_t default_depth=8) {
 // derive a depth that fits the chosen in-flight safety budget. The
 // stand-alone probe keeps its historical 64 MiB configuration.
 inline settings model_settings(bool packed) {
-    const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,256)*MiB;
+    const size_t budget=env_uint("WDS_NVME_INFLIGHT_MIB",64,64,max_experimental_inflight/MiB)*MiB;
     const size_t chunk=env_uint("WDS_NVME_CHUNK_KIB",packed?8192:1024,4,max_model_request/1024)*1024;
     const size_t depth=packed?std::min(max_depth,budget/chunk):32;
     return {env_uint("WDS_NVME_QUEUE_DEPTH",depth,1,max_depth),chunk,budget,true,
