@@ -250,6 +250,10 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
        d>1024||h>256||!w[1]||!std::isfinite(spec.eps)||spec.eps<=0)
         throw std::runtime_error("early layer eligibility");
+    // Mistral3 resolves the default (zero metadata scale) to 1/sqrt(d)
+    // before constructing the graph. A zero here is an uninitialized spec.
+    if(!std::isfinite(spec.kq_scale)||spec.kq_scale==0.0f)
+        throw std::runtime_error("early layer unresolved attention scale");
     const int64_t width=w[1]->ne[0],ff=w[2]->ne[1];
     if(width<=0||width>65536||ff<=0||ff>262144||
        embedding.size()!=size_t(width)*n||qkv.size()!=size_t(d*(h+2*hk))*n||

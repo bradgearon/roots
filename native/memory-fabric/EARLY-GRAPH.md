@@ -236,3 +236,15 @@ unpadded trace sizes. Report actual scheduled live flash-attention backend,
 shape, strides and scale for layers zero and one. This is a geometry parity
 experiment, not a confirmed root-cause fix. Keep exact qualification and
 all existing reuse restrictions.
+
+### Initialized chain configuration
+
+The geometry-parity run identified the first divergence: early layer one
+used attention scale 0 while the live CPU graph used 0.0883883461. Raw
+Q/K/V, post-RoPE tensors, F16 cache rows, mask, backend and geometry all
+matched. The chain specification was copied before the beta_fast,
+beta_slow and kq_scale assignments in the model patch. Move the chain
+construction after all of those assignments; retain the original patch
+marker for already-patched source trees. Reject zero or nonfinite resolved
+attention scales at execution rather than allowing uniform attention.
+Exact live qualification of the complete prefix is still required.
