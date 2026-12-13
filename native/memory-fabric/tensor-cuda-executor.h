@@ -575,8 +575,8 @@ public:
                     auto per=std::min<uint64_t>(options.launch_mac_budget/(uint64_t(s.k)*(tiled?256:1)),1u<<20);
                     auto blocks=tiled?((uint64_t(s.m)+15)/16)*((uint64_t(s.n)+15)/16):uint64_t(s.m)*s.n;
                     total_projection_chunks+=(blocks+per-1)/per;
-                    if(tiled){kernels.push_back(load_matrix(audio_f32_tile_,cuda_detail::audio_f32_tile_ptx,"audio_f32_tile"));continue;}
                     if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
+                    if(tiled){kernels.push_back(load_matrix(audio_f32_tile_,cuda_detail::audio_f32_tile_ptx,"audio_f32_tile"));continue;}
                 }
                 if(quantized_matmul(i.code)){
                     auto type=reg(p,i.b).type;
