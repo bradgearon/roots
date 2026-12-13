@@ -881,7 +881,21 @@ def main():
         report["fast_observed"]=False
         report["vk_q6_pair_warning"]="No eligible paired Q6_K dispatch observed; inspect graph ordering, alignment and engine build."
     report["vk_q6_pair_modes_observed"]=[int(n) for n in re.findall(r"roots q6 pair mode: mode=(\d+)",text)]
-    report["vk_q6_register_pair_observed"]=report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
+    report["vk_q6_pair_specializations"]=[dict(mode=int(m),rows=int(r),scales=int(sc)) for m,r,sc in
+        re.findall(r"roots q6 pair specialization: mode=(\d+) rows=(\d+) scales=(\d+)",text)]
+    expected_pair_mode=2 if a.vk_q6_register_pair else (1 if a.vk_q6_pair else 0)
+    pair_specs=report["vk_q6_pair_specializations"]
+    if expected_pair_mode:
+        if (not pair_specs or any(row["mode"]!=expected_pair_mode for row in pair_specs) or
+                expected_pair_mode not in report["vk_q6_pair_modes_observed"] or
+                (expected_pair_mode==2 and any(row["rows"]!=1 or row["scales"]!=1 for row in pair_specs))):
+            report["fast_observed"]=False
+            report["vk_q6_pair_specialization_warning"]="Host dispatch mode and shader pipeline specialization disagree or were not logged."
+    elif pair_specs or report["vk_q6_pair_observed"]:
+        report["fast_observed"]=False
+        report["vk_q6_pair_specialization_warning"]="Unexpected paired projection route in baseline."
+    report["vk_q6_register_pair_observed"]=(report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
+        and bool(pair_specs) and all(row["mode"]==2 and row["rows"]==1 and row["scales"]==1 for row in pair_specs))
     if a.vk_q6_register_pair and not report["vk_q6_register_pair_observed"]:
         report["fast_observed"]=False
         report["vk_q6_register_pair_warning"]="Dual-accumulator route not observed; check engine rebuild and eligible graph."
