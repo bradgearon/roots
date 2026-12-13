@@ -24,7 +24,7 @@ int main(int argc,char** argv){
             if(it!=modules.end()){if(it->second!=source)throw std::runtime_error("PTX filename collision");return;}
             modules.emplace(id,std::move(source));
         };
-        add(cd::position_gather_ptx);add(cd::kv_store_ptx);add(cd::rms_epilogue_ptx(false));add(cd::rms_epilogue_ptx(true));add(cd::greedy_ptx);add(cd::argmax_token_ptx());add(cd::token_gather_ptx);for(int type:{0,1,30})add(cd::embedding_gather_ptx(type,type==1?t::dtype::f16:t::dtype::f32));
+        add(cd::position_gather_ptx);add(cd::kv_store_ptx);add(cd::rms_epilogue_ptx(false));add(cd::rms_epilogue_ptx(true));add(cd::greedy_ptx);add(cd::argmax_token_ptx());add(cd::token_gather_ptx);add(cd::window_pack_ptx);for(int type:{0,1,30})add(cd::embedding_gather_ptx(type,type==1?t::dtype::f16:t::dtype::f32));
         add(cd::masked_attention_ptx());add(cd::multi_attention_ptx());add(cd::short_attention_ptx);add(cd::window_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
         add(roots::memory::assembly::matrix_tensor_ptx);add(roots::memory::assembly::matrix_scalar_ptx);
         add(roots::memory::quantized::q6_vector_rows_ptx);add(roots::memory::quantized::q4_ptx);add(roots::memory::quantized::q6_ptx);
