@@ -4,7 +4,11 @@
 using namespace roots::memory;
 namespace t=compute::tensor;
 using t::op;
-static void require(bool b){if(!b)throw std::runtime_error("tensor accelerated check failed");}
+static void require_at(bool b,const char* expression,int line){
+    if(!b)throw std::runtime_error(std::string("tensor accelerated check failed at line ")+
+        std::to_string(line)+": "+expression);
+}
+#define require(b) require_at((b),#b,__LINE__)
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
@@ -50,14 +54,44 @@ int main(int argc,char** argv){
         t::program reduction{{{{5,0,count*4},t::dtype::f32,1,{count,0,0,0}},p.registers[3]},{{op::sum_parallel,1,0}}};
         auto q=exec.execute(f,reduction,{{5,x,count*4,false},{4,s,4}});
         float actual=0;f.download(s,&actual,4);
-        require(q.launches==2&&actual==t::parallel_reference(reinterpret_cast<unsigned char*>(hx.data()),count));
+        const float expected=t::parallel_reference(reinterpret_cast<unsigned char*>(hx.data()),count);
+        std::cout<<"nonuniform_sum count="<<count<<" blocks="<<t::reduction_blocks(count)
+            <<" launches="<<q.launches<<" actual="<<actual<<" expected="<<expected<<std::endl;
+        require(expected==-14.5f);
+        require(q.launches==2);
+        require(actual==expected);
+        std::cout<<"nonuniform_sum validated=yes"<<std::endl;
         // Check nonuniform external-RHS reuse and self operations against CPU.
         t::program chain{{reduction.registers[0],{{6,0,count*4},t::dtype::f32,1,{count,0,0,0}}},
             {{op::add,1,0,0},{op::mul,1,1,0},{op::add,1,1,1}}};
         auto y=f.allocate("gpu",count*4);std::vector<float> hy(count);
+        std::vector<float> reference(count);
+        std::vector<t::host_binding> host_bindings{
+            {5,reinterpret_cast<unsigned char*>(hx.data()),count*4,false},
+            {6,reinterpret_cast<unsigned char*>(reference.data()),count*4,true}};
+        auto cpu=t::execute_reference(chain,host_bindings,false);
+        require(cpu.passes==3);
+        for(size_t i=0;i<reference.size();++i)require(reference[i]==4*hx[i]*hx[i]);
+        auto planned=t::compile(chain);
+        std::cout<<"binary_fusion planned_passes="<<planned.passes.size()<<std::endl;
+        require(planned.passes.size()==1);
+        const std::vector<t::cuda_binding> gpu_bindings{{5,x,count*4,false},{6,y,count*4}};
         for(auto r:{t::cuda_route::interpreter,t::cuda_route::compiled}){
-            auto z=exec.execute(f,chain,{{5,x,count*4,false},{6,y,count*4}},r);
-            require(z.launches==1);f.download(y,hy.data(),host_size(count*4));for(size_t i=0;i<hy.size();++i)require(hy[i]==4*hx[i]*hx[i]);
+            const char* route=r==t::cuda_route::interpreter?"interpreter":"compiled";
+            for(bool fuse:{false,true}){
+                auto z=exec.execute(f,chain,gpu_bindings,r,fuse);
+                std::cout<<"binary_fusion route="<<route<<" fuse="<<fuse<<" launches="<<z.launches
+                    <<" passes="<<z.passes<<std::endl;
+                require(z.launches==(fuse?1u:3u));
+                f.download(y,hy.data(),host_size(count*4));
+                for(size_t i=0;i<hy.size();++i)if(hy[i]!=reference[i]){
+                    std::cerr<<"binary_fusion mismatch route="<<route<<" fuse="<<fuse
+                        <<" index="<<i<<" input="<<hx[i]<<" actual="<<hy[i]
+                        <<" expected="<<reference[i]<<std::endl;
+                    throw std::runtime_error("binary fusion numerical mismatch");
+                }
+                std::cout<<"binary_fusion route="<<route<<" fuse="<<fuse<<" validated=yes"<<std::endl;
+            }
         }
         f.release(y);f.release(x);f.release(s);f.release(c);f.release(b);f.release(a);
         return 0;
