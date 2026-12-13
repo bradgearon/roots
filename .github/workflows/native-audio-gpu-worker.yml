@@ -17,6 +17,7 @@ on:
       - 'native/memory-fabric/qwen-native-stack-check.cpp'
       - 'native/memory-fabric/qwen-native-recurrent.cpp'
       - 'tests/qwen-native-session.py'
+      - 'tests/qwen-native-recurrent-parity.py'
       - 'native/memory-fabric/whisper-checkpoint-ranges.h'
       - 'native/memory-fabric/audio-range-projection-check.cpp'
       - 'native/memory-fabric/CMakeLists.txt'
