@@ -156,3 +156,24 @@ synthetic activations on the first accepted and predominantly U4 profiles.
 Timings include allocation and synchronous completion, excluding readback.
 This is a correctness-first microkernel, not full inference or a claim
 of single-token speedup.
+
+## Local rate-distortion encoding
+
+RATE.PLAN uses a fine shared binary exponent with grid headroom and searches
+constant, U4 and U8 candidates independently for each codec block. Candidate
+anchors and strides are refined by bounded least-squares iterations. The
+local empirical normalized RMS error cap prevents low-energy blocks from
+being discarded solely because a few weights dominate the global peak.
+The plan starts from the lowest-error available encoding, then spends a
+global measured RMS error budget on candidate changes ordered by incremental
+squared error per byte saved. It retains exact pointwise absolute error
+certification and verifies the final decoded tensor against the source.
+This greedy search is not globally optimal. RMS gates use floating-point
+measurements, not formal interval bounds. The caller must provide the same
+source for plan construction and encoding; the final checks reject any
+constraint violation. The encoded ABI and existing DP4A/WMMA kernels are
+unchanged; this is local stride/width selection, not per-block binary
+exponents. CPU tests exercise exact and reduced storage profiles and zero
+norm; Spark sweeps 1%, 2.5%, 5%, 7.5%, 10%, 15% tensor NRMSE with a 20%
+per-block cap, reporting accepted/rejected budgets, actual Q8_0 savings and
+single synthetic activation output error. Model-level accuracy is untested.

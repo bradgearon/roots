@@ -1,6 +1,7 @@
 #include "affine-cuda.cuh"
 #include "affine-batch-check.h"
 #include "affine-adaptive.h"
+#include "affine-rate-distortion.h"
 #include <cuda_fp16.h>
 #include <chrono>
 #include <fstream>
@@ -225,6 +226,58 @@ int main(int argc,char** argv)try{
                  <<" pack_cpu_ms="<<pack_ms<<" matvec_ms="<<median(times)
                  <<" dense_materialization_bytes=0 integer_parity=yes validated=yes\n";
     }
+    // Local rate-distortion profiles: share the candidate search, then
+    // allocate the available error budget to the cheapest bytes saved.
+    const auto plan_start=clock_type::now();
+    std::optional<rate_plan> plan;
+    try{plan.emplace(weights,rate_options{0.15,0.20,1u<<20});}
+    catch(const std::invalid_argument& e){std::cout<<"rac_spark_rate_plan=reject reason="<<e.what()<<"\n";}
+    word rate_accepted=0;
+    if(plan){
+        std::cout<<"rac_spark_rate_plan_ms="<<elapsed(plan_start)<<" local_block_nrmse_limit=0.20\n";
+        for(double target:{0.01,0.025,0.05,0.075,0.10,0.15}){
+            const auto t=clock_type::now();
+            std::optional<rate_image> rate;
+            try{rate=plan->encode(weights,target);}
+            catch(const std::invalid_argument& e){
+                std::cout<<"rac_spark_rate_profile=reject target_nrmse="<<target<<" reason="<<e.what()<<"\n";continue;
+            }
+            const double encode_ms=elapsed(t);
+            const auto& a=rate->encoded;
+            require(rate->weight_nrmse<=target&&rate->worst_block_nrmse<=0.20,"Spark local rate error gate");
+            device_tensor dw(a.tensor,stream);
+            auto cpu=matvec(a.tensor,s.rows,s.cols,exact_x);
+            std::vector<double> times;std::vector<integer> out;
+            int exponent=0;
+            for(int i=0;i<12;++i){
+                const auto start=clock_type::now();
+                auto y=dw.matvec(s.rows,s.cols,packed_x,stream);
+                if(i>=3)times.push_back(elapsed(start));
+                auto got=readback(y.grid,s.rows,stream);
+                for(word r=0;r<s.rows;++r)require(got[r]==cpu[r].grid&&y.exponent==cpu[r].exponent,"Spark rate GPU integer parity");
+                if(i==11){out=std::move(got);exponent=y.exponent;}
+            }
+            double err2=0,cross=0,ynorm=0,max_err=0;
+            const double bound=std::nextafter(a.certified_max_error*l1,(std::numeric_limits<double>::infinity)());
+            for(word r=0;r<s.rows;++r){
+                const double y=std::ldexp(double(out[r]),exponent),err=std::fabs(y-reference[r]);
+                const double rounding=double((std::numeric_limits<double>::epsilon)())*(sum_abs[r]+std::fabs(y)+1)*(s.cols+8);
+                require(err<=bound+rounding,"Spark rate row certificate");
+                err2+=err*err;cross+=y*reference[r];ynorm+=y*y;max_err=std::max(max_err,err);
+            }
+            ++rate_accepted;
+            std::cout<<"rac_spark_rate_profile=accept target_nrmse="<<target<<" weight_nrmse="<<rate->weight_nrmse
+                     <<" worst_block_nrmse="<<rate->worst_block_nrmse<<" exponent="<<a.tensor.transform().get().exponent
+                     <<" packed_bytes="<<dw.resident_bytes()<<" ratio_q8="<<double(q8.size())/dw.resident_bytes()
+                     <<" constant_blocks="<<a.constant_blocks<<" nibble_blocks="<<a.nibble_blocks<<" byte_blocks="<<a.byte_blocks
+                     <<" certified_max_error="<<a.certified_max_error<<" output_nrmse="<<std::sqrt(err2/output_norm)
+                     <<" output_cosine="<<(ynorm>0?cross/std::sqrt(ynorm*output_norm):0)
+                     <<" output_max_error="<<max_err<<" matvec_ms="<<median(times)<<" encode_ms="<<encode_ms
+                     <<" dense_materialization_bytes=0 integer_parity=yes validated=yes\n";
+        }
+    }
+    require(rate_accepted>0,"no Spark local rate-distortion profile accepted");
+    std::cout<<"rac_spark_rate_accepted="<<rate_accepted<<" validated=yes\n";
     require(accepted>0&&batch_profiles>0,"no Spark precision/tensor-core profile accepted");
     std::cout<<"rac_spark_accepted_profiles="<<accepted<<" real_weight_slice_qualification=yes\n";
     return 0;
