@@ -7,6 +7,8 @@
 #include "runtime-mixed-ptx.h"
 #include "runtime-register-graph-ptx.h"
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -467,7 +469,8 @@ DONE:
         begin_capture_t begin_capture=nullptr;end_capture_t end_capture=nullptr;
         instantiate_t instantiate=nullptr;graph_destroy_t graph_destroy=nullptr;
         graph_launch_t graph_launch=nullptr;
-        if(stable){
+        const auto* disable_capture=std::getenv("ROOTS_RFC_DISABLE_CAPTURE");
+        if(stable&&!(disable_capture&&std::string_view(disable_capture)=="1")){
             try{
                 begin_capture=api.symbol<begin_capture_t>("cuStreamBeginCapture_v2");
                 end_capture=api.symbol<end_capture_t>("cuStreamEndCapture");
