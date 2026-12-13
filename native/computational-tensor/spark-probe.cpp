@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include <exception>
+#include <cstdio>
 #include <memory>
 #include <string>
 using Token=llama_token;
@@ -28,7 +29,8 @@ struct Probe {
                 x->ne[2]==1 && x->ne[3]==1 && t->ne[2]==1 && t->ne[3]==1 &&
                 x->ne[0]<=65536 && t->ne[0]<=65536 && x->ne[1]>=1 && x->ne[1]<=128,"unsupported probe shape");
         ++callbacks;
-        const auto tokens=unsigned(x->ne[1]),stride=std::size_t(x->ne[0]),out_stride=std::size_t(t->ne[0]);
+        const unsigned tokens=unsigned(x->ne[1]);
+        const std::size_t stride=std::size_t(x->ne[0]),out_stride=std::size_t(t->ne[0]);
         std::vector<float> a(stride*tokens);
         ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
         if(!packed){

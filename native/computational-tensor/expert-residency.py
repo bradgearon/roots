@@ -25,9 +25,14 @@ class Cache:
         if key in self.ram:self.ram.pop(key)
         else:self.metrics["nvme_bytes"]+=self.size
         self.metrics["pcie_bytes"]+=self.size
+        self.metrics["pcie_upload_bytes"]+=self.size
         self.metrics["prefetch_bytes" if prefetch else "demand_promotion_bytes"]+=self.size
         if len(self.gpu)>=self.limits[0]:
-            ev,_=self.gpu.popitem(last=False);self.ram_insert(ev)
+            ev,_=self.gpu.popitem(last=False)
+            if self.limits[1]:
+                self.metrics["pcie_bytes"]+=self.size
+                self.metrics["pcie_download_bytes"]+=self.size
+                self.ram_insert(ev)
             self.metrics["gpu_evictions"]+=1
             self.hits.discard(ev)
         self.gpu[key]=None
@@ -81,9 +86,10 @@ def main():
         m=cache.metrics
         assert m["requests"]==128*58*8
         assert m["gpu_hits"]+m["ram_hits"]+m["disk_misses"]==m["requests"]
-        assert m["pcie_bytes"]==m["prefetch_bytes"]+m["demand_promotion_bytes"]
+        assert m["pcie_upload_bytes"]==m["prefetch_bytes"]+m["demand_promotion_bytes"]
+        assert m["pcie_bytes"]==m["pcie_upload_bytes"]+m["pcie_download_bytes"]
         print("expert_residency_validated=yes synthetic_trace=yes policy="+("predictive" if predictive else "lru")
             +" "+" ".join(f"{k}={m[k]}" for k in ("requests","gpu_hits","ram_hits","disk_misses",
-            "pcie_bytes","nvme_bytes","cpu_executions","prefetch_bytes","useful_prefetch","gpu_evictions"))
+            "pcie_bytes","pcie_upload_bytes","pcie_download_bytes","nvme_bytes","cpu_executions","prefetch_bytes","useful_prefetch","gpu_evictions"))
             +f" gpu_resident_bytes={len(cache.gpu)*size} ram_resident_bytes={len(cache.ram)*size}")
 if __name__=="__main__":main()
