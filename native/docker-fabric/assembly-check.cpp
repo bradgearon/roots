@@ -1,4 +1,4 @@
-#include "container-assembly.h"
+#include "execution-graph.h"
 #include <iostream>
 using namespace roots::memory::container_assembly;
 void require(bool b){if(!b)throw std::runtime_error("contract check failed");}
@@ -22,5 +22,12 @@ int main(){
     rejects([]{compile("alloc x 1\nfill x 0\nexec.range x 3 4 add:1\nfree x",mib);});
     rejects([]{compile("alloc x 1\nfill x 0\nsum.range x 1048576 4 0\nfree x",mib);});
     rejects([]{compile("alloc x 1\nfill x 0\ncheck.range x 0 0 0\nfree x",mib);});
-    std::cout<<"container assembly contract passed\n";
+    const auto parallel=compile("alloc x 1\nfill x 0\nexec.range x 0 4 add:1\nexec.range x 4 4 add:2\nsum.range x 0 8 3\nfree x\nalloc y 1\nfree y",mib);
+    const auto g=graph(parallel);
+    require(g.wave[2]==g.wave[3]&&g.wave[4]>g.wave[2]&&g.wave[5]>g.wave[4]&&g.wave[6]>g.wave[5]&&g.max_width>=2);
+    require(!conflicts({"x",0,4,true},{"x",4,4,true}));
+    require(conflicts({"x",0,8,true},{"x",4,4,false}));
+    require(!conflicts({"x",0,8,false},{"x",4,4,false}));
+    require(!conflicts({"x",0,8,true},{"y",0,8,true}));
+    std::cout<<"container assembly and dependency graph contract passed\n";
 }
