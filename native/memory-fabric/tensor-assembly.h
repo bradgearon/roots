@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack, matmul_f16_weight };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::matmul_f16_weight||o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -129,8 +129,8 @@ inline q4_geometry quant_geometry(const program& p,const instruction& i){
 }
 inline q4_geometry f32_geometry(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);const auto& b=reg(p,i.b);
-    bool transposed=i.code==op::matmul_f32_t;
-    if(d.type!=dtype::f32||a.type!=dtype::f32||b.type!=dtype::f32||
+    bool transposed=i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight;
+    if(d.type!=dtype::f32||a.type!=dtype::f32||b.type!=(i.code==op::matmul_f16_weight?dtype::f16:dtype::f32)||
        d.rank!=2||a.rank!=2||b.rank!=2||a.shape[1]!=b.shape[transposed?1:0]||
        d.shape[0]!=a.shape[0]||d.shape[1]!=b.shape[transposed?0:1]||
        overlaps(d.address,a.address)||overlaps(d.address,b.address))
@@ -182,7 +182,7 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
             throw std::invalid_argument("dynamic KV store geometry");
         return a.elements();
     }
-    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
         if(i.imm!=0)throw std::invalid_argument("F32 matrix immediate");
         auto s=f32_geometry(p,i);return uint64_t(s.m)*s.n*s.k;
     }
@@ -468,12 +468,12 @@ inline void transformer_reference(const program& p,const instruction& i,const st
     if(quantized_dequant(i.code)){
         for(uint64_t k=0;k<v.elements();++k)write_f32(d,k,read_quantized(reg(p,i.a).type,a,k));return;
     }
-    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
-        auto s=f32_geometry(p,i);auto* b=ptr[i.b];bool transposed=i.code==op::matmul_f32_t;
+    if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
+        auto s=f32_geometry(p,i);auto* b=ptr[i.b];bool half=i.code==op::matmul_f16_weight,transposed=half||i.code==op::matmul_f32_t;
         for(uint32_t row=0;row<s.m;++row)for(uint32_t col=0;col<s.n;++col){
             float acc=0;
             for(uint32_t k=0;k<s.k;++k)acc=std::fma(read_f32(a,uint64_t(row)*s.k+k),
-                read_f32(b,transposed?uint64_t(col)*s.k+k:uint64_t(k)*s.n+col),acc);
+                half?read_f16(b,uint64_t(col)*s.k+k):read_f32(b,transposed?uint64_t(col)*s.k+k:uint64_t(k)*s.n+col),acc);
             write_f32(d,uint64_t(row)*s.n+col,acc);
         }
         return;
