@@ -18,7 +18,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
-    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0,grouped_warp_reductions=0,grouped_compact_decodes=0,grouped_paired_decodes=0;
+    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0,grouped_warp_reductions=0,grouped_compact_decodes=0,grouped_paired_decodes=0,grouped_projection_chunks=0;
     size_t tune_hits=0,tune_misses=0;
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
@@ -348,7 +348,19 @@ public:
                 if(paired[index]==3){kernels.push_back(nullptr);continue;}
                 if(fuse&&(!options.graph||options.fuse_graph)&&options.projection==projection_policy::automatic&&pass.count==1&&index+1<plan.passes.size()&&plan.passes[index+1].count==1){
                     const auto& next=p.code[plan.passes[index+1].first];
-                    if(groupable(p,i,next)&&(!options.wide_auto||major<7||quant_geometry(p,i).m<8)&&transformer_work(p,i)+transformer_work(p,next)<=options.launch_mac_budget&&uint64_t(quant_geometry(p,i).m)*quant_geometry(p,i).n<=1u<<20){
+                    const bool can_group=groupable(p,i,next);
+                    // For one token, a contiguous output-row slice needs
+                    // only adjusted destination and packed-weight bases.
+                    // Keep the same per-launch MAC limit as ordinary GEMV.
+                    if(can_group&&(!options.wide_auto||major<7||quant_geometry(p,i).m<8)&&
+                       (transformer_work(p,i)+transformer_work(p,next)<=options.launch_mac_budget&&uint64_t(quant_geometry(p,i).m)*quant_geometry(p,i).n<=1u<<20||
+                        (options.grouped_pair_values&&quant_geometry(p,i).m==1&&
+                         reg(p,i.b).type==dtype::q6_k&&reg(p,next.b).type==dtype::q6_k&&
+                         !options.grouped_compact_decode&&2ull*quant_geometry(p,i).k<=options.launch_mac_budget))){
+                        auto shape=quant_geometry(p,i);
+                        const auto per=shape.m==1?std::min<uint64_t>(options.launch_mac_budget/(2ull*shape.k),1u<<20):uint64_t(shape.n);
+                        total_projection_chunks+=(shape.n+per-1)/per;
+                        if(total_projection_chunks>65536)throw std::length_error("grouped projection submission chunk limit");
                         bool gated=false;
                         if(options.fuse_projection_activation&&index+3<plan.passes.size()&&
                            plan.passes[index+2].count==1&&plan.passes[index+3].count==1){
@@ -477,9 +489,24 @@ public:
                         const auto& next=p.code[plan.passes[j+1].first];
                         auto d2=ptr[next.dst],b2=ptr[next.b];
                         auto shape=quant_geometry(p,i);
-                        void* args[]={&d,&a,&b,&d2,&b2,&shape.n,&shape.k};
-                        enqueue(kernels[j],shape.m*shape.n,128,args);
-                        ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
+                        if(shape.m==1){
+                            const auto per=std::min<uint64_t>(options.launch_mac_budget/(2ull*shape.k),1u<<20);
+                            const auto stride1=storage_bytes(reg(p,i.b).type,shape.k);
+                            const auto stride2=storage_bytes(reg(p,next.b).type,shape.k);
+                            for(uint64_t first=0;first<shape.n;first+=per){
+                                uint32_t rows=uint32_t(std::min<uint64_t>(per,shape.n-first));
+                                auto dst1=d+first*4,dst2=d2+first*4;
+                                auto w1=b+first*stride1,w2=b2+first*stride2;
+                                void* args[]={&dst1,&a,&w1,&dst2,&w2,&rows,&shape.k};
+                                enqueue(kernels[j],rows,128,args);
+                                ++out.launches;++out.grouped_projection_chunks;
+                            }
+                        }else{
+                            void* args[]={&d,&a,&b,&d2,&b2,&shape.n,&shape.k};
+                            enqueue(kernels[j],shape.m*shape.n,128,args);
+                            ++out.launches;++out.grouped_projection_chunks;
+                        }
+                        out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
                         if(options.grouped_warp_reduction)++out.grouped_warp_reductions;
                         if(options.grouped_compact_decode)++out.grouped_compact_decodes;

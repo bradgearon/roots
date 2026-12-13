@@ -71,3 +71,19 @@ The fixture file must remain immutable throughout. No launch cap is raised.
 This is a standalone integration proof, not a live llama.cpp backend hook.
 Next connect the RootsMap loader, GGML bridge and existing llama readiness
 ledger, with event-backed prefetch and eviction leases.
+
+## Full-sized paired Q6 projection and residency timing
+
+The explicit paired Q6 route now partitions single-token grouped projections
+into contiguous output-row slices, each bounded by the existing launch MAC
+budget and grid limit. Both packed matrices and both output pointers advance
+by the slice's row offset. Multi-token grouping retains its previous policy.
+The real FFN fixture runner additionally checks paired ordinary and fused
+CUDA graph execution when both gate/up weights are Q6_K and one output row
+fits the budget. It checks the actual grouped chunk count and all numerical
+outputs. No tuning-profile schema or default strategy is changed.
+
+The tiered report now separates acquisition wall time, native promotion time,
+per-phase transferred bytes and total phase wall time. The latter includes
+all benchmark trials and validation, not just one inference. The owner queue
+remains serialized; these measurements do not demonstrate copy/compute overlap.

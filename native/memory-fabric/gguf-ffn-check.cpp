@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <iomanip>
+#include <chrono>
 using namespace roots::memory;
 namespace t=compute::tensor;
 struct reader {
@@ -99,8 +100,9 @@ int main(int argc,char** argv){
         hardware<<driver<<":"<<CUDA_VERSION<<":"<<major<<":"<<minor<<":"<<(std::getenv("ROOTS_TENSOR_AOT_DIR")?1:0)<<":";
         for(unsigned char c:uuid.bytes)hardware<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(c);
         const auto key=t::tuning_key(scheduled,hardware.str(),ROOTS_TENSOR_PROFILE_REVISION);
-        auto measure=[&](t::profile_choice choice){
+        auto measure=[&](t::profile_choice choice,bool paired=false){
             auto opts=t::profile_options(choice);bool graph=opts.graph;
+            if(paired){opts.grouped_pair_values=true;opts.grouped_warp_reduction=true;}
             std::vector<double> warm;
             for(unsigned trial=0;trial<4;++trial){
                 // Prevent stale outputs from making a missing write look
@@ -110,7 +112,10 @@ int main(int argc,char** argv){
                     mem.upload(items[j].a,poison.data(),host_size(items[j].bytes));
                 }
                 auto stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts);
-                if(stats.payload_h2d||stats.payload_d2h||(graph&&trial&&stats.graph_hits!=1))
+                if(stats.payload_h2d||stats.payload_d2h||(graph&&trial&&stats.graph_hits!=1)||
+                    (paired&&(stats.grouped_paired_decodes!=1||stats.grouped_projection_chunks!=
+                        (f+std::min<uint64_t>(opts.launch_mac_budget/(2*h),1u<<20)-1)/
+                        std::min<uint64_t>(opts.launch_mac_budget/(2*h),1u<<20))))
                     throw std::runtime_error("fixture residency or replay failure");
                 for(size_t j=5;j<items.size();++j){
                     auto& i=items[j];auto& ref=oracle[j-5];std::vector<float> actual(ref.size());
@@ -128,6 +133,7 @@ int main(int argc,char** argv){
                 }
                 std::cout<<"gguf_ffn phase="<<phase<<" graph="<<graph<<" trial="<<trial<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                     <<" strategy="<<t::profile_graph_name(choice.graph)<<" projection="<<t::profile_projection_name(choice.projection)
+                    <<" paired="<<paired<<" grouped_chunks="<<stats.grouped_projection_chunks
                     <<" launches="<<stats.launches<<" graph_hits="<<stats.graph_hits<<" fused_groups="<<stats.graph_fused_groups
                     <<" tile4="<<stats.tile4<<" tile8="<<stats.tile8<<" tile16="<<stats.tile16
                     <<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<" aot_misses="<<stats.aot_misses
@@ -135,13 +141,17 @@ int main(int argc,char** argv){
                 if(trial)warm.push_back(stats.wall_ms);
             }
             std::sort(warm.begin(),warm.end());choice.median_wall_ms=warm.at(1);
-            std::cout<<"candidate="<<t::profile_projection_name(choice.projection)<<" strategy="<<t::profile_graph_name(choice.graph)
+            std::cout<<"candidate="<<t::profile_projection_name(choice.projection)<<" paired="<<paired<<" strategy="<<t::profile_graph_name(choice.graph)
                 <<" median_wall_ms="<<choice.median_wall_ms<<" qualified=yes"<<std::endl;
             return choice;
         };
         if(!persistent){
             for(auto strategy:{t::graph_policy::ordinary,t::graph_policy::concurrent,t::graph_policy::fused})
                 (void)measure({t::projection_policy::automatic,strategy,1});
+            if(m==1&&gt==t::dtype::q6_k&&ut==t::dtype::q6_k&&2*h<=t::execution_options{}.launch_mac_budget){
+                (void)measure({t::projection_policy::automatic,t::graph_policy::ordinary,1},true);
+                (void)measure({t::projection_policy::automatic,t::graph_policy::fused,1},true);
+            }
         }else{
             t::tuning_profiles profiles(std::filesystem::u8path(argv[3]));
             auto cached=retune?std::optional<t::profile_choice>{}:profiles.load(key);
@@ -205,7 +215,12 @@ int main(int argc,char** argv){
             cache.register_region(keys.back(),"fixture:v1",offset,items[j].bytes,j).get();offset+=items[j].bytes;
         }
         auto phase=[&](const char* label){
+            using clock=std::chrono::steady_clock;
+            const auto begin=clock::now();
+            const auto ingress_before=engine->stats();
+            double acquire_ms=0;
             cache.use_many(keys,tier::device,[&](fabric& f,const std::vector<tiered_residency::region_view>& v){
+                acquire_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
                 std::vector<t::cuda_binding> b;std::vector<address> scratch;
                 b.reserve(items.size());scratch.reserve(items.size()-v.size());
                 try{
@@ -218,8 +233,15 @@ int main(int argc,char** argv){
                 }catch(...){for(auto a:scratch)f.release(a);throw;}
                 for(auto a:scratch)f.release(a);
             }).get();
+            const double phase_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
             auto m=cache.stats().get();
-            std::cout<<"gguf_residency phase="<<label<<" source_bytes="<<m.source_bytes
+            const auto ingress_after=engine->stats();
+            const double transfer_ms=ingress_after.transfer_ms-ingress_before.transfer_ms;
+            const auto transferred=ingress_after.promoted-ingress_before.promoted;
+            std::cout<<"gguf_residency phase="<<label
+                <<" acquire_ms="<<acquire_ms<<" phase_ms="<<phase_ms
+                <<" transfer_ms="<<transfer_ms<<" transfer_bytes="<<transferred
+                <<" transfer_GBps="<<(transfer_ms>0?transferred/transfer_ms/1e6:0)<<" source_bytes="<<m.source_bytes
                 <<" promoted_bytes="<<m.promoted_bytes<<" ram_bytes="<<m.ram_bytes
                 <<" device_bytes="<<m.device_bytes<<" device_hits="<<m.device_hits
                 <<" provider_copy_bytes="<<m.provider_copy_bytes<<std::endl;
