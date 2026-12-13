@@ -37,6 +37,23 @@ def layer_regex(count):
         parts.append(top)
     return "(" + "|".join(parts) + ")"
 
+def read_chat_request(path, from_log=False, index=0):
+    """Read one saved request locally; never send log contents other than its request JSON."""
+    raw=path.read_text(encoding="utf-8-sig")
+    if from_log:
+        marker="Full request payload JSON:"
+        starts=list(re.finditer(r"(?m)^"+re.escape(marker)+r"[ \t]*\r?$",raw))
+        if not 0<=index<len(starts):
+            raise ValueError(f"request index {index} outside 0..{len(starts)-1}")
+        body,_=json.JSONDecoder().raw_decode(raw[starts[index].end():].lstrip())
+    else:
+        body=json.loads(raw)
+    if not isinstance(body,dict) or not isinstance(body.get("messages"),list) or not body["messages"]:
+        raise ValueError("expected a chat completion request with messages")
+    if body.get("stream"):
+        raise ValueError("chat replay currently measures original non-streaming requests only")
+    return body
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--engine",type=Path,required=True)
@@ -86,11 +103,29 @@ def main():
     p.add_argument("--auto-rolling-mib",type=int,default=768)
     p.add_argument("--ungrouped",action="store_true",help="One submission per prefetched matrix control")
     p.add_argument("--prompt",default="Write a complete minimal C++17 Hello World program using std::cout. Output only the C++ code, no explanation.")
+    chat=p.add_mutually_exclusive_group()
+    chat.add_argument("--request-log",type=Path,help="Six Stars log containing Full request payload JSON markers")
+    chat.add_argument("--request-json",type=Path,help="Saved non-streaming chat completion JSON")
+    p.add_argument("--request-index",type=int,default=0,help="Zero-based request index in --request-log")
+    p.add_argument("--chat-max-tokens",type=int,help="Optional override; by default preserve original request")
+    p.add_argument("--chat-seed",type=int,help="Optional identical sampling seed for controlled A/B runs")
     p.add_argument("--tokens",type=int,default=96)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    chat_body=None
+    if a.request_log or a.request_json:
+        try:
+            chat_body=read_chat_request(a.request_log or a.request_json,bool(a.request_log),a.request_index)
+        except (OSError,ValueError) as e:
+            p.error(f"cannot read chat request: {e}")
+        if a.chat_max_tokens is not None:
+            if not 1<=a.chat_max_tokens<a.context: p.error("chat max tokens must be positive and smaller than context")
+            chat_body["max_tokens"]=a.chat_max_tokens
+        if a.chat_seed is not None: chat_body["seed"]=a.chat_seed
+    elif a.chat_max_tokens is not None or a.chat_seed is not None or a.request_index:
+        p.error("chat options require a saved request")
     native=a.placement=="native"
     if a.threads_batch is None: a.threads_batch=a.threads
     if not 0<=a.threads_batch<=1024 or not 0<=a.threads<=1024:
@@ -263,7 +298,11 @@ def main():
     report.update(storage_depth_requested=a.storage_depth,storage_chunk_kib_requested=a.storage_chunk_kib,
                   storage_inflight_mib_requested=a.storage_inflight_mib,striped_schedule_requested=a.striped_schedule,
                   gpu_timestamps_requested=a.gpu_timestamps)
-    print("Devstral native log:",log,flush=True)
+    report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
+                  request_index=a.request_index if a.request_log else None,
+                  chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
+                  chat_seed=chat_body.get("seed") if chat_body is not None else None)
+    print("Native model log:",log,flush=True)
     with log.open("wb") as output:
         started=time.perf_counter()
         proc=subprocess.Popen(cmd,cwd=a.engine.parent,env=env,stdout=output,stderr=subprocess.STDOUT)
@@ -280,34 +319,57 @@ def main():
             before=log.read_bytes()
             offset=len(before)
             start=time.perf_counter()
-            parts=[];tokens=[];final=None;ttft=None
-            print("Devstral: ",end="",flush=True)
-            with request("/completion",{"prompt":a.prompt,"n_predict":a.tokens,
-                         "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
-                         "return_tokens":True},a.timeout) as response:
-                for raw in response:
-                    if not raw.startswith(b"data:"): continue
-                    data=raw[5:].strip()
-                    if data==b"[DONE]": break
-                    event=json.loads(data)
-                    if event.get("error"): raise RuntimeError(str(event["error"]))
-                    if event.get("stop"):
-                        final=event
-                        break
-                    part=event.get("content","")
-                    ids=event.get("tokens",[])
-                    if ttft is None and (part or ids):
-                        ttft=(time.perf_counter()-start)*1000
-                    parts.append(part);tokens.extend(ids)
-                    print(part,end="",flush=True)
-            print(flush=True)
-            report.update(request_ms=(time.perf_counter()-start)*1000,ttft_ms=ttft,
-                          text="".join(parts),tokens=tokens)
-            if final is None or ttft is None or not final.get("tokens_predicted"):
-                raise RuntimeError("missing streamed generation or final timings")
-            report["timings"]=final.get("timings",{})
-            # Allow the native logger to flush through process shutdown.
-            report["stream_completed"]=True
+            if chat_body is not None:
+                with request("/v1/chat/completions",chat_body,a.timeout) as response:
+                    result=json.load(response)
+                elapsed=(time.perf_counter()-start)*1000
+                if result.get("error"): raise RuntimeError(str(result["error"]))
+                choices=result.get("choices") or []
+                if not choices: raise RuntimeError("chat response has no choices")
+                content=choices[0].get("message",{}).get("content")
+                usage=result.get("usage") or {}
+                timings=result.get("timings") or {}
+                if not isinstance(content,str) or not usage.get("completion_tokens"):
+                    raise RuntimeError("chat response missing content or token usage")
+                report.update(request_ms=elapsed,ttft_ms=None,text=content,tokens=[],
+                              timings=timings,usage=usage,finish_reason=choices[0].get("finish_reason"),
+                              request_completed=True,stream_completed=False)
+                if (chat_body.get("response_format") or {}).get("type") in ("json_object","json_schema"):
+                    try:
+                        report["response_json_valid"]=isinstance(json.loads(content),dict)
+                    except ValueError:
+                        report["response_json_valid"]=False
+                (folder/"chat-response.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+            else:
+                parts=[];tokens=[];final=None;ttft=None
+                print("Devstral: ",end="",flush=True)
+                with request("/completion",{"prompt":a.prompt,"n_predict":a.tokens,
+                             "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
+                             "return_tokens":True},a.timeout) as response:
+                    for raw in response:
+                        if not raw.startswith(b"data:"): continue
+                        data=raw[5:].strip()
+                        if data==b"[DONE]": break
+                        event=json.loads(data)
+                        if event.get("error"): raise RuntimeError(str(event["error"]))
+                        if event.get("stop"):
+                            final=event
+                            break
+                        part=event.get("content","")
+                        ids=event.get("tokens",[])
+                        if ttft is None and (part or ids):
+                            ttft=(time.perf_counter()-start)*1000
+                        parts.append(part);tokens.extend(ids)
+                        print(part,end="",flush=True)
+                print(flush=True)
+                report.update(request_ms=(time.perf_counter()-start)*1000,ttft_ms=ttft,
+                              text="".join(parts),tokens=tokens)
+                if final is None or ttft is None or not final.get("tokens_predicted"):
+                    raise RuntimeError("missing streamed generation or final timings")
+                report["timings"]=final.get("timings",{})
+                # Allow the native logger to flush through process shutdown.
+                report["stream_completed"]=True
+                report["request_completed"]=True
         except Exception as e:
             report["error"]=str(e).replace(secret,"[redacted]")
         finally:
@@ -365,14 +427,14 @@ def main():
             report[key]=sum(int(row[idx]) for row in tickets)
         report["lookahead_max_splits"]=max((int(n) for n in re.findall(r"roots inference lookahead horizon: max_splits=(\d+)",later)),default=0)
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
-        report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and
+        report["fast_observed"]=(bool(report.get("request_completed")) and report["rootsmap_used"] and
              report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers)
              and (a.mapped_gpu or report["device_local_observed"])
              and (not a.host_layers or a.original_host or report["striped_host_bytes"]>0))
         if native:
             report["native_no_stream_observed"]=(not report["lookahead_copies"] and
                  not report["execution_pool_slots"] and not report["request_host_copy_bytes"]["calls"])
-            report["fast_observed"]=(bool(report.get("stream_completed")) and report["native_no_stream_observed"] and
+            report["fast_observed"]=(bool(report.get("request_completed")) and report["native_no_stream_observed"] and
                  (a.normal_engine or (report["rootsmap_used"] and report["no_weight_reload"] and
                    (a.mapped_gpu or report["device_local_observed"]))))
     # Keep diagnostic output bounded; the original log retains all rows.
