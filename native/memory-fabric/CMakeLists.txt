@@ -283,3 +283,6 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(memory-fabric-tensor-audio-chain-cuda PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
+
+# Lossless, separately versioned transfer compression reference and optional CUDA.
+add_subdirectory(transfer-compression)
