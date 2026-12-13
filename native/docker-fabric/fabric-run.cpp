@@ -1,4 +1,5 @@
 #include "execution-graph.h"
+#include "resident-version.h"
 #include "local-job-wire.h"
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <type_traits>
 using namespace roots::memory;
 namespace ca=roots::memory::container_assembly;
+namespace rv=roots::memory::resident_version;
 using clock_type=std::chrono::steady_clock;
 static std::string source(const char* path){
     std::ifstream f(path,std::ios::binary|std::ios::ate);
@@ -27,7 +29,8 @@ static void admit(const ca::plan& p,bool ram,bool shared){
         if(c.code==ca::op::gemm){
             if(ram)throw std::invalid_argument("RAM reference does not implement GEMM");
             macs+=c.shape.macs();
-        }else if(c.code!=ca::op::alloc&&c.code!=ca::op::free)work+=c.size;
+        }else if(c.code==ca::op::acquire_write)work+=c.copy_bytes;
+        else if(c.code!=ca::op::alloc&&c.code!=ca::op::free&&c.code!=ca::op::commit)work+=c.size;
     }
     if(shared&&(work>8ull*1024*1024*1024||macs>(1ull<<34)||(ram&&work>512*ca::mib)))
         throw std::length_error("shared job work limit");
@@ -46,49 +49,52 @@ static std::string new_generation(){
     for(auto b:raw){out.push_back(hex[b>>4]);out.push_back(hex[b&15]);}
     return out;
 }
-struct publication {address base;bytes length;std::string generation;};
+struct publication {rv::view data;std::string generation;};
 static_assert(std::is_nothrow_swappable_v<address>);
 using publications=std::unordered_map<std::string,publication>;
 static bytes retained(const publications& registry){
-    bytes total=0;for(const auto& e:registry)total+=e.second.length;return total;
+    bytes total=0;for(const auto& e:registry)total+=e.second.data.length;return total;
 }
 static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry){
     const std::string hw=ram?"ram":"cuda0";
     admit(p,ram,false);
-    std::unordered_map<std::string,address> objects,borrowed;
+    std::unordered_map<std::string,rv::view> objects,borrowed;
     // A job owns every address it creates; no names survive a failed job.
     struct cleanup {
-        fabric& mem;std::unordered_map<std::string,address>& owned;
-        ~cleanup(){for(const auto& entry:owned)try{mem.release_and_trim(entry.second);}
+        fabric& mem;std::unordered_map<std::string,rv::view>& owned;
+        ~cleanup(){for(auto& entry:owned)try{rv::release(mem,entry.second);}
             catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}}
     } guard{memory,objects};
-    auto get=[&](const std::string& name){auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
+    auto get=[&](const std::string& name)->const rv::view&{auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
     using router=linux_execution_router;
     for(const auto& c:p.commands){
         try{
             auto start=clock_type::now();std::ostringstream metrics;
             switch(c.code){
             case ca::op::alloc: {
-                auto h=memory.allocate(hw,c.size);
-                try{if(!objects.emplace(c.x,h).second)throw std::logic_error("duplicate runtime object");}
-                catch(...){memory.release(h);throw;}
+                auto [i,inserted]=objects.try_emplace(c.x);
+                if(!inserted)throw std::logic_error("duplicate runtime object");
+                i->second=rv::allocate(memory,hw,c.size,c.segment);
+                metrics<<" segments="<<i->second.parts.size();
                 break;
             }
             case ca::op::fill:
-                memory.with_allocation(get(c.x),c.size,[&](allocation& a,bytes off,bytes n){
+                rv::visit(get(c.x),0,c.size,true,[&](const address& h,bytes length){
+                memory.with_allocation(h,length,[&](allocation& a,bytes off,bytes n){
                     if(ram){
                         std::vector<uint32_t> chunk(16*1024,static_cast<uint32_t>(c.value));
                         for(bytes at=0;at<n;){auto k=std::min<bytes>(chunk.size()*4,n-at);a.write(off+at,chunk.data(),host_size(k));at+=k;}
                     }else dynamic_cast<cuda_allocation&>(a).fill_u32(off,n,static_cast<uint32_t>(c.value));
-                });break;
+                });});break;
             case ca::op::exec:case ca::op::sum:{
                 router::request req;
                 if(c.code==ca::op::exec){
                     auto fused=assembly::compile(c.instructions);req.op=router::operation::affine_u32;
                     req.multiplier=fused.mul;req.addend=fused.add;
                 }else req.op=router::operation::sum_u32;
-                router::native_result r;
-                memory.with_allocations({{fabric::offset(get(c.x),c.offset),c.size,c.code==ca::op::exec}},[&](const std::vector<fabric::native_span>& spans){
+                router::native_result r{};bool first=true;size_t dispatched=0;
+                rv::visit(get(c.x),c.offset,c.size,c.code==ca::op::exec,[&](const address& h,bytes length){
+                memory.with_allocations({{h,length,c.code==ca::op::exec}},[&](const std::vector<fabric::native_span>& spans){
                     const auto& s=spans.front();
                     if(ram){
                         auto begin=clock_type::now();std::vector<uint32_t> chunk(16*1024);
@@ -102,18 +108,23 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                             }
                             at+=n;
                         }
-                        r.execution_ms=std::chrono::duration<double,std::milli>(clock_type::now()-begin).count();
-                    }else r=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
-                });
+                        r.execution_ms+=std::chrono::duration<double,std::milli>(clock_type::now()-begin).count();
+                    }else {
+                        auto q=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
+                        r.scalar+=q.scalar;r.setup_ms+=q.setup_ms;r.execution_ms+=q.execution_ms;r.launches+=q.launches;
+                        r.cache_hit=first?q.cache_hit:r.cache_hit&&q.cache_hit;
+                    }
+                    first=false;++dispatched;
+                });});
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
                 metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
-                       <<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
+                       <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
                 if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8";
                 break;
             }
             case ca::op::gemm:{
                 cuda_allocation::matrix_execution r;
-                memory.with_allocations({{get(c.x),c.shape.a_bytes(),false},{get(c.y),c.shape.b_bytes(),false},{get(c.z),c.shape.c_bytes(),true}},
+                memory.with_allocations({{rv::contiguous(get(c.x)),c.shape.a_bytes(),false},{rv::contiguous(get(c.y)),c.shape.b_bytes(),false},{rv::contiguous(get(c.z)),c.shape.c_bytes(),true}},
                     [&](const std::vector<fabric::native_span>& s){
                         r=cuda_allocation::gemm(dynamic_cast<cuda_allocation&>(*s[0].data),s[0].offset,
                             dynamic_cast<cuda_allocation&>(*s[1].data),s[1].offset,
@@ -126,53 +137,57 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             }
             case ca::op::check:{
                 std::vector<uint32_t> scratch(256*1024);
-                auto h=fabric::offset(get(c.x),c.offset);
-                for(bytes at=0;at<c.size;){
-                    auto n=std::min<bytes>(scratch.size()*sizeof(uint32_t),c.size-at);
+                bytes checked=0;
+                rv::visit(get(c.x),c.offset,c.size,false,[&](const address& h,bytes length){
+                for(bytes at=0;at<length;){
+                    auto n=std::min<bytes>(scratch.size()*sizeof(uint32_t),length-at);
                     memory.download(fabric::offset(h,at),scratch.data(),host_size(n));
-                    for(size_t i=0;i<n/4;++i)if(scratch[i]!=c.value)throw std::runtime_error("word mismatch at "+std::to_string(at/4+i));
+                    for(size_t i=0;i<n/4;++i)if(scratch[i]!=c.value)throw std::runtime_error("word mismatch at "+std::to_string((checked+at)/4+i));
                     at+=n;
                 }
+                checked+=length;});
                 metrics<<" validated=yes readback_bytes="<<c.size;break;
             }
             case ca::op::publish:{
-                auto h=objects.at(c.x);
+                auto i=objects.find(c.x);
+                if(i==objects.end())throw std::runtime_error("publication missing");
                 auto generation=new_generation();
-                if(!registry.emplace(c.y,publication{h,c.size,generation}).second)throw std::runtime_error("publication exists");
-                objects.erase(c.x);
+                auto [dst,inserted]=registry.try_emplace(c.y,publication{{},generation});
+                if(!inserted)throw std::runtime_error("publication exists");
+                using std::swap;swap(dst->second.data,i->second);objects.erase(i);
                 metrics<<" published="<<c.y<<" generation="<<generation<<" retained_bytes="<<c.size;break;
             }
             case ca::op::acquire:{
                 const auto& item=registry.at(c.y);
-                if(item.length!=c.size||item.generation!=c.generation||!borrowed.emplace(c.x,item.base).second)throw std::runtime_error("acquire mismatch");
+                if(item.data.length!=c.size||item.data.segment!=c.segment||item.generation!=c.generation||!borrowed.emplace(c.x,rv::borrow(item.data)).second)throw std::runtime_error("acquire mismatch");
                 metrics<<" acquired="<<c.y<<" generation="<<item.generation<<" borrowed_bytes="<<c.size;break;
             }
             case ca::op::acquire_write:{
                 const auto& item=registry.at(c.y);
-                if(item.length!=c.size||item.generation!=c.generation)throw std::runtime_error("stale write lease");
-                replication_metrics copy{};
-                auto h=memory.replicate(item.base,hw,c.size,&copy);
-                try{
-                    if(!copy.provider_copy)throw std::runtime_error("native working copy required");
-                    if(!objects.emplace(c.x,h).second)throw std::runtime_error("duplicate write lease");
-                }catch(...){memory.release(h);throw;}
+                if(item.data.length!=c.size||item.data.segment!=c.segment||item.generation!=c.generation)throw std::runtime_error("stale write lease");
+                rv::copy_stats copy{};
+                auto [i,inserted]=objects.try_emplace(c.x);
+                if(!inserted)throw std::runtime_error("duplicate write lease");
+                i->second=rv::working(memory,hw,item.data,c.offset,c.write_length?c.write_length:c.size,copy);
+                if(copy.copied!=c.copy_bytes)throw std::logic_error("copy budget mismatch");
                 metrics<<" write_lease="<<c.y<<" generation="<<item.generation
-                       <<" copy_bytes="<<c.size<<" provider_copy=yes staged_bytes="<<copy.staged_bytes
-                       <<" copy_ms="<<copy.transfer_ms;
+                       <<" copy_bytes="<<copy.copied<<" provider_copy=yes staged_bytes="<<copy.staged
+                       <<" copy_ms="<<copy.ms<<" copied_segments="<<copy.segments
+                       <<" reused_segments="<<item.data.parts.size()-copy.segments;
                 break;
             }
             case ca::op::commit:{
                 auto& item=registry.at(c.y);
                 auto i=objects.find(c.x);
                 if(i==objects.end()||objects.size()!=1||!borrowed.empty()||item.generation!=c.generation||
-                   item.length!=c.size)throw std::runtime_error("stale or nonquiescent commit");
+                   item.data.length!=c.size)throw std::runtime_error("stale or nonquiescent commit");
                 auto next=new_generation();
-                // All kernels have retired. No allocation, copy or throwing
-                // metadata operation is needed after releasing the old version.
-                memory.release(item.base);
-                using std::swap;swap(item.base,i->second);swap(item.generation,next);
-                objects.erase(i);
-                metrics<<" committed="<<c.y<<" generation="<<item.generation<<" replaced_bytes="<<c.size;
+                // All kernels have retired. Swap the prepared mapping,
+                // then reclaim only the old pieces that were replaced.
+                rv::replace(item.data,i->second);
+                using std::swap;swap(item.generation,next);
+                rv::release(memory,i->second);objects.erase(i);
+                metrics<<" committed="<<c.y<<" generation="<<item.generation<<" replaced_bytes="<<c.copy_bytes;
                 break;
             }
             case ca::op::release:{
@@ -182,12 +197,13 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             case ca::op::destroy:{
                 auto i=registry.find(c.x);
                 if(i==registry.end()||i->second.generation!=c.generation||!borrowed.empty()||!objects.empty())throw std::runtime_error("destroy requires quiescent publication");
-                auto r=memory.release_and_trim(i->second.base);registry.erase(i);
-                metrics<<" destroyed=yes logical_released="<<r.logical_released;break;
+                auto n=i->second.data.length;rv::release(memory,i->second.data);registry.erase(i);
+                metrics<<" destroyed=yes logical_released="<<n;break;
             }
             case ca::op::free:{
-                auto r=memory.release_and_trim(get(c.x));objects.erase(c.x);
-                metrics<<" logical_released="<<r.logical_released<<" cached_capacity_trimmed="<<r.cached_capacity_trimmed;break;
+                auto& v=objects.at(c.x);bytes released=0;for(const auto& p:v.parts)if(p.owned)released+=p.length;
+                rv::release(memory,v);objects.erase(c.x);
+                metrics<<" logical_released="<<released;break;
             }
             }
             log<<"line="<<c.line<<" object="<<c.x<<metrics.str()
@@ -225,7 +241,7 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
             std::string reply;auto id=++job_id;
             try{
                 ca::catalog catalog;
-                for(const auto& e:registry)catalog.emplace(e.first,ca::publication_info{e.second.length,e.second.generation});
+                for(const auto& e:registry)catalog.emplace(e.first,ca::publication_info{e.second.data.length,e.second.generation,e.second.data.segment});
                 auto p=ca::compile(std::string_view(packet).substr(job::magic.size()),budget,&catalog);
                 admit(p,ram,true);
                 auto g=ca::graph(p);std::ostringstream log;
