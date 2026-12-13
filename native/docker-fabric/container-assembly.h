@@ -1,0 +1,104 @@
+#pragma once
+// Host-side bounded assembly plan; no pointers, shell, arbitrary GPU code or jumps.
+#include "../memory-fabric/fabric-assembly.h"
+#include <sstream>
+#include <unordered_map>
+#include <utility>
+#include <algorithm>
+namespace roots::memory::container_assembly {
+namespace a = assembly;
+inline constexpr uint64_t mib=1024*1024;
+inline constexpr size_t max_source=1024*1024, max_commands=4096, max_live=64, max_expanded=65536;
+enum class op { alloc, fill, exec, gemm, check, sum, free };
+struct command {
+    op code;
+    std::string x,y,z;
+    uint64_t value=0, size=0;
+    std::vector<a::instruction> instructions;
+    a::matrix_shape shape{};
+    a::matrix_route route=a::matrix_route::automatic;
+    size_t line=0;
+};
+struct plan {std::vector<command> commands;uint64_t peak_bytes=0;size_t expanded=0;};
+inline uint64_t number(std::string_view s,uint64_t limit=UINT64_MAX) {
+    uint64_t n=0;int base=10;
+    if(s.starts_with("0x")){s.remove_prefix(2);base=16;}
+    auto p=std::from_chars(s.data(),s.data()+s.size(),n,base);
+    if(s.empty()||p.ec!=std::errc{}||p.ptr!=s.data()+s.size()||n>limit)
+        throw std::invalid_argument("invalid or out-of-range integer");
+    return n;
+}
+inline bool valid_name(std::string_view s) {
+    if(s.empty()||s.size()>48)return false;
+    auto alpha=[](char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_';};
+    if(!alpha(s.front()))return false;
+    for(char c:s)if(!alpha(c)&&!(c>='0'&&c<='9'))return false;
+    return true;
+}
+inline plan compile(std::string_view source,uint64_t budget) {
+    if(source.size()>max_source||!budget||source.find('\0')!=std::string_view::npos)
+        throw std::invalid_argument("invalid source or budget");
+    struct object {uint64_t bytes;bool initialized=false;};
+    std::unordered_map<std::string,object> live;
+    plan out;uint64_t used=0;size_t line_no=0;
+    std::istringstream input{std::string(source)};
+    for(std::string line;std::getline(input,line);){
+        ++line_no;
+        try{
+            if(auto p=line.find('#');p!=std::string::npos)line.resize(p);
+            std::istringstream tokens(line);std::vector<std::string> t;
+            for(std::string s;tokens>>s;)t.push_back(std::move(s));
+            if(t.empty())continue;
+            if(out.commands.size()==max_commands)throw std::length_error("command limit");
+            if(t.size()<2||!valid_name(t[1]))throw std::invalid_argument("object name required");
+            auto exact=[&](size_t n){if(t.size()!=n)throw std::invalid_argument("wrong operand count");};
+            auto get=[&](const std::string& name)->object&{
+                auto i=live.find(name);if(i==live.end())throw std::invalid_argument("unknown or freed object "+name);
+                return i->second;
+            };
+            auto initialized=[&](const std::string& name)->object&{
+                auto& o=get(name);if(!o.initialized)throw std::invalid_argument("fill object before reading: "+name);
+                return o;
+            };
+            command c{};c.x=t[1];c.line=line_no;
+            if(t[0]=="alloc"){
+                exact(3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
+                if(!count||c.size>budget-used||live.size()==max_live||live.contains(c.x))
+                    throw std::invalid_argument("allocation size, budget, count or duplicate name");
+                live.emplace(c.x,object{c.size});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
+            }else if(t[0]=="fill"){
+                exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=get(c.x).bytes;get(c.x).initialized=true;
+            }else if(t[0]=="exec"||t[0]=="repeat"){
+                c.code=op::exec;c.size=initialized(c.x).bytes;
+                if(t[0]=="repeat"){
+                    exact(4);auto n=number(t[2],a::max_instructions);
+                    if(!n)throw std::invalid_argument("zero repeat");
+                    c.instructions.assign(static_cast<size_t>(n),a::parse(t[3]));
+                }else{
+                    if(t.size()<3||t.size()-2>a::max_instructions)throw std::invalid_argument("instruction count");
+                    for(size_t i=2;i<t.size();++i)c.instructions.push_back(a::parse(t[i]));
+                }
+                (void)a::compile(c.instructions);
+                if(c.instructions.size()>max_expanded-out.expanded)throw std::length_error("expanded program limit");
+                out.expanded+=c.instructions.size();
+            }else if(t[0]=="gemm"){
+                exact(8);c.code=op::gemm;c.y=t[2];c.z=t[3];
+                auto& x=initialized(c.x);auto& y=initialized(c.y);auto& z=initialized(c.z);
+                c.shape={static_cast<uint32_t>(number(t[4],16384)),static_cast<uint32_t>(number(t[5],16384)),static_cast<uint32_t>(number(t[6],16384))};
+                c.shape.validate();c.route=a::parse_route(t[7]);
+                if(c.x==c.y||c.x==c.z||c.y==c.z||x.bytes<c.shape.a_bytes()||y.bytes<c.shape.b_bytes()||z.bytes<c.shape.c_bytes())
+                    throw std::invalid_argument("aliased or undersized matrix objects");
+                if(c.route==a::matrix_route::tensor&&!c.shape.tensor_aligned())throw std::invalid_argument("tensor tile geometry");
+            }else if(t[0]=="check"||t[0]=="sum"){
+                exact(3);c.code=t[0]=="check"?op::check:op::sum;c.size=initialized(c.x).bytes;
+                c.value=number(t[2],c.code==op::check?UINT32_MAX:UINT64_MAX);
+            }else if(t[0]=="free"){
+                exact(2);c.code=op::free;used-=get(c.x).bytes;live.erase(c.x);
+            }else throw std::invalid_argument("unknown command "+t[0]);
+            out.commands.push_back(std::move(c));
+        }catch(const std::exception& e){throw std::invalid_argument("line "+std::to_string(line_no)+": "+e.what());}
+    }
+    if(out.commands.empty()||!live.empty())throw std::invalid_argument("empty program or objects not explicitly freed");
+    return out;
+}
+}
