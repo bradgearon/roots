@@ -30,6 +30,9 @@ struct command {
     // Only trusted AOT initializers populate this; source validation is unchanged.
     using cpu_affine_fn=void(*)(uint32_t*,size_t);
     cpu_affine_fn cpu_affine=nullptr;
+    using cpu_vector_fn=uint64_t(*)(uint32_t*,size_t);
+    cpu_vector_fn cpu_vector=nullptr,cpu_fused=nullptr;
+    bool aot_reduce_pair=false; // validated adjacent exact-span affine + reduction
     size_t aot_instruction_count=0;
     a::affine aot_affine{};
     size_t descriptor_count=0;
