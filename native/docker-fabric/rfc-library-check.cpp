@@ -2,6 +2,7 @@
 #include <iostream>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <memory>
 #include <algorithm>
@@ -33,7 +34,7 @@ int main(int argc,char** argv){
         std::vector<uint64_t> results(info.return_count);
         std::vector<double> warm;warm.reserve(static_cast<size_t>(iterations-1));
         uint32_t base=0,first=5;
-        double cold=0;size_t replay_hits=0,descriptor_hits=0;
+        double cold=0;size_t replay_hits=0,descriptor_hits=0,cpu_hits=0;
         for(uint64_t i=1;i<=iterations;++i){
             rfc_run_report report{};ok(rfc_context_run(raw,results.data(),info.return_count,&written,&report));
             require(written==info.return_count&&report.invocation==i,"invocation");
@@ -48,6 +49,7 @@ int main(int argc,char** argv){
             const std::string_view detail(log.data());
             if(detail.find("graph_replay=yes")!=std::string_view::npos)++replay_hits;
             if(detail.find("descriptor_cache_hit=yes")!=std::string_view::npos)++descriptor_hits;
+            if(detail.find("cpu_lowering=x64_aot")!=std::string_view::npos)++cpu_hits;
             if(i==1)cold=report.elapsed_ms;else warm.push_back(report.elapsed_ms);
             if(i<=3||i==iterations)std::cout<<"invocation="<<i<<" elapsed_ms="<<report.elapsed_ms<<" retained_bytes="<<report.retained_bytes<<'\n'<<log.data();
         }
@@ -56,9 +58,11 @@ int main(int argc,char** argv){
         const auto p95=warm[(warm.size()*95+99)/100-1];
         const auto* required=std::getenv("ROOTS_RFC_REQUIRE_REPLAY");
         if(required&&std::string_view(required)=="1")require(replay_hits==iterations-1,"expected every warm invocation to replay");
+        const auto* require_cpu=std::getenv("ROOTS_RFC_REQUIRE_CPU");
+        if(require_cpu&&std::string_view(require_cpu)=="1")require(cpu_hits==iterations,"expected native CPU lowering on every invocation");
         std::cout<<std::setprecision(9)<<"benchmark iterations="<<iterations<<" cold_ms="<<cold
                  <<" warm_median_ms="<<median<<" warm_p95_ms="<<p95<<" warm_min_ms="<<warm.front()
-                 <<" graph_replay_hits="<<replay_hits<<" descriptor_cache_hits="<<descriptor_hits
+                 <<" graph_replay_hits="<<replay_hits<<" descriptor_cache_hits="<<descriptor_hits<<" cpu_native_hits="<<cpu_hits
                  <<" validated=yes\n";
         std::cout<<"library qualification passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
