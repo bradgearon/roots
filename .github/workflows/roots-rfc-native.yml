@@ -31,6 +31,12 @@ jobs:
         run: cmake --build build/rfc-resident --config Release --parallel 2
       - name: Qualify resident library
         run: ctest --test-dir build/rfc-resident -C Release --output-on-failure
+      - name: Configure multiple-result library
+        run: cmake -S native/docker-fabric -B build/rfc-prepared -DROOTS_BACKEND=ram -DROOTS_LIBRARY_ONLY=ON "-DROOTS_PROGRAM:FILEPATH=${{ github.workspace }}/native/docker-fabric/rfc-prepared-smoke.rfa" -DROOTS_OPT=3
+      - name: Build multiple-result library
+        run: cmake --build build/rfc-prepared --config Release --parallel 2
+      - name: Qualify multiple-result library
+        run: ctest --test-dir build/rfc-prepared -C Release --output-on-failure
       - name: Package executable
         uses: actions/upload-artifact@v4
         with:
