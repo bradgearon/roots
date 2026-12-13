@@ -388,3 +388,71 @@ last read. The v0.7 target is one launch, 8 scalar readback bytes and
 4096 descriptor bytes on a cold 256-region table, zero on a table hit.
 These are structural targets, not a measured speedup. Full checks still
 download their payload; fill still dispatches per span.
+
+## Heterogeneous instruction batches (v0.8)
+
+Explicit batch scopes combine independent integer operations, including
+fill, affine/repeat, sum and check (and their existing range variants):
+
+    alloc x 1
+    alloc y 1
+    batch.begin
+    fill x 7
+    fill y 3
+    exec x add:5
+    sum y 786432
+    sum x 3145728
+    check x 12
+    batch.submit
+    free x
+    free y
+
+The compiler keeps source order, splitting a scope before an overlapping
+read/write or write/write hazard, or before exceeding 1024 native
+descriptors. Independent consecutive operations share a submission.
+Lifecycle operations and GEMM must remain outside scopes. No nested or
+empty scopes. The existing source initialization and writable-range
+checks apply. Graph diagnostics show the actual mixed batch ID separately
+from the theoretical dependency wave. No global graph reordering.
+The CUDA backend revalidates all native bindings under the Fabric lock
+and rejects physical write aliases before dispatch; read/read aliases
+are legal. The lock and backing lifetimes extend through synchronous
+completion and result readback.
+
+A trusted 32-byte descriptor carries the native pointer, word count,
+opcode, coefficients/expected value and result slot. Different descriptors
+may perform different operations in a single launch. Fill writes without
+loading uninitialized data. Affine arithmetic wraps modulo u32. Sum and
+check aggregate unsigned 64-bit totals and mismatch counts on GPU.
+Each logical read/check has one slot, shared by its native pieces.
+Exactly 8 bytes per result slot are downloaded together; no check
+payload readback. A mismatch retires as an error before the next
+submission or terminal commit. Private mutations in a failed job are
+discarded. The RAM reference and ROOTS_FABRIC_SERIAL_SEGMENTS=1 retain
+serial execution, including legacy CPU checks.
+
+Mixed descriptors are rebuilt and uploaded per submission; the module,
+32 KiB descriptor storage and 8 KiB result scratch are context-resident.
+Result slots are transient, zeroed per submission, not yet general
+assembly registers or cross-batch operands. Scratch is outside the
+Fabric payload budget. Existing v0.7 homogeneous table cache remains
+unchanged. This is synchronous batching, not asynchronous concurrency
+or remote authorization.
+
+Build roots-fabric:v08, start a dedicated owner with at least 65 MiB
+payload budget, and run:
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-mixed.sh roots-fabric:v08 "$sock8"
+
+The script checks three mixed submissions across four 16 MiB objects,
+a 1024-descriptor workload, unsigned overflow, GPU mismatch detection,
+rollback and committed sparse updates, all with final zero retained bytes.
+It requires the default CUDA batching mode for hardware qualification;
+RAM CI checks numerical parity. Also rerun qualify-address-table.sh
+and qualify-segments.sh to confirm earlier paths. The build itself
+runs mixed-smoke.rfa using RAM.
+
+Hardware baseline from v0.7: all 17 jobs behaved as expected, 1024
+regions in one launch, 8-byte scalar readback, best warm 64 MiB sum
+0.082684 ms, and zero final retained bytes. v0.8 performance remains
+unmeasured.
