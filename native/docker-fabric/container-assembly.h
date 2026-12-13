@@ -13,7 +13,7 @@ enum class op { alloc, fill, exec, gemm, check, sum, free };
 struct command {
     op code;
     std::string x,y,z;
-    uint64_t value=0, size=0;
+    uint64_t value=0, size=0, offset=0;
     std::vector<a::instruction> instructions;
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
@@ -61,6 +61,10 @@ inline plan compile(std::string_view source,uint64_t budget) {
                 return o;
             };
             command c{};c.x=t[1];c.line=line_no;
+            auto range=[&](uint64_t total){
+                c.offset=number(t[2],total);c.size=number(t[3],total-c.offset);
+                if(!c.size||c.offset%4||c.size%4)throw std::invalid_argument("unaligned or empty u32 address range");
+            };
             if(t[0]=="alloc"){
                 exact(3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
                 if(!count||c.size>budget-used||live.size()==max_live||live.contains(c.x))
@@ -68,15 +72,17 @@ inline plan compile(std::string_view source,uint64_t budget) {
                 live.emplace(c.x,object{c.size});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
             }else if(t[0]=="fill"){
                 exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=get(c.x).bytes;get(c.x).initialized=true;
-            }else if(t[0]=="exec"||t[0]=="repeat"){
+            }else if(t[0]=="exec"||t[0]=="repeat"||t[0]=="exec.range"){
                 c.code=op::exec;c.size=initialized(c.x).bytes;
                 if(t[0]=="repeat"){
                     exact(4);auto n=number(t[2],a::max_instructions);
                     if(!n)throw std::invalid_argument("zero repeat");
                     c.instructions.assign(static_cast<size_t>(n),a::parse(t[3]));
                 }else{
-                    if(t.size()<3||t.size()-2>a::max_instructions)throw std::invalid_argument("instruction count");
-                    for(size_t i=2;i<t.size();++i)c.instructions.push_back(a::parse(t[i]));
+                    const size_t first=t[0]=="exec.range"?4:2;
+                    if(t.size()<=first||t.size()-first>a::max_instructions)throw std::invalid_argument("instruction count");
+                    if(first==4)range(c.size);
+                    for(size_t i=first;i<t.size();++i)c.instructions.push_back(a::parse(t[i]));
                 }
                 (void)a::compile(c.instructions);
                 if(c.instructions.size()>max_expanded-out.expanded)throw std::length_error("expanded program limit");
@@ -89,9 +95,11 @@ inline plan compile(std::string_view source,uint64_t budget) {
                 if(c.x==c.y||c.x==c.z||c.y==c.z||x.bytes<c.shape.a_bytes()||y.bytes<c.shape.b_bytes()||z.bytes<c.shape.c_bytes())
                     throw std::invalid_argument("aliased or undersized matrix objects");
                 if(c.route==a::matrix_route::tensor&&!c.shape.tensor_aligned())throw std::invalid_argument("tensor tile geometry");
-            }else if(t[0]=="check"||t[0]=="sum"){
-                exact(3);c.code=t[0]=="check"?op::check:op::sum;c.size=initialized(c.x).bytes;
-                c.value=number(t[2],c.code==op::check?UINT32_MAX:UINT64_MAX);
+            }else if(t[0]=="check"||t[0]=="sum"||t[0]=="check.range"||t[0]=="sum.range"){
+                const bool ranged=t[0]=="check.range"||t[0]=="sum.range";
+                exact(ranged?5:3);c.code=(t[0]=="check"||t[0]=="check.range")?op::check:op::sum;c.size=initialized(c.x).bytes;
+                if(ranged)range(c.size);
+                c.value=number(t[ranged?4:2],c.code==op::check?UINT32_MAX:UINT64_MAX);
             }else if(t[0]=="free"){
                 exact(2);c.code=op::free;used-=get(c.x).bytes;live.erase(c.x);
             }else throw std::invalid_argument("unknown command "+t[0]);
