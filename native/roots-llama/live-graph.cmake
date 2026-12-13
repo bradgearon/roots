@@ -1,0 +1,70 @@
+# Build a private replacement of ggml-backend.cpp, not an upstream edit.
+# Opt-in hook is thread-local; null retains original scheduling.
+set(scheduler "${ROOTS_LLAMA_SOURCE}/ggml/src/ggml-backend.cpp")
+file(READ "${scheduler}" source)
+set(pre [=[    int prev_backend_id = -1;
+
+    for (int split_id = 0;]=])
+set(pre_new [=[    int prev_backend_id = -1;
+
+    // Reject unsupported consumers before any split input copy or compute.
+    auto * roots_hook = roots_live_graph_current;
+    if (roots_hook) {
+        for (int i = 0; i < sched->n_splits; ++i) {
+            auto & s = splits[i];
+            if (!roots_hook->check(roots_hook->user, sched->backends[s.backend_id],
+                                    s.graph.nodes, s.graph.n_nodes, s.inputs, s.n_inputs))
+                return GGML_STATUS_FAILED;
+        }
+    }
+
+    for (int split_id = 0;]=])
+set(old [=[        if (!sched->callback_eval) {
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);]=])
+set(new [=[        if (roots_hook) {
+            for (int j = 0; j < split->graph.n_nodes;) {
+                auto ** nodes = split->graph.nodes + j;
+                int n = roots_hook->window(roots_hook->user, split_backend, nodes, split->graph.n_nodes-j);
+                if (n <= 0 || n > split->graph.n_nodes-j) return GGML_STATUS_FAILED;
+                // Retire input copies and previous consumers before mapping
+                // changes or dispatch on an independent native CUDA stream.
+                ggml_backend_synchronize(split_backend);
+                if (!roots_hook->prepare(roots_hook->user, split_backend, nodes, n))
+                    return GGML_STATUS_FAILED;
+                int native = roots_hook->dispatch(roots_hook->user, split_backend, nodes, n);
+                if (native < 0) return GGML_STATUS_FAILED;
+                if (!native) {
+                    struct ggml_cgraph gv = ggml_graph_view(&split->graph, j, j+n);
+                    enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                    if (ec != GGML_STATUS_SUCCESS) return ec;
+                }
+                // The next window may unmap weights used by this one.
+                ggml_backend_synchronize(split_backend);
+                j += n;
+            }
+        } else if (!sched->callback_eval) {
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);]=])
+foreach(anchor IN ITEMS pre old)
+  string(FIND "${source}" "${${anchor}}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "Pinned scheduler anchor changed: ${anchor}")
+  endif()
+endforeach()
+string(REPLACE "${pre}" "${pre_new}" source "${source}")
+string(REPLACE "${old}" "${new}" source "${source}")
+set(prefix [=[#include "roots-live-graph-hook.h"
+static thread_local roots_live_graph_hook * roots_live_graph_current = nullptr;
+extern "C" roots_live_graph_hook * roots_live_graph_set(roots_live_graph_hook * next) noexcept {
+    auto * old = roots_live_graph_current;
+    roots_live_graph_current = next;
+    return old;
+}
+]=])
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-live-ggml-backend.cpp")
+file(WRITE "${generated}.tmp" "${prefix}\n${source}")
+configure_file("${generated}.tmp" "${generated}" COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${scheduler}")
+set_source_files_properties("${scheduler}" TARGET_DIRECTORY ggml-base PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(ggml-base PRIVATE "${generated}")
+target_include_directories(ggml-base PRIVATE "${ROOTS_LLAMA_SOURCE}/ggml/src" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(roots-llama PRIVATE ROOTS_LLAMA_LIVE_GRAPH=1)

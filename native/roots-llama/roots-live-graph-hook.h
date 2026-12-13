@@ -1,0 +1,13 @@
+#pragma once
+#include "ggml.h"
+#include "ggml-backend.h"
+// Private pinned adapter ABI. Callbacks are noexcept and return failure;
+// no exceptions cross GGML. The owner keeps the hook alive for a decode.
+struct roots_live_graph_hook {
+    void* user;
+    bool (*check)(void*,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int) noexcept;
+    int (*window)(void*,ggml_backend_t,ggml_tensor* const*,int) noexcept;
+    bool (*prepare)(void*,ggml_backend_t,ggml_tensor* const*,int) noexcept;
+    int (*dispatch)(void*,ggml_backend_t,ggml_tensor* const*,int) noexcept; // -1 fail,0 stock,1 native
+};
+extern "C" roots_live_graph_hook* roots_live_graph_set(roots_live_graph_hook*) noexcept;
