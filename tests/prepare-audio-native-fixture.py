@@ -27,7 +27,10 @@ def main():
     p.add_argument("--offset", type=float, default=2.0)
     p.add_argument("--frames", type=int, default=32)
     p.add_argument("--encoder-convs", action="store_true", help="include actual Whisper convolution weights and parity outputs")
+    p.add_argument("--encoder-block", action="store_true", help="include encoder block zero and positional embeddings; implies --encoder-convs")
     a = p.parse_args()
+    if a.encoder_block:
+        a.encoder_convs = True
     if not (1 <= a.frames <= 64 and 0 <= a.offset):
         p.error("frames must be 1..64 and offset nonnegative")
     root = Path(__file__).resolve().parents[1]
@@ -89,13 +92,59 @@ def main():
         w2,b2,y2 = layer(y1,"encoder.conv2",width,2)
         extra = [w1,b1,y1,w2,b2,y2]
         print(f"actual_encoder_weights=yes width={width} output_frames={len(y2)}")
+        if a.encoder_block:
+            heads = manifest["hparams"]["n_audio_head"]
+            if width % heads:
+                p.error("encoder head geometry")
+            rows = len(y2)
+            hidden = width * 4
+            positions = weight("encoder.positional_embedding", (manifest["hparams"]["n_audio_ctx"],width))[:rows].copy()
+            prefix = "encoder.blocks.0."
+            def w(name, shape):
+                value = weight(prefix+name, shape)
+                extra.append(value)
+                return value
+            def norm(x, name):
+                g = w(name+".weight", (width,))
+                b = w(name+".bias", (width,))
+                z = x.astype(np.float64)
+                z -= z.mean(axis=-1,keepdims=True)
+                return (z/np.sqrt((z*z).mean(axis=-1,keepdims=True)+1e-5)*g+b).astype(np.float32)
+            def linear(x, name, nout, bias=True):
+                matrix = w(name+".weight", (nout,x.shape[1]))
+                b = w(name+".bias", (nout,)) if bias else 0
+                return (x.astype(np.float64) @ matrix.astype(np.float64).T+b).astype(np.float32)
+            def gelu(z):
+                z = z.astype(np.float64)
+                return (0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))).astype(np.float32)
+            extra.append(positions)
+            x = y2 + positions
+            z = norm(x,"attn_ln")
+            q = linear(z,"attn.query",width)
+            k = linear(z,"attn.key",width,False)
+            v = linear(z,"attn.value",width)
+            dh = width//heads
+            qh,kh,vh = [p.reshape(rows,heads,dh).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
+            scores = (qh @ kh.transpose(0,2,1))/np.sqrt(dh)
+            scores -= scores.max(axis=-1,keepdims=True)
+            scores = np.exp(scores)
+            scores /= scores.sum(axis=-1,keepdims=True)
+            attended = (scores @ vh).transpose(1,0,2).reshape(rows,width).astype(np.float32)
+            x = x + linear(attended,"attn.out",width)
+            z = norm(x,"mlp_ln")
+            z = gelu(linear(z,"mlp.0",hidden))
+            x = x + linear(z,"mlp.2",width)
+            extra.append(x)
+            print(f"actual_encoder_block=0 heads={heads} head_width={dh} mlp_width={hidden} attention=unmasked_window")
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve() in (a.reference.resolve(),a.whisper_model.resolve()):
         p.error("output would overwrite source")
     with a.output.open("wb") as f:
-        f.write(struct.pack("<8sIII",b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0",a.frames,mels,n))
+        f.write(struct.pack("<8sIII",b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0"),a.frames,mels,n))
         if a.encoder_convs:
             f.write(struct.pack("<I",width))
+        if a.encoder_block:
+            f.write(struct.pack("<I",heads))
         for v in (pcm,filters,power,logmel,*extra):
             f.write(np.asarray(v,dtype="<f4",order="C").tobytes())
     print(f"native_audio_fixture={a.output} frames={a.frames} mels={mels} offset={a.offset}s samples={n}")
