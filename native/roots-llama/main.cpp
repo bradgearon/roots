@@ -56,7 +56,8 @@ int number(const std::string& s,int low,int high){
     return static_cast<int>(n);
 }
 void help(){
-    std::cout<<"roots-llama inspect --map model.rootsmap\n"
+    std::cout<<"roots-llama prepare-map ORIGINAL.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
+             <<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
              <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) [--model-b ORIGINAL.gguf --map-read-mib N --map-parallel 0|1 --map-pipeline 0|1 --map-workers 0|1 --map-queue-depth N --map-io-chunk-kib N] --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-resident-only-b 0|1 --page-resident-lean-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
@@ -915,6 +916,38 @@ void interleave(const options& o){
 int main(int argc,char** argv){
     if(argc<2||std::string(argv[1])=="--help"||std::string(argv[1])=="help"){help();return 0;}
     try{
+        if(std::string(argv[1])=="prepare-map"){
+            if(argc<6||(argc-4)%2||(argc-4)/2>16)
+                throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");
+            namespace ss=roots::memory::striped;
+            namespace fs=std::filesystem;
+            const auto source=fs::u8path(argv[2]),manifest=fs::u8path(argv[3]);
+            std::vector<ss::channel> channels;
+            std::set<fs::path> unique;
+            for(int i=4;i<argc;i+=2){
+                const auto dir=fs::canonical(fs::u8path(argv[i]));
+                if(!fs::is_directory(dir)||!unique.insert(dir).second)
+                    throw std::invalid_argument("prepare-map needs distinct existing directories");
+                channels.push_back({dir,static_cast<uint32_t>(number(argv[i+1],1,1000000))});
+            }
+            if(!fs::is_regular_file(source)||!fs::is_directory(fs::absolute(manifest).parent_path()))
+                throw std::invalid_argument("prepare-map source or destination parent");
+            // Repeat the exact native weighted planner before writing.
+            const auto plan=ss::plan(fs::file_size(source),64*ss::mib,channels);
+            std::vector<roots::memory::bytes> need(channels.size());
+            for(const auto& r:plan.regions)need[r.lane]+=r.length;
+            for(size_t i=0;i<channels.size();++i){
+                const auto free=fs::space(channels[i].directory).available;
+                if(need[i]>free||free-need[i]<256*ss::mib)
+                    throw std::runtime_error("prepare-map insufficient disk headroom");
+            }
+            const auto stats=ss::prepare(source,manifest,channels);
+            std::cout<<"rootsmap_prepared validated=yes logical_bytes="<<stats.written
+                <<" read_bytes="<<stats.read<<" raw_read_bytes="<<stats.raw_read
+                <<" raw_write_bytes="<<stats.raw_written<<" lanes="<<channels.size()
+                <<" elapsed_ms="<<stats.ms<<std::endl;
+            return 0;
+        }
         auto o=parse(argc,argv);
         if(o.command=="inspect"){
             mapped_model_source s(std::filesystem::u8path(o.map));

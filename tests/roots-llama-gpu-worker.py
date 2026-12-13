@@ -255,11 +255,12 @@ def main():
             print(f"optimizer_map_matched model={name} path={found}",flush=True)
             matches.append((name,model,layers,found))
     chosen=matches[0] if matches else None
-    # Spark decode qualification without a second model. If only a larger
-    # model has a map, benchmark that map in a separate single-model run.
+    # Spark decode qualification without a second model. Build its cache
+    # once if absent, using the authorized first-run native writer. If
+    # another model already has a cache, benchmark it separately.
     targets=[chosen] if chosen and chosen[0]=="spark" else [("spark",SPARK,256,None)]
     if chosen and chosen[0]!="spark":targets.append(chosen)
-    if not chosen:print("optimizer_striped_qualification=skipped reason=no_matching_rootsmap_in_model_directories",flush=True)
+    if not chosen:print("optimizer_striped_qualification=prepare_spark_cache reason=no_existing_map",flush=True)
     for name,model,layers,found in targets:
         profile=local/(os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+name+"-single.json")
         args=[sys.executable,str(ROOT/"scripts/roots-optimize.py"),"optimize","--engine",str(exe),
@@ -268,8 +269,7 @@ def main():
         if found:
             args+=["--map",str(found),"--require-map","--routes","striped-pipe-q4","striped-pipe-q8"]
         else:
-            # No implicit rediscovery after the worker inventory.
-            args+=["--search-root",str(model.parent)]
+            args+=["--search-root",str(model.parent),"--require-map","--routes","striped-pipe-q4","striped-pipe-q8"]
         subprocess.run(args,cwd=ROOT,check=True)
         # Prove that the same optimization invocation reuses its profile.
         subprocess.run(args,cwd=ROOT,check=True)

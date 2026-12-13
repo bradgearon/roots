@@ -780,3 +780,19 @@ physical disk bandwidth. Stock file reads lack this instrumentation.
 promised speeds, and the old Vulkan startup profile stays separate.
 The worker inventories existing maps and tests Spark, plus the first
 matching larger-model map if necessary, retaining quick GPU regressions.
+
+### First-run parallel cache creation
+
+The single-model optimize command now creates a RootsMap if no existing
+matching map is found. It uses the original parallel native stripe writer
+through `roots-llama prepare-map`, with 64 MiB weighted stripes, bounded
+staging, private generation directories and atomic manifest publication.
+Default cache directories are C:/roots-cache, R:/roots-cache, U:/roots-cache
+when available. Free-space admission reserves 256 MiB per selected volume;
+explicit `--cache-channel DIRECTORY WEIGHT` pairs can override the initial
+weights. Drive letters alone do not establish independent physical disks.
+The original GGUF is not changed. Existing caches are not overwritten.
+Use `--no-build-map` to prohibit cache creation. Calibration is serialized
+with preparation so first-run disk writes do not contaminate read tests.
+The first run needs extra disk space approximately equal to the source.
+The worker prepares Spark only if needed; larger existing maps are reused.

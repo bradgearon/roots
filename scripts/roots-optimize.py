@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import bisect
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Write a short C++ hello world."
@@ -186,6 +187,79 @@ def discover_map(model, roots, explicit=None, inventory=None):
         # silently choose a different generation; require explicit map.
         raise ValueError("Multiple matching RootsMaps: "+", ".join(str(x) for x in matches[:8])+"; specify --map")
     return matches[0] if matches else None
+
+def plan_cache_channels(size, candidates):
+    """Choose at most three distinct available local volume roots.
+    Equal weights are a starting point; explicit weighted paths can override.
+    Capacity is checked again by the native writer before publication.
+    """
+    available=[]
+    seen=set()
+    for directory,weight in candidates:
+        directory=Path(directory).resolve()
+        weight=int(weight)
+        if not 1<=weight<=1000000:
+            raise ValueError("Cache weight outside 1..1000000")
+        if os.name=="nt":
+            volume=directory.anchor.casefold()
+            if not re.fullmatch(r"[a-z]:\\",volume):
+                raise ValueError("Only local drive-letter cache directories are allowed")
+        else:
+            volume=str(directory)
+        if volume in seen:
+            continue
+        parent=directory
+        while not parent.exists() and parent!=parent.parent:
+            parent=parent.parent
+        if not parent.is_dir():
+            continue
+        try:
+            free=shutil.disk_usage(parent).free
+        except OSError:
+            continue
+        seen.add(volume)
+        available.append((directory,weight,free))
+    # Try all selected disks first; remove the least-capacious disk only
+    # if the planned weighted allocation cannot safely fit.
+    stripe=64*1024**2
+    margin=256*1024**2
+    while available:
+        used=[0]*len(available)
+        for off in range(0,size,stripe):
+            n=min(stripe,size-off)
+            best=0
+            for i in range(1,len(available)):
+                if (used[i]+n)*available[best][1] < (used[best]+n)*available[i][1]:
+                    best=i
+            used[best]+=n
+        bad=[i for i,(_,_,free) in enumerate(available) if used[i]+margin>free]
+        if not bad:
+            return [(directory,weight) for directory,weight,_ in available]
+        available.pop(min(bad,key=lambda i:available[i][2]))
+    raise ValueError("Insufficient disk space for a new RootsMap plus safety margin")
+
+def prepare_map(engine,model,manifest,channels=None):
+    model=Path(model).resolve(strict=True);manifest=Path(manifest).resolve()
+    if manifest.exists() or not manifest.parent.is_dir():
+        raise ValueError("Map already exists or manifest parent is missing")
+    if model.suffix.lower()!=".gguf" or re.search(r"-\d{5}-of-\d{5}\.gguf$",model.name,re.I):
+        raise ValueError("First-run preparation requires a single-file GGUF")
+    if channels is None:
+        channels=[(Path(f"{letter}:/roots-cache"),1) for letter in ("C","R","U") if Path(f"{letter}:/").is_dir()]
+        if not channels:channels=[(model.parent/"roots-cache",1)]
+    planned=plan_cache_channels(model.stat().st_size,channels)
+    for directory,_ in planned:
+        directory.mkdir(parents=True,exist_ok=True)
+    args=[str(Path(engine).resolve(strict=True)),"prepare-map",str(model),str(manifest)]
+    for directory,weight in planned:
+        args += [str(directory),str(weight)]
+    print(f"single_map_preparing=yes lanes={len(planned)} logical_bytes={model.stat().st_size}",flush=True)
+    start=time.perf_counter()
+    subprocess.run(args,check=True)
+    if not matching_map(model,manifest):
+        raise ValueError("New RootsMap failed geometry/sample verification")
+    print(f"single_map_prepared=yes path={manifest} seconds={time.perf_counter()-start:.3f}",flush=True)
+    return manifest
 
 def hardware():
     exe=shutil.which("nvidia-smi")
@@ -497,7 +571,12 @@ def optimize_single(a):
         print(f"single_optimizer_reused=yes selected={profile['selected']}",flush=True)
         return 0
     roots=a.search_root or [Path("R:/models"),Path("U:/models"),Path("C:/models")]
-    chosen=discover_map(a.model,roots,a.map)
+    requested=Path(a.map).resolve() if a.map else None
+    chosen=discover_map(a.model,roots,requested if requested and requested.exists() else None)
+    if requested and not requested.exists() and chosen is not None:
+        raise ValueError("A matching map already exists; use it rather than duplicate the cache")
+    if chosen is None and not a.no_build_map:
+        chosen=prepare_map(a.engine,a.model,requested or Path(a.model).resolve().with_suffix(".rootsmap"),a.cache_channel)
     if chosen:
         print(f"single_map_discovered=yes path={chosen}",flush=True)
     elif a.require_map:
@@ -650,6 +729,8 @@ def main():
     one.add_argument("--routes",nargs="+",choices=tuple(STRIPED_ROUTES),default=["striped-pipe-workers-64","striped-pipe-q4","striped-pipe-q8"])
     one.add_argument("--logs",type=Path)
     one.add_argument("--require-map",action="store_true")
+    one.add_argument("--no-build-map",action="store_true",help="Only use existing maps; never allocate a new disk cache")
+    one.add_argument("--cache-channel",nargs=2,metavar=("DIRECTORY","WEIGHT"),action="append")
     run=sub.add_parser("run-profile",help="Run the selected single-model route without tuning again")
     run.add_argument("--profile",required=True,type=Path)
     run.add_argument("--prompt")
