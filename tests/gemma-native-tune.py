@@ -98,8 +98,32 @@ def main():
             complete = bool(code == 0 and r.get("request_completed") and r.get("fast_observed")
                             and not r.get("error") and t.get("prompt_n") and t.get("predicted_n")
                             and t.get("prompt_per_second") and t.get("predicted_per_second"))
+            storage = r.get("startup_storage") or {}
+            read_ms = storage.get("read_ms")
+            fast_bytes = storage.get("fast_bytes")
+            ingress = fast_bytes / read_ms / 1e6 if fast_bytes and read_ms and read_ms > 0 else None
+            inference_ok = bool(r.get("request_completed") and not r.get("error")
+                                and t.get("prompt_n") and t.get("predicted_n"))
+            reasons = []
+            if not inference_ok: reasons.append("inference incomplete")
+            if not policy.startswith("ordinary"):
+                if not r.get("rootsmap_used"): reasons.append("RootsMap not observed")
+                if not r.get("no_weight_reload"): reasons.append("no-reload check not satisfied")
+                if not policy.startswith("mapped") and not r.get("device_local_observed"):
+                    reasons.append("device-local publication not observed")
+                if policy.startswith("shared") and not r.get("shared_storage_observed"):
+                    reasons.append("shared storage not qualified")
+            if not r.get("native_no_stream_observed"): reasons.append("native no-stream check not satisfied")
+            for key in ("native_loader_warning","shared_storage_warning","adaptive_schedule_warning"):
+                if r.get(key): reasons.append(r[key])
+            if not complete and not reasons: reasons.append("smoke qualification or process exit failed")
             row = dict(config=name, policy=policy, repeat=rep+1, batch=b, ubatch=u,
                        depth=depth, chunk_kib=chunk, ok=complete, exit_code=code,
+                       inference_ok=inference_ok, qualification_notes=reasons,
+                       storage_read_ms=read_ms, gpu_ingress_gbps=ingress,
+                       fallback_bytes=storage.get("fallback_bytes"),
+                       no_weight_reload=r.get("no_weight_reload"),
+                       native_no_stream=r.get("native_no_stream_observed"),
                        startup_ms=startup, request_ms=request,
                        total_ms=startup+request if startup is not None and request is not None else None,
                        prompt_tokens=t.get("prompt_n"), output_tokens=t.get("predicted_n"),
@@ -108,18 +132,20 @@ def main():
                        shared_storage=r.get("shared_storage_observed"), gpu_bytes=r.get("striped_gpu_bytes"),
                        host_bytes=r.get("striped_host_bytes"), finish_reason=r.get("finish_reason"),
                        response_hash=hashlib.sha256(r.get("text","").encode()).hexdigest() if complete else None,
-                       error=r.get("error") or (None if complete else "unqualified run; inspect console.log"),
+                       error=r.get("error") or (None if complete else "; ".join(reasons)),
                        folder=str(folder))
             rows.append(row)
             (root/"runs.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
-            print(json.dumps({k: row[k] for k in ("ok","startup_ms","prompt_tps","generation_tps","output_tokens","error")}),flush=True)
+            print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","error")}),flush=True)
             time.sleep(a.pause)
     summary = []
     for name, *_ in configs:
         group = [r for r in rows if r["config"] == name and r["ok"]]
-        item = dict(config=name, passed=len(group), attempted=a.repeat)
-        for key in ("startup_ms","prompt_tps","generation_tps","total_ms"):
+        observed = [r for r in rows if r["config"] == name and r["inference_ok"]]
+        item = dict(config=name, passed=len(group), attempted=a.repeat, inference_completed=len(observed))
+        for key in ("startup_ms","prompt_tps","generation_tps","total_ms","gpu_ingress_gbps"):
             item[key] = median(group,key)
+        item["unqualified_generation_tps"] = median([r for r in observed if not r["ok"]],"generation_tps")
         item["prompt_counts"] = ",".join(map(str,sorted({r["prompt_tokens"] for r in group})))
         item["output_counts"] = ",".join(map(str,sorted({r["output_tokens"] for r in group})))
         item["unique_responses"] = len({r["response_hash"] for r in group})
