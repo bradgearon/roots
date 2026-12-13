@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <sstream>
 #include <limits>
+#include <future>
+#include <array>
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -63,7 +65,7 @@ struct Package{
     std::string mode;
     std::vector<Spec> list;
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
-    explicit Package(const fs::path& path):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
+    explicit Package(const fs::path& path,bool speed=false):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
         auto start=Clock::now();
         std::ifstream f(dir/"package.rct",std::ios::binary);
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
@@ -71,14 +73,29 @@ struct Package{
             magic=="RPK1"&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
             count>0&&count<=217&&file_bytes>0&&file_bytes<=16ull*1024*1024*1024&&selection_bytes<=1024*1024,
             "invalid RPK1 package manifest");
-        check_digest(base,file_bytes,base_hash);check_digest(dir/"selection.txt",selection_bytes,selection_hash);
+        check_digest(dir/"selection.txt",selection_bytes,selection_hash);
         list=specs(dir/"selection.txt");require(list.size()==count,"package selection extent");
+        struct FileCheck{fs::path path;std::uint64_t size;std::string hash;};
+        std::vector<FileCheck> files{{base,file_bytes,base_hash}};
         for(unsigned j=0;j<count;++j){
             unsigned id=0;std::uint64_t n=0;std::string hash;
             require(bool(f>>id>>n>>hash)&&id==list[j].id&&n>0&&n<=256*1024*1024,"package image manifest");
-            check_digest(image_path(weights,id),n,hash);archive_bytes+=n;
+            files.push_back({image_path(weights,id),n,hash});archive_bytes+=n;
         }
         require(!(f>>magic),"package trailing data");
+        const auto verify_start=Clock::now();
+        // Independent bounded readers; never bypass SHA-256. The base is
+        // assigned its own lane and archives are striped across two lanes.
+        if(speed){
+            std::array<std::future<void>,3> jobs;
+            for(unsigned lane=0;lane<jobs.size();++lane)jobs[lane]=std::async(std::launch::async,[&,lane]{
+                for(std::size_t i=lane;i<files.size();i+=3)check_digest(files[i].path,files[i].size,files[i].hash);
+            });
+            for(auto& job:jobs)job.get();
+        }else for(const auto& item:files)check_digest(item.path,item.size,item.hash);
+        const double verify_ms=ms(verify_start);
+        std::cerr<<"rct_exec_verify_io=yes lanes="<<(speed?3:1)<<" bytes="<<file_bytes+archive_bytes
+            <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?(file_bytes+archive_bytes)/verify_ms/1e6:0)<<" physical_io_measured=no\n";
         list=adapt(std::move(list),base);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
         std::cerr<<"rct_exec_package_verified=yes matrices="<<list.size()<<" mode="<<mode
@@ -91,7 +108,7 @@ struct Options{
     std::string prompt;
     unsigned limit=128,ctx=512,seed=42;
     float temperature=0;
-    bool interactive=false,smoke=false,chat=false,help=false;
+    bool interactive=false,smoke=false,chat=false,help=false,speed=false,speed_test=false;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
@@ -114,18 +131,22 @@ static Options options(int argc,char** argv){
         else if(a=="--chat")o.chat=true;
         else if(a=="--interactive")o.interactive=true;
         else if(a=="--self-test")o.smoke=true;
+        else if(a=="--speed")o.speed=true;
+        else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
     require(!(o.smoke&&(!o.prompt.empty()||o.interactive||o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
+    require(!(o.speed_test&&(o.smoke||o.interactive||o.chat||!o.prompt.empty())),"conflicting speed test options");
     if(o.smoke){o.prompt="Explain why trees need sunlight in two simple sentences.";o.limit=32;o.temperature=0;o.ctx=512;}
+    if(o.speed_test){o.prompt="Write a short C++ hello world.";o.limit=96;o.temperature=0;o.ctx=1024;}
     if(o.prompt.empty()&&!o.smoke)o.interactive=true;
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat]\n"
-        <<"              [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--self-test] [--help]\n"
         <<"Defaults: package next to executable, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --chat applies the model's supported chat template.\n";
 }
@@ -155,6 +176,11 @@ struct Generator{
     roots_rct_omit_state state;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<Whole> native;
+    std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
+    unsigned resident_context_size=0;
+    std::vector<Token> last_tokens;
+    double last_tps=0,last_wall_tps=0;
+    unsigned last_decoded=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg):p(pkg){
         require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
@@ -171,17 +197,32 @@ struct Generator{
         auto after=free_gpu();
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
+        const double load_ms=ms(start);
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
-            <<" load_ms="<<ms(start)<<" original_q8_required=no\n";
+            <<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
+            <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
+            <<" physical_io_measured=no original_q8_required=no\n";
     }
     unsigned generate(const Options& opt,const std::string& prompt){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat);
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
-        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
-        require(bool(ctx),"generation context");
+        const auto context_start=Clock::now();
+        const bool reused=opt.speed&&resident_ctx&&resident_context_size==opt.ctx;
+        std::unique_ptr<llama_context,decltype(&llama_free)> local_ctx(nullptr,llama_free);
+        llama_context* ctx=nullptr;
+        if(opt.speed){
+            if(!reused){resident_ctx.reset();resident_ctx.reset(llama_init_from_model(model.get(),cp));resident_context_size=opt.ctx;}
+            ctx=resident_ctx.get();
+        }else{local_ctx.reset(llama_init_from_model(model.get(),cp));ctx=local_ctx.get();}
+        require(ctx,"generation context");
+        // Each request remains independent: retire previous GPU work and
+        // clear logical KV state while retaining context allocations.
+        if(reused){llama_synchronize(ctx);auto mem=llama_get_memory(ctx);require(mem,"generation decoder memory");llama_memory_clear(mem,false);}
+        std::cerr<<"rct_exec_context=yes reused="<<(reused?"yes":"no")<<" context_ms="<<ms(context_start)<<"\n";
+        last_tokens.clear();last_tps=0;last_wall_tps=0;last_decoded=0;
         auto* v=llama_model_get_vocab(model.get());unsigned nv=llama_vocab_n_tokens(v);
         require(nv>0&&nv<1000000,"generation vocabulary");
         std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
@@ -196,7 +237,7 @@ struct Generator{
         const auto begin_requests=native->requests;
         unsigned batches=0;
         auto decode=[&](std::vector<Token>& batch){
-            auto before=native->requests;native->decode(ctx.get(),batch);++batches;
+            auto before=native->requests;native->decode(ctx,batch);++batches;
             require(native->requests-before==p.list.size(),"generation compressed projection coverage");
             if(native->audit){
                 for(auto& e:native->entries)require(e.seen==e.s.ops,"generation native audit coverage");
@@ -210,14 +251,16 @@ struct Generator{
             std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
         }
         double prefill=ms(start),decode_ms=0;
+        const auto generation_start=Clock::now();
         unsigned generated=0,decoded=0;
         bool eog=false;
         std::size_t text_bytes=0;
         for(unsigned j=0;j<opt.limit;++j){
-            auto* logits=llama_get_logits_ith(ctx.get(),-1);require(logits,"generation logits");
+            auto* logits=llama_get_logits_ith(ctx,-1);require(logits,"generation logits");
             for(unsigned k=0;k<nv;++k)require(std::isfinite(logits[k]),"generation nonfinite logits");
-            Token id=llama_sampler_sample(sampler.get(),ctx.get(),-1);
+            Token id=llama_sampler_sample(sampler.get(),ctx,-1);
             require(id>=0&&unsigned(id)<nv,"generation token ID");
+            last_tokens.push_back(id);
             if(llama_vocab_is_eog(v,id)){eog=true;break;}
             std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
             if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
@@ -228,9 +271,12 @@ struct Generator{
         }
         std::cout<<'\n';std::cout.flush();
         require(native->requests-begin_requests==std::uint64_t(batches)*p.list.size(),"generation final coverage");
+        const double wall=ms(generation_start);
+        last_tps=decode_ms>0?decoded*1000/decode_ms:0;
+        last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
-            <<" decode_tps="<<(decode_ms>0?decoded*1000/decode_ms:0)
+            <<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
             <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0\n";
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
         return generated;
@@ -243,8 +289,16 @@ int main(int argc,char** argv)try{
     if(o.help){runnable::help();return 0;}
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
-    runnable::Package p(o.package);runnable::Generator run(p);
-    if(o.interactive){
+    runnable::Package p(o.package,o.speed);runnable::Generator run(p);
+    if(o.speed_test){
+        // One warmup plus one timed identical request. Keep the normal
+        // EOG policy, all numerical checks, and compressed graph coverage.
+        run.generate(o,o.prompt);auto reference=run.last_tokens;
+        run.generate(o,o.prompt);
+        require(run.last_decoded>=8&&reference==run.last_tokens,"speed host repeated token parity or insufficient decode coverage");
+        std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<run.last_tps
+            <<" generation_wall_tps="<<run.last_wall_tps<<" target_tps=160 target_met="<<(run.last_tps>=160?"yes":"no")<<"\n";
+    }else if(o.interactive){
         std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
         std::string prompt;
         while(std::cerr<<"> "&&std::getline(std::cin,prompt)){

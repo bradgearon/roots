@@ -139,6 +139,8 @@ def main():
                 "Qualified Spark hybrid: original Q8 GGUF is not required.\n"
                 "Run run.cmd --prompt \"Explain why the sky is blue.\" --tokens 96\n"
                 "Run run.cmd without arguments for independent interactive prompts.\n"
+                "Run run.cmd --speed for resident context reuse and bounded parallel package verification.\n"
+                "Run run.cmd --speed-test for a warmed token-parity and 160 TPS measurement.\n"
                 "The package requires the installed RTX 5080 CUDA driver/toolkit and MSVC runtime.\n"
                 "base.gguf retains the conventional Q4/Q6 tensors on disk; selected payloads are not loaded into VRAM.\n"
                 "No model training or teacher model is used at generation time.\n",encoding="utf-8")
@@ -148,7 +150,7 @@ def main():
         cuda=os.environ.get("CUDA_PATH")
         if cuda:env["PATH"]=str(pathlib.Path(cuda)/"bin")+os.pathsep+str(pathlib.Path(cuda)/"bin"/"x64")+os.pathsep+env.get("PATH","")
         print(f"rct_exec_test_start=yes mode={mode} matrices={len(selected)} reencoding=no",flush=True)
-        run(trial_dir/"roots-rct.exe","--self-test")
+        run(trial_dir/"roots-rct.exe","--speed-test")
         if trial_dir==stage:os.replace(stage,package)
         # Publish the stable launcher only after actual generation succeeds.
         current=package_root/"run-current.cmd"

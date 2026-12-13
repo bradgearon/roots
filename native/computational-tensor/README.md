@@ -610,3 +610,19 @@ base GGUF retains original Q4 payloads on disk even when those
 matrices are omitted from VRAM; this is a runnable model directory, not
 a single self-contained PE with all weights embedded. Existing CUDA
 and MSVC runtime libraries are required. All files remain local.
+
+
+## Resident executable speed mode
+
+The packaged roots-rct generator accepts `--speed` for independent prompts
+with a retained decoder context and resident compressed weights. It clears
+logical KV state between requests, retains allocation capacity and uses the
+existing hash-bound selected compressed matrix runtime. Startup verification
+uses up to three bounded file readers; SHA-256 and the per-file byte extent
+remain mandatory. It reports verification throughput and logical model load
+throughput separately. Neither value is physical NVMe bandwidth or proof of
+12 GB/s loading. The focused worker runs `--speed-test` (one warmup, one
+identical request, greedy token parity and a 160 TPS goal). The goal is
+reported, not a correctness gate. No new compression, no runtime mode
+promotion without existing qualification, no request EOS changes, and no
+model upload. Physical striping and RAX/DMA host integration remain separate.
