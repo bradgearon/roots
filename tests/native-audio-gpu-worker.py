@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", pathlib.Path(__file__).resolve().parents[1]))
 BUILD = ROOT / "build" / "audio-worker"
@@ -95,13 +96,31 @@ def main():
     print("full_context_checkpoint_qualification_started=yes",flush=True)
     qualify_fixture(exe,FIXTURE,log.with_suffix(".checkpoint.log"),whisper)
     print("grasshoppah_checkpoint_context_validated=yes",flush=True)
+    # Reference audio stays local. Use an ephemeral fixture and private raw log.
+    reference=pathlib.Path(os.environ.get("ROOTS_AUDIO_REFERENCE") or r"U:\roots-vulkan\elusiaa_clone.wav")
+    if reference.is_file():
+        with tempfile.TemporaryDirectory(prefix="roots-native-policy-",dir=local) as temp:
+            policy_fixture=pathlib.Path(temp)/"policy.bin"
+            with log.with_suffix(".policy-prepare.log").open("w",encoding="utf-8") as prep:
+                subprocess.run([sys.executable,str(ROOT/"tests/prepare-audio-native-fixture.py"),
+                    "--reference",str(reference),"--whisper-model",str(whisper),"--offset","0",
+                    "--full-context","--encoder-blocks","32","--decoder-prompt","50258,50259,50360,50364",
+                    "--decode-steps","2","--text-only","--output",str(policy_fixture)],
+                    cwd=ROOT,stdout=prep,stderr=subprocess.STDOUT,check=True)
+            qualify_fixture(exe,policy_fixture,log.with_suffix(".generation.log"),whisper,128)
+            print("grasshoppah_text_generation_validated=yes",flush=True)
+    else:
+        print("grasshoppah_text_generation_skipped=reference_not_visible",flush=True)
 
 
-def qualify_fixture(exe,fixture,log,checkpoint=None):
-    full = decode = loaded = False
+
+def qualify_fixture(exe,fixture,log,checkpoint=None,generate=0):
+    full = decode = loaded = generated = False
     command=[str(exe),"--fixture",str(fixture),"--repeat","3","--graph","--gpu-only"]
     if checkpoint:
         command += ["--checkpoint",str(checkpoint)]
+    if generate:
+        command += ["--generate",str(generate)]
     with log.open("w", encoding="utf-8", newline="") as out:
         with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
@@ -113,6 +132,9 @@ def qualify_fixture(exe,fixture,log,checkpoint=None):
                     print(line, flush=True)
                 if re.fullmatch(r"whisper_checkpoint_ranges_loaded=yes tensors=\d+ fp16_bytes=[1-9]\d* staged_dma_bytes=\d+ physical_read=\d+ unbuffered=\d+ setup_ms=[\d.eE+-]+",line):
                     loaded=True
+                if re.fullmatch(r"whisper_generation_complete=yes tokens=\d+ stop=(eot|limit) scalar_d2h_bytes=\d+ payload_h2d=0 elapsed_ms=[\d.eE+-]+",line):
+                    generated=True
+                    print(line,flush=True)
                 if re.fullmatch(r"real_audio_fixture_validated=yes frames=3000 mels=\d+ normalization=window_global", line):
                     full = True
                 if re.fullmatch(r"whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes", line):
@@ -124,6 +146,8 @@ def qualify_fixture(exe,fixture,log,checkpoint=None):
         raise SystemExit("Full-context or resident decode completion marker missing")
     if checkpoint and not loaded:
         raise SystemExit("Original FP16 checkpoint range marker missing")
+    if generate and not generated:
+        raise SystemExit("Generation completion marker missing")
 
 
 if __name__ == "__main__":
