@@ -10,6 +10,9 @@
 #include <limits>
 #include <future>
 #include <array>
+#include <atomic>
+#include <thread>
+#include <windows.h>
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -45,6 +48,67 @@ static std::string digest(const fs::path& path){
 static void check_digest(const fs::path& p,std::uint64_t n,const std::string& hash){
     require(hash.size()==64&&fs::is_regular_file(p)&&fs::file_size(p)==n&&digest(p)==hash,"package file size/hash mismatch");
 }
+
+// Keep the base file open without write/delete sharing until the verified
+// data is consumed. File-backed pages are shared with the Windows cache;
+// no second full-model heap allocation and no persisted verification bypass.
+struct VerifiedMapping {
+    HANDLE file=INVALID_HANDLE_VALUE,mapping=nullptr;
+    const unsigned char* data=nullptr;
+    std::uint64_t bytes=0;
+    VerifiedMapping(const fs::path& path,std::uint64_t n):bytes(n){
+        try{
+            file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+            require(file!=INVALID_HANDLE_VALUE,"verified base open");
+            LARGE_INTEGER actual{};
+            require(GetFileSizeEx(file,&actual)&&actual.QuadPart>=0&&std::uint64_t(actual.QuadPart)==n,"verified base size");
+            require(n&&n<=SIZE_MAX,"verified base address extent");
+            mapping=CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr);
+            require(mapping!=nullptr,"verified base mapping");
+            data=static_cast<const unsigned char*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,0));
+            require(data!=nullptr,"verified base view");
+        }catch(...){close();throw;}
+    }
+    void close()noexcept{
+        if(data){UnmapViewOfFile(data);data=nullptr;}
+        if(mapping){CloseHandle(mapping);mapping=nullptr;}
+        if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);file=INVALID_HANDLE_VALUE;}
+    }
+    ~VerifiedMapping(){close();}
+    VerifiedMapping(const VerifiedMapping&)=delete;VerifiedMapping& operator=(const VerifiedMapping&)=delete;
+};
+static std::string hash_span(const unsigned char* data,std::size_t n){
+    require(data&&n&&n<=ULONG_MAX,"block hash extent");
+    Sha256 h;
+    status(BCryptHashData(h.hash,const_cast<PUCHAR>(data),ULONG(n),0));
+    unsigned char value[32];status(BCryptFinishHash(h.hash,value,sizeof(value),0));
+    constexpr char alphabet[]="0123456789abcdef";
+    std::string hex;hex.reserve(64);for(auto b:value){hex+=alphabet[b>>4];hex+=alphabet[b&15];}return hex;
+}
+static unsigned verify_blocks(const VerifiedMapping& m,std::uint64_t block,
+                             const std::vector<std::string>& expected){
+    require(block>=1024*1024&&block<=32ull*1024*1024&&
+        (block&(block-1))==0&&expected.size()==(m.bytes+block-1)/block,"block manifest geometry");
+    unsigned lanes=std::min<unsigned>({8u,std::max(1u,std::thread::hardware_concurrency()),unsigned(expected.size())});
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> bad{false};
+    std::vector<std::future<void>> jobs;
+    for(unsigned j=0;j<lanes;++j)jobs.emplace_back(std::async(std::launch::async,[&]{
+        try{
+            while(!bad.load(std::memory_order_relaxed)){
+                auto i=next.fetch_add(1,std::memory_order_relaxed);
+                if(i>=expected.size())return;
+                auto offset=std::uint64_t(i)*block,n=std::min(block,m.bytes-offset);
+                require(hash_span(m.data+std::size_t(offset),std::size_t(n))==expected[i],"base block SHA-256 mismatch");
+            }
+        }catch(...){bad.store(true,std::memory_order_relaxed);throw;}
+    }));
+    for(auto& job:jobs)job.get();
+    require(!bad.load(),"base block verification failed");
+    return lanes;
+}
+
 static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path){
     gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
     auto file=path.string();
@@ -65,14 +129,15 @@ static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path){
 struct Package{
     fs::path dir,base,weights;
     std::string mode;
+    std::unique_ptr<VerifiedMapping> verified_base;
     std::vector<Spec> list;
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
-    explicit Package(const fs::path& path,bool speed=false):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
+    explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
         auto start=Clock::now();
         std::ifstream f(dir/"package.rct",std::ios::binary);
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
-            magic=="RPK1"&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
+            (magic=="RPK1"||magic=="RPK2")&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
             count>0&&count<=217&&file_bytes>0&&file_bytes<=16ull*1024*1024*1024&&selection_bytes<=1024*1024,
             "invalid RPK1 package manifest");
         check_digest(dir/"selection.txt",selection_bytes,selection_hash);
@@ -84,11 +149,31 @@ struct Package{
             require(bool(f>>id>>n>>hash)&&id==list[j].id&&n>0&&n<=256*1024*1024,"package image manifest");
             files.push_back({image_path(weights,id),n,hash});archive_bytes+=n;
         }
+        std::uint64_t block_bytes=0,block_count=0;
+        std::vector<std::string> block_hashes;
+        const bool rpk2=magic=="RPK2";
+        if(rpk2){
+            require(bool(f>>block_bytes>>block_count)&&block_bytes>=1024*1024&&block_bytes<=32ull*1024*1024&&
+                (block_bytes&(block_bytes-1))==0&&block_count==(file_bytes+block_bytes-1)/block_bytes&&block_count<=16384,
+                "RPK2 block table extent");
+            for(std::uint64_t i=0;i<block_count;++i){
+                std::string hash;require(bool(f>>hash)&&hash.size()==64&&hash.find_first_not_of("0123456789abcdef")==std::string::npos,
+                    "RPK2 block hash");block_hashes.push_back(std::move(hash));
+            }
+        }
         require(!(f>>magic),"package trailing data");
         const auto verify_start=Clock::now();
-        // Independent bounded readers; never bypass SHA-256. The base is
-        // assigned its own lane and archives are striped across two lanes.
-        if(speed){
+        unsigned lanes=1;
+        if(rpk2&&!legacy_load){
+            verified_base=std::make_unique<VerifiedMapping>(base,file_bytes);
+            // Archive verification is independent of base block verification.
+            auto archives=std::async(std::launch::async,[&]{
+                for(std::size_t i=1;i<files.size();++i)check_digest(files[i].path,files[i].size,files[i].hash);
+            });
+            lanes=verify_blocks(*verified_base,block_bytes,block_hashes)+1;
+            archives.get();
+        }else if(speed){
+            lanes=3;
             std::array<std::future<void>,3> jobs;
             for(unsigned lane=0;lane<jobs.size();++lane)jobs[lane]=std::async(std::launch::async,[&,lane]{
                 for(std::size_t i=lane;i<files.size();i+=3)check_digest(files[i].path,files[i].size,files[i].hash);
@@ -96,8 +181,9 @@ struct Package{
             for(auto& job:jobs)job.get();
         }else for(const auto& item:files)check_digest(item.path,item.size,item.hash);
         const double verify_ms=ms(verify_start);
-        std::cerr<<"rct_exec_verify_io=yes lanes="<<(speed?3:1)<<" bytes="<<file_bytes+archive_bytes
-            <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?(file_bytes+archive_bytes)/verify_ms/1e6:0)<<" physical_io_measured=no\n";
+        std::cerr<<"rct_exec_verify_io=yes lanes="<<lanes<<" bytes="<<file_bytes+archive_bytes
+            <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?(file_bytes+archive_bytes)/verify_ms/1e6:0)
+            <<" strategy="<<(verified_base?"mapped_block_sha256":"whole_file_sha256")<<" physical_io_measured=no\n";
         list=adapt(std::move(list),base);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
         std::cerr<<"rct_exec_package_verified=yes matrices="<<list.size()<<" mode="<<mode
@@ -110,7 +196,7 @@ struct Options{
     std::string prompt;
     unsigned limit=128,ctx=512,seed=42;
     float temperature=0;
-    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false;
+    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
@@ -135,6 +221,8 @@ static Options options(int argc,char** argv){
         else if(a=="--interactive")o.interactive=true;
         else if(a=="--self-test")o.smoke=true;
         else if(a=="--speed")o.speed=true;
+        else if(a=="--load-test"){o.load_test=true;o.speed=true;}
+        else if(a=="--legacy-load")o.legacy_load=true;
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
@@ -149,7 +237,7 @@ static Options options(int argc,char** argv){
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
-        <<"              [--speed] [--speed-test] [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n";
 }
@@ -179,6 +267,8 @@ struct Generator{
         require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
         for(auto& s:p.list)state.weights.emplace(s.name,roots_rct_weight_spec{s.rows,s.cols,s.bytes,int(s.type),s.ops});
         auto start=Clock::now();auto before=free_gpu();
+        const bool mapped=bool(p.verified_base);
+        if(mapped){state.verified_base=p.verified_base->data;state.verified_bytes=p.verified_base->bytes;}
         {
             auto prev=roots_rct_omit_set(&state);
             struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
@@ -186,6 +276,8 @@ struct Generator{
         }
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
+        if(mapped)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
+        state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
         native=std::make_unique<Whole>(p.list,p.weights);
         auto after=free_gpu();
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
@@ -193,7 +285,8 @@ struct Generator{
         const double load_ms=ms(start);
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
-            <<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
+            <<" verified_reused_bytes="<<state.verified_read_bytes<<" verified_read_calls="<<state.verified_read_calls
+            <<" gpu_pinned_upload_mib="<<(mapped?8:1)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
             <<" physical_io_measured=no original_q8_required=no\n";
     }
@@ -329,7 +422,13 @@ int main(int argc,char** argv)try{
     if(o.help){runnable::help();return 0;}
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
-    runnable::Package p(o.package,o.speed);runnable::Generator run(p);
+    auto startup_start=Clock::now();
+    runnable::Package p(o.package,o.speed,o.legacy_load);runnable::Generator run(p);
+    const double startup_ms=ms(startup_start);
+    std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
+        <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
+        <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
+    if(o.load_test)return 0;
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
         // One warmup plus one timed identical request. Keep the normal

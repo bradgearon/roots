@@ -10,6 +10,8 @@ struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;};
 struct roots_rct_omit_state {
     std::map<std::string,roots_rct_weight_spec> weights;
     uint64_t omitted_bytes=0,reserved_bytes=0,skipped_bytes=0,allocations=0,skipped=0;
+    const unsigned char* verified_base=nullptr;
+    uint64_t verified_bytes=0,verified_read_bytes=0,verified_read_calls=0;
 };
 inline bool roots_rct_omitted(const ggml_tensor* t) noexcept {
     while(t){if(t->flags&ROOTS_RCT_OMITTED)return true;t=t->view_src;}return false;

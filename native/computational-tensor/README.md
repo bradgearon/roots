@@ -713,3 +713,31 @@ or broad sweeps. Disk package still contains the Q4 base
 payloads; reported savings are logical active weights, not
 disk bytes. The manual chat/executable suites still rebuild
 the original twelve-matrix profile if explicitly requested.
+
+## RPK2 fast verified startup
+
+The local terminal showed 2.18 s of full-file hashing plus 0.96 s
+of model loading, about 3.17 s combined for 2.469 GB active weights.
+RPK2 adds independent 8 MiB SHA-256 base-file blocks generated only
+after verifying the original full SHA-256. Every block is verified
+on every startup. Eight bounded CPU workers hash one read-only
+Windows file mapping while another checks the archive files.
+A read-only file handle prevents writes/deletes until consumption.
+The pinned model-loader path reuses those verified mapped bytes in
+eight 8 MiB pinned transfer buffers and retains CUDA event ordering;
+host and synchronous fallback reads use the same bounds-checked view.
+Omitted original tensors still have no physical backing. This avoids
+the second explicit base-file payload read, not all memory copies.
+It is not GPUDirect Storage or a guarantee of 12 GB/s physical NVMe I/O.
+RPK1 remains supported; --legacy-load uses the old full-file hash
+and loader path for comparison. --load-test stops after initialization.
+
+The focused worker migrates the currently published package (including
+any completed expansion) without changing its weights. It measures
+one legacy load and one new load plus the three existing actual-answer
+tests. The comparison is warm-cache, not a cold disk benchmark.
+Publish only if startup is at least 10% faster, the mapped data was
+actually consumed, and all three answers pass. Preserve the existing
+launcher on rejection. The manual expand suite retains the previous
+compression experiment; its v1 package selection is intended for
+RPK1 baselines. No automatic retries or calibration runs here.

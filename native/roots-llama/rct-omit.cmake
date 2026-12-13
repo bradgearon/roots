@@ -64,6 +64,85 @@ if(found EQUAL -1)
   message(FATAL_ERROR "RCT pinned loader read anchor changed")
 endif()
 string(REPLACE "${old}" "${new}" source "${source}")
+
+# Only the RPK2 executable supplies an already verified read-only view.
+# Keep all original tensor layout, CUDA backend events and transfer APIs.
+set(old [=[    constexpr size_t n_buffers = 4;]=])
+set(new [=[    auto * roots_state = roots_rct_omit_current();
+    const bool roots_verified = roots_state && roots_state->verified_base;
+    if (roots_verified && (files.size() != 1 || use_mmap || check_tensors)) {
+        throw std::runtime_error("RCT verified read path requires a single eager GGUF");
+    }
+    auto roots_read = [&](void * dst, size_t offset, size_t bytes) {
+        if (!roots_verified || offset > roots_state->verified_bytes ||
+            bytes > roots_state->verified_bytes - offset) {
+            throw std::runtime_error("RCT verified read outside file");
+        }
+        std::memcpy(dst, roots_state->verified_base + offset, bytes);
+        roots_state->verified_read_bytes += bytes;
+        ++roots_state->verified_read_calls;
+    };
+    const size_t n_buffers = roots_verified ? 8 : 4;]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned upload staging anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;]=])
+set(new [=[    const size_t buffer_size = roots_verified ? 8 * 1024 * 1024 :
+        (alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024);]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned buffer size anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(cur->data, n_size);]=])
+set(new [=[                if (roots_verified) roots_read(cur->data, weight->offs, n_size);
+                else {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned host read anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                    alignment = file->read_alignment();]=])
+set(new [=[                    alignment = roots_verified ? 1 : file->read_alignment();]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned read alignment anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                    file->seek(aligned_offset, SEEK_SET);]=])
+set(new [=[                    if (!roots_verified) file->seek(aligned_offset, SEEK_SET);]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned seek anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);]=])
+set(new [=[                        if (roots_verified) roots_read(reinterpret_cast<void *>(ptr_dest_aligned), aligned_offset + bytes_read, read_size);
+                        else file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned upload read anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(read_buf.data(), n_size);]=])
+set(new [=[                    if (roots_verified) roots_read(read_buf.data(), weight->offs, n_size);
+                    else {
+                        file->seek(weight->offs, SEEK_SET);
+                        file->read_raw(read_buf.data(), n_size);
+                    }]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned fallback read anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+
 set(prefix [=[#include "roots-rct-omit.h"
 static thread_local roots_rct_omit_state * rct_omit_state = nullptr;
 extern "C" roots_rct_omit_state* roots_rct_omit_set(roots_rct_omit_state* next) noexcept {
