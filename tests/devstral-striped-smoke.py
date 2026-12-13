@@ -447,10 +447,12 @@ def main():
             before=log.read_bytes()
             offset=len(before)
             start=time.perf_counter()
+            report["request_start_epoch_s"]=time.time()
             if chat_body is not None:
                 with request("/v1/chat/completions",chat_body,a.timeout) as response:
                     result=json.load(response)
                 elapsed=(time.perf_counter()-start)*1000
+                report["request_end_epoch_s"]=time.time()
                 if result.get("error"): raise RuntimeError(str(result["error"]))
                 choices=result.get("choices") or []
                 if not choices: raise RuntimeError("chat response has no choices")
@@ -490,6 +492,7 @@ def main():
                         parts.append(part);tokens.extend(ids)
                         print(part,end="",flush=True)
                 print(flush=True)
+                report["request_end_epoch_s"]=time.time()
                 report.update(request_ms=(time.perf_counter()-start)*1000,ttft_ms=ttft,
                               text="".join(parts),tokens=tokens)
                 if final is None or ttft is None or not final.get("tokens_predicted"):
