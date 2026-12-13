@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Focused generation diagnosis by default; executable, runtime or rebuild on request'
+        description: 'Focused chat-calibrated compression expansion; chat, executable, runtime or rebuild on request'
         type: choice
-        options: [focused, executable, runtime, whole, full]
+        options: [focused, chat, executable, runtime, whole, full]
         default: focused
       rebuild_preferred:
         description: 'Recreate the locally cached preferred RFF1 archive'
@@ -139,7 +139,7 @@ jobs:
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/executable-worker.py || exit /b 1
       - name: Qualify actual Jinja chat and publish only a passing executable
-        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chat'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
@@ -147,6 +147,15 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/generation-worker.py || exit /b 1
+      - name: Expand qualified compression with real chat calibration and answer gates
+        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/chat-expand-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |

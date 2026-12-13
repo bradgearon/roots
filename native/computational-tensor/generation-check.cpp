@@ -109,12 +109,114 @@ static void cases(llama_model* m,Whole* native,const char* label){
     test(m,native,label,"What is the capital of France? Answer with the city name only.",true,0,24,"chat-capital");
     test(m,native,label,"Explain why trees need sunlight in two simple sentences.",true,0,96,"chat-explanation");
 }
+
+// New compression candidates use actual assistant activations. Balance
+// the 64 rows across four distinct chats instead of filling the capture
+// from the first raw completion.
+static void capture_chat(const char* model,const fs::path& catalog,const fs::path& dir){
+    auto list=specs(catalog);require(!list.empty()&&list.size()<=8,"chat capture matrix extent");
+    auto m=open_model(model);auto* vocab=llama_model_get_vocab(m.get());
+    auto stops=roots::rct::chat::turn_stops(m.get(),true);
+    std::vector<std::vector<std::vector<float>>> balanced(list.size());
+    const char* prompts[]={
+        "Describe how a bicycle brake works in three short sentences.",
+        "Translate to German: The morning train crossed the river.",
+        "Write a short C++ example that initializes a vector of integers.",
+        "Explain the difference between evaporation and condensation."
+    };
+    for(auto prompt:prompts){
+        Capture p(list);
+        auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
+        cp.cb_eval=Capture::cb;cp.cb_eval_user_data=&p;
+        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(m.get(),cp),llama_free);
+        require(bool(ctx),"chat calibration context");
+        auto x=runnable::prompt_tokens(m.get(),prompt,true);
+        require(x.size()<=128,"chat calibration prompt extent");
+        for(unsigned j=0;j<32;++j){
+            auto st=llama_decode(ctx.get(),llama_batch_get_one(x.data(),int(x.size())));
+            llama_synchronize(ctx.get());if(p.failure)std::rethrow_exception(p.failure);
+            require(st==0,"chat calibration decode");
+            auto* logits=llama_get_logits_ith(ctx.get(),-1);require(logits,"chat calibration logits");
+            auto n=llama_vocab_n_tokens(vocab);
+            Token id=Token(std::max_element(logits,logits+n)-logits);
+            if(roots::rct::chat::stop(vocab,id,stops))break;
+            x={id};
+        }
+        for(std::size_t i=0;i<list.size();++i){
+            require(!p.bad[i]&&p.all[i].ops==1&&p.samples[i].size()>=16,"chat calibration observed matrix coverage");
+            auto& rows=p.samples[i];
+            // Spread the samples over both prefill and generated positions.
+            for(unsigned j=0;j<16;++j)balanced[i].push_back(std::move(rows[j*(rows.size()-1)/15]));
+        }
+    }
+    for(std::size_t i=0;i<list.size();++i){
+        auto& s=list[i];require(balanced[i].size()==64,"chat calibration balanced rows");
+        std::ofstream f(act_path(dir,s.id),std::ios::binary|std::ios::trunc);
+        std::uint32_t h[]={0x31484352,64,s.cols};
+        f.write(reinterpret_cast<char*>(h),sizeof(h));
+        for(auto& row:balanced[i])write(f,row);
+        f.close();require(bool(f),"chat calibration write");
+    }
+    save_specs(list,dir/"selected.txt");
+    std::cout<<"rct_chat_capture=yes matrices="<<list.size()<<" samples_per_matrix=64 calibration_prompts=4"
+        <<" reserved_last_prompt_rows=16 actual_chat_generation=yes\n";
+}
+static void suite(const fs::path& dir){
+    runnable::Package p(dir,true);runnable::Generator gen(p);
+    runnable::Options o;o.speed=true;o.chat=true;o.ctx=512;o.temperature=0;
+    struct Case{const char* name;const char* prompt;unsigned limit;};
+    const Case cases[]={
+        {"multiply","What is 13 times 6? Return only the number.",24},
+        {"capital","What is the capital of Japan? Return only the city name.",24},
+        {"sorting","Put these words in alphabetical order. Return only the lowercase words separated by commas: pear, apple, banana.",32},
+        {"database","Explain what a database index does and why it is useful, in two or three sentences.",128},
+        {"code","Write a C++ function named add that takes two int arguments and returns their sum. Return only the code.",96}
+    };
+    unsigned passed=0,terminated=0,nonrepeating=0,decoded=0;
+    double total_decode_ms=0;
+    for(unsigned i=0;i<5;++i){
+        o.limit=cases[i].limit;
+        auto n=gen.generate(o,cases[i].prompt);
+        auto text=runnable::normalized_answer(gen.last_text);
+        bool answer=false;
+        if(i==0)answer=text=="78"||text=="78.";
+        else if(i==1)answer=text=="tokyo"||text=="tokyo.";
+        else if(i==2){
+            std::string compact;for(char c:text)if(!std::isspace(static_cast<unsigned char>(c)))compact+=c;
+            answer=compact=="apple,banana,pear"||compact=="apple,banana,pear.";
+        }else if(i==3){
+            answer=n>=16&&runnable::contains_word(text,"index")&&
+                (text.find("search")!=std::string::npos||text.find("lookup")!=std::string::npos||
+                 text.find("retriev")!=std::string::npos||text.find("find")!=std::string::npos||
+                 text.find("quer")!=std::string::npos);
+        }else{
+            answer=text.find("add(")!=std::string::npos&&runnable::contains_word(text,"int")&&
+                runnable::contains_word(text,"return")&&text.find('+')!=std::string::npos;
+        }
+        bool coherent=runnable::no_repetition(gen.last_tokens);
+        bool ok=answer&&coherent&&gen.last_eog;
+        passed+=ok;terminated+=gen.last_eog;nonrepeating+=coherent;
+        // Use the two substantive, warmed answers for the speed comparison.
+        if(i>=3&&gen.last_tps>0){decoded+=gen.last_decoded;total_decode_ms+=1000.0*gen.last_decoded/gen.last_tps;}
+        std::cout<<"rct_chat_suite_case=yes case="<<cases[i].name<<" answer_check="<<(answer?"yes":"no")
+            <<" nonrepeating="<<(coherent?"yes":"no")<<" turn_terminated="<<(gen.last_eog?"yes":"no")
+            <<" passed="<<(ok?"yes":"no")<<"\n";
+    }
+    std::cout<<std::setprecision(10)<<"rct_chat_suite=yes matrices="<<p.list.size()
+        <<" passed="<<passed<<" total=5 terminated="<<terminated<<" nonrepeating="<<nonrepeating
+        <<" measured_decode_tokens="<<decoded<<" decode_tps="<<(total_decode_ms>0?decoded*1000.0/total_decode_ms:0)
+        <<" logical_weight_bytes="<<gen.logical_bytes<<" quality_qualified="<<(passed==5?"yes":"no")<<std::endl;
+}
 }
 int main(int argc,char** argv)try{
-    require(argc==3,"usage: rct-generation-check original-q8.gguf package-directory");
+    require(argc==3||argc==5,"usage: rct-generation-check original-q8.gguf package-directory | --capture-chat model catalog dir | --suite package-directory");
     SetConsoleOutputCP(CP_UTF8);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    std::string mode=argv[1];
+    if(mode=="--capture-chat"){require(argc==5,"chat capture args");generation_check::capture_chat(argv[2],argv[3],argv[4]);return 0;}
+    if(mode=="--suite"){require(argc==3,"chat suite args");generation_check::suite(argv[2]);return 0;}
+    require(argc==3,"chat diagnostic args");
     runnable::Package p(argv[2]);
     {auto m=open_model(argv[1]);generation_check::cases(m.get(),nullptr,"q8");}
     {auto base=p.base.string();auto m=open_model(base.c_str());generation_check::cases(m.get(),nullptr,"q4");}

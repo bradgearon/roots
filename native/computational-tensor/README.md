@@ -677,3 +677,39 @@ the token budget without a turn stop. Only then update run-current.cmd.
 This small functional gate is not a broad accuracy benchmark. No
 weights are re-encoded and existing packages are preserved on failure.
 --speed is retained, and the self-test exercises reused contexts.
+
+## Chat-calibrated compression expansion
+
+Run 49153298809 confirmed actual Jinja chat on Q8, Q4 and the
+12-matrix hybrid. All three executable answer/termination tests
+passed, with 186.2 decode TPS on the explanatory answer and
+2,468,904,152 logical active weight bytes. The working package
+and launcher are published. The next focused worker tests a
+bounded expansion, not another whole-model compression run.
+
+Five additional independent chat tasks (arithmetic, capital,
+sorting, database explanation and a short C++ function) first
+qualify the current 12-matrix control. These use exact answers
+or limited lexical/syntax sanity checks, natural turn termination
+and repetition checks; not general semantic or code correctness.
+If that control passes, encode the next eight ranked FFN
+candidates using the existing dense residual format. Capture
+64 balanced input rows from four different correctly rendered
+chat prompts, including generated assistant positions, with
+the last prompt's 16 rows reserved for residual validation.
+Keep the existing 12 archives immutable. Reuse completed
+new archives by source, template, encoder and baseline hashes.
+
+Screen eight additional matrices, then four only on measured
+quality or speed rejection. Require all five new answers,
+natural stop, less active weight memory and warm decode TPS
+at least 90% of baseline and 160 when baseline reaches 160
+(otherwise 95% of baseline). Then run the original three
+functional tests through the actual installed executable.
+Publish a new versioned package and atomically update the
+launcher only on acceptance, refusing concurrent changes.
+No new quantized base file, shader changes, automated retry
+or broad sweeps. Disk package still contains the Q4 base
+payloads; reported savings are logical active weights, not
+disk bytes. The manual chat/executable suites still rebuild
+the original twelve-matrix profile if explicitly requested.
