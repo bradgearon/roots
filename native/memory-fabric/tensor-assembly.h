@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -79,7 +79,7 @@ struct instruction {
 };
 // The trusted owner may explicitly authorize a larger bounded work budget.
 // The original default remains unchanged, and tensor extents stay bounded.
-inline constexpr uint64_t max_program_work=uint64_t(1)<<38;
+inline constexpr uint64_t max_program_work=uint64_t(1)<<41;
 struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work;size_t register_budget=max_registers; };
 inline bool unary(op o) noexcept {
     return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu||o==op::gelu||o==op::tanh||o==op::sin;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -141,6 +141,14 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);
     if(i.matrix!=assembly::matrix_route::automatic||d.type!=dtype::f32||d.rank!=2)
         throw std::invalid_argument("transformer output/policy");
+    if(i.code==op::window_pack){
+        const auto count=a.elements();
+        if(i.b!=none||a.type!=dtype::f32||!std::isfinite(i.imm)||i.imm<1||
+           i.imm>16777216||std::floor(i.imm)!=i.imm||d.shape[1]>count||
+           d.shape[0]-1>(count-d.shape[1])/uint64_t(i.imm)||overlaps(d.address,a.address))
+            throw std::invalid_argument("window pack geometry");
+        return d.elements();
+    }
     if(i.code==op::token_gather){
         const auto& id=reg(p,i.b);
         if(i.imm!=0||d.shape[0]!=1||a.type!=dtype::f32||a.rank!=2||a.shape[1]!=d.shape[1]||
@@ -394,6 +402,12 @@ inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
 }
 inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
     const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
+    if(i.code==op::window_pack){
+        const uint64_t stride=uint64_t(i.imm),width=v.shape[1];
+        for(uint64_t row=0;row<v.shape[0];++row)
+            std::memcpy(d+row*width*4,a+row*stride*4,width*4);
+        return;
+    }
     if(i.code==op::token_gather){
         float id=read_f32(ptr[i.b],0);
         const auto& table=reg(p,i.a);
