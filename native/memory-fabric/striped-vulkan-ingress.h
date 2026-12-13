@@ -65,7 +65,7 @@ public:
                     const auto k=std::min<bytes>(chunk_,length);
                     if(++count>1048576)throw std::length_error("striped native GPU request limit");
                     lanes[lane].push_back({raw?in.unbuffered_handle():in.buffered_handle(),
-                        raw?in.alignment():size_t(1),{src,buffer,dst,k}});
+                        raw?in.alignment():size_t(1),{src,buffer,dst,k},lane});
                     src+=k;dst+=k;length-=k;
                 }
             };

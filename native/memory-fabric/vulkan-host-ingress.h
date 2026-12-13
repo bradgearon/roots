@@ -6,6 +6,10 @@
 #include "windows-ingress.h"
 #include "vulkan-provider.h"
 #include "arena-provider.h"
+#include "striped-read-scheduler.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
@@ -49,7 +53,7 @@ class vulkan_host_ingress {
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
-    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;};
+    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
         return (n+a-1)/a*a;
@@ -164,6 +168,18 @@ class vulkan_host_ingress {
     void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined){
         const auto depth=lanes_*2;
         std::size_t next=0,reading=0,copying=0;
+        const char* policy=std::getenv("WDS_NVME_STRIPED_SCHEDULE");
+        size_t lane_count=0;
+        bool eligible=mode==pass::combined&&!pieces.empty();
+        for(const auto& p:pieces){
+            if(p.lane>=16){eligible=false;break;}
+            lane_count=std::max(lane_count,p.lane+1);
+        }
+        std::unique_ptr<striped_read_scheduler> scheduler;
+        if(eligible&&lane_count>1&&policy&&!std::strcmp(policy,"adaptive")){
+            scheduler=std::make_unique<striped_read_scheduler>(lane_count);
+            for(size_t i=0;i<pieces.size();++i)scheduler->add(pieces[i].lane,i,pieces[i].length);
+        }
         auto occupancy=[&]{
             r.peak_pending=std::max(r.peak_pending,reading);
             r.peak_gpu_pending=std::max(r.peak_gpu_pending,copying);
@@ -221,6 +237,7 @@ class vulkan_host_ingress {
             s.state=slot_state::free;--reading;
             if(!ok||got!=p.length)throw std::runtime_error("rolling host read failed: "+std::to_string(ok?ERROR_HANDLE_EOF:error));
             (p.unbuffered?r.unbuffered:r.buffered)+=got;
+            if(scheduler)scheduler->complete(p.lane,got);
             if(mode!=pass::storage_only)submit_copy(j);return true;
         };
         auto cancel_and_join=[&]() noexcept{
@@ -246,11 +263,12 @@ class vulkan_host_ingress {
                 // Refill all free slots before consuming other completions.
                 for(std::size_t j=0;j<depth&&next<pieces.size();++j){
                     auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
-                    const auto& p=pieces[next];
+                    const size_t index=scheduler?scheduler->take(chunk_):next;
+                    const auto& p=pieces[index];
                     if(mode==pass::gpu_only||mode==pass::gpu_fill){s.piece_index=next++;submit_copy(j);progress=true;continue;}
                     if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
                     s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
-                    s.file=p.source!=INVALID_HANDLE_VALUE?p.source:(p.unbuffered?raw:normal);s.piece_index=next;
+                    s.file=p.source!=INVALID_HANDLE_VALUE?p.source:(p.unbuffered?raw:normal);s.piece_index=index;
                     const auto t=clock::now();
                     const BOOL ok=ReadFile(s.file,host_+host_size(bytes(j)*chunk_),DWORD(p.length),nullptr,&s.ov);
                     const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
@@ -285,6 +303,15 @@ class vulkan_host_ingress {
                 }
             }
         }catch(...){cancel_and_join();throw;}
+        if(scheduler){
+            for(size_t i=0;i<scheduler->size();++i){
+                if(scheduler->planned(i)!=scheduler->completed(i))
+                    throw std::runtime_error("striped scheduler incomplete lane");
+                std::fprintf(stderr,"striped scheduler=adaptive lane=%zu planned_bytes=%llu completed_bytes=%llu peak_pending=%zu peak_pending_bytes=%llu\n",
+                    i,(unsigned long long)scheduler->planned(i),(unsigned long long)scheduler->completed(i),
+                    scheduler->peak(i),(unsigned long long)scheduler->peak_bytes(i));
+            }
+        }
     }
     void initialize(uint32_t family){
         if(imported_host_)initialize_imported();else initialize_mapped();
@@ -393,7 +420,7 @@ public:
     // Multiple independently opened shard handles share the same rolling
     // staging slots. Order is supplied by the caller (normally round robin).
     // All handles and destination allocations outlive this synchronous call.
-    struct native_source_range {HANDLE file;size_t alignment;native_range range;};
+    struct native_source_range {HANDLE file;size_t alignment;native_range range;size_t lane=SIZE_MAX;};
     gpu_ingress_result load_native_sources(const std::vector<native_source_range>& ranges){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||ranges.empty())throw std::invalid_argument("multi-source rolling ingress configuration");
@@ -418,7 +445,7 @@ public:
             for(bytes at=0;at<r.length;){
                 auto k=std::min<bytes>(chunk_,r.length-at);
                 if(pieces.size()>=1048576)throw std::length_error("multi-source plan too large");
-                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file});at+=k;
+                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file,entry.lane});at+=k;
             }
         }
         gpu_ingress_result result(address{});

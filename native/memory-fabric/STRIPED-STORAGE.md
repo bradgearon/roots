@@ -158,3 +158,18 @@ bandwidth. The aggregate uses total bytes divided by common wall time.
 The suggested weights must be validated by a later end-to-end layout
 test. Optional -Gpu runs the existing native Vulkan publication test
 separately. No production loader changes in this diagnostic.
+
+### Adaptive physical-lane admission (experimental)
+
+Set WDS_NVME_STRIPED_SCHEDULE=adaptive to compare completion-driven lane
+admission against the original round-robin order. Both the standalone
+native GPU benchmark and RootsMap GPU publication use the same path.
+Raw and buffered reads share a lane ID; each lane keeps its FIFO order.
+The scheduler uses actual requested bytes per lane as relative admission
+weights, and reevaluates outstanding read slots on each refill. It does
+not measure bandwidth online or enlarge the global staging ring.
+Only multi-lane combined ingress is affected; original order remains the
+default. Per-lane peak pending and completed bytes are logged to stderr.
+This assumes the caller's destination extents are disjoint, as in the
+existing striped publication paths. No extra storage reads, readback,
+or prewarm. Hardware qualification pending.

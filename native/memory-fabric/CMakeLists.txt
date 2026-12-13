@@ -77,3 +77,7 @@ if(ROOTS_MEMORY_FABRIC_VULKAN)
 endif()
 add_test(NAME memory-fabric-striped-hello COMMAND roots-striped-hello hello "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME memory-fabric-striped-aligned COMMAND roots-striped-hello hello-io "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(roots-striped-scheduler-check striped-scheduler-check.cpp)
+target_link_libraries(roots-striped-scheduler-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-striped-scheduler COMMAND roots-striped-scheduler-check)

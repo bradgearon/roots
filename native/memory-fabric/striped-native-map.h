@@ -45,7 +45,7 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
                     auto len=std::min<bytes>(chunk,n);
                     if(++count>1048576)throw std::length_error("RootsMap request limit");
                     lanes[it->lane].push_back({unbuffered?source.unbuffered_handle():source.buffered_handle(),
-                        unbuffered?align:size_t(1),{s,r.buffer,d,len}});
+                        unbuffered?align:size_t(1),{s,r.buffer,d,len},it->lane});
                     s+=len;d+=len;n-=len;
                 }
             };
