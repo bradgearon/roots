@@ -282,9 +282,10 @@ class live_paged_weights {
         int at=0;
         for(;at<n;++at){
             if(full_ffn(backend,nodes+at,n-at)){
-                auto ids=dependencies(nodes+at,4);uint64_t charge=0;
+                const int count=native_pair_.ffn_nodes();
+                auto ids=dependencies(nodes+at,count);uint64_t charge=0;
                 for(auto id:ids)if(!pinned(id))charge+=entries_[id]->charge;
-                if(charge<=cap){if(at)return at;return 4;}
+                if(charge<=cap){if(at)return at;return count;}
             }
             if(native_pair_enabled_&&native_pair_.eligible(backend,device_,device_buffer_,nodes+at,n-at)){
                 auto pair_ids=dependencies(nodes+at,2);
@@ -516,7 +517,7 @@ class live_paged_weights {
     static int dispatch_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& self=*static_cast<live_paged_weights*>(p);
         try{
-            if(c==4&&self.full_ffn(b,n,c)){self.native_pair_.run_ffn(b,n);return 1;}
+            if(c==self.native_pair_.ffn_nodes()&&self.full_ffn(b,n,c)){self.native_pair_.run_ffn(b,n);return 1;}
             if(!self.native_pair_enabled_||c!=2||!self.native_pair_.eligible(b,self.device_,self.device_buffer_,n,c))return 0;
             self.native_pair_.run(b,n,self.native_ordered_);return 1;
         }catch(...){self.failure_=std::current_exception();return -1;}
@@ -524,11 +525,12 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic")
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic",bool ffn_profile=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
          pack_enabled_(pack),native_ffn_enabled_(ffn),window_limit_(window),pin_limit_(pin),global_(std::move(global)),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         native_pair_.set_down_route(std::move(down_route));
+        native_pair_.set_profile(ffn_profile);
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){

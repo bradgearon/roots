@@ -513,3 +513,14 @@ route dispatches and require exact token parity. Submission time is not
 GPU kernel time. The GRASSHOPPAH suite compares stock, ordered pair,
 and all three FFN routes, and packed versus unpacked paging at identical
 budgets. Throughput is a measurement, not a correctness gate.
+
+### FFN stage isolation and event diagnostics
+
+`--native-ffn-down-b stock` fuses the gate/up/GEGLU three-node region
+only and leaves the next down projection in the normal GGML graph.
+The same whole-graph raw-output lifetime checks apply. The native
+launch count is one per fused region, not one per complete FFN.
+`--native-ffn-profile-b 1` records CUDA events around native stages;
+reports aggregate elapsed GPU stream time after inference retirement.
+Stock down time is excluded. Event instrumentation can perturb timing,
+so compare uninstrumented runs for throughput. Defaults unchanged.

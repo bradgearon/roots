@@ -40,6 +40,7 @@ struct options {
     int page_first_b=0,page_count_b=2,page_budget_b_mib=96;
     bool native_pair_b=false,native_pair=false,native_ffn_b=false;
     std::string native_ffn_down_b="generic";
+    bool native_ffn_profile_b=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -52,7 +53,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --page-pack-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --page-pack-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -64,6 +65,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--native-ffn-profile-b")o.native_ffn_profile_b=number(v,0,1)!=0;
         else if(k=="--native-ffn-down-b")o.native_ffn_down_b=v;
         else if(k=="--native-ffn-b")o.native_ffn_b=number(v,0,1)!=0;
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
@@ -116,8 +118,8 @@ options parse(int argc,char** argv){
             throw std::invalid_argument("global paging requires two stock dense Gemma catalogs, weights mode, no fixed pins/native overrides, global cap >= local cap");
         o.page_pool_b=true;
     }
-    if(o.native_ffn_down_b!="generic"&&o.native_ffn_down_b!="warp"&&o.native_ffn_down_b!="vector")throw std::invalid_argument("unknown FFN down route");
-    if(o.native_ffn_down_b!="generic"&&!o.native_ffn_b)throw std::invalid_argument("FFN down route requires native FFN");
+    if(o.native_ffn_down_b!="generic"&&o.native_ffn_down_b!="warp"&&o.native_ffn_down_b!="vector"&&o.native_ffn_down_b!="stock")throw std::invalid_argument("unknown FFN down route");
+    if((o.native_ffn_down_b!="generic"||o.native_ffn_profile_b)&&!o.native_ffn_b)throw std::invalid_argument("FFN down route requires native FFN");
     if(o.native_ffn_b){o.native_pair_b=true;o.native_stream_b=true;}
     if(o.native_stream_b&&!o.native_pair_b)throw std::invalid_argument("native stream requires native pair");
     if((o.page_pack_b||o.page_pool_b||o.page_dma_b||o.page_prefetch_b||o.page_window_b_mib||o.page_pin_b_mib)&&
@@ -300,7 +302,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b,opt_.global_page,opt_.native_ffn_down_b);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b,opt_.global_page,opt_.native_ffn_down_b,opt_.native_ffn_profile_b);
             paging_->configure(mp,devices[0]);
         }
 #endif

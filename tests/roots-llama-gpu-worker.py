@@ -60,8 +60,20 @@ def main():
         ("ffn", SPARK, ["--native-ffn-b","1"], ["live_native_ffn"]),
         ("ffn-warp", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","warp"], ["live_native_ffn"]),
         ("ffn-vector", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","vector"], ["live_native_ffn"]),
+        ("ffn-hybrid", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","stock"], ["live_native_ffn"]),
+        ("ffn-vector-profile", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","vector","--native-ffn-profile-b","1"], ["live_native_ffn","live_native_ffn_profile"]),
+        ("ffn-hybrid-profile", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","stock","--native-ffn-profile-b","1"], ["live_native_ffn","live_native_ffn_profile"]),
         ("global", GEMMA, paging + ["--global-page-mib","1536","--page-pack-b","1"], ["live_global_page","live_page"]),
     ]
+    # Near-resident sweep: quantify whether packing crosses the full
+    # residency threshold without increasing the global GPU footprint.
+    for budget in (4096, 5120):
+        args = ["--page-b","weights","--page-budget-b-mib",str(budget),
+                "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1"]
+        for packed in (False, True):
+            cases.append((f"{'packed' if packed else 'unpacked'}-{budget}", SPARK,
+                          args + (["--page-pack-b","1"] if packed else []),
+                          ["live_page","live_page_dma"] + (["live_page_pack"] if packed else [])))
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
     local.mkdir(parents=True, exist_ok=True)
     failures = []
