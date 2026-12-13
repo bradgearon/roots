@@ -3785,3 +3785,28 @@ Edit-Source 'src/llama-graph.cpp' 'roots_qwen2_early_prompt_graph_v1' {
 const bool roots_early_prompt_graph_v2=(arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3 || arch==LLM_ARCH_QWEN2) && // roots_qwen2_early_prompt_graph_v1
 '@
 }
+
+# Qwen2 diagnostic only: prepare unbiased Q/K/V projections during ingress.
+# The normal Qwen2 graph still evaluates its own projections and biases.
+# Do not publish the raw QKV cache for live reuse or admit the layer chain.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_raw_qkv_probe_v1' {
+    param($s)
+    Replace-One $s '    // roots_early_qkv_v1: raw Mistral3 first-layer projections only.' @'
+    // roots_qwen2_raw_qkv_probe_v1: pre-bias projections, diagnostic only.
+    if (arch==LLM_ARCH_QWEN2 && std::getenv("WDS_NVME_EARLY_QKV") &&
+        !std::getenv("WDS_NVME_EARLY_QKV_REUSE") && !std::getenv("WDS_NVME_EARLY_LAYER") &&
+        !roots_parallel_host_scope_v1.early_prompt_tokens.empty() &&
+        hparams.f_embedding_scale==0.0f && hparams.n_embd_inp()==hparams.n_embd &&
+        hparams.f_clamp_kqv==0.0f && hparams.n_layer()>0) {
+        auto& l=layers[0];
+        if (l.attn_norm && l.wq && l.wk && l.wv && !l.wqkv &&
+            !l.wq_s && !l.wk_s && !l.wv_s &&
+            hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty() &&
+            prec_policy.prec_src1.empty() && prec_policy.prec_acc.empty()) {
+            roots_parallel_host_scope_v1.early_qkv_weights={l.attn_norm,l.wq,l.wk,l.wv};
+            roots_parallel_host_scope_v1.early_qkv_eps=hparams.f_norm_rms_eps;
+        }
+    }
+    // roots_early_qkv_v1: raw Mistral3 first-layer projections only.
+'@
+}
