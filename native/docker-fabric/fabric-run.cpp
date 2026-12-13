@@ -75,6 +75,64 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     for(size_t index=0;index<p.commands.size();++index){
         const auto& c=p.commands[index];
         const auto* serial_mode=std::getenv("ROOTS_FABRIC_SERIAL_SEGMENTS");
+        if(c.chain&&!ram&&!(serial_mode&&std::string_view(serial_mode)=="1")){
+            const auto start=clock_type::now();
+            size_t end=index;
+            std::vector<fabric::native_binding> bindings;
+            std::vector<std::vector<cuda_allocation::graph_op>> stages;
+            size_t stage_id=0,descriptors=0;
+            bool uses_bank=false,defines_bank=false;
+            for(;end<p.commands.size()&&p.commands[end].chain==c.chain;++end){
+                const auto& item=p.commands[end];
+                if(item.stage!=stage_id){
+                    stage_id=item.stage;stages.emplace_back();
+                }
+                auto& stage=stages.back();
+                if(item.code==ca::op::reg_add){
+                    uses_bank=true;
+                    stage.push_back({SIZE_MAX,6,static_cast<uint32_t>(item.ra),static_cast<uint32_t>(item.rb),static_cast<uint32_t>(item.rd)});
+                    ++descriptors;continue;
+                }
+                const bool write=item.code!=ca::op::reduce_reg;
+                uint32_t opcode=0,mul=0,add=0,slot=0;
+                if(item.code==ca::op::exec){
+                    auto f=assembly::compile(item.instructions);mul=f.mul;add=f.add;
+                }else if(item.code==ca::op::fill){
+                    opcode=1;add=static_cast<uint32_t>(item.value);
+                }else if(item.code==ca::op::reduce_reg){
+                    uses_bank=defines_bank=true;opcode=2;slot=static_cast<uint32_t>(item.rd);
+                }else if(item.code==ca::op::exec_reg){
+                    uses_bank=true;opcode=item.value==1?4:5;slot=static_cast<uint32_t>(item.ra);
+                }else throw std::logic_error("invalid graph command");
+                rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
+                    stage.push_back({bindings.size(),opcode,mul,add,slot});
+                    bindings.push_back({h,n,write});++descriptors;
+                });
+            }
+            if(uses_bank&&!bank){
+                if(!defines_bank)throw std::logic_error("missing graph register bank");
+                bank.emplace(memory.allocate(hw,ca::register_bytes));
+            }
+            if(uses_bank)bindings.push_back({*bank,ca::register_bytes,true});
+            cuda_allocation::graph_execution result;
+            try{
+                memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+                    result=cuda_allocation::execute_graph(spans,bindings,stages,uses_bank);
+                });
+            }catch(const std::exception& e){
+                throw std::runtime_error("graph starting line "+std::to_string(c.line)+": "+e.what());
+            }
+            log<<"graph="<<c.chain<<" dispatch=stream_graph commands="<<end-index
+               <<" stages="<<stages.size()<<" descriptors="<<descriptors
+               <<" kernel_launches="<<result.launches<<" completion_waits="<<result.completion_waits
+               <<" zero_operations="<<result.zero_operations<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
+               <<" scalar_readback_bytes=0 cache_hit="<<(result.cache_hit?"yes":"no")
+               <<" setup_ms="<<result.setup_ms<<" enqueue_ms="<<result.enqueue_ms
+               <<" wait_ms="<<result.wait_ms<<" elapsed_ms="
+               <<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
+               <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
+            index=end-1;continue;
+        }
         if(c.batch&&!ram&&!(serial_mode&&std::string_view(serial_mode)=="1")){
             const auto start=clock_type::now();
             size_t end=index;
@@ -425,7 +483,7 @@ int main(int argc,char** argv){
         std::cout<<"dependency_waves="<<g.waves<<" max_width="<<g.max_width<<'\n';
         if(!validate){admit(p,ram,false);fabric memory;add_backend(memory,ram,budget*ca::mib);publications registry;execute(memory,p,ram,std::cout,registry);}
         else{
-            if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<" batch="<<p.commands[i].batch<<'\n';
+            if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<" batch="<<p.commands[i].batch<<" graph="<<p.commands[i].chain<<" stage="<<p.commands[i].stage<<'\n';
             std::cout<<"validated=source-only\n";
         }
         return 0;
