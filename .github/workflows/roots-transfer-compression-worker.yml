@@ -1,0 +1,89 @@
+name: RCP1 GPU transfer compression worker
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/memory-fabric/transfer-compression/**'
+      - 'native/computational-tensor/**'
+      - '.github/workflows/roots-transfer-compression-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-transfer-compression-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    # Owner-only branch; never execute fork or pull-request code.
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Verify intended runner
+        run: |
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+          nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv || exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and execute CPU and RTX 5080 CUDA qualification
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "RCP_CMAKE=cmake"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCP_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          "%RCP_CMAKE%" -S native/memory-fabric/transfer-compression -B "%RCP_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_MEMORY_FABRIC_TRANSFER_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%RCP_CMAKE%" --build "%RCP_BUILD%" --config Release --parallel 4 || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-compression-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-compression-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-stream-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-compressed-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-compressed-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-graph-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-graph-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-adaptive-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-rate-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-rag-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-rag-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-compressed-codec-contract.exe" || exit /b 1
+          echo rcp_gpu_worker_validated=yes
+      - name: Qualify merged RCT and shared GGUF importer
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "RCP_CMAKE=cmake"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCP_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/merged-fixture-check.py || exit /b 1
+          "%RCP_CMAKE%" -S native/computational-tensor -B "%RCP_BUILD%\rct" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%RCP_CMAKE%" --build "%RCP_BUILD%\rct" --config Release --target rct-rcp-bridge rct-ffn-executable --parallel 4 || exit /b 1
+          "%RCP_BUILD%\rct\Release\rct-rcp-bridge.exe" --self-test || exit /b 1
+          echo merged_rct_rac_qualification=yes
+      - name: Measure actual local Spark Q8_0 weight slice
+        env:
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-affine-fixture.py "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-affine-fixture.py "%RCP_BUILD%\spark-second.bin" --exclude blk.0.ffn_down.weight --rows 512 --cols 512 || exit /b 1
+          "%RCP_BUILD%\Release\roots-rag-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-second.bin" "%RCP_BUILD%\spark-chain.rag" || exit /b 1
+      - name: Remove temporary local weight fixtures
+        if: always()
+        run: |
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          if exist "%RCP_BUILD%\spark-float.bin" del "%RCP_BUILD%\spark-float.bin"
+          if exist "%RCP_BUILD%\spark-q8.bin" del "%RCP_BUILD%\spark-q8.bin"
+          if exist "%RCP_BUILD%\spark-second.bin" del "%RCP_BUILD%\spark-second.bin"
+          if exist "%RCP_BUILD%\spark-chain.rag" del "%RCP_BUILD%\spark-chain.rag"
