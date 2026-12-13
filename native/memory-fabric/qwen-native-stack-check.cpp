@@ -6,6 +6,10 @@
 #include <iostream>
 #include <chrono>
 #include <iomanip>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 using namespace roots::memory;
 namespace t=compute::tensor;
 namespace a=t::audio;
@@ -27,14 +31,19 @@ struct object{
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        require(argc==4,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT");
+        const bool serve=argc==5&&std::string(argv[4])=="--serve";
+        require(argc==4||serve,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT [--serve]");
+#ifdef _WIN32
+        if(serve){_setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);}
+#endif
+        std::ostream& diag=serve?std::cerr:std::cout;
         const auto model=std::filesystem::u8path(argv[1]);auto size=std::filesystem::file_size(model);
         reader r(std::filesystem::u8path(argv[2]));char magic[8];r.read(magic,8);const bool codes=!std::memcmp(magic,"RFQST03",8);const bool codec=codes||!std::memcmp(magic,"RFQST02",8);require(codec||!std::memcmp(magic,"RFQST01",8),"Qwen fixture magic");
         const uint64_t rows=r.u32(),d=r.u32(),ff=r.u32(),nq=r.u32(),nk=r.u32(),hd=r.u32(),layers=r.u32(),vocab=r.u32();
         const float eps=r.scalar(),theta=r.scalar();const auto repeat=std::stoul(argv[3]);
         const uint64_t input_width=codec?r.u32():d,window=codec?r.u32():rows;
         require(input_width&&input_width<=4096&&window&&window<=2048,"codec window or input geometry");
-        require(rows&&rows<=8&&d&&d<=4096&&ff&&ff<=32768&&nq&&nq<=64&&nk&&nk<=nq&&nq%nk==0&&hd&&hd<=256&&hd%2==0&&layers&&layers<=48&&vocab&&vocab<=65536&&repeat&&repeat<=100&&std::isfinite(eps)&&eps>0&&std::isfinite(theta)&&theta>0,"Qwen geometry");
+        require(rows&&rows<=(serve&&codes?32:8)&&d&&d<=4096&&ff&&ff<=32768&&nq&&nq<=64&&nk&&nk<=nq&&nq%nk==0&&hd&&hd<=256&&hd%2==0&&layers&&layers<=48&&vocab&&vocab<=65536&&repeat&&repeat<=100&&std::isfinite(eps)&&eps>0&&std::isfinite(theta)&&theta>0,"Qwen geometry");
         const uint64_t qw=nq*hd,kw=nk*hd;
         t::program p;p.register_budget=t::max_batch_registers;p.work_budget=t::max_program_work;
         std::vector<object> objects;
@@ -115,11 +124,12 @@ int main(int argc,char** argv){
             auto weight=allocate(t::dtype::f32,shape[0],shape[1],std::move(repeated)),dest=out(shape[0],shape[1]);
             a::emit(p,op,dest,input,weight);return dest;
         };
-        uint16_t x=t::none;
+        uint16_t x=t::none,live_codes=t::none;
+        require(!serve||codes,"codec session requires RVQ fixture");
         if(codes){
             auto ids=r.floats(rows*16);
             for(float id:ids)require(id>=0&&id<2048&&std::floor(id)==id,"RVQ code ID");
-            auto all_ids=allocate(t::dtype::f32,rows,16,std::move(ids));
+            auto all_ids=allocate(t::dtype::f32,rows,16,std::move(ids));live_codes=all_ids;
             std::vector<uint16_t> groups;
             for(uint64_t group=0;group<2;++group){
                 const uint64_t first=group?1:0,count=group?15:1;
@@ -193,7 +203,7 @@ int main(int argc,char** argv){
             else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
             bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
         }
-        std::cout<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
+        diag<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
         t::cuda_executor::prepared_graph prepared;
@@ -215,7 +225,7 @@ int main(int argc,char** argv){
                         if(std::abs(diff)>.03*(1+std::abs(c.expected[k])))++bad;
                     }
                     auto rel=std::sqrt(sse/std::max(denom,1e-30));
-                    std::cout<<"qwen_stack_check stage="<<j<<" relative_l2="<<rel<<" max_abs="<<max_error<<" mismatches="<<bad<<"\n";
+                    diag<<"qwen_stack_check stage="<<j<<" relative_l2="<<rel<<" max_abs="<<max_error<<" mismatches="<<bad<<"\n";
                     require(rel<=.015&&bad==0,"Qwen stack parity");
                 }
                 if(!codec){
@@ -224,10 +234,25 @@ int main(int argc,char** argv){
                     require(id==float(std::distance(expected.begin(),std::max_element(expected.begin(),expected.end()))),"Qwen raw argmax mismatch");
                 }
             }
-            std::cout<<"qwen_stack_iteration="<<i+1<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms<<" prepared_hit="<<stats.prepared_hits<<" payload_h2d=0 payload_d2h=0\n";
+            diag<<"qwen_stack_iteration="<<i+1<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms<<" prepared_hit="<<stats.prepared_hits<<" payload_h2d=0 payload_d2h=0\n";
         }
-        std::cout<<"qwen_native_stack_validated=yes layers="<<layers<<" rows="<<rows<<" heads="<<nq<<"/"<<nk<<" head_dim="<<hd<<" output_width="<<vocab<<" codec="<<codec<<"\n";
-        if(codes)std::cout<<"qwen_rvq_codec_validated=yes codebooks=16 rows="<<rows<<" output_width="<<vocab<<"\n";
+        diag<<"qwen_native_stack_validated=yes layers="<<layers<<" rows="<<rows<<" heads="<<nq<<"/"<<nk<<" head_dim="<<hd<<" output_width="<<vocab<<" codec="<<codec<<"\n";
+        if(codes)diag<<"qwen_rvq_codec_validated=yes codebooks=16 rows="<<rows<<" output_width="<<vocab<<"\n";
+        if(serve){
+            require(prepared.ready(),"codec graph warmup failed");
+            std::vector<float> ids(rows*16),latent(rows*vocab);
+            auto addr=[&](uint16_t reg){auto v=t::reg(p,reg);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
+            std::cout.write("RQC1",4).flush();
+            for(char command;std::cin.get(command)&&command!='Q';){
+                require(command=='S'&&bool(std::cin.read(reinterpret_cast<char*>(ids.data()),ids.size()*4)),"codec session input");
+                for(float id:ids)require(std::isfinite(id)&&id>=0&&id<2048&&std::floor(id)==id,"codec session code");
+                mem.upload(addr(live_codes),ids.data(),ids.size()*4);
+                t::cuda_stats stats{};require(exec.replay(mem,prepared,stats)&&!stats.payload_h2d&&!stats.payload_d2h,"codec graph replay");
+                mem.download(addr(logits),latent.data(),latent.size()*4);
+                for(float v:latent)require(std::isfinite(v),"codec session nonfinite latent");
+                std::cout.put('K');std::cout.write(reinterpret_cast<char*>(latent.data()),latent.size()*4).flush();
+            }
+        }
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }
