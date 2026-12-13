@@ -32,8 +32,25 @@ endforeach()
 string(SHA256 rfc_compiler_digest "${rfc_compiler_digest}")
 add_executable(rfc-plan rfc-plan.cpp ${rfc_compiler_headers})
 target_compile_definitions(rfc-plan PRIVATE ROOTS_RFC_COMPILER_FINGERPRINT="${rfc_compiler_digest}")
+set(rfc_runtime_inputs
+  "${CMAKE_CURRENT_SOURCE_DIR}/fabric-run.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpu-dispatch.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/rfc-prepared-plan.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/rfc-library-impl.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/rfc-library.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/resident-version.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../memory-fabric/memory-fabric.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../linux-fabric-pager/runtime-cuda-provider.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${rfc_runtime_inputs})
+set(rfc_runtime_digest "")
+foreach(input IN LISTS rfc_runtime_inputs)
+  file(SHA256 "${input}" input_hash)
+  string(APPEND rfc_runtime_digest "${input_hash}")
+endforeach()
+string(SHA256 rfc_runtime_digest "${rfc_runtime_digest}")
 add_executable(fabric-run fabric-run.cpp)
 function(roots_link_runtime target)
+  target_compile_definitions(${target} PRIVATE ROOTS_RFC_RUNTIME_FINGERPRINT="${rfc_runtime_digest}")
   target_link_libraries(${target} PRIVATE Threads::Threads)
   if(WIN32)
     target_link_libraries(${target} PRIVATE bcrypt)
@@ -188,6 +205,7 @@ if(BUILD_TESTING)
   target_link_libraries(rfc-library-check PRIVATE rfc-library)
   if((ROOTS_BACKEND STREQUAL "ram" OR ROOTS_TEST_CUDA) AND NOT ROOTS_LIBRARY_ONLY AND program_path STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/graph-smoke.rfa")
     add_test(NAME library-persistent-context COMMAND rfc-library-check graph)
+    set_tests_properties(library-persistent-context PROPERTIES ENVIRONMENT "ROOTS_RFC_REQUIRE_INTERPRETED=1")
   endif()
   if((ROOTS_BACKEND STREQUAL "ram" OR ROOTS_TEST_CUDA) AND ROOTS_LIBRARY_ONLY AND program_path STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/rfc-resident-smoke.rfa")
     add_test(NAME library-resident-parameters COMMAND rfc-library-check resident)
