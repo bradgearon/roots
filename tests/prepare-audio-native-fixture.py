@@ -34,7 +34,17 @@ def main():
     p.add_argument("--decoder-prompt", help="comma-separated decoder token IDs (1..32); implies decoder-step")
     p.add_argument("--decode-steps", type=int, default=0, help="additional greedy tokens after prompt (0..8)")
     p.add_argument("--full-context", action="store_true", help="centered fixed-context mel input; zero-pad or crop the recording to checkpoint duration")
+    p.add_argument("--text-only", action="store_true", help="suppress non-text special tokens except EOT")
+    p.add_argument("--eot", type=int, default=50257, help="end-of-transcript token")
+    p.add_argument("--suppress", default="", help="additional comma-separated token IDs to suppress")
     a = p.parse_args()
+    if (a.text_only or a.suppress) and not a.decoder_prompt:
+        p.error("token policy requires --decoder-prompt")
+    try:
+        suppress = [int(t.strip()) for t in a.suppress.split(",")] if a.suppress else []
+    except ValueError:
+        p.error("suppression list must contain integers")
+    policy = bool(a.text_only or suppress)
     if not 0 <= a.decode_steps <= 8 or (a.decode_steps and not a.decoder_prompt):
         p.error("decode-steps must be 0..8 and requires --decoder-prompt")
     if a.decoder_prompt:
@@ -197,6 +207,15 @@ def main():
                 if not 1 <= decoder_layers <= 32 or not 1 <= decoder_heads <= 32:
                     p.error("unsupported decoder layers or heads")
                 encoded = x
+                if policy:
+                    if not 0 <= a.eot < vocab or any(not 0 <= t < vocab or t == a.eot for t in suppress):
+                        p.error("invalid EOT or suppression token")
+                    mask = np.zeros((1,vocab),dtype=np.float32)
+                    if a.text_only:
+                        mask[:,a.eot+1:] = -1e9
+                    mask[:,suppress] = -1e9
+                else:
+                    mask = 0
                 # Store each decoder weight once. Later reference steps deliberately
                 # recompute the entire causal prefix, independent of native KV reuse.
                 decoder_weights = {}
@@ -246,9 +265,12 @@ def main():
                     prefix = "decoder."
                     x = norm(x,"ln")
                     logits = (x[-1:].astype(acc_dtype) @ token_table.astype(acc_dtype).T).astype(np.float32)
-                    return x,logits
+                    return x,(logits+mask).astype(np.float32) if policy else logits
                 x,logits = evaluate_decoder(prompt,True)
                 extra.extend((x,token_table,logits))
+                if policy:
+                    extra.append(mask)
+                    print(f"decoder_text_policy=yes eot={a.eot} suppressed={int(np.count_nonzero(mask))}")
                 print(f"decoder_raw_logit_reference=yes vocab={vocab} argmax={int(logits.argmax())}")
                 ids = list(prompt)
                 for step in range(a.decode_steps):
@@ -260,7 +282,7 @@ def main():
     if a.output.resolve() in (a.reference.resolve(),a.whisper_model.resolve()):
         p.error("output would overwrite source")
     with a.output.open("wb") as f:
-        f.write(struct.pack("<8sIII",b"RFAUD7\0\0" if a.decode_steps else b"RFAUD6\0\0" if a.decoder_prompt else b"RFAUD5\0\0" if a.decoder_step else b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
+        f.write(struct.pack("<8sIII",b"RFAUD8\0\0" if policy else b"RFAUD7\0\0" if a.decode_steps else b"RFAUD6\0\0" if a.decoder_prompt else b"RFAUD5\0\0" if a.decoder_step else b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
         if a.encoder_convs:
             f.write(struct.pack("<I",width))
         if a.encoder_block:
@@ -272,8 +294,10 @@ def main():
         if a.decoder_prompt:
             f.write(struct.pack("<I",len(prompt)))
             f.write(struct.pack("<"+"I"*len(prompt),*prompt))
-        if a.decode_steps:
+        if a.decode_steps or policy:
             f.write(struct.pack("<I",a.decode_steps))
+        if policy:
+            f.write(struct.pack("<I",a.eot))
         for v in (pcm,filters,power,logmel,*extra):
             f.write(np.asarray(v,dtype="<f4",order="C").tobytes())
     print(f"native_audio_fixture={a.output} frames={a.frames} mels={mels} offset={a.offset}s samples={n}")
