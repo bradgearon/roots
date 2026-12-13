@@ -67,10 +67,23 @@ jobs:
           "%RCT_CMAKE%" -S native/computational-tensor -B "%RCT_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
           "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench rct-refine-bench --parallel 4 || exit /b 1
           "%RCT_BUILD%\Release\rct-dictionary-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" || exit /b 1
+      - name: Qualify predictive expert residency policy
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/expert-residency.py || exit /b 1
+      - name: Qualify real Spark activation calibration and decoder injection
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-worker.py "%RCT_BUILD%" || exit /b 1
       - name: Qualify optimized scales and executable residuals
         run: |
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
-          "%RCT_BUILD%\Release\rct-refine-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-refined.bin" || exit /b 1
           "%RCT_BUILD%\Release\rct-refine-bench.exe" --run "%RCT_BUILD%\rct-refined.bin" || exit /b 1
-          del "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" "%RCT_BUILD%\rct-refined.bin"
+          del "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" "%RCT_BUILD%\rct-refined.bin" "%RCT_BUILD%\rct-activations.bin"
 

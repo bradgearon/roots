@@ -143,3 +143,31 @@ memory capacity/free space at run time. It is not real-activation or Hessian
 calibration, full model inference, tokens/s, or a claim of acceptable
 DeepSeek quality. Candidate files are local to the worker and removed
 after qualification; no model weights are uploaded.
+
+## Four-stage quality / execution milestone
+
+* Actual Spark FFN inputs are captured locally by a scheduler callback in the
+  pinned llama.cpp decoder. RCH1 captures a bounded number of FP32 activation
+  rows. Regularized 4x4 block-diagonal empirical Hessian (input second
+  moment) is used in code assignment, scale fitting and residual ranking;
+  dictionary training is weighted by block energy. This is not full GPTQ or
+  cross-block Hessian compensation. Ranking uses calibration activations.
+* WMMA 16x16x16 FP16 tensor-core LUT computes exact int8-valued dot products
+  in FP32. Packed row reduction is unchanged. Every base/residual LUT entry
+  and resulting output is compared against DP4A. Both timings are reported.
+  This is not native FP4 tensor-core matmul and may be slower at small sizes.
+* Expert policy has disjoint GPU/RAM/disk residency, byte limits, LRU eviction,
+  direct CPU execution on cold RAM experts and frequency/previous-token
+  GPU admission. Synthetic routed-expert traces qualify accounting and
+  prediction, not real GPU/NVMe traffic or DeepSeek routing.
+* Spark probe runs the complete stock decoder twice on held-out prompts:
+  uninstrumented stock reference and a callback adding the difference
+  between the selected packed slice projection and its source projection.
+  It tests real compressed arithmetic at one FFN projection and reports
+  teacher-forced top1, KL and NLL. Stock still calculates the original
+  projection and holds all weights, so the instrumented timing is not a
+  compressed inference speed or capacity claim. No other layer is replaced.
+  Capture, file encoding, and held-out probe are separate invocations.
+  The source matrix fixture is only needed for diagnostic delta injection,
+  not for standalone RCT execution. No raw activations, weights or logits
+  leave the runner. Local temporary files are removed after tests.

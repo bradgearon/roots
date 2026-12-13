@@ -16,7 +16,7 @@ struct Shape {
         return corrections==64?32:(corrections*10+7)/8;
     }
 };
-struct GpuResult {double upload_ms,matvec_ms;std::uint64_t total_bytes,free_bytes;};
+struct GpuResult {double upload_ms,matvec_ms;std::uint64_t total_bytes,free_bytes;double tensor_core_ms;};
 GpuResult run_gpu(Shape s,const I8* d,const I8* residual,const U16* scale,
                   const U8* codes,const U8* extra,const I8* x,float* y);
 }

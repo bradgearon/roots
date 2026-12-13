@@ -1,5 +1,8 @@
 #include "refine-format.h"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+#include <vector>
 #include <stdexcept>
 #include <string>
 namespace rvq {
@@ -16,6 +19,33 @@ static float elapsed(Event&a,Event&b){float v;ck(cudaEventSynchronize(b.e));ck(c
 __global__ void make_lut(const int* dict,const int* x,int* lut,unsigned groups,unsigned entries){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<groups*entries)lut[i]=__dp4a(dict[i%entries],x[i/entries],0);
+}
+// Exact signed INT8-valued operands in FP16; four products fit exactly in
+// FP32. One warp computes 16 activation groups x 16 dictionary entries.
+__global__ void make_lut_tensor(const I8* dict,const I8* x,int* lut,unsigned groups,unsigned entries){
+    using namespace nvcuda;
+    __shared__ __align__(32) __half a[256],b[256];
+    __shared__ __align__(32) float c[256];
+    const unsigned g0=blockIdx.x*16,j0=blockIdx.y*16;
+    for(unsigned i=threadIdx.x;i<256;i+=32){
+        const unsigned row=i/16,col=i%16;
+        a[i]=__int2half_rn(row+g0<groups && col<4?int(x[(row+g0)*4+col]):0);
+        // B is column-major, row variable here is dictionary entry.
+        b[i]=__int2half_rn(row+j0<entries && col<4?int(dict[(row+j0)*4+col]):0);
+    }
+    __syncwarp();
+    wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> af;
+    wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> bf;
+    wmma::fragment<wmma::accumulator,16,16,16,float> cf;
+    wmma::fill_fragment(cf,0.0f);
+    wmma::load_matrix_sync(af,a,16);wmma::load_matrix_sync(bf,b,16);
+    wmma::mma_sync(cf,af,bf,cf);
+    wmma::store_matrix_sync(c,cf,16,wmma::mem_row_major);
+    __syncwarp();
+    for(unsigned i=threadIdx.x;i<256;i+=32){
+        unsigned g=g0+i/16,j=j0+i%16;
+        if(g<groups && j<entries)lut[g*entries+j]=int(c[i]);
+    }
 }
 __device__ unsigned bits_at(const U8*p,unsigned n,unsigned width){
     unsigned i=n*width/8,s=n*width%8,v=p[i];
@@ -73,9 +103,14 @@ GpuResult run_gpu(Shape s,const I8* dict,const I8* residual,const U16* scale,
     c.upload(codes,n*s.base_bytes());e.upload(extra,n*s.extra_bytes());
     d.upload(dict,s.entries()*4);rd.upload(residual,64);a.upload(x,s.cols);sc.upload(scale,n);
     end.mark();double upload=elapsed(start,end);
-    auto launch=[&]{
+    auto launch=[&](bool tensor=false){
+        if(tensor){
+            make_lut_tensor<<<dim3((s.groups()+15)/16,s.entries()/16),32>>>(d.p,a.p,lut.p,s.groups(),s.entries());
+            if(s.corrections)make_lut_tensor<<<dim3((s.groups()+15)/16,1),32>>>(rd.p,a.p,rlut.p,s.groups(),16);
+        }else{
         make_lut<<<(s.groups()*s.entries()+255)/256,256>>>(reinterpret_cast<const int*>(d.p),reinterpret_cast<const int*>(a.p),lut.p,s.groups(),s.entries());
         if(s.corrections)make_lut<<<(s.groups()*16+255)/256,256>>>(reinterpret_cast<const int*>(rd.p),reinterpret_cast<const int*>(a.p),rlut.p,s.groups(),16);
+        }
         if(s.bits==4){
             if(s.corrections==64)row_kernel<4,true><<<s.rows,128>>>(c.p,e.p,sc.p,lut.p,rlut.p,out.p,s.tiles(),s.corrections,s.extra_bytes());
             else row_kernel<4,false><<<s.rows,128>>>(c.p,e.p,sc.p,lut.p,rlut.p,out.p,s.tiles(),s.corrections,s.extra_bytes());
@@ -88,6 +123,17 @@ GpuResult run_gpu(Shape s,const I8* dict,const I8* residual,const U16* scale,
     start.mark();for(unsigned i=0;i<40;++i)launch();ck(cudaGetLastError());end.mark();
     double compute=elapsed(start,end)/40;
     ck(cudaMemcpy(y,out.p,s.rows*sizeof(float),cudaMemcpyDeviceToHost));
-    return {upload,compute,total,free};
+    std::vector<int> base(s.groups()*s.entries()),tc(base.size()),rbase(s.corrections?s.groups()*16:0),rtc(rbase.size());
+    ck(cudaMemcpy(base.data(),lut.p,base.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    if(s.corrections)ck(cudaMemcpy(rbase.data(),rlut.p,rbase.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    launch(true);ck(cudaGetLastError());ck(cudaDeviceSynchronize());
+    start.mark();for(unsigned i=0;i<40;++i)launch(true);ck(cudaGetLastError());end.mark();
+    double tensor_ms=elapsed(start,end)/40;
+    ck(cudaMemcpy(tc.data(),lut.p,tc.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    if(s.corrections)ck(cudaMemcpy(rtc.data(),rlut.p,rtc.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    std::vector<float> ty(s.rows);ck(cudaMemcpy(ty.data(),out.p,s.rows*sizeof(float),cudaMemcpyDeviceToHost));
+    if(base!=tc || rbase!=rtc)throw std::runtime_error("tensor core LUT parity failed");
+    for(unsigned i=0;i<s.rows;++i)if(ty[i]!=y[i])throw std::runtime_error("tensor core row parity failed");
+    return {upload,compute,total,free,tensor_ms};
 }
 }
