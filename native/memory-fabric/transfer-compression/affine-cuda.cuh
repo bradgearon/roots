@@ -235,7 +235,7 @@ class device_tensor {
        bytes_(u64(blocks(n))*sizeof(descriptor)+u64(p.data_words)*4){}
     void current()const{
         int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 current device");
-        if(d!=device_)throw std::invalid_argument("RAC1 device mismatch");
+        if(!n_||!desc_.get()||d!=device_)throw std::invalid_argument("RAC1 empty tensor or device mismatch");
     }
 public:
     device_tensor(const image& src,cudaStream_t stream)
@@ -250,6 +250,14 @@ public:
     }
     device_tensor(const device_tensor&)=delete;
     device_tensor& operator=(const device_tensor&)=delete;
+    // Transfer sole ownership of retired CUDA allocations. A moved-from
+    // tensor is empty and cannot execute on any device. Assignment stays
+    // disabled to avoid replacing an allocation on the wrong device.
+    device_tensor(device_tensor&& other)noexcept
+      :n_(std::exchange(other.n_,0)),device_(std::exchange(other.device_,-1)),
+       state_(other.state_),desc_(std::move(other.desc_)),data_(std::move(other.data_)),
+       bytes_(std::exchange(other.bytes_,0)){}
+    device_tensor& operator=(device_tensor&&)=delete;
     static device_tensor repack_exact(const device_result& r,repack_op op,cudaStream_t stream){
         int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 graph device");
         if(d!=r.device||!r.exact||r.absolute_error!=0||op.round_grid)throw std::invalid_argument("RAC1 exact result provenance or device");

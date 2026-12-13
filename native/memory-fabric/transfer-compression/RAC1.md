@@ -286,3 +286,8 @@ no model upload. This is a synthetic two-layer chain of real weight
 slices, not the native Spark FFN topology or token inference. Attention,
 normalization, gated activation, residuals, KV, tokenizer and actual
 model graph import remain unsupported by RAG1.
+
+The GPU graph executor owns retired intermediate images through move-only
+handles. The explicit move constructor transfers allocations and invalidates
+the moved-from tensor; copy construction and assignment remain disabled.
+The CUDA graph test covers moved-from rejection and exact parity after moving.

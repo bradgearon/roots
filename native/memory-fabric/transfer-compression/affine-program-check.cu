@@ -20,6 +20,25 @@ int main()try{
     auto a0=f::matrix(),x=f::activation(),b=f::second();
     auto ref=p::execute_cpu(plan,{&a0,&b},x);
     a::device_tensor da(a0,stream),dx(x,stream),db(b,stream);
+    // NVCC may require an accessible move constructor when a returned
+    // device tensor is heap-owned by the graph executor. Verify that the
+    // transferred allocation is still valid and the original is retired.
+    {
+        a::device_tensor original(x,stream);
+        a::device_tensor moved(std::move(original));
+        require(original.count()==0&&original.resident_bytes()==0,"RAG1 moved-from extent");
+        require(moved.matches_encoding(x,stream),"RAG1 moved allocation parity");
+        bool rejected=false;
+        try{(void)original.dot(moved,stream);}catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"RAG1 moved-from execution rejected");
+        auto result=moved.dot(moved,stream);
+        const auto ref=a::dot(x,x);
+        a::integer actual=0;
+        a::gpu::check(cudaMemcpyAsync(&actual,result.grid.get(),sizeof(actual),cudaMemcpyDeviceToHost,stream),"RAG1 moved result read");
+        a::gpu::check(cudaStreamSynchronize(stream),"RAG1 moved result retired");
+        require(actual==ref.grid&&result.exponent==ref.exponent,"RAG1 moved tensor execution parity");
+        std::cout<<"rag_move_only_device_tensor=yes validated=yes\n";
+    }
     p::session session(plan);
     auto initial=session.execute({&da,&db},dx,stream,true);
     auto next=session.execute({&da,&db},dx,stream);
