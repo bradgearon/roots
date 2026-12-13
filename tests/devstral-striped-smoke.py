@@ -113,6 +113,7 @@ def main():
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
+    p.add_argument("--early-async-acquire",action="store_true",help="Publish retired ranges on a dedicated acquire worker, batching GPU visibility fences")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
@@ -239,6 +240,8 @@ def main():
         p.error("--early-embedding requires --early-range-acquire and --shared-storage")
     if not 0<=a.early_embedding_token<=2147483647:
         p.error("early embedding token must fit a nonnegative int32")
+    if a.early_async_acquire and not (a.early_range_acquire and a.shared_storage and a.early_gpu_worker):
+        p.error("--early-async-acquire requires --early-range-acquire, --shared-storage and --early-gpu-worker")
     if a.early_range_acquire and not a.shared_storage:
         p.error("--early-range-acquire requires --shared-storage")
     if a.shared_storage: a.parallel_host=True
@@ -360,6 +363,7 @@ def main():
     env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
     env["WDS_NVME_SHARED_STORAGE"]="1" if a.shared_storage else "0"
     env["WDS_NVME_EARLY_RANGE_ACQUIRE"]="1" if a.early_range_acquire else "0"
+    env["WDS_NVME_EARLY_ASYNC_ACQUIRE"]="1" if a.early_async_acquire else "0"
     env["WDS_NVME_EARLY_EMBEDDING"]="1" if a.early_embedding else "0"
     env["WDS_NVME_EARLY_EMBEDDING_TOKEN"]=str(a.early_embedding_token)
     env.pop("WDS_NVME_EARLY_PROMPT",None)
@@ -1148,6 +1152,22 @@ def main():
     report["early_range_acquire_observed"]=bool(report["early_range_acquire_rows"]) and report["range_dependencies_observed"] and all(
         r["acquired"]>0 for r in report["early_range_acquire_rows"])
     report["early_range_pending_observed"]=any(r["pending_at_first"]>0 for r in report["early_range_acquire_rows"])
+    report["early_async_acquire_requested"]=a.early_async_acquire
+    report["early_async_acquire_rows"]=[
+        dict(events=int(e),acquired=int(a),batches=int(b),max_batch=int(m),peak_backlog=int(q),
+             worker_wait_ms=float(w),drain_ms=float(d))
+        for e,a,b,m,q,w,d in re.findall(
+            r"roots async range acquire: events=(\d+) acquired=(\d+) batches=(\d+) max_batch=(\d+) peak_backlog=(\d+) worker_wait_ms=([\d.]+) drain_ms=([\d.]+)",text)]
+    report["early_async_acquire_observed"]=bool(report["early_async_acquire_rows"] and
+        report["early_range_acquire_observed"] and report["early_range_pending_observed"] and
+        report["early_gpu_worker_observed"] and
+        len(report["early_async_acquire_rows"])==len(report["range_dependency_rows"]) and
+        all(r["events"]==dep["compute_visible"] and r["acquired"]==dep["gpu_retired"] and
+            0<r["batches"]<=r["acquired"] and 0<r["max_batch"]<=r["acquired"] and r["peak_backlog"]>0
+            for r,dep in zip(report["early_async_acquire_rows"],report["range_dependency_rows"])))
+    if a.early_async_acquire and not report["early_async_acquire_observed"]:
+        report["fast_observed"]=False
+        report["early_async_acquire_warning"]="Independent range publication did not qualify."
     if a.early_range_acquire and not report["early_range_acquire_observed"]:
         report["fast_observed"]=False
         report["early_range_acquire_warning"]="Requested range-level compute acquisition was not qualified."

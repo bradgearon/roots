@@ -4,6 +4,8 @@
 #include "roots-native/memory-fabric/publication-gate.h"
 #include "wds-vulkan-gpu-abi.h"
 #include <map>
+#include <condition_variable>
+#include <future>
 // Private load-time callback on an actual Vulkan-owned mapping, never on
 // the synthetic tensor pointer used by GGML's Vulkan buffer interface.
 using wds_vk_bar_reader=bool (*)(void *,void *,size_t,bool);
@@ -258,8 +260,10 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         // waits for individual acquire fences. No graph runs under this lock.
         const char* early_env=std::getenv("WDS_NVME_EARLY_RANGE_ACQUIRE");
         const bool early_acquire=host_count&&early_env&&std::strcmp(early_env,"1")==0;
-        auto handoff=[&](){
-            std::lock_guard<std::recursive_mutex> handoff_lock(dev->mutex);
+        const char* async_env=std::getenv("WDS_NVME_EARLY_ASYNC_ACQUIRE");
+        const bool async_requested=async_env&&std::strcmp(async_env,"1")==0;
+        auto handoff=[&](bool independent_wait=false){
+            std::unique_lock<std::recursive_mutex> handoff_lock(dev->mutex);
             const VkFence native_fence=static_cast<VkFence>(fence);
             if(vkResetFences(static_cast<VkDevice>(dev->device),1,&native_fence)!=VK_SUCCESS)
                 throw std::runtime_error("compute queue handoff reset failed");
@@ -268,6 +272,10 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             vk::PipelineStageFlags stage=vk::PipelineStageFlagBits::eAllCommands;
             vk::SubmitInfo acquire{};acquire.waitSemaphoreCount=1;acquire.pWaitSemaphores=&semaphore;acquire.pWaitDstStageMask=&stage;
             compute.handle->submit(acquire,fence);
+            // This fence and binary semaphore are private to the publication
+            // worker. Only queue submission requires the device mutex; the
+            // worker may wait while the storage and graph owners submit.
+            if(independent_wait)handoff_lock.unlock();
             if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
                 throw std::runtime_error("compute queue handoff failed");
         };
@@ -280,16 +288,15 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         if(early_acquire)for(const auto& r:plan){
             auto& progress=rank_progress_rows[r.priority];++progress.total;++progress.remaining;
         }
-        range_retired_callback on_retired;
-        if(host_count)on_retired=[&](size_t id,bool host){
+        auto publish_retired=[&](size_t id,bool host,bool acquired=false){
             dependencies.retire(id,host);
             if(!host&&early_acquire){
                 const auto begin=std::chrono::steady_clock::now();
-                handoff();
+                if(!acquired)handoff();
                 dependencies.acquire(id);
                 const auto now=std::chrono::steady_clock::now();
                 last_compute_ms=std::chrono::duration<double,std::milli>(now-start).count();
-                early_handoff_ms+=std::chrono::duration<double,std::milli>(now-begin).count();
+                if(!acquired)early_handoff_ms+=std::chrono::duration<double,std::milli>(now-begin).count();
                 if(!early_count){first_compute_ms=last_compute_ms;pending_at_first=dependencies.snapshot().pending;}
                 ++early_count;
             }
@@ -305,6 +312,8 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 }
             }
         };
+        range_retired_callback on_retired;
+        if(host_count)on_retired=[&](size_t id,bool host){publish_retired(id,host);};
         gpu_ingress_result result(address{});
         if(prewarm)result=context->ring->prewarm_native_ranges(plan,device_fill);
         else{
@@ -327,7 +336,92 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                         lock.unlock();
                     }
                     try{
-                        result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,on_retired);
+                        if(async_requested&&parallel){
+                            // Single observer owner: retire events from the ring
+                            // are immutable, ordered and bounded by the plan.
+                            // The ring never waits for a compute-acquire fence.
+                            struct retired_event { size_t id; bool host; };
+                            std::vector<retired_event> events;
+                            events.reserve(plan.size());
+                            std::mutex event_mutex;
+                            std::condition_variable event_cv;
+                            bool closed=false;
+                            size_t consumed=0,peak_backlog=0,batches=0,max_batch=0,acquired_ranges=0;
+                            double worker_wait_ms=0;
+                            std::future<void> publisher;
+                            auto close=[&](){
+                                {
+                                    std::lock_guard<std::mutex> guard(event_mutex);
+                                    closed=true;
+                                }
+                                event_cv.notify_one();
+                            };
+                            publisher=std::async(std::launch::async,[&](){
+                                size_t cursor=0;
+                                for(;;){
+                                    // Copy the ready contiguous GPU run (or one
+                                    // host event). Never hold the event mutex
+                                    // during queue operations or callbacks.
+                                    std::vector<retired_event> ready;
+                                    {
+                                        std::unique_lock<std::mutex> guard(event_mutex);
+                                        event_cv.wait(guard,[&]{return closed||cursor<events.size();});
+                                        if(cursor==events.size())return;
+                                        const bool host=events[cursor].host;
+                                        size_t end=cursor+1;
+                                        if(!host)while(end<events.size()&&!events[end].host)++end;
+                                        ready.assign(events.begin()+cursor,events.begin()+end);
+                                        cursor=end;
+                                    }
+                                    if(!ready.front().host){
+                                        const auto begin=std::chrono::steady_clock::now();
+                                        // Every range in this batch has retired
+                                        // its transfer fence before enqueue.
+                                        // A single queue semaphore acquisition
+                                        // covers all preceding transfer writes.
+                                        handoff(true);
+                                        const double ms=std::chrono::duration<double,std::milli>(
+                                            std::chrono::steady_clock::now()-begin).count();
+                                        worker_wait_ms+=ms;early_handoff_ms+=ms;
+                                        ++batches;max_batch=std::max(max_batch,ready.size());
+                                        acquired_ranges+=ready.size();
+                                    }
+                                    for(const auto& e:ready)publish_retired(e.id,e.host,!e.host);
+                                    {
+                                        std::lock_guard<std::mutex> guard(event_mutex);
+                                        consumed=cursor;
+                                    }
+                                }
+                            });
+                            try{
+                                range_retired_callback enqueue=[&](size_t id,bool host){
+                                    {
+                                        std::lock_guard<std::mutex> guard(event_mutex);
+                                        if(closed||events.size()>=plan.size())
+                                            throw std::runtime_error("async acquire event overflow");
+                                        events.push_back({id,host});
+                                        peak_backlog=std::max(peak_backlog,events.size()-consumed);
+                                    }
+                                    event_cv.notify_one();
+                                };
+                                result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,enqueue);
+                            }catch(...){
+                                close();
+                                try{publisher.get();}catch(...){}
+                                throw;
+                            }
+                            const auto drain_start=std::chrono::steady_clock::now();
+                            close();
+                            publisher.get();
+                            const double drain_ms=std::chrono::duration<double,std::milli>(
+                                std::chrono::steady_clock::now()-drain_start).count();
+                            if(consumed!=plan.size()||acquired_ranges!=count)
+                                throw std::runtime_error("async acquire publication incomplete");
+                            std::fprintf(stderr,"roots async range acquire: events=%zu acquired=%zu batches=%zu max_batch=%zu peak_backlog=%zu worker_wait_ms=%.3f drain_ms=%.3f\n",
+                                consumed,acquired_ranges,batches,max_batch,peak_backlog,worker_wait_ms,drain_ms);
+                        }else{
+                            result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,on_retired);
+                        }
                     }catch(...){
                         if(parallel)lock.lock();
                         throw;

@@ -13,7 +13,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
-    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress"),default="placement",
+    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire"),default="placement",
                         help="Compare placement, reserve, activation readback, or ingress configuration")
     parser.add_argument("--candidate-depth",type=int,default=16)
     parser.add_argument("--candidate-chunk-kib",type=int,default=65536)
@@ -28,10 +28,14 @@ def main():
         parser.error("positive repeat and fixed GPU layer count required")
     if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine","--mistral3-reserve-fast") for x in args):
         parser.error("the paired harness owns placement, GPU count and output")
-    if a.stage in ("activation","ingress") and "--early-token-delivery" not in args:
+    if a.stage in ("activation","ingress","acquire") and "--early-token-delivery" not in args:
         parser.error("cold-start tests require --early-token-delivery")
-    if a.stage in ("activation","ingress") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
+    if a.stage in ("activation","ingress","acquire") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
         parser.error("cold-start tests require --early-kv-resident and --early-gpu-worker on both sides")
+    if a.stage=="acquire" and "--early-async-acquire" in args:
+        parser.error("acquire stage owns --early-async-acquire")
+    if a.stage=="acquire" and "--early-defer-activation" not in args:
+        parser.error("acquire stage requires the qualified deferred activation path")
     if a.stage=="activation" and "--early-defer-activation" in args:
         parser.error("activation stage owns --early-defer-activation")
     if a.stage=="ingress" and (not 2<=a.candidate_depth<=32 or a.candidate_depth%2 or
@@ -46,7 +50,8 @@ def main():
     smoke=Path(__file__).with_name("devstral-striped-smoke.py")
     rows=[]
     control,tuned={"placement":("auto","fixed"),"reserve":("ordinary","fast"),
-                   "activation":("readback","deferred"),"ingress":("baseline","candidate")}[a.stage]
+                   "activation":("readback","deferred"),"ingress":("baseline","candidate"),
+                   "acquire":("synchronous","asynchronous")}[a.stage]
     reference=None
     for i in range(a.repeat):
         pair={}
@@ -57,10 +62,12 @@ def main():
             cmd=[sys.executable,str(smoke),*args,"--placement","native",
                  "--gpu-layers","auto" if label=="auto" else str(a.fixed_gpu_layers),
                  "--out",str(dest)]
-            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress"):
+            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress","acquire"):
                 cmd.append("--mistral3-reserve-fast")
             if a.stage=="activation" and label==tuned:
                 cmd.append("--early-defer-activation")
+            if a.stage=="acquire" and label==tuned:
+                cmd.append("--early-async-acquire")
             if a.stage=="ingress" and label==tuned:
                 cmd += ["--storage-depth",str(a.candidate_depth),"--storage-chunk-kib",str(a.candidate_chunk_kib),
                         "--storage-inflight-mib",str(a.candidate_inflight_mib)]
@@ -73,6 +80,10 @@ def main():
                      ready_ms=report.get("ready_ms"),ttft_ms=report.get("ttft_ms"),
                      early_token_launch_ms=report.get("early_token_launch_ms"),
                      storage_ms=report.get("striped_host_ms"),
+                     range_acquire_ms=sum(r["handoff_ms"] for r in report.get("early_range_acquire_rows",[])),
+                     acquire_batches=(sum(r["batches"] for r in report.get("early_async_acquire_rows",[]))
+                         if label=="asynchronous" else sum(r["acquired"] for r in report.get("early_range_acquire_rows",[]))),
+                     acquire_drain_ms=sum(r["drain_ms"] for r in report.get("early_async_acquire_rows",[])),
                      storage_gbps=(report["adaptive_schedule_completed_bytes"]/report["striped_host_ms"]/1e6
                          if report.get("adaptive_schedule_completed_bytes") and report.get("striped_host_ms") else None),
                      token_before_ready_ms=(report["ready_ms"]-report["early_token_launch_ms"]
@@ -95,9 +106,12 @@ def main():
                 report.get("no_weight_reload") and report.get("tokens") and
                 row["launch_to_first_token_ms"] is not None and
                 (row["gpu_bytes"] or 0)>0 and (row["host_bytes"] or 0)>0)
-            if a.stage in ("activation","ingress"):
+            if a.stage in ("activation","ingress","acquire"):
                 row["completed"]=bool(row["completed"] and report.get("early_token_delivery_observed") and
                     row["early_token_launch_ms"] is not None)
+            if a.stage=="acquire":
+                row["completed"]=bool(row["completed"] and report.get("early_defer_activation_observed") and
+                    report.get("early_async_acquire_observed",False)==(label==tuned))
             # Weight placement, exact admitted prefix, output IDs and prompt
             # count must agree before comparing speed. No automatic fallback
             # from a failed fixed placement to auto.
@@ -114,7 +128,7 @@ def main():
             row["completed"] and signature==reference for row,signature in pair.values()))
         for row,_ in pair.values(): row["pair_qualified"]=qualified
     metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","early_token_launch_ms","storage_ms",
-             "storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
+             "range_acquire_ms","acquire_batches","acquire_drain_ms","storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
     summary={}
     for label in (control,tuned):
@@ -122,7 +136,7 @@ def main():
         summary[label]={"qualified":len(good),**{k:statistics.median(r[k] for r in good if r[k] is not None)
             if any(r[k] is not None for r in good) else None for k in metrics}}
     paired_savings=[]
-    metric="early_token_launch_ms" if a.stage in ("activation","ingress") else "launch_to_first_token_ms"
+    metric="early_token_launch_ms" if a.stage in ("activation","ingress","acquire") else "launch_to_first_token_ms"
     for i in range(1,a.repeat+1):
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:
