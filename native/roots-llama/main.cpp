@@ -1,6 +1,7 @@
 #include "mapped-model-source.h"
 #include "live-weight-trace.h"
 #include "live-host-ffn.h"
+#include "live-paged-weights.h"
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -26,6 +27,8 @@ struct options {
     int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
     bool adaptive_vmm=false,shared_prefetch=false,shared_partial=false,shared_retain=false;
     int retain_limit_mib=-1;
+    std::string page_mode_b,page_mode;
+    int page_first_b=0,page_count_b=2,page_budget_b_mib=96;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -38,7 +41,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model --page-first-b N --page-count-b N --page-budget-b-mib N]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -50,6 +53,10 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--page-b")o.page_mode_b=v;
+        else if(k=="--page-first-b")o.page_first_b=number(v,0,255);
+        else if(k=="--page-count-b")o.page_count_b=number(v,1,256);
+        else if(k=="--page-budget-b-mib")o.page_budget_b_mib=number(v,1,16384);
         else if(k=="--retain-limit-mib")o.retain_limit_mib=number(v,0,16384);
         else if(k=="--shared-retain")o.shared_retain=number(v,0,1)!=0;
         else if(k=="--shared-partial")o.shared_partial=number(v,0,1)!=0;
@@ -81,6 +88,15 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(!o.page_mode_b.empty()){
+#ifndef ROOTS_LLAMA_LIVE_GRAPH
+        throw std::invalid_argument("paging requires ROOTS_LLAMA_LIVE_GRAPH=ON");
+#endif
+        if(o.command!="interleave"||o.device=="CPU"||!o.map_b.empty()||
+           o.layers_b<=0||o.stream_layer_b>=0||o.shared_vmm_mib||!o.trace.empty()||
+           (o.page_mode_b!="ffn"&&o.page_mode_b!="model"))
+            throw std::invalid_argument("paging requires stock dense Gemma model B; omit shared/stream/trace options");
+    }
     if(o.shared_retain&&!o.shared_vmm_mib)
         throw std::invalid_argument("retention requires shared VMM");
     if(o.retain_limit_mib>=0&&!o.shared_retain)
@@ -206,11 +222,17 @@ class live_session {
     options opt_;
     live_weight_trace trace_;
     live_host_ffn stream_;
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    std::unique_ptr<live_paged_weights> paging_;
+#endif
     size_t trace_round_=0,trace_decode_=0;
     std::unique_ptr<mapped_model_source> source_;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model_{nullptr,llama_model_free};
     // Reverse destruction: context, binding guard, model, cache.
     live_host_ffn::binding_guard direct_guard_{stream_};
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    live_paged_weights::binding_guard paging_guard_{paging_};
+#endif
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx_{nullptr,llama_free};
     std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler_{nullptr,llama_sampler_free};
     const llama_vocab* vocab_=nullptr;
@@ -232,6 +254,12 @@ public:
         }
         auto begin=clock_type::now();
         if(stream_.enabled())stream_.configure(mp,devices[0]);
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(!opt_.page_mode.empty()){
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576);
+            paging_->configure(mp,devices[0]);
+        }
+#endif
         if(!opt_.map.empty())source_=std::make_unique<mapped_model_source>(std::filesystem::u8path(opt_.map));
         model_.reset(source_?source_->load(mp):llama_model_load_from_file(opt_.model.c_str(),mp));
         if(!model_)throw std::runtime_error("session model load failed: "+label_);
@@ -240,6 +268,9 @@ public:
         if(llama_model_has_encoder(model_.get())||!llama_model_has_decoder(model_.get()))
             throw std::runtime_error("decoder-only session required");
         stream_.bind_direct(model_.get());
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(paging_)paging_->bind(model_.get(),mp.n_gpu_layers);
+#endif
         auto cp=llama_context_default_params();
         cp.n_ctx=opt_.context;cp.n_batch=std::min(256,opt_.context);cp.n_ubatch=std::min(128,opt_.context);
         cp.n_threads=opt_.threads;cp.n_threads_batch=opt_.batch_threads;
@@ -247,7 +278,15 @@ public:
         if(stream_.enabled())cp.op_offload=true;
         if(trace_.enabled()){cp.cb_eval=live_weight_trace::callback;cp.cb_eval_user_data=&trace_;}
         begin=clock_type::now();
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        {
+            live_paged_weights::scope scope(paging_.get());
+            ctx_.reset(llama_init_from_model(model_.get(),cp));
+            if(paging_)paging_->check_failure();
+        }
+#else
         ctx_.reset(llama_init_from_model(model_.get(),cp));
+#endif
         if(!ctx_||!llama_get_memory(ctx_.get()))throw std::runtime_error("session context failed: "+label_);
         const auto context=ms(begin);
         vocab_=llama_model_get_vocab(model_.get());prompt_=tokenize(vocab_,opt_.prompt);
@@ -265,8 +304,14 @@ public:
     void traced_decode(llama_token* tokens,int32_t count,const char* phase){
         trace_.begin(trace_round_,++trace_decode_,phase);
         stream_.install(ctx_.get());
-        if(llama_decode(ctx_.get(),llama_batch_get_one(tokens,count))!=0)
-            throw std::runtime_error("session decode failed: "+std::string(phase));
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        live_paged_weights::scope scope(paging_.get());
+#endif
+        const auto status=llama_decode(ctx_.get(),llama_batch_get_one(tokens,count));
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(paging_)paging_->check_failure();
+#endif
+        if(status!=0)throw std::runtime_error("session decode failed: "+std::string(phase));
         if(trace_.enabled()){llama_synchronize(ctx_.get());trace_.end();}
     }
     uint64_t selected_charge()const{return stream_.charge();}
@@ -283,7 +328,11 @@ public:
     void reset(){
         ++trace_round_;trace_decode_=0;
         if(!opt_.adaptive_vmm)stream_.reset_counts();
-        llama_synchronize(ctx_.get());llama_memory_clear(llama_get_memory(ctx_.get()),false);
+        llama_synchronize(ctx_.get());
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(paging_)paging_->reset_counts();
+#endif
+        llama_memory_clear(llama_get_memory(ctx_.get()),false);
         sampler_.reset(llama_sampler_init_greedy());
         if(!sampler_)throw std::runtime_error("session sampler failed");
         tokens_.clear();done_=false;prefill_ms_=decode_ms_=first_ms_=0;
@@ -323,6 +372,9 @@ public:
         for(auto token:tokens_)std::cout<<token<<",";
         std::cout<<"\n";
         stream_.report(label_,round);
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(paging_)paging_->report(label_,round);
+#endif
     }
 };
 void interleave(const options& o){
@@ -353,6 +405,7 @@ void interleave(const options& o){
     b.stream_cache_mib=o.stream_cache_b_mib;
     b.stream_direct=o.stream_direct_b;
     b.stream_park=o.stream_park_b;
+    b.page_mode=o.page_mode_b;
     auto aopt=o;
     const uint64_t shared_budget=uint64_t(o.shared_vmm_mib)*1048576;
     if(shared_budget){

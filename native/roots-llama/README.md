@@ -316,3 +316,35 @@ limit, the best retention subset is used and no partial prefetch may
 fit; that is expected. The explicit limit is a benchmark control, not
 an automatically optimal policy. Full-set prefetch remains available
 when both sets fit. All original modes remain supported.
+
+### Live layer and model-wide projection paging
+
+Configure with `-DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON`.
+This builds a private generated replacement of the pinned GGML scheduler
+translation unit, leaving the upstream checkout untouched. It introduces
+a thread-local hook for selected graph windows; ordinary scheduling is
+unchanged when the hook is absent.
+
+Use stock dense Gemma4 as model B with all layers offloaded and
+`--page-b ffn --page-first-b 0 --page-count-b 2 --page-budget-b-mib 96`.
+The selected FFN weight matrices are initially host-resident. Each gets
+an independent immutable virtual GPU reservation, initialized one at
+a time and physically parked before context creation. A graph preflight
+rejects selected weight writes, views, cross-backend copies and consumers
+other than the original direct dense matrix multiply. At execution the
+scheduler forms maximal contiguous graph windows whose required selected
+weights fit the cap. Missing weights are restored, nonrequired least
+recently used pages are evicted, and the window retires before its next
+mapping change. No model reload or context recreation.
+
+For model-wide eligible projection paging use `--page-b model` with
+e.g. `--page-budget-b-mib 1024`. This manages matching dense block
+attention and FFN projection matrices across all layers; tied embeddings,
+normalization, unsupported tensor names, KV, scratch and other allocations
+remain outside the cap. It is NOT a global GPU allocation limit or a
+complete whole-model paging implementation. Both modes are synchronous,
+single-device and conservative. Selected source aliases and unsupported
+graph consumers fail closed. Trace is excluded in this experiment because
+the window hook replaces the original evaluation callback path.
+Each round checks physical backing, logical conservation, actual observed
+tensor coverage and token parity. No native fused dispatch in this commit.

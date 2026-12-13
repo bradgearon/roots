@@ -1,0 +1,300 @@
+#pragma once
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+#include "roots-live-graph-hook.h"
+#include "live-host-ffn.h"
+#include <algorithm>
+#include <exception>
+#include <memory>
+#include <regex>
+#include <unordered_map>
+#include <set>
+#include <vector>
+
+namespace roots::llama_adapter {
+// A deliberately restricted model-wide catalog of dense block projections.
+// GGML owns the model metadata and original immutable host storage; this
+// owner owns distinct stable CUDA VMM reservations and mapped pages.
+class live_paged_weights {
+    struct entry {
+        ggml_tensor* source=nullptr;
+        ggml_backend_buffer_t original_buffer=nullptr;
+        void* original_data=nullptr;
+        ggml_context* metadata=nullptr;
+        ggml_backend_buffer_t buffer=nullptr;
+        ggml_tensor* gpu=nullptr;
+        uint64_t charge=0,logical=0,last=0;
+        bool bound=false;
+        ~entry(){if(buffer)ggml_backend_buffer_free(buffer);if(metadata)ggml_free(metadata);}
+        entry()=default;
+        entry(const entry&)=delete;
+        entry& operator=(const entry&)=delete;
+    };
+    std::string mode_,pattern_;
+    std::regex selector_;
+    int first_,count_;
+    uint64_t budget_,reserved_=0,backed_=0,logical_=0,clock_=0;
+    ggml_backend_dev_t device_=nullptr;
+    ggml_backend_buffer_type_t host_=nullptr,device_buffer_=nullptr;
+    std::array<llama_model_tensor_buft_override,2> overrides_{};
+    std::vector<std::unique_ptr<entry>> entries_;
+    std::unordered_map<ggml_backend_buffer_t,size_t> index_;
+    std::exception_ptr failure_;
+    uint64_t windows_=0,restores_=0,evictions_=0,hits_=0,restore_bytes_=0,evicted_bytes_=0;
+    uint64_t start_logical_=0,peak_=0;
+    std::set<size_t> observed_;
+    roots_live_graph_hook hook_{this,check_cb,window_cb,prepare_cb,dispatch_cb};
+
+    static bool overlap(uintptr_t a,uint64_t n,uintptr_t b,uint64_t m){
+        if(n>UINTPTR_MAX-a||m>UINTPTR_MAX-b)throw std::overflow_error("tensor address extent");
+        return a<b+m&&b<a+n;
+    }
+    static void require(bool b,const char* why){if(!b)throw std::runtime_error(why);}
+    const entry* find(const ggml_tensor* t,size_t* id=nullptr)const{
+        unsigned depth=0;
+        while(t){
+            auto it=index_.find(t->buffer);
+            if(it!=index_.end()){
+                if(id)*id=it->second;
+                return entries_[it->second].get();
+            }
+            t=t->view_src;
+            if(++depth>32)throw std::runtime_error("paged view chain limit");
+        }
+        return nullptr;
+    }
+    // Only plain, exact, read-only dense matrix consumers are supported.
+    // Reject a cross-backend scheduler copy before it can access an
+    // unbacked VA. No hidden use through a view or a graph output.
+    void check(ggml_backend_t backend,ggml_tensor* const* nodes,int n,
+               ggml_tensor* const* inputs,int ni){
+        require(n>=0&&ni>=0,"invalid graph dimensions");
+        for(int i=0;i<ni;++i)require(!find(inputs[i]),"paged weight copied across backend split");
+        for(int i=0;i<n;++i){
+            auto* t=nodes[i];
+            require(t&&!find(t),"paged weight is a graph output or view");
+            for(int j=0;j<GGML_MAX_SRC;++j){
+                const auto* src=t->src[j];
+                if(auto* e=find(src)){
+                    require(src==e->source&&!src->view_src&&src->data==e->gpu->data&&
+                        src->buffer==e->buffer&&t->op==GGML_OP_MUL_MAT&&j==0&&
+                        ggml_backend_get_device(backend)==device_,
+                        "unsupported live paged weight consumer");
+                }
+            }
+        }
+    }
+    std::set<size_t> dependencies(ggml_tensor* const* nodes,int n)const{
+        std::set<size_t> ids;
+        for(int i=0;i<n;++i)for(const auto* src:nodes[i]->src){
+            size_t id=0;if(find(src,&id))ids.insert(id);
+        }
+        return ids;
+    }
+    int window(ggml_backend_t,ggml_tensor* const* nodes,int n){
+        require(n>0,"empty paged graph window");
+        std::set<size_t> required;
+        uint64_t bytes=0;
+        int at=0;
+        for(;at<n;++at){
+            auto ids=dependencies(nodes+at,1);
+            uint64_t add=0;
+            for(auto id:ids)if(!required.count(id))add+=entries_[id]->charge;
+            if(add>budget_-bytes)break;
+            required.insert(ids.begin(),ids.end());
+            bytes+=add;
+        }
+        require(at>0,"single graph operation exceeds paged budget");
+        return at;
+    }
+    void verify()const{
+        uint64_t physical=0,logical=0;
+        for(const auto& p:entries_){
+            const auto& e=*p;
+            require(e.bound&&e.source->buffer==e.buffer&&e.source->data==e.gpu->data,
+                "paged virtual binding changed");
+            auto n=roots_cuda_weight_vmm_backed(e.buffer);
+            require(n==0||n==e.charge,"partial physical tensor backing");
+            physical+=n;if(n)logical+=e.logical;
+        }
+        require(physical==backed_&&logical==logical_&&physical<=budget_,"paged capacity invariant");
+    }
+    void evict(entry& e){
+        require(roots_cuda_weight_vmm_backed(e.buffer)==e.charge,"evict of absent page");
+        require(roots_cuda_weight_vmm_resident(e.buffer,false)&&
+                !roots_cuda_weight_vmm_backed(e.buffer),"paged unmap failed");
+        backed_-=e.charge;logical_-=e.logical;++evictions_;evicted_bytes_+=e.logical;
+    }
+    void restore(entry& e){
+        require(e.charge<=budget_-backed_&&!roots_cuda_weight_vmm_backed(e.buffer),"paged admission capacity");
+        require(roots_cuda_weight_vmm_resident(e.buffer,true)&&
+                roots_cuda_weight_vmm_backed(e.buffer)==e.charge,"paged map failed");
+        // Source remains immutable. Synchronous publication of payload and
+        // zero padding precedes execution on the independent GGML stream.
+        ggml_backend_buffer_clear(e.buffer,0);
+        ggml_backend_tensor_set(e.gpu,e.original_data,0,e.logical);
+        backed_+=e.charge;logical_+=e.logical;restore_bytes_+=e.logical;++restores_;
+        peak_=std::max(peak_,backed_);
+    }
+    void prepare(ggml_backend_t,ggml_tensor* const* nodes,int n){
+        auto required=dependencies(nodes,n);
+        uint64_t missing=0;
+        for(auto id:required){
+            auto& e=*entries_[id];
+            if(!roots_cuda_weight_vmm_backed(e.buffer))missing+=e.charge;
+        }
+        while(missing>budget_-backed_){
+            entry* victim=nullptr;
+            for(size_t i=0;i<entries_.size();++i){
+                auto& e=*entries_[i];
+                if(!required.count(i)&&roots_cuda_weight_vmm_backed(e.buffer)&&
+                   (!victim||e.last<victim->last))victim=&e;
+            }
+            require(victim!=nullptr,"paged budget cannot admit window");
+            evict(*victim);
+        }
+        for(auto id:required){
+            auto& e=*entries_[id];
+            if(!roots_cuda_weight_vmm_backed(e.buffer))restore(e);else ++hits_;
+            e.last=++clock_;observed_.insert(id);
+        }
+        ++windows_;verify();
+    }
+    static bool check_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c,
+                         ggml_tensor* const* i,int ni)noexcept{
+        auto& self=*static_cast<live_paged_weights*>(p);
+        try{self.check(b,n,c,i,ni);return true;}catch(...){self.failure_=std::current_exception();return false;}
+    }
+    static int window_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& self=*static_cast<live_paged_weights*>(p);
+        try{return self.window(b,n,c);}catch(...){self.failure_=std::current_exception();return -1;}
+    }
+    static bool prepare_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& self=*static_cast<live_paged_weights*>(p);
+        try{self.prepare(b,n,c);return true;}catch(...){self.failure_=std::current_exception();return false;}
+    }
+    static int dispatch_cb(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return 0;}
+public:
+    live_paged_weights(std::string mode,int first,int count,uint64_t budget)
+        :mode_(std::move(mode)),first_(first),count_(count),budget_(budget){}
+    void configure(llama_model_params& mp,ggml_backend_dev_t device){
+        require(device&&budget_,"paged device or budget missing");
+        device_=device;
+        host_=ggml_backend_dev_host_buffer_type(device);
+        device_buffer_=ggml_backend_dev_buffer_type(device);
+        require(host_&&device_buffer_,"paged CUDA buffer types unavailable");
+        if(mode_=="ffn"){
+            pattern_="^blk\\.(";
+            for(int i=0;i<count_;++i){if(i)pattern_+="|";pattern_+=std::to_string(first_+i);}
+            pattern_+=")\\.ffn_(gate|up|down)\\.weight$";
+        }else if(mode_=="model"){
+            // Model-wide eligible dense block projections, not tied
+            // embeddings, normalization, bias, expert, or KV storage.
+            pattern_="^blk\\.[0-9]+\\.(ffn_(gate|up|down)|attn_(q|k|v|qkv|output))\\.weight$";
+        }else throw std::invalid_argument("unknown paged mode");
+        selector_=std::regex(pattern_);
+        overrides_[0]={pattern_.c_str(),host_};overrides_[1]={nullptr,nullptr};
+        mp.tensor_buft_overrides=overrides_.data();
+    }
+    void bind(llama_model* model,int gpu_layers){
+        char arch[64]={},experts[64]={};
+        require(llama_model_meta_val_str(model,"general.architecture",arch,sizeof(arch))>0&&
+                std::strcmp(arch,"gemma4")==0,"paged mode supports dense Gemma4 only");
+        int n=llama_model_meta_val_str(model,"gemma4.expert_count",experts,sizeof(experts));
+        require(n<0||std::strcmp(experts,"0")==0,"paged expert model unsupported");
+        require(gpu_layers>llama_model_n_layer(model),"paged mode requires all layers offloaded");
+        if(mode_=="ffn")require(first_+count_<=llama_model_n_layer(model),"paged layer range");
+        // Reserve each VA one at a time. The initialization mapping is
+        // immediately retired, so even total reservations larger than the
+        // physical budget do not require simultaneous physical backing.
+        for(const auto& item:model->tensors_by_name){
+            if(!std::regex_match(item.first,selector_))continue;
+            auto* src=item.second;
+            require(src&&src->data&&src->buffer&&!src->view_src&&!src->extra&&
+                ggml_is_contiguous(src)&&src->ne[0]>0&&src->ne[1]>0&&
+                src->ne[2]==1&&src->ne[3]==1&&
+                ggml_backend_buffer_get_type(src->buffer)==host_&&
+                ggml_backend_buffer_is_host(src->buffer)&&
+                ggml_backend_buffer_get_usage(src->buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
+                "unsupported paged source layout");
+            const auto bytes=ggml_nbytes(src);
+            require(bytes>0,"empty paged tensor");
+            // Reject tied or aliased source storage. Rebinding only one
+            // alias would not be a complete ownership contract.
+            for(const auto& other:model->tensors_by_name){
+                auto* t=other.second;
+                if(!t||!t->data||t->buffer!=src->buffer)continue;
+                if(&other==&item)continue;
+                require(!overlap(reinterpret_cast<uintptr_t>(src->data),bytes,
+                    reinterpret_cast<uintptr_t>(t->data),ggml_nbytes(t)),"aliased paged source");
+            }
+            auto e=std::make_unique<entry>();
+            e->source=src;e->original_buffer=src->buffer;e->original_data=src->data;e->logical=bytes;
+            const auto required=ggml_backend_buft_get_alloc_size(device_buffer_,src);
+            e->charge=roots_cuda_weight_vmm_size(device_buffer_,required);
+            require(e->charge&&e->charge<=budget_,"individual paged tensor exceeds budget");
+            ggml_init_params params{};params.mem_size=ggml_tensor_overhead();params.no_alloc=true;
+            e->metadata=ggml_init(params);require(e->metadata,"paged metadata allocation failed");
+            e->gpu=ggml_dup_tensor(e->metadata,src);require(e->gpu,"paged tensor allocation failed");
+            e->buffer=roots_cuda_weight_vmm_alloc(device_buffer_,required);
+            require(e->buffer&&roots_cuda_weight_vmm_backed(e->buffer)==e->charge,"paged VA allocation failed");
+            ggml_backend_buffer_set_usage(e->buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            require(ggml_backend_tensor_alloc(e->buffer,e->gpu,ggml_backend_buffer_get_base(e->buffer))==
+                GGML_STATUS_SUCCESS&&!e->gpu->extra,"paged tensor binding failed");
+            for(int j=0;j<GGML_MAX_DIMS;++j)
+                require(e->gpu->ne[j]==src->ne[j]&&e->gpu->nb[j]==src->nb[j],"paged stride mismatch");
+            require(roots_cuda_weight_vmm_resident(e->buffer,false),"initial page retirement failed");
+            require(e->charge<=UINT64_MAX-reserved_,"paged virtual size overflow");
+            reserved_+=e->charge;
+            index_.emplace(e->buffer,entries_.size());
+            entries_.push_back(std::move(e));
+        }
+        require(!entries_.empty()&&(mode_!="ffn"||entries_.size()==size_t(count_)*3),"incomplete paged tensor catalog");
+        for(auto& p:entries_){
+            auto& e=*p;e.source->buffer=e.buffer;e.source->data=e.gpu->data;e.bound=true;
+        }
+        verify();
+        std::cout<<"live_page_setup mode="<<mode_<<" tensors="<<entries_.size()
+            <<" reserved_bytes="<<reserved_<<" physical_budget_bytes="<<budget_
+            <<" initial_backed_bytes=0"<<std::endl;
+    }
+    void restore_bindings()noexcept{
+        for(auto& p:entries_)if(p->bound){
+            p->source->buffer=p->original_buffer;p->source->data=p->original_data;p->bound=false;
+        }
+    }
+    class binding_guard {
+        std::unique_ptr<live_paged_weights>& owner_;
+    public:
+        explicit binding_guard(std::unique_ptr<live_paged_weights>& o):owner_(o){}
+        ~binding_guard(){if(owner_)owner_->restore_bindings();}
+    };
+    class scope {
+        roots_live_graph_hook* old_=nullptr;bool active_=false;
+    public:
+        explicit scope(live_paged_weights* p){
+            if(p){p->failure_=nullptr;old_=roots_live_graph_set(&p->hook_);active_=true;}
+        }
+        ~scope(){if(active_)roots_live_graph_set(old_);}
+        scope(const scope&)=delete;scope& operator=(const scope&)=delete;
+    };
+    void check_failure(){if(failure_)std::rethrow_exception(failure_);}
+    void reset_counts(){
+        verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
+        observed_.clear();peak_=backed_;start_logical_=logical_;
+    }
+    void report(const std::string& label,int round)const{
+        verify();
+        require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
+            "paged graph byte accounting or coverage");
+        std::cout<<"live_page validated=yes model="<<label<<" round="<<round
+            <<" mode="<<mode_<<" catalog_tensors="<<entries_.size()
+            <<" observed_tensors="<<observed_.size()<<" reserved_bytes="<<reserved_
+            <<" physical_budget_bytes="<<budget_<<" peak_backed_bytes="<<peak_
+            <<" final_backed_bytes="<<backed_<<" windows="<<windows_
+            <<" restores="<<restores_<<" evictions="<<evictions_<<" hits="<<hits_
+            <<" restore_h2d_bytes="<<restore_bytes_<<" evicted_logical_bytes="<<evicted_bytes_
+            <<" stable_addresses=yes"<<std::endl;
+    }
+};
+}
+#endif
