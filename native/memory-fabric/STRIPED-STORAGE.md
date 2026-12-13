@@ -67,3 +67,28 @@ does not reconstruct the GGUF or change the other lanes. Remove deletes
 only exact standard cache shard paths, their empty generation directories,
 and the selected map; it never deletes the original GGUF. No recursive
 cleanup or content verification. Use trusted locally generated manifests.
+
+## Queued Windows loads
+
+The existing load command now defaults to aligned VirtualAlloc system RAM
+and one independent overlapped reader per lane. No application staging
+copy is needed in this route. The old load-staged command preserves the
+previous baseline. Default 8 MiB requests, depth 8, aggregate 256 MiB
+outstanding/staging budget (effective depth may be clamped per lane).
+Optional depth and chunk MiB follow the byte count.
+
+    roots-striped-hello.exe load model.rootsmap 0 5368709120
+    roots-striped-hello.exe load-staged model.rootsmap 0 5368709120
+    roots-striped-hello.exe load model.rootsmap 0 5368709120 4 16
+    roots-striped-hello.exe load-gpu model.rootsmap 0 5368709120 8 8
+
+load-gpu allocates segmented device-local host-visible Vulkan buffers
+on the first suitable discrete GPU, and publishes completed reads via
+bounded ordinary RAM staging and CPU streaming stores to their mappings.
+Never issue ReadFile directly to GPU memory. This is not native GPU copy
+queue publication or peer DMA. No model readback for these benchmarks.
+The existing 8 MiB hello-io test now also checks queued aligned and
+unaligned RAM loading. Report fields distinguish direct_ram_bytes,
+staged_gpu_bytes, request count, sum of lane peak pending (not a
+simultaneous global peak), staging capacity and allocation_ms separately
+from ingress elapsed_ms. No hardware speed claim until measured.

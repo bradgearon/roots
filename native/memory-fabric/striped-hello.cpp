@@ -2,6 +2,7 @@
 #ifdef ROOTS_STRIPED_VULKAN
 #include "vulkan-provider.h"
 #include "vulkan-copy.h"
+#include "segmented-provider.h"
 #endif
 #include <iostream>
 using namespace roots::memory;
@@ -10,7 +11,9 @@ namespace fs=std::filesystem;
 static void report(const ss::io_stats& s){
     std::cout<<"read_bytes="<<s.read<<" written_bytes="<<s.written
         <<" unbuffered_read_bytes="<<s.raw_read<<" unbuffered_write_bytes="<<s.raw_written
-        <<" elapsed_ms="<<s.ms<<" GBps="<<(s.ms?(s.written?s.written:s.read)/s.ms/1e6:0)<<std::endl;
+        <<" direct_ram_bytes="<<s.direct_ram<<" staged_gpu_bytes="<<s.staged_gpu
+        <<" requests="<<s.requests<<" sum_lane_peak_pending="<<s.peak_pending_sum<<" staging_capacity_bytes="<<s.staging_capacity
+        <<" allocation_ms="<<s.allocation_ms<<" elapsed_ms="<<s.ms<<" GBps="<<(s.ms?(s.written?s.written:s.read)/s.ms/1e6:0)<<std::endl;
 }
 struct fixture{
     fs::path path;
@@ -71,10 +74,24 @@ static void hello_io(const fs::path& root,const fs::path& a,const fs::path& b){
         if(sample!=data)throw std::runtime_error("aligned hello mismatch");
     }
     f.release(r.location);
+#ifdef _WIN32
+    f.add_device("aligned",std::make_shared<ss::aligned_ram_provider>(),8*ss::mib);
+    auto fast=ss::load_queued(f,"aligned",m,0,m.size,{4,ss::mib,128*ss::mib});report(fast.io);
+    if(fast.io.direct_ram!=m.size||fast.io.staging_capacity)throw std::runtime_error("direct RAM route accounting");
+    for(bytes at=0;at<m.size;at+=ss::mib){
+        f.download(fabric::offset(fast.location,at),sample.data(),sample.size());
+        if(sample!=data)throw std::runtime_error("queued hello mismatch");
+    }
+    f.release(fast.location);
+    auto odd=ss::load_queued(f,"aligned",m,3,ss::mib+7,{4,ss::mib,128*ss::mib});
+    std::vector<char> odd_bytes(ss::mib+7);f.download(odd.location,odd_bytes.data(),odd_bytes.size());
+    for(size_t i=0;i<odd_bytes.size();++i)if(odd_bytes[i]!=text[(i+3)%text.size()])throw std::runtime_error("unaligned queued read mismatch");
+    f.release(odd.location);
+#endif
     std::cout<<text<<std::endl<<"PASS: 8 MiB aligned striped round trip"<<std::endl;
 }
 #ifdef ROOTS_STRIPED_VULKAN
-static void gpu_hello(const fs::path& root){
+template<class F> static void with_gpu(F fn){
     VkInstance instance=VK_NULL_HANDLE;VkDevice device=VK_NULL_HANDLE;
     try{
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;vk_check(vkCreateInstance(&ci,nullptr,&instance));
@@ -94,17 +111,30 @@ static void gpu_hello(const fs::path& root){
         if(!selected)throw std::runtime_error("no suitable discrete Vulkan device");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;vk_check(vkCreateDevice(selected,&di,nullptr,&device));
-        {
-            VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
-            vulkan_copy_context copies(device,queue,family);
-            fabric f;f.add_device("gpu",std::make_shared<vulkan_provider>(selected,device),16*ss::mib);
-            hello(f,"gpu",root,[&](fabric& mem,const address& src,const address& dst,bytes n){
-                if(!copies.copy(mem,src,dst,n))throw std::runtime_error("native Vulkan copy not supported");
-            });
-        }
+        fn(selected,device,family);
         vkDestroyDevice(device,nullptr);device=VK_NULL_HANDLE;vkDestroyInstance(instance,nullptr);instance=VK_NULL_HANDLE;
     }catch(...){if(device)vkDestroyDevice(device,nullptr);if(instance)vkDestroyInstance(instance,nullptr);throw;}
+ }
+static void gpu_hello(const fs::path& root){
+    with_gpu([&](VkPhysicalDevice physical,VkDevice device,uint32_t family){
+        VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
+        vulkan_copy_context copies(device,queue,family);
+        fabric f;f.add_device("gpu",std::make_shared<vulkan_provider>(physical,device),16*ss::mib);
+        hello(f,"gpu",root,[&](fabric& mem,const address& src,const address& dst,bytes n){
+            if(!copies.copy(mem,src,dst,n))throw std::runtime_error("native Vulkan copy not supported");
+        });
+    });
 }
+#ifdef _WIN32
+static void gpu_load(const ss::layout& m,bytes offset,bytes length,ss::queue_options opt){
+    with_gpu([&](VkPhysicalDevice physical,VkDevice device,uint32_t){
+        fabric f;
+        f.add_device("gpu",std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(physical,device),256*ss::mib),length);
+        auto r=ss::load_queued(f,"gpu",m,offset,length,opt);report(r.io);
+        f.release(r.location);
+    });
+}
+#endif
 #endif
 int main(int argc,char** argv){
     try{
@@ -123,7 +153,27 @@ int main(int argc,char** argv){
             for(int i=4;i<argc;i+=2){auto n=std::stoul(argv[i+1]);if(!n||n>1000000)throw std::invalid_argument("weight");channels.push_back({argv[i],static_cast<uint32_t>(n)});}
             report(ss::prepare(argv[2],argv[3],channels));return 0;
         }
-        if(argc==5&&std::string(argv[1])=="load"){
+#ifdef _WIN32
+        if((argc==5||argc==7)&&(std::string(argv[1])=="load"||std::string(argv[1])=="load-fast"
+#ifdef ROOTS_STRIPED_VULKAN
+            ||std::string(argv[1])=="load-gpu"
+#endif
+            )){
+            auto m=ss::read_map(argv[2]);bytes offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
+            ss::queue_options opt;
+            if(argc==7){
+                auto depth=std::stoull(argv[5]),chunk=std::stoull(argv[6]);
+                if(!depth||depth>32||!chunk||chunk>64)throw std::invalid_argument("depth 1..32, chunk MiB 1..64");
+                opt.depth=static_cast<size_t>(depth);opt.chunk=host_size(chunk*ss::mib);
+            }
+#ifdef ROOTS_STRIPED_VULKAN
+            if(std::string(argv[1])=="load-gpu"){gpu_load(m,offset,length,opt);return 0;}
+#endif
+            fabric f;f.add_device("ram",std::make_shared<ss::aligned_ram_provider>(),length);
+            auto r=ss::load_queued(f,"ram",m,offset,length,opt);report(r.io);f.release(r.location);return 0;
+        }
+#endif
+        if(argc==5&&(std::string(argv[1])=="load-staged"||std::string(argv[1])=="load")){
             auto m=ss::read_map(argv[2]);bytes offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
             fabric f;f.add_device("ram",std::make_shared<ram_provider>(),length);
             auto r=ss::load(f,"ram",m,offset,length);report(r.io);f.release(r.location);return 0;
@@ -132,7 +182,9 @@ int main(int argc,char** argv){
                  <<"       roots-striped-hello hello-io <workspace> [channel0 channel1]"<<std::endl
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl
-                 <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes>"<<std::endl;
+                 <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes> [depth chunk-MiB]"<<std::endl
+                 <<"       roots-striped-hello load-staged <manifest> <offset-bytes> <length-bytes>"<<std::endl
+                 <<"       roots-striped-hello load-gpu <manifest> <offset-bytes> <length-bytes> [depth chunk-MiB] (Windows Vulkan)"<<std::endl;
         return 2;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}
 }

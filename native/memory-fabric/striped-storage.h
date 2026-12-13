@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "../windows-nvme-bar/wds-overlapped-read.h"
 #endif
 #include "memory-fabric.h"
 #include <future>
@@ -20,8 +21,8 @@ constexpr bytes max_regions=1000000;
 struct channel {fs::path directory; uint32_t weight=1;};
 struct region {bytes logical,physical,length;uint32_t lane;};
 struct layout {bytes size=0,stripe=0;std::vector<fs::path> files;std::vector<region> regions;};
-struct io_stats {bytes read=0,written=0,raw_read=0,raw_written=0;double ms=0;};
-inline void add(io_stats& a,const io_stats& b){a.read+=b.read;a.written+=b.written;a.raw_read+=b.raw_read;a.raw_written+=b.raw_written;}
+struct io_stats {bytes read=0,written=0,raw_read=0,raw_written=0;double ms=0;bytes direct_ram=0,staged_gpu=0,requests=0,peak_pending_sum=0,staging_capacity=0;double allocation_ms=0;};
+inline void add(io_stats& a,const io_stats& b){a.read+=b.read;a.written+=b.written;a.raw_read+=b.raw_read;a.raw_written+=b.raw_written;a.direct_ram+=b.direct_ram;a.staged_gpu+=b.staged_gpu;a.requests+=b.requests;a.peak_pending_sum+=b.peak_pending_sum;a.staging_capacity+=b.staging_capacity;}
 inline std::string generation(){
     std::random_device r;
     return "roots-stripe-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(r());
@@ -161,6 +162,11 @@ public:
 #endif
     }
     file(const file&)=delete;file& operator=(const file&)=delete;
+#ifdef _WIN32
+    HANDLE buffered_handle() const noexcept{return normal_;}
+    HANDLE unbuffered_handle() const noexcept{return raw_;}
+    size_t alignment() const noexcept{return align_;}
+#endif
     ~file(){
 #ifdef _WIN32
         cleanup();
@@ -284,4 +290,110 @@ inline load_result load(fabric& f,const std::string& hw,const layout& m,bytes of
         return {dest,stats};
     }catch(...){f.release(dest);throw;}
 }
+
+#ifdef _WIN32
+// Ordinary Windows RAM, not a GPU mapping or a claim of peer DMA. Reserve
+// and commit aligned virtual pages without touching them in a CPU memset.
+class aligned_ram_allocation final:public allocation {
+    scratch storage_;bytes size_;
+public:
+    explicit aligned_ram_allocation(bytes n):storage_(n),size_(n){}
+    void* direct_host_destination(bytes o,bytes n) override {check_range(size_,o,n);return storage_.data()+host_size(o);}
+    void* mapped_write(bytes o,bytes n) override{return direct_host_destination(o,n);}
+    void read(bytes o,void* p,size_t n) override{std::memcpy(p,direct_host_destination(o,n),n);}
+    void write(bytes o,const void* p,size_t n) override{std::memcpy(direct_host_destination(o,n),p,n);}
+};
+class aligned_ram_provider final:public provider {
+public:
+    address_space space()const noexcept override{return address_space::system_memory;}
+    std::unique_ptr<allocation> allocate(bytes n) override{return std::make_unique<aligned_ram_allocation>(n);}
+};
+struct queue_options {size_t depth=8,chunk=8*mib;bytes budget=256*mib;};
+// One independent completion queue per lane. Destination spans are held
+// under the fabric lock for the entire operation. Workers never reenter
+// the fabric. Ordinary host destinations can receive IO directly;
+// device mappings ALWAYS use ordinary system RAM staging.
+inline load_result load_queued(fabric& f,const std::string& hw,const layout& m,bytes offset,bytes length,queue_options opt={}){
+    const auto lengths=validate(m);check_range(m.size,offset,length);
+    if(!length||!opt.depth||opt.depth>wds_nvme::max_depth||!opt.chunk||opt.chunk>64*mib||
+       opt.budget>1024*mib||opt.budget/m.files.size()<64*mib||opt.chunk>opt.budget/m.files.size())
+        throw std::invalid_argument("queued stripe configuration: need >=64 MiB budget per lane");
+    for(size_t i=0;i<m.files.size();++i)
+        if(!fs::is_regular_file(m.files[i])||fs::file_size(m.files[i])!=lengths[i])throw std::runtime_error("stripe missing or wrong length");
+    const auto groups=by_lane(m);
+    auto start=std::chrono::steady_clock::now();auto dest=f.allocate(hw,length);
+    const auto alloc_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    try{
+        io_stats stats;
+        f.with_allocation(dest,length,[&](allocation& owner,bytes base,bytes n){
+            struct span{bytes start,end;unsigned char* ptr;};
+            std::vector<span> spans;bytes at=0;
+            const bool gpu=dest.space==address_space::device_memory;
+            owner.visit_spans(base,n,[&](allocation& part,bytes local,bytes k){
+                if(!k||k>n-at)throw std::runtime_error("invalid queued destination span");
+                // Only explicitly opted-in ordinary host pointers qualify
+                // for direct storage IO. No fallback to a GPU BAR pointer.
+                void* p=gpu?part.mapped_write(local,k):part.direct_host_destination(local,k);
+                if(!p)throw std::runtime_error("queued load requires writable mapped GPU or direct host destination");
+                spans.push_back({at,at+k,static_cast<unsigned char*>(p)});at+=k;
+            });
+            if(at!=n)throw std::runtime_error("incomplete destination spans");
+            struct publish{allocation& a;~publish(){a.finish_mapped_write();}} fence{owner};
+            stats=parallel(m,[&](size_t lane){
+                io_stats st;file in(m.files[lane],false);
+                std::vector<wds_nvme::range> direct,buffered;
+                const auto align=in.alignment();
+                for(auto r:groups[lane]){
+                    const bytes begin=std::max(offset,r.logical),end=std::min(offset+length,r.logical+r.length);
+                    for(bytes p=begin;p<end;){
+                        const auto rel=p-offset;
+                        auto s=std::lower_bound(spans.begin(),spans.end(),rel,[](const span& x,bytes o){return x.end<=o;});
+                        if(s==spans.end()||rel<s->start)throw std::runtime_error("queued span lookup");
+                        const bytes k=std::min(end-p,s->end-rel);
+                        const bytes src=r.physical+p-r.logical;
+                        auto* ptr=s->ptr+host_size(rel-s->start);
+                        // Alignment phases must agree for direct host IO.
+                        const bool raw=align&&(gpu||src%align==reinterpret_cast<uintptr_t>(ptr)%align);
+                        const bytes head=raw?std::min(k,(align-src%align)%align):k;
+                        const bytes middle=raw?(k-head)/align*align:0;
+                        if(head)buffered.push_back({src,ptr,host_size(head)});
+                        if(middle)direct.push_back({src+head,ptr+host_size(head),host_size(middle)});
+                        if(k-head-middle)buffered.push_back({src+head+middle,ptr+host_size(head+middle),host_size(k-head-middle)});
+                        p+=k;
+                    }
+                }
+                wds_nvme::queue q;
+                wds_nvme::settings cfg{opt.depth,opt.chunk,
+                    host_size(std::min<bytes>(256*mib,opt.budget/m.files.size())),gpu,gpu,false};
+                auto account=[&](const wds_nvme::stats& x){
+                    st.requests+=x.requests;st.peak_pending_sum=std::max<bytes>(st.peak_pending_sum,x.peak_pending);
+                    st.staging_capacity=std::max<bytes>(st.staging_capacity,x.staging_capacity);
+                };
+                auto run=[&](const std::vector<wds_nvme::range>& ranges,bool raw){
+                    for(size_t i=0;i<ranges.size();){
+                        const auto count=std::min(wds_nvme::max_stream_ranges,ranges.size()-i);
+                        wds_nvme::stats x{};
+                        bool ok=q.run_many(raw?in.unbuffered_handle():in.buffered_handle(),ranges.data()+i,count,raw?align:1,cfg,x);
+                        account(x);
+                        if(ok&&raw)st.raw_read+=x.completed;
+                        if(!ok&&raw){
+                            // The reader drains pending IO on failure. Replay
+                            // the entire batch, not just its unfinished tail.
+                            ok=q.run_many(in.buffered_handle(),ranges.data()+i,count,1,cfg,x);account(x);
+                        }
+                        if(!ok)throw std::runtime_error("queued stripe read failed: "+std::to_string(x.error));
+                        st.read+=x.completed;i+=count;
+                    }
+                };
+                run(direct,true);run(buffered,false);
+                if(gpu)st.staged_gpu=st.read;else st.direct_ram=st.read;
+                return st;
+            });
+        });
+        if(stats.read!=length)throw std::runtime_error("incomplete queued stripe load");
+        stats.allocation_ms=alloc_ms;
+        return {dest,stats};
+    }catch(...){f.release(dest);throw;}
+}
+#endif
 }
