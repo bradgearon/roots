@@ -197,6 +197,23 @@ if(BUILD_TESTING)
       set_tests_properties(library-resident-parameters PROPERTIES ENVIRONMENT "ROOTS_RFC_REQUIRE_CPU=1;ROOTS_RFC_CPU_MODE=auto;ROOTS_RFC_DISABLE_CPU_DIRECT=0;ROOTS_RFC_DISABLE_AFFINE_REDUCE=0")
     endif()
     if(ROOTS_OPT STREQUAL "3")
+      set_property(TEST library-resident-parameters APPEND PROPERTY ENVIRONMENT
+        "ROOTS_RFC_DISABLE_PREPARED_PLAN=0;ROOTS_RFC_REQUIRE_PREPARED=1;ROOTS_RFC_DISABLE_PERSISTENT_BANK=0")
+      if(ROOTS_BACKEND STREQUAL "cuda")
+        set_property(TEST library-resident-parameters APPEND PROPERTY ENVIRONMENT
+          "ROOTS_RFC_DISABLE_ASYNC_READBACK=0;ROOTS_RFC_REQUIRE_ASYNC_READBACK=1;ROOTS_RFC_REQUIRE_HOST_VALIDATION=1")
+      endif()
+      add_test(NAME library-resident-interpreted COMMAND rfc-library-check resident)
+      set_tests_properties(library-resident-interpreted PROPERTIES ENVIRONMENT
+        "ROOTS_RFC_DISABLE_PREPARED_PLAN=1;ROOTS_RFC_DISABLE_ASYNC_READBACK=1;ROOTS_RFC_REQUIRE_INTERPRETED=1;ROOTS_RFC_REQUIRE_SYNC_READBACK=1")
+      if(ROOTS_BACKEND STREQUAL "cuda")
+        add_test(NAME library-resident-async-interpreted COMMAND rfc-library-check resident)
+        set_tests_properties(library-resident-async-interpreted PROPERTIES ENVIRONMENT
+          "ROOTS_RFC_DISABLE_PREPARED_PLAN=1;ROOTS_RFC_DISABLE_ASYNC_READBACK=0;ROOTS_RFC_REQUIRE_INTERPRETED=1;ROOTS_RFC_REQUIRE_ASYNC_READBACK=1;ROOTS_FABRIC_SERIAL_SEGMENTS=0")
+        add_test(NAME library-resident-prepared-sync COMMAND rfc-library-check resident)
+        set_tests_properties(library-resident-prepared-sync PROPERTIES ENVIRONMENT
+          "ROOTS_RFC_DISABLE_PREPARED_PLAN=0;ROOTS_RFC_DISABLE_ASYNC_READBACK=1;ROOTS_RFC_DISABLE_PERSISTENT_BANK=0;ROOTS_RFC_REQUIRE_PREPARED=1;ROOTS_RFC_REQUIRE_SYNC_READBACK=1;ROOTS_FABRIC_SERIAL_SEGMENTS=0")
+      endif()
       add_test(NAME library-resident-unfused COMMAND rfc-library-check resident)
       set_tests_properties(library-resident-unfused PROPERTIES ENVIRONMENT "ROOTS_RFC_DISABLE_AFFINE_REDUCE=1;ROOTS_RFC_REQUIRE_FUSION=0;ROOTS_RFC_REQUIRE_UNFUSED=1")
       if(ROOTS_BACKEND STREQUAL "cuda")
@@ -207,4 +224,17 @@ if(BUILD_TESTING)
       endif()
     endif()
   endif()
+  if((ROOTS_BACKEND STREQUAL "ram" OR ROOTS_TEST_CUDA) AND ROOTS_LIBRARY_ONLY AND program_path STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/rfc-prepared-smoke.rfa")
+    add_test(NAME library-prepared-multiple-results COMMAND rfc-library-check prepared)
+    set_tests_properties(library-prepared-multiple-results PROPERTIES ENVIRONMENT
+      "ROOTS_RFC_DISABLE_PREPARED_PLAN=0;ROOTS_RFC_DISABLE_PERSISTENT_BANK=0;ROOTS_RFC_REQUIRE_PREPARED=1")
+    if(ROOTS_BACKEND STREQUAL "cuda")
+      set_property(TEST library-prepared-multiple-results APPEND PROPERTY ENVIRONMENT
+        "ROOTS_RFC_DISABLE_ASYNC_READBACK=0;ROOTS_RFC_REQUIRE_ASYNC_READBACK=1;ROOTS_RFC_REQUIRE_HOST_VALIDATION=1;ROOTS_FABRIC_SERIAL_SEGMENTS=0")
+    endif()
+    add_test(NAME library-prepared-multiple-results-legacy COMMAND rfc-library-check prepared)
+    set_tests_properties(library-prepared-multiple-results-legacy PROPERTIES ENVIRONMENT
+      "ROOTS_RFC_DISABLE_PREPARED_PLAN=1;ROOTS_RFC_DISABLE_ASYNC_READBACK=1;ROOTS_RFC_REQUIRE_INTERPRETED=1;ROOTS_RFC_REQUIRE_SYNC_READBACK=1")
+  endif()
+
 endif()
