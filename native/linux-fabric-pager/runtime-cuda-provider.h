@@ -7,7 +7,17 @@
 #include "runtime-mixed-ptx.h"
 #include "runtime-register-graph-ptx.h"
 #include <array>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <iostream>
 #include <string>
 #include <vector>
@@ -44,10 +54,32 @@ struct cuda_api {
     result(*upload)(deviceptr,const void*,size_t)=nullptr;
     result(*download)(void*,deviceptr,size_t)=nullptr;
     result(*destroy)(context)=nullptr;
-    template<class T> T symbol(const char* name){auto p=dlsym(lib,name);if(!p)throw std::runtime_error(name);return reinterpret_cast<T>(p);}
+    template<class T> T symbol(const char* name){
+#ifdef _WIN32
+        auto p=GetProcAddress(static_cast<HMODULE>(lib),name);
+#else
+        auto p=dlsym(lib,name);
+#endif
+        if(!p)throw std::runtime_error(name);
+        return reinterpret_cast<T>(p);
+    }
+    void close_library() noexcept {
+        if(!lib)return;
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(lib));
+#else
+        dlclose(lib);
+#endif
+        lib=nullptr;
+    }
     cuda_api(){
+#ifdef _WIN32
+        // Never search the application or current directory for a driver.
+        lib=LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
         lib=dlopen("libcuda.so.1",RTLD_NOW|RTLD_LOCAL);
         if(!lib)lib=dlopen("/usr/lib/wsl/lib/libcuda.so.1",RTLD_NOW|RTLD_LOCAL);
+#endif
         if(!lib)throw std::runtime_error("CUDA library unavailable");
         try{
             set=symbol<decltype(set)>("cuCtxSetCurrent");
@@ -62,14 +94,14 @@ struct cuda_api {
             cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_major,75,dev));
             cuda_check(symbol<result(*)(context*,unsigned,int)>("cuCtxCreate_v2")(&ctx,0,dev));
             cuda_check(set(nullptr));
-        }catch(...){if(ctx)destroy(ctx);dlclose(lib);throw;}
+        }catch(...){if(ctx)destroy(ctx);close_library();throw;}
     }
     ~cuda_api(){
         if(graph_host){
             if(set(ctx)!=0||graph_free_host(graph_host)!=0||set(nullptr)!=0)std::abort();
         }
         if(ctx)destroy(ctx);
-        if(lib)dlclose(lib);
+        close_library();
     } // context owns cached device scratch, streams, events and modules
     cuda_api(const cuda_api&)=delete;cuda_api& operator=(const cuda_api&)=delete;
     struct scope{
