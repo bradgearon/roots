@@ -456,3 +456,69 @@ Hardware baseline from v0.7: all 17 jobs behaved as expected, 1024
 regions in one launch, 8-byte scalar readback, best warm 64 MiB sum
 0.082684 ms, and zero final retained bytes. v0.8 performance remains
 unmeasured.
+
+## GPU-resident scalar registers (v0.9)
+
+Registers are job-private, single-assignment unsigned 64-bit slots.
+The compiler resolves names to at most 64 slots and rejects unknown
+sources, duplicate definitions and excess registers before execution.
+The first reduction reserves a 512-byte Fabric allocation, charged
+against the owner's payload budget until job completion or failure.
+
+    alloc x 1
+    alloc y 1
+    alloc z 1
+    fill x 7
+    fill y 3
+    fill z 2
+    reduce.range x 0 8 r0
+    reduce.range y 0 8 r1
+    reg.add r2 r0 r1
+    exec.reg z mul r2
+    reduce z r3
+    free x
+    free y
+    free z
+    return r3
+
+reduce NAME REG and reduce.range NAME OFFSET LENGTH REG sum unsigned
+32-bit elements into a 64-bit register. reg.add DST A B adds modulo
+2^64. exec.reg NAME add|mul REG and exec.reg.range NAME OFFSET LENGTH
+add|mul REG explicitly use the low 32 bits of the register as a
+modulo-u32 affine operand. Existing immutable and writable-range rules
+apply. Registers are a separate namespace. return REG emits an 8-byte
+scalar without ending the job; reg.check REG EXPECTED reads and asserts
+the same scalar. Freeing the input memory does not free the bank.
+Register instructions currently sit outside explicit mixed batch scopes.
+
+CUDA reduction uses the existing address table with its result directed
+to the validated register slot (zero-initialized before accumulation).
+Register addition and register-driven affine operations use native
+device kernels, not CPU arithmetic or scalar readback. The register bank
+and all participating allocations remain bound through synchronous
+completion. RAM implements the same unsigned semantics. The graph reports
+register dependencies using a separate internal namespace. No register
+persists across jobs or becomes a remotely addressable capability.
+Only explicit return/reg.check downloads a register; other commands
+such as check and sum retain their existing readback semantics.
+Register operations are not yet fused into a single kernel or scheduled
+asynchronously. Constant zero initialization and descriptor uploads
+still occur.
+
+Qualification (dedicated owner with at least 65 MiB payload budget):
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-registers.sh roots-fabric:v09 "$sock9"
+
+Tests cover a two-segment reduction, register addition, multiplication
+and addition into memory, explicit return after freeing inputs,
+1024-region reduction, 64-bit values and low-word conversion, stale
+register names, failure rollback and successful sparse commit. The
+program register-smoke.rfa returns 10485774. Its six dependent register
+operations must report zero intermediate scalar readback on CUDA.
+Run qualify-mixed.sh as a regression. The register reference smoke is
+also part of the Docker build.
+
+v0.8 hardware baseline: all eight jobs behaved as expected, 1024-region
+fill took 0.265873 ms elapsed, full 64 MiB GPU check 0.208924 ms elapsed
+with eight-byte readback, failed mutation reported exactly two mismatches
+and rollback preserved the original. v0.9 GPU measurements are pending.
