@@ -143,9 +143,11 @@ def main():
                     "--voice",str(voice_embedding),"--work",str(session),"--frames","16",
                     "--text","Hello.","--repeat","2","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-elusiaa.wav"))],
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
+            for diagnostic in session.glob("*.log"):
+                shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
             ready=complete=False;requests=0
             for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
-                if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 cold_ms=[\d.]+",line):
+                if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms=[\d.]+",line):
                     ready=True;print(line,flush=True)
                 if re.fullmatch(r"qwen_native_tts_request=yes index=\d+ frames=\d+ samples=\d+ rate=24000 elapsed_ms=[\d.]+ first_code_ms=[\d.]+ codec_ms=[\d.]+ rtf=[\d.]+ stop=(eos|limit)",line):
                     requests+=1;print(line,flush=True)
