@@ -15,7 +15,7 @@ struct fixture {
     std::vector<object> objects;
     uint16_t add(t::dtype type,uint64_t rows,uint64_t width,bool writable){
         uint64_t n=rows*width;
-        uint64_t bytes=type==t::dtype::q4_k?n/256*144:n*t::element_bytes(type);
+        uint64_t bytes=t::storage_bytes(type,n);
         uint16_t idx=static_cast<uint16_t>(objects.size());
         p.registers.push_back({{uint64_t(idx)+1,0,bytes},type,2,{rows,width,0,0}});
         objects.push_back({std::vector<unsigned char>(size_t(bytes),0),writable});return idx;
@@ -34,6 +34,69 @@ struct fixture {
             unsigned k=(j/32)*64+j%32;
             b[16+j]=static_cast<unsigned char>(((k+seed)%16)|(((k+32+seed+1)%16)<<4));
         }
+    }
+    // Encode known values independently, then compare with decoding and dot products.
+    std::vector<float> packed_block(uint16_t id,uint64_t block,unsigned seed,uint16_t scale=0x3800){
+        auto type=p.registers.at(id).type;auto f=t::format_of(type);
+        auto* b=objects.at(id).data.data()+block*f.bytes;
+        std::fill(b,b+f.bytes,0);
+        auto half=[&](unsigned offset,uint16_t v){std::memcpy(b+offset,&v,2);};
+        const float d=scale==0x1c00?0.00390625f:0.5f,dm=d*0.5f;
+        uint16_t minscale=scale==0x1c00?0x1800:0x3400;
+        std::vector<float> out(f.values);
+        if(type==t::dtype::q2_k){
+            half(80,scale);half(82,minscale);
+            for(unsigned g=0;g<16;++g)b[g]=static_cast<unsigned char>((1+g%15)|(((g+seed)%16)<<4));
+            for(unsigned i=0;i<256;++i){
+                unsigned raw=(i+seed+i/32)%4,g=i/16;
+                b[16+(i/128)*32+i%32]|=static_cast<unsigned char>(raw<<((i/32)%4*2));
+                out[i]=d*float(1+g%15)*float(raw)-dm*float((g+seed)%16);
+            }
+        }else if(type==t::dtype::q3_k){
+            half(108,scale);
+            for(unsigned g=0;g<16;++g){
+                unsigned sc=(g*7+seed)%64;
+                b[96+g%8]|=static_cast<unsigned char>((sc&15)<<((g/8)*4));
+                b[104+g%4]|=static_cast<unsigned char>((sc>>4)<<((g/4)*2));
+            }
+            for(unsigned i=0;i<256;++i){
+                int raw=int((i+seed+i/32)%8)-4;
+                unsigned lo=unsigned(raw<0?raw+4:raw);
+                b[32+(i/128)*32+i%32]|=static_cast<unsigned char>(lo<<((i/32)%4*2));
+                if(raw>=0)b[i%32]|=static_cast<unsigned char>(1u<<(i/32));
+                out[i]=d*float(int(((i/16)*7+seed)%64)-32)*float(raw);
+            }
+        }else if(type==t::dtype::q4_k||type==t::dtype::q5_k){
+            half(0,scale);half(2,minscale);
+            unsigned sc[8],mn[8];
+            for(unsigned g=0;g<8;++g){sc[g]=(g*7+seed)%63+1;mn[g]=(g*9+seed)%64;}
+            for(unsigned j=0;j<4;++j){
+                b[4+j]=static_cast<unsigned char>(sc[j]|((sc[j+4]>>4)<<6));
+                b[8+j]=static_cast<unsigned char>(mn[j]|((mn[j+4]>>4)<<6));
+                b[12+j]=static_cast<unsigned char>((sc[j+4]&15)|((mn[j+4]&15)<<4));
+            }
+            for(unsigned i=0;i<256;++i){
+                unsigned g=i/32,raw=(i+seed+g*3)%(type==t::dtype::q4_k?16:32);
+                unsigned off=(type==t::dtype::q4_k?16:48)+(i/64)*32+i%32;
+                b[off]|=static_cast<unsigned char>((raw&15)<<((g%2)*4));
+                if(type==t::dtype::q5_k&&raw>=16)b[16+i%32]|=static_cast<unsigned char>(1u<<g);
+                out[i]=d*float(sc[g])*float(raw)-dm*float(mn[g]);
+            }
+        }else if(type==t::dtype::q6_k){
+            half(208,scale);
+            for(unsigned g=0;g<16;++g)b[192+g]=static_cast<unsigned char>(int((g+seed)%15)-7);
+            for(unsigned i=0;i<256;++i){
+                unsigned h=i/128,g=(i%128)/32,l=i%32,raw=(i+seed+g*11)%64;
+                b[h*64+(g%2)*32+l]|=static_cast<unsigned char>((raw&15)<<((g/2)*4));
+                b[128+h*32+l]|=static_cast<unsigned char>((raw>>4)<<(g*2));
+                out[i]=d*float(int((i/16+seed)%15)-7)*float(int(raw)-32);
+            }
+        }else if(type==t::dtype::q8_0){
+            half(0,scale);
+            for(unsigned i=0;i<32;++i){int raw=int((i*11+seed)%256)-128;
+                b[2+i]=static_cast<unsigned char>(raw);out[i]=d*float(raw);}
+        }else throw std::invalid_argument("packed test format");
+        return out;
     }
     std::vector<t::host_binding> bindings(std::vector<object>& data)const{
         std::vector<t::host_binding> result;
@@ -113,10 +176,37 @@ int main(){
         }
         auto invalid=q.p;invalid.registers[w].address.bytes-=2;rejects([&]{t::validate(invalid);});
         invalid=q.p;invalid.registers[w].shape[1]=511;rejects([&]{t::validate(invalid);});
+        for(auto type:{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,t::dtype::q8_0}){
+            auto fmt=t::format_of(type);const uint64_t width=2*fmt.values,rows=3;
+            fixture packed;
+            auto weights=packed.add(type,rows,width,false),act=packed.add(t::dtype::f32,2,width,false);
+            auto decoded=packed.add(t::dtype::f32,rows,width,true),result=packed.add(t::dtype::f32,2,rows,true);
+            std::vector<float> want;
+            for(unsigned block=0;block<rows*2;++block){
+                auto v=packed.packed_block(weights,block,block+1);want.insert(want.end(),v.begin(),v.end());
+            }
+            for(uint64_t k=0;k<2*width;++k)packed.f32(act,k,float(int(k%17)-8)/64);
+            packed.p.code={{op::dequant_quantized,decoded,weights},{op::matmul_quantized,result,act,weights}};
+            auto got=run(packed,fmt.name);
+            for(size_t k=0;k<want.size();++k)check(packed.value(got,decoded,k)==want[k],"independent packed value");
+            for(uint64_t row=0;row<2;++row)for(uint64_t col=0;col<rows;++col){
+                float dot=0;
+                for(uint64_t k=0;k<width;++k)dot=std::fma(packed.value(packed.objects,act,row*width+k),want[col*width+k],dot);
+                check(packed.value(got,result,row*rows+col)==dot,"parameterized projection reference");
+            }
+            packed.p.registers[act].shape[0]=1;packed.p.registers[act].address.bytes=width*4;
+            packed.p.registers[result].shape[0]=1;packed.p.registers[result].address.bytes=rows*4;
+            auto single=run(packed,"single_token");
+            for(uint64_t k=0;k<rows;++k)check(packed.value(single,result,k)==packed.value(got,result,k),"GEMV geometry");
+            auto malformed=packed.p;malformed.registers[weights].address.bytes-=2;rejects([&]{t::validate(malformed);});
+            if(type!=t::dtype::q4_k){
+                malformed=packed.p;malformed.code.back().code=op::matmul_q4_k;rejects([&]{t::validate(malformed);});
+            }
+        }
         // Actual normalized gated MLP with independent projections.
         fixture f;
         auto input=f.add(t::dtype::f32,2,256,false),norm=f.add(t::dtype::f32,2,256,true);
-        auto gw=f.add(t::dtype::q4_k,256,256,false),uw=f.add(t::dtype::q4_k,256,256,false),dw=f.add(t::dtype::q4_k,256,256,false);
+        auto gw=f.add(t::dtype::q4_k,256,256,false),uw=f.add(t::dtype::q6_k,256,256,false),dw=f.add(t::dtype::q5_k,256,256,false);
         auto gate=f.add(t::dtype::f32,2,256,true),up=f.add(t::dtype::f32,2,256,true),
             projected=f.add(t::dtype::f32,2,256,true),out=f.add(t::dtype::f32,2,256,true);
         auto nw=f.add(t::dtype::f32,1,256,false);f.p.registers[nw].rank=1;f.p.registers[nw].shape={256,0,0,0};
@@ -124,7 +214,7 @@ int main(){
         for(uint64_t k=0;k<256;++k)f.f32(nw,k,0.5f+float(k%7)/16);
         std::array<unsigned,8> one{1,1,1,1,1,1,1,1},zero{};
         for(unsigned k=0;k<256;++k){f.q4_block(gw,k,0x1c00,0,one,zero,k);
-            f.q4_block(uw,k,0x1c00,0,one,zero,k+3);f.q4_block(dw,k,0x1c00,0,one,zero,k+5);}
+            f.packed_block(uw,k,k+3,0x1c00);f.packed_block(dw,k,k+5,0x1c00);}
         t::append_feed_forward(f.p,{input,norm,gw,uw,dw,gate,up,projected,out,nw});
         auto g=t::plan_subgraph(f.p);
         check(g.nodes.size()==7&&g.nodes[1].wave==g.nodes[2].wave,"independent projection waves");

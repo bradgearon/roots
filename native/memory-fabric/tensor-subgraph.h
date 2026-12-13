@@ -59,7 +59,7 @@ inline void disjoint_scratch(const program& p,const std::vector<uint16_t>& read,
     }
 }
 // A single resident feed-forward subgraph: normalized input, two independent
-// Q4_K projections, SiLU gate, product, output projection, residual.
+// quantized projections, SiLU gate, product, output projection, residual.
 // All views are supplied by the owner; no implicit allocation or upload.
 struct feed_forward_registers {uint16_t input,norm,gate_weight,up_weight,down_weight,gate,up,projected,output,norm_weight=none;};
 inline void append_feed_forward(program& p,feed_forward_registers r,float epsilon=1e-5f){
@@ -67,11 +67,11 @@ inline void append_feed_forward(program& p,feed_forward_registers r,float epsilo
         {r.norm,r.gate,r.up,r.projected,r.output});
     auto extra=std::vector<instruction>{
         {op::rmsnorm,r.norm,r.input,r.norm_weight,epsilon},
-        {op::matmul_q4_k,r.gate,r.norm,r.gate_weight},
-        {op::matmul_q4_k,r.up,r.norm,r.up_weight},
+        {op::matmul_quantized,r.gate,r.norm,r.gate_weight},
+        {op::matmul_quantized,r.up,r.norm,r.up_weight},
         {op::silu,r.gate,r.gate},
         {op::mul,r.gate,r.gate,r.up},
-        {op::matmul_q4_k,r.projected,r.gate,r.down_weight},
+        {op::matmul_quantized,r.projected,r.gate,r.down_weight},
         {op::add,r.output,r.input,r.projected}};
     auto candidate=p;candidate.code.insert(candidate.code.end(),extra.begin(),extra.end());
     (void)validate(candidate);p=std::move(candidate);

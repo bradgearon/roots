@@ -1,4 +1,5 @@
 #include "tensor-cuda-ptx.h"
+#include "tensor-transformer-ptx.h"
 #include <iostream>
 namespace t=roots::memory::compute::tensor;
 int main(){
@@ -10,5 +11,12 @@ int main(){
     auto ptx=t::cuda_detail::compiled_ptx(code,0,2);
     if(ptx.find("add.rn.f32")==std::string::npos||ptx.find("0x3f000000")==std::string::npos||
        ptx.find("mul.rn.f32")==std::string::npos||ptx.find("bra NEXT")!=std::string::npos)return 1;
+    for(auto type:{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,t::dtype::q8_0}){
+        const auto fmt=t::format_of(type);auto src=t::cuda_detail::transformer_ptx(type);
+        if(src.find("mul.wide.u32 %rd3,%r4,"+std::to_string(fmt.bytes)+";")==std::string::npos||
+           src.find("mul.wide.u32 %rd3,%r21,"+std::to_string(fmt.bytes)+";")==std::string::npos||
+           src.find("project_q4")==std::string::npos)return 1;
+        if(type==t::dtype::q8_0&&src.find("and.b32 %r8,%r7,31;")==std::string::npos)return 1;
+    }
     std::cout<<"CUDA tensor PTX generation contract passed (not driver JIT)\n";
 }

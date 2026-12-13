@@ -22,8 +22,8 @@ class cuda_executor {
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
     kernel matrix_tensor_,matrix_scalar_;
-    CUmodule transformer_module_=nullptr;
-    std::map<op,CUfunction> transformer_kernels_;
+    struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
+    std::map<dtype,transformer_module> transformer_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
@@ -36,7 +36,7 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
-        if(transformer_module_)(void)cuModuleUnload(transformer_module_);
+        for(auto& item:transformer_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
         if(code_)(void)cuMemFree(code_);
         if(start_)(void)cuEventDestroy(start_);
@@ -55,21 +55,25 @@ class cuda_executor {
         }catch(...){(void)cuModuleUnload(m);throw;}
         interpreter_=m;pointwise_=point;sum_=sum;tree_=tree;
     }
-    CUfunction transformer_kernel(op code){
-        if(!transformer_module_){
-            CUmodule m=nullptr;auto source=cuda_detail::transformer_ptx();
-            native_cuda_check(cuModuleLoadData(&m,source.c_str()),"load transformer PTX");
+    CUfunction transformer_kernel(op code,dtype type=dtype::q4_k){
+        auto found=transformer_modules_.find(type);
+        if(found==transformer_modules_.end()){
+            transformer_module next;
+            auto source=cuda_detail::transformer_ptx(type);
+            native_cuda_check(cuModuleLoadData(&next.module,source.c_str()),"load transformer PTX");
             try{
                 for(auto item:{std::pair<op,const char*>{op::dequant_q4_k,"dequant_q4"},
-                    {op::matmul_q4_k,"project_q4"},{op::matmul_f32,"project_f32"},{op::matmul_f32_t,"project_f32"},{op::rope,"rope_pairs"},
-                    {op::rmsnorm,"rmsnorm_rows"},{op::softmax,"softmax_rows"}}){
-                    CUfunction fn=nullptr;native_cuda_check(cuModuleGetFunction(&fn,m,item.second),"resolve transformer kernel");
-                    transformer_kernels_.emplace(item.first,fn);
+                    {op::dequant_quantized,"dequant_q4"},{op::matmul_q4_k,"project_q4"},
+                    {op::matmul_quantized,"project_q4"},
+                    {op::matmul_f32,"project_f32"},{op::matmul_f32_t,"project_f32"},
+                    {op::rope,"rope_pairs"},{op::rmsnorm,"rmsnorm_rows"},{op::softmax,"softmax_rows"}}){
+                    CUfunction fn=nullptr;native_cuda_check(cuModuleGetFunction(&fn,next.module,item.second),"resolve transformer kernel");
+                    next.functions.emplace(item.first,fn);
                 }
-            }catch(...){transformer_kernels_.clear();(void)cuModuleUnload(m);throw;}
-            transformer_module_=m;
+                found=transformer_modules_.emplace(type,std::move(next)).first;
+            }catch(...){(void)cuModuleUnload(next.module);throw;}
         }
-        return transformer_kernels_.at(code);
+        return found->second.functions.at(code);
     }
     CUfunction load_matrix(kernel& k,const char* source,const char* name){
         if(k.function)return k.function;
@@ -177,7 +181,10 @@ public:
             for(auto pass:plan.passes){
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
                 tensor_paths.push_back(false);
-                if(transformer(i.code)){kernels.push_back(transformer_kernel(i.code));continue;}
+                if(transformer(i.code)){
+                    auto type=quantized_matmul(i.code)?reg(p,i.b).type:quantized_dequant(i.code)?reg(p,i.a).type:dtype::q4_k;
+                    kernels.push_back(transformer_kernel(i.code,type));continue;
+                }
                 if(i.code==op::matmul){bool use_tensor=false;auto fn=matrix_kernel(p,i,ptr,use_tensor);tensor_paths.back()=use_tensor;kernels.push_back(fn);continue;}
                 if(i.code==op::sum_parallel){kernels.push_back(tree_);continue;}
                 if(i.code==op::sum){kernels.push_back(sum_);continue;}
@@ -209,18 +216,18 @@ public:
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
                     if(transformer(i.code)){
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
-                        if(i.code==op::matmul_q4_k){
+                        if(quantized_matmul(i.code)){
                             auto shape=quant_geometry(p,i);
                             void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k};
-                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"Q4_K resident projection");
+                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"packed resident projection");
                             ++out.quantized_projections;
                         }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
                             auto shape=f32_geometry(p,i);uint32_t transposed=i.code==op::matmul_f32_t;
                             void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&transposed};
                             native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"F32 resident projection");
-                        }else if(i.code==op::dequant_q4_k){
+                        }else if(quantized_dequant(i.code)){
                             void* args[]={&d,&a,&n};
-                            native_cuda_check(cuLaunchKernel(fn,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"Q4_K dequantization");
+                            native_cuda_check(cuLaunchKernel(fn,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"packed dequantization");
                         }else if(i.code==op::rope){
                             auto pairs=n/2;void* args[]={&d,&a,&b,&pairs};
                             native_cuda_check(cuLaunchKernel(fn,(pairs+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"RoPE pairs");

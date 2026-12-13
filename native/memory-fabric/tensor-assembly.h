@@ -9,16 +9,42 @@ namespace roots::memory::compute::tensor {
 inline constexpr size_t max_registers=256,max_instructions=8192;
 inline constexpr uint64_t max_work=uint64_t(1)<<28;
 inline constexpr uint16_t none=UINT16_MAX;
-enum class dtype { f32, u32, f16, q4_k };
+enum class dtype { f32, u32, f16, q4_k, q2_k, q3_k, q5_k, q6_k, q8_0 };
+struct quant_format { uint32_t bits,values,bytes;const char* name; };
+inline bool is_quantized(dtype t) noexcept {
+    return t==dtype::q2_k||t==dtype::q3_k||t==dtype::q4_k||t==dtype::q5_k||t==dtype::q6_k||t==dtype::q8_0;
+}
+inline quant_format format_of(dtype t){
+    switch(t){
+    case dtype::q2_k:return {2,256,84,"Q2_K"};
+    case dtype::q3_k:return {3,256,110,"Q3_K"};
+    case dtype::q4_k:return {4,256,144,"Q4_K"};
+    case dtype::q5_k:return {5,256,176,"Q5_K"};
+    case dtype::q6_k:return {6,256,210,"Q6_K"};
+    case dtype::q8_0:return {8,32,34,"Q8_0"};
+    default:throw std::invalid_argument("not a supported quantized format");
+    }
+}
 inline constexpr uint64_t q4_k_values=256,q4_k_bytes=144;
-inline uint64_t element_bytes(dtype t){return t==dtype::f16||t==dtype::q4_k?2:4;}
+// Alignment, not scalar element size, for packed formats.
+inline uint64_t element_bytes(dtype t){return t==dtype::f16||is_quantized(t)?2:4;}
+inline uint64_t storage_bytes(dtype t,uint64_t n){
+    if(is_quantized(t)){
+        auto f=format_of(t);
+        if(n%f.values||n/f.values>UINT64_MAX/f.bytes)throw std::invalid_argument("quantized storage extent");
+        return n/f.values*f.bytes;
+    }
+    if(t!=dtype::f32&&t!=dtype::u32&&t!=dtype::f16)throw std::invalid_argument("unknown dtype");
+    if(n>UINT64_MAX/element_bytes(t))throw std::length_error("storage extent");
+    return n*element_bytes(t);
+}
 struct view {
     range address;
     dtype type=dtype::f32;
     uint8_t rank=1;
     std::array<uint64_t,4> shape{};
     uint64_t elements() const {
-        if(rank<1||rank>shape.size()||(type!=dtype::f32&&type!=dtype::u32&&type!=dtype::f16&&type!=dtype::q4_k))
+        if(rank<1||rank>shape.size()||(type!=dtype::f32&&type!=dtype::u32&&type!=dtype::f16&&!is_quantized(type)))
             throw std::invalid_argument("invalid tensor type or rank");
         uint64_t n=1;
         for(size_t i=0;i<shape.size();++i){
@@ -27,9 +53,9 @@ struct view {
             n*=shape[i];
         }
         address.validate(element_bytes(type));
-        if(type==dtype::q4_k&&(rank!=2||shape[1]%q4_k_values))
-            throw std::invalid_argument("Q4_K requires dense rank-2 rows of 256 values");
-        if(address.bytes!=(type==dtype::q4_k?n/q4_k_values*q4_k_bytes:n*element_bytes(type)))throw std::invalid_argument("tensor range must match dense shape");
+        if(is_quantized(type)&&(rank!=2||shape[1]%format_of(type).values))
+            throw std::invalid_argument("quantized tensor requires complete packed blocks in each row");
+        if(address.bytes!=storage_bytes(type,n))throw std::invalid_argument("tensor range must match dense shape");
         return n;
     }
 };
@@ -40,7 +66,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -79,13 +105,15 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
         throw std::invalid_argument("matrix tile alignment");
     return s;
 }
+inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
+inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::dequant_q4_k||o==op::matmul_q4_k||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::rmsnorm||o==op::softmax||o==op::rope||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);const auto& b=reg(p,i.b);
-    if(d.type!=dtype::f32||a.type!=dtype::f32||b.type!=dtype::q4_k||
+    if(d.type!=dtype::f32||a.type!=dtype::f32||!is_quantized(b.type)||(i.code==op::matmul_q4_k&&b.type!=dtype::q4_k)||
        d.rank!=2||a.rank!=2||b.rank!=2||a.shape[1]!=b.shape[1]||
        d.shape[0]!=a.shape[0]||d.shape[1]!=b.shape[0]||
        overlaps(d.address,a.address)||overlaps(d.address,b.address))
@@ -110,14 +138,14 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
         if(i.imm!=0)throw std::invalid_argument("F32 matrix immediate");
         auto s=f32_geometry(p,i);return uint64_t(s.m)*s.n*s.k;
     }
-    if(i.code==op::matmul_q4_k){
+    if(quantized_matmul(i.code)){
         if(i.imm!=0)throw std::invalid_argument("quantized matrix immediate");
         auto s=quant_geometry(p,i);
         return uint64_t(s.m)*s.n*s.k;
     }
     if(i.code!=op::rmsnorm&&i.imm!=0)throw std::invalid_argument("transformer immediate");
-    if(i.code==op::dequant_q4_k){
-        if(i.b!=none||a.type!=dtype::q4_k||a.rank!=2||a.shape!=d.shape||overlaps(d.address,a.address))
+    if(quantized_dequant(i.code)){
+        if(i.b!=none||!is_quantized(a.type)||(i.code==op::dequant_q4_k&&a.type!=dtype::q4_k)||a.rank!=2||a.shape!=d.shape||overlaps(d.address,a.address))
             throw std::invalid_argument("Q4_K dequant geometry");
         return d.elements();
     }
@@ -284,10 +312,43 @@ inline float read_q4_k(const unsigned char* src,uint64_t index){
     q=(k&32)?q>>4:q&15;
     return rounded(rounded(rounded(read_f16(b,0)*float(sc))*float(q))-rounded(read_f16(b,1)*float(m)));
 }
+// Packed formats are selected by the weight view, never by a bare bit width.
+inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
+    if(type==dtype::q4_k)return read_q4_k(src,index);
+    auto f=format_of(type);auto* b=src+(index/f.values)*f.bytes;
+    unsigned i=unsigned(index%f.values);
+    auto signed8=[](unsigned x){return int(x)-(x>=128?256:0);};
+    if(type==dtype::q8_0)return rounded(read_f16(b,0)*float(signed8(b[2+i])));
+    if(type==dtype::q6_k){
+        unsigned h=i/128,g=(i%128)/32,l=i%32;
+        unsigned lo=(b[h*64+(g%2)*32+l]>>((g/2)*4))&15;
+        unsigned hi=(b[128+h*32+l]>>(g*2))&3;
+        return rounded(rounded(read_f16(b,104)*float(signed8(b[192+i/16])))*float(int(lo|(hi<<4))-32));
+    }
+    if(type==dtype::q5_k){
+        unsigned g=i/32;auto* s=b+4;
+        unsigned sc=g<4?s[g]&63:(s[g+4]&15)|((s[g-4]>>6)<<4);
+        unsigned mn=g<4?s[g+4]&63:(s[g+4]>>4)|((s[g]>>6)<<4);
+        unsigned q=(b[48+(i/64)*32+i%32]>>((g%2)*4))&15;
+        q|=((b[16+i%32]>>g)&1)<<4;
+        return rounded(rounded(rounded(read_f16(b,0)*float(sc))*float(q))-rounded(read_f16(b,1)*float(mn)));
+    }
+    unsigned g=i/16,shift=((i/32)%4)*2,qindex=(i/128)*32+i%32;
+    if(type==dtype::q2_k){
+        unsigned sc=b[g],q=(b[16+qindex]>>shift)&3;
+        return rounded(rounded(rounded(read_f16(b,40)*float(sc&15))*float(q))-rounded(read_f16(b,41)*float(sc>>4)));
+    }
+    if(type==dtype::q3_k){
+        unsigned sc=((b[96+g%8]>>((g/8)*4))&15)|(((b[104+g%4]>>((g/4)*2))&3)<<4);
+        int q=int((b[32+qindex]>>shift)&3)-(((b[i%32]>>(i/32))&1)?0:4);
+        return rounded(rounded(read_f16(b,54)*float(int(sc)-32))*float(q));
+    }
+    throw std::invalid_argument("unsupported quantized decoder");
+}
 inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
     const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
-    if(i.code==op::dequant_q4_k){
-        for(uint64_t k=0;k<v.elements();++k)write_f32(d,k,read_q4_k(a,k));return;
+    if(quantized_dequant(i.code)){
+        for(uint64_t k=0;k<v.elements();++k)write_f32(d,k,read_quantized(reg(p,i.a).type,a,k));return;
     }
     if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
         auto s=f32_geometry(p,i);auto* b=ptr[i.b];bool transposed=i.code==op::matmul_f32_t;
@@ -299,11 +360,11 @@ inline void transformer_reference(const program& p,const instruction& i,const st
         }
         return;
     }
-    if(i.code==op::matmul_q4_k){
+    if(quantized_matmul(i.code)){
         auto s=quant_geometry(p,i);auto* b=ptr[i.b];
         for(uint32_t row=0;row<s.m;++row)for(uint32_t col=0;col<s.n;++col){
             float acc=0;
-            for(uint32_t k=0;k<s.k;++k)acc=std::fma(read_f32(a,uint64_t(row)*s.k+k),read_q4_k(b,uint64_t(col)*s.k+k),acc);
+            for(uint32_t k=0;k<s.k;++k)acc=std::fma(read_f32(a,uint64_t(row)*s.k+k),read_quantized(reg(p,i.b).type,b,uint64_t(col)*s.k+k),acc);
             write_f32(d,uint64_t(row)*s.n+col,acc);
         }
         return;

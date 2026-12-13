@@ -13,6 +13,7 @@ inline uint32_t opcode(op o) {
     case op::silu:return 18;case op::rmsnorm:return 19;case op::softmax:return 20;
     case op::rope:return 21;case op::dequant_q4_k:return 22;case op::matmul_q4_k:return 23;
     case op::matmul_f32:return 24;case op::matmul_f32_t:return 25;
+    case op::matmul_quantized:return 26;case op::dequant_quantized:return 27;
     }
     throw std::invalid_argument("unsupported CUDA tensor opcode");
 }

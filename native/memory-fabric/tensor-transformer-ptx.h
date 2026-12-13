@@ -1,4 +1,5 @@
 #pragma once
+#include "tensor-assembly.h"
 #include <sstream>
 namespace roots::memory::compute::tensor::cuda_detail {
 // The decoder is inlined into dequant and projection. r8 = index within
@@ -59,7 +60,166 @@ SCALE_DONE:
     mul.rn.f32 %f2,%f2,%f6;
     sub.rn.f32 %f2,%f2,%f3;
 )PTX";
-inline std::string transformer_ptx(){
+
+inline constexpr const char* q2_decode=R"PTX(
+    shr.u32 %r9,%r8,4;
+    cvt.u64.u32 %rd5,%r9;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r10,[%rd5];
+    and.b32 %r14,%r10,15;
+    shr.u32 %r15,%r10,4;
+    shr.u32 %r11,%r8,7;
+    shl.b32 %r11,%r11,5;
+    and.b32 %r12,%r8,31;
+    add.u32 %r11,%r11,%r12;
+    cvt.u64.u32 %rd6,%r11;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r18,[%rd6+16];
+    shr.u32 %r13,%r8,5;
+    and.b32 %r13,%r13,3;
+    shl.b32 %r13,%r13,1;
+    shr.u32 %r18,%r18,%r13;
+    and.b32 %r18,%r18,3;
+    ld.global.b16 %h0,[%rd4+80];
+    ld.global.b16 %h1,[%rd4+82];
+    cvt.f32.f16 %f2,%h0;
+    cvt.f32.f16 %f3,%h1;
+    cvt.rn.f32.u32 %f4,%r14;
+    cvt.rn.f32.u32 %f5,%r15;
+    cvt.rn.f32.u32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f4;
+    mul.rn.f32 %f3,%f3,%f5;
+    mul.rn.f32 %f2,%f2,%f6;
+    sub.rn.f32 %f2,%f2,%f3;
+)PTX";
+inline constexpr const char* q3_decode=R"PTX(
+    shr.u32 %r9,%r8,4;
+    and.b32 %r10,%r9,7;
+    cvt.u64.u32 %rd5,%r10;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r14,[%rd5+96];
+    shr.u32 %r11,%r9,3;
+    shl.b32 %r11,%r11,2;
+    shr.u32 %r14,%r14,%r11;
+    and.b32 %r14,%r14,15;
+    and.b32 %r10,%r9,3;
+    cvt.u64.u32 %rd5,%r10;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r15,[%rd5+104];
+    shr.u32 %r11,%r9,2;
+    shl.b32 %r11,%r11,1;
+    shr.u32 %r15,%r15,%r11;
+    and.b32 %r15,%r15,3;
+    shl.b32 %r15,%r15,4;
+    or.b32 %r14,%r14,%r15;
+    sub.s32 %r14,%r14,32;
+    shr.u32 %r11,%r8,7;
+    shl.b32 %r11,%r11,5;
+    and.b32 %r12,%r8,31;
+    add.u32 %r11,%r11,%r12;
+    cvt.u64.u32 %rd6,%r11;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r18,[%rd6+32];
+    shr.u32 %r13,%r8,5;
+    and.b32 %r11,%r13,3;
+    shl.b32 %r11,%r11,1;
+    shr.u32 %r18,%r18,%r11;
+    and.b32 %r18,%r18,3;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r15,[%rd6];
+    shr.u32 %r15,%r15,%r13;
+    and.b32 %r15,%r15,1;
+    setp.eq.u32 %p1,%r15,0;
+    @%p1 sub.s32 %r18,%r18,4;
+    ld.global.b16 %h0,[%rd4+108];
+    cvt.f32.f16 %f2,%h0;
+    cvt.rn.f32.s32 %f4,%r14;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f4;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX";
+inline constexpr const char* q6_decode=R"PTX(
+    shr.u32 %r9,%r8,7;
+    shr.u32 %r10,%r8,5;
+    and.b32 %r10,%r10,3;
+    and.b32 %r11,%r8,31;
+    shl.b32 %r12,%r9,6;
+    and.b32 %r13,%r10,1;
+    shl.b32 %r13,%r13,5;
+    add.u32 %r12,%r12,%r13;
+    add.u32 %r12,%r12,%r11;
+    cvt.u64.u32 %rd5,%r12;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r18,[%rd5];
+    shr.u32 %r13,%r10,1;
+    shl.b32 %r13,%r13,2;
+    shr.u32 %r18,%r18,%r13;
+    and.b32 %r18,%r18,15;
+    mad.lo.u32 %r12,%r9,32,%r11;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r15,[%rd6+128];
+    shl.b32 %r13,%r10,1;
+    shr.u32 %r15,%r15,%r13;
+    and.b32 %r15,%r15,3;
+    shl.b32 %r15,%r15,4;
+    or.b32 %r18,%r18,%r15;
+    sub.s32 %r18,%r18,32;
+    shr.u32 %r12,%r8,4;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.s8 %r14,[%rd6+192];
+    ld.global.b16 %h0,[%rd4+208];
+    cvt.f32.f16 %f2,%h0;
+    cvt.rn.f32.s32 %f4,%r14;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f4;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX";
+inline constexpr const char* q8_decode=R"PTX(
+    cvt.u64.u32 %rd5,%r8;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.s8 %r18,[%rd5+2];
+    ld.global.b16 %h0,[%rd4];
+    cvt.f32.f16 %f2,%h0;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX";
+inline void replace_quant_template(std::string& text,const std::string& from,const std::string& to){
+    auto at=text.find(from);
+    if(at==std::string::npos)throw std::logic_error("quantized PTX template marker missing");
+    text.replace(at,from.size(),to);
+}
+inline std::string packed_decoder(dtype type){
+    switch(type){
+    case dtype::q2_k:return q2_decode;
+    case dtype::q3_k:return q3_decode;
+    case dtype::q4_k:return q4_decode;
+    case dtype::q5_k:{
+        std::string s=q4_decode;
+        replace_quant_template(s,"[%rd6+16]","[%rd6+48]");
+        replace_quant_template(s,"    ld.global.b16 %h0,[%rd4];",R"PTX(
+    cvt.u64.u32 %rd6,%r8;
+    and.b64 %rd6,%rd6,31;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r16,[%rd6+16];
+    shr.u32 %r16,%r16,%r9;
+    and.b32 %r16,%r16,1;
+    shl.b32 %r16,%r16,4;
+    or.b32 %r18,%r18,%r16;
+    ld.global.b16 %h0,[%rd4];)PTX");
+        return s;
+    }
+    case dtype::q6_k:return q6_decode;
+    case dtype::q8_0:return q8_decode;
+    default:throw std::invalid_argument("unsupported packed PTX format");
+    }
+}
+inline std::string transformer_ptx(dtype type=dtype::q4_k){
+    const auto format=format_of(type);
+    const auto decode=packed_decoder(type);
+
     std::ostringstream s;
     s<<R"PTX(
 .version 7.0
@@ -83,7 +243,7 @@ inline std::string transformer_ptx(){
     and.b32 %r8,%r3,255;
     mul.wide.u32 %rd3,%r4,144;
     add.u64 %rd4,%rd1,%rd3;
-)PTX"<<q4_decode<<R"PTX(
+)PTX"<<decode<<R"PTX(
     mul.wide.u32 %rd3,%r3,4;
     add.u64 %rd3,%rd0,%rd3;
     st.global.f32 [%rd3],%f2;
@@ -121,7 +281,7 @@ QLOOP:
     and.b32 %r8,%r7,255;
     mul.wide.u32 %rd3,%r21,144;
     add.u64 %rd4,%rd2,%rd3;
-)PTX"<<q4_decode<<R"PTX(
+)PTX"<<decode<<R"PTX(
     add.u32 %r21,%r19,%r7;
     mul.wide.u32 %rd7,%r21,4;
     add.u64 %rd7,%rd1,%rd7;
@@ -360,6 +520,17 @@ END:
 }
 )PTX";
     }
-    return s.str();
+    auto source=s.str();
+    // Specialize only the trusted block address arithmetic; no user PTX.
+    replace_quant_template(source,"mul.wide.u32 %rd3,%r4,144;","mul.wide.u32 %rd3,%r4,"+std::to_string(format.bytes)+";");
+    replace_quant_template(source,"mul.wide.u32 %rd3,%r21,144;","mul.wide.u32 %rd3,%r21,"+std::to_string(format.bytes)+";");
+    if(format.values==32){
+        replace_quant_template(source,"shr.u32 %r4,%r3,8;","shr.u32 %r4,%r3,5;");
+        replace_quant_template(source,"and.b32 %r8,%r3,255;","and.b32 %r8,%r3,31;");
+        replace_quant_template(source,"shr.u32 %r20,%r2,8;","shr.u32 %r20,%r2,5;");
+        replace_quant_template(source,"shr.u32 %r21,%r7,8;","shr.u32 %r21,%r7,5;");
+        replace_quant_template(source,"and.b32 %r8,%r7,255;","and.b32 %r8,%r7,31;");
+    }
+    return source;
 }
 }
