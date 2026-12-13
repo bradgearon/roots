@@ -353,7 +353,7 @@ int main(int argc,char** argv){
         std::cout<<"dependency_waves="<<g.waves<<" max_width="<<g.max_width<<'\n';
         if(!validate){admit(p,ram,false);fabric memory;add_backend(memory,ram,budget*ca::mib);publications registry;execute(memory,p,ram,std::cout,registry);}
         else{
-            if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<'\n';
+            if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<" batch="<<p.commands[i].batch<<'\n';
             std::cout<<"validated=source-only\n";
         }
         return 0;
