@@ -2,6 +2,8 @@
 // No Python, teacher model, calibration or quantizer is needed at inference.
 #include "rct-whole-shared.h"
 #include "gguf.h"
+#include "native-chat-template.h"
+#include <cctype>
 #include <bcrypt.h>
 #include <cstdlib>
 #include <sstream>
@@ -108,7 +110,7 @@ struct Options{
     std::string prompt;
     unsigned limit=128,ctx=512,seed=42;
     float temperature=0;
-    bool interactive=false,smoke=false,chat=false,help=false,speed=false,speed_test=false;
+    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
@@ -129,6 +131,7 @@ static Options options(int argc,char** argv){
             require(n==v.size()&&std::isfinite(o.temperature)&&o.temperature>=0&&o.temperature<=2,"invalid temperature");
         }
         else if(a=="--chat")o.chat=true;
+        else if(a=="--raw")o.chat=false;
         else if(a=="--interactive")o.interactive=true;
         else if(a=="--self-test")o.smoke=true;
         else if(a=="--speed")o.speed=true;
@@ -136,39 +139,27 @@ static Options options(int argc,char** argv){
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
-    require(!(o.smoke&&(!o.prompt.empty()||o.interactive||o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
-    require(!(o.speed_test&&(o.smoke||o.interactive||o.chat||!o.prompt.empty())),"conflicting speed test options");
-    if(o.smoke){o.prompt="Explain why trees need sunlight in two simple sentences.";o.limit=32;o.temperature=0;o.ctx=512;}
+    require(!(o.smoke&&(!o.prompt.empty()||o.interactive||!o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
+    require(!(o.speed_test&&(o.smoke||o.interactive||!o.prompt.empty())),"conflicting speed test options");
+    if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
     if(o.speed_test){o.prompt="Write a short C++ hello world.";o.limit=96;o.temperature=0;o.ctx=1024;}
     if(o.prompt.empty()&&!o.smoke)o.interactive=true;
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
-        <<"              [--ctx N] [--temperature T] [--seed N] [--chat]\n"
+        <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--self-test] [--help]\n"
-        <<"Defaults: package next to executable, greedy sampling, 512-token context, 128 generated tokens.\n"
-        <<"Interactive prompts are independent. --chat applies the model's supported chat template.\n";
+        <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
+        <<"Interactive prompts are independent. --raw disables chat formatting.\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
-    std::string text=prompt;
-    if(chat){
-        const char* tmpl=llama_model_chat_template(model,nullptr);
-        require(tmpl&&*tmpl,"model has no supported chat template");
-        llama_chat_message msg{"user",prompt.c_str()};
-        std::vector<char> buffer(prompt.size()*2+1024);
-        int n=llama_chat_apply_template(tmpl,&msg,1,true,buffer.data(),int(buffer.size()));
-        require(n>0&&n<=262144,"unsupported chat template");
-        if(std::size_t(n)>buffer.size()){
-            buffer.resize(std::size_t(n)+1);
-            require(llama_chat_apply_template(tmpl,&msg,1,true,buffer.data(),int(buffer.size()))==n,"chat template extent");
-        }
-        text.assign(buffer.data(),n);
-    }
+    std::string text=chat?roots::rct::chat::render(model,prompt):prompt;
+    if(chat)std::cerr<<"rct_exec_prompt_template=yes renderer=pinned_jinja thinking=no rendered_bytes="<<text.size()<<"\n";
     auto* v=llama_model_get_vocab(model);std::vector<Token> out(text.size()+64);
-    int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),true,chat);
-    if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),true,chat);}
+    int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat,chat);
+    if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat,chat);}
     require(n>0,"prompt tokenization");out.resize(n);return out;
 }
 struct Generator{
@@ -179,6 +170,8 @@ struct Generator{
     std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
     unsigned resident_context_size=0;
     std::vector<Token> last_tokens;
+    std::string last_text;
+    bool last_eog=false;
     double last_tps=0,last_wall_tps=0;
     unsigned last_decoded=0;
     std::uint64_t logical_bytes=0;
@@ -222,9 +215,10 @@ struct Generator{
         // clear logical KV state while retaining context allocations.
         if(reused){llama_synchronize(ctx);auto mem=llama_get_memory(ctx);require(mem,"generation decoder memory");llama_memory_clear(mem,false);}
         std::cerr<<"rct_exec_context=yes reused="<<(reused?"yes":"no")<<" context_ms="<<ms(context_start)<<"\n";
-        last_tokens.clear();last_tps=0;last_wall_tps=0;last_decoded=0;
+        last_tokens.clear();last_text.clear();last_eog=false;last_tps=0;last_wall_tps=0;last_decoded=0;
         auto* v=llama_model_get_vocab(model.get());unsigned nv=llama_vocab_n_tokens(v);
         require(nv>0&&nv<1000000,"generation vocabulary");
+        auto turn_stops=roots::rct::chat::turn_stops(model.get(),opt.chat);
         std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
         require(bool(sampler),"sampler init");
         if(opt.temperature==0)llama_sampler_chain_add(sampler.get(),llama_sampler_init_greedy());
@@ -261,11 +255,11 @@ struct Generator{
             Token id=llama_sampler_sample(sampler.get(),ctx,-1);
             require(id>=0&&unsigned(id)<nv,"generation token ID");
             last_tokens.push_back(id);
-            if(llama_vocab_is_eog(v,id)){eog=true;break;}
+            if(roots::rct::chat::stop(v,id,turn_stops)){eog=true;break;}
             std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
             if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
             require(n>=0&&std::size_t(n)<=b.size(),"token piece conversion");
-            if(n){std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;}
+            if(n){std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;last_text.append(b.data(),n);}
             ++generated;
             if(j+1<opt.limit){std::vector<Token> one{id};start=Clock::now();decode(one);decode_ms+=ms(start);++decoded;}
         }
@@ -273,7 +267,7 @@ struct Generator{
         require(native->requests-begin_requests==std::uint64_t(batches)*p.list.size(),"generation final coverage");
         const double wall=ms(generation_start);
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
-        last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;
+        last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -282,6 +276,52 @@ struct Generator{
         return generated;
     }
 };
+
+static std::string normalized_answer(std::string s){
+    for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));
+    const auto begin=s.find_first_not_of(" \r\n\t");
+    if(begin==std::string::npos)return {};
+    auto end=s.find_last_not_of(" \r\n\t");
+    return s.substr(begin,end-begin+1);
+}
+static bool contains_word(const std::string& s,const std::string& word){
+    auto boundary=[](char c){return !std::isalnum(static_cast<unsigned char>(c));};
+    for(std::size_t i=s.find(word);i!=std::string::npos;i=s.find(word,i+1))
+        if((i==0||boundary(s[i-1]))&&(i+word.size()==s.size()||boundary(s[i+word.size()])))return true;
+    return false;
+}
+static bool no_repetition(const std::vector<Token>& ids){
+    std::map<std::array<Token,3>,unsigned> counts;
+    for(std::size_t i=2;i<ids.size();++i)if(++counts[{ids[i-2],ids[i-1],ids[i]}]>3)return false;
+    return true;
+}
+static void functional_test(Generator& run,Options o){
+    struct Case {const char* label;const char* prompt;unsigned limit;};
+    const Case tests[]={
+        {"arithmetic","What is 7 plus 5? Answer with the number only.",24},
+        {"capital","What is the capital of France? Answer with the city name only.",24},
+        {"explanation","Explain why trees need sunlight in two simple sentences.",96}
+    };
+    unsigned passed=0;
+    for(unsigned i=0;i<3;++i){
+        o.limit=tests[i].limit;
+        auto n=run.generate(o,tests[i].prompt);
+        auto text=normalized_answer(run.last_text);
+        bool answer=false;
+        if(i==0)answer=text=="12"||text=="12.";
+        else if(i==1)answer=text=="paris"||text=="paris.";
+        else answer=n>=8&&(text.find("photosynth")!=std::string::npos||
+            (contains_word(text,"energy")&&(contains_word(text,"light")||contains_word(text,"sunlight"))));
+        const bool coherent=no_repetition(run.last_tokens);
+        bool ok=answer&&coherent&&run.last_eog;
+        std::cerr<<"rct_exec_functional_case=yes case="<<tests[i].label<<" answer_correct="<<(answer?"yes":"no")
+            <<" nonrepeating="<<(coherent?"yes":"no")<<" turn_terminated="<<(run.last_eog?"yes":"no")
+            <<" passed="<<(ok?"yes":"no")<<"\n";
+        passed+=ok;
+    }
+    std::cerr<<"rct_exec_functional_gate=yes passed="<<passed<<" total=3 quality_qualified="<<(passed==3?"yes":"no")<<"\n";
+    require(passed==3,"independent chat generation acceptance failed; existing launcher preserved");
+}
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
@@ -290,7 +330,8 @@ int main(int argc,char** argv)try{
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     runnable::Package p(o.package,o.speed);runnable::Generator run(p);
-    if(o.speed_test){
+    if(o.smoke){runnable::functional_test(run,o);}
+    else if(o.speed_test){
         // One warmup plus one timed identical request. Keep the normal
         // EOG policy, all numerical checks, and compressed graph coverage.
         run.generate(o,o.prompt);auto reference=run.last_tokens;

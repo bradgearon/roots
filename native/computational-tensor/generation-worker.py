@@ -1,4 +1,4 @@
-"""Bounded free-generation comparison. Never re-encode or publish a profile."""
+"""Compare actual chat on stock controls, then build/qualify/publish the hybrid executable."""
 import os
 import pathlib
 import re
@@ -30,5 +30,6 @@ def main():
         "-DROOTS_LLAMA_LIVE_GRAPH=ON","-DCMAKE_CUDA_ARCHITECTURES=120","-DROOTS_LLAMA_RCT_PROBE=ON")
     run(cmake,"--build",build,"--config","Release","--target","rct-generation-check","--parallel","6")
     run(build/"Release"/"rct-generation-check.exe",model,package)
+    run(sys.executable,"-u",root/"native/computational-tensor/executable-worker.py")
 
 if __name__=="__main__":main()

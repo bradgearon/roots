@@ -31,6 +31,7 @@ static void metadata(llama_model* model,const char* label){
 static void test(llama_model* model,Whole* native,const char* label,const std::string& prompt,
                  bool chat,float temp,unsigned limit,const char* condition){
     auto input=runnable::prompt_tokens(model,prompt,chat);
+    auto stops=roots::rct::chat::turn_stops(model,chat);
     require(input.size()+limit<=512&&input.size()<=128,"diagnostic context");
     auto ctx=context(model,nullptr);
     auto* vocab=llama_model_get_vocab(model);unsigned nv=llama_vocab_n_tokens(vocab);
@@ -80,7 +81,7 @@ static void test(llama_model* model,Whole* native,const char* label,const std::s
         if(j<8)std::cout<<"rct_generation_step model="<<label<<" condition="<<condition
             <<" step="<<j<<" pos="<<expected_pos-1<<" greedy_id="<<argmax<<" selected_id="<<id
             <<" max_logit="<<previous[unsigned(argmax)]<<" selected_logit="<<previous[unsigned(id)]<<'\n';
-        if(llama_vocab_is_eog(vocab,id)){eog=true;break;}
+        if(roots::rct::chat::stop(vocab,id,stops)){eog=true;break;}
         ids.push_back(id);
         std::vector<char> buf(256);
         int n=llama_token_to_piece(vocab,id,buf.data(),int(buf.size()),0,false);
@@ -104,17 +105,9 @@ static void test(llama_model* model,Whole* native,const char* label,const std::s
 }
 static void cases(llama_model* m,Whole* native,const char* label){
     metadata(m,label);
-    const std::string prompt="Explain why trees need sunlight in two simple sentences.";
-    test(m,native,label,prompt,false,0,32,"raw-greedy");
-    bool chat=false;
-    try{(void)runnable::prompt_tokens(m,prompt,true);chat=true;}
-    catch(const std::exception& e){std::cout<<"rct_generation_chat_unavailable=yes model="<<label<<" reason="<<e.what()<<std::endl;}
-    const std::string formatted=chat?prompt:"Question: Why do trees need sunlight?\nAnswer:";
-    test(m,native,label,formatted,chat,0,64,"formatted-greedy");
-    test(m,native,label,formatted,chat,.7f,64,"formatted-sampled");
-    test(m,native,label,"The capital of France is",false,0,16,"completion-greedy");
-    const std::string arithmetic=chat?"What is 7 plus 5? Answer with the number only.":"Question: What is 7 plus 5?\nAnswer:";
-    test(m,native,label,arithmetic,chat,0,24,"arithmetic-greedy");
+    test(m,native,label,"What is 7 plus 5? Answer with the number only.",true,0,24,"chat-arithmetic");
+    test(m,native,label,"What is the capital of France? Answer with the city name only.",true,0,24,"chat-capital");
+    test(m,native,label,"Explain why trees need sunlight in two simple sentences.",true,0,96,"chat-explanation");
 }
 }
 int main(int argc,char** argv)try{
@@ -125,7 +118,7 @@ int main(int argc,char** argv)try{
     runnable::Package p(argv[2]);
     {auto m=open_model(argv[1]);generation_check::cases(m.get(),nullptr,"q8");}
     {auto base=p.base.string();auto m=open_model(base.c_str());generation_check::cases(m.get(),nullptr,"q4");}
-    {runnable::Generator m(p);generation_check::cases(m.model.get(),m.native.get(),"hybrid");}
+    // The actual executable tests the hybrid below, before publication.
     std::cout<<"rct_generation_diagnosis_complete=yes profiles_unchanged=yes reencoded_matrices=0\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"rct-generation-check: "<<e.what()<<'\n';return 1;}

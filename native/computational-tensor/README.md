@@ -651,3 +651,29 @@ arithmetic prompts. The comparison uses fresh contexts deliberately to
 isolate the already-observed repetition from the new --speed context
 reuse option. The prior speed qualification remains a manual executable
 suite; no existing speed changes are removed.
+
+## Spark chat formatting and answer acceptance
+
+Run 49150127254 showed that original Q8, Q4, and hybrid all
+degenerated with raw prompts; the native known-template switch rejected
+Spark's embedded Jinja template. KV positions, sampler argmax and
+consecutive logits were normal. The hybrid gave a correct explanation
+with a Q/A prefix but did not terminate appropriately. This is strong
+evidence of a formatting mismatch, not proof compression has no cost.
+
+The executable builds the pinned Jinja lexer/parser/runtime, values,
+JSON and Unicode components. It renders the actual GGUF template with
+one user message, no tools, add_generation_prompt=true and
+enable_thinking=false. Special delimiters are tokenized without
+prepending another BOS. Spark turn markers are checked and one-token
+boundaries are resolved from the vocabulary. Chat is the default;
+--raw explicitly requests completion. This is single-turn chat.
+
+The focused worker logs actual chat output from Q8 and Q4 controls,
+then launches the new hybrid executable. All three self-tests must
+answer 7+5, name the capital of France, and explain photosynthesis
+or light energy, without repeated-trigram collapse or exhausting
+the token budget without a turn stop. Only then update run-current.cmd.
+This small functional gate is not a broad accuracy benchmark. No
+weights are re-encoded and existing packages are preserved on failure.
+--speed is retained, and the self-test exercises reused contexts.

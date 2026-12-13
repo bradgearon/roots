@@ -138,7 +138,7 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/executable-worker.py || exit /b 1
-      - name: Diagnose free-running generation on published executable profile
+      - name: Qualify actual Jinja chat and publish only a passing executable
         if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}

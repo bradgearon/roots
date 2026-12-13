@@ -112,6 +112,24 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   target_link_libraries(rct-quality-probe PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
 endif()
 
+
+# Use the pinned local Jinja implementation instead of the known-template switch.
+if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
+  set(RCT_JINJA_COMMON "${ROOTS_LLAMA_SOURCE}/common")
+  add_library(roots-rct-jinja STATIC
+    "${RCT_JINJA_COMMON}/jinja/lexer.cpp"
+    "${RCT_JINJA_COMMON}/jinja/parser.cpp"
+    "${RCT_JINJA_COMMON}/jinja/runtime.cpp"
+    "${RCT_JINJA_COMMON}/jinja/value.cpp"
+    "${RCT_JINJA_COMMON}/jinja/string.cpp"
+    "${RCT_JINJA_COMMON}/unicode.cpp"
+    "${RCT_JINJA_COMMON}/json.cpp")
+  target_include_directories(roots-rct-jinja PUBLIC "${RCT_JINJA_COMMON}")
+  target_compile_features(roots-rct-jinja PUBLIC cxx_std_17)
+  target_compile_definitions(roots-rct-jinja PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(roots-rct-jinja PUBLIC ggml vendor::nlohmann)
+endif()
+
 # User-facing native generator; reuse the proven scheduler/omission binding.
 if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   add_executable(roots-rct ../computational-tensor/rct-executable.cpp ../computational-tensor/bridge-gpu.cu)
@@ -119,7 +137,7 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   target_compile_features(roots-rct PRIVATE cxx_std_17)
   set_target_properties(roots-rct PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(roots-rct PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_link_libraries(roots-rct PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  target_link_libraries(roots-rct PRIVATE llama ggml roots-rct-jinja CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
   install(TARGETS roots-rct RUNTIME DESTINATION bin)
 endif()
 
@@ -140,5 +158,5 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   target_compile_features(rct-generation-check PRIVATE cxx_std_17)
   set_target_properties(rct-generation-check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rct-generation-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_link_libraries(rct-generation-check PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  target_link_libraries(rct-generation-check PRIVATE llama ggml roots-rct-jinja CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
 endif()
