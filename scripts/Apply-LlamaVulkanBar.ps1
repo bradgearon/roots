@@ -307,6 +307,221 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_PACKED_SCALES_V1
 '@
     $s
 }
+# Pair dispatch is not a gate/activation fusion: each workgroup still
+# computes one projection. Preserve both outputs and the existing reduction.
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iface.glsl' 'ROOTS_Q6_PAIR_BINDINGS_V1' {
+    param($s)
+    $s=Replace-One $s 'layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};' @'
+layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
+#ifdef ROOTS_Q6_PAIR_SHADER
+// ROOTS_Q6_PAIR_BINDINGS_V1
+layout (binding = 3) readonly buffer RootsPairA {A_TYPE roots_pair_a[];};
+layout (binding = 3) readonly buffer RootsPairA16 {A_TYPE_PACKED16 roots_pair_a16[];};
+layout (binding = 4) writeonly buffer RootsPairD {D_TYPE roots_pair_d[];};
+#endif
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl' 'ROOTS_Q6_PAIR_BASE_V1' {
+    param($s)
+    $s=Replace-One $s 'void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {' @'
+#ifdef ROOTS_Q6_PAIR_SHADER
+// ROOTS_Q6_PAIR_BASE_V1
+layout(constant_id = 4) const uint ROOTS_Q6_PAIR_ENABLED = 0;
+bool roots_pair_active() { return ROOTS_Q6_PAIR_ENABLED != 0 && (p.fusion_flags & 16u) != 0; }
+bool roots_pair_second() { return roots_pair_active() && gl_WorkGroupID.y == 1; }
+void roots_pair_store(uint idx, D_TYPE value) {
+    if (roots_pair_second()) roots_pair_d[idx] = value;
+    else data_d[idx] = value;
+}
+#endif
+void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_active()) {
+        a_offset = 0; b_offset = 0; d_offset = 0;
+        return;
+    }
+#endif
+'@
+    $old='                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);'
+    if ([regex]::Matches($s,[regex]::Escape($old)).Count -ne 2) { throw 'Q6 pair reduction anchor' }
+    $s=$s.Replace($old,@'
+#ifdef ROOTS_Q6_PAIR_SHADER
+                roots_pair_store(j*p.batch_stride_d + d_offset + first_row + n, D_TYPE(temp[j][n]));
+#else
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+#endif
+'@)
+    $s=Replace-One $s '                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);' @'
+#ifdef ROOTS_Q6_PAIR_SHADER
+                roots_pair_store(j*p.batch_stride_d + d_offset + first_row + n, D_TYPE(tmpsh[j][n][0]));
+#else
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+#endif
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp' 'ROOTS_Q6_PAIR_READ_V1' {
+    param($s)
+    $s=Replace-One $s '#include "mul_mat_vec_base.glsl"' @'
+#ifndef MUL_MAT_ID
+#define ROOTS_Q6_PAIR_SHADER 1
+#endif
+#include "mul_mat_vec_base.glsl"
+'@
+    # Route weight reads before adding helper definitions. Keep original
+    # scalar precision at all existing conversion sites.
+    $s=[regex]::Replace($s,'data_a_packed16\[ib0 \+ i\]\.(ql|qh|scales)\[([^\]]+)\]', 'roots_q6_read_$1(ib0 + i, $2)')
+    $s=[regex]::Replace($s,'data_a\[ib0 \+ i\]\.scales\[([^\]]+)\]', 'roots_q6_read_scale(ib0 + i, $1)')
+    $s=Replace-One $s 'data_a[ib0 + i].d' 'roots_q6_read_d(ib0 + i)'
+    $s=Replace-One $s 'uint csel = 0;' @'
+uint csel = 0;
+// ROOTS_Q6_PAIR_READ_V1
+uint roots_q6_read_ql(uint b, uint i) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_second()) return uint(roots_pair_a16[b].ql[i]);
+#endif
+    return uint(data_a_packed16[b].ql[i]);
+}
+uint roots_q6_read_qh(uint b, uint i) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_second()) return uint(roots_pair_a16[b].qh[i]);
+#endif
+    return uint(data_a_packed16[b].qh[i]);
+}
+int roots_q6_read_scales(uint b, uint i) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_second()) return int(roots_pair_a16[b].scales[i]);
+#endif
+    return int(data_a_packed16[b].scales[i]);
+}
+int roots_q6_read_scale(uint b, uint i) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_second()) return int(roots_pair_a[b].scales[i]);
+#endif
+    return int(data_a[b].scales[i]);
+}
+float16_t roots_q6_read_d(uint b) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_second()) return roots_pair_a[b].d;
+#endif
+    return data_a[b].d;
+}
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_PAIR_DISPATCH_V1' {
+    param($s)
+    $s=Replace-One $s '    uint32_t roots_q6_direct_scales = 0;' @'
+    uint32_t roots_q6_direct_scales = 0;
+    const char * roots_pair_env = getenv("WDS_NVME_Q6_PAIR");
+    const uint32_t roots_q6_pair = device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        roots_pair_env && std::strcmp(roots_pair_env, "1") == 0 ? 1u : 0u;
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s=Replace-One $s 'static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {' @'
+// ROOTS_Q6_PAIR_DISPATCH_V1
+static bool roots_vk_q6_pair_enabled() {
+    static const bool enabled = []() {
+        const char * value = getenv("WDS_NVME_Q6_PAIR");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool roots_vk_can_pair_q6(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    return false;
+#endif
+    if (!roots_vk_q6_pair_enabled() || ctx->device->vendor_id != VK_VENDOR_ID_NVIDIA ||
+        ctx->device->mmvq_mode == 1 || i + 1 >= graph->n_nodes) return false;
+    const auto * a = graph->nodes[i];
+    const auto * b = graph->nodes[i+1];
+    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT ||
+        !(a->flags & GGML_TENSOR_FLAG_COMPUTE) || !(b->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        !a->src[0] || !b->src[0] || !a->src[1] || a->src[1] != b->src[1]) return false;
+    const auto * wa = a->src[0];
+    const auto * wb = b->src[0];
+    const auto * x = a->src[1];
+    // First implementation only targets the measured Gemma FFN dimensions.
+    if (wa->type != GGML_TYPE_Q6_K || wb->type != GGML_TYPE_Q6_K ||
+        x->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        wa->ne[0] != 2560 || wa->ne[1] != 10240 || !ggml_are_same_shape(wa, wb) ||
+        wa->ne[2] != 1 || wa->ne[3] != 1 || x->ne[0] != 2560 ||
+        x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+        a->ne[0] != 10240 || a->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1 ||
+        !ggml_are_same_shape(a,b) || wa == wb ||
+        ctx->device->properties.limits.maxComputeWorkGroupCount[0] < 10240 ||
+        ctx->device->properties.limits.maxComputeWorkGroupCount[1] < 2) return false;
+    for (const auto * t : {a,b,wa,wb,x}) {
+        if (!t->buffer || !ggml_backend_buffer_is_vk(t->buffer) ||
+            t->buffer->buft != a->buffer->buft || !ggml_is_contiguous(t) ||
+            get_misalign_bytes(ctx,t) != 0 ||
+            ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange) return false;
+    }
+    if (ggml_vk_tensors_overlap(a,b,false)) return false;
+    for (const auto * t : {wa,wb,x}) {
+        if (ggml_vk_tensors_overlap(a,t,false) || ggml_vk_tensors_overlap(b,t,false)) return false;
+    }
+    return true;
+}
+
+static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+'@
+    $s=Replace-One $s '            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {' @'
+            } else if (roots_vk_can_pair_q6(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_ops_write_mask = 1u; // both projections remain live
+                fusion_string = "Q6_PAIR_DISPATCH";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+'@
+    $s=Replace-One $s @'
+    case GGML_OP_MUL_MAT:
+        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+
+        break;
+'@ @'
+    case GGML_OP_MUL_MAT:
+        if (ctx->num_additional_fused_ops == 1 &&
+            cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL_MAT) {
+            const auto * second = cgraph->nodes[node_idx + 1];
+            auto pipe = ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_Q6_K, GGML_TYPE_F32, 1, 10240, 2560);
+            GGML_ASSERT(pipe);
+            ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+            const vk_mat_vec_push_constants pc = {
+                2560, 2560, 2560, 10240, 2560*10240, 2560, 10240,
+                16u, 0, 1, 1, 1, 1,
+            };
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipe, {
+                ggml_vk_tensor_subbuffer(ctx, src0),
+                ggml_vk_tensor_subbuffer(ctx, src1),
+                ggml_vk_tensor_subbuffer(ctx, node),
+                ggml_vk_tensor_subbuffer(ctx, second->src[0]),
+                ggml_vk_tensor_subbuffer(ctx, second),
+            }, pc, {10240, 2, 1});
+            static const bool logged = []() {
+                GGML_LOG_INFO("roots q6 pair dispatch: observed=1\n");
+                return true;
+            }();
+            (void) logged;
+        } else {
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+        }
+        break;
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
