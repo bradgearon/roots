@@ -2031,3 +2031,80 @@ Edit-Source 'src/llama-model.cpp' 'roots_early_layer_yarn_v2' {
                         hdmd.weight_blocks.size(),hdmd.inverse_blocks.size(),prec_policy.prec_src1.size()+prec_policy.prec_acc.size());
 '@
 }
+
+# Compare the qualified early layer against the ordinary request graph.
+# No live KV or activation substitution; no new context data members.
+Edit-Source 'src/llama-context.cpp' 'roots_early_layer_compare_v1' {
+    param($s)
+    $s=Replace-One $s '#include "llama-context.h"' @'
+#include "llama-context.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#include "llama-model.h"
+#include "llama-batch.h"
+#include <cstdlib>
+#include <cstdio>
+#include <algorithm>
+namespace {
+bool roots_early_layer_compare_v1(const llama_model& model,const llama_ubatch& ubatch,std::vector<float>* rows){
+    if(!std::getenv("WDS_NVME_EARLY_LAYER_COMPARE") || model.arch!=LLM_ARCH_MISTRAL3 ||
+       !ubatch.token || ubatch.embd || ubatch.is_mixed() || !ubatch.pos || ubatch.n_seqs_unq!=1 ||
+       !ubatch.n_tokens || ubatch.n_tokens>128)return false;
+    for(uint32_t i=0;i<ubatch.n_tokens;++i)if(ubatch.pos[i]!=int32_t(i))return false;
+    return wds_early_layer_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,rows);
+}
+}
+#endif
+'@
+    $s=Replace-One $s @'
+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if(il==0 && std::strcmp(name,"l_out")==0 && roots_early_layer_compare_v1(model,ubatch,nullptr))
+            ggml_set_output(cur);
+#endif
+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+'@
+    Replace-One $s @'
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+int llama_context::encode(
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    std::vector<float> early_layer;
+    if(roots_early_layer_compare_v1(model,ubatch,&early_layer)){
+        auto* actual=ggml_graph_get_tensor(res->get_gf(),"l_out-0");
+        if(actual && actual->type==GGML_TYPE_F32 && ggml_is_contiguous(actual) &&
+           (actual->flags & GGML_TENSOR_FLAG_OUTPUT) && actual->buffer &&
+           ggml_nbytes(actual)==early_layer.size()*sizeof(float)){
+            ggml_backend_sched_synchronize(sched.get());
+            std::vector<float> live(early_layer.size());
+            ggml_backend_tensor_get(actual,live.data(),0,ggml_nbytes(actual));
+            double err2=0,ref2=0,max_abs=0;
+            size_t nonfinite=0,exact=0;
+            for(size_t i=0;i<live.size();++i){
+                if(!std::isfinite(live[i])||!std::isfinite(early_layer[i])){++nonfinite;continue;}
+                const double d=double(live[i])-early_layer[i];
+                err2+=d*d;ref2+=double(live[i])*live[i];
+                max_abs=std::max(max_abs,std::abs(d));
+                exact+=live[i]==early_layer[i];
+            }
+            const double rel_l2=std::sqrt(err2/std::max(ref2,1e-30));
+            std::fprintf(stderr,"roots early layer live compare: tokens=%u elements=%zu exact=%zu nonfinite=%zu max_abs=%.9g rel_l2=%.9g\n",
+                ubatch.n_tokens,live.size(),exact,nonfinite,max_abs,rel_l2);
+        }else{
+            std::fprintf(stderr,"roots early layer live compare unavailable: layer output missing or invalid\n");
+        }
+    }
+#endif
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+int llama_context::encode(
+'@
+}

@@ -174,3 +174,11 @@ scale after RoPE. It reports actual rejected configuration fields and any
 missing host weight. This still assumes fresh positions 0..n-1 and model
 default context parameters, not arbitrary runtime overrides; it is not a
 live layer-output equivalence or KV installation test.
+
+`--early-layer-compare` retains the independently qualified output and
+marks the ordinary request layer-zero output as a graph output for exact
+prompt tokens at positions 0..n-1 in one sequence. It synchronizes and reads
+that activation (not weights) after the normal graph completes and reports
+exact count, max absolute error, and relative L2 error. Comparison observed
+means finite values were compared, not that a tolerance was passed. This is
+a diagnostic, not a throughput benchmark, and does not replace live KV.

@@ -59,6 +59,7 @@ struct wds_rootsmap_host_scope {
     float early_qkv_eps=0;
     wds_early_layer_spec early_layer;
     std::vector<float> early_qkv_rows;
+    std::vector<float> early_layer_rows;
     std::vector<float> early_prompt_rows;
     const ggml_tensor* early_prompt_weight=nullptr;
     void publish_early_prompt(const ggml_tensor* weight);
@@ -74,6 +75,7 @@ struct wds_rootsmap_host_scope {
 // Exact model-weight identity and full token sequence; no partial hits.
 const ggml_tensor* wds_early_qkv_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*);
 bool wds_early_qkv_lookup(const ggml_tensor*,const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,std::vector<float>*);
+bool wds_early_layer_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 void wds_early_prompt_forget(const ggml_tensor*) noexcept;
 bool wds_rootsmap_host_load_or_join(const llama_file &,const std::vector<wds_rootsmap_host_range> &);

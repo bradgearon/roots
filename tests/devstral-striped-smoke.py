@@ -111,6 +111,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-layer-compare",action="store_true",help="Compare early dense layer output with ordinary request output; diagnostic synchronization")
     p.add_argument("--early-layer",action="store_true",help="Probe a full dense layer-zero causal prefill during ingress; do not replace live KV cache")
     p.add_argument("--early-qkv-reuse",action="store_true",help="Reuse qualified layer-zero QKV projections in ordinary Mistral3 attention")
     p.add_argument("--early-qkv",action="store_true",help="Qualify early first-layer host RMS norm and Q/K/V projections; not reused")
@@ -169,6 +170,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_layer_compare: a.early_layer=True
     if a.early_layer: a.early_qkv_reuse=True
     if a.early_qkv_reuse: a.early_qkv=True
     if a.early_qkv: a.early_prompt_reuse=True
@@ -311,6 +313,8 @@ def main():
     if a.early_qkv_reuse: env["WDS_NVME_EARLY_QKV_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_LAYER",None)
     if a.early_layer: env["WDS_NVME_EARLY_LAYER"]="1"
+    env.pop("WDS_NVME_EARLY_LAYER_COMPARE",None)
+    if a.early_layer_compare: env["WDS_NVME_EARLY_LAYER_COMPARE"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -716,6 +720,16 @@ def main():
     if a.early_layer and not report["early_layer_observed"]:
         report["fast_observed"]=False
         report["early_layer_warning"]="Full dense layer-zero CPU prefill probe not qualified."
+    report["early_layer_compare_requested"]=a.early_layer_compare
+    report["early_layer_compare_rows"]=[
+        dict(tokens=int(n),elements=int(e),exact=int(x),nonfinite=int(f),max_abs=float(m),rel_l2=float(r))
+        for n,e,x,f,m,r in re.findall(r"roots early layer live compare: tokens=(\d+) elements=(\d+) exact=(\d+) nonfinite=(\d+) max_abs=([\d.eE+-]+) rel_l2=([\d.eE+-]+)",text)]
+    report["early_layer_compare_observed"]=bool(report.get("request_completed") and any(
+        row["nonfinite"]==0 and row["elements"]>0 for row in report["early_layer_compare_rows"]))
+    report["early_layer_compare_unavailable"]=re.findall(r"roots early layer live compare unavailable: ([^\r\n]+)",text)
+    if a.early_layer_compare and not report["early_layer_compare_observed"]:
+        report["fast_observed"]=False
+        report["early_layer_compare_warning"]="No finite live layer output comparison qualified."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]
