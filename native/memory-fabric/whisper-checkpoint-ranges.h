@@ -57,6 +57,7 @@ public:
         }
         if(tensors_.empty())throw std::invalid_argument("empty Whisper checkpoint");
     }
+    const checkpoint_tensor& tensor(const std::string& name)const{return tensors_.at(name);}
     const checkpoint_tensor& matrix(const std::string& name,uint64_t rows,uint64_t cols)const{
         const auto& t=tensors_.at(name);
         if(t.shape!=std::vector<uint64_t>{rows,cols})throw std::invalid_argument("Whisper projection shape mismatch: "+name);
