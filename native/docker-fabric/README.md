@@ -74,3 +74,23 @@ VRAM-backed CPU instructions or measured Docker speedup.
 ## Staged plan
 
 See [PLAN.md](PLAN.md) for the implementation roadmap and acceptance gates.
+
+## Address-range execution (v0.2)
+
+    alloc slice 1
+    fill slice 7
+    exec.range slice 4 8 add:5
+    sum.range slice 4 8 24
+    check.range slice 0 4 7
+    check.range slice 4 8 12
+    free slice
+
+Offsets and lengths are bytes, aligned to 4, nonempty, bounded by the
+registered object. The compiler rejects invalid spans before GPU creation.
+The executor uses Fabric native bindings for the precise address span.
+Read-only sum returns a scalar; check explicitly downloads the span.
+
+The new owner-side execution-rpc.h (RX1) is a separate lease capability for
+read-only sum of immutable regions. The Docker runner currently uses local
+bindings; a live Axon bridge and container client for RX1 remain pending.
+No untrusted execution listener or remote writes are enabled.
