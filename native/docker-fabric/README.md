@@ -94,3 +94,69 @@ The new owner-side execution-rpc.h (RX1) is a separate lease capability for
 read-only sum of immutable regions. The Docker runner currently uses local
 bindings; a live Axon bridge and container client for RX1 remain pending.
 No untrusted execution listener or remote writes are enabled.
+
+## Shared execution owner (v0.3)
+
+Use a private directory on a Linux filesystem (on WSL, prefer the Linux
+home filesystem or /tmp rather than /mnt/c or /mnt/u). Run from repo root:
+
+    docker build -f native/docker-fabric/Dockerfile -t roots-fabric:dev .
+    sock=$(mktemp -d)
+    uidgid="$(id -u):$(id -g)"
+    docker run -d --name roots-fabric-owner --user "$uidgid" \
+      --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --gpus all -v "$sock:/fabric" roots-fabric:dev \
+      --serve /fabric/owner.sock 1024
+    docker logs roots-fabric-owner
+    test -S "$sock/owner.sock"
+
+When the owner reports ready, run the client container:
+
+    docker run --rm --user "$uidgid" --network none --read-only \
+      --cap-drop ALL --security-opt no-new-privileges \
+      -v "$sock:/fabric:ro" --entrypoint /usr/local/bin/fabric-submit \
+      roots-fabric:dev /fabric/owner.sock /programs/smoke.rfa
+
+Repeat the client command to test context/module reuse. Only the owner
+needs GPU access. For GPU-free testing, omit --gpus all on the owner,
+append --ram after the budget, and submit /programs/shared-smoke.rfa.
+The reference path supports integer fills, affine ranges, sums and checks;
+it rejects GEMM before creating any job allocations.
+
+Stop the test owner and remove its socket directory:
+
+    docker rm -f roots-fabric-owner
+    rm -rf "$sock"
+
+The RFJ1 transport is filesystem Unix SOCK_SEQPACKET; it sends one
+bounded source packet and receives one bounded completion packet, maximum
+128 KiB each. The owner compiles and admits the full job before allocation.
+Each job has its own symbolic names and owned addresses, no cross-job
+handles; failures unwind those allocations, and the owner fails closed
+if any backing remains. It reports job ID, graph waves, memory accounting
+and kernel metrics. Large detailed logs can be omitted from the response.
+The runtime and CUDA context persist while the owner lives, not the job
+objects. Jobs are synchronous and serial. Clients do not retry a lost
+response. Timeouts apply to socket I/O, not GPU kernel cancellation.
+Shared work is bounded by aggregate range bytes and matrix MACs.
+
+This is a trusted, same-effective-UID local service, restricted by the
+owner-only socket directory and SO_PEERCRED on both ends. Job ownership
+is not independent tenant authentication. Do not share the directory
+with untrusted clients, expose the service over TCP, or interpret the
+numeric job ID as an authorization token. A same-user client can still
+consume permitted compute capacity. No live Axon or multi-host routing
+is implemented here. An owner killed by signal can leave a stale socket;
+use a fresh directory instead of deleting an unknown live socket.
+
+## Dependency planning
+
+    docker run --rm --network none roots-fabric:dev --graph /programs/shared-smoke.rfa 16
+
+The compiler emits conservative dependency waves from precise byte-span
+read/write sets, including matrix inputs/outputs, allocation and release.
+Disjoint mutations and read/read accesses may share a wave; overlapping
+writes wait for prior readers/writers. Lifecycle operations are kept in
+source order to preserve the memory budget. The runner still executes
+serially, preserving assertion and failure order. Wave width is an
+opportunity for future parallel dispatch, not measured concurrency.
