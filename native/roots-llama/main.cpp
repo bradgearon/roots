@@ -28,6 +28,7 @@ struct options {
     bool adaptive_vmm=false,shared_prefetch=false,shared_partial=false,shared_retain=false;
     int retain_limit_mib=-1;
     std::string page_mode_b,page_mode;
+    std::string page_policy_b="lru";
     std::vector<std::string> page_catalog;
     int page_first_b=0,page_count_b=2,page_budget_b_mib=96;
     bool native_pair_b=false,native_pair=false;
@@ -56,6 +57,7 @@ options parse(int argc,char** argv){
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
+        else if(k=="--page-policy-b")o.page_policy_b=v;
         else if(k=="--page-b")o.page_mode_b=v;
         else if(k=="--page-first-b")o.page_first_b=number(v,0,255);
         else if(k=="--page-count-b")o.page_count_b=number(v,1,256);
@@ -91,6 +93,8 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.page_policy_b!="lru"&&o.page_policy_b!="next-use")throw std::invalid_argument("unknown page eviction policy");
+    if(o.page_policy_b!="lru"&&(o.page_mode_b.empty()||o.page_mode_b=="native"))throw std::invalid_argument("page eviction policy requires paging");
     if(o.native_pair_b&&o.page_mode_b.empty())o.page_mode_b="native";
     if(!o.page_mode_b.empty()){
 #ifndef ROOTS_LLAMA_LIVE_GRAPH
@@ -260,7 +264,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b);
             paging_->configure(mp,devices[0]);
         }
 #endif
@@ -316,6 +320,9 @@ public:
         if(paging_)paging_->check_failure();
 #endif
         if(status!=0)throw std::runtime_error("session decode failed: "+std::string(phase));
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(paging_)paging_->check_plan_complete();
+#endif
         if(trace_.enabled()){llama_synchronize(ctx_.get());trace_.end();}
     }
     uint64_t selected_charge()const{return stream_.charge();}

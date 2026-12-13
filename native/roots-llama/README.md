@@ -391,3 +391,19 @@ a partially offloaded reference is allowed in this mode and manages
 only its original GPU weights. For initial qualification use Gemma
 and a generous budget, then reduce it. Report exact catalog coverage,
 physical charge and token parity; unsupported models may fail closed.
+
+### Dependency-aware eviction control
+
+Use `--page-policy-b next-use` with `--page-b weights`, `model`, or
+`ffn`. LRU remains the default. Existing graph preflight records every
+selected weight's ordered use positions across scheduler splits. Each
+execution window validates its actual dependency set against that plan.
+When admitting a window, never evict required pages; prefer evicting
+pages whose next consumer is farthest away. If no further consumer is
+present in the current graph, estimate the distance using the same graph
+cyclically, prioritizing pages not observed at all for eviction. This is
+not an optimal variable-size cache algorithm or a guarantee about the
+next decode's graph. Aligned charge breaks equal-distance ties, then
+LRU. Reports check complete consumption of the preflight plan and
+next-use eviction counts. Compare the same prompt, token count and
+budget with LRU. No CUDA or generated scheduler source changes.

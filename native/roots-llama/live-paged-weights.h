@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <set>
 #include <vector>
+#include <limits>
 
 namespace roots::llama_adapter {
 // A deliberately restricted model-wide catalog of dense block projections.
@@ -30,7 +31,13 @@ class live_paged_weights {
         entry(const entry&)=delete;
         entry& operator=(const entry&)=delete;
     };
-    std::string mode_,pattern_;
+    std::string mode_,pattern_,policy_;
+    // Exact ordered dependencies from the current scheduler preflight.
+    // No retained GGML graph or tensor pointers in the prediction index.
+    std::vector<std::vector<size_t>> use_positions_;
+    size_t planned_nodes_=0,consumed_nodes_=0;
+    bool executing_plan_=false;
+    uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
     bool native_pair_enabled_=false;
     live_native_pair native_pair_;
     std::regex selector_;
@@ -94,6 +101,14 @@ class live_paged_weights {
     void check(ggml_backend_t backend,ggml_tensor* const* nodes,int n,
                ggml_tensor* const* inputs,int ni){
         require(n>=0&&ni>=0,"invalid graph dimensions");
+        if(policy_=="next-use"){
+            if(executing_plan_){
+                require(consumed_nodes_==planned_nodes_,"incomplete prior paging plan");
+                begin_plan();
+            }
+            if(use_positions_.size()!=entries_.size())use_positions_.assign(entries_.size(),{});
+            require(size_t(n)<=1000000-planned_nodes_,"paging lookahead node limit");
+        }
         for(int i=0;i<ni;++i)require(!find(inputs[i]),"paged weight copied across backend split");
         for(int i=0;i<n;++i){
             auto* t=nodes[i];
@@ -115,7 +130,25 @@ class live_paged_weights {
                             "unsupported live paged weight consumer");
                 }
             }
+            if(policy_=="next-use"){
+                for(auto id:dependencies(nodes+i,1))use_positions_[id].push_back(planned_nodes_+size_t(i));
+            }
         }
+        if(policy_=="next-use")planned_nodes_+=size_t(n);
+    }
+    void begin_plan(){
+        use_positions_.assign(entries_.size(),{});
+        planned_nodes_=consumed_nodes_=0;executing_plan_=false;
+    }
+    size_t next_distance(size_t id)const{
+        const auto& positions=use_positions_[id];
+        if(positions.empty())return std::numeric_limits<size_t>::max();
+        auto it=std::lower_bound(positions.begin(),positions.end(),consumed_nodes_);
+        // Current graph's remaining uses are exact. Across the graph
+        // boundary, use a cyclic estimate, not a guarantee about the next
+        // graph (prefill and decode can differ).
+        if(it!=positions.end())return *it-consumed_nodes_;
+        return planned_nodes_-consumed_nodes_+positions.front();
     }
     std::set<size_t> dependencies(ggml_tensor* const* nodes,int n)const{
         std::set<size_t> ids;
@@ -178,6 +211,20 @@ class live_paged_weights {
     }
     void prepare(ggml_backend_t,ggml_tensor* const* nodes,int n){
         auto required=dependencies(nodes,n);
+        if(policy_=="next-use"){
+            require(n>0&&size_t(n)<=planned_nodes_-consumed_nodes_,"paging plan cursor mismatch");
+            if(!executing_plan_){executing_plan_=true;++planned_graphs_;}
+            const size_t end=consumed_nodes_+size_t(n);
+            // Validate all runtime window dependencies against the preflight
+            // before allowing them to drive eviction.
+            for(size_t id=0;id<entries_.size();++id){
+                const auto& positions=use_positions_[id];
+                const auto it=std::lower_bound(positions.begin(),positions.end(),consumed_nodes_);
+                const bool expected=it!=positions.end()&&*it<end;
+                require(expected==(required.count(id)!=0),"paging lookahead dependency mismatch");
+            }
+            consumed_nodes_=end;
+        }
         uint64_t missing=0;
         for(auto id:required){
             auto& e=*entries_[id];
@@ -185,12 +232,24 @@ class live_paged_weights {
         }
         while(missing>budget_-backed_){
             entry* victim=nullptr;
+            size_t victim_id=0,distance=0;
             for(size_t i=0;i<entries_.size();++i){
                 auto& e=*entries_[i];
-                if(!required.count(i)&&roots_cuda_weight_vmm_backed(e.buffer)&&
-                   (!victim||e.last<victim->last))victim=&e;
+                if(required.count(i)||!roots_cuda_weight_vmm_backed(e.buffer))continue;
+                if(policy_=="next-use"){
+                    auto next=next_distance(i);
+                    if(!victim||next>distance||
+                       (next==distance&&(e.charge>victim->charge||
+                        (e.charge==victim->charge&&e.last<victim->last)))){
+                        victim=&e;victim_id=i;distance=next;
+                    }
+                }else if(!victim||e.last<victim->last)victim=&e;
             }
             require(victim!=nullptr,"paged budget cannot admit window");
+            if(policy_=="next-use"){
+                ++next_use_evictions_;
+                if(use_positions_[victim_id].empty())++unobserved_evictions_;
+            }
             evict(*victim);
         }
         for(auto id:required){
@@ -222,8 +281,8 @@ class live_paged_weights {
     }
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
-                       const std::vector<std::string>& catalog={})
-        :mode_(std::move(mode)),native_pair_enabled_(native_pair),
+                       const std::vector<std::string>& catalog={},std::string policy="lru")
+        :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){}
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         require(device&&budget_,"paged device or budget missing");
@@ -352,18 +411,27 @@ public:
         roots_live_graph_hook* old_=nullptr;bool active_=false;
     public:
         explicit scope(live_paged_weights* p){
-            if(p){p->failure_=nullptr;old_=roots_live_graph_set(&p->hook_);active_=true;}
+            if(p){p->failure_=nullptr;if(p->policy_=="next-use")p->begin_plan();old_=roots_live_graph_set(&p->hook_);active_=true;}
         }
         ~scope(){if(active_)roots_live_graph_set(old_);}
         scope(const scope&)=delete;scope& operator=(const scope&)=delete;
     };
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
+    void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");}
     void reset_counts(){
         verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
+        planned_graphs_=next_use_evictions_=unobserved_evictions_=0;
         observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
     }
     void report(const std::string& label,int round)const{
-        verify();
+        verify();check_plan_complete();
+        if(policy_=="next-use"){
+            require(planned_graphs_&&next_use_evictions_==evictions_,"next-use eviction accounting");
+            std::cout<<"live_page_policy validated=yes model="<<label<<" round="<<round
+                <<" policy=next-use planned_graphs="<<planned_graphs_
+                <<" next_use_evictions="<<next_use_evictions_
+                <<" unobserved_evictions="<<unobserved_evictions_<<std::endl;
+        }
         if(native_pair_enabled_)native_pair_.report(label,round);
         if(mode_=="native")return;
         require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
