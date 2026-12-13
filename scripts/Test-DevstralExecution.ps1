@@ -8,6 +8,7 @@ param(
     [long]$LookaheadMiB=1024,
     [long]$LookaheadSplits=8,
     [long]$ExecutionSlotsMiB=1024,
+    [long]$RetainedWeightsMiB=0,
     [int]$Threads=8,
     [int]$Context=2048,
     [int]$Tokens=96,
@@ -24,6 +25,8 @@ $ErrorActionPreference='Stop'
 if ($HostLayers -lt 0 -or $LookaheadMiB -le 0 -or $LookaheadSplits -le 0 -or $ExecutionSlotsMiB -le 0 -or
     $Threads -lt 0 -or $Repeats -lt 1 -or $Timeout -lt 1 -or $Jobs -lt 1 -or $Context -lt 512 -or
     $Tokens -lt 1 -or $Tokens -ge $Context) { throw 'Invalid numeric settings for execution-slot test.' }
+if ($RetainedWeightsMiB -lt 0 -or $RetainedWeightsMiB -ge $ExecutionSlotsMiB) { throw 'Retained weight budget must be nonnegative and smaller than execution pool.' }
+if ($RetainedWeightsMiB -gt 0) { $GpuRetirement=$true }
 if ($HostLayers -eq 0) { throw 'This test requires host-resident weights. Use the ordinary smoke test for full residency.' }
 $Model=(Resolve-Path -LiteralPath $Model).Path
 $Manifest=(Resolve-Path -LiteralPath $Manifest).Path
@@ -51,6 +54,9 @@ $profiles=@(
 if ($GpuRetirement) {
     $profiles+= [pscustomobject]@{Name='gpu-retirement'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$true; Cross=$true}
 }
+if ($RetainedWeightsMiB -gt 0) {
+    $profiles+= [pscustomobject]@{Name='retained-weights'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$true; Cross=$true}
+}
 if ($Sweep) {
     foreach ($p in @(
         [pscustomobject]@{Name='independent-768-4'; Look=768; Splits=4; Slots=768; Independent=$true; Cross=$true},
@@ -64,6 +70,7 @@ if ($Sweep) {
 }
 $rows=@()
 $reference=$null
+$gpuBaselineBytes=$null
 for ($i=1; $i -le $Repeats; $i++) {
     foreach ($p in $profiles) {
         $folder=Join-Path $Out ($p.Name+'-'+$i)
@@ -73,7 +80,8 @@ for ($i=1; $i -le $Repeats; $i++) {
             '--tokens',"$Tokens",'--timeout',"$Timeout",'--out',$folder)
         if ($p.Cross) { $arguments+='--cross-split-group' }
         if ($p.Independent) { $arguments+='--independent-dma' }
-        if ($p.Name -eq 'gpu-retirement') { $arguments+='--gpu-retirement' }
+        if ($p.Name -in @('gpu-retirement','retained-weights')) { $arguments+='--gpu-retirement' }
+        if ($p.Name -eq 'retained-weights') { $arguments+=@('--retained-weights-mib',"$RetainedWeightsMiB") }
         Write-Host "=== $($p.Name) trial $i : lookahead=$($p.Look) MiB splits=$($p.Splits) slots=$($p.Slots) MiB ==="
         & $Python @arguments
         $code=$LASTEXITCODE
@@ -94,6 +102,13 @@ for ($i=1; $i -le $Repeats; $i++) {
             elseif ($tokensKey -ne $reference) { $status='token-mismatch' }
             elseif ($p.Slots -gt 0 -and (!$r.execution_pool_slots -or !$r.execution_slot_copies)) { $status='slot-fallback' }
             elseif ($p.Independent -and (!$r.independent_dma_observed -or !$r.slot_dma_copies -or !$r.slot_dma_consumer_waits)) { $status='dma-fallback' }
+            elseif ($p.Name -eq 'retained-weights') {
+                $actual=[long]$r.request_host_copy_bytes.async+[long]$r.request_host_copy_bytes.sync
+                if ($r.retained_weights_observed -and $r.retained_weight_saved_bytes -gt 0 -and $r.gpu_retirement_observed -and
+                    $null -ne $gpuBaselineBytes -and $actual -lt $gpuBaselineBytes -and
+                    ($gpuBaselineBytes-$actual) -eq [long]$r.retained_weight_saved_bytes) { $status='retained-confirmed' }
+                else { $status='retained-fallback' }
+            }
             elseif ($p.Name -eq 'gpu-retirement') {
                 if ($r.gpu_retirement_observed -and $r.gpu_retirement_dependencies -gt 0) { $status='gpu-retirement-confirmed' }
                 else { $status='gpu-retirement-fallback' }
@@ -102,6 +117,9 @@ for ($i=1; $i -le $Repeats; $i++) {
             elseif ($p.Slots -gt 0) { $status='slots-confirmed' }
             else { $status='control' }
         }
+        if ($status -eq 'gpu-retirement-confirmed') {
+            $gpuBaselineBytes=[long]$r.request_host_copy_bytes.async+[long]$r.request_host_copy_bytes.sync
+        }
         $rows += [pscustomobject]@{
             Profile=$p.Name; Trial=$i; Status=$status; ExitCode=$code
             LookaheadMiB=$p.Look; RequestedSplits=$p.Splits; ExecutionMiB=$p.Slots
@@ -109,6 +127,8 @@ for ($i=1; $i -le $Repeats; $i++) {
             SlotCopies=$r.execution_slot_copies; DmaCopies=$r.slot_dma_copies
             DmaWaits=$r.slot_dma_consumer_waits; CrossGroups=$r.cross_split_groups
             GpuRetirementDependencies=$r.gpu_retirement_dependencies; RetirementMs=$r.slot_retirement_wait_ms; BroadWaitMs=$r.broad_prefetch_wait_ms
+            RetainedHits=$r.retained_weight_hits; RetainedSavedBytes=$r.retained_weight_saved_bytes
+            TransferBytes=([long]$r.request_host_copy_bytes.async+[long]$r.request_host_copy_bytes.sync)
             TokensPerSecond=$r.timings.predicted_per_second; ReadyMs=$r.ready_ms
             FirstTokenMs=$r.ttft_ms; Report=$reportPath
         }
@@ -121,6 +141,9 @@ for ($i=1; $i -le $Repeats; $i++) {
 }
 $rows | Format-Table Profile,Trial,Status,ActualSplits,Slots,DmaCopies,DmaWaits,TokensPerSecond -AutoSize
 Write-Host "Results: $Out"
+if ($RetainedWeightsMiB -gt 0 -and !($rows | Where-Object Status -eq 'retained-confirmed')) {
+    throw 'Retained weights not qualified against matching GPU retirement control. Inspect saved reports.'
+}
 if ($GpuRetirement -and !($rows | Where-Object Status -eq 'gpu-retirement-confirmed')) {
     throw 'No GPU retirement run qualified. Inspect saved native reports.'
 }
