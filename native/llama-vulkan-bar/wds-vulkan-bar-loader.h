@@ -26,6 +26,7 @@ struct wds_sector_scope {
     wds_sector_scope & operator=(const wds_sector_scope &)=delete;
 };
 void wds_vulkan_trace(const char * stage);
+void wds_roots_startup_stage(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
 bool wds_vulkan_bar_enabled();
 struct wds_rootsmap_host_range { size_t offset; ggml_tensor * tensor; };

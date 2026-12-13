@@ -48,6 +48,24 @@ bool enabled(const char * key) {
 }
 thread_local wds_sector_scope * active_sector_scope=nullptr;
 bool trace_enabled() { return enabled("WDS_NVME_TRACE"); }
+// Dense GGUF layer names carry execution-order information. Unknown
+// global tensors are kept ahead of the final output, after embeddings.
+// This is a scheduling hint, not a graph-readiness guarantee.
+uint64_t roots_layer_rank(const ggml_tensor * tensor) {
+    const char * name=ggml_get_name(tensor);
+    if(std::strncmp(name,"token_embd.",11)==0)return 0;
+    if(std::strncmp(name,"blk.",4)==0){
+        const char * p=name+4;
+        uint64_t n=0;bool digit=false;
+        while(*p>='0'&&*p<='9'){
+            digit=true;if(n>1000000)return UINT64_MAX-1;
+            n=n*10+uint64_t(*p++-'0');
+        }
+        if(digit&&*p=='.')return n+1;
+    }
+    if(std::strncmp(name,"output",6)==0)return UINT64_MAX;
+    return UINT64_MAX-1;
+}
 bool same_file(const BY_HANDLE_FILE_INFORMATION & a, const BY_HANDLE_FILE_INFORMATION & b) {
     return a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
         a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow &&
@@ -323,6 +341,11 @@ void wds_vulkan_trace(const char * stage) {
         std::fprintf(stderr,"WDS Vulkan trace: %s\n",stage);
         std::fflush(stderr);
     }
+}
+void wds_roots_startup_stage(const char * stage) {
+    if(!active_sector_scope || !wds_vulkan_bar_enabled())return;
+    std::fprintf(stderr,"roots startup stage: phase=%s elapsed_ms=%.3f\n",stage,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-active_sector_scope->started).count());
 }
 wds_sector_scope::wds_sector_scope():previous(active_sector_scope),started(std::chrono::steady_clock::now()) {
     active_sector_scope=this;
@@ -834,7 +857,28 @@ struct wds_vulkan_bar_loader::impl {
             }
             merged.push_back(r);
         }
-        std::sort(merged.begin(),merged.end(),[](const auto&a,const auto&b){return a.file_offset<b.file_offset;});
+        if(enabled("WDS_NVME_LOAD_LAYER_ORDER")){
+            // Maintain the already validated and coalesced extents.
+            // Rank each extent by the earliest layer it actually covers.
+            // Within a physical lane, the map reader preserves this order.
+            std::vector<std::pair<uint64_t,wds_vk_gpu_range>> ranked;
+            ranked.reserve(merged.size());
+            for(const auto & m:merged){
+                uint64_t rank=UINT64_MAX;
+                for(const auto & r:pending){
+                    const auto & e=r.extent;
+                    if(e.owner!=m.owner || e.file_start>=m.file_offset+m.bytes ||
+                       m.file_offset>=e.file_start+e.valid)continue;
+                    rank=std::min(rank,roots_layer_rank(r.tensor));
+                }
+                ranked.emplace_back(rank,m);
+            }
+            std::stable_sort(ranked.begin(),ranked.end(),[](const auto & a,const auto & b){
+                return a.first!=b.first?a.first<b.first:a.second.file_offset<b.second.file_offset;
+            });
+            for(size_t i=0;i<ranked.size();++i)merged[i]=ranked[i].second;
+            std::fprintf(stderr,"roots startup order: target=gpu ranges=%zu policy=layer\n",merged.size());
+        }else std::sort(merged.begin(),merged.end(),[](const auto&a,const auto&b){return a.file_offset<b.file_offset;});
         auto reg=pool_registry(ggml_backend_buffer_get_type(pending.front().tensor->buffer));
         auto publish=reg?reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_publish_v2")):nullptr;
         wds_vk_gpu_stats got{};
@@ -1183,7 +1227,15 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
     std::vector<std::vector<wds_nvme::range>> lanes(m.files.size());
     uint64_t expected=0,cpu_bytes=0;
     size_t cpu_tensors=0;
-    for(const auto& r:ranges){
+    auto ordered=ranges;
+    if(enabled("WDS_NVME_LOAD_LAYER_ORDER")){
+        std::stable_sort(ordered.begin(),ordered.end(),[](const auto & a,const auto & b){
+            const auto x=roots_layer_rank(a.tensor),y=roots_layer_rank(b.tensor);
+            return x!=y?x<y:a.offset<b.offset;
+        });
+        std::fprintf(stderr,"roots startup order: target=host ranges=%zu policy=layer\n",ordered.size());
+    }
+    for(const auto& r:ordered){
         auto * t=r.tensor;const size_t n=ggml_nbytes(t);
         if(!wds_rootsmap_host_tensor(t)||
            !n||r.offset>m.size||n>m.size-r.offset)throw std::runtime_error("RootsMap host tensor ineligible");
@@ -1225,7 +1277,14 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
             if(r.bytes>head+middle)buffered.push_back({r.offset+head+middle,p+head+middle,r.bytes-head-middle});
         }
         wds_nvme::queue q;
-        wds_nvme::settings cfg{4,16*MiB,64*MiB,true,true,false};
+        // Budget is per physical shard, independent of GPU staging.
+        // Keep historical defaults until a measured profile selects others.
+        const size_t budget=wds_nvme::env_uint("WDS_NVME_HOST_INFLIGHT_MIB",64,64,512)*MiB;
+        const size_t chunk=wds_nvme::env_uint("WDS_NVME_HOST_CHUNK_KIB",16384,64,65536)*1024;
+        const size_t depth=wds_nvme::env_uint("WDS_NVME_HOST_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
+        if(chunk%65536 || depth>budget/chunk)throw std::runtime_error("RootsMap host staging configuration");
+        wds_nvme::settings cfg{depth,chunk,budget,true,true,false};
+        std::fprintf(stderr,"roots host storage: lane=%zu depth=%zu chunk_bytes=%zu budget_bytes=%zu\n",lane,depth,chunk,budget);
         auto run=[&](const std::vector<wds_nvme::range>& plan,bool direct){
             for(size_t i=0;i<plan.size();){
                 size_t n=std::min(wds_nvme::max_stream_ranges,plan.size()-i);wds_nvme::stats result{};

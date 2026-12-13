@@ -1317,3 +1317,29 @@ Edit-Source 'src/llama-model-loader.cpp' 'wds_rootsmap_host_tensor(t)' {
                 wds_rootsmap_host_tensor(t)) {
 '@
 }
+
+
+Edit-Source 'src/llama-model.cpp' 'roots_startup_stages_v1' {
+    param($s)
+    $s=Replace-One $s '    // print memory requirements per buffer type' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_roots_startup_stage("buffers_allocated"); // roots_startup_stages_v1
+#endif
+    // print memory requirements per buffer type
+'@
+    $s=Replace-One $s '    // load tensor data' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_roots_startup_stage("weight_io_begin");
+#endif
+    // load tensor data
+'@
+    Replace-One $s '    load_tensors_hadamard();' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_roots_startup_stage("weight_io_complete");
+#endif
+    load_tensors_hadamard();
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_roots_startup_stage("postprocessing_complete");
+#endif
+'@
+}

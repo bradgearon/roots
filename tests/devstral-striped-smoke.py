@@ -57,7 +57,16 @@ def main():
     p.add_argument("--retained-weights-mib",type=int,default=0,help="Reserve this portion of the execution pool for immutable retained weights")
     p.add_argument("--cross-split-group",action="store_true",help="Group eligible copies across consumer splits")
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
-    p.add_argument("--threads",type=int,default=0)
+    p.add_argument("--threads",type=int,default=0,help="Generation CPU threads")
+    p.add_argument("--threads-batch",type=int,default=None,help="Prompt CPU threads; defaults to --threads")
+    p.add_argument("--cpu-mask",help="Generation affinity hex mask; use actual OS logical CPU indices")
+    p.add_argument("--cpu-mask-batch",help="Prompt affinity hex mask")
+    p.add_argument("--cpu-strict",action="store_true",help="Strict generation and batch CPU affinity")
+    p.add_argument("--log-verbosity",type=int,choices=range(6),default=3)
+    p.add_argument("--host-storage-depth",type=int,default=4,help="Host reader queue depth per physical shard")
+    p.add_argument("--host-storage-chunk-kib",type=int,default=16384)
+    p.add_argument("--host-storage-inflight-mib",type=int,default=64,help="Host staging budget per shard, separate from GPU ring")
+    p.add_argument("--load-order",choices=("file","layer"),default="file",help="Layer-aware startup range order; does not enable inference before readiness")
     p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
     p.add_argument("--spec",action="store_true")
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
@@ -83,6 +92,21 @@ def main():
     p.add_argument("--out",type=Path)
     a=p.parse_args()
     native=a.placement=="native"
+    if a.threads_batch is None: a.threads_batch=a.threads
+    if not 0<=a.threads_batch<=1024 or not 0<=a.threads<=1024:
+        p.error("thread counts must be 0..1024")
+    for mask,count in ((a.cpu_mask,a.threads),(a.cpu_mask_batch,a.threads_batch)):
+        if mask is not None:
+            if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+",mask) or not int(mask,16):
+                p.error("CPU mask must be nonzero hexadecimal")
+            if a.cpu_strict and count and int(mask,16).bit_count()<count:
+                p.error("strict CPU affinity mask contains fewer logical CPUs than requested threads")
+    if a.cpu_strict and not a.cpu_mask: p.error("--cpu-strict requires --cpu-mask")
+    if (not 1<=a.host_storage_depth<=32 or not 64<=a.host_storage_chunk_kib<=65536
+        or a.host_storage_chunk_kib%64 or not 64<=a.host_storage_inflight_mib<=512
+        or a.host_storage_depth*a.host_storage_chunk_kib>a.host_storage_inflight_mib*1024):
+        p.error("host per-lane depth 1..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..512 MiB; depth times chunk must fit budget")
+    if a.normal_engine and a.load_order!="file": p.error("normal engine does not use Roots load ordering")
     if a.host_layers is None: a.host_layers=0 if native else 16
     if a.normal_engine and not native: p.error("--normal-engine requires --placement native")
     if a.normal_engine and (a.striped_cpu or a.parallel_host or a.gpu_timestamps or a.inference_timestamps):
@@ -182,6 +206,10 @@ def main():
                WDS_NVME_VRAM_RESERVE_MIB=str(a.vram_reserve_mib),
                WDS_NVME_AUTO_ROLLING_MIB=str(a.auto_rolling_mib))
     env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
+    env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
+               WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
+               WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
+               WDS_NVME_LOAD_LAYER_ORDER="1" if a.load_order=="layer" else "0")
     if not a.mapped_gpu and not a.normal_engine: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
@@ -201,7 +229,13 @@ def main():
     if a.spec: cmd += ["--spec-ngram-mod-n-max",str(a.draft_max)]
     if a.draft: cmd += ["--spec-draft-model",str(a.draft),"--spec-draft-device","none",
                         "--spec-draft-ngl","0","--spec-draft-n-max",str(a.draft_max)]
-    if a.threads: cmd += ["--threads",str(a.threads),"--threads-batch",str(a.threads)]
+    if a.threads: cmd += ["--threads",str(a.threads)]
+    if a.threads_batch: cmd += ["--threads-batch",str(a.threads_batch)]
+    if a.cpu_mask: cmd += ["--cpu-mask",a.cpu_mask]
+    if a.cpu_mask_batch: cmd += ["--cpu-mask-batch",a.cpu_mask_batch]
+    elif a.cpu_mask: cmd += ["--cpu-mask-batch",a.cpu_mask]
+    if a.cpu_strict: cmd += ["--cpu-strict","1","--cpu-strict-batch","1"]
+    cmd += ["--log-verbosity",str(a.log_verbosity)]
     if a.host_layers:
         matrices={"all":"gate|up|down","gate-up":"gate|up","down":"down"}[a.host_matrices]
         pattern=r"^blk\."+layer_regex(a.host_layers)+r"\.ffn_("+matrices+r")\.weight$=Vulkan_Host"
@@ -221,6 +255,11 @@ def main():
                   striped_cpu_requested=a.striped_cpu,
                   source="ordinary_gguf" if a.normal_engine else "rootsmap_native" if native else report["source"],
                   native_device_local_requested=not a.mapped_gpu and not a.normal_engine)
+    report.update(threads_batch=a.threads_batch,cpu_mask=a.cpu_mask,cpu_mask_batch=a.cpu_mask_batch or a.cpu_mask,
+                  cpu_strict=a.cpu_strict,load_order_requested=a.load_order,
+                  host_storage_depth_requested=a.host_storage_depth,
+                  host_storage_chunk_kib_requested=a.host_storage_chunk_kib,
+                  host_storage_inflight_mib_per_lane_requested=a.host_storage_inflight_mib)
     report.update(storage_depth_requested=a.storage_depth,storage_chunk_kib_requested=a.storage_chunk_kib,
                   storage_inflight_mib_requested=a.storage_inflight_mib,striped_schedule_requested=a.striped_schedule,
                   gpu_timestamps_requested=a.gpu_timestamps)
@@ -407,6 +446,15 @@ def main():
     if a.execution_slots_mib and "ready_ms" not in report:
         report["execution_slots_warning"]="Engine did not reach readiness; startup slot telemetry is not a completed execution result."
     report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
+    report["startup_model_phase_rows"]=[{"phase":phase,"ms":float(ms)} for phase,ms in
+        re.findall(r"WDS Vulkan model phase: phase=(\S+) ms=([\d.]+)",text)]
+    report["startup_tensor_phase_ms"]=[float(ms) for ms in
+        re.findall(r"WDS Vulkan NVMe model_phase: tensor_phase_ms=([\d.]+)",text)]
+    report["startup_stage_rows"]=re.findall(r"roots startup stage: ([^\r\n]+)",text)
+    report["host_storage_rows"]=re.findall(r"roots host storage: ([^\r\n]+)",text)
+    report["load_order_rows"]=re.findall(r"roots startup order: ([^\r\n]+)",text)
+    if a.load_order=="layer" and not report["load_order_rows"]:
+        report["load_order_warning"]="Layer ordering requested but no native ordering telemetry observed."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
