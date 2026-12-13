@@ -3,6 +3,8 @@
 #include "linux-execution-router.h"
 #include "../memory-fabric/fabric-assembly.h"
 #include "runtime-matrix-ptx.h"
+#include "runtime-address-ptx.h"
+#include <array>
 #include <dlfcn.h>
 #include <iostream>
 #include <string>
@@ -17,6 +19,12 @@ struct cuda_api {
     void* increment_module=nullptr; void* increment_kernel=nullptr;
     void* fused_module=nullptr;void* affine_kernel=nullptr;void* sum_kernel=nullptr;
     deviceptr scalar_scratch=0;
+    struct table_entry {deviceptr pointer;uint32_t words,reserved;bool operator==(const table_entry&)const=default;};
+    static_assert(sizeof(table_entry)==16);
+    void* address_module=nullptr;void* address_affine=nullptr;void* address_sum=nullptr;
+    deviceptr address_table=0,address_scalar=0;
+    std::vector<table_entry> address_cached;
+    std::vector<std::array<uint64_t,2>> address_identities;
     void* matrix_tensor_module=nullptr;void* matrix_tensor_kernel=nullptr;
     void* matrix_scalar_module=nullptr;void* matrix_scalar_kernel=nullptr;
     int matrix_tensor_error=0;
@@ -199,6 +207,112 @@ DONE:
             return out;
         }catch(...){
             // Drain submissions before the Fabric scope is released.
+            if(sync()!=0)std::abort();
+            throw;
+        }
+    }
+    struct table_execution {
+        linux_execution_router::native_result result{};
+        bool descriptor_hit=false;
+        bytes descriptor_upload_bytes=0,scalar_readback_bytes=0;
+        unsigned blocks=0;
+    };
+    // Only called under Fabric's validated multi-allocation lock.
+    // Never accept a raw pointer from the application or retain allocation refs.
+    static table_execution fused_table(const std::vector<fabric::native_span>& spans,
+            const std::vector<fabric::native_binding>& bindings,const linux_execution_router::request& req){
+        using router=linux_execution_router;
+        if(spans.empty()||spans.size()>1024||spans.size()!=bindings.size()||!req.rounds||
+           (req.op!=router::operation::affine_u32&&req.op!=router::operation::sum_u32)||
+           (req.op==router::operation::sum_u32&&req.rounds!=1))
+            throw std::invalid_argument("address table geometry");
+        const bool write=req.op==router::operation::affine_u32;
+        auto& api=*dynamic_cast<cuda_allocation&>(*spans.front().data).api_;
+        std::vector<cuda_api::table_entry> descriptors;descriptors.reserve(spans.size());
+        std::vector<std::array<uint64_t,2>> identities;identities.reserve(spans.size());
+        uint64_t max_words=0,total=0;
+        for(size_t i=0;i<spans.size();++i){
+            const auto& s=spans[i];const auto& b=bindings[i];
+            auto& a=dynamic_cast<cuda_allocation&>(*s.data);
+            check_range(a.n_,s.offset,s.length);
+            if(a.api_.get()!=&api||!s.length||s.offset%4||s.length%4||s.length/4>UINT32_MAX-262144ull||
+               b.length!=s.length||b.base.offset!=s.offset||(write&&!b.writable)||
+               s.length>8ull*1024*1024*1024-total)throw std::invalid_argument("address table span");
+            total+=s.length;
+            const auto words=static_cast<uint32_t>(s.length/4);
+            descriptors.push_back({a.ptr_+s.offset,words,0});
+            identities.push_back({b.base.registration_id,b.base.generation});
+            max_words=std::max(max_words,uint64_t(words));
+        }
+        if(write){
+            // Reject aliases before any mutation, including partial overlap.
+            auto ordered=descriptors;
+            std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.pointer<b.pointer;});
+            for(size_t i=1;i<ordered.size();++i)
+                if(ordered[i].pointer-ordered[i-1].pointer<uint64_t(ordered[i-1].words)*4)
+                    throw std::invalid_argument("overlapping writable descriptors");
+        }
+        using clock=std::chrono::steady_clock;
+        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
+        cuda_api::scope scope(api);
+        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
+        auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
+        auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
+        auto sync=api.symbol<result(*)()>("cuCtxSynchronize");
+        table_execution out;auto begin=clock::now();
+        out.result.cache_hit=api.address_module!=nullptr;
+        if(!api.address_module){
+            void* mod=nullptr;void* affine=nullptr;void* sum=nullptr;deviceptr table=0,scalar=0;
+            cuda_check(load(&mod,roots::memory::address_batch::ptx));
+            try{
+                cuda_check(get(&affine,mod,"affine_table"));
+                cuda_check(get(&sum,mod,"sum_table"));
+                cuda_check(api.alloc(&table,1024*sizeof(cuda_api::table_entry)));
+                cuda_check(api.alloc(&scalar,sizeof(uint64_t)));
+            }catch(...){
+                if(table&&api.free_mem(table)!=0)std::abort();
+                if(scalar&&api.free_mem(scalar)!=0)std::abort();
+                if(unload(mod)!=0)std::abort();
+                throw;
+            }
+            api.address_module=mod;api.address_affine=affine;api.address_sum=sum;
+            api.address_table=table;api.address_scalar=scalar;
+        }
+        try{
+            out.descriptor_hit=api.address_cached==descriptors&&api.address_identities==identities;
+            if(!out.descriptor_hit){
+                // Invalidate before upload; a failed transfer cannot be reused.
+                api.address_cached.clear();api.address_identities.clear();
+                out.descriptor_upload_bytes=descriptors.size()*sizeof(cuda_api::table_entry);
+                cuda_check(api.upload(api.address_table,descriptors.data(),host_size(out.descriptor_upload_bytes)));
+                api.address_cached.swap(descriptors);api.address_identities.swap(identities);
+            }
+            out.result.setup_ms=ms(begin);
+            // Balance occupancy against region count. All blocks stride over
+            // their own region. Large uneven regions remain correct.
+            const auto blocks=static_cast<unsigned>(std::min<uint64_t>((max_words+255)/256,
+                std::max<uint64_t>(1,std::min<uint64_t>(128,2048/spans.size()))));
+            out.blocks=blocks*static_cast<unsigned>(spans.size());
+            auto table=api.address_table;auto scalar=api.address_scalar;
+            begin=clock::now();
+            if(write){
+                auto c=router::fused_coefficients(req);
+                void* args[]={&table,&c.mul,&c.add};
+                cuda_check(launch(api.address_affine,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
+                cuda_check(sync());
+            }else{
+                const uint64_t zero=0;
+                cuda_check(api.upload(scalar,&zero,sizeof(zero)));
+                void* args[]={&table,&scalar};
+                cuda_check(launch(api.address_sum,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
+                cuda_check(sync());
+                cuda_check(api.download(&out.result.scalar,scalar,sizeof(out.result.scalar)));
+                out.scalar_readback_bytes=sizeof(out.result.scalar);
+            }
+            out.result.execution_ms=ms(begin);out.result.launches=1;return out;
+        }catch(...){
+            api.address_cached.clear();api.address_identities.clear();
             if(sync()!=0)std::abort();
             throw;
         }
