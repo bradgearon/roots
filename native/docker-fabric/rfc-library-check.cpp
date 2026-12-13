@@ -34,7 +34,7 @@ int main(int argc,char** argv){
         std::vector<uint64_t> results(info.return_count);
         std::vector<double> warm;warm.reserve(static_cast<size_t>(iterations-1));
         uint32_t base=0,first=5;
-        double cold=0;size_t replay_hits=0,descriptor_hits=0,cpu_hits=0;
+        double cold=0;size_t replay_hits=0,descriptor_hits=0,cpu_hits=0,avx2_hits=0,direct_hits=0,fusion_hits=0;
         for(uint64_t i=1;i<=iterations;++i){
             rfc_run_report report{};ok(rfc_context_run(raw,results.data(),info.return_count,&written,&report));
             require(written==info.return_count&&report.invocation==i,"invocation");
@@ -50,6 +50,9 @@ int main(int argc,char** argv){
             if(detail.find("graph_replay=yes")!=std::string_view::npos)++replay_hits;
             if(detail.find("descriptor_cache_hit=yes")!=std::string_view::npos)++descriptor_hits;
             if(detail.find("cpu_lowering=x64_aot")!=std::string_view::npos)++cpu_hits;
+            if(detail.find("cpu_isa=avx2")!=std::string_view::npos)++avx2_hits;
+            if(detail.find("cpu_direct_bytes=1048576")!=std::string_view::npos)++direct_hits;
+            if(detail.find("affine_reduce_fused=1")!=std::string_view::npos)++fusion_hits;
             if(i==1)cold=report.elapsed_ms;else warm.push_back(report.elapsed_ms);
             if(i<=3||i==iterations)std::cout<<"invocation="<<i<<" elapsed_ms="<<report.elapsed_ms<<" retained_bytes="<<report.retained_bytes<<'\n'<<log.data();
         }
@@ -60,9 +63,14 @@ int main(int argc,char** argv){
         if(required&&std::string_view(required)=="1")require(replay_hits==iterations-1,"expected every warm invocation to replay");
         const auto* require_cpu=std::getenv("ROOTS_RFC_REQUIRE_CPU");
         if(require_cpu&&std::string_view(require_cpu)=="1")require(cpu_hits==iterations,"expected native CPU lowering on every invocation");
+        auto enabled=[](const char* key){auto* e=std::getenv(key);return e&&std::string_view(e)=="1";};
+        if(enabled("ROOTS_RFC_REQUIRE_FUSION"))require(fusion_hits==iterations,"expected fused affine reduction on every call");
+        if(enabled("ROOTS_RFC_REQUIRE_UNFUSED"))require(!fusion_hits,"expected unfused execution");
+        if(enabled("ROOTS_RFC_REQUIRE_AVX2"))require(avx2_hits==iterations,"expected AVX2 on every call");
         std::cout<<std::setprecision(9)<<"benchmark iterations="<<iterations<<" cold_ms="<<cold
                  <<" warm_median_ms="<<median<<" warm_p95_ms="<<p95<<" warm_min_ms="<<warm.front()
-                 <<" graph_replay_hits="<<replay_hits<<" descriptor_cache_hits="<<descriptor_hits<<" cpu_native_hits="<<cpu_hits
+                 <<" graph_replay_hits="<<replay_hits<<" descriptor_cache_hits="<<descriptor_hits<<" cpu_native_hits="<<cpu_hits<<" cpu_avx2_hits="<<avx2_hits
+                 <<" cpu_direct_hits="<<direct_hits<<" affine_reduce_hits="<<fusion_hits
                  <<" validated=yes\n";
         std::cout<<"library qualification passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
