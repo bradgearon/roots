@@ -13,6 +13,9 @@ on:
       - 'tests/audio-native-chain-smoke.py'
       - 'tests/native-audio-gpu-worker.py'
       - 'tests/native-audio-range-projections.py'
+      - 'tests/prepare-qwen-native-*.py'
+      - 'native/memory-fabric/qwen-native-stack-check.cpp'
+      - 'native/memory-fabric/whisper-checkpoint-ranges.h'
       - 'native/memory-fabric/audio-range-projection-check.cpp'
       - 'native/memory-fabric/CMakeLists.txt'
   workflow_dispatch:
