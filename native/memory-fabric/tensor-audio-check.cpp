@@ -116,12 +116,13 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool prefill=std::memcmp(magic,"RFAUD6\0\0",8)==0;
+    const bool incremental=std::memcmp(magic,"RFAUD7\0\0",8)==0;
+    const bool prefill=incremental||std::memcmp(magic,"RFAUD6\0\0",8)==0;
     const bool decoder=prefill||std::memcmp(magic,"RFAUD5\0\0",8)==0;
     const bool chain=decoder||std::memcmp(magic,"RFAUD4\0\0",8)==0;
     const bool transformer=chain||std::memcmp(magic,"RFAUD3\0\0",8)==0;
     const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
-    check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=64&&
+    check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=512&&
           (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
     uint32_t width=0;
     if(encoder){file.read(reinterpret_cast<char*>(&width),4);check(bool(file)&&width>=1&&width<=1280,"invalid encoder width");}
@@ -149,6 +150,8 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
             check(bool(file)&&id<vocab&&(i!=0||id==token),"invalid decoder prompt token");
         }
     }
+    uint32_t steps=0;
+    if(incremental){file.read(reinterpret_cast<char*>(&steps),4);check(bool(file)&&steps>=1&&steps<=8,"invalid decode steps");}
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -258,13 +261,27 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
     std::vector<std::vector<float>> decoder_expected;
     uint16_t decoder_norm=t::none,logits=t::none,selected_token=t::none;
     std::vector<float> decoder_norm_expected,logits_expected;
+    std::vector<uint16_t> step_logits,step_tokens;
+    std::vector<std::vector<float>> step_expected;
     if(decoder){
-        const uint64_t d=width, hidden=4*d, nr=prompt_rows;
+        const uint64_t d=width, hidden=4*d;
+        uint64_t nr=prompt_rows;
+        struct cached_weights {uint16_t w,b;};
+        struct cache {uint16_t self_k=t::none,self_v=t::none,cross_k=t::none,cross_v=t::none;};
+        std::vector<cached_weights> params;
+        std::vector<cache> caches(decoder_layers);
+        bool decoding=false;size_t cursor=0;
+        auto parameters=[&](uint64_t wr,uint64_t wc,bool bias,uint64_t bias_size){
+            if(decoding){check(cursor<params.size(),"decoder parameter cursor");return params[cursor++];}
+            auto w=f.add(wr,wc,read(wr*wc));
+            auto b=bias?f.add(1,bias_size,read(bias_size)):t::none;
+            cached_weights pair{w,b};params.push_back(pair);return pair;
+        };
         auto tok=f.add(nr,d,read(nr*d)),pos=f.add(nr,d,read(nr*d)),x=f.add(nr,d);
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,x,tok,pos);});
         auto ones=f.add(nr,1,std::vector<float>(nr,1)),channels=f.add(1,d,std::vector<float>(d,1));
         auto norm=[&](uint16_t input){
-            auto gamma=f.add(1,d,read(d)),beta=f.add(1,d,read(d));
+            auto pair=parameters(1,d,true,d);auto gamma=pair.w,beta=pair.b;
             auto out=f.add(nr,d),sq=f.add(nr,d),expanded=f.add(nr,d);
             auto mean=f.add(nr,1),tmp=f.add(nr,1);
             a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,channels,ones,gamma,beta});
@@ -272,11 +289,12 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
         };
         auto linear=[&](uint16_t input,uint64_t out_channels,bool has_bias=true){
             auto iv=t::reg(f.p,input);const auto rows=iv.shape[0],in_channels=iv.shape[1];
-            auto weights=f.add(out_channels,in_channels,read(out_channels*in_channels));
+            auto pair=parameters(out_channels,in_channels,has_bias,out_channels);
+            auto weights=pair.w,bias=pair.b;
             auto out=f.add(rows,out_channels);
-            uint16_t bias=t::none,tmp=t::none,ones_rows=t::none;
+            uint16_t tmp=t::none,ones_rows=t::none;
             if(has_bias){
-                bias=f.add(1,out_channels,read(out_channels));tmp=f.add(rows,out_channels);
+                tmp=f.add(rows,out_channels);
                 ones_rows=rows==nr?ones:f.add(rows,1,std::vector<float>(rows,1));
             }
             a::append(f.p,[&](t::program& c){
@@ -326,20 +344,56 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,out,input,projection);});
             return out;
         };
+        auto run_decoder=[&](uint16_t input,uint64_t position){
+        auto x=input;
         for(uint32_t block=0;block<decoder_layers;++block){
+            auto& cache=caches[block];
             auto z=norm(x);
             auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
-            x=residual(x,linear(nr==1?attention(q,k,v):causal_attention(q,k,v),d));
+            uint16_t attended=t::none;
+            if(!decoding){
+                if(steps){
+                    cache.self_k=f.add(prompt_rows+steps,d);cache.self_v=f.add(prompt_rows+steps,d);
+                    a::append(f.p,[&](t::program& c){
+                        auto sk=a::slice(c,cache.self_k,0,nr*d,nr,d),sv=a::slice(c,cache.self_v,0,nr*d,nr,d);
+                        a::emit(c,t::op::copy,sk,k);a::emit(c,t::op::copy,sv,v);
+                        // Initialize unused tail so repeat verification sees deterministic contents.
+                        auto tk=a::slice(c,cache.self_k,nr*d,steps*d),tv=a::slice(c,cache.self_v,nr*d,steps*d);
+                        a::emit(c,t::op::fill,tk);a::emit(c,t::op::fill,tv);
+                    });
+                }
+                attended=nr==1?attention(q,k,v):causal_attention(q,k,v);
+            }else{
+                uint16_t kp=t::none,vp=t::none;
+                a::append(f.p,[&](t::program& c){
+                    auto sk=a::slice(c,cache.self_k,position*d,d,1,d),sv=a::slice(c,cache.self_v,position*d,d,1,d);
+                    a::emit(c,t::op::copy,sk,k);a::emit(c,t::op::copy,sv,v);
+                    kp=a::slice(c,cache.self_k,0,(position+1)*d,position+1,d);
+                    vp=a::slice(c,cache.self_v,0,(position+1)*d,position+1,d);
+                });
+                attended=attention(q,kp,vp);
+            }
+            x=residual(x,linear(attended,d));
             z=norm(x);
-            q=linear(z,d);k=linear(normalized,d,false);v=linear(normalized,d);
+            q=linear(z,d);
+            if(!decoding){
+                k=linear(normalized,d,false);v=linear(normalized,d);
+                cache.cross_k=k;cache.cross_v=v;
+            }else{
+                // Keep parameter cursor aligned, but do not execute encoder K/V projections again.
+                (void)parameters(d,d,false,d);(void)parameters(d,d,true,d);
+                k=cache.cross_k;v=cache.cross_v;
+            }
             x=residual(x,linear(attention(q,k,v),d));
             z=norm(x);
             auto ff=linear(z,hidden);
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
             x=residual(x,linear(ff,d));
-            decoder_results.push_back(x);decoder_expected.push_back(read(nr*d));
+            if(!decoding){decoder_results.push_back(x);decoder_expected.push_back(read(nr*d));}
         }
-        decoder_norm=norm(x);decoder_norm_expected=read(nr*d);
+        return norm(x);
+        };
+        decoder_norm=run_decoder(x,0);decoder_norm_expected=read(nr*d);
         auto table=f.add(vocab,d,read(uint64_t(vocab)*d));
         logits=f.add(1,vocab);selected_token=f.add(1,1);
         a::append(f.p,[&](t::program& c){
@@ -348,6 +402,26 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
             a::emit(c,t::op::argmax_token,selected_token,logits);
         });
         logits_expected=read(vocab);
+        if(steps){
+            nr=1;ones=f.add(1,1,{1});decoding=true;
+            auto previous=selected_token;
+            for(uint32_t step=0;step<steps;++step){
+                cursor=0;
+                auto emb=f.add(1,d),position=f.add(1,d,read(d)),input=f.add(1,d);
+                a::append(f.p,[&](t::program& c){
+                    a::emit(c,t::op::token_gather,emb,table,previous);
+                    a::emit(c,t::op::add,input,emb,position);
+                });
+                auto state=run_decoder(input,uint64_t(prompt_rows)+step);
+                check(cursor==params.size(),"decoder parameter reuse mismatch");
+                auto scores=f.add(1,vocab),next=f.add(1,1);
+                a::append(f.p,[&](t::program& c){
+                    a::emit(c,t::op::matmul_f32_t,scores,state,table);
+                    a::emit(c,t::op::argmax_token,next,scores);
+                });
+                step_logits.push_back(scores);step_tokens.push_back(next);step_expected.push_back(read(vocab));previous=next;
+            }
+        }
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
     f.run(repeat,transformer,graph);
@@ -375,6 +449,13 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
         f.expect(selected_token,{float(expected)},0);
         std::cout<<"whisper_resident_argmax_validated=yes token="<<actual<<"\n";
         if(prefill)std::cout<<"whisper_causal_prefill_validated=yes prompt_rows="<<prompt_rows<<"\n";
+        for(size_t i=0;i<step_logits.size();++i){
+            f.expect(step_logits[i],step_expected[i],.08f,.003f);
+            auto id=std::distance(step_expected[i].begin(),std::max_element(step_expected[i].begin(),step_expected[i].end()));
+            f.expect(step_tokens[i],{float(id)},0);
+            std::cout<<"whisper_incremental_step_validated=yes step="<<i+1<<" raw_argmax="<<id<<"\n";
+        }
+        if(steps)std::cout<<"whisper_resident_decode_validated=yes steps="<<steps<<" encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes\n";
         std::cout<<"whisper_decoder_raw_logits_validated=yes layers="<<decoder_layers
                  <<" vocab="<<vocab<<" input_token="<<token<<" raw_argmax="<<actual<<"\n";
     }
