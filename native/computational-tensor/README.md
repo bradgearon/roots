@@ -203,3 +203,29 @@ weights. The RCP1 image is an in-process typed object, not yet an authenticated
 disk container, global Fabric object, production RFA wire opcode or JIT.
 DP4A is used for the LUT here; the existing WMMA route remains available in
 rct-refine-bench. No new model-quality claim or end-to-end speed claim.
+
+## Resident compressed projection graph
+
+resident-graph.h validates a sequential graph of up to 32 typed projections,
+with optional fused ReLU, shape compatibility, unique weight-object accounting,
+and explicit committed weight + activation/LUT scratch budget. A CUDA owner
+uploads each referenced immutable object once, retains its page directory and
+compressed bytes, then records kernel submissions into a CUDA Graph. FP32
+activations and reusable LUT scratch stay on device between stages. This
+preserves intermediate precision without an extra int8 activation quantizer;
+it is a distinct execution route from the qualified DP4A single-projection
+kernel. There is no graph-level dense weight materialization. The graph is
+runtime-captured, not a native RFA AOT binary or a JIT compiler.
+
+The bridge checker exercises four stages and three objects (one reused),
+checks shape/budget rejection, compares ordinary submissions against CUDA
+Graph replay, and compares final outputs with the double-precision packed
+CPU reference. It varies inputs across requests and counts weight upload,
+boundary activation copies and replay launches. The worker also uses the
+actual Spark matrix as the first stage, with synthetic subsequent projections
+to test chaining. This is not a full Spark FFN or full inference benchmark.
+Timing is GPU-event latency of repeated resident graphs, excluding boundary
+copies, allocation and capture. The budget excludes CUDA allocator overhead,
+graph metadata, driver reservations and other processes. The public owner
+is synchronous, single-threaded and local to the process; no global Fabric
+handle integration, authenticated disk archive or actual expert paging yet.
