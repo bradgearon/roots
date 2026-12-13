@@ -46,7 +46,11 @@ class live_paged_weights {
     bool executing_plan_=false;
     uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
     bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
-    uint64_t window_limit_=0,max_node_charge_=0;
+    uint64_t window_limit_=0,max_node_charge_=0,pin_limit_=0,pin_charge_=0,pin_logical_=0;
+    uint64_t pin_hits_=0,pin_restores_=0,pin_demotions_=0,prefetch_evictions_=0;
+    bool pins_selected_=false;
+    std::vector<size_t> pin_order_;
+    std::vector<bool> pinned_;
     // The pool must outlive all catalog buffers. DMA is drained in the
     // owner destructor before entry destruction (also on exceptions).
     struct pool_deleter{void operator()(roots_weight_pool* p)const{roots_cuda_weight_pool_destroy(p);}};
@@ -184,12 +188,50 @@ class live_paged_weights {
         }
         return ids;
     }
+    bool pinned(size_t id)const noexcept{return pins_selected_&&pinned_[id];}
+    void select_pins(){
+        if(!pin_limit_)return;
+        require(max_node_charge_<=budget_,"single graph dependency exceeds physical budget");
+        const auto cap=std::min(pin_limit_,budget_-max_node_charge_);
+        if(!pins_selected_){
+            std::vector<size_t> candidates;
+            for(size_t i=0;i<entries_.size();++i)if(!use_positions_[i].empty())candidates.push_back(i);
+            if(candidates.empty())return;
+            auto score=[&](size_t i){
+                return static_cast<long double>(use_positions_[i].size())*
+                    static_cast<long double>(entries_[i]->logical)/entries_[i]->charge;
+            };
+            std::sort(candidates.begin(),candidates.end(),[&](size_t a,size_t b){
+                const auto sa=score(a),sb=score(b);
+                if(sa!=sb)return sa>sb;
+                if(entries_[a]->logical!=entries_[b]->logical)return entries_[a]->logical>entries_[b]->logical;
+                return a<b;
+            });
+            pinned_.assign(entries_.size(),false);
+            for(auto id:candidates){
+                const auto& e=*entries_[id];
+                if(e.charge>cap-pin_charge_)continue;
+                pinned_[id]=true;pin_order_.push_back(id);pin_charge_+=e.charge;pin_logical_+=e.logical;
+            }
+            pins_selected_=true;
+            std::cout<<"live_page_pin_setup requested_bytes="<<pin_limit_<<" reserved_pin_bytes="<<pin_charge_
+                <<" logical_pin_bytes="<<pin_logical_<<" pinned_tensors="<<pin_order_.size()<<std::endl;
+        }
+        // If a later graph has a bigger operation, demote lowest ranked
+        // pinned tensors, without changing their physical mappings.
+        while(pin_charge_>cap){
+            const auto id=pin_order_.back();pin_order_.pop_back();pinned_[id]=false;
+            pin_charge_-=entries_[id]->charge;pin_logical_-=entries_[id]->logical;++pin_demotions_;
+        }
+    }
     uint64_t window_cap()const noexcept{
-        auto cap=window_limit_?window_limit_:(prefetch_enabled_?budget_/2:budget_);
-        return std::min(budget_,std::max(cap,max_node_charge_));
+        auto available=budget_-pin_charge_;
+        auto cap=window_limit_?window_limit_:(prefetch_enabled_?available/2:available);
+        return std::min(available,std::max(cap,max_node_charge_));
     }
     int window(ggml_backend_t backend,ggml_tensor* const* nodes,int n){
         require(n>0,"empty paged graph window");
+        select_pins();
         std::set<size_t> required;
         uint64_t bytes=0;
         const auto cap=window_cap();
@@ -197,16 +239,16 @@ class live_paged_weights {
         for(;at<n;++at){
             if(native_pair_enabled_&&native_pair_.eligible(backend,device_,device_buffer_,nodes+at,n-at)){
                 auto pair_ids=dependencies(nodes+at,2);
-                uint64_t pair_charge=0;for(auto id:pair_ids)pair_charge+=entries_[id]->charge;
+                uint64_t pair_charge=0;for(auto id:pair_ids)if(!pinned(id))pair_charge+=entries_[id]->charge;
                 if(pair_charge<=cap){if(at)return at;return 2;}
             }
             auto ids=dependencies(nodes+at,1);
             uint64_t add=0;
-            for(auto id:ids)if(!required.count(id))add+=entries_[id]->charge;
+            for(auto id:ids)if(!required.count(id)&&!pinned(id))add+=entries_[id]->charge;
             if(add>cap-bytes){
                 // A single operation may exceed an explicitly reduced
                 // window limit. It still must fit the full physical cap.
-                if(at==0&&add<=budget_)return 1;
+                if(at==0&&add<=budget_-pin_charge_)return 1;
                 break;
             }
             required.insert(ids.begin(),ids.end());
@@ -316,7 +358,7 @@ class live_paged_weights {
             size_t victim_id=0,distance=0;
             for(size_t i=0;i<entries_.size();++i){
                 auto& e=*entries_[i];
-                if(required.count(i)||!roots_cuda_weight_vmm_backed(e.buffer))continue;
+                if(required.count(i)||pinned(i)||!roots_cuda_weight_vmm_backed(e.buffer))continue;
                 if(policy_=="next-use"){
                     auto next=next_distance(i);
                     if(!victim||next>distance||
@@ -335,7 +377,8 @@ class live_paged_weights {
         }
         for(auto id:required){
             auto& e=*entries_[id];
-            if(!roots_cuda_weight_vmm_backed(e.buffer))restore(e,dma_enabled_&&pinned_source(e));else ++hits_;
+            if(!roots_cuda_weight_vmm_backed(e.buffer)){restore(e,dma_enabled_&&pinned_source(e));if(pinned(id))++pin_restores_;}
+            else{++hits_;if(pinned(id))++pin_hits_;}
             if(speculative_[id]){++prefetch_hits_;speculative_[id]=false;}
             e.last=++clock_;observed_.insert(id);
         }
@@ -344,24 +387,67 @@ class live_paged_weights {
         if(prefetch_enabled_)prefetch_next(required);
     }
     void prefetch_next(const std::set<size_t>& required){
-        // Exact upcoming uses inside this graph only. Reserve at most
-        // the actual free capacity; never evict a live/current page.
-        if(consumed_nodes_>=planned_nodes_||backed_==budget_)return;
-        std::vector<std::pair<size_t,size_t>> candidates;
+        // Upcoming consumers from this graph only. Plan one bounded
+        // next window by ordered first use; no blind whole-model reads.
+        if(consumed_nodes_>=planned_nodes_)return;
+        std::vector<std::pair<size_t,size_t>> upcoming;
         for(size_t id=0;id<entries_.size();++id){
-            if(required.count(id)||roots_cuda_weight_vmm_backed(entries_[id]->buffer))continue;
             const auto& uses=use_positions_[id];
             auto it=std::lower_bound(uses.begin(),uses.end(),consumed_nodes_);
-            if(it!=uses.end())candidates.emplace_back(*it,id);
+            if(it!=uses.end())upcoming.emplace_back(*it,id);
         }
-        std::sort(candidates.begin(),candidates.end());
-        for(auto item:candidates){
+        std::sort(upcoming.begin(),upcoming.end());
+        const auto cap=window_cap();
+        uint64_t next_bytes=0;
+        std::set<size_t> protect=required;
+        std::vector<size_t> candidates;
+        for(auto item:upcoming){
             auto id=item.second;auto& e=*entries_[id];
-            if(e.charge>budget_-backed_||!pinned_source(e))continue;
-            restore(e,true);speculative_[id]=true;prefetch_bytes_+=e.logical;
+            if(!pinned(id)){
+                if(e.charge>cap-next_bytes)break;
+                next_bytes+=e.charge;
+            }
+            protect.insert(id);
+            if(!roots_cuda_weight_vmm_backed(e.buffer)&&pinned_source(e))candidates.push_back(id);
         }
-        // No wait here: current window can compute while the independent
-        // copy stream works. Next prepare joins before reading or eviction.
+        // All retirements occur BEFORE any DMA submission. Preserve both
+        // the current window and the anticipated next window's residents.
+        // Never evict a nearer future consumer to prefetch a farther one.
+        std::vector<size_t> victims;
+        for(size_t i=0;i<entries_.size();++i)
+            if(!protect.count(i)&&!pinned(i)&&roots_cuda_weight_vmm_backed(entries_[i]->buffer))
+                victims.push_back(i);
+        std::sort(victims.begin(),victims.end(),[&](size_t a,size_t b){
+            auto da=next_distance(a),db=next_distance(b);
+            if(da!=db)return da>db;
+            return entries_[a]->charge>entries_[b]->charge;
+        });
+        uint64_t planned=0,freed=0;
+        size_t victim_count=0;
+        std::vector<size_t> selected;
+        for(auto id:candidates){
+            auto& e=*entries_[id];
+            size_t take=victim_count;
+            uint64_t extra=freed;
+            while(e.charge>budget_-backed_+extra-planned&&take<victims.size()&&
+                  next_distance(victims[take])>next_distance(id)){
+                extra+=entries_[victims[take]]->charge;++take;
+            }
+            if(e.charge>budget_-backed_+extra-planned)continue;
+            victim_count=take;freed=extra;planned+=e.charge;selected.push_back(id);
+        }
+        for(size_t i=0;i<victim_count;++i){
+            auto id=victims[i];++next_use_evictions_;++prefetch_evictions_;
+            if(use_positions_[id].empty())++unobserved_evictions_;
+            evict(*entries_[id]);
+        }
+        for(auto id:selected){
+            auto& e=*entries_[id];
+            restore(e,true);if(pinned(id))++pin_restores_;
+            speculative_[id]=true;prefetch_bytes_+=e.logical;
+        }
+        // No wait here: current compute can overlap the copy stream.
+        // Next prepare joins before reading or evicting the new mappings.
     }
     static bool check_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c,
                          ggml_tensor* const* i,int ni)noexcept{
@@ -386,10 +472,10 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
-         window_limit_(window),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
+         window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -552,6 +638,7 @@ public:
     void reset_counts(){
         wait_dma();verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
         dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
+        pin_hits_=pin_restores_=pin_demotions_=prefetch_evictions_=0;
         if(pool_)require(roots_cuda_weight_pool_stats(pool_.get(),pool_start_.data()),"weight pool initial stats");
         planned_graphs_=next_use_evictions_=unobserved_evictions_=0;
         observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
@@ -565,6 +652,11 @@ public:
                 <<" next_use_evictions="<<next_use_evictions_
                 <<" unobserved_evictions="<<unobserved_evictions_<<std::endl;
         }
+        if(pin_limit_){
+            require(pin_charge_<=pin_limit_&&pin_charge_<=budget_,"pin budget invariant");
+            std::cout<<"live_page_pin validated=yes model="<<label<<" round="<<round<<" pin_bytes="<<pin_charge_<<" logical_pin_bytes="<<pin_logical_
+                <<" pinned_tensors="<<pin_order_.size()<<" pin_hits="<<pin_hits_<<" pin_restores="<<pin_restores_<<" demotions="<<pin_demotions_<<std::endl;
+        }
         if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data()),"weight pool final stats");
             require(stats[2]-pool_start_[2]+stats[3]-pool_start_[3]==restores_,"weight pool reuse accounting");
             std::cout<<"live_page_pool validated=yes model="<<label<<" round="<<round<<" physical_bytes="<<stats[0]<<" mapped_bytes="<<stats[1]
@@ -573,7 +665,8 @@ public:
         if(dma_enabled_){require(dma_bytes_+dma_fallback_bytes_==restore_bytes_,"DMA upload accounting");
             std::cout<<"live_page_dma validated=yes model="<<label<<" round="<<round<<" async_h2d_bytes="<<dma_bytes_
                 <<" fallback_h2d_bytes="<<dma_fallback_bytes_<<" batches="<<dma_batches_<<" wait_ms="<<dma_wait_ms_
-                <<" prefetch_h2d_bytes="<<prefetch_bytes_<<" prefetch_hits="<<prefetch_hits_<<" prefetch_wasted_bytes="<<prefetch_wasted_<<std::endl;
+                <<" prefetch_h2d_bytes="<<prefetch_bytes_<<" prefetch_hits="<<prefetch_hits_<<" prefetch_wasted_bytes="<<prefetch_wasted_
+                <<" prefetch_evictions="<<prefetch_evictions_<<std::endl;
         }
         if(native_pair_enabled_)native_pair_.report(label,round);
         if(mode_=="native")return;

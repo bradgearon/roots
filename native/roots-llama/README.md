@@ -431,7 +431,7 @@ to the individual quantization kernels.
   to half the physical budget by default (override with
   `--page-window-b-mib N`, larger individual operations still fit the
   full cap). After publishing the current window, enqueue missing
-  upcoming graph dependencies only in free capacity, no active eviction.
+  upcoming graph dependencies within capacity; only retired, later-use pages may be evicted before submission.
   The next prepare joins the DMA stream before reuse or eviction.
   No cross-graph prediction, no speculative unpinned transfers.
   Counters measure actual submitted bytes and consumption, not GPU-event
@@ -446,3 +446,16 @@ to the individual quantization kernels.
 
 Controls default off. Use the qualified stock/LRU/independent-stream
 paths for comparison. The pool's cap is not a whole-process GPU limit.
+
+### Persistent subset and proactive lookahead
+
+`--page-pin-b-mib N` (next-use only) reserves a fixed subset chosen
+from the first observed graph by reference count times payload/physical
+charge, filled lazily. It keeps enough room for the largest current
+operation, demoting lowest-ranked pins if a later graph needs more.
+Window capacity excludes pinned weights. This is a heuristic, not an
+optimal placement solver. Lookahead now targets one upcoming bounded
+window and may retire non-current, non-pinned residents with a later
+next use BEFORE any async copy is submitted. Current and predicted
+next-window consumers are protected. All speculative maps still count
+against the physical cap, and the next prepare joins their copy stream.
