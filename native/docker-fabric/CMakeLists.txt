@@ -76,6 +76,11 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(assembly-check assembly-check.cpp)
   add_test(NAME assembly-contract COMMAND assembly-check)
+  add_test(NAME aot-optimization-contract COMMAND ${CMAKE_COMMAND}
+    "-DCOMPILER=$<TARGET_FILE:rfc-plan>"
+    "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/rfc-affine-smoke.rfa"
+    "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/optimization-qualification"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/qualify-rfc-opt.cmake")
   add_test(NAME compiled-info COMMAND rfc-program --info)
   set_tests_properties(compiled-info PROPERTIES PASS_REGULAR_EXPRESSION "format=RFA-AOT1")
   if(ROOTS_BACKEND STREQUAL "ram")
