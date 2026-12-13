@@ -9,10 +9,12 @@ struct rate_options {
     double max_tensor_nrmse=0.025;
     double max_block_nrmse=0.20;
     u64 max_grid_bound=1u<<20;
+    bool all_widths=false;
 };
 struct rate_image {
     adaptive_image encoded;
     double weight_nrmse,worst_block_nrmse;
+    std::array<word,9> width_counts{};
 };
 namespace rate_detail {
 struct candidate {
@@ -22,13 +24,13 @@ struct candidate {
     bool valid=false;
 };
 struct choices {
-    std::array<candidate,3> c{};
+    std::array<candidate,9> c{};
     double norm=0;
     word selected=0;
 };
 inline candidate evaluate(const float* src,const std::array<double,block_words>& scaled,
                           word n,int exponent,integer base,integer stride,word limit,
-                          u64 grid_bound){
+                          u64 grid_bound,bool all_widths){
     candidate out;integer lo=grid_limit,hi=-grid_limit;
     for(word j=0;j<n;++j){
         const integer q=stride?std::max<integer>(0,std::min<integer>(limit,
@@ -44,7 +46,8 @@ inline candidate evaluate(const float* src,const std::array<double,block_words>&
     integer gcd=0;for(word j=0;j<n;++j)gcd=std::gcd(gcd,integer(out.values[j])-lo);
     const integer high=gcd?(hi-lo)/gcd:0;
     if(high>limit)return {};
-    const word bits=high==0?0:high<=15?4:8;
+    word bits=high==0?0:high<=15?4:8;
+    if(all_widths){bits=0;for(word h=word(high);h;h>>=1)++bits;}
     out.payload_words=(n*bits+31)/32;out.valid=true;return out;
 }
 inline void consider(candidate& a,candidate b){
@@ -60,9 +63,10 @@ inline choices search(const float* src,word n,int exponent,rate_options opt){
         lo=std::min(lo,scaled[j]);hi=std::max(hi,scaled[j]);sum+=scaled[j];
     }
     const double mean=sum/n;
-    out.c[0]=evaluate(src,scaled,n,exponent,integer(std::round(mean)),0,0,opt.max_grid_bound);
-    for(word i=1;i<3;++i){
-        const word limit=i==1?15:255;
+    out.c[0]=evaluate(src,scaled,n,exponent,integer(std::round(mean)),0,0,opt.max_grid_bound,opt.all_widths);
+    for(word i=1;i<=8;++i){
+        if(!opt.all_widths&&i!=4&&i!=8)continue;
+        const word limit=(1u<<i)-1;
         const double span=hi-lo;
         const integer stride=std::max<integer>(1,integer(std::ceil(span/limit)));
         candidate best;
@@ -73,7 +77,7 @@ inline choices search(const float* src,word n,int exponent,rate_options opt){
             integer step=std::max<integer>(1,integer(std::round(double(stride)*shrink)));
             integer base=integer(std::round((lo+hi-double(step)*limit)/2));
             for(int iteration=0;iteration<3;++iteration){
-                consider(best,evaluate(src,scaled,n,exponent,base,step,limit,opt.max_grid_bound));
+                consider(best,evaluate(src,scaled,n,exponent,base,step,limit,opt.max_grid_bound,opt.all_widths));
                 // Least-squares fit B+S*q with q fixed, then reassign.
                 double sq=0,sqq=0,sxq=0;
                 for(word j=0;j<n;++j){
@@ -89,14 +93,14 @@ inline choices search(const float* src,word n,int exponent,rate_options opt){
             }
         }
         // Additional endpoint anchors for asymmetric distributions.
-        consider(best,evaluate(src,scaled,n,exponent,integer(std::floor(lo)),stride,limit,opt.max_grid_bound));
-        consider(best,evaluate(src,scaled,n,exponent,integer(std::ceil(hi))-stride*limit,stride,limit,opt.max_grid_bound));
+        consider(best,evaluate(src,scaled,n,exponent,integer(std::floor(lo)),stride,limit,opt.max_grid_bound,opt.all_widths));
+        consider(best,evaluate(src,scaled,n,exponent,integer(std::ceil(hi))-stride*limit,stride,limit,opt.max_grid_bound,opt.all_widths));
         out.c[i]=std::move(best);
     }
     const double local_budget=out.norm*opt.max_block_nrmse*opt.max_block_nrmse;
     for(auto& c:out.c)if(c.valid&&c.sse>local_budget)c.valid=false;
     bool found=false;
-    for(word i=0;i<3;++i)if(out.c[i].valid&&(!found||out.c[i].sse<out.c[out.selected].sse||
+    for(word i=0;i<9;++i)if(out.c[i].valid&&(!found||out.c[i].sse<out.c[out.selected].sse||
        (out.c[i].sse==out.c[out.selected].sse&&out.c[i].payload_words<out.c[out.selected].payload_words))){
         found=true;out.selected=i;
     }
@@ -154,7 +158,7 @@ public:
         auto enqueue=[&](word b){
             const auto& c=blocks_[b];const auto& from=c.c[selected[b]];
             bool found=false;rate_detail::move best{};
-            for(word i=0;i<3;++i){
+            for(word i=0;i<9;++i){
                 const auto& to=c.c[i];if(!to.valid||to.payload_words>=from.payload_words)continue;
                 const double cost=std::max(0.0,to.sse-from.sse);
                 if(cost>budget-sse)continue;
@@ -177,12 +181,14 @@ public:
             grid.insert(grid.end(),c.values.begin(),c.values.begin()+n);
             abs_error=std::max(abs_error,c.absolute);
         }
-        auto tensor=image::pack(grid,exponent_,abs_error);
+        auto tensor=image::pack(grid,exponent_,abs_error,options_.all_widths);
         word zero=0,four=0,eight=0;
+        std::array<word,9> width_counts{};
         double total_sse=0,total_norm=0,worst=0,checked_abs=0;
         for(word b=0;b<blocks_.size();++b){
             const auto d=tensor.descriptors()[b];
-            if(!d.bits)++zero;else if(d.bits==4)++four;else ++eight;
+            ++width_counts[d.bits];
+            if(!d.bits)++zero;else if(d.bits==4)++four;else if(d.bits==8)++eight;
             double es=0,ns=0;
             for(word j=0;j<block_length(count_,b);++j){
                 const word i=b*block_words+j;
@@ -202,7 +208,7 @@ public:
         if(checked_abs>abs_error||nrmse>tensor_nrmse||worst>options_.max_block_nrmse||
            tensor.transform().get().bound>options_.max_grid_bound)
             throw std::invalid_argument("RAC1 rate final measured error gate");
-        return {{std::move(tensor),abs_error,zero,four,eight},nrmse,worst};
+        return {{std::move(tensor),abs_error,zero,four,eight},nrmse,worst,width_counts};
     }
 };
 }

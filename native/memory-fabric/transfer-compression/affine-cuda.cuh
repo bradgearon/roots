@@ -13,7 +13,7 @@ static __device__ integer warp_dot(const descriptor* ad,const word* ap,word ai,m
     const word lane=threadIdx.x%32;
     const auto a=ad[ai],b=bd[bi];word sa=0,sb=0,cross=0;
     for(word j=lane;j<(n+3)/4;j+=32){
-        const word x=lanes(ap,a,j),y=lanes(bp,b,j);
+        const word x=lanes(ap,a,j,n),y=lanes(bp,b,j,n);
         sa=__dp4a(x,0x01010101u,sa);
         sb=__dp4a(y,0x01010101u,sb);
         cross=__dp4a(x,y,cross);

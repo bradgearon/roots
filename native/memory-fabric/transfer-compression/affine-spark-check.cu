@@ -228,19 +228,21 @@ int main(int argc,char** argv)try{
     }
     // Local rate-distortion profiles: share the candidate search, then
     // allocate the available error budget to the cheapest bytes saved.
+    word total_rate_accepted=0;
+    for(bool variable_widths:{false,true}){
     const auto plan_start=clock_type::now();
     std::optional<rate_plan> plan;
-    try{plan.emplace(weights,rate_options{0.15,0.20,1u<<20});}
-    catch(const std::invalid_argument& e){std::cout<<"rac_spark_rate_plan=reject reason="<<e.what()<<"\n";}
+    try{plan.emplace(weights,rate_options{0.15,0.20,1u<<20,variable_widths});}
+    catch(const std::invalid_argument& e){std::cout<<"rac_spark_rate_plan=reject variable_widths="<<variable_widths<<" reason="<<e.what()<<"\n";}
     word rate_accepted=0;
     if(plan){
-        std::cout<<"rac_spark_rate_plan_ms="<<elapsed(plan_start)<<" local_block_nrmse_limit=0.20\n";
+        std::cout<<"rac_spark_rate_plan_ms="<<elapsed(plan_start)<<" variable_widths="<<variable_widths<<" local_block_nrmse_limit=0.20\n";
         for(double target:{0.01,0.025,0.05,0.075,0.10,0.15}){
             const auto t=clock_type::now();
             std::optional<rate_image> rate;
             try{rate=plan->encode(weights,target);}
             catch(const std::invalid_argument& e){
-                std::cout<<"rac_spark_rate_profile=reject target_nrmse="<<target<<" reason="<<e.what()<<"\n";continue;
+                std::cout<<"rac_spark_rate_profile=reject variable_widths="<<variable_widths<<" target_nrmse="<<target<<" reason="<<e.what()<<"\n";continue;
             }
             const double encode_ms=elapsed(t);
             const auto& a=rate->encoded;
@@ -266,18 +268,23 @@ int main(int argc,char** argv)try{
                 err2+=err*err;cross+=y*reference[r];ynorm+=y*y;max_err=std::max(max_err,err);
             }
             ++rate_accepted;
-            std::cout<<"rac_spark_rate_profile=accept target_nrmse="<<target<<" weight_nrmse="<<rate->weight_nrmse
+            std::cout<<"rac_spark_rate_profile=accept variable_widths="<<variable_widths<<" target_nrmse="<<target<<" weight_nrmse="<<rate->weight_nrmse
                      <<" worst_block_nrmse="<<rate->worst_block_nrmse<<" exponent="<<a.tensor.transform().get().exponent
                      <<" packed_bytes="<<dw.resident_bytes()<<" ratio_q8="<<double(q8.size())/dw.resident_bytes()
                      <<" constant_blocks="<<a.constant_blocks<<" nibble_blocks="<<a.nibble_blocks<<" byte_blocks="<<a.byte_blocks
                      <<" certified_max_error="<<a.certified_max_error<<" output_nrmse="<<std::sqrt(err2/output_norm)
                      <<" output_cosine="<<(ynorm>0?cross/std::sqrt(ynorm*output_norm):0)
                      <<" output_max_error="<<max_err<<" matvec_ms="<<median(times)<<" encode_ms="<<encode_ms
-                     <<" dense_materialization_bytes=0 integer_parity=yes validated=yes\n";
+                     <<" width_counts=";
+            for(word bits=0;bits<=8;++bits)std::cout<<(bits?",":"")<<rate->width_counts[bits];
+            std::cout<<" dense_materialization_bytes=0 integer_parity=yes validated=yes\n";
         }
     }
+    total_rate_accepted+=rate_accepted;
     require(rate_accepted>0,"no Spark local rate-distortion profile accepted");
-    std::cout<<"rac_spark_rate_accepted="<<rate_accepted<<" validated=yes\n";
+    std::cout<<"rac_spark_rate_accepted="<<rate_accepted<<" variable_widths="<<variable_widths<<" validated=yes\n";
+    }
+    require(total_rate_accepted>0,"no rate profiles");
     require(accepted>0&&batch_profiles>0,"no Spark precision/tensor-core profile accepted");
     std::cout<<"rac_spark_accepted_profiles="<<accepted<<" real_weight_slice_qualification=yes\n";
     return 0;

@@ -95,12 +95,24 @@ inline int exact_exponent(const std::vector<float>& values){
 #define ROOTS_RAC_HD
 #endif
 // Return four unsigned lanes in a register, never a dense array.
-// Last group has zero-padded lanes. Nibbles expand only within the register.
-ROOTS_RAC_HD inline word lanes(const word* data,descriptor d,word group){
+// Last group has zero-padded lanes. Widths 1..8 use a continuous bitstream.
+// For odd widths a four-lane group can straddle two words. The next
+// word is read only if the group crosses AND the next word exists in the
+// same block. Per-block extent is derived from the logical tail length.
+ROOTS_RAC_HD inline word lanes(const word* data,descriptor d,word group,word n=block_words){
     if(!d.bits)return 0;
     if(d.bits==8)return data[d.offset+group];
-    const word x=(data[d.offset+group/2]>>((group%2)*16))&0xffffu;
-    return (x&0xfu)|((x&0xf0u)<<4)|((x&0xf00u)<<8)|((x&0xf000u)<<12);
+    if(d.bits==4){
+        const word x=(data[d.offset+group/2]>>((group%2)*16))&0xffffu;
+        return (x&0xfu)|((x&0xf0u)<<4)|((x&0xf00u)<<8)|((x&0xf000u)<<12);
+    }
+    const word position=group*4*d.bits,index=position/32,shift=position%32;
+    const word extent=(n*d.bits+31)/32;
+    word v=data[d.offset+index]>>shift;
+    if(shift+4*d.bits>32&&index+1<extent)
+        v|=data[d.offset+index+1]<<(32-shift);
+    const word mask=(1u<<d.bits)-1;
+    return (v&mask)|(((v>>d.bits)&mask)<<8)|(((v>>(2*d.bits))&mask)<<16)|(((v>>(3*d.bits))&mask)<<24);
 }
 ROOTS_RAC_HD inline integer correct_dot(descriptor a,descriptor b,metadata ma,metadata mb,
                                        word n,word sa,word sb,word cross){
@@ -123,7 +135,7 @@ class image {
     state state_;
     image()=default;
 public:
-    static image pack(const std::vector<std::int32_t>& values,int e=0,double error=0){
+    static image pack(const std::vector<std::int32_t>& values,int e=0,double error=0,bool all_widths=false){
         exponent_check(e);
         if(values.empty()||values.size()>max_words)throw std::invalid_argument("RAC1 input extent");
         image out;out.count_=word(values.size());u64 bound=0;
@@ -138,13 +150,16 @@ public:
             const u64 envelope=magnitude(base)+u64(delta);
             if(envelope>u64(grid_limit))throw std::overflow_error("RAC1 block grid envelope");
             bound=std::max(bound,envelope);
-            const word bits=high==0?0:high<=15?4:8;
+            word bits=high==0?0:high<=15?4:8;
+            if(all_widths){bits=0;for(word h=word(high);h;h>>=1)++bits;}
             const word offset=word(out.packed_.size());
             out.desc_.push_back({std::int32_t(base),word(stride),offset,bits});
             out.packed_.resize(out.packed_.size()+(n*bits+31)/32,0);
             if(bits)for(word j=0;j<n;++j){
                 const word q=word((integer(values[start+j])-base)/stride);
-                out.packed_[offset+j*bits/32]|=q<<((j*bits)%32);
+                const word position=j*bits,index=offset+position/32,shift=position%32;
+                out.packed_[index]|=q<<shift;
+                if(shift+bits>32)out.packed_[index+1]|=q>>(32-shift);
             }
         }
         out.state_=state(bound,e,error);return out;
@@ -169,7 +184,7 @@ public:
     result at(word i)const{
         if(i>=count_)throw std::out_of_range("RAC1 index");
         const auto d=desc_[i/block_words];const word j=i%block_words;
-        const word q=(lanes(packed_.data(),d,j/4)>>(8*(j%4)))&255;
+        const word q=(lanes(packed_.data(),d,j/4,block_length(count_,i/block_words))>>(8*(j%4)))&255;
         const auto m=state_.get();
         return {m.gain*(integer(d.base)+integer(d.stride)*q)+m.bias,m.exponent};
     }
@@ -180,7 +195,7 @@ public:
             const auto d=desc_[b];const word n=block_length(count_,b);
             word qsum=0;
             for(word j=0;j<(n+3)/4;++j){
-                word v=lanes(packed_.data(),d,j);
+                word v=lanes(packed_.data(),d,j,n);
                 for(word k=0;k<4;++k){qsum+=v&255;v>>=8;}
             }
             total+=(m.gain*d.base+m.bias)*n+m.gain*d.stride*qsum;
@@ -192,7 +207,7 @@ inline integer block_dot(const image& a,word ai,const image& b,word bi,word n){
     const auto da=a.descriptors()[ai],db=b.descriptors()[bi];
     word sa=0,sb=0,cross=0;
     for(word j=0;j<(n+3)/4;++j){
-        word x=lanes(a.payload().data(),da,j),y=lanes(b.payload().data(),db,j);
+        word x=lanes(a.payload().data(),da,j,n),y=lanes(b.payload().data(),db,j,n);
         for(word k=0;k<4;++k){const word u=x&255,v=y&255;sa+=u;sb+=v;cross+=u*v;x>>=8;y>>=8;}
     }
     return correct_dot(da,db,a.transform().get(),b.transform().get(),n,sa,sb,cross);

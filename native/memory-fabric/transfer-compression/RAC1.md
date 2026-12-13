@@ -177,3 +177,22 @@ exponents. CPU tests exercise exact and reduced storage profiles and zero
 norm; Spark sweeps 1%, 2.5%, 5%, 7.5%, 10%, 15% tensor NRMSE with a 20%
 per-block cap, reporting accepted/rejected budgets, actual Q8_0 savings and
 single synthetic activation output error. Model-level accuracy is untested.
+
+## Opt-in variable-width packed execution
+
+The original default constant/U4/U8 encoding is retained. An optional
+all-widths flag on the CPU packer and rate planner permits any width 1..8
+with unchanged 16-byte descriptors. Each block is a contiguous little
+bit-order stream of lane codes, zero-padded to a 32-bit word boundary.
+The four-lane decoder reconstructs register lanes from one or two words;
+the logical tail length prevents reading into the next block or allocation.
+Existing U4/U8 fast paths remain. DP4A, CPU dot/sum, GPU matvec and U8
+WMMA consume these lanes without a dense global weight allocation.
+GPU output repack/fusion still produces the original 0/4/8-bit format.
+
+The rate planner considers widths 0 through 8, including 1 and 7, and
+uses actual word-rounded storage costs. Spark runs the old and opt-in
+rate planners with identical tensor and block RMS constraints; each
+result reports a histogram for widths 0..8. Exact CPU/GPU tests cover
+every width, cross-word groups and partial blocks, plus both GPU batch
+backends. Native sub-byte MMA is not introduced by this change.

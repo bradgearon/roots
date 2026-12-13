@@ -119,5 +119,47 @@ int main()try{
                  <<" dp4a_ms="<<measurement.dp4a_ms<<" wmma_u8_ms="<<measurement.tensor_ms
                  <<" dense_global_input_materialization_bytes=0 validated=yes\n";
     }
+    {
+        // Full width sweep, mixed block widths, and non-word-aligned
+        // tails. Both GPU dot and matvec consume variable-width lanes.
+        std::vector<std::int32_t> v(8*256+17),u(v.size());
+        for(word i=0;i<v.size();++i){
+            const word bits=i/256%8+1,other=8-i/256%8;
+            v[i]=int((i%3==0?0:i%3==1?1:(1u<<bits)-1)*3)-7;
+            u[i]=int((i%3==0?0:i%3==1?1:(1u<<other)-1)*2)-9;
+        }
+        auto a=image::pack(v,-8,0,true),b=image::pack(u,-7,0,true);
+        device_tensor da(a,stream),db(b,stream);
+        integer ref=0;
+        for(word i=0;i<v.size();++i)ref+=integer(v[i])*u[i];
+        auto d=da.dot(db,stream),m=da.matvec(1,word(v.size()),db,stream);
+        require(download(d,stream)[0]==ref&&download(m,stream)[0]==ref&&d.exponent==-15&&m.exponent==-15,"GPU variable lanes/tail parity");
+        for(word bits=1;bits<=8;++bits){
+            for(word n:{3u,17u,33u,65u,255u,259u}){
+                std::vector<std::int32_t> tail(n);
+                for(word i=0;i<n;++i)tail[i]=int((i%3==0?0:i%3==1?1:(1u<<bits)-1)*3)-7;
+                auto a=image::pack(tail,0,0,true);
+                device_tensor da(a,stream);
+                integer ref=0;for(auto x:tail)ref+=integer(x)*x;
+                auto d=da.dot(da,stream);
+                require(download(d,stream)[0]==ref,"GPU variable width tail");
+            }
+        }
+        // Tensor-core and DP4A batches, every width, partial M/N tiles.
+        constexpr word rows=19,k=512,batch=17;
+        std::vector<std::int32_t> weights(rows*k),activations(batch*k);
+        auto fill=[](std::vector<std::int32_t>& t){
+            for(word i=0;i<t.size();++i){
+                const word bits=i/256%8+1;
+                t[i]=int((i%3==0?0:i%3==1?1:(1u<<bits)-1)*3)-7;
+            }
+        };
+        fill(weights);fill(activations);
+        auto wa=image::pack(weights,-8,0,true),xa=image::pack(activations,-7,0,true);
+        device_tensor dw(wa,stream),dx(xa,stream);
+        auto measured=batch_check::compare(wa,dw,rows,k,xa,dx,batch,stream);
+        require(measured.count==rows*batch,"variable lane batched exact parity");
+        std::cout<<"rac_variable_widths=1_to_8 gpu_dot_matvec_wmma=yes partial_tail=yes validated=yes\n";
+    }
     std::cout<<"RAC1 CUDA floating affine execution passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

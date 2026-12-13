@@ -23,6 +23,27 @@ int main()try{
     reject([&]{(void)p.encode(values,0.21);});
     reject([]{rate_plan invalid({0,1,0.1234567f},{0,0,16});});
     reject([]{rate_plan invalid({(std::numeric_limits<float>::infinity)()},{0.1,0.2,1u<<20});});
+    // Exact width selection and cross-word/last-word safety. Each tail
+    // has at least two adjacent codes and the full code range.
+    for(word bits=1;bits<=8;++bits){
+        for(word n:{3u,5u,17u,31u,33u,65u,255u,256u,259u}){
+            std::vector<std::int32_t> v(n);
+            for(word i=0;i<n;++i)v[i]=int((i%3==0?0:i%3==1?1:(1u<<bits)-1)*3)-7;
+            const auto x=image::pack(v,-5,0,true);
+            integer sum=0,dot_ref=0;
+            for(word i=0;i<n;++i){require(x.at(i).grid==v[i],"variable lane exact tail");sum+=v[i];dot_ref+=integer(v[i])*v[i];}
+            require(x.descriptors()[0].bits==bits&&x.sum().grid==sum&&dot(x,x).grid==dot_ref,"variable lane exact arithmetic");
+            u64 expected=0;for(word b=0;b<blocks(n);++b)expected+=16+4*((block_length(n,b)*bits+31)/32);
+            require(x.resident_bytes()==expected,"variable lane storage extent");
+        }
+    }
+    // Identical budgets, no change to original codec's default behavior.
+    rate_plan variable(values,{0.20,0.20,1u<<20,true});
+    auto narrow=variable.encode(values,0.10);
+    require(narrow.weight_nrmse<=0.10&&narrow.worst_block_nrmse<=0.20,"variable rate error gate");
+    require(narrow.encoded.tensor.resident_bytes()<=low.encoded.tensor.resident_bytes(),"variable rate fixture storage");
+    std::cout<<"rac_variable_rate_bytes="<<narrow.encoded.tensor.resident_bytes()
+             <<" legacy_rate_bytes="<<low.encoded.tensor.resident_bytes()<<" validated=yes\n";
     std::cout<<"rac_rate_exact_bytes="<<high.encoded.tensor.resident_bytes()<<" rac_rate_compact_bytes="<<low.encoded.tensor.resident_bytes()
              <<" measured_nrmse="<<low.weight_nrmse<<" worst_block_nrmse="<<low.worst_block_nrmse<<" validated=yes\n";
     return 0;
