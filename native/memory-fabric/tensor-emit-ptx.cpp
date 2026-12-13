@@ -1,5 +1,6 @@
 #include "tensor-source-id.h"
 #include "tensor-attention-ptx.h"
+#include "tensor-token-ptx.h"
 #include "tensor-cuda-ptx.h"
 #include "tensor-optimized-ptx.h"
 #include "quantized-cuda-gemv.h"
@@ -20,12 +21,14 @@ int main(int argc,char** argv){
             if(it!=modules.end()){if(it->second!=source)throw std::runtime_error("PTX filename collision");return;}
             modules.emplace(id,std::move(source));
         };
-        add(cd::short_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
+        add(cd::greedy_ptx);for(int type:{0,1,30})add(cd::embedding_gather_ptx(type,type==1?t::dtype::f16:t::dtype::f32));
+        add(cd::multi_attention_ptx());add(cd::short_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
         add(roots::memory::assembly::matrix_tensor_ptx);add(roots::memory::assembly::matrix_scalar_ptx);
         add(roots::memory::quantized::q4_ptx);add(roots::memory::quantized::q6_ptx);
         const std::vector<t::dtype> types{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,
             t::dtype::q8_0,t::dtype::q4_0,t::dtype::q4_1,t::dtype::q5_0,t::dtype::q5_1};
         for(auto type:types){
+            add(cd::embedding_gather_ptx(0,type)); // packed source depends only on dtype
             add(cd::transformer_ptx(type));add(cd::projection_residual_ptx(type));
             for(unsigned tile:{1u,4u,8u,16u})add(cd::tiled_projection_ptx(type,tile));
             add(cd::packed_wmma_ptx(type));add(cd::shared_wmma_ptx(type));

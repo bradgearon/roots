@@ -176,15 +176,21 @@ def main():
     p.add_argument("--all",action="store_true",help="all dense layers and final logits")
     p.add_argument("--reference",action="store_true",help="also generate full-model mathematical reference (slow)")
     p.add_argument("--gguf-direct",action="store_true",help="reference original packed GGUF ranges instead of copying weights")
+    p.add_argument("--multi-head",action="store_true",help="batch head normalization, rotary preparation and consecutive attention triplets")
     p.add_argument("--fuse-ffn",action="store_true",help="use in-place GEGLU and logit epilogues")
+    p.add_argument("--context-capacity",type=int,default=0,help="prepare variable-length sessions with up to 64 token positions")
     p.add_argument("--generate",type=int,default=0,help="bounded native autoregressive predictions, implies --all and --gguf-direct")
     a=p.parse_args()
-    if a.generate<0 or a.generate>32: p.error("generate must be 0..32")
+    if a.context_capacity:
+        if not 1<=a.context_capacity<=64 or a.reference or len(a.tokens)!=1 or a.generate:
+            p.error("context capacity requires one seed token, 1..64 positions, no --generate or --reference")
+        a.generate=a.context_capacity
+    elif a.generate<0 or a.generate>32: p.error("generate must be 0..32")
     if a.generate:
         if a.reference: p.error("generated token IDs are not known to the offline oracle; compare with llama.cpp")
         a.all=True;a.gguf_direct=True
     prompt_count=len(a.tokens)
-    if not 1<=prompt_count<=32 or prompt_count+max(0,a.generate-1)>32:
+    if not 1<=prompt_count<=32 or prompt_count+max(0,a.generate-1)>(a.context_capacity or 32):
         p.error("bounded single sequence: prompt plus generated inputs <=32")
     a.tokens=list(a.tokens)+[-1]*max(0,a.generate-1)
     if a.directory.exists() and any(a.directory.iterdir()): p.error("choose an empty export directory")
@@ -293,7 +299,8 @@ def main():
                     factors=dense_rows(name).reshape(-1)[:nr//2]
                     if len(factors)!=nr//2 or np.any(factors<=0):raise ValueError("RoPE factors")
                     theta=theta/factors
-            rope=ex.const(np.stack((np.cos(theta),np.sin(theta)),axis=-1).reshape(1,nr))
+            rope_values=np.stack((np.cos(theta),np.sin(theta)),axis=-1).reshape(1,nr)
+            rope=ex.const(rope_values)
             z=ex.norm(x,nw("attn_norm"),eps)
             fused=prefix+"attn_qkv.weight" in ts
             def qkv(name,start,count):
@@ -306,11 +313,17 @@ def main():
                 if k[6]!=KV*D or v[6]!=KV*D:raise ValueError("KV geometry")
                 if l not in caches:
                     caches[l]=[(ex.scratch(len(a.tokens),D),ex.scratch(len(a.tokens),D)) for _ in range(KV)]
+                if a.multi_head:
+                    kn_all=ex.norm(ex.view(k,0,KV,D),nw("attn_k_norm"),eps)
+                    vn_all=ex.norm(ex.view(v,0,KV,D),None,eps)
+                    if nr==D:
+                        ex.op("rope_split",kn_all,kn_all,ex.const(np.tile(rope_values,(KV,1))))
                 for head,(kc,vc) in enumerate(caches[l]):
-                    kn=ex.norm(ex.view(k,head*D,1,D),nw("attn_k_norm"),eps)
-                    vn=ex.norm(ex.view(v,head*D,1,D),None,eps)
-                    kr=ex.view(kn,0,1,nr)
-                    ex.op("rope_split",kr,kr,rope)
+                    kn=ex.view(kn_all,head*D,1,D) if a.multi_head else ex.norm(ex.view(k,head*D,1,D),nw("attn_k_norm"),eps)
+                    vn=ex.view(vn_all,head*D,1,D) if a.multi_head else ex.norm(ex.view(v,head*D,1,D),None,eps)
+                    if not a.multi_head or nr!=D:
+                        kr=ex.view(kn,0,1,nr)
+                        ex.op("rope_split",kr,kr,rope)
                     ex.op("copy",ex.view(kc,pos*D,1,D),kn)
                     ex.op("copy",ex.view(vc,pos*D,1,D),vn)
                     ex.check(ex.view(kc,pos*D,1,D));ex.check(ex.view(vc,pos*D,1,D))
@@ -322,9 +335,17 @@ def main():
             att=ex.scratch(1,Q*D)
             first=max(0,pos-window+1) if swa else 0
             length=pos-first+1
+            if a.multi_head:
+                qn_all=ex.norm(ex.view(q,0,Q,D),nw("attn_q_norm"),eps)
+                if nr==D:
+                    ex.op("rope_split",qn_all,qn_all,ex.const(np.tile(rope_values,(Q,1))))
+                else:
+                    for head in range(Q):
+                        qr=ex.view(qn_all,head*D,1,nr);ex.op("rope_split",qr,qr,rope)
             for head in range(Q):
-                qn=ex.norm(ex.view(q,head*D,1,D),nw("attn_q_norm"),eps)
-                qr=ex.view(qn,0,1,nr);ex.op("rope_split",qr,qr,rope)
+                qn=ex.view(qn_all,head*D,1,D) if a.multi_head else ex.norm(ex.view(q,head*D,1,D),nw("attn_q_norm"),eps)
+                if not a.multi_head:
+                    qr=ex.view(qn,0,1,nr);ex.op("rope_split",qr,qr,rope)
                 kc,vc=caches[source][head//(Q//KV)]
                 keys=ex.view(kc,first*D,length,D);vals=ex.view(vc,first*D,length,D)
                 score=ex.op("matmul_f32_t",ex.scratch(1,length),qn,keys)
@@ -378,6 +399,8 @@ def main():
         ex.positions.append((pos,ex.stages-1,tid))
         print(f"exported token_position={pos} token_id={tid} layers={layers} stages={ex.stages}",flush=True)
     ex.finalize(a.model)
+    if a.context_capacity:
+        (a.directory/"context.txt").write_text(f"ROOTS_CONTEXT_V1 {a.context_capacity}\n",encoding="ascii")
     print(f"fixture={a.directory} mode={'full' if a.all else 'layer0'} reference={ex.reference} objects={len(ex.objects)} stages={ex.stages}")
 
 if __name__=="__main__":

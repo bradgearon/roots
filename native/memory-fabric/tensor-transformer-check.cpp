@@ -7,6 +7,7 @@
 #include <algorithm>
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
 #include "tensor-cuda-executor.h"
+#include "tensor-token-ops.h"
 #endif
 namespace t=roots::memory::compute::tensor;
 using t::op;
@@ -129,6 +130,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
     t::execute_reference(f.p,f.bindings(linear),false);
     t::execute_reference(scheduled,f.bindings(ref),true);
     for(size_t r=0;r<ref.size();++r)check(ref[r].data==linear[r].data,"scheduled CPU parity");
+    if(std::string(label)=="multi_attention")scheduled=f.p; // retain contiguous triplets
     std::cout<<label<<" instructions="<<f.p.code.size()<<" passes="<<graph.nodes.size()<<" waves="<<graph.waves.size()
         <<" work="<<graph.work<<" cpu_validated=yes"<<std::endl;
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
@@ -150,13 +152,21 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
         for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
             mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
         auto selected=opts;selected.fuse_projection_activation=epilogue;
-        auto stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
+        t::cuda_executor::prepared_graph prepared;
+        auto stats=exec.execute(mem,scheduled,bindings,route,fuse,selected,nullptr,&prepared);
         if(opts.graph){
             check(stats.graph_misses+stats.graph_hits==1&&stats.graph_launches==1,"graph initial execution");
             for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
                 mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
-            stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
+            if(prepared.ready()){
+                check(exec.replay(mem,prepared,stats)&&stats.prepared_hits==1,"prepared graph replay");
+            }else stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
             check(stats.graph_hits==1&&stats.graph_launches==1,"graph cached replay");
+            if(std::string(label)=="batch_graph"&&route==t::cuda_route::compiled){
+                check(prepared.ready(),"compiled batch must qualify for prepared replay");
+                exec.clear_graphs();check(!exec.replay(mem,prepared,stats),"evicted prepared graph must miss");
+                stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
+            }
         }
         if(std::string(label)=="feed_forward"){
             check(stats.quantized_projections==3,"feed-forward projection count");
@@ -173,12 +183,14 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
         }
         if(std::string(label)=="fused_graph_external_edge"&&fuse)
             check(stats.graph_fused_groups==1&&stats.fused_residual==1,"fused graph external dependency");
-        if(std::string(label)=="short_attention"){
+        if(std::string(label)=="short_attention"||std::string(label)=="multi_attention"){
             int cap=0;{native_cuda_context::scope scope(*ctx);CUdevice device;
                 native_cuda_check(cuCtxGetDevice(&device),"attention test device");
                 native_cuda_check(cuDeviceGetAttribute(&cap,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"attention test capability");}
             bool eligible=fuse&&cap>=7;
-            check(stats.fused_attention_heads==(eligible?1u:0u)&&stats.launches==(eligible?1u:3u),"short attention fusion");
+            const bool multi=std::string(label)=="multi_attention";unsigned heads=multi?8u:1u;
+            check(stats.fused_attention_heads==(eligible?heads:0u)&&stats.launches==(eligible?1u:3u*heads),"short attention fusion");
+            if(multi)check(stats.multi_attention_groups==(eligible?1u:0u),"multi-head dispatch");
         }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
@@ -480,6 +492,46 @@ int main(int argc,char** argv){
         check(hg.nodes[1].wave==1&&hg.nodes[1].predecessors==std::vector<size_t>{0},"WAW overlapping views");
         // Large prefill admission and complete, bounded dispatch coverage.
         t::q4_geometry large{128,11008,4096};
+        {
+            fixture mh;auto k=mh.add(t::dtype::f32,3,96,false),v=mh.add(t::dtype::f32,3,96,false);
+            for(unsigned j=0;j<288;++j){mh.f32(k,j,float(int(j%17)-8)/32);mh.f32(v,j,float(int(j%13)-6)/16);}
+            for(unsigned h=0;h<8;++h){
+                auto q=mh.add(t::dtype::f32,1,96,false),s=mh.add(t::dtype::f32,1,3,true),p=mh.add(t::dtype::f32,1,3,true),o=mh.add(t::dtype::f32,1,96,true);
+                for(unsigned j=0;j<96;++j)mh.f32(q,j,float(int((j+h)%11)-5)/16);
+                mh.p.code.push_back({op::matmul_f32_t,s,q,k});mh.p.code.push_back({op::softmax,p,s});mh.p.code.push_back({op::matmul_f32,o,p,v});
+            }
+            (void)run(mh,"multi_attention");
+            t::execution_options go;go.graph=true;go.fuse_graph=true;
+            (void)run(mh,"multi_attention",go);
+        }
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        {
+            using namespace roots::memory;
+            auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+            mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),4u<<20);
+            t::resident_token_ops tokens(ctx);
+            for(auto type:{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,t::dtype::q8_0,t::dtype::q4_0,t::dtype::q4_1,t::dtype::q5_0,t::dtype::q5_1}){
+                fixture packed;auto fmt=t::format_of(type);auto id=packed.add(type,1,fmt.values*2,false);
+                auto a=packed.packed_block(id,0,3),b=packed.packed_block(id,1,11);a.insert(a.end(),b.begin(),b.end());
+                auto row=mem.allocate("gpu",packed.objects[id].data.size()),out=mem.allocate("gpu",7*4),out2=mem.allocate("gpu",9*4);
+                mem.upload(row,packed.objects[id].data.data(),packed.objects[id].data.size());
+                tokens.gather(mem,row,packed.objects[id].data.size(),fmt.values*2,0,type,{{out,fmt.values-3,7,2},{out2,1,9,-.5f}});
+                std::array<float,7> x{};std::array<float,9> y{};mem.download(out,x.data(),sizeof(x));mem.download(out2,y.data(),sizeof(y));
+                for(unsigned j=0;j<x.size();++j)near(x[j],a[fmt.values-3+j]*2,"packed embedding slice");
+                for(unsigned j=0;j<y.size();++j)near(y[j],a[1+j]*-.5f,"packed embedding slice 2");
+                mem.release(row);mem.release(out);mem.release(out2);
+            }
+            auto a=mem.allocate("gpu",16),b=mem.allocate("gpu",16);
+            std::array<float,4> x{-2,7,7,3},y{7,2,0,-1};
+            mem.upload(a,x.data(),sizeof(x));mem.upload(b,y.data(),sizeof(y));
+            auto best=tokens.greedy(mem,{{a,4},{b,4}});
+            check(best.token==1&&best.logit==7,"greedy earliest tie");
+            y[2]=std::numeric_limits<float>::quiet_NaN();mem.upload(b,y.data(),sizeof(y));
+            rejects([&]{(void)tokens.greedy(mem,{{a,4},{b,4}});});
+            mem.release(a);mem.release(b);
+            std::cout<<"resident embedding and greedy acceptance passed"<<std::endl;
+        }
+#endif
         for(unsigned len:{1u,3u,32u}){
             fixture short_att;
             auto aq=short_att.add(t::dtype::f32,1,96,false),ak=short_att.add(t::dtype::f32,len,96,false),av=short_att.add(t::dtype::f32,len,96,false);

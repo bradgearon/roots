@@ -12,6 +12,7 @@ struct execution_options {
     bool graph=false;
     bool fuse_graph=false;
     bool fuse_attention=true;
+    bool multi_attention=true;
     bool wide_auto=true;
     bool fuse_projection_activation=true;
     bool grouped_warp_reduction=false;

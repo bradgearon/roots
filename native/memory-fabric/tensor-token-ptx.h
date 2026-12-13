@@ -1,0 +1,180 @@
+#pragma once
+#include "tensor-transformer-ptx.h"
+namespace roots::memory::compute::tensor::cuda_detail {
+inline std::string embedding_gather_ptx(int type,dtype dt){
+    std::ostringstream s;
+    s<<R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry gather_rows(.param .u64 row,.param .u64 descriptors){
+.reg .pred %p<5>;
+.reg .b32 %r<32>;
+.reg .b64 %rd<16>;
+.reg .b16 %h<2>;
+.reg .f32 %f<12>;
+ld.param.u64 %rd1,[row];
+ld.param.u64 %rd8,[descriptors];
+mov.u32 %r0,%ctaid.y;
+mul.wide.u32 %rd9,%r0,24;
+add.u64 %rd8,%rd8,%rd9;
+ld.global.u64 %rd0,[%rd8];
+ld.global.u32 %r1,[%rd8+8];
+ld.global.u32 %r2,[%rd8+12];
+ld.global.f32 %f7,[%rd8+16];
+mov.u32 %r3,%ctaid.x;
+mov.u32 %r4,%tid.x;
+mad.lo.u32 %r3,%r3,256,%r4;
+setp.ge.u32 %p0,%r3,%r2;
+@%p0 bra DONE;
+add.u32 %r4,%r1,%r3;
+mul.wide.u32 %rd10,%r3,4;
+add.u64 %rd10,%rd0,%rd10;
+)PTX";
+    if(is_quantized(dt)){
+        auto fmt=format_of(dt);
+        s<<"shr.u32 %r5,%r4,"<<(fmt.values==32?5:8)<<";\n"
+         <<"and.b32 %r8,%r4,"<<fmt.values-1<<";\n"
+         <<"mul.wide.u32 %rd4,%r5,"<<fmt.bytes<<";\nadd.u64 %rd4,%rd1,%rd4;\n"<<packed_decoder(dt);
+    }else if(type==0)s<<"mul.wide.u32 %rd4,%r4,4;\nadd.u64 %rd4,%rd1,%rd4;\nld.global.f32 %f2,[%rd4];\n";
+    else if(type==1||type==30){
+        s<<"mul.wide.u32 %rd4,%r4,2;\nadd.u64 %rd4,%rd1,%rd4;\nld.global.b16 %h0,[%rd4];\n";
+        if(type==1)s<<"cvt.f32.f16 %f2,%h0;\n";
+        else s<<"cvt.u32.u16 %r5,%h0;\nshl.b32 %r5,%r5,16;\nmov.b32 %f2,%r5;\n";
+    }else throw std::invalid_argument("embedding format");
+    s<<R"PTX(
+mul.rn.f32 %f2,%f2,%f7;
+st.global.f32 [%rd10],%f2;
+DONE:
+ret;
+}
+)PTX";return s.str();
+}
+// Greedy argmax, one block per logit slice then one final block. Retains
+// first token on ties and propagates a flag for every nonfinite input.
+inline constexpr const char* greedy_ptx=R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry greedy_parts(.param .u64 desc,.param .u64 results){
+.reg .pred %p<10>;
+.reg .b32 %r<16>;
+.reg .b64 %d<12>;
+.reg .f32 %f<8>;
+.shared .align 4 .b8 sm[3072];
+ld.param.u64 %d0,[desc];
+ld.param.u64 %d1,[results];
+mov.u32 %r0,%ctaid.x;
+mov.u32 %r1,%tid.x;
+mul.wide.u32 %d2,%r0,16;
+add.u64 %d0,%d0,%d2;
+add.u64 %d1,%d1,%d2;
+ld.global.u64 %d3,[%d0];
+ld.global.u32 %r2,[%d0+8];
+ld.global.u32 %r3,[%d0+12];
+mov.f32 %f0,0fff800000;
+mov.u32 %r4,0xffffffff;
+mov.u32 %r5,0;
+mov.u32 %r6,%r1;
+LOOP:
+setp.ge.u32 %p0,%r6,%r2;
+@%p0 bra STORE;
+mul.wide.u32 %d4,%r6,4;
+add.u64 %d4,%d3,%d4;
+ld.global.f32 %f1,[%d4];
+testp.finite.f32 %p1,%f1;
+@!%p1 mov.u32 %r5,1;
+@!%p1 bra NEXT;
+add.u32 %r7,%r3,%r6;
+setp.gt.f32 %p2,%f1,%f0;
+setp.eq.f32 %p3,%f1,%f0;
+setp.lt.u32 %p4,%r7,%r4;
+and.pred %p3,%p3,%p4;
+or.pred %p2,%p2,%p3;
+@%p2 mov.f32 %f0,%f1;
+@%p2 mov.u32 %r4,%r7;
+NEXT:
+add.u32 %r6,%r6,256;
+bra LOOP;
+STORE:
+mov.u64 %d5,sm;
+mul.wide.u32 %d6,%r1,12;
+add.u64 %d6,%d5,%d6;
+st.shared.f32 [%d6],%f0;
+st.shared.u32 [%d6+4],%r4;
+st.shared.u32 [%d6+8],%r5;
+bar.sync 0;
+mov.u32 %r8,128;
+RED:
+setp.ge.u32 %p0,%r1,%r8;
+@%p0 bra SYNC;
+add.u32 %r9,%r1,%r8;
+mul.wide.u32 %d7,%r9,12;
+add.u64 %d7,%d5,%d7;
+ld.shared.f32 %f1,[%d7];
+ld.shared.u32 %r7,[%d7+4];
+ld.shared.u32 %r10,[%d7+8];
+or.b32 %r5,%r5,%r10;
+setp.gt.f32 %p2,%f1,%f0;
+setp.eq.f32 %p3,%f1,%f0;
+setp.lt.u32 %p4,%r7,%r4;
+and.pred %p3,%p3,%p4;
+or.pred %p2,%p2,%p3;
+@%p2 mov.f32 %f0,%f1;
+@%p2 mov.u32 %r4,%r7;
+st.shared.f32 [%d6],%f0;
+st.shared.u32 [%d6+4],%r4;
+st.shared.u32 [%d6+8],%r5;
+SYNC:
+bar.sync 0;
+shr.u32 %r8,%r8,1;
+setp.ne.u32 %p0,%r8,0;
+@%p0 bra RED;
+setp.ne.u32 %p0,%r1,0;
+@%p0 bra DONE;
+st.global.f32 [%d1],%f0;
+st.global.u32 [%d1+4],%r4;
+st.global.u32 [%d1+8],%r5;
+DONE:
+ret;
+}
+.visible .entry greedy_finish(.param .u64 parts,.param .u64 result,.param .u32 count){
+.reg .pred %p<6>;
+.reg .b32 %r<8>;
+.reg .b64 %d<6>;
+.reg .f32 %f<4>;
+ld.param.u64 %d0,[parts];
+ld.param.u64 %d1,[result];
+ld.param.u32 %r0,[count];
+mov.u32 %r1,0;
+mov.u32 %r2,0xffffffff;
+mov.u32 %r3,0;
+mov.f32 %f0,0fff800000;
+LOOP:
+setp.ge.u32 %p0,%r1,%r0;
+@%p0 bra STORE;
+mul.wide.u32 %d2,%r1,16;
+add.u64 %d2,%d0,%d2;
+ld.global.f32 %f1,[%d2];
+ld.global.u32 %r4,[%d2+4];
+ld.global.u32 %r5,[%d2+8];
+or.b32 %r3,%r3,%r5;
+setp.gt.f32 %p1,%f1,%f0;
+setp.eq.f32 %p2,%f1,%f0;
+setp.lt.u32 %p3,%r4,%r2;
+and.pred %p2,%p2,%p3;
+or.pred %p1,%p1,%p2;
+@%p1 mov.f32 %f0,%f1;
+@%p1 mov.u32 %r2,%r4;
+add.u32 %r1,%r1,1;
+bra LOOP;
+STORE:
+st.global.f32 [%d1],%f0;
+st.global.u32 [%d1+4],%r2;
+st.global.u32 [%d1+8],%r3;
+mov.u32 %r6,0;
+st.global.u32 [%d1+12],%r6;
+ret;
+}
+)PTX";
+}

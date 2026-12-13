@@ -136,4 +136,26 @@ DONE:
 ret;
 }
 )PTX";
+inline std::string multi_attention_ptx(){
+    // Parameters are fixed and copied by the CUDA graph node. No mutable
+    // descriptor storage or additional host payload transfer on replay.
+    std::string s=short_attention_ptx;
+    std::string params=".visible .entry multi_attention(";
+    for(unsigned h=0;h<8;++h)for(unsigned k=0;k<6;++k)
+        params+=".param .u64 h"+std::to_string(h)+"_"+std::to_string(k)+",";
+    params+=".param .u32 length,.param .u32 width){";
+    auto start=s.find(".visible .entry short_attention("),end=s.find("){",start);
+    s.replace(start,end+2-start,params);
+    std::string select="mov.u32 %r10,%ctaid.x;\n";
+    for(unsigned h=0;h<7;++h)select+="setp.eq.u32 %p6,%r10,"+std::to_string(h)+";\n@%p6 bra HEAD_"+std::to_string(h)+";\n";
+    select+="bra HEAD_7;\n";
+    for(unsigned h=0;h<8;++h){
+        select+="HEAD_"+std::to_string(h)+":\n";
+        for(unsigned k=0;k<6;++k)select+="ld.param.u64 %d"+std::to_string(k)+",[h"+std::to_string(h)+"_"+std::to_string(k)+"];\n";
+        select+="bra HEAD_READY;\n";
+    }
+    select+="HEAD_READY:\n";
+    start=s.find("ld.param.u64 %d0,[q];");end=s.find("ld.param.u32 %r0,[length];",start);
+    s.replace(start,end-start,select);return s;
+}
 }

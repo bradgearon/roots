@@ -4,6 +4,8 @@
 #include "striped-storage.h"
 #include "gguf-cuda-range-loader.h"
 #include "tensor-batch.h"
+#include "tensor-token-ops.h"
+#include <tuple>
 #include <sstream>
 #include <random>
 #include <numeric>
@@ -54,14 +56,17 @@ static size_t sample_token(const std::vector<float>& logits,double temperature,s
 }
 int main(int argc,char** argv){
     try{
-        require(argc>=2,"usage: roots-gemma-native-check directory [--graph] [--gguf FILE] [--emit-ptx DIR] [--logits FILE] [--temperature N] [--seed N] [--no-attention-fusion] [--whole-token|--batch-stages N] [--stream-load] [--repeat N|--session] [--quiet]");
-        bool graph=false,fuse_attention=true,stream_load=false,session=false,quiet=false;size_t batch_stages=1,repeats=1;fs::path gguf,emit,logit_file;double temperature=0;uint64_t seed=42;
+        require(argc>=2,"usage: roots-gemma-native-check directory [--graph] [--gguf FILE] [--emit-ptx DIR] [--logits FILE] [--temperature N] [--seed N] [--no-attention-fusion] [--whole-token|--batch-stages N] [--stream-load] [--repeat N|--session] [--prepared] [--gpu-embeddings] [--gpu-greedy] [--quiet]");
+        bool graph=false,fuse_attention=true,stream_load=false,session=false,quiet=false,prepared_replay=false,gpu_embeddings=false,gpu_greedy=false;size_t batch_stages=1,repeats=1;fs::path gguf,emit,logit_file;double temperature=0;uint64_t seed=42;
         for(int j=2;j<argc;++j){
             std::string flag=argv[j];
             if(flag=="--graph"){graph=true;continue;}
             if(flag=="--stream-load"){stream_load=true;continue;}
             if(flag=="--session"){session=true;continue;}
             if(flag=="--quiet"){quiet=true;continue;}
+            if(flag=="--prepared"){prepared_replay=true;graph=true;continue;}
+            if(flag=="--gpu-embeddings"){gpu_embeddings=true;continue;}
+            if(flag=="--gpu-greedy"){gpu_greedy=true;continue;}
             if(flag=="--whole-token"){batch_stages=128;graph=true;continue;}
             if(flag=="--no-attention-fusion"){fuse_attention=false;continue;}
             require(j+1<argc,"missing option value");std::string value=argv[++j];
@@ -79,7 +84,7 @@ int main(int argc,char** argv){
         }
         require(!session||repeats==1,"session and repeat are mutually exclusive");
         fs::path dir=fs::u8path(argv[1]);std::ifstream manifest(dir/"model.txt");
-        std::string magic;size_t nobj=0,nstage=0;require(bool(manifest>>magic>>nobj>>nstage)&&magic=="ROOTS_GEMMA_V1"&&nobj&&nobj<=100000&&nstage&&nstage<=8192,"model manifest");
+        std::string magic;size_t nobj=0,nstage=0;require(bool(manifest>>magic>>nobj>>nstage)&&magic=="ROOTS_GEMMA_V1"&&nobj&&nobj<=250000&&nstage&&nstage<=8192,"model manifest");
         std::vector<object_record> objects(nobj+1);uint64_t budget=0;
         for(size_t j=1;j<=nobj;++j){
             uint64_t id,b;int w,i;require(bool(manifest>>id>>b>>w>>i)&&id==j&&b&&b<=uint64_t(1)<<31&&(w==0||w==1)&&(i==0||i==1)&&(i||w),"object record");
@@ -160,10 +165,10 @@ int main(int argc,char** argv){
         std::vector<generation_step> steps;
         if(fs::exists(dir/"steps.txt")){
             std::ifstream in(dir/"steps.txt");std::string magic;size_t count;
-            require(bool(in>>magic>>count)&&magic=="ROOTS_GENERATE_V1"&&count&&count<=32,"generation steps");
+            require(bool(in>>magic>>count)&&magic=="ROOTS_GENERATE_V1"&&count&&count<=64,"generation steps");
             for(size_t j=0;j<count;++j){
                 generation_step s;
-                require(bool(in>>s.end>>s.pos>>s.input>>s.eos>>s.vocab)&&s.end<nstage&&s.pos<32&&s.vocab&&s.vocab<=t::max_work&&s.eos>=-1&&(s.eos<0||uint64_t(s.eos)<s.vocab)&&s.input>=-1&&(s.input<0||uint64_t(s.input)<s.vocab)&&(!j?s.input>=0:(s.end>steps.back().end&&s.pos==steps.back().pos+1&&s.vocab==steps.back().vocab&&s.input==-1)),"generation step record");
+                require(bool(in>>s.end>>s.pos>>s.input>>s.eos>>s.vocab)&&s.end<nstage&&s.pos<64&&s.vocab&&s.vocab<=t::max_work&&s.eos>=-1&&(s.eos<0||uint64_t(s.eos)<s.vocab)&&s.input>=-1&&(s.input<0||uint64_t(s.input)<s.vocab)&&(!j?s.input>=0:(s.end>steps.back().end&&s.pos==steps.back().pos+1&&s.vocab==steps.back().vocab&&s.input==-1)),"generation step record");
                 steps.push_back(s);
             }
             in>>std::ws;require(in.eof()&&steps.back().end==nstage-1,"generation final stage");
@@ -179,7 +184,7 @@ int main(int argc,char** argv){
         std::vector<int64_t> position_inputs;
         if(fs::exists(dir/"positions.txt")){
             std::ifstream in(dir/"positions.txt");std::string magic;size_t count=0,rows=0;
-            require(bool(in>>magic>>count>>rows)&&magic=="ROOTS_POSITIONS_V1"&&count&&count<=32&&rows<=nobj,"position header");
+            require(bool(in>>magic>>count>>rows)&&magic=="ROOTS_POSITIONS_V1"&&count&&count<=64&&rows<=nobj,"position header");
             size_t prev=0;
             for(size_t i=0;i<count;++i){
                 size_t pos,end;int64_t token;
@@ -192,6 +197,13 @@ int main(int argc,char** argv){
                 if(emit.empty())require(row_sources.count(id)&&row_sources.at(id).token==position_inputs[pos],"row position source");
             }
             in>>std::ws;require(in.eof(),"position trailing data");
+        }
+        size_t capacity=0;
+        if(fs::exists(dir/"context.txt")){
+            std::ifstream in(dir/"context.txt");std::string magic;
+            require(bool(in>>magic>>capacity)&&magic=="ROOTS_CONTEXT_V1"&&capacity>=1&&capacity<=64&&
+                    capacity==position_inputs.size()&&capacity==steps.size()&&steps.front().pos==0,"context capacity");
+            in>>std::ws;require(in.eof(),"context trailing data");
         }
         for(auto step:steps)boundaries.insert(step.end);
         if(batch_stages>1){
@@ -218,6 +230,18 @@ int main(int argc,char** argv){
             t::emit_program_modules(programs,emit);std::cout<<"model_aot_inventory_ready stages="<<stages.size()<<std::endl;return 0;
         }
         const bool retain=session||repeats>1;
+        require(!capacity||session,"variable-length context requires --session");
+        require(!gpu_greedy||(quiet&&temperature==0&&logit_file.empty()&&batch_stages>1),"GPU greedy requires --quiet, whole-position batching, temperature 0 and no logit dump");
+        require(!gpu_embeddings||bool(source),"GPU embeddings require original GGUF");
+        if(gpu_greedy){
+            require(!steps.empty(),"GPU greedy requires generation plan");
+            size_t step=0;
+            for(size_t j=0;j<stages.size();++j){
+                require(stages[j].checks.empty(),"GPU greedy is incompatible with oracle checkpoints");
+                if(!stages[j].logits.empty())require(j==steps[step].end,"GPU greedy needs a complete vocabulary in one graph");
+                if(j==steps[step].end)++step;
+            }
+        }
         if(session){
             require(!steps.empty()&&row_positions.size()==row_sources.size()&&!row_positions.empty()&&steps.size()>=1&&position_inputs.size()>0,"session requires a fresh direct generation plan with positions");
             bool generated_position=false;size_t fixed=0;
@@ -226,42 +250,77 @@ int main(int argc,char** argv){
             for(auto& row:row_sources)require(row.second.rows==steps.front().vocab,"session vocab geometry");
         }
         int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
+        // Tables are owner-private read-only packed allocations, separate
+        // from projection bindings. Load only if explicitly requested.
+        using table_key=std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,int>;
+        struct resident_table{address a{};bool ready=false;};
+        std::map<table_key,resident_table> tables;
+        auto table_of=[](const row_source& s){return table_key{s.base,s.stride,s.rows,s.width,s.type};};
+        uint64_t table_bytes=0;
+        if(gpu_embeddings)for(auto& item:row_sources){
+            auto& row=item.second;
+            if(tables.try_emplace(table_of(row)).second){
+                auto n=row.stride*row.rows;
+                require(n<=uint64_t(8)<<30&&table_bytes<=(uint64_t(8)<<30)-n&&budget<=UINT64_MAX-n,"embedding table budget");
+                table_bytes+=n;budget+=n;
+            }
+        }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         t::cuda_executor exec(ctx);
         std::unique_ptr<gguf_cuda_range_loader> loader;
-        if(stream_load){require(bool(source),"stream loading requires original GGUF");loader=std::make_unique<gguf_cuda_range_loader>(ctx);}
+        if(stream_load||gpu_embeddings){require(bool(source),"stream loading requires original GGUF");loader=std::make_unique<gguf_cuda_range_loader>(ctx);}
+        std::unique_ptr<t::resident_token_ops> token_ops;
+        if(gpu_embeddings||gpu_greedy)token_ops=std::make_unique<t::resident_token_ops>(ctx);
         std::vector<int64_t> prompt;
         for(auto id:position_inputs)if(id>=0)prompt.push_back(id);
-        if(session)std::cout<<"session_ready prompt_tokens="<<prompt.size()<<" predictions="<<steps.size()<<" vocab="<<steps.front().vocab<<std::endl;
+        size_t requested_predictions=capacity?1:steps.size();
+        if(session)std::cout<<"session_ready prompt_tokens="<<prompt.size()<<" predictions="<<steps.size()<<" vocab="<<steps.front().vocab<<" context_capacity="<<capacity<<std::endl;
+        std::vector<t::cuda_executor::prepared_graph> prepared(stages.size());
+        std::vector<std::vector<uint64_t>> stage_ids(stages.size());
+        for(size_t j=0;j<stages.size();++j){std::set<uint64_t> ids;for(auto& v:stages[j].p.registers)ids.insert(v.address.object);stage_ids[j].assign(ids.begin(),ids.end());}
         for(size_t run=0;session||run<repeats;++run){
             if(session){
                 std::string line;if(!std::getline(std::cin,line)||line=="quit")break;
                 if(line.size()>4096){std::cout<<"session_error invalid_request"<<std::endl;continue;}
                 if(line!="run"){
                     std::istringstream in(line);std::vector<int64_t> requested;std::string word;bool valid=true;
+                    size_t next_predictions=requested_predictions;
+                    if(capacity){
+                        std::string command,count;
+                        if(!(in>>command>>count)||command!="complete"){std::cout<<"session_error expected_complete_count_tokens"<<std::endl;continue;}
+                        try{size_t n=0;auto v=std::stoull(count,&n);if(n!=count.size()||!v||v>capacity)valid=false;else next_predictions=size_t(v);}
+                        catch(...){valid=false;}
+                    }
                     while(in>>word){
-                        try{size_t n=0;auto id=std::stoll(word,&n);if(n!=word.size()||requested.size()>=prompt.size()){valid=false;break;}requested.push_back(id);}
+                        try{size_t n=0;auto id=std::stoll(word,&n);if(n!=word.size()||requested.size()>=(capacity?capacity:prompt.size())){valid=false;break;}requested.push_back(id);}
                         catch(...){valid=false;break;}
                     }
-                    valid=valid&&requested.size()==prompt.size();
+                    valid=valid&&(capacity?(!requested.empty()&&requested.size()<=capacity&&next_predictions<=capacity-requested.size()+1):requested.size()==prompt.size());
                     for(auto token:requested)if(token<0||uint64_t(token)>=steps.front().vocab)valid=false;
                     if(!valid){std::cout<<"session_error invalid_prompt"<<std::endl;continue;}
-                    prompt=std::move(requested);
+                    prompt=std::move(requested);requested_predictions=next_predictions;
                 }
             }
-            uint64_t uploaded=0,checked=0,graph_hits=0,geglu=0,aot_loads=0,ptx_loads=0,graph_launches=0;
+            uint64_t uploaded=0,checked=0,graph_hits=0,geglu=0,aot_loads=0,ptx_loads=0,graph_launches=0,prepared_hits=0;
             double gpu_ms=0,wall_ms=0;
             uint64_t initial_read=source_read,initial_raw=raw_read;
             uint64_t initial_physical=loader?loader->physical_read:0,initial_unbuffered=loader?loader->unbuffered:0;
+            uint64_t initial_meta=token_ops?token_ops->metadata_bytes:0,initial_scalar=token_ops?token_ops->scalar_bytes:0;
+            uint64_t initial_gather=token_ops?token_ops->gather_launches:0,initial_greedy=token_ops?token_ops->greedy_launches:0,multi_groups=0;
 
         uint64_t logit_index=0,best_index=0,fused_heads=0,launches=0,generated=0;
         float best=-std::numeric_limits<float>::infinity();std::vector<float> logits;
         std::mt19937_64 rng(seed);int64_t feedback=-1;size_t step_index=0,executed=0;
         uint64_t peak_resident=0;
-        auto upload_row=[&](uint64_t object,const row_source& row,const address& dest){
+        auto row_token=[&](uint64_t object,const row_source& row){
             auto id=row.token<0?feedback:row.token;
-            if(session&&row.token>=0){auto pos=row_positions.at(object);require(pos<prompt.size(),"prompt position");id=prompt[pos];}require(id>=0&&uint64_t(id)<row.rows,"generated embedding token unavailable");
+            if(capacity){auto pos=row_positions.at(object);id=pos<prompt.size()?prompt[pos]:feedback;}
+            else if(session&&row.token>=0){auto pos=row_positions.at(object);require(pos<prompt.size(),"prompt position");id=prompt[pos];}
+            require(id>=0&&uint64_t(id)<row.rows,"generated embedding token unavailable");return id;
+        };
+        auto upload_row=[&](uint64_t object,const row_source& row,const address& dest){
+            auto id=row_token(object,row);
             std::vector<unsigned char> packed(host_size(row.stride));
             source->read(row.base+uint64_t(id)*row.stride,packed.data(),packed.size());source_read+=row.stride;
             std::vector<float> data(host_size(row.count));
@@ -270,8 +329,8 @@ int main(int argc,char** argv){
         };
         const auto run_start=std::chrono::steady_clock::now();
         for(size_t j=0;j<stages.size();++j){
-            auto& s=stages[j];std::vector<t::cuda_binding> binds;std::set<uint64_t> ids;
-            for(auto& v:s.p.registers)ids.insert(v.address.object);
+            auto& s=stages[j];std::vector<t::cuda_binding> binds;const auto& ids=stage_ids[j];
+            std::map<std::pair<table_key,int64_t>,std::vector<t::embedding_slice>> gathers;
             for(auto id:ids){
                 auto& o=objects[id];
                 if(!o.allocated){
@@ -279,7 +338,7 @@ int main(int argc,char** argv){
                     if(o.initial){
                         auto row=row_sources.find(id);
                         auto range=direct_ranges.find(id);
-                        if(row!=row_sources.end())upload_row(id,row->second,o.a);
+                        if(row!=row_sources.end()){if(!gpu_embeddings)upload_row(id,row->second,o.a);}
                         else if(range!=direct_ranges.end()&&loader){
                             loader->load(mem,o.a,o.bytes,*source,range->second,source_bytes);source_read+=o.bytes;uploaded+=o.bytes;
                         }else if(range!=direct_ranges.end()){
@@ -302,12 +361,30 @@ int main(int argc,char** argv){
                         }
                     }
                 }
-                else if(retain&&row_sources.count(id))upload_row(id,row_sources.at(id),o.a);
+                else if(retain&&!gpu_embeddings&&row_sources.count(id))upload_row(id,row_sources.at(id),o.a);
+                if(gpu_embeddings&&row_sources.count(id)){
+                    auto& row=row_sources.at(id);gathers[{table_of(row),row_token(id,row)}].push_back({o.a,uint32_t(row.first),uint32_t(row.count),row.scale});
+                }
                 binds.push_back({id,o.a,o.bytes,o.writable});
+            }
+            for(auto& group:gathers){
+                auto key=group.first.first;auto token=group.first.second;
+                auto [base,stride,rows,width,type]=key;auto& table=tables.at(key);
+                if(!table.ready){
+                    table.a=mem.allocate("gpu",stride*rows);
+                    loader->load(mem,table.a,stride*rows,*source,base,source_bytes);
+                    table.ready=true;source_read+=stride*rows;uploaded+=stride*rows;
+                }
+                auto dt=type==30?t::dtype::f32:t::ggml_dtype(type);
+                token_ops->gather(mem,fabric::offset(table.a,uint64_t(token)*stride),stride,uint32_t(width),type,dt,group.second);
             }
             peak_resident=std::max<uint64_t>(peak_resident,mem.stats("gpu").allocated);
             t::execution_options opts;opts.graph=graph;opts.fuse_graph=graph;opts.fuse_attention=fuse_attention;opts.graph_cache_limit=retain?128:16;
-            auto stats=exec.execute(mem,s.p,binds,t::cuda_route::automatic,true,opts);
+            t::cuda_stats stats;
+            bool prepare=prepared_replay&&retain;
+            if(!prepare||!exec.replay(mem,prepared[j],stats))
+                stats=exec.execute(mem,s.p,binds,t::cuda_route::automatic,true,opts,nullptr,prepare?&prepared[j]:nullptr);
+            prepared_hits+=stats.prepared_hits;multi_groups+=stats.multi_attention_groups;
             require(!stats.payload_h2d&&!stats.payload_d2h,"execution residency");
             gpu_ms+=stats.kernel_ms;wall_ms+=stats.wall_ms;fused_heads+=stats.fused_attention_heads;launches+=stats.launches;++executed;graph_hits+=stats.graph_hits;graph_launches+=stats.graph_launches;geglu+=stats.fused_geglu;aot_loads+=stats.aot_loads;ptx_loads+=stats.ptx_loads;
             auto download=[&](uint16_t reg){
@@ -328,10 +405,24 @@ int main(int argc,char** argv){
                 std::cout<<"stage="<<j<<" reg="<<reg<<" values="<<data.size()<<" max_abs="<<max_abs<<" relative_l2="<<std::sqrt(err/std::max(den,1e-30))<<" mismatches="<<bad<<std::endl;
                 require(!bad,"Gemma reference mismatch");checked+=data.size();
             }
-            for(auto reg:s.logits){auto data=download(reg);logits.insert(logits.end(),data.begin(),data.end());}
-            bool prediction=!steps.empty()?j==steps[step_index].end:j==stages.size()-1&&!logits.empty();
+            std::vector<t::logit_slice> resident_logits;
+            bool prefill_only=capacity&&step_index<steps.size()&&steps[step_index].pos+1<prompt.size();
+            if(!prefill_only)for(auto reg:s.logits){
+                if(gpu_greedy){const auto& v=t::reg(s.p,reg);resident_logits.push_back({fabric::offset(objects[v.address.object].a,v.address.offset),uint32_t(v.elements())});}
+                else{auto data=download(reg);logits.insert(logits.end(),data.begin(),data.end());}
+            }
+            bool prediction=!steps.empty()?j==steps[step_index].end:j==stages.size()-1&&(!logits.empty()||!resident_logits.empty());
             bool stop=false;
-            if(prediction){
+            if(gpu_greedy&&!resident_logits.empty())require(prediction,"GPU greedy requires all vocabulary slices in one position graph");
+            if(prediction&&prefill_only){++step_index;}
+            else if(prediction&&gpu_greedy){
+                auto selected=token_ops->greedy(mem,resident_logits);
+                logit_index=0;for(auto slice:resident_logits)logit_index+=slice.count;
+                if(!steps.empty())require(logit_index==steps[step_index].vocab,"GPU greedy vocabulary extent");
+                best=selected.logit;best_index=selected.token;feedback=selected.token;++generated;
+                std::cout<<"prediction="<<generated<<" token_id="<<feedback<<" greedy_token_id="<<best_index<<" greedy_logit="<<best<<" gpu_greedy=yes"<<std::endl;
+                if(!steps.empty()){stop=steps[step_index].eos==feedback||(capacity&&generated>=requested_predictions);++step_index;}
+            }else if(prediction){
                 logit_index=logits.size();
                 auto greedy=std::max_element(logits.begin(),logits.end());require(greedy!=logits.end(),"missing vocabulary");
                 best=*greedy;best_index=uint64_t(greedy-logits.begin());feedback=int64_t(sample_token(logits,temperature,rng));++generated;
@@ -343,13 +434,13 @@ int main(int argc,char** argv){
                 if(!quiet)for(size_t k=0;k<n;++k)std::cout<<"top_token="<<top[k]<<" logit="<<logits[top[k]]<<" logprob="<<double(logits[top[k]])-logz<<std::endl;
                 if(!logit_file.empty()){
                     auto path=logit_file;
-                    if(!steps.empty()&&steps.size()>1)path+=std::string(".")+std::to_string(generated);
+                    if(!steps.empty()&&(capacity?requested_predictions>1:steps.size()>1))path+=std::string(".")+std::to_string(generated);
                     std::ofstream out(path,std::ios::binary|std::ios::trunc);
                     out.write(reinterpret_cast<const char*>(logits.data()),static_cast<std::streamsize>(logits.size()*4));
                     out.close();require(bool(out),"write logits");
                 }
                 logits.clear();
-                if(!steps.empty()){stop=steps[step_index].eos==feedback;++step_index;}
+                if(!steps.empty()){stop=steps[step_index].eos==feedback||(capacity&&generated>=requested_predictions);++step_index;}
             }
             if(!quiet)std::cout<<"stage="<<j<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms<<" launches="<<stats.launches
                 <<" fused_attention_heads="<<stats.fused_attention_heads<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<" payload_h2d=0 payload_d2h=0 executed=yes"<<std::endl;
@@ -360,12 +451,16 @@ int main(int argc,char** argv){
         std::cout<<"native_gemma stages="<<executed<<" checked_values="<<checked<<" upload_bytes="<<uploaded
             <<" gguf_read_bytes="<<source_read-initial_read<<" gguf_unbuffered_bytes="<<raw_read-initial_raw+(loader?loader->unbuffered-initial_unbuffered:0)
             <<" run="<<run+1<<" stream_physical_bytes="<<(loader?loader->physical_read-initial_physical:0)<<" peak_resident_bytes="<<peak_resident
-            <<" fused_attention_heads="<<fused_heads<<" fused_geglu="<<geglu<<" graph_hits="<<graph_hits<<" graph_launches="<<graph_launches<<" aot_loads="<<aot_loads<<" ptx_loads="<<ptx_loads<<" launches="<<launches<<" predictions="<<generated<<" total_run_ms="<<total_ms
+            <<" fused_attention_heads="<<fused_heads<<" multi_attention_groups="<<multi_groups<<" embedding_table_bytes="<<table_bytes
+            <<" token_metadata_bytes="<<(token_ops?token_ops->metadata_bytes-initial_meta:0)<<" token_scalar_bytes="<<(token_ops?token_ops->scalar_bytes-initial_scalar:0)
+            <<" embedding_gathers="<<(token_ops?token_ops->gather_launches-initial_gather:0)<<" greedy_launches="<<(token_ops?token_ops->greedy_launches-initial_greedy:0)<<" fused_geglu="<<geglu<<" graph_hits="<<graph_hits<<" prepared_hits="<<prepared_hits<<" graph_launches="<<graph_launches<<" aot_loads="<<aot_loads<<" ptx_loads="<<ptx_loads<<" launches="<<launches<<" context_capacity="<<capacity<<" predictions="<<generated<<" total_run_ms="<<total_ms
             <<" gpu_ms="<<gpu_ms<<" executor_wall_ms="<<wall_ms<<" logits="<<logit_index;
         if(logit_index)std::cout<<" greedy_token_id="<<best_index<<" greedy_logit="<<best;
         std::cout<<" validated="<<(checked?"reference_checked":"execution_only")<<std::endl;
         if(session)std::cout<<"session_result predictions="<<generated<<" total_ms="<<total_ms<<std::endl;
         }
+        exec.clear_graphs();
+        for(auto& item:tables)if(item.second.ready)mem.release(item.second.a);
         for(auto& o:objects)if(o.allocated){mem.release(o.a);o.allocated=false;}
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}

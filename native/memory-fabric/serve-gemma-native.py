@@ -13,9 +13,13 @@ def fields(line):
 
 class Decoder:
     def __init__(self,a):
-        self.proc=subprocess.Popen([str(a.exe.resolve()),str(a.plan.resolve()),
+        cmd=[str(a.exe.resolve()),str(a.plan.resolve()),
             "--gguf",str(a.gguf.resolve()),"--whole-token","--stream-load","--session",
-            "--quiet","--temperature",str(a.temperature)],stdin=subprocess.PIPE,
+            "--quiet","--temperature",str(a.temperature),"--prepared"]
+        if a.no_prepared:cmd.remove("--prepared")
+        if a.gpu_embeddings:cmd.append("--gpu-embeddings")
+        if a.gpu_greedy:cmd.append("--gpu-greedy")
+        self.proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,text=True,bufsize=1)
         self.queue=queue.Queue()
         def reader():
@@ -29,7 +33,7 @@ class Decoder:
                 line=self.next()
                 if line.startswith("session_ready "):
                     data=fields(line);self.prompt_count=int(data["prompt_tokens"])
-                    self.predictions=int(data["predictions"]);self.vocab=int(data["vocab"])
+                    self.predictions=int(data["predictions"]);self.vocab=int(data["vocab"]);self.capacity=int(data.get("context_capacity",0))
                     break
                 print(line,flush=True)
             if a.tokenizer:
@@ -52,13 +56,19 @@ class Decoder:
         if isinstance(prompt,str):
             if self.tokenizer is None:raise ValueError("text requires --tokenizer")
             prompt=self.tokenizer.encode(prompt).ids
-        if not isinstance(prompt,list) or len(prompt)!=self.prompt_count or any(type(x) is not int or not 0<=x<self.vocab for x in prompt):
-            raise ValueError(f"plan requires exactly {self.prompt_count} valid token IDs")
-        if body.get("n_predict",self.predictions)!=self.predictions:
-            raise ValueError(f"plan prediction count is {self.predictions}")
+        if not isinstance(prompt,list) or not prompt or any(type(x) is not int or not 0<=x<self.vocab for x in prompt):
+            raise ValueError("prompt must contain valid token IDs")
+        count=body.get("n_predict",1 if self.capacity else self.predictions)
+        if self.capacity:
+            if type(count) is not int or count<1 or len(prompt)+count-1>self.capacity:
+                raise ValueError(f"prompt plus generated inputs must fit {self.capacity} positions")
+        elif len(prompt)!=self.prompt_count or count!=self.predictions:
+            raise ValueError(f"plan requires {self.prompt_count} input tokens and {self.predictions} predictions")
         if body.get("stream",False):raise ValueError("streaming HTTP not implemented")
         if self.proc.poll() is not None:raise RuntimeError("native decoder exited")
-        self.proc.stdin.write(" ".join(map(str,prompt))+"\n");self.proc.stdin.flush()
+        line=" ".join(map(str,prompt))
+        if self.capacity:line=f"complete {count} "+line
+        self.proc.stdin.write(line+"\n");self.proc.stdin.flush()
         tokens=[];telemetry={}
         while True:
             line=self.next()
@@ -85,7 +95,11 @@ def main():
     p.add_argument("--tokenizer",type=pathlib.Path)
     p.add_argument("--port",type=int,default=8081)
     p.add_argument("--temperature",type=float,default=0)
+    p.add_argument("--no-prepared",action="store_true")
+    p.add_argument("--gpu-embeddings",action="store_true")
+    p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
+    if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
     decoder=Decoder(a)
     class Handler(BaseHTTPRequestHandler):
         def reply(self,status,data):
@@ -98,7 +112,7 @@ def main():
             if self.path!="/health":return self.reply(404,{"error":"not found"})
             ok=decoder.proc.poll() is None
             self.reply(200 if ok else 503,{"status":"ready" if ok else "failed",
-                "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions})
+                "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions,"context_capacity":decoder.capacity})
         def do_POST(self):
             if self.path!="/completion":return self.reply(404,{"error":"not found"})
             try:
@@ -114,7 +128,8 @@ def main():
     try:
         with HTTPServer(("127.0.0.1",a.port),Handler) as server:
             print(f"Roots native decoder: http://127.0.0.1:{a.port} prompt_tokens={decoder.prompt_count} predictions={decoder.predictions}",flush=True)
-            server.serve_forever()
+            try:server.serve_forever()
+            except KeyboardInterrupt:pass
     finally:decoder.close()
 
 if __name__=="__main__":
