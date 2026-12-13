@@ -4145,6 +4145,19 @@ bool roots_qwen2_prefix_fresh_mask(const llama_kv_cache_context* kv,const llama_
 '@
 }
 
+# Qwen2 has no conditioning tensor (t_cond is specific to other graph
+# builders). Migrate already patched pinned sources as well as fresh builds.
+Edit-Source 'src/models/qwen2.cpp' 'roots_qwen2_prefix_condition_guard_v2' {
+    param($s)
+    Replace-One $s @'
+        !t_cond&&loras&&loras->empty()&&!hdmd&&
+        rope_type==GGML_ROPE_TYPE_NEOX&&
+'@ @'
+        loras&&loras->empty()&&!hdmd&& // roots_qwen2_prefix_condition_guard_v2
+        rope_type==GGML_ROPE_TYPE_NEOX&&
+'@
+}
+
 Edit-Source 'src/CMakeLists.txt' 'roots_qwen2_prefix_standalone_v1' {
     param($s)
     $s+@'
