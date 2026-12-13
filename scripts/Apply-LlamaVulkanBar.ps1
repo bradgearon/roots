@@ -167,6 +167,42 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_ROWS_V1' {
 '@
     $s
 }
+# Q6_K decode workgroup selection uses existing compiled pipelines. Apply
+# only to non-integer single-column NVIDIA paths; preserve all other routes.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_WG_V1' {
+    param($s)
+    $s=Replace-One $s '    return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];' @'
+    // ROOTS_Q6_WG_V1
+    if (a_type == GGML_TYPE_Q6_K && num_cols == 1 &&
+        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) {
+        // The environment is fixed before backend initialization.
+        static const int roots_q6_wg = []() {
+            const char * value = getenv("WDS_NVME_Q6_WG");
+            if (value && std::strcmp(value, "small") == 0) return 1;
+            if (value && std::strcmp(value, "large") == 0) return 2;
+            if (value && std::strcmp(value, "ffn-large") == 0) return 3;
+            return 0;
+        }();
+        if (roots_q6_wg != 0) {
+            // Log once, rather than on every token or dispatch.
+            static const bool logged = []() {
+                GGML_LOG_INFO("roots q6 vector workgroup: mode=%d\n", roots_q6_wg);
+                return true;
+            }();
+            (void) logged;
+            if (roots_q6_wg == 1) {
+                dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+            } else if (roots_q6_wg == 2 ||
+                       (roots_q6_wg == 3 && m == 10240 && k == 2560)) {
+                dmmv_wg = DMMV_WG_SIZE_LARGE;
+            }
+        }
+    }
+    return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
