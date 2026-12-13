@@ -14,7 +14,7 @@ inline uint32_t opcode(op o) {
     case op::rope:return 21;case op::dequant_q4_k:return 22;case op::matmul_q4_k:return 23;
     case op::matmul_f32:return 24;case op::matmul_f32_t:return 25;
     case op::matmul_quantized:return 26;case op::dequant_quantized:return 27;
-    case op::gelu:return 28;case op::tanh:return 29;case op::rope_split:return 30;case op::sin:return 31;case op::kv_store:return 32;case op::attention_window:return 33;
+    case op::gelu:return 28;case op::tanh:return 29;case op::rope_split:return 30;case op::sin:return 31;case op::kv_store:return 32;case op::attention_window:return 33;case op::argmax_token:return 34;
     }
     throw std::invalid_argument("unsupported CUDA tensor opcode");
 }
