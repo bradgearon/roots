@@ -27,7 +27,7 @@ struct command {
     std::vector<a::instruction> instructions;
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
-    size_t line=0;
+    size_t line=0,batch=0;
 };
 struct plan {std::vector<command> commands;uint64_t peak_bytes=0;size_t expanded=0;};
 inline uint64_t number(std::string_view s,uint64_t limit=UINT64_MAX) {
@@ -51,7 +51,8 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
     struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;uint64_t segment=0,charge=0,write_offset=0,write_length=0;};
     uint64_t reserved=0;
     if(published){for(const auto& entry:*published){if(entry.second.length>budget-reserved)throw std::invalid_argument("retained budget");reserved+=entry.second.length;}}
-    bool terminal=false;
+    bool terminal=false,in_batch=false;
+    size_t batch_id=0,batch_start=0,batch_descriptors=0,block_start=0;
     std::unordered_map<std::string,object> live;
     plan out;uint64_t used=0;size_t line_no=0;
     std::istringstream input{std::string(source)};
@@ -63,6 +64,19 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
             for(std::string s;tokens>>s;)t.push_back(std::move(s));
             if(t.empty())continue;
             if(terminal)throw std::invalid_argument("publish, commit or destroy must be final");
+            if(t[0]=="batch.begin"||t[0]=="batch.submit"){
+                if(t.size()!=1)throw std::invalid_argument("batch marker operands");
+                if(t[0]=="batch.begin"){
+                    if(in_batch)throw std::invalid_argument("nested batch");
+                    in_batch=true;block_start=batch_start=out.commands.size();batch_descriptors=0;++batch_id;
+                }else{
+                    if(!in_batch||block_start==out.commands.size())throw std::invalid_argument("empty or unmatched batch");
+                    in_batch=false;
+                }
+                continue;
+            }
+            if(in_batch&&t[0]!="fill"&&t[0]!="exec"&&t[0]!="repeat"&&t[0]!="exec.range"&&t[0]!="sum"&&t[0]!="sum.range"&&t[0]!="check"&&t[0]!="check.range")
+                throw std::invalid_argument("batch supports only fill, affine, sum and check");
             if(out.commands.size()==max_commands)throw std::length_error("command limit");
             if(t.size()<2||!valid_name(t[1]))throw std::invalid_argument("object name required");
             auto exact=[&](size_t n){if(t.size()!=n)throw std::invalid_argument("wrong operand count");};
@@ -171,9 +185,25 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(t.size()==3&&(!valid_generation(t[2])||t[2]!=c.generation))throw std::invalid_argument("stale publication generation");
                 terminal=true;
             }else throw std::invalid_argument("unknown command "+t[0]);
+            if(in_batch){
+                const auto segment=get(c.x).segment;
+                const size_t descriptors=segment?1+(c.offset+c.size-1)/segment-c.offset/segment:1;
+                const auto writes=[](op code){return code==op::fill||code==op::exec;};
+                bool hazard=false;
+                for(size_t i=batch_start;i<out.commands.size();++i){
+                    const auto& prev=out.commands[i];
+                    if(prev.x==c.x&&(writes(prev.code)||writes(c.code))&&
+                       c.offset<prev.offset+prev.size&&prev.offset<c.offset+c.size)hazard=true;
+                }
+                if(hazard||descriptors>max_segments-batch_descriptors){
+                    ++batch_id;batch_start=out.commands.size();batch_descriptors=0;
+                }
+                c.batch=batch_id;batch_descriptors+=descriptors;
+            }
             out.commands.push_back(std::move(c));
         }catch(const std::exception& e){throw std::invalid_argument("line "+std::to_string(line_no)+": "+e.what());}
     }
+    if(in_batch)throw std::invalid_argument("unterminated batch");
     if(out.commands.empty()||!live.empty())throw std::invalid_argument("empty program or objects not explicitly freed");
     return out;
 }
