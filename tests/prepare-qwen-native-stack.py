@@ -22,7 +22,9 @@ def main():
     p.add_argument("--layers",type=int,default=0)
     p.add_argument("--rows",type=int,default=3)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--codes",action="store_true",help="for codec, start from sixteen RVQ IDs per frame")
     a=p.parse_args()
+    if a.codes and a.stack!="codec": p.error("--codes requires codec stack")
     reader=GGUFReader(str(a.model),"r")
     codec=a.stack=="codec"
     def meta(key):
@@ -47,13 +49,13 @@ def main():
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve()==a.model.resolve(): raise ValueError("output aliases checkpoint")
     with a.model.open("rb") as model,a.output.open("wb") as out:
-        out.write(struct.pack("<8s8I2f",b"RFQST02\0" if codec else b"RFQST01\0",a.rows,d,ff,nq,nk,hd,layers,vocab,eps,theta))
+        out.write(struct.pack("<8s8I2f",b"RFQST03\0" if a.codes else b"RFQST02\0" if codec else b"RFQST01\0",a.rows,d,ff,nq,nk,hd,layers,vocab,eps,theta))
         if codec: out.write(struct.pack("<II",input_width,window))
         def emit(v): out.write(np.asarray(v,dtype="<f4").tobytes())
-        emit(x)
+        if not a.codes: emit(x)
         def tensor(name,shape,projection=False):
             t=index[name]
-            if np.prod(t["shape"])!=np.prod(shape) or (projection and tuple(t["shape"])!=tuple(shape)):
+            if np.prod(t["shape"])!=np.prod(shape) or (projection and tuple(t["shape"]) not in (tuple(shape),(*shape,1))):
                 raise ValueError("tensor geometry: "+name)
             model.seek(t["offset"]); raw=model.read(t["bytes"])
             if len(raw)!=t["bytes"]: raise ValueError("truncated "+name)
@@ -78,6 +80,27 @@ def main():
         def rotate(x):
             u,v=np.split(x,2,axis=-1)
             return np.concatenate((u*cos-v*sin,u*sin+v*cos),axis=-1)
+        if a.codes:
+            # Sixteen deterministic code IDs, one semantic and fifteen acoustic.
+            codes=(np.arange(a.rows*16).reshape(a.rows,16)*97+13)%2048
+            emit(codes)
+            groups=[]
+            for group,start,count in (("first",0,1),("rest",1,15)):
+                prefix="tok_dec.vq_"+group
+                acc=np.zeros((a.rows,256),dtype=np.float32)
+                for j in range(count):
+                    table=tensor(prefix+f".{j}.codebook",(2048,256))
+                    acc+=table[codes[:,start+j]]
+                groups.append(proj(acc,prefix+".output_proj.weight",512))
+            x=groups[0]+groups[1];emit(x)
+            w=tensor("tok_dec.pre_conv.weight",(input_width,512,3))
+            # tensor() above emits original [OC,IC,K] layout, pre-conv
+            # uses the checkpoint's FP16-rounded values as in qwentts.cpp.
+            w=w.astype(np.float16).astype(np.float32)
+            b=tensor("tok_dec.pre_conv.bias",(input_width,))
+            pad=np.pad(x,((2,0),(0,0)))
+            x=sum(pad[j:j+a.rows]@w[:,:,j].T for j in range(3))+b
+            emit(x)
         if codec:
             x=proj(x,prefix_base+".input_proj.weight",d)+tensor(prefix_base+".input_proj.bias",(d,))
         for i in range(layers):
