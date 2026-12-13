@@ -222,16 +222,25 @@ public:
     // The callback must be synchronous, non-reentrant and retain no native handles.
     struct native_binding {address base;bytes length;bool writable;};
     struct native_span {allocation* data;bytes offset,length;};
-    template<class F> void with_allocations(const std::vector<native_binding>& bindings,F&& fn) {
+    // Reuse caller-owned scratch capacity, never cached raw pointers.
+    // Resolve every registration under the lock on every invocation.
+    template<class F> void with_allocations(const std::vector<native_binding>& bindings,
+            std::vector<native_span>& scratch,F&& fn) {
         if(bindings.empty())throw std::invalid_argument("empty native bindings");
         std::lock_guard<std::mutex> l(mutex_);
-        std::vector<native_span> spans;spans.reserve(bindings.size());
+        scratch.clear();
+        struct clear_spans {std::vector<native_span>& spans;~clear_spans(){spans.clear();}} guard{scratch};
+        scratch.reserve(bindings.size());
         for(const auto& b:bindings){
             if(!b.length)throw std::invalid_argument("empty native span");
             auto& o=find(b.base,b.length,b.writable);
-            spans.push_back({o.data.get(),b.base.offset,b.length});
+            scratch.push_back({o.data.get(),b.base.offset,b.length});
         }
-        fn(spans);
+        fn(static_cast<const std::vector<native_span>&>(scratch));
+    }
+    template<class F> void with_allocations(const std::vector<native_binding>& bindings,F&& fn) {
+        std::vector<native_span> scratch;
+        with_allocations(bindings,scratch,std::forward<F>(fn));
     }
     // Trusted synchronous paired access for native transfer providers.
     template<class F> void with_pair(const address& src,const address& dst,bytes n,F&& f) {
