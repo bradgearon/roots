@@ -6,11 +6,11 @@ param(
     [string]$Engine=(Join-Path (Split-Path $PSScriptRoot -Parent) 'build\memory-fabric\Release\roots-striped-hello.exe')
 )
 $ErrorActionPreference='Stop'
-$letters=@('R','U','S')
-if(@($Weights | Where-Object {$_ -lt 1 -or $_ -gt 1000000}).Count){throw 'Weights must be 1..1000000, in R/U/S order.'}
+$letters=@('C','R','U')
+if(@($Weights | Where-Object {$_ -lt 1 -or $_ -gt 1000000}).Count){throw 'Weights must be 1..1000000, in C/R/U order.'}
 if(!$Model){
     # Only look in obvious model directories; do not walk entire drives.
-    $locations=@((Get-Location).Path,'R:\models','U:\models','S:\models')
+    $locations=@((Get-Location).Path,'C:\models','R:\models','U:\models')
     $matches=@(foreach($dir in ($locations | Select-Object -Unique)){
         if(Test-Path -LiteralPath $dir -PathType Container){
             Get-ChildItem -LiteralPath $dir -File -Filter '*devstral*Q6_K.gguf'
@@ -69,7 +69,7 @@ if(@($diskNumbers | Select-Object -Unique).Count -lt $diskNumbers.Count){Write-W
 foreach($dir in $dirs){New-Item -ItemType Directory -Path $dir -Force | Out-Null}
 Write-Host "Source: $($source.FullName)"
 Write-Host "Manifest: $Manifest"
-Write-Host "Weights (R/U/S): $($Weights -join '/')"
+Write-Host "Weights (C/R/U): $($Weights -join '/')"
 Write-Host 'Preparing cache; the original model is preserved.'
 $nativeArgs=@('prepare',$source.FullName,$Manifest)
 for($i=0;$i -lt 3;$i++){$nativeArgs+=@($dirs[$i],[string]$Weights[$i])}

@@ -48,3 +48,22 @@ within the existing fabric lock; other lanes can read concurrently.
 No automatic llama.cpp interception yet: the existing Vulkan model loader
 still opens its original GGUF, and needs a separate map-aware adapter.
 No readback or content comparison in production preparation or loading.
+
+## Manage existing Windows caches
+
+Prepare on C:, R:, U: by default:
+    .\scripts\Prepare-StripedModel.ps1 -Model "<original.gguf>"
+
+Inspect, move only the S: shard to C: (same map and offsets), or remove:
+    .\scripts\Manage-StripedModel.ps1 "<model.rootsmap>"
+    .\scripts\Manage-StripedModel.ps1 "<model.rootsmap>" -Action Move -From S -To C -WhatIf
+    .\scripts\Manage-StripedModel.ps1 "<model.rootsmap>" -Action Move -From S -To C
+    .\scripts\Manage-StripedModel.ps1 "<model.rootsmap>" -Action Remove -WhatIf
+
+Stop all readers before changing a cache. The move copies the existing
+shard using ordinary Windows file copy, checks its length, flushes it,
+atomically replaces the manifest and then deletes the old shard. It
+does not reconstruct the GGUF or change the other lanes. Remove deletes
+only exact standard cache shard paths, their empty generation directories,
+and the selected map; it never deletes the original GGUF. No recursive
+cleanup or content verification. Use trusted locally generated manifests.
