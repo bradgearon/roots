@@ -84,6 +84,8 @@ class live_paged_weights {
     std::shared_ptr<roots_weight_pool> pool_;
     std::shared_ptr<live_global_pool> global_;
     uint64_t external_evictions_=0;
+    live_paged_weights* peer_=nullptr; // linked only after both live contexts exist; no ownership
+    uint64_t window_requests_=0,window_pressure_=0,window_reclaimed_=0;
     CUstream dma_=nullptr;
     CUcontext dma_context_=nullptr;
     CUdevice dma_device_{};
@@ -455,6 +457,24 @@ class live_paged_weights {
             }
             evict(*victim);
         }
+        if(peer_){
+            // Both sessions are run serially, and the prior slice or
+            // prefill has retired before entering this graph. Local
+            // eviction is complete; reclaim only the actual deficit.
+            ++window_requests_;
+            auto stats=global_->stats();
+            require(stats[1]==backed_+peer_->backed_,"global window mapping mismatch");
+            if(missing>global_->budget-stats[1]){
+                const auto deficit=missing-(global_->budget-stats[1]);
+                const auto before=peer_->backed_;
+                require(deficit<=before,"global window deficit exceeds inactive backing");
+                ++window_pressure_;
+                peer_->trim_inactive(before-deficit);
+                require(peer_->backed_<=before-deficit,"global reclaim incomplete");
+                window_reclaimed_+=before-peer_->backed_;
+            }
+            require(missing<=global_->budget-global_->stats()[1],"global window admission capacity");
+        }
         for(auto id:required){
             auto& e=*entries_[id];
             if(!roots_cuda_weight_vmm_backed(e.buffer)){restore(e,dma_enabled_&&pinned_source(e));if(pinned(id))++pin_restores_;}
@@ -783,6 +803,13 @@ public:
     };
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
     void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");require(!dma_pending_,"DMA publication incomplete at graph end");}
+    void link_peer(live_paged_weights& peer){
+        require(global_&&global_==peer.global_&&this!=&peer&&!prefetch_enabled_&&!peer.prefetch_enabled_&&!pin_limit_&&!peer.pin_limit_,"invalid global window peer");
+        peer_=&peer;
+    }
+    uint64_t window_requests()const noexcept{return window_requests_;}
+    uint64_t window_pressure()const noexcept{return window_pressure_;}
+    uint64_t window_reclaimed()const noexcept{return window_reclaimed_;}
     uint64_t backing()const noexcept{return backed_;}
     uint64_t allowance()const noexcept{return std::min(budget_,reserved_);}
     uint64_t restore_count()const noexcept{return restores_;}
@@ -804,6 +831,7 @@ public:
         dma_wire_bytes_=dma_copy_submissions_=batched_restores_=copy_submissions_saved_=fast_graphs_=fast_windows_=0;
         if(pool_)require(roots_cuda_weight_pool_stats(pool_.get(),pool_start_.data()),"weight pool initial stats");
         planned_graphs_=next_use_evictions_=unobserved_evictions_=external_evictions_=0;
+        window_requests_=window_pressure_=window_reclaimed_=0;
         observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
     }
     void report(const std::string& label,int round)const{

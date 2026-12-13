@@ -88,6 +88,18 @@ def main():
          "--native-ffn-b","1","--native-ffn-down-b","stock"],
          ["live_page_pack","live_page","live_page_resident","live_native_ffn"]),
     ])
+    # Matched global admission comparisons, including a larger pool
+    # where retaining the inactive catalog can avoid unnecessary trims.
+    for local_mib, global_mib in ((1024, 1536), (4096, 6144), (5120, 8192)):
+        args = ["--page-b","weights","--page-budget-b-mib",str(local_mib),
+                "--global-page-mib",str(global_mib),"--page-policy-b","next-use",
+                "--page-pool-b","1","--page-dma-b","1","--page-pack-b","1"]
+        for demand in (False, True):
+            if not demand and local_mib == 1024:
+                continue # existing global control
+            cases.append((f"global-{'window' if demand else 'slice'}-{local_mib}-{global_mib}",
+                          GEMMA, args + (["--global-window","1"] if demand else []),
+                          ["live_global_page","live_page"] + (["live_global_window"] if demand else [])))
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
     local.mkdir(parents=True, exist_ok=True)
     failures = []

@@ -546,3 +546,17 @@ A graph with any missing dependency keeps the original synchronized paging
 path. No physical mapping changes are allowed in an ordered resident graph.
 The worker compares matched controls and requires actual warm fast-path
 coverage. Both features are opt-in.
+
+### Global on-demand window admission
+
+`--global-window 1` requires the existing two-catalog global pool,
+next-use eviction and no prefetch or fixed pins. Setup remains conservative.
+During serialized model slices, local admission first evicts its own
+nonrequired pages if necessary. Only if the next actual graph window
+would exceed the global mapped budget does it trim the retired inactive
+catalog by the deficit. The allocator continues to cap mapped plus idle
+handles. Both contexts and their weight mappings persist across slices.
+This is demand-driven cross-model reclamation, not globally optimal
+victim selection or simultaneous multi-model execution. Reports count
+window requests, pressure windows, actual reclaimed bytes and final
+per-catalog backing. The existing slice-admission mode is unchanged.

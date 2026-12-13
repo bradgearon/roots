@@ -31,6 +31,7 @@ struct options {
     std::string page_policy_b="lru";
     bool page_pack_b=false,page_batch_b=false,page_resident_fast_b=false;
     int global_page_mib=0;
+    bool global_window=false;
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
     std::shared_ptr<live_global_pool> global_page;
 #endif
@@ -53,7 +54,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -69,6 +70,7 @@ options parse(int argc,char** argv){
         else if(k=="--native-ffn-down-b")o.native_ffn_down_b=v;
         else if(k=="--native-ffn-b")o.native_ffn_b=number(v,0,1)!=0;
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
+        else if(k=="--global-window")o.global_window=number(v,0,1)!=0;
         else if(k=="--global-page-mib")o.global_page_mib=number(v,1,32768);
         else if(k=="--page-batch-b")o.page_batch_b=number(v,0,1)!=0;
         else if(k=="--page-resident-fast-b")o.page_resident_fast_b=number(v,0,1)!=0;
@@ -115,6 +117,8 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.global_window&&(!o.global_page_mib||o.page_prefetch_b||o.page_policy_b!="next-use"))
+        throw std::invalid_argument("global window admission requires global paging, next-use and no prefetch");
     if(o.global_page_mib){
         if(o.page_mode_b!="weights"||o.global_page_mib<o.page_budget_b_mib||o.page_pin_b_mib||o.layers<=0||!o.map.empty()||o.native_pair_b||o.native_ffn_b||o.native_stream_b)
             throw std::invalid_argument("global paging requires two stock dense Gemma catalogs, weights mode, no fixed pins/native overrides, global cap >= local cap");
@@ -386,6 +390,10 @@ public:
     uint64_t global_restores()const{return paging_->restore_count();}
     uint64_t global_evictions()const{return paging_->cross_evictions();}
     void global_trim(uint64_t cap){llama_synchronize(ctx_.get());paging_->trim_inactive(cap);}
+    void global_link(live_session& peer){paging_->link_peer(*peer.paging_);}
+    uint64_t global_window_requests()const{return paging_->window_requests();}
+    uint64_t global_window_pressure()const{return paging_->window_pressure();}
+    uint64_t global_window_reclaimed()const{return paging_->window_reclaimed();}
 #endif
     void reset(){
         ++trace_round_;trace_decode_=0;
@@ -524,6 +532,9 @@ void interleave(const options& o){
 #endif
     live_session other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    if(global&&o.global_window){a.global_link(other);other.global_link(a);}
+#endif
     if(shared_budget){
         if(!a.selected_charge()||!other.selected_charge()||
            a.selected_charge()>shared_budget||other.selected_charge()>shared_budget||
@@ -560,7 +571,7 @@ void interleave(const options& o){
             if(global){
                 global_verify();
                 auto* victim=session==&a?&other:&a;
-                victim->global_trim(global->budget-session->global_allowance());
+                if(!o.global_window)victim->global_trim(global->budget-session->global_allowance());
                 global_verify();++global_requests;return;
             }
 #endif
@@ -750,6 +761,14 @@ void interleave(const options& o){
                 <<" requests="<<global_requests<<" cross_evictions="<<a.global_evictions()+other.global_evictions()
                 <<" creates="<<stats[2]-global_start[2]<<" reuses="<<stats[3]-global_start[3]
                 <<" releases="<<stats[4]-global_start[4]<<std::endl;
+            if(o.global_window){
+                const auto requests=a.global_window_requests()+other.global_window_requests();
+                const auto pressure=a.global_window_pressure()+other.global_window_pressure();
+                if(!requests||pressure>requests)throw std::runtime_error("global window coverage");
+                std::cout<<"live_global_window validated=yes round="<<round<<" window_requests="<<requests
+                    <<" pressure_windows="<<pressure<<" reclaimed_bytes="<<a.global_window_reclaimed()+other.global_window_reclaimed()
+                    <<" final_a_bytes="<<a.global_backed()<<" final_b_bytes="<<other.global_backed()<<std::endl;
+            }
         }
 #endif
         if(shared_budget){
