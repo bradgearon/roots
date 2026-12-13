@@ -387,3 +387,21 @@ setup, probe and total times; use `devstral-startup-pair.py --stage reserve
 controls. This does not remove actual context allocation, model loading,
 or GPU activation readbacks. Do not treat probe savings as measured until
 the paired hardware run passes.
+
+## Merged early GPU QKV/transformer graph
+
+Reserve A/B: all three pairs qualified; ordinary median reserve 24.796 ms,
+fast 14.378 ms, paired launch savings only 4.666 ms. Keep optional.
+The next experiment uses one GPU graph instead of two per early GPU
+layer (`--early-gpu-fused`). QKV tensors are now graph-local matmul
+results, reshaped directly into attention operands. No QKV readback or
+re-upload and no duplicate activation input upload. Validate every QKV
+weight's shape and device, plus every graph operation. All layer output
+and required KV readbacks remain for the existing registry and exact
+comparison. Failures stop the early prefix, not ordinary inference.
+Qualify with the diagnostic mode first (no compact/reuse); the smoke
+reports retired fused layers, logical transfers avoided, and exact live
+comparison. For the 27-token 29-GPU-layer case the expected elided
+payload is 54,521,856 bytes (not measured physical PCIe traffic).
+This does not yet keep consecutive layer boundaries GPU-resident or
+separate the compute queue from the ingress callback.

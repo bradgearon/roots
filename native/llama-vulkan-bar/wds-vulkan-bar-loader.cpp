@@ -248,7 +248,10 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
 // attention, no mutation of the live request's KV cache.
 early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         const std::vector<float>& embedding,const std::vector<float>& qkv,size_t n,
-        std::chrono::steady_clock::time_point epoch,bool trace=false,ggml_backend_dev_t destination=nullptr){
+        std::chrono::steady_clock::time_point epoch,bool trace=false,ggml_backend_dev_t destination=nullptr,
+        const std::vector<ggml_tensor*>* fused_qkv=nullptr){
+    if(fused_qkv&&(!destination||trace||fused_qkv->size()!=4||!qkv.empty()))
+        throw std::runtime_error("early fused GPU QKV eligibility");
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
     if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
@@ -260,7 +263,7 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         throw std::runtime_error("early layer unresolved attention scale");
     const int64_t width=w[1]->ne[0],ff=w[2]->ne[1];
     if(width<=0||width>65536||ff<=0||ff>262144||
-       embedding.size()!=size_t(width)*n||qkv.size()!=size_t(d*(h+2*hk))*n||
+       embedding.size()!=size_t(width)*n||(!fused_qkv&&qkv.size()!=size_t(d*(h+2*hk))*n)||
        w[1]->type!=GGML_TYPE_F32||w[1]->ne[1]!=1||
        w[0]->ne[0]!=d*h||w[0]->ne[1]!=width||
        w[2]->ne[0]!=width||w[3]->ne[0]!=width||w[3]->ne[1]!=ff||
@@ -278,13 +281,34 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
            !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(t->buffer)))
             throw std::runtime_error("early layer weight buffer unsupported");
     }
-    ggml_context_ptr ctx(ggml_init({96*ggml_tensor_overhead()+ggml_graph_overhead_custom(128,false)+4096,nullptr,true}));
+    if(fused_qkv){
+        for(size_t i=0;i<4;++i){
+            auto* t=(*fused_qkv)[i];
+            const int64_t rows=i==0?1:i==1?d*h:d*hk;
+            if(!t||!t->buffer||!t->data||t->view_src||t->op!=GGML_OP_NONE||
+               !ggml_is_contiguous(t)||t->ne[0]!=width||t->ne[1]!=rows||
+               t->ne[2]!=1||t->ne[3]!=1||(i==0&&t->type!=GGML_TYPE_F32)||
+               ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer))!=destination||
+               !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(t->buffer)))
+                throw std::runtime_error("early fused GPU QKV weight shape/buffer");
+        }
+    }
+    ggml_context_ptr ctx(ggml_init({112*ggml_tensor_overhead()+ggml_graph_overhead_custom(128,false)+4096,nullptr,true}));
     if(!ctx)throw std::runtime_error("early layer graph context");
     auto* c=ctx.get();
     auto* x=ggml_new_tensor_2d(c,GGML_TYPE_F32,width,n);
-    auto* q0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,h,n);
-    auto* k0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
-    auto* v0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
+    ggml_tensor * q0=nullptr,* k0=nullptr,* v0=nullptr;
+    if(fused_qkv){
+        const auto& p=*fused_qkv;
+        auto* normalized=ggml_mul(c,ggml_rms_norm(c,x,spec.eps),p[0]);
+        q0=ggml_reshape_3d(c,ggml_mul_mat(c,p[1],normalized),d,h,n);
+        k0=ggml_reshape_3d(c,ggml_mul_mat(c,p[2],normalized),d,hk,n);
+        v0=ggml_reshape_3d(c,ggml_mul_mat(c,p[3],normalized),d,hk,n);
+    }else{
+        q0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,h,n);
+        k0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
+        v0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
+    }
     auto* pos=ggml_new_tensor_1d(c,GGML_TYPE_I32,n);
     // Match llama_kv_cache::get_n_kv for a fresh single sequence.
     // The probe admits at most 128 tokens; live KV views pad to 256.
@@ -333,10 +357,12 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(c,backend.get()));
     if(!buffer)throw std::runtime_error("early layer graph allocation");
     ggml_backend_tensor_set(x,embedding.data(),0,ggml_nbytes(x));
-    size_t offset=0;
-    for(auto* t:{q0,k0,v0}){
-        ggml_backend_tensor_set(t,qkv.data()+offset,0,ggml_nbytes(t));
-        offset+=ggml_nbytes(t)/sizeof(float);
+    if(!fused_qkv){
+        size_t offset=0;
+        for(auto* t:{q0,k0,v0}){
+            ggml_backend_tensor_set(t,qkv.data()+offset,0,ggml_nbytes(t));
+            offset+=ggml_nbytes(t)/sizeof(float);
+        }
     }
     std::vector<int32_t> positions(n);
     std::vector<float> masks(n*nk,-INFINITY);
@@ -529,9 +555,17 @@ struct raw_tensor_observer {
                     try{
                         const auto& x=i?self.gpu_chain[i-1].result.values:previous.get().values;
                         const auto n=self.embedding_tokens.size();
-                        const auto q=roots_compute_qkv(stage.spec.qkv,stage.spec.layer.eps,x,n,self.started,stage.device);
-                        stage.result=roots_compute_layer(stage.spec.layer,x,q.values,n,self.started,false,stage.device);
-                        stage.result.start_ms=q.start_ms;
+                        if(enabled("WDS_NVME_EARLY_GPU_FUSED")){
+                            stage.result=roots_compute_layer(stage.spec.layer,x,{},n,self.started,false,stage.device,&stage.spec.qkv);
+                            const size_t bytes=size_t(stage.spec.layer.head_dim)*
+                                size_t(stage.spec.layer.heads+2*stage.spec.layer.kv_heads)*n*sizeof(float);
+                            std::fprintf(stderr,"roots early GPU fused: layer=%zu qkv_readback_elided=%zu qkv_upload_elided=%zu input_upload_elided=%zu\n",
+                                self.chain.size()+1+i,bytes,bytes,x.size()*sizeof(float));
+                        }else{
+                            const auto q=roots_compute_qkv(stage.spec.qkv,stage.spec.layer.eps,x,n,self.started,stage.device);
+                            stage.result=roots_compute_layer(stage.spec.layer,x,q.values,n,self.started,false,stage.device);
+                            stage.result.start_ms=q.start_ms;
+                        }
                         stage.finish_ms=now();
                     }catch(const std::exception& ex){
                         stage.result={};
