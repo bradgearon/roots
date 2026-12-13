@@ -47,6 +47,7 @@ bool enabled(const char * key) {
     return v && std::strcmp(v,"1")==0;
 }
 thread_local wds_sector_scope * active_sector_scope=nullptr;
+thread_local wds_rootsmap_host_scope * roots_host_scope=nullptr;
 bool trace_enabled() { return enabled("WDS_NVME_TRACE"); }
 // Dense GGUF layer names carry execution-order information. Unknown
 // global tensors are kept ahead of the final output, after embeddings.
@@ -129,6 +130,8 @@ using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
 using gpu_local_info = bool (*)(ggml_backend_buffer_t,const ggml_tensor *,size_t *);
 using gpu_allocate=ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t,size_t);
 using gpu_publish=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *);
+using gpu_publish_mixed=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *,
+    const wds_vk_host_range *,size_t,const uint64_t *,wds_vk_mixed_stats *);
 bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&(enabled("WDS_LLAMA_VULKAN_BAR_VERIFY")||enabled("WDS_NVME_GPU_PUBLICATION_FAST"));}
 bool gpu_local_requested(){return enabled("WDS_NVME_DEVICE_LOCAL")&&gpu_publication_requested()&&
     !enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");}
@@ -857,6 +860,7 @@ struct wds_vulkan_bar_loader::impl {
             }
             merged.push_back(r);
         }
+        std::vector<uint64_t> priorities(merged.size(),0);
         if(enabled("WDS_NVME_LOAD_LAYER_ORDER")){
             // Maintain the already validated and coalesced extents.
             // Rank each extent by the earliest layer it actually covers.
@@ -876,7 +880,7 @@ struct wds_vulkan_bar_loader::impl {
             std::stable_sort(ranked.begin(),ranked.end(),[](const auto & a,const auto & b){
                 return a.first!=b.first?a.first<b.first:a.second.file_offset<b.second.file_offset;
             });
-            for(size_t i=0;i<ranked.size();++i)merged[i]=ranked[i].second;
+            for(size_t i=0;i<ranked.size();++i){merged[i]=ranked[i].second;priorities[i]=ranked[i].first;}
             std::fprintf(stderr,"roots startup order: target=gpu ranges=%zu policy=layer\n",merged.size());
         }else std::sort(merged.begin(),merged.end(),[](const auto&a,const auto&b){return a.file_offset<b.file_offset;});
         auto reg=pool_registry(ggml_backend_buffer_get_type(pending.front().tensor->buffer));
@@ -884,9 +888,52 @@ struct wds_vulkan_bar_loader::impl {
         wds_vk_gpu_stats got{};
         int status=0;
         const auto io_start=std::chrono::steady_clock::now();
+        auto * scope=roots_host_scope;
+        const bool tracked=scope&&enabled("WDS_NVME_SHARED_STORAGE");
+        if(tracked)for(const auto& r:pending)scope->publication.emplace(r.tensor,false);
         if(compatible&&publish&&!merged.empty()&&source.valid()&&!direct_failed&&
-            config.depth>=2&&config.depth%2==0&&config.chunk%65536==0)
-            status=publish(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got);
+            config.depth>=2&&config.depth%2==0&&config.chunk%65536==0){
+            if(scope&&scope->shared_pending){
+                auto mixed=reg?reinterpret_cast<gpu_publish_mixed>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_publish_mixed_v1")):nullptr;
+                std::vector<wds_vk_host_range> hosts;
+                uint64_t expected=0,cpu_bytes=0;size_t cpu_tensors=0;
+                BY_HANDLE_FILE_INFORMATION x{},y{};
+                auto actual=reinterpret_cast<HANDLE>(_get_osfhandle(scope->original->file_id()));
+                const bool identity=GetFileInformationByHandle(source.h,&x)&&GetFileInformationByHandle(actual,&y)&&same_file(x,y);
+                if(mixed&&identity){
+                    for(const auto& h:scope->plan){
+                        auto* t=h.tensor;const size_t n=ggml_nbytes(t);
+                        if(!wds_rootsmap_host_tensor(t)||!n||h.offset>scope->original->size()||n>scope->original->size()-h.offset)
+                            throw std::runtime_error("shared host tensor eligibility");
+                        const auto ptr=reinterpret_cast<uintptr_t>(t->data),base=reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+                        const size_t capacity=ggml_backend_buffer_get_size(t->buffer);
+                        if(!base||ptr<base||ptr-base>capacity||n>capacity-(ptr-base)||n>UINTPTR_MAX-ptr||n>UINT64_MAX-expected)
+                            throw std::runtime_error("shared host tensor bounds");
+                        expected+=n;
+                        if(ggml_backend_buffer_get_type(t->buffer)==ggml_backend_cpu_buffer_type()){cpu_bytes+=n;++cpu_tensors;}
+                        hosts.push_back({t->data,h.offset,n,enabled("WDS_NVME_LOAD_LAYER_ORDER")?roots_layer_rank(t):0});
+                    }
+                    wds_vk_mixed_stats result{};
+                    status=mixed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
+                        hosts.data(),hosts.size(),priorities.data(),&result);
+                    if(status==1){
+                        if(result.host_bytes!=expected||result.ranges_published!=hosts.size()+merged.size())
+                            throw std::runtime_error("shared host publication accounting mismatch");
+                        scope->shared_pending=false;scope->shared_used=true;scope->loaded=true;scope->joined=true;
+                        for(const auto& h:scope->plan)scope->publication.at(h.tensor)=true;
+                        if(cpu_bytes)std::fprintf(stderr,"WDS Vulkan RootsMap CPU: bytes=%llu tensors=%zu\n",(unsigned long long)cpu_bytes,cpu_tensors);
+                    }
+                }
+                if(status==0){
+                    // Unsupported before admission only: use established
+                    // separate readers. A failure after admission is fatal.
+                    scope->shared_pending=false;
+                    scope->task=std::async(std::launch::async,[scope]{return wds_rootsmap_host_load(*scope->original,scope->plan);});
+                    std::fprintf(stderr,"roots shared storage fallback: mixed ingress not admitted\n");
+                }
+            }
+            if(status==0)status=publish(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got);
+        }
         if(status<0)throw std::runtime_error("Device-local GPU publication failed after admission");
         const auto duration=std::chrono::steady_clock::now()-io_start;
         if(status==1){
@@ -917,6 +964,9 @@ struct wds_vulkan_bar_loader::impl {
             if(status==1){accepted+=n;edges+=r.bytes-n;aligned_eligible+=n;unaligned_bytes+=r.bytes-n;
                 fast_bytes+=r.bytes;++tensors;++envelope_tensors;envelope_weight_bytes+=n;}
             else{fallback+=r.bytes;++skipped;}
+            // Bulk DMA has been acquired by compute; synchronous tensor_set
+            // has also published any uncovered tail. Not before either.
+            if(tracked)scope->publication.at(r.tensor)=true;
         }
         planned_tensors+=pending.size();planned_spans+=merged.size();
         std::fprintf(stderr,"WDS Vulkan device-local publication: status=%d tensors=%zu gpu_bytes=%llu\n",
@@ -1306,9 +1356,6 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
 }
 
 
-namespace {
-thread_local wds_rootsmap_host_scope * roots_host_scope=nullptr;
-}
 wds_rootsmap_host_scope::wds_rootsmap_host_scope(llama_model_loader & ml,const std::vector<ggml_context *> & contexts,bool mlock) {
     previous=roots_host_scope;
     if(enabled("WDS_NVME_PARALLEL_HOST") && enabled("WDS_NVME_ROOTSMAP_HOST") &&
@@ -1324,12 +1371,21 @@ wds_rootsmap_host_scope::wds_rootsmap_host_scope(llama_model_loader & ml,const s
         if(!plan.empty()){
             original=ml.files.at(0).get();
             started=std::chrono::steady_clock::now();
-            task=std::async(std::launch::async,[this]{return wds_rootsmap_host_load(*original,plan);});
+            if(enabled("WDS_NVME_SHARED_STORAGE")){
+                shared_pending=true;
+                for(const auto& h:plan)publication.emplace(h.tensor,false);
+            }else task=std::async(std::launch::async,[this]{return wds_rootsmap_host_load(*original,plan);});
         }
     }
     roots_host_scope=this;
 }
 bool wds_rootsmap_host_scope::join(){
+    if(shared_pending){
+        // No eligible GPU batch consumed the combined plan. Complete host
+        // publication using the existing synchronous path, never skip it.
+        shared_pending=false;loaded=wds_rootsmap_host_load(*original,plan);joined=true;
+        std::fprintf(stderr,"roots shared storage fallback: no eligible GPU batch\n");
+    }
     if(!joined && task.valid()){
         const auto begin=std::chrono::steady_clock::now();
         loaded=task.get();joined=true;
@@ -1338,7 +1394,15 @@ bool wds_rootsmap_host_scope::join(){
             plan.size(),int(loaded),std::chrono::duration<double,std::milli>(now-started).count(),
             std::chrono::duration<double,std::milli>(now-begin).count());
     }
+    if(loaded&&enabled("WDS_NVME_SHARED_STORAGE"))
+        for(const auto& h:plan)publication.at(h.tensor)=true;
     return loaded;
+}
+void wds_rootsmap_host_scope::require_publication() const {
+    if(!enabled("WDS_NVME_SHARED_STORAGE")||publication.empty())return;
+    size_t ready=0;for(const auto& item:publication)if(item.second)++ready;
+    std::fprintf(stderr,"roots tensor readiness: tracked=%zu ready=%zu shared=%d\n",publication.size(),ready,int(shared_used));
+    if(ready!=publication.size())throw std::runtime_error("model tensor publication dependency unsatisfied");
 }
 wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     if(task.valid())task.wait();

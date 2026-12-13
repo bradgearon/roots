@@ -13,6 +13,7 @@
 namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
+    bytes host_bytes=0,host_unbuffered=0,host_buffered=0,host_requests=0,published_ranges=0;
     std::size_t peak_gpu_pending=0,peak_slots_busy=0,peak_io_bytes=0;
     bytes fence_timeouts=0;
     double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;
@@ -61,7 +62,7 @@ class vulkan_host_ingress {
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
-    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;};
+    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;unsigned char * host_dest=nullptr;size_t publication_id=SIZE_MAX;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
         return (n+a-1)/a*a;
@@ -190,6 +191,23 @@ class vulkan_host_ingress {
             scheduler=std::make_unique<striped_read_scheduler>(lane_count);
             for(size_t i=0;i<pieces.size();++i)scheduler->add(pieces[i].lane,i,pieces[i].length);
         }
+        // Track destination publication, not merely completion of ReadFile.
+        // A range can span several shards and several independently retiring slots.
+        std::vector<bytes> expected,completed;
+        for(const auto& p:pieces)if(p.publication_id!=SIZE_MAX){
+            if(p.publication_id>=1048576)throw std::length_error("publication id");
+            if(expected.size()<=p.publication_id)expected.resize(p.publication_id+1);
+            if(p.length>UINT64_MAX-expected[p.publication_id])throw std::length_error("publication size");
+            expected[p.publication_id]+=p.length;
+        }
+        completed.resize(expected.size());
+        auto published=[&](const piece& p){
+            if(p.publication_id==SIZE_MAX)return;
+            auto& n=completed.at(p.publication_id);
+            if(p.length>expected[p.publication_id]-n)throw std::runtime_error("duplicate publication");
+            n+=p.length;
+            if(n==expected[p.publication_id])++r.published_ranges;
+        };
         auto occupancy=[&]{
             r.peak_pending=std::max(r.peak_pending,reading);
             r.peak_gpu_pending=std::max(r.peak_gpu_pending,copying);
@@ -254,7 +272,18 @@ class vulkan_host_ingress {
             if(!ok||got!=p.length)throw std::runtime_error("rolling host read failed: "+std::to_string(ok?ERROR_HANDLE_EOF:error));
             (p.unbuffered?r.unbuffered:r.buffered)+=got;
             if(scheduler)scheduler->complete(p.lane,got);
-            if(mode!=pass::storage_only)submit_copy(j);return true;
+            if(mode!=pass::storage_only){
+                if(p.host_dest){
+                    // Same bounded staging slot as GPU reads. CPU publication
+                    // finishes before the slot becomes reusable.
+                    std::memcpy(p.host_dest,host_+host_size(bytes(j)*chunk_),got);
+                    MemoryBarrier();
+                    r.host_bytes+=got;++r.host_requests;
+                    (p.unbuffered?r.host_unbuffered:r.host_buffered)+=got;
+                    published(p);
+                }else submit_copy(j);
+            }
+            return true;
         };
         auto cancel_and_join=[&]() noexcept{
             for(auto& s:rolling_slots_)if(s.state==slot_state::reading)(void)CancelIoEx(s.file,&s.ov);
@@ -287,6 +316,7 @@ class vulkan_host_ingress {
                                 r.gpu_submit_to_retire_max_ms=std::max(r.gpu_submit_to_retire_max_ms,age);
                             }
                             r.gpu_bytes+=pieces[s.piece_index].length;
+                            published(pieces[s.piece_index]);
                             s.state=slot_state::free;--copying;progress=true;
                         }else if(status!=VK_NOT_READY)vk_check(status);
                     }
@@ -334,6 +364,7 @@ class vulkan_host_ingress {
                 }
             }
         }catch(...){cancel_and_join();throw;}
+        if(mode==pass::combined && completed!=expected)throw std::runtime_error("incomplete destination publication");
         if(scheduler){
             for(size_t i=0;i<scheduler->size();++i){
                 if(scheduler->planned(i)!=scheduler->completed(i))
@@ -393,7 +424,7 @@ public:
     // references, validates allocation bounds/ownership, and supplies an
     // exclusive model-load synchronization scope. This does not allocate
     // destination memory or perform the cross-family compute handoff.
-    struct native_range {bytes file_offset;VkBuffer buffer;bytes buffer_offset,length;};
+    struct native_range {bytes file_offset;VkBuffer buffer;bytes buffer_offset,length;unsigned char * host_dest=nullptr;uint64_t priority=0;size_t publication_id=SIZE_MAX;};
     // Synthetic publication into caller-owned, unused allocations.
     // No file read, no readback, no retained model contents. Every
     // destination byte will be replaced by the actual loader.
@@ -469,13 +500,14 @@ public:
     gpu_ingress_result load_native_sources(const std::vector<native_source_range>& ranges){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||ranges.empty())throw std::invalid_argument("multi-source rolling ingress configuration");
-        std::vector<piece> pieces;bytes total=0;
+        std::vector<piece> pieces;bytes total=0,host_total=0;
         std::vector<std::pair<HANDLE,bytes>> sizes;
         for(const auto& entry:ranges){
             const auto& r=entry.range;const auto alignment=entry.alignment;const auto file=entry.file;
             if(!file||file==INVALID_HANDLE_VALUE||!alignment||alignment>chunk_||chunk_%alignment||
-               reinterpret_cast<uintptr_t>(host_)%alignment||!r.buffer||!r.length||
-               r.file_offset%alignment||r.length%alignment||r.buffer_offset%4||r.length%4||
+               reinterpret_cast<uintptr_t>(host_)%alignment||(!r.buffer&&!r.host_dest)||(r.buffer&&r.host_dest)||!r.length||
+               r.file_offset%alignment||r.length%alignment||(!r.host_dest&&(r.buffer_offset%4||r.length%4))||
+               (r.host_dest&&r.length>UINTPTR_MAX-reinterpret_cast<uintptr_t>(r.host_dest))||
                r.length>UINT64_MAX-r.buffer_offset||r.length>UINT64_MAX-total)
                 throw std::invalid_argument("multi-source GPU ingress range");
             auto found=std::find_if(sizes.begin(),sizes.end(),[&](const auto& p){return p.first==file;});
@@ -486,11 +518,12 @@ public:
             }
             if(r.file_offset>found->second||r.length>found->second-r.file_offset)
                 throw std::invalid_argument("multi-source file bounds");
-            total+=r.length;
+            total+=r.length;if(r.host_dest)host_total+=r.length;
             for(bytes at=0;at<r.length;){
                 auto k=std::min<bytes>(chunk_,r.length-at);
                 if(pieces.size()>=1048576)throw std::length_error("multi-source plan too large");
-                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file,entry.lane});at+=k;
+                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file,entry.lane,
+                    r.host_dest?r.host_dest+at:nullptr,r.publication_id});at+=k;
             }
         }
         gpu_ingress_result result(address{});
@@ -498,8 +531,8 @@ public:
         const auto start=clock::now();
         rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result);
         result.ingress_ms=ms(start);
-        if(result.gpu_bytes!=total||result.unbuffered+result.buffered!=total)
-            throw std::runtime_error("multi-source GPU ingress incomplete");
+        if(result.gpu_bytes!=total-host_total||result.host_bytes!=host_total||result.unbuffered+result.buffered!=total)
+            throw std::runtime_error("multi-source destination ingress incomplete");
         return result;
     }
     gpu_ingress_result load(fabric& f,const std::string& hw,const std::filesystem::path& path,const ingress_initializer& init={},bool diagnose=false){

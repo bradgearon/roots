@@ -43,13 +43,15 @@ struct wds_rootsmap_host_scope {
     const llama_file * original=nullptr;
     std::vector<wds_rootsmap_host_range> plan;
     std::future<bool> task;
-    bool loaded=false, joined=false;
+    bool loaded=false, joined=false, shared_pending=false, shared_used=false;
+    std::unordered_map<const ggml_tensor *,bool> publication;
+    void require_publication() const;
     std::chrono::steady_clock::time_point started;
     wds_rootsmap_host_scope(llama_model_loader &,const std::vector<ggml_context *> &,bool mlock);
     ~wds_rootsmap_host_scope();
     wds_rootsmap_host_scope(const wds_rootsmap_host_scope &)=delete;
     wds_rootsmap_host_scope & operator=(const wds_rootsmap_host_scope &)=delete;
-    bool active()const{return task.valid();}
+    bool active()const{return task.valid()||shared_pending;}
     bool join();
 };
 bool wds_rootsmap_host_load_or_join(const llama_file &,const std::vector<wds_rootsmap_host_range> &);

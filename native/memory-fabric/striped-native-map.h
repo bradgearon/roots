@@ -24,7 +24,8 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
     }
     using request=vulkan_host_ingress::native_source_range;
     std::vector<std::vector<request>> lanes(files.size());size_t count=0;
-    for(const auto& r:ranges){
+    for(size_t range_id=0;range_id<ranges.size();++range_id){
+        const auto& r=ranges[range_id];
         check_range(m.size,r.file_offset,r.length);
         auto it=std::lower_bound(m.regions.begin(),m.regions.end(),r.file_offset,
             [](const region& x,bytes v){return x.logical+x.length<=v;});
@@ -35,7 +36,7 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
             auto& source=*files[it->lane];
             const bytes k=std::min(end-at,it->logical+it->length-at);
             const bytes src=it->physical+at-it->logical,dst=r.buffer_offset+at-r.file_offset;
-            if(dst%4||k%4)throw std::runtime_error("RootsMap extent alignment");
+            if(!r.host_dest&&(dst%4||k%4))throw std::runtime_error("RootsMap extent alignment");
             const auto align=source.alignment();
             const bool raw=align>=4&&align<=65536&&chunk%align==0&&src%4==0;
             const bytes head=raw?std::min(k,(align-src%align)%align):k;
@@ -45,7 +46,8 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
                     auto len=std::min<bytes>(chunk,n);
                     if(++count>1048576)throw std::length_error("RootsMap request limit");
                     lanes[it->lane].push_back({unbuffered?source.unbuffered_handle():source.buffered_handle(),
-                        unbuffered?align:size_t(1),{s,r.buffer,d,len},it->lane});
+                        unbuffered?align:size_t(1),{s,r.buffer,d,len,
+                            r.host_dest?r.host_dest+(d-r.buffer_offset):nullptr,r.priority,range_id},it->lane});
                     s+=len;d+=len;n-=len;
                 }
             };

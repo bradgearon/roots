@@ -134,10 +134,14 @@ static int wds_vk_gpu_cache_trim(ggml_backend_dev_t device) {
     }catch(...){return -1;}
 }
 static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
-                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,bool prewarm) {
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,bool prewarm,
+                              const wds_vk_host_range * hosts=nullptr,size_t host_count=0,
+                              const uint64_t * gpu_priorities=nullptr,wds_vk_mixed_stats * mixed=nullptr) {
     using namespace roots::memory;
     if(!stats||!ranges||!count||count>8192||!alignment||!chunk||chunk%alignment||(!prewarm&&!file))return 0;
     *stats={};
+    if(host_count&&(!hosts||!mixed||!gpu_priorities||prewarm||host_count>8192))return 0;
+    if(mixed)*mixed={};
     vk_device dev;
     std::vector<vk_buffer> retained;
     std::vector<vulkan_host_ingress::native_range> plan;
@@ -159,7 +163,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             if(!dev)dev=buf->device;
             if(dev!=buf->device||dev->uma||!dev->transfer_queue||!dev->compute_queue)return 0;
             if(dev->transfer_queue->queue_family_index!=dev->compute_queue->queue_family_index&&!buf->wds_concurrent_weight)return 0;
-            retained.push_back(buf);plan.push_back({r.file_offset,static_cast<VkBuffer>(buf->buffer),r.buffer_offset,r.bytes});
+            retained.push_back(buf);plan.push_back({r.file_offset,static_cast<VkBuffer>(buf->buffer),r.buffer_offset,r.bytes,nullptr,gpu_priorities?gpu_priorities[j]:0});
         }
         // No concurrent writes to overlapping physical ranges. The planner
         // normally unions shared sector envelopes before reaching this hook.
@@ -169,6 +173,21 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         });
         for(size_t j=1;j<sorted.size();++j)if(sorted[j-1].buffer==sorted[j].buffer&&
             sorted[j].buffer_offset-sorted[j-1].buffer_offset<sorted[j-1].length)return 0;
+        if(host_count){
+            std::vector<std::pair<uintptr_t,uintptr_t>> spans;
+            spans.reserve(host_count);
+            for(size_t j=0;j<host_count;++j){
+                const auto& h=hosts[j];const auto ptr=reinterpret_cast<uintptr_t>(h.destination);
+                if(!ptr||!h.bytes||h.bytes>UINTPTR_MAX-ptr||h.bytes>UINT64_MAX-h.file_offset)return 0;
+                spans.emplace_back(ptr,ptr+h.bytes);
+                plan.push_back({h.file_offset,VK_NULL_HANDLE,0,h.bytes,static_cast<unsigned char*>(h.destination),h.priority});
+            }
+            std::sort(spans.begin(),spans.end());
+            for(size_t j=1;j<spans.size();++j)if(spans[j].first<spans[j-1].second)return 0;
+            std::stable_sort(plan.begin(),plan.end(),[](const auto& a,const auto& b){
+                return a.priority!=b.priority?a.priority<b.priority:a.file_offset<b.file_offset;
+            });
+        }
     }catch(...){return 0;}
     std::lock_guard<std::recursive_mutex> lock(dev->mutex);
     auto& transfer=*dev->transfer_queue;auto& compute=*dev->compute_queue;
@@ -227,10 +246,16 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 if(striped::same_windows_file(identity.value,static_cast<HANDLE>(file))){
                     result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk);
                     std::fprintf(stderr,"WDS Vulkan RootsMap ingress: bytes=%llu unbuffered=%llu buffered=%llu submissions=%llu rolling_ms=%.3f%c",
-                        (unsigned long long)result.gpu_bytes,(unsigned long long)result.unbuffered,
-                        (unsigned long long)result.buffered,(unsigned long long)result.gpu_submissions,result.ingress_ms,10);
-                }else result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
-            }else result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+                        (unsigned long long)result.gpu_bytes,(unsigned long long)(result.unbuffered-result.host_unbuffered),
+                        (unsigned long long)(result.buffered-result.host_buffered),(unsigned long long)result.gpu_submissions,result.ingress_ms,10);
+                }else {
+                    if(host_count)throw std::runtime_error("shared RootsMap original mismatch");
+                    result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+                }
+            }else {
+                if(host_count)throw std::runtime_error("shared RootsMap manifest required");
+                result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+            }
         }
         if(prewarm){
             const auto sample=device_fill?std::min<size_t>(64*1024,(static_cast<size_t>(plan.front().length)/depth)&~size_t(3))*depth:0;
@@ -251,7 +276,22 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         const VkFence native_fence=static_cast<VkFence>(fence);
         if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
             throw std::runtime_error("compute queue handoff failed");
-        stats->completed=result.gpu_bytes;stats->requests=result.requests;stats->submissions=result.gpu_submissions;
+        if(host_count){
+            uint64_t expected=0;for(size_t j=0;j<host_count;++j)expected+=hosts[j].bytes;
+            if(result.host_bytes!=expected||result.published_ranges!=plan.size())
+                throw std::runtime_error("shared RootsMap publication incomplete");
+            mixed->host_bytes=result.host_bytes;mixed->host_unbuffered=result.host_unbuffered;
+            mixed->host_buffered=result.host_buffered;mixed->host_requests=result.host_requests;
+            mixed->ranges_published=result.published_ranges;
+            std::fprintf(stderr,"roots shared storage: host_bytes=%llu gpu_bytes=%llu ranges=%llu requests=%llu staging_bytes=%llu elapsed_ms=%.3f\n",
+                (unsigned long long)result.host_bytes,(unsigned long long)result.gpu_bytes,
+                (unsigned long long)result.published_ranges,(unsigned long long)result.requests,
+                (unsigned long long)result.staging_capacity,result.ingress_ms);
+            std::fprintf(stderr,"WDS Vulkan RootsMap host: bytes=%llu unbuffered=%llu buffered=%llu requests=%llu elapsed_ms=%.3f\n",
+                (unsigned long long)result.host_bytes,(unsigned long long)result.host_unbuffered,
+                (unsigned long long)result.host_buffered,(unsigned long long)result.host_requests,result.ingress_ms);
+        }
+        stats->completed=result.gpu_bytes;stats->requests=result.requests-result.host_requests;stats->submissions=result.gpu_submissions;
         stats->peak_pending=result.peak_pending;stats->capacity=static_cast<size_t>(result.staging_capacity);
         stats->ingress_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         stats->peak_pending_bytes=result.peak_io_bytes;
@@ -274,6 +314,12 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
 static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
     return wds_vk_gpu_publish_impl(file,alignment,ranges,count,chunk,depth,budget,stats,false);
+}
+static int wds_vk_gpu_publish_mixed(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,
+                              const wds_vk_host_range * hosts,size_t host_count,const uint64_t * gpu_priorities,wds_vk_mixed_stats * mixed) {
+    if(!host_count)return 0;
+    return wds_vk_gpu_publish_impl(file,alignment,ranges,count,chunk,depth,budget,stats,false,hosts,host_count,gpu_priorities,mixed);
 }
 static int wds_vk_gpu_prewarm(void *,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
@@ -463,6 +509,7 @@ static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
     if (name && strcmp(name,"wds_vk_gpu_prewarm_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prewarm);
+    if (name && strcmp(name,"wds_vk_gpu_publish_mixed_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish_mixed);
     if (name && strcmp(name,"wds_vk_gpu_publish_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);
     if (name && strcmp(name,"wds_vk_bar_buffer_v4")==0) return reinterpret_cast<void *>(wds_vk_bar_buffer);

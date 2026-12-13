@@ -96,6 +96,7 @@ def main():
     p.add_argument("--striped-schedule",choices=("round-robin","adaptive"),default=os.environ.get("WDS_NVME_STRIPED_SCHEDULE","round-robin"))
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
+    p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
     p.add_argument("--inference-timestamps",action="store_true",help="Bounded GPU compute and DMA timestamps")
     p.add_argument("--auto-retained",action="store_true",help="Cap execution pool and retained weights using actual free VRAM")
@@ -127,6 +128,9 @@ def main():
     elif a.chat_max_tokens is not None or a.chat_seed is not None or a.request_index:
         p.error("chat options require a saved request")
     native=a.placement=="native"
+    if a.shared_storage and (not native or a.normal_engine or not a.striped_cpu or a.original_host or a.mapped_gpu or a.gpu_layers=="0"):
+        p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
+    if a.shared_storage: a.parallel_host=True
     if a.threads_batch is None: a.threads_batch=a.threads
     if not 0<=a.threads_batch<=1024 or not 0<=a.threads<=1024:
         p.error("thread counts must be 0..1024")
@@ -241,6 +245,7 @@ def main():
                WDS_NVME_VRAM_RESERVE_MIB=str(a.vram_reserve_mib),
                WDS_NVME_AUTO_ROLLING_MIB=str(a.auto_rolling_mib))
     env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
+    env["WDS_NVME_SHARED_STORAGE"]="1" if a.shared_storage else "0"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -515,6 +520,16 @@ def main():
     report["startup_stage_rows"]=re.findall(r"roots startup stage: ([^\r\n]+)",text)
     report["host_storage_rows"]=re.findall(r"roots host storage: ([^\r\n]+)",text)
     report["load_order_rows"]=re.findall(r"roots startup order: ([^\r\n]+)",text)
+    report["shared_storage_requested"]=a.shared_storage
+    report["shared_storage_rows"]=re.findall(r"roots shared storage: ([^\r\n]+)",text)
+    report["shared_storage_fallback_rows"]=re.findall(r"roots shared storage fallback: ([^\r\n]+)",text)
+    report["tensor_readiness_rows"]=[dict(zip(("tracked","ready","shared"),map(int,row))) for row in
+        re.findall(r"roots tensor readiness: tracked=(\d+) ready=(\d+) shared=([01])",text)]
+    report["shared_storage_observed"]=bool(report["shared_storage_rows"] and any(
+        row["shared"] and row["tracked"]==row["ready"] and row["tracked"]>0 for row in report["tensor_readiness_rows"]))
+    if a.shared_storage and not report["shared_storage_observed"]:
+        report["fast_observed"]=False
+        report["shared_storage_warning"]="Shared publication not qualified; inspect readiness and fallback logs."
     if a.load_order=="layer" and not report["load_order_rows"]:
         report["load_order_warning"]="Layer ordering requested but no native ordering telemetry observed."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()

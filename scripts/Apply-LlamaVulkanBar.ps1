@@ -1343,3 +1343,12 @@ Edit-Source 'src/llama-model.cpp' 'roots_startup_stages_v1' {
 #endif
 '@
 }
+
+
+Edit-Source 'src/llama-model.cpp' 'roots_parallel_host_scope_v1.require_publication();' {
+    param($s)
+    Replace-One $s '    wds_roots_startup_stage("weight_io_complete");' @'
+    roots_parallel_host_scope_v1.require_publication();
+    wds_roots_startup_stage("weight_io_complete");
+'@
+}
