@@ -832,3 +832,86 @@ For a GPU-free native CPU acceptance test:
 This exercises the same fused affine function on CPU, with repeated
 resident buffer mutation and exact return parity. On supported x64
 toolchains the test requires the direct native entry point to execute.
+
+## RFC 0.4: direct RAM, AVX2 and single-pass affine reductions
+
+RAM backing now consists of actual uint32_t storage with exact logical
+byte bounds. Ordinary byte reads, writes and overlapping copies remain
+supported, including non-word-sized allocations. Typed arithmetic obtains
+an aligned, bounded word pointer only while inside the fabric lock and
+only from the RAM allocation provider. No pointer escapes the callback.
+The direct path covers fill, affine, sum and resident-register arithmetic.
+Non-RAM backing and the staging A/B mode retain the bounded chunk path.
+
+The native CPU emitter generates scalar and AVX2 affine entries, AVX2
+unsigned u64 sum entries, and specialized affine+sum entries for marked
+pairs. It directly emits instruction bytes linked into normal executable
+text. AVX2 processes eight u32 words per iteration, widens both vector
+halves to u64 before accumulating, and handles residual words without
+overreading. CPUID and OS extended-state checks gate AVX2 execution;
+scalar/generic fallback remains available. The C++ runtime is still
+responsible for allocation, ownership, dispatch and non-specialized
+operations. AVX-512 and multi-core scheduling are not part of this change.
+
+At -O3 the compiler marks adjacent exec / reduce_reg commands in the
+same graph with identical object, offset, extent and descriptor geometry,
+each occupying its own stage. Both commands remain in the compiled plan
+and dependency model for safe fallback. RAM can mutate and sum in one
+pass; CUDA emits a single graph-stage opcode that performs the affine
+operation and accumulates each transformed word before block reduction.
+The private register slot is reset as usual and the descriptor cache /
+CUDA Graph replay support the fused opcode. No intermediate observer is
+crossed, no approximate reduction is introduced, and no global sync is
+needed inside the fused kernel. CPU fallback on older systems can execute
+the separate scalar native affine and generic reduction. The unfused
+paths remain available. CUDA serial dispatch remains unfused.
+
+The qualified resident fixture should now emit one affine_reduce_pairs
+marker, four native CPU entries on a supported x64 RAM build (scalar
+affine, AVX2 affine, AVX2 fused and AVX2 sum), and one fused GPU stage.
+Expected structural reduction on this fixture: 3 to 2 logical payload
+accesses per word; two CUDA kernel nodes to one. This is not a claim about
+measured DRAM traffic or speedup.
+
+Rebuild the existing CPU and CUDA resident configurations:
+
+    cmake --build build/rfc03-cpu --config Release
+    ctest --test-dir build/rfc03-cpu -C Release --output-on-failure
+    cmake --build build/rfc03-cuda --config Release
+    ctest --test-dir build/rfc03-cuda -C Release --output-on-failure
+
+The native-cpu-code-contract test executes the linked generated functions
+at zero, short, vector-sized and non-vector-sized counts, with unaligned
+vector addresses, high-bit words and sentinel boundaries. Resident tests
+compare fused and unfused results, including staged scalar fallback.
+CUDA hardware CTest requires actual fusion at O3 and actual warm graph
+replay; it also tests the unfused route. Use absolute ROOTS_PROGRAM paths
+if setting up a fresh build.
+
+Run the controlled same-program benchmark (AVX2-capable CPU required):
+
+    python native/docker-fabric/benchmark-rfc04.py --cpu build/rfc03-cpu/Release/rfc-library-check.exe --cuda build/rfc03-cuda/Release/rfc-library-check.exe --iterations 10000
+
+Each mode starts a fresh process and verifies the complete reduction at
+every invocation. The generic C++ baseline can benefit from the host
+compiler's own optimizations; no specific auto-vectorization is assumed.
+Reported times exclude checker-side extra reads/log copying. It reports
+cold, warm median, p95, minimum, route hit counts and per-backend speedup.
+Sequential modes are not randomized; rerun for cross-run variation.
+
+Individual controls:
+- ROOTS_RFC_CPU_MODE=auto (default), scalar, generic or avx2.
+  avx2 requires hardware/OS support; actual generated-code use is reported.
+- ROOTS_RFC_DISABLE_CPU_DIRECT=1: use bounded scratch buffers.
+- ROOTS_RFC_DISABLE_AFFINE_REDUCE=1: execute separate commands.
+- ROOTS_RFC_REQUIRE_AVX2=1: checker requires AVX2 every call.
+- ROOTS_RFC_REQUIRE_FUSION=1: checker requires fusion every call.
+- Existing capture/replay/persistent-bank A/B switches still apply.
+- ROOTS_RFC_REQUIRE_UNFUSED=1: checker rejects unexpected fusion.
+
+The benchmark includes scalar staged, scalar direct, generic direct
+unfused/fused, AVX2 direct unfused/fused and both CUDA descriptor/replay
+strategies with fusion disabled/enabled. CPU/GPU placement remains explicit.
+GPU readback coalescing, adaptive routing, multi-entry replay, parallel
+CPU scheduling, AVX-512 and the separate Q4_K paired decode project are
+future work rather than implied by this compiler change.
