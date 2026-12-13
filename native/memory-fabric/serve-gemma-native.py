@@ -18,6 +18,9 @@ class Decoder:
             "--quiet","--temperature",str(a.temperature),"--prepared"]
         if a.no_prepared:cmd.remove("--prepared")
         if a.gpu_embeddings:cmd.append("--gpu-embeddings")
+        if a.fast_gemv:cmd.append("--fast-gemv")
+        if a.fuse_epilogues:cmd.append("--fuse-epilogues")
+        if a.no_shared_weights:cmd.append("--no-shared-weights")
         if a.gpu_greedy:cmd.append("--gpu-greedy")
         self.proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,text=True,bufsize=1)
@@ -33,7 +36,7 @@ class Decoder:
                 line=self.next()
                 if line.startswith("session_ready "):
                     data=fields(line);self.prompt_count=int(data["prompt_tokens"])
-                    self.predictions=int(data["predictions"]);self.vocab=int(data["vocab"]);self.capacity=int(data.get("context_capacity",0))
+                    self.predictions=int(data["predictions"]);self.vocab=int(data["vocab"]);self.capacity=int(data.get("context_capacity",0));self.reusable=int(data.get("reusable_position",0))
                     break
                 print(line,flush=True)
             if a.tokenizer:
@@ -96,6 +99,9 @@ def main():
     p.add_argument("--port",type=int,default=8081)
     p.add_argument("--temperature",type=float,default=0)
     p.add_argument("--no-prepared",action="store_true")
+    p.add_argument("--fuse-epilogues",action="store_true")
+    p.add_argument("--fast-gemv",action="store_true")
+    p.add_argument("--no-shared-weights",action="store_true")
     p.add_argument("--gpu-embeddings",action="store_true")
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
@@ -112,7 +118,7 @@ def main():
             if self.path!="/health":return self.reply(404,{"error":"not found"})
             ok=decoder.proc.poll() is None
             self.reply(200 if ok else 503,{"status":"ready" if ok else "failed",
-                "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions,"context_capacity":decoder.capacity})
+                "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions,"context_capacity":decoder.capacity,"reusable_position":bool(decoder.reusable)})
         def do_POST(self):
             if self.path!="/completion":return self.reply(404,{"error":"not found"})
             try:

@@ -9,6 +9,7 @@ struct execution_options {
     projection_policy projection=projection_policy::automatic;
     uint64_t launch_mac_budget=max_work;
     bool parallel_rows=true;
+    bool fast_gemv=false,shared_readonly=false,fuse_epilogues=false;
     bool graph=false;
     bool fuse_graph=false;
     bool fuse_attention=true;

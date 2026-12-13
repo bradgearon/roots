@@ -9,6 +9,8 @@
 #include "tensor-cuda-graph.h"
 #include "tensor-aot-loader.h"
 #include "tensor-attention-ptx.h"
+#include "tensor-epilogue-ptx.h"
+#include "tensor-kv-ptx.h"
 #include <map>
 #include <tuple>
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
@@ -24,7 +26,7 @@ struct cuda_stats {
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
     size_t prepared_hits=0,graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0,graph_fused_groups=0;
-    size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0;
+    size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -37,7 +39,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,rms_parallel_,soft_parallel_,attention_,multi_attention_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,rms_parallel_,soft_parallel_,attention_,multi_attention_,norm_residual_,norm_rope_,kv_store_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -58,7 +60,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&norm_residual_,&norm_rope_,&kv_store_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -167,6 +169,20 @@ class cuda_executor {
             if((u.mode!=access::read||v.mode!=access::read)&&overlaps(u.address,v.address))return false;
         return true;
     }
+    static bool norm_residual_pair(const program& p,const instruction& norm,const instruction& add){
+        if(norm.code!=op::rmsnorm||add.code!=op::add)return false;
+        auto other=add.a==norm.dst?add.b:add.b==norm.dst?add.a:none;
+        if(other==none)return false;
+        const auto& d=reg(p,add.dst).address;const auto& a=reg(p,other).address;
+        if(overlaps(d,a)||overlaps(a,reg(p,norm.dst).address))return false;
+        for(auto operand:accesses(p,norm))if(overlaps(d,operand.address))return false;
+        return true;
+    }
+    static bool norm_rope_pair(const program& p,const instruction& norm,const instruction& rope){
+        if(norm.code!=op::rmsnorm||rope.code!=op::rope_split||rope.a!=norm.dst||rope.dst!=norm.dst)return false;
+        for(auto operand:accesses(p,norm))if(overlaps(reg(p,rope.b).address,operand.address)&&operand.mode!=access::read)return false;
+        return true;
+    }
     static bool short_attention(const program& p,const instruction& x,const instruction& y,const instruction& z){
         if(x.code!=op::matmul_f32_t||y.code!=op::softmax||z.code!=op::matmul_f32||
            x.dst!=y.a||y.dst!=z.a)return false;
@@ -200,7 +216,12 @@ class cuda_executor {
         catch(...){(void)cuModuleUnload(next.module);throw;}
         k=next;return k.function;
     }
-    CUfunction projection_kernel(dtype type,projection_route route,uint32_t tile){
+    CUfunction projection_kernel(dtype type,projection_route route,uint32_t tile,bool warp=false){
+        if(route==projection_route::specialized_gemv&&warp){
+            auto& k=type==dtype::q4_k?gemv_q4_warp_:gemv_q6_warp_;
+            auto source=quantized::warp_gemv_ptx(type==dtype::q4_k?quantized::format::q4_k:quantized::format::q6_k);
+            return load_matrix(k,source.c_str(),type==dtype::q4_k?"q4_gemv":"q6_gemv");
+        }
         if(route==projection_route::specialized_gemv){
             if(type==dtype::q4_k)return load_matrix(gemv_q4_,quantized::q4_ptx,"q4_gemv");
             if(type==dtype::q6_k)return load_matrix(gemv_q6_,quantized::q6_ptx,"q6_gemv");
@@ -372,12 +393,15 @@ public:
             const auto& i=p.code[pass.first+j];
             if(binary(i.code)&&same_view(reg(p,i.b),reg(p,i.dst)))encoded[pass.first+j].code+=12;
         }
-        std::map<uint64_t,const cuda_binding*> by_id;std::set<uint64_t> registrations;
+        std::map<uint64_t,const cuda_binding*> by_id;std::map<uint64_t,bool> registrations;
         for(size_t i=0;i<bindings.size();++i){
             const auto& b=bindings[i];
             if(!b.object||!b.extent||b.base.offset%2||b.extent%2||b.base.space!=address_space::device_memory||
                b.extent>UINT64_MAX-b.base.offset)throw std::invalid_argument("invalid CUDA binding");
-            if(!by_id.emplace(b.object,&b).second||!registrations.insert(b.base.registration_id).second)
+            if(!by_id.emplace(b.object,&b).second)throw std::invalid_argument("duplicate CUDA object ID");
+            auto existing=registrations.emplace(b.base.registration_id,b.writable);
+            // Immutable read-only aliases cannot introduce write hazards.
+            if(!existing.second&&(!options.shared_readonly||existing.first->second||b.writable))
                 throw std::invalid_argument("duplicate CUDA object registration");
         }
         std::vector<fabric::native_binding> native;native.reserve(p.registers.size());
@@ -441,8 +465,10 @@ public:
                             gated=gated_group(p,i,next,p.code[plan.passes[index+2].first],p.code[plan.passes[index+3].first]);
                             gelu=gated&&p.code[plan.passes[index+2].first].code==op::gelu;
                         }
-                        fn=gelu?gelu_kernel(reg(p,i.b).type,reg(p,next.b).type,options.grouped_warp_reduction,options.grouped_compact_decode,options.grouped_pair_values):
-                            grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated,options.grouped_warp_reduction,options.grouped_compact_decode,options.grouped_pair_values);
+                        const bool warp=options.grouped_warp_reduction||(options.fast_gemv&&major>=7);
+                        const bool pair=options.grouped_pair_values||(options.fast_gemv&&reg(p,i.b).type==dtype::q6_k&&reg(p,next.b).type==dtype::q6_k&&!options.grouped_compact_decode);
+                        fn=gelu?gelu_kernel(reg(p,i.b).type,reg(p,next.b).type,warp,options.grouped_compact_decode,pair):
+                            grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated,warp,options.grouped_compact_decode,pair);
                         paired[index]=gelu?7:gated?5:1;paired[index+1]=3;
                         if(gated){paired[index+2]=3;paired[index+3]=3;}
                         kernels.push_back(fn);continue;
@@ -459,6 +485,19 @@ public:
                         if(!fn){fn=pointwise_;need_metadata=true;++out.interpreted;}
                         else ++out.compiled;
                         paired[index]=2;paired[index+1]=3;kernels.push_back(fn);continue;
+                    }
+                }
+                if(fuse&&options.fuse_epilogues&&options.parallel_rows&&(!options.graph||options.fuse_graph)&&pass.count==1&&index+1<plan.passes.size()){
+                    const auto next_pass=plan.passes[index+1];const auto& next=p.code[next_pass.first];
+                    bool residual=norm_residual_pair(p,i,next),rope=norm_rope_pair(p,i,next)&&next_pass.count==1;
+                    if(residual&&next_pass.count>1){
+                        auto scale=p.code[next_pass.first+1];
+                        residual=next_pass.count==2&&scale.code==op::scale&&scale.dst==next.dst&&scale.a==next.dst;
+                    }
+                    if(residual||rope){
+                        paired[index]=residual?8:9;paired[index+1]=3;
+                        auto source=cuda_detail::rms_epilogue_ptx(rope);
+                        kernels.push_back(load_matrix(rope?norm_rope_:norm_residual_,source.c_str(),rope?"rms_rope":"rms_residual"));continue;
                     }
                 }
                 if(fuse&&options.fuse_attention&&major>=7&&(!options.graph||options.fuse_graph)&&pass.count==1&&index+2<plan.passes.size()&&
@@ -515,12 +554,13 @@ public:
                     auto q=plan_projection(geometry,type,selected,major>=7&&ptr[i.dst]%32==0,major>=7);
                     total_projection_chunks+=q.chunks.size();
                     if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
-                    auto fn=projection_kernel(type,q.route,q.token_tile);
+                    auto fn=projection_kernel(type,q.route,q.token_tile,options.fast_gemv&&major>=7);
                     projections[index]=std::move(q);kernels.push_back(fn);continue;
                 }
                 if(options.parallel_rows&&(i.code==op::rmsnorm||i.code==op::softmax)){
                     kernels.push_back(parallel_row_kernel(i.code));continue;
                 }
+                if(i.code==op::kv_store){kernels.push_back(load_matrix(kv_store_,cuda_detail::kv_store_ptx,"kv_store"));continue;}
                 if(transformer(i.code)){
                     auto type=quantized_matmul(i.code)?reg(p,i.b).type:quantized_dequant(i.code)?reg(p,i.a).type:dtype::q4_k;
                     kernels.push_back(transformer_kernel(i.code,type));continue;
@@ -556,7 +596,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.multi_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
                 key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -593,6 +633,22 @@ public:
                     if(builder)builder->begin(j,i.code==op::sum_parallel,members);
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
+                    if(paired[j]==8||paired[j]==9){
+                        auto next_pass=plan.passes[j+1];auto next=p.code[next_pass.first];
+                        auto v=reg(p,i.dst);uint32_t rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);float eps=i.imm;
+                        if(paired[j]==8){
+                            auto residual=ptr[next.a==i.dst?next.b:next.a],output=ptr[next.dst];
+                            float scale=next_pass.count==2?p.code[next_pass.first+1].imm:1.f;
+                            void* args[]={&d,&a,&b,&rows,&width,&eps,&residual,&output,&scale};
+                            enqueue(kernels[j],rows,256,args);++out.fused_norm_residual;
+                        }else{
+                            auto table=ptr[next.b];void* args[]={&d,&a,&b,&rows,&width,&eps,&table};
+                            enqueue(kernels[j],rows,256,args);++out.fused_norm_rope;
+                        }
+                        ++out.launches;out.transformer_passes+=paired[j]==9?2:1;
+                        for(auto ins:{i,next})for(auto operand:accesses(p,ins))out.logical_bytes+=operand.address.bytes;
+                        continue;
+                    }
                     if(paired[j]==6){
                         const auto& y=p.code[plan.passes[j+1].first];const auto& z=p.code[plan.passes[j+2].first];
                         auto value=ptr[z.b],prob=ptr[y.dst],output=ptr[z.dst];
@@ -640,9 +696,9 @@ public:
                         out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
                         if(paired[j]==7){++out.fused_geglu;++out.fused_projection_activation;}
-                        if(options.grouped_warp_reduction)++out.grouped_warp_reductions;
+                        if(options.grouped_warp_reduction||(options.fast_gemv&&major>=7))++out.grouped_warp_reductions;
                         if(options.grouped_compact_decode)++out.grouped_compact_decodes;
-                        if(options.grouped_pair_values)++out.grouped_paired_decodes;
+                        if(options.grouped_pair_values||(options.fast_gemv&&reg(p,i.b).type==dtype::q6_k&&reg(p,next.b).type==dtype::q6_k&&!options.grouped_compact_decode))++out.grouped_paired_decodes;
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
                             reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+reg(p,next.b).address.bytes;
                         continue;
@@ -664,10 +720,13 @@ public:
                     }
                     if(transformer(i.code)){
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
-                        if(quantized_matmul(i.code)){
+                        if(i.code==op::kv_store){
+                            uint32_t rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);void* args[]={&d,&a,&b,&rows,&width};
+                            enqueue(fn,(width+255)/256,256,args);
+                        }else if(quantized_matmul(i.code)){
                             auto shape=quant_geometry(p,i);
                             const auto& q=projections[j];
-                            if(q.route==projection_route::specialized_gemv)++out.specialized_gemv;
+                            if(q.route==projection_route::specialized_gemv){++out.specialized_gemv;if(options.fast_gemv&&major>=7)out.fast_gemv_launches+=q.chunks.size();}
                             else if(q.route==projection_route::tiled){++out.tiled_gemm;
                                 if(q.token_tile==4)++out.tile4;else if(q.token_tile==8)++out.tile8;else if(q.token_tile==16)++out.tile16;
                             }

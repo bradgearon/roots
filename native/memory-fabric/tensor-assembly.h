@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -91,7 +91,7 @@ inline const view& reg(const program& p,uint16_t r) {
 }
 inline std::vector<operand> accesses(const program& p,const instruction& i) {
     const auto& d=reg(p,i.dst);
-    std::vector<operand> out{{d.address,access::write}};
+    std::vector<operand> out{{d.address,i.code==op::kv_store?access::read_write:access::write}};
     if(i.a!=none)out.push_back({reg(p,i.a).address,access::read});
     if(i.b!=none)out.push_back({reg(p,i.b).address,access::read});
     return out;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -141,6 +141,13 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);
     if(i.matrix!=assembly::matrix_route::automatic||d.type!=dtype::f32||d.rank!=2)
         throw std::invalid_argument("transformer output/policy");
+    if(i.code==op::kv_store){
+        const auto& pos=reg(p,i.b);
+        if(i.imm!=0||a.type!=dtype::f32||a.rank!=2||a.shape[0]!=1||a.shape[1]!=d.shape[1]||
+           d.shape[0]>1048576||pos.type!=dtype::f32||pos.elements()!=1||overlaps(d.address,a.address)||overlaps(d.address,pos.address))
+            throw std::invalid_argument("dynamic KV store geometry");
+        return a.elements();
+    }
     if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
         if(i.imm!=0)throw std::invalid_argument("F32 matrix immediate");
         auto s=f32_geometry(p,i);return uint64_t(s.m)*s.n*s.k;
@@ -366,6 +373,11 @@ inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
 }
 inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
     const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
+    if(i.code==op::kv_store){
+        float pos=read_f32(ptr[i.b],0);
+        if(!std::isfinite(pos)||pos<0||pos>=v.shape[0]||std::floor(pos)!=pos)throw std::invalid_argument("dynamic KV position");
+        std::memcpy(d+uint64_t(pos)*v.shape[1]*4,a,v.shape[1]*4);return;
+    }
     if(quantized_dequant(i.code)){
         for(uint64_t k=0;k<v.elements();++k)write_f32(d,k,read_quantized(reg(p,i.a).type,a,k));return;
     }

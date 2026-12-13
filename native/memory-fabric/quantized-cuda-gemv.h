@@ -210,6 +210,39 @@ DONE:
     ret;
 })PTX";
 
+// Preserve the 256-lane accumulation order, replacing the final five
+// shared-memory reduction steps with a warp shuffle.
+inline std::string warp_gemv_ptx(format type){
+    std::string s=type==format::q4_k?q4_ptx:q6_ptx;
+    auto target=s.find(".target sm_53");s.replace(target,13,".target sm_70");
+    auto start=s.find("    mov.u32 %r21,128;"),end=s.find("    mul.wide.u32 %d17,%r1,4;",start);
+    if(start==std::string::npos||end==std::string::npos)throw std::logic_error("warp GEMV template");
+    std::string tail=R"PTX(
+    mov.u32 %r21,128;
+CROSS_WARP:
+    setp.ge.u32 %p1,%r2,%r21;
+    @%p1 bra CROSS_SYNC;
+    add.u32 %r22,%r2,%r21;
+    mul.wide.u32 %d15,%r22,4;
+    add.u64 %d16,%d12,%d15;
+    ld.shared.f32 %f7,[%d14];
+    ld.shared.f32 %f8,[%d16];
+    add.rn.f32 %f7,%f7,%f8;
+    st.shared.f32 [%d14],%f7;
+CROSS_SYNC:
+    bar.sync 0;
+    shr.u32 %r21,%r21,1;
+    setp.ge.u32 %p2,%r21,32;
+    @%p2 bra CROSS_WARP;
+    setp.ge.u32 %p3,%r2,32;
+    @%p3 bra DONE;
+    ld.shared.f32 %f9,[%d14];
+)PTX";
+    for(unsigned shift:{16u,8u,4u,2u,1u})
+        tail+="    mov.b32 %r23,%f9;\n    shfl.sync.bfly.b32 %r24,%r23,"+std::to_string(shift)+",31,0xffffffff;\n    mov.b32 %f8,%r24;\n    add.rn.f32 %f9,%f9,%f8;\n";
+    tail+="    setp.ne.u32 %p3,%r2,0;\n    @%p3 bra DONE;\n";
+    s.replace(start,end-start,tail);return s;
+}
 struct execution_stats {bytes packed_weight_bytes=0,input_bytes=0,output_bytes=0;double kernel_ms=0,wall_ms=0;};
 class cuda_gemv {
     using clock=std::chrono::steady_clock;

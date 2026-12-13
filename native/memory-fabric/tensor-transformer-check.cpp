@@ -130,7 +130,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
     t::execute_reference(f.p,f.bindings(linear),false);
     t::execute_reference(scheduled,f.bindings(ref),true);
     for(size_t r=0;r<ref.size();++r)check(ref[r].data==linear[r].data,"scheduled CPU parity");
-    if(std::string(label)=="multi_attention")scheduled=f.p; // retain contiguous triplets
+    if(std::string(label)=="multi_attention"||std::string(label)=="rms_epilogues")scheduled=f.p; // retain contiguous triplets
     std::cout<<label<<" instructions="<<f.p.code.size()<<" passes="<<graph.nodes.size()<<" waves="<<graph.waves.size()
         <<" work="<<graph.work<<" cpu_validated=yes"<<std::endl;
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
@@ -191,6 +191,15 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
             const bool multi=std::string(label)=="multi_attention";unsigned heads=multi?8u:1u;
             check(stats.fused_attention_heads==(eligible?heads:0u)&&stats.launches==(eligible?1u:3u*heads),"short attention fusion");
             if(multi)check(stats.multi_attention_groups==(eligible?1u:0u),"multi-head dispatch");
+        }
+        if(std::string(label)=="rms_epilogues"){
+            check(stats.fused_norm_residual==(fuse?1u:0u)&&stats.fused_norm_rope==(fuse?1u:0u),"RMS epilogue fusion");
+        }
+        if(std::string(label)=="fast_gemv"){
+            native_cuda_context::scope scope(*ctx);CUdevice device;int cap=0;
+            native_cuda_check(cuCtxGetDevice(&device),"GEMV device");
+            native_cuda_check(cuDeviceGetAttribute(&cap,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"GEMV capability");
+            check(stats.fast_gemv_launches==(cap>=7?1u:0u),"warp GEMV selection");
         }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
@@ -586,6 +595,58 @@ int main(int argc,char** argv){
             t::execution_options go;go.graph=true;go.fuse_graph=true;
             (void)run(gf,"geglu",go);
         }
+        {
+            fixture f;
+            auto a=f.add(t::dtype::f32,2,96,false),w=f.add(t::dtype::f32,1,96,false),r=f.add(t::dtype::f32,2,96,false);
+            auto n=f.add(t::dtype::f32,2,96,true),d=f.add(t::dtype::f32,2,96,true),nr=f.add(t::dtype::f32,2,96,true),table=f.add(t::dtype::f32,2,96,false);
+            f.p.registers[w].rank=1;f.p.registers[w].shape={96,0,0,0};
+            for(unsigned i=0;i<192;++i){f.f32(a,i,float(int(i%21)-10)/16);f.f32(r,i,float(int(i%7)-3)/8);f.f32(table,i,i%2?.6f:.8f);}
+            for(unsigned i=0;i<96;++i)f.f32(w,i,.75f+float(i%11)/16);
+            f.p.code={{op::rmsnorm,n,a,w,1e-5f},{op::add,d,r,n},{op::scale,d,d,t::none,.75f},{op::rmsnorm,nr,d,w,1e-5f},{op::rope_split,nr,nr,table}};
+            t::execution_options opts;opts.fuse_epilogues=true;
+            (void)run(f,"rms_epilogues",opts);opts.graph=true;opts.fuse_graph=true;
+            (void)run(f,"rms_epilogues",opts);
+        }
+        for(auto type:{t::dtype::q4_k,t::dtype::q6_k}){
+            fixture f;
+            auto a=f.add(t::dtype::f32,1,512,false),w=f.add(type,8,512,false),d=f.add(t::dtype::f32,1,8,true);
+            for(unsigned i=0;i<512;++i)f.f32(a,i,float(int(i%17)-8)/128);
+            for(unsigned i=0;i<16;++i)f.packed_block(w,i,i+1,0x1c00);
+            f.p.code={{op::matmul_quantized,d,a,w}};
+            t::execution_options opts;opts.fast_gemv=true;(void)run(f,"fast_gemv",opts);opts.graph=true;opts.fuse_graph=true;
+            (void)run(f,"fast_gemv",opts);
+        }
+        {
+            fixture f;auto cache=f.add(t::dtype::f32,4,8,true),row=f.add(t::dtype::f32,1,8,false),pos=f.add(t::dtype::f32,1,1,false);
+            for(unsigned i=0;i<32;++i)f.f32(cache,i,-9.f);
+            for(unsigned i=0;i<8;++i)f.f32(row,i,float(i+1));f.f32(pos,0,2.f);
+            f.p.code={{op::kv_store,cache,row,pos}};
+            t::execution_options opts;opts.graph=true;opts.fuse_graph=true;
+            auto result=run(f,"indexed_kv",opts);
+            for(unsigned i=0;i<32;++i)check(t::read_f32(result[cache].data.data(),i)==(i>=16&&i<24?float(i-15):-9.f),"indexed KV write extent");
+            f.f32(pos,0,4.f);rejects([&]{auto objects=f.objects;t::execute_reference(f.p,f.bindings(objects));});
+        }
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        {
+            using namespace roots::memory;
+            auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+            mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),1u<<20);
+            auto a=mem.allocate("gpu",32),d=mem.allocate("gpu",16);
+            std::array<float,8> input{1,2,3,4,5,6,7,8};mem.upload(a,input.data(),sizeof(input));
+            t::program p;p.registers={{{1,0,16},t::dtype::f32,2,{1,4,0,0}},{{2,0,16},t::dtype::f32,2,{1,4,0,0}},{{3,0,16},t::dtype::f32,2,{1,4,0,0}}};
+            p.code={{op::add,2,0,1}};
+            std::vector<t::cuda_binding> bindings{{1,a,16,false},{2,fabric::offset(a,16),16,false},{3,d,16,true}};
+            t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;opts.fuse_graph=true;
+            rejects([&]{exec.execute(mem,p,bindings,t::cuda_route::compiled,true,opts);});
+            opts.shared_readonly=true;t::cuda_executor::prepared_graph ticket;
+            exec.execute(mem,p,bindings,t::cuda_route::compiled,true,opts,nullptr,&ticket);
+            t::cuda_stats stats;check(exec.replay(mem,ticket,stats),"shared readonly prepared replay");
+            std::array<float,4> actual{};mem.download(d,actual.data(),sizeof(actual));
+            for(unsigned i=0;i<4;++i)check(actual[i]==input[i]+input[i+4],"shared immutable range");
+            bindings[1].writable=true;rejects([&]{exec.execute(mem,p,bindings,t::cuda_route::compiled,true,opts);});
+            exec.clear_graphs();mem.release(a);mem.release(d);
+        }
+#endif
         fixture gemma_math;
         auto gx=gemma_math.add(t::dtype::f32,2,4,false),gt=gemma_math.add(t::dtype::f32,2,4,false);
         auto gr=gemma_math.add(t::dtype::f32,2,4,true),gg=gemma_math.add(t::dtype::f32,2,4,true),gh=gemma_math.add(t::dtype::f32,2,4,true);

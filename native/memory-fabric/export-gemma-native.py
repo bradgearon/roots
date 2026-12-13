@@ -31,6 +31,7 @@ class Export:
         self.steps = []
         self.positions = []
         self.row_positions = {}
+        self.position_data = {}
         self.begin()
 
     def begin(self):
@@ -67,6 +68,15 @@ class Export:
         if rank==1: return self.obj(1,a.size,data=a,rank=1)
         a=np.atleast_2d(a)
         return self.obj(*a.shape,data=a)
+
+    def position_const(self, values):
+        a=np.asarray(values,dtype='<f4')
+        if a.ndim!=3 or not np.isfinite(a).all():raise ValueError('position data geometry')
+        key=(a.shape,a.tobytes())
+        if key not in self.position_data:
+            v=self.const(a[0]);self.position_data[key]=v
+            a.tofile(self.folder/f'position-input-{v[0]}.bin')
+        return self.position_data[key]
 
     def scratch(self, rows, cols):
         return self.obj(rows,cols,writable=True)
@@ -178,6 +188,7 @@ def main():
     p.add_argument("--gguf-direct",action="store_true",help="reference original packed GGUF ranges instead of copying weights")
     p.add_argument("--multi-head",action="store_true",help="batch head normalization, rotary preparation and consecutive attention triplets")
     p.add_argument("--fuse-ffn",action="store_true",help="use in-place GEGLU and logit epilogues")
+    p.add_argument("--reusable-position",action="store_true",help="single position-independent graph with bounded KV backing")
     p.add_argument("--context-capacity",type=int,default=0,help="prepare variable-length sessions with up to 64 token positions")
     p.add_argument("--generate",type=int,default=0,help="bounded native autoregressive predictions, implies --all and --gguf-direct")
     a=p.parse_args()
@@ -192,7 +203,8 @@ def main():
     prompt_count=len(a.tokens)
     if not 1<=prompt_count<=32 or prompt_count+max(0,a.generate-1)>(a.context_capacity or 32):
         p.error("bounded single sequence: prompt plus generated inputs <=32")
-    a.tokens=list(a.tokens)+[-1]*max(0,a.generate-1)
+    if a.reusable_position and not a.context_capacity:p.error('--reusable-position requires --context-capacity')
+    a.tokens=list(a.tokens)+([] if a.reusable_position else [-1]*max(0,a.generate-1))
     if a.directory.exists() and any(a.directory.iterdir()): p.error("choose an empty export directory")
     a.directory.mkdir(parents=True,exist_ok=True)
     reader=GGUFReader(str(a.model));ts={t.name:t for t in reader.tensors}
@@ -276,6 +288,11 @@ def main():
         return result
     layers=L if a.all else 1
     caches={}
+    if a.reusable_position:
+        position=ex.position_const(np.arange(a.context_capacity,dtype=np.float32).reshape(-1,1,1))
+        def mask(window):
+            idx=np.arange(a.context_capacity);positions=idx[:,None]
+            return ex.position_const(np.where((idx[None,:]<=positions)&(idx[None,:]>=positions-window+1),0.,-1e30).reshape(a.context_capacity,1,-1))
     for pos,tid in enumerate(a.tokens):
         x0=token_row("token_embd.weight",tid,0,H,math.sqrt(H))
         x=x0
@@ -291,16 +308,22 @@ def main():
             if nr<=0 or nr>D or nr%2:raise ValueError("RoPE dimension")
             freq=float(m("rope.freq_base_swa" if swa else "rope.freq_base"))
             if not math.isfinite(freq) or freq<=0:raise ValueError("RoPE frequency")
-            theta=pos*np.power(freq,-np.arange(0,nr,2,dtype=np.float64)/nr)
+            angle=np.power(freq,-np.arange(0,nr,2,dtype=np.float64)/nr)
+            theta=pos*angle
             if not swa:
                 name=prefix+"rope_freqs.weight"
                 if name not in ts:name="rope_freqs.weight"
                 if name in ts:
                     factors=dense_rows(name).reshape(-1)[:nr//2]
                     if len(factors)!=nr//2 or np.any(factors<=0):raise ValueError("RoPE factors")
-                    theta=theta/factors
+                    angle=angle/factors;theta=theta/factors
             rope_values=np.stack((np.cos(theta),np.sin(theta)),axis=-1).reshape(1,nr)
-            rope=ex.const(rope_values)
+            if a.reusable_position:
+                all_theta=np.arange(a.context_capacity,dtype=np.float64)[:,None]*angle[None,:]
+                all_rope=np.stack((np.cos(all_theta),np.sin(all_theta)),axis=-1).reshape(a.context_capacity,1,nr)
+            def rope_rows(rows):
+                return ex.position_const(np.tile(all_rope,(1,rows,1))) if a.reusable_position else ex.const(np.tile(rope_values,(rows,1)))
+            rope=rope_rows(1)
             z=ex.norm(x,nw("attn_norm"),eps)
             fused=prefix+"attn_qkv.weight" in ts
             def qkv(name,start,count):
@@ -312,21 +335,26 @@ def main():
                 v=ex.project(z,qkv("attn_v",(Q+KV)*D,KV*D)) if fused or prefix+"attn_v.weight" in ts else k
                 if k[6]!=KV*D or v[6]!=KV*D:raise ValueError("KV geometry")
                 if l not in caches:
-                    caches[l]=[(ex.scratch(len(a.tokens),D),ex.scratch(len(a.tokens),D)) for _ in range(KV)]
+                    def cache():
+                        return ex.obj(a.context_capacity,D,data=np.zeros((a.context_capacity,D),np.float32),writable=True) if a.reusable_position else ex.scratch(len(a.tokens),D)
+                    caches[l]=[(cache(),cache()) for _ in range(KV)]
                 if a.multi_head:
                     kn_all=ex.norm(ex.view(k,0,KV,D),nw("attn_k_norm"),eps)
                     vn_all=ex.norm(ex.view(v,0,KV,D),None,eps)
                     if nr==D:
-                        ex.op("rope_split",kn_all,kn_all,ex.const(np.tile(rope_values,(KV,1))))
+                        ex.op("rope_split",kn_all,kn_all,rope_rows(KV))
                 for head,(kc,vc) in enumerate(caches[l]):
                     kn=ex.view(kn_all,head*D,1,D) if a.multi_head else ex.norm(ex.view(k,head*D,1,D),nw("attn_k_norm"),eps)
                     vn=ex.view(vn_all,head*D,1,D) if a.multi_head else ex.norm(ex.view(v,head*D,1,D),None,eps)
                     if not a.multi_head or nr!=D:
                         kr=ex.view(kn,0,1,nr)
                         ex.op("rope_split",kr,kr,rope)
-                    ex.op("copy",ex.view(kc,pos*D,1,D),kn)
-                    ex.op("copy",ex.view(vc,pos*D,1,D),vn)
-                    ex.check(ex.view(kc,pos*D,1,D));ex.check(ex.view(vc,pos*D,1,D))
+                    if a.reusable_position:
+                        ex.op("kv_store",kc,kn,position);ex.op("kv_store",vc,vn,position)
+                    else:
+                        ex.op("copy",ex.view(kc,pos*D,1,D),kn)
+                        ex.op("copy",ex.view(vc,pos*D,1,D),vn)
+                        ex.check(ex.view(kc,pos*D,1,D));ex.check(ex.view(vc,pos*D,1,D))
                 source=l
             else:
                 source=own-(2 if swa else 1)
@@ -335,10 +363,12 @@ def main():
             att=ex.scratch(1,Q*D)
             first=max(0,pos-window+1) if swa else 0
             length=pos-first+1
+            if a.reusable_position:
+                first=0;length=a.context_capacity;attention_mask=mask(window if swa else length)
             if a.multi_head:
                 qn_all=ex.norm(ex.view(q,0,Q,D),nw("attn_q_norm"),eps)
                 if nr==D:
-                    ex.op("rope_split",qn_all,qn_all,ex.const(np.tile(rope_values,(Q,1))))
+                    ex.op("rope_split",qn_all,qn_all,rope_rows(Q))
                 else:
                     for head in range(Q):
                         qr=ex.view(qn_all,head*D,1,nr);ex.op("rope_split",qr,qr,rope)
@@ -349,6 +379,7 @@ def main():
                 kc,vc=caches[source][head//(Q//KV)]
                 keys=ex.view(kc,first*D,length,D);vals=ex.view(vc,first*D,length,D)
                 score=ex.op("matmul_f32_t",ex.scratch(1,length),qn,keys)
+                if a.reusable_position:ex.op("add",score,score,attention_mask)
                 prob=ex.unary("softmax",score)
                 ex.op("matmul_f32",ex.view(att,head*D,1,D),prob,vals)
             ex.check(att)
@@ -400,7 +431,12 @@ def main():
         print(f"exported token_position={pos} token_id={tid} layers={layers} stages={ex.stages}",flush=True)
     ex.finalize(a.model)
     if a.context_capacity:
-        (a.directory/"context.txt").write_text(f"ROOTS_CONTEXT_V1 {a.context_capacity}\n",encoding="ascii")
+        magic="ROOTS_REUSABLE_CONTEXT_V1" if a.reusable_position else "ROOTS_CONTEXT_V1"
+        (a.directory/"context.txt").write_text(f"{magic} {a.context_capacity}\n",encoding="ascii")
+        if a.reusable_position:
+            with (a.directory/"position-inputs.txt").open("w",encoding="ascii") as out:
+                out.write(f"ROOTS_POSITION_INPUTS_V1 {len(ex.position_data)}\n")
+                for v in ex.position_data.values():out.write(f"{v[0]}\n")
     print(f"fixture={a.directory} mode={'full' if a.all else 'layer0'} reference={ex.reference} objects={len(ex.objects)} stages={ex.stages}")
 
 if __name__=="__main__":
