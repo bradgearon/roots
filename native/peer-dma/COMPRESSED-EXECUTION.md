@@ -140,3 +140,20 @@ used; bandwidth, effective kernel rates and activation sizes are explicitly
 assumed scenario inputs. Serial modeled times are not observed inference
 latencies. This does not yet dispatch live compressed expert execution.
 No model is downloaded or modified, and temporary route traces remain local.
+
+## CPU arithmetic implementation
+
+roots-affine-cpu is a reusable scalar/AVX2 library. The isolated AVX2
+translation unit is dispatched only after CPU/OS AVX state qualification.
+U8 and U4 full register tiles use direct SIMD loads/unpacking; other
+widths and tails use the shared decoder in 32-byte stack tiles.
+Unsigned lanes widen to int16 before exact int32 multiply-add; block
+sums and affine correction retain the existing checked int64 semantics.
+Rows can be statically partitioned over 1..64 workers. Threads are
+created per call in this first implementation, not a persistent pool.
+The test sweeps all 81 pairs of widths including constants and tails,
+negative transforms and overflow rejection, and measures 1024x4096
+matvec scalar, SIMD and four-worker throughput. The route planner
+chooses among these measured local CPU alternatives. No GPU timing
+or physical DMA is inferred from this CPU fixture. VNNI, AMX, RVQ
+vectorization and live MoE placement remain follow-on work.
