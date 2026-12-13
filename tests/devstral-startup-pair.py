@@ -15,6 +15,7 @@ def main():
                         help="Known-good explicit llama.cpp offload count, including output layer")
     parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire","direct-host","locality","host-copy","staging-reserve","host-staging"),default="placement",
                         help="Compare placement, reserve, activation readback, or ingress configuration")
+    parser.add_argument("--candidate-reserve-rank-lookahead",type=int,default=0)
     parser.add_argument("--candidate-gpu-reserved-slots",type=int,default=4)
     parser.add_argument("--candidate-host-copy-workers",type=int,default=2)
     parser.add_argument("--candidate-rank-window",type=int,default=4)
@@ -40,6 +41,10 @@ def main():
     if a.stage=="host-staging" and (not all(any(x.split("=",1)[0]==flag for x in args) for flag in ("--host-copy-workers","--gpu-reserved-slots")) or
             any(x.split("=",1)[0] in ("--ordinary-host-staging","--direct-host-ingress","--storage-rank-window") for x in args)):
         parser.error("host-staging requires copy workers and GPU reservation on both sides")
+    if not 0<=a.candidate_reserve_rank_lookahead<=64 or (a.candidate_reserve_rank_lookahead and a.stage!="staging-reserve"):
+        parser.error("candidate rank lookahead is only supported by staging-reserve")
+    if any(x.split("=",1)[0]=="--reserve-rank-lookahead" for x in args) and a.stage=="staging-reserve":
+        parser.error("staging-reserve owns rank lookahead")
     if a.stage=="staging-reserve" and (not 1<=a.candidate_gpu_reserved_slots<32 or
             not any(x.split("=",1)[0]=="--host-copy-workers" for x in args) or
             any(x.split("=",1)[0] in ("--gpu-reserved-slots","--direct-host-ingress","--storage-rank-window") for x in args)):
@@ -94,6 +99,8 @@ def main():
                 cmd.append("--ordinary-host-staging")
             if a.stage=="staging-reserve" and label==tuned:
                 cmd += ["--gpu-reserved-slots",str(a.candidate_gpu_reserved_slots)]
+                if a.candidate_reserve_rank_lookahead:
+                    cmd += ["--reserve-rank-lookahead",str(a.candidate_reserve_rank_lookahead)]
             if a.stage=="host-copy" and label==tuned:
                 cmd += ["--host-copy-workers",str(a.candidate_host_copy_workers)]
             if a.stage=="direct-host" and label==tuned:
@@ -122,6 +129,8 @@ def main():
                      staging_reserved_gpu_admissions=report.get("staging_reserved_gpu_admissions"),
                      staging_host_loans=report.get("staging_host_loans"),
                      staging_host_peak=report.get("staging_host_peak"),
+                     staging_rank_guard_host_admissions=report.get("staging_rank_guard_host_admissions"),
+                     staging_rank_guard_gpu_admissions=report.get("staging_rank_guard_gpu_admissions"),
                      ordinary_staging_bytes=report.get("ordinary_host_staging_bytes"),
                      ordinary_staging_fallback_bytes=report.get("ordinary_host_staging_fallback_bytes"),
                      ordinary_staging_capacity=report.get("ordinary_host_staging_capacity"),
@@ -174,7 +183,8 @@ def main():
                     row["async_host_copy_bytes"]==(row["host_staged_bytes"] if label==tuned else 0))
             if a.stage=="staging-reserve":
                 row["completed"]=bool(row["completed"] and report.get("async_host_copy_observed") and
-                    report.get("staging_reservation_observed",False)==(label==tuned))
+                    report.get("staging_reservation_observed",False)==(label==tuned) and
+                    report.get("staging_rank_guard_observed",False)==bool(label==tuned and a.candidate_reserve_rank_lookahead))
             if a.stage=="host-staging":
                 row["completed"]=bool(row["completed"] and report.get("async_host_copy_observed") and
                     report.get("staging_reservation_observed") and
@@ -198,6 +208,7 @@ def main():
              "host_direct_bytes","host_raw_direct_bytes","host_staged_bytes","host_copy_ms","locality_moved_requests",
              "async_host_copy_bytes","async_host_copy_peak","async_host_copy_wait_ms",
              "staging_reserved_gpu_admissions","staging_host_loans","staging_host_peak",
+             "staging_rank_guard_host_admissions","staging_rank_guard_gpu_admissions",
              "ordinary_staging_bytes","ordinary_staging_fallback_bytes","ordinary_staging_capacity","ordinary_staging_alloc_ms",
              "range_acquire_ms","acquire_batches","acquire_drain_ms","storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
@@ -215,6 +226,7 @@ def main():
     output={"stage":a.stage,"paired_metric":metric,"rows":rows,"summary":summary,
             "candidate_ingress":({"depth":a.candidate_depth,"chunk_kib":a.candidate_chunk_kib,
                 "inflight_mib":a.candidate_inflight_mib} if a.stage=="ingress" else None),
+            "candidate_reserve_rank_lookahead":a.candidate_reserve_rank_lookahead if a.stage=="staging-reserve" else None,
             "candidate_gpu_reserved_slots":a.candidate_gpu_reserved_slots if a.stage=="staging-reserve" else None,
             "candidate_host_copy_workers":a.candidate_host_copy_workers if a.stage=="host-copy" else None,
             "candidate_rank_window":a.candidate_rank_window if a.stage=="locality" else None,

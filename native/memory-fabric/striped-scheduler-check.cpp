@@ -48,5 +48,21 @@ int main(){
     }
     if(host!=std::vector<size_t>{0,2,3})return 11;
     for(size_t i=0;i<2;++i)if(partition.completed(i)!=partition.planned(i))return 12;
+    using roots::memory::striped_rank_within_lookahead;
+    if(!striped_rank_within_lookahead(5,9,4)||striped_rank_within_lookahead(5,10,4)||
+       !striped_rank_within_lookahead(UINT64_MAX-1,UINT64_MAX,4)||
+       striped_rank_within_lookahead(5,UINT64_MAX,4))return 13;
+    striped_read_scheduler guarded(1);
+    guarded.add(0,0,32);guarded.add(0,1,32);guarded.add(0,2,64);
+    const uint64_t ranks[]={2,3,11};
+    auto eligible=[&](size_t i){return i==2&&striped_rank_within_lookahead(2,ranks[i],4);};
+    if(guarded.take_if(64,eligible)!=SIZE_MAX||guarded.remaining()!=3)return 14;
+    if(guarded.take_if(64,[](size_t i){return i==0;})!=0)return 15;
+    guarded.complete(0,32);
+    if(guarded.take(64)!=1)return 16;
+    guarded.complete(0,32);
+    if(guarded.take(64)!=2)return 17;
+    guarded.complete(0,64);
+    if(guarded.completed(0)!=guarded.planned(0))return 18;
     std::cout<<"striped scheduler PASS\n";
 }

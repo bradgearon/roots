@@ -35,6 +35,10 @@ size_t striped_locality_order(std::vector<Request>& lane,uint64_t width,Rank ran
     lane.swap(reordered);
     return moved;
 }
+// Saturating comparison also handles unclassified/output tail ranks.
+inline bool striped_rank_within_lookahead(uint64_t frontier,uint64_t rank,uint64_t window){
+    return rank<=frontier||rank-frontier<=window;
+}
 class striped_read_scheduler {
     struct item {size_t index;uint64_t bytes;};
     struct lane {

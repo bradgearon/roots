@@ -14,6 +14,7 @@
 #include <thread>
 #include <condition_variable>
 #include <deque>
+#include <set>
 namespace roots::memory {
 using range_retired_callback = std::function<void(std::size_t,bool)>;
 struct gpu_ingress_result : file_ingress_result {
@@ -68,7 +69,7 @@ class vulkan_host_ingress {
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
-    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;unsigned char * host_dest=nullptr;size_t publication_id=SIZE_MAX;bool direct_host=false;};
+    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;unsigned char * host_dest=nullptr;size_t publication_id=SIZE_MAX;bool direct_host=false;uint64_t priority=0;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
         return (n+a-1)/a*a;
@@ -264,6 +265,22 @@ class vulkan_host_ingress {
             }
         }
         const size_t host_limit=depth-gpu_reserved;
+        // Bound GPU bypass by the earliest *unsubmitted* CPU dependency.
+        // A CPU weight already in flight need not prevent useful GPU I/O.
+        // If no GPU request is within the window, admit the earliest CPU
+        // rank instead, even above the soft host cap. No slot is stranded.
+        size_t reserve_lookahead=0,rank_guard_hosts=0,rank_guard_gpu=0;
+        const char* lookahead_env=std::getenv("WDS_NVME_RESERVE_RANK_LOOKAHEAD");
+        if(mode==pass::combined&&lookahead_env&&*lookahead_env){
+            char* end=nullptr;
+            auto n=std::strtoul(lookahead_env,&end,10);
+            if(*end||n>64||(n&&!gpu_reserved))throw std::invalid_argument("reservation rank lookahead requires GPU reservation");
+            reserve_lookahead=size_t(n);
+        }
+        std::multiset<uint64_t> unsubmitted_host_ranks;
+        if(reserve_lookahead){
+            for(const auto& p:pieces)if(p.host_dest)unsubmitted_host_ranks.insert(p.priority);
+        }
         // Experimental independent CPU backing. Keep the same total
         // outstanding I/O slots; only the source memory of CPU copies changes.
         // The additional ordinary RAM is bounded by the CPU admission cap.
@@ -498,9 +515,22 @@ class vulkan_host_ingress {
                     auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
                     size_t index=SIZE_MAX;
                     if(gpu_reserved&&host_active>=host_limit){
-                        index=scheduler->take_if(chunk_,[&](size_t i){return !pieces[i].host_dest;});
-                        if(index!=SIZE_MAX)++reserved_gpu_admissions;
-                        else ++loaned_host_admissions;
+                        const bool bounded=reserve_lookahead&&!unsubmitted_host_ranks.empty();
+                        const auto frontier=bounded?*unsubmitted_host_ranks.begin():UINT64_MAX;
+                        index=scheduler->take_if(chunk_,[&](size_t i){
+                            return !pieces[i].host_dest&&(!bounded||
+                                striped_rank_within_lookahead(frontier,pieces[i].priority,reserve_lookahead));
+                        });
+                        if(index!=SIZE_MAX){
+                            ++reserved_gpu_admissions;
+                            if(bounded)++rank_guard_gpu;
+                        }else if(bounded){
+                            index=scheduler->take_if(chunk_,[&](size_t i){
+                                return pieces[i].host_dest&&pieces[i].priority==frontier;
+                            });
+                            if(index==SIZE_MAX)throw std::logic_error("CPU rank frontier missing");
+                            ++rank_guard_hosts;++loaned_host_admissions;
+                        }else ++loaned_host_admissions;
                     }
                     if(index==SIZE_MAX)index=scheduler?scheduler->take(chunk_):next;
                     const auto& p=pieces[index];
@@ -520,6 +550,11 @@ class vulkan_host_ingress {
                     s.state=slot_state::reading;++reading;++next;++r.requests;progress=true;
                     if(mode==pass::combined&&p.host_dest){
                         ++host_active;host_active_peak=std::max(host_active_peak,host_active);
+                        if(reserve_lookahead){
+                            auto it=unsubmitted_host_ranks.find(p.priority);
+                            if(it==unsubmitted_host_ranks.end())throw std::logic_error("CPU rank admission accounting");
+                            unsubmitted_host_ranks.erase(it);
+                        }
                     }
                     occupancy();
                     if(ok){++r.synchronous_requests;complete_read(j,true);}
@@ -571,6 +606,11 @@ class vulkan_host_ingress {
             std::fprintf(stderr,"roots ordinary CPU staging: slots=%zu capacity=%llu bytes=%llu fallback=%llu peak=%zu alloc_ms=%.3f copy_ms=%.3f\n",
                 ordinary_slots,(unsigned long long)ordinary_capacity,(unsigned long long)ordinary_bytes,
                 (unsigned long long)ordinary_fallback_bytes,ordinary_peak,ordinary_alloc_ms,ordinary_copy_ms);
+        }
+        if(reserve_lookahead){
+            if(!unsubmitted_host_ranks.empty())throw std::logic_error("unsubmitted CPU ranks");
+            std::fprintf(stderr,"roots staging rank guard: lookahead=%zu host_admissions=%zu gpu_admissions=%zu\n",
+                reserve_lookahead,rank_guard_hosts,rank_guard_gpu);
         }
         if(gpu_reserved){
             std::fprintf(stderr,"roots staging reservation: depth=%zu gpu_reserved=%zu host_limit=%zu host_peak=%zu gpu_admissions=%zu host_loans=%zu\n",
@@ -748,7 +788,7 @@ public:
                 const bool direct=direct_requested&&host_dest&&
                     reinterpret_cast<uintptr_t>(host_dest)%alignment==0;
                 pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file,entry.lane,
-                    host_dest,r.publication_id,direct});at+=k;
+                    host_dest,r.publication_id,direct,r.priority});at+=k;
             }
         }
         gpu_ingress_result result(address{});
