@@ -53,16 +53,16 @@ int main()try{
     reject([&]{(void)device_tensor::repack_exact(ar,{-6,0,false},stream);});
     // Tail, all-zero block, and wider rejection via trusted fixture results.
     int dev=-1;gpu::check(cudaGetDevice(&dev),"fixture device");
-    auto small=[&](std::vector<integer> v,int e){
+    auto make_fixture_result=[&](std::vector<integer> v,int e){
         device_result r{gpu::buffer<integer>(v.size()),word(v.size()),e,dev,true};
         gpu::check(cudaMemcpyAsync(r.grid.get(),v.data(),v.size()*sizeof(integer),cudaMemcpyHostToDevice,stream),"fixture upload");
         gpu::check(cudaStreamSynchronize(stream),"fixture retired");return r;
     };
-    auto tail=small({-4,0,8},-4);
+    auto tail=make_fixture_result({-4,0,8},-4);
     auto packed=device_tensor::repack_exact(tail,{-3,1,true},stream);
     auto tref=image::pack({1,1,1});device_tensor ones(tref,stream);
     auto sum=packed.dot(ones,stream);require(sum.exponent==-3&&download(sum,stream)[0]==6,"tail exact graph");
-    auto wide=small({0,1,256},0);
+    auto wide=make_fixture_result({0,1,256},0);
     reject([&]{(void)device_tensor::repack_exact(wide,{0,0,false},stream);});
     std::sort(times.begin(),times.end());
     std::cout<<"rac_graph_layers=2 hidden_elements="<<f::hidden<<" hidden_fp32_bytes="<<u64(f::hidden)*4
