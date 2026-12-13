@@ -30,6 +30,13 @@ int main(int argc,char** argv){
             bool rejected=false;try{r.read_at(input.size()-1,actual.data(),2);}catch(const std::out_of_range&){rejected=true;}
             CHECK(rejected);
         }
+        {
+            rootsmap_reader r(manifest,true);
+            std::vector<unsigned char> actual(input.size());
+            r.read_at(0,actual.data(),actual.size());CHECK(actual==input);
+            r.read_at(4093,actual.data(),4101);CHECK(std::equal(actual.begin(),actual.begin()+4101,input.begin()+4093));
+            CHECK(r.read_bytes()==input.size()+4101);CHECK(r.parallel_reads()>0);
+        }
         std::filesystem::resize_file(m.files[0],0);
         bool rejected=false;try{rootsmap_reader r(manifest);}catch(const std::runtime_error&){rejected=true;}
         CHECK(rejected);

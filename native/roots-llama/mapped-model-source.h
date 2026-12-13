@@ -14,8 +14,10 @@ class mapped_model_source {
     using bytes=memory::bytes;
     memory::rootsmap_reader reader_;
     std::unique_ptr<gguf_context,decltype(&gguf_free)> meta_{nullptr,gguf_free};
-    static constexpr size_t page_size=1024*1024,chunk_size=8*1024*1024;
-    std::vector<unsigned char> page_,staging_;
+    static constexpr size_t page_size=1024*1024;
+    size_t chunk_size_;
+    std::vector<unsigned char> page_;
+    std::unique_ptr<memory::striped::scratch> staging_;
     bytes page_offset_=0;
     size_t page_length_=0;
     std::exception_ptr failure_;
@@ -73,20 +75,21 @@ class mapped_model_source {
         const auto base=bytes(data_offset_)+offset,n=bytes(ggml_nbytes(t));
         memory::check_range(reader_.size(),base,n);
         if(!n)throw std::runtime_error("empty tensor");
-        if(staging_.empty())staging_.resize(chunk_size);
+        if(!staging_)staging_=std::make_unique<memory::striped::scratch>(chunk_size_);
         for(bytes at=0;at<n;){
-            const auto k=memory::host_size(std::min<bytes>(staging_.size(),n-at));
-            reader_.read_at(base+at,staging_.data(),k);
+            const auto k=memory::host_size(std::min<bytes>(chunk_size_,n-at));
+            reader_.read_at(base+at,staging_->data(),k);
             // Selected GGML backend owns placement and upload; never cast
             // a logical Roots address or tensor->data to a CPU pointer.
-            ggml_backend_tensor_set(t,staging_.data(),memory::host_size(at),k);
+            ggml_backend_tensor_set(t,staging_->data(),memory::host_size(at),k);
             at+=k;
         }
         if(n>UINT64_MAX-weight_bytes_)throw std::overflow_error("tensor byte accounting");
         weight_bytes_+=n;++tensors_;
     }
 public:
-    explicit mapped_model_source(const std::filesystem::path& path):reader_(path),page_(page_size){
+    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false):reader_(path,parallel),chunk_size_(chunk_mib*1024*1024),page_(page_size){
+        if(!chunk_mib||chunk_mib>256)throw std::invalid_argument("RootsMap staging cap");
         gguf_init_params params{true,nullptr};
         meta_.reset(gguf_init_from_callback(read_metadata,this,page_size,reader_.size(),params));
         if(failure_)std::rethrow_exception(failure_);
@@ -115,13 +118,15 @@ public:
         if(failure_){if(model)llama_model_free(model);std::rethrow_exception(failure_);}
         if(!model)throw std::runtime_error("stock llama callback model load failed");
         if(!tensors_){llama_model_free(model);throw std::runtime_error("no tensors supplied");}
-        std::vector<unsigned char>().swap(staging_);
+        staging_.reset();
         return model;
     }
     bytes size()const noexcept{return reader_.size();}
     bytes metadata_bytes()const noexcept{return metadata_bytes_;}
     bytes weight_bytes()const noexcept{return weight_bytes_;}
     bytes source_bytes()const{return reader_.read_bytes();}
+    bytes parallel_reads()const{return reader_.parallel_reads();}
+    bytes raw_bytes()const{return reader_.raw_bytes();}
     bytes tensors()const noexcept{return tensors_;}
     int64_t directory_tensors()const{return gguf_get_n_tensors(meta_.get());}
 };
