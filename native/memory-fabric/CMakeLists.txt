@@ -121,3 +121,7 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   add_test(NAME memory-fabric-native-cuda-pipeline COMMAND roots-native-cuda-pipeline-check 16 4 4 1)
   set_tests_properties(memory-fabric-native-cuda-pipeline PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+add_executable(roots-execution-rpc-check execution-rpc-check.cpp)
+target_link_libraries(roots-execution-rpc-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-execution-rpc COMMAND roots-execution-rpc-check)
