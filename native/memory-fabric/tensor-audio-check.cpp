@@ -564,6 +564,11 @@ int main(int argc,char** argv){
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::attention_window,crossout,cross,t::none,2);});
         auto tied=f.add(1,5,{-2,9,0,9,-1}),winner=f.add(1,1);
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::argmax_token,winner,tied);});
+        auto picked=f.add(1,2),packed_windows=f.add(2,4);
+        a::append(f.p,[&](t::program& c){
+            a::emit(c,t::op::token_gather,picked,table,winner);
+            a::emit(c,t::op::window_pack,packed_windows,pcm,t::none,2);
+        });
         auto nx=f.add(2,2,{1,3,2,4}),ny=f.add(2,2),sq=f.add(2,2),expanded=f.add(2,2);
         auto rows=f.add(2,1),rowtemp=f.add(2,1),onesc=f.add(1,2,{1,1}),onest=f.add(2,1,{1,1});
         auto gamma=f.add(1,2,{2,3}),beta=f.add(1,2,{1,-1});
@@ -580,7 +585,7 @@ int main(int argc,char** argv){
             expected.push_back((std::max(std::log10(std::max(x,1e-10f)),-6.f)+4)/4);
         f.expect(out,expected,.0001f);
         f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
-        f.expect(window,{4,6,4,6});f.expect(crossout,{4,6});f.expect(winner,{1},0);
+        f.expect(window,{4,6,4,6});f.expect(crossout,{4,6});f.expect(winner,{1},0);f.expect(picked,{3,4},0);f.expect(packed_windows,{1,2,3,4,3,4,5,6},0);
         f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
         auto inv=1.f/std::sqrt(1.f+1e-5f);
         f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
