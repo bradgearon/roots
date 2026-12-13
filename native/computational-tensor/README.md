@@ -253,3 +253,34 @@ These are file reads and pinned RAM-to-VRAM native copies, not proof of
 NVMe-direct DMA. The image format needs a versioned serialized catalog and
 cryptographic verification before untrusted or cross-process use. No actual
 DeepSeek expert routing or full model integration.
+
+## Stable-bank compressed expert pipeline
+
+expert-pipeline.h implements an exclusive Fabric-owned batch with pinned
+immutable file images, two fixed maximum-size VRAM expert slots, one shared
+projection and separate FP32 activation/LUT/output scratch. All GPU graph
+instances (one per expert/bank pair) are captured and warmed before measured
+traces. The existing resident_batch_plan.h planner supplies either forced
+round-robin copies or retained slots with farthest-next-use eviction for a
+known dependency sequence. Each copy waits for the slot's last consumer;
+compute waits for the copy publication event. The next copy can overlap
+compute on the other slot. Graphs never outlive the slot lease. All CUDA work
+retires before any failure or successful return; no automatic replay on
+error.
+
+The worker uses one calibrated Spark slice, two synthetic alternative
+experts and one shared synthetic projection. It compares forced/retained
+slots and serialized/overlapped schedules at one and eight graph replays
+per request. All four schedules per replay count use the exact same trace,
+source bytes, allocations, and precompiled graph variants. It validates
+every output against the packed double-precision CPU reference and exact
+cross-schedule output parity. Timing excludes file loads, graph capture,
+warmup and final D2H; the first copy and device-only final-output snapshots
+are included. GPU event interval intersections measure timeline overlap,
+not physical engine utilization. Source bytes and shared upload are
+reported separately; warmup expert copies are excluded from trace counts.
+The known trace is an oracle for lookahead, not a learned prediction or
+actual MoE router. This bounded batch retains all source images in RAM,
+not a full NVMe-to-GPU scheduler. The preceding demand pager remains
+available for larger source catalogs. The original Fabric and transfer
+compression branches are unchanged.

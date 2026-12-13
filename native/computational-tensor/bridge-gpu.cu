@@ -2,6 +2,7 @@
 #include "rcp-rvq-assembly.h"
 #include "resident-graph.h"
 #include "fabric-paged.h"
+#include "expert-pipeline.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
@@ -462,4 +463,194 @@ PagerMetrics FabricPagedGraph::metrics()const{
 }
 void FabricPagedGraph::trim_device(){p_->cache->trim(mem::tiered_residency::tier::device).get();}
 void FabricPagedGraph::trim_ram(){p_->cache->trim(mem::tiered_residency::tier::ram).get();}
+}
+
+namespace roots::rct::assembly {
+namespace {
+struct StepEvents {
+    Event copy_begin,copy_end,compute_begin,compute_end;
+};
+struct Interval {double start,end;};
+double intersect(const std::vector<Interval>& a,const std::vector<Interval>& b){
+    double total=0;std::size_t i=0,j=0;
+    while(i<a.size()&&j<b.size()){
+        total+=std::max(0.0,std::min(a[i].end,b[j].end)-std::max(a[i].start,b[j].start));
+        if(a[i].end<=b[j].end)++i;else ++j;
+    }
+    return total;
+}
+}
+ExpertPipelineResult run_expert_pipeline(const std::vector<ImageSource>& experts,const ImageSource& shared,
+    const std::vector<unsigned>& trace,const std::vector<float>& input,
+    std::size_t ram_budget,std::size_t device_budget,std::size_t scratch_budget){
+    if(experts.size()<3||experts.size()>16||trace.empty()||trace.size()>128||!ram_budget||!device_budget||!scratch_budget)
+        throw std::invalid_argument("RCT pipeline extent");
+    const auto shape=experts.front().layout.shape;
+    const auto tail=shared.layout.shape;
+    if(input.size()!=shape.cols||tail.cols!=shape.rows)throw std::invalid_argument("RCT pipeline input geometry");
+    for(float x:input)if(!std::isfinite(x))throw std::invalid_argument("RCT pipeline input finite");
+    ExpertPipelineResult result;
+    unsigned nl=tail.groups()*tail.entries(),nr=tail.corrections?tail.groups()*16:0;
+    std::size_t cap=0;
+    std::vector<ImageSource> all=experts;all.push_back(shared);
+    for(unsigned i=0;i<all.size();++i){
+        const auto& src=all[i];auto s=src.layout.shape;
+        (void)compile({s,{Op::matvec_rvq}});
+        if(!src.layout.bytes||src.version.empty()||src.path.empty()||src.layout.bytes>ram_budget-result.source_bytes)
+            throw std::length_error("RCT pipeline RAM budget or source");
+        result.source_bytes+=src.layout.bytes;
+        if(i<experts.size()){
+            if(s.rows!=shape.rows||s.cols!=shape.cols)throw std::invalid_argument("RCT pipeline heterogeneous geometry");
+            cap=std::max(cap,src.layout.bytes);
+        }
+        nl=std::max(nl,s.groups()*s.entries());
+        if(s.corrections)nr=std::max(nr,s.groups()*16);
+    }
+    for(unsigned e:trace)if(e>=experts.size())throw std::invalid_argument("RCT pipeline trace object");
+    if(shared.layout.bytes>device_budget||cap>(device_budget-shared.layout.bytes)/2)
+        throw std::length_error("RCT pipeline slot budget");
+    result.slot_bytes=2*cap+shared.layout.bytes;
+    result.scratch_bytes=sizeof(float)*(std::size_t(shape.cols)+shape.rows+tail.rows+nl+nr+trace.size()*tail.rows);
+    if(result.scratch_bytes>scratch_budget)throw std::length_error("RCT pipeline scratch budget");
+    const int dev=choose_5080();ck(cudaSetDevice(dev));
+    std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
+    if(result.slot_bytes>free||result.scratch_bytes>free-result.slot_bytes)
+        throw std::length_error("RCT pipeline VRAM capacity");
+    auto ctx=std::make_shared<mem::native_cuda_context>(dev);
+    mem::fabric fabric;
+    fabric.add_device("ram",std::make_shared<mem::native_cuda_provider>(ctx,true),ram_budget);
+    fabric.add_device("gpu",std::make_shared<mem::native_cuda_provider>(ctx,false),device_budget);
+    std::vector<mem::address> host_addresses,requests;
+    std::vector<mem::fabric::native_binding> bindings;
+    for(const auto& src:all){
+        if(std::filesystem::file_size(src.path)!=src.layout.bytes)throw std::runtime_error("RCT pipeline image extent");
+        auto a=fabric.load_file("ram",src.path);
+        if(fabric.remaining(a)!=src.layout.bytes)throw std::runtime_error("RCT pipeline source size");
+        host_addresses.push_back(a);bindings.push_back({a,src.layout.bytes,false});
+    }
+    for(unsigned e:trace)requests.push_back(host_addresses[e]);
+    for(unsigned i=0;i<2;++i)bindings.push_back({fabric.allocate("gpu",cap),cap,true});
+    bindings.push_back({fabric.allocate("gpu",shared.layout.bytes),shared.layout.bytes,true});
+    // Existing immutable batch planner chooses stable bank IDs and records
+    // the last consumer, including cache hits, to gate later slot overwrites.
+    const auto forced=mem::plan_resident_batch(requests,2,false);
+    const auto retained=mem::plan_resident_batch(requests,2,true);
+    fabric.with_allocations(bindings,[&](const std::vector<mem::fabric::native_span>& spans){
+        mem::native_cuda_context::scope scope(*ctx);
+        std::vector<const void*> hosts;
+        for(unsigned i=0;i<all.size();++i){
+            const auto& sp=spans[i];auto* a=dynamic_cast<mem::native_cuda_ram*>(sp.data);
+            if(!a||a->context()!=ctx.get())throw std::invalid_argument("RCT pipeline pinned provider");
+            const void* p=a->mapped_write(sp.offset,sp.length);
+            if(fingerprint(p,mem::host_size(sp.length))!=all[i].layout.fingerprint)
+                throw std::runtime_error("RCT pipeline integrity mismatch");
+            hosts.push_back(p);
+        }
+        std::array<CUdeviceptr,3> slots{};
+        for(unsigned i=0;i<3;++i){
+            const auto& sp=spans[all.size()+i];auto* a=dynamic_cast<mem::native_cuda_buffer*>(sp.data);
+            if(!a||a->context()!=ctx.get())throw std::invalid_argument("RCT pipeline native provider");
+            slots[i]=a->native_range(sp.offset,sp.length);
+        }
+        StreamOwner copy,compute;
+        std::vector<std::unique_ptr<Device<float>>> activation;
+        for(unsigned dim:{shape.cols,shape.rows,tail.rows}){
+            auto p=std::make_unique<Device<float>>();p->alloc(dim);activation.push_back(std::move(p));
+        }
+        Device<float> lut,rlut,results;lut.alloc(nl);rlut.alloc(nr);results.alloc(trace.size()*tail.rows);
+        std::vector<std::unique_ptr<GraphOwner>> graphs;
+        const std::vector<Stage> stages{{0,true},{1,false}};
+        auto tail_weights=borrow(shared.layout,slots[2],shared.layout.bytes);
+        auto upload=[&](unsigned e,unsigned bank,cudaStream_t stream){
+            ck(cudaMemcpyAsync(reinterpret_cast<void*>(slots[bank]),hosts[e],all[e].layout.bytes,cudaMemcpyHostToDevice,stream));
+        };
+        bool capturing=false;
+        try{
+            upload(unsigned(experts.size()),2,compute.p);
+            result.shared_upload_bytes=shared.layout.bytes;
+            ck(cudaMemcpyAsync(activation[0]->p,input.data(),input.size()*sizeof(float),cudaMemcpyHostToDevice,compute.p));
+            // Warm and capture each expert/bank pair exactly once. Each graph
+            // retains stable addresses, but each expert has its own layout.
+            // Warmup copies are excluded from the four controlled traces.
+            for(unsigned e=0;e<experts.size();++e)for(unsigned bank=0;bank<2;++bank){
+                upload(e,bank,compute.p);
+                std::vector<BorrowedWeights> w{borrow(all[e].layout,slots[bank],all[e].layout.bytes),tail_weights};
+                auto g=std::make_unique<GraphOwner>();
+                borrowed_submit(w,stages,activation,lut,rlut,compute.p);
+                ck(cudaGetLastError());ck(cudaStreamSynchronize(compute.p));
+                ck(cudaStreamBeginCapture(compute.p,cudaStreamCaptureModeThreadLocal));capturing=true;
+                borrowed_submit(w,stages,activation,lut,rlut,compute.p);ck(cudaGetLastError());
+                auto status=cudaStreamEndCapture(compute.p,&g->graph);capturing=false;ck(status);
+                ck(cudaGraphInstantiate(&g->exec,g->graph,0));
+                ck(cudaGraphLaunch(g->exec,compute.p));ck(cudaStreamSynchronize(compute.p));
+                graphs.push_back(std::move(g));
+            }
+            result.graph_instances=unsigned(graphs.size());
+            for(unsigned rounds:{1u,8u})for(bool retain:{false,true})for(bool overlap:{false,true}){
+                ExpertPipelineTrial trial;trial.retain=retain;trial.overlap=overlap;trial.rounds=rounds;
+                const auto& plan=retain?retained:forced;
+                std::vector<std::unique_ptr<StepEvents>> events;
+                for(std::size_t i=0;i<trace.size();++i)events.push_back(std::make_unique<StepEvents>());
+                Event origin,finished;
+                std::array<std::size_t,2> previous{mem::resident_batch_none,mem::resident_batch_none};
+                std::array<unsigned,2> identity{UINT32_MAX,UINT32_MAX};
+                const auto begin=Clock::now();
+                ck(cudaEventRecord(origin.e,copy.p));ck(cudaStreamWaitEvent(compute.p,origin.e,0));
+                for(std::size_t i=0;i<trace.size();++i){
+                    const auto s=plan[i];auto& ev=*events[i];unsigned e=trace[i],bank=unsigned(s.slot);
+                    if(bank>=2||s.previous_consumer!=previous[bank])throw std::runtime_error("RCT pipeline invalid slot dependency");
+                    if(s.copy){
+                        // The serial control waits for all previous compute.
+                        // The overlap route waits only for this bank's actual
+                        // last consumer; the other bank may keep computing.
+                        const auto wait=overlap?s.previous_consumer:(i?i-1:mem::resident_batch_none);
+                        if(wait!=mem::resident_batch_none)
+                            ck(cudaStreamWaitEvent(copy.p,events[wait]->compute_end.e,0));
+                        ck(cudaEventRecord(ev.copy_begin.e,copy.p));
+                        upload(e,bank,copy.p);
+                        ck(cudaEventRecord(ev.copy_end.e,copy.p));
+                        ck(cudaStreamWaitEvent(compute.p,ev.copy_end.e,0));
+                        trial.copied_bytes+=all[e].layout.bytes;++trial.copies;identity[bank]=e;
+                    }else{
+                        if(identity[bank]!=e)throw std::runtime_error("RCT pipeline false hit");
+                        ++trial.hits;
+                    }
+                    ck(cudaEventRecord(ev.compute_begin.e,compute.p));
+                    for(unsigned r=0;r<rounds;++r){ck(cudaGraphLaunch(graphs[e*2+bank]->exec,compute.p));++trial.replays;}
+                    // Keep one output per request without D2H or host barriers
+                    // between experts. The final readback is outside timing.
+                    ck(cudaMemcpyAsync(results.p+i*tail.rows,activation.back()->p,tail.rows*sizeof(float),cudaMemcpyDeviceToDevice,compute.p));
+                    ck(cudaEventRecord(ev.compute_end.e,compute.p));
+                    previous[bank]=i;
+                }
+                ck(cudaEventRecord(finished.e,compute.p));
+                ck(cudaStreamSynchronize(copy.p));ck(cudaStreamSynchronize(compute.p));
+                trial.wall_ms=host_ms(begin);trial.device_wall_ms=elapsed(origin,finished);
+                auto stamp=[&](Event& e){return double(elapsed(origin,e));};
+                std::vector<Interval> ci,gi;
+                for(std::size_t i=0;i<trace.size();++i){
+                    auto& ev=*events[i];
+                    if(plan[i].copy){
+                        ci.push_back({stamp(ev.copy_begin),stamp(ev.copy_end)});
+                        trial.copy_ms+=std::max(0.0,ci.back().end-ci.back().start);
+                    }
+                    gi.push_back({stamp(ev.compute_begin),stamp(ev.compute_end)});
+                    trial.compute_ms+=std::max(0.0,gi.back().end-gi.back().start);
+                }
+                trial.overlap_ms=intersect(ci,gi);
+                trial.output.resize(trace.size()*tail.rows);
+                ck(cudaMemcpy(trial.output.data(),results.p,trial.output.size()*sizeof(float),cudaMemcpyDeviceToHost));
+                for(float v:trial.output)if(!std::isfinite(v))throw std::runtime_error("RCT pipeline nonfinite output");
+                result.trials.push_back(std::move(trial));
+            }
+        }catch(...){
+            if(capturing){cudaGraph_t abandoned=nullptr;(void)cudaStreamEndCapture(compute.p,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);}
+            if(cudaStreamSynchronize(copy.p)!=cudaSuccess||cudaStreamSynchronize(compute.p)!=cudaSuccess)std::abort();
+            throw;
+        }
+        // Captured instances are retired and destroyed while all Fabric slots
+        // and activation/LUT buffers are still live.
+    });
+    return result;
+}
 }

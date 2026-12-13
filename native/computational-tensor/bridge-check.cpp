@@ -3,6 +3,7 @@
 #include "rcp-rvq-assembly.h"
 #include "resident-graph.h"
 #include "fabric-paged.h"
+#include "expert-pipeline.h"
 #include <chrono>
 namespace ra=roots::rct::assembly;
 static void qualify_bridge(const Packed& p,const char* label){
@@ -205,6 +206,68 @@ static void qualify_paged(const Packed& first,const std::filesystem::path& prefi
 #endif
 }
 
+
+static void qualify_pipeline(const Packed& first,const std::filesystem::path& prefix){
+#ifdef RCT_BRIDGE_GPU
+    const auto s=first.s;
+    auto b=follow_on(s.cols,s.rows,632),c=follow_on(s.cols,s.rows,921),shared=follow_on(s.rows,256,415);
+    std::vector<ra::Object> objects{object(first),object(b),object(c),object(shared)};
+    std::vector<ra::ImageSource> sources;
+    struct Cleanup{std::vector<std::filesystem::path> paths;~Cleanup(){
+        for(auto& p:paths){std::error_code ec;std::filesystem::remove(p,ec);}
+    }}cleanup;
+    std::size_t ram=0,cap=0;
+    for(unsigned i=0;i<objects.size();++i){
+        auto image=ra::compile_image(objects[i]);auto p=prefix;p+=std::string(".pipeline-")+std::to_string(i);
+        if(std::filesystem::exists(p))throw std::runtime_error("pipeline fixture already exists");
+        cleanup.paths.push_back(p);ra::save_image(image,p);
+        sources.push_back({"pipeline-v1-"+std::to_string(i),p,image.layout});
+        ram+=image.layout.bytes;if(i<3)cap=std::max(cap,image.layout.bytes);
+    }
+    auto tail=sources.back();sources.pop_back();
+    const std::size_t device=2*cap+tail.layout.bytes,scratch=2*1024*1024;
+    const std::vector<unsigned> trace{0,1,0,2,2,1,0,1,2,0,0,2};
+    auto q=activation(s.cols,121);std::vector<float> x(q.size());
+    for(unsigned i=0;i<x.size();++i)x[i]=float(q[i])/128;
+    std::vector<double> ref;
+    for(unsigned e:trace){
+        auto plan=ra::compile_graph(objects,{{e,true},{3,false}},64*1024*1024);
+        auto y=ra::execute_graph(plan,objects,x);ref.insert(ref.end(),y.begin(),y.end());
+    }
+    auto result=ra::run_expert_pipeline(sources,tail,trace,x,ram,device,scratch);
+    require(result.source_bytes==ram&&result.slot_bytes==device&&result.scratch_bytes<=scratch&&
+        result.shared_upload_bytes==tail.layout.bytes&&result.graph_instances==6&&result.trials.size()==8,"pipeline allocation accounting");
+    std::uint64_t forced_bytes=0;for(unsigned e:trace)forced_bytes+=sources[e].layout.bytes;
+    std::vector<float> baseline;
+    std::uint64_t retained_bytes=0,retained_hits=0;
+    for(auto& t:result.trials){
+        require(t.output.size()==ref.size()&&t.replays==trace.size()*t.rounds&&t.copies+t.hits==trace.size(),"pipeline trace accounting");
+        if(baseline.empty())baseline=t.output;
+        else require(t.output==baseline,"pipeline stable graph parity");
+        double err=0,norm=0;
+        for(unsigned i=0;i<ref.size();++i){double d=ref[i]-t.output[i];err+=d*d;norm+=ref[i]*ref[i];}
+        double rel=std::sqrt(err/std::max(norm,1e-30));
+        require(rel<0.0002,"pipeline CPU/GPU parity");
+        if(!t.retain)require(t.copied_bytes==forced_bytes&&t.hits==0,"forced transfer accounting");
+        else{
+            require(t.copied_bytes<forced_bytes&&t.hits>0,"retained slot hit");
+            if(!retained_bytes){retained_bytes=t.copied_bytes;retained_hits=t.hits;}
+            else require(t.copied_bytes==retained_bytes&&t.hits==retained_hits,"retained schedule accounting");
+        }
+        std::cout<<"rct_expert_pipeline_trial=yes retain="<<t.retain<<" overlap="<<t.overlap<<" rounds="<<t.rounds
+                 <<" requests="<<trace.size()<<" replays="<<t.replays<<" copies="<<t.copies<<" hits="<<t.hits
+                 <<" copied_bytes="<<t.copied_bytes<<" wall_ms="<<t.wall_ms<<" device_wall_ms="<<t.device_wall_ms
+                 <<" copy_ms="<<t.copy_ms<<" compute_ms="<<t.compute_ms<<" overlap_ms="<<t.overlap_ms
+                 <<" relative_error="<<rel<<" intermediate_host_transfers=0\n";
+    }
+    std::cout<<"rct_expert_pipeline_validated=yes sources=4 banks=2 graph_instances="<<result.graph_instances
+             <<" source_bytes="<<result.source_bytes<<" bank_and_shared_bytes="<<result.slot_bytes
+             <<" scratch_bytes="<<result.scratch_bytes<<" shared_upload_bytes="<<result.shared_upload_bytes
+             <<" forced_bytes="<<forced_bytes<<" retained_bytes="<<retained_bytes<<" retained_hits="<<retained_hits
+             <<" graph_rebuilds_during_trace=0 dense_weight_materializations=0\n";
+#endif
+}
+
 int main(int argc,char**argv)try{
     std::cout<<std::setprecision(9);
     require(argc==2,"usage: rct-rcp-bridge --self-test | rvq.bin");
@@ -227,6 +290,7 @@ int main(int argc,char**argv)try{
         auto p=load(argv[1]);qualify_bridge(p,"spark_calibrated");
         qualify_graph(p,"spark_plus_synthetic_chain");
         qualify_paged(p,std::filesystem::path(argv[1]));
+        qualify_pipeline(p,std::filesystem::path(argv[1]));
     }
     std::cout<<"rcp_rvq_assembly_contract=yes\n";return 0;
 }catch(const std::exception&e){std::cerr<<"rct-rcp-bridge: "<<e.what()<<'\n';return 1;}
