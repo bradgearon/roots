@@ -22,7 +22,7 @@ def main():
     p.add_argument("--rows",type=int,default=1)
     p.add_argument("--upsample",action="store_true",help="include both ConvNeXt upsample blocks before DAC")
     a=p.parse_args()
-    if not 1<=a.rows<=2: p.error("qualification rows must be 1..2")
+    if not 1<=a.rows<=32: p.error("qualification rows must be 1..32")
     if a.output.resolve()==a.model.resolve(): p.error("output aliases checkpoint")
     index={t["name"]:t for t in ranges.qwen(a.model)["tensors"]}
     a.output.parent.mkdir(parents=True,exist_ok=True)
