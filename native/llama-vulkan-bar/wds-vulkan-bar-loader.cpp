@@ -2551,7 +2551,11 @@ bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     const wds_early_kv_ptr device=ri==e.resident_kv.end()?nullptr:ri->second;
     if(q!=actual.qkv)return reject("qkv_identity");
     if(a.weights!=b.weights)return reject("layer_weight_identity");
-    if(a.qwen2_biases!=b.qwen2_biases)return reject("qkv_bias_mode");
+    if(a.qwen2_biases!=b.qwen2_biases){
+        std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=qkv_bias_mode cached=%d live=%d\n",
+            il,int(a.qwen2_biases),int(b.qwen2_biases));
+        return reject("qkv_bias_mode");
+    }
     if(a.head_dim!=b.head_dim){
         std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=head_dim cached=%.9g live=%.9g\n",il,double(a.head_dim),double(b.head_dim));
         return reject("head_dim");
@@ -2647,6 +2651,7 @@ bool wds_early_first_logits_lookup(const ggml_tensor* weight,const int32_t* toke
     if(e.tokens.size()!=n||!std::equal(e.tokens.begin(),e.tokens.end(),tokens)||
        f.layer!=il||e.prefix_kv.size()!=il||f.norm_weight!=norm||f.output_weight!=output||
        f.spec.qkv!=actual.qkv||a.weights!=b.weights||
+       a.qwen2_biases!=b.qwen2_biases||
        a.head_dim!=b.head_dim||a.heads!=b.heads||a.kv_heads!=b.kv_heads||a.ctx_orig!=b.ctx_orig||
        a.eps!=b.eps||a.base!=b.base||a.scale!=b.scale||a.ext_factor!=b.ext_factor||
        a.attn_factor!=b.attn_factor||a.beta_fast!=b.beta_fast||a.beta_slow!=b.beta_slow||

@@ -4192,3 +4192,35 @@ Edit-Source 'src/llama-model.cpp' 'roots_qwen2_gpu_layer_compare_v1' {
           !std::getenv("WDS_NVME_EARLY_GPU_CHAIN_REUSE"))) && // roots_qwen2_gpu_layer_compare_v1
 '@
 }
+
+# Explicitly initialize architecture-specific bias mode on both sides of
+# the Mistral3 prefix ABI. Retain the equality guard in the shared lookup.
+Edit-Source 'src/llama-model.cpp' 'roots_mistral3_bias_mode_v2' {
+    param($s)
+    Replace-One $s '                    spec.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down};' @'
+                    spec.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down};
+                    spec.qwen2_biases=false; // roots_mistral3_bias_mode_v2
+'@
+}
+Edit-Source 'src/models/mistral3.cpp' 'roots_mistral3_bias_mode_v2' {
+    param($s)
+    $anchor='            a.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down};'
+    if([regex]::Matches($s,[regex]::Escape($anchor)).Count -ne 2){throw 'Mistral3 prefix and final-logits bias mode anchors changed.'}
+    $s.Replace($anchor,($anchor+[char]10+'            a.qwen2_biases=false; // roots_mistral3_bias_mode_v2'))
+}
+
+# The MSVC unity and standalone source objects must agree on shared
+# early-layer structs. Stamp each direct consumer with the header hash;
+# a changed layout invalidates its translation unit even if incremental
+# include tracking misses the copied header. Stable hashes do no writes.
+$earlyAbiHash=(Get-FileHash -LiteralPath (Join-Path $source 'src/wds-vulkan-bar-loader.h') -Algorithm SHA256).Hash
+$earlyAbiStamp='// roots early layer ABI header SHA256: '+$earlyAbiHash
+foreach($relative in @('src/llama-model.cpp','src/llama-model-loader.cpp','src/llama-context.cpp','src/llama-graph.cpp','src/llama.cpp','src/models/mistral3.cpp','src/models/qwen2.cpp')){
+    $path=Join-Path $source $relative
+    $body=[IO.File]::ReadAllText($path).Replace([string][char]13,'')
+    if(!$body.Contains('#include "wds-vulkan-bar-loader.h"')){throw "Missing early ABI include: $relative"}
+    if(!$body.Contains($earlyAbiStamp)){
+        $updated=[regex]::Replace($body,'(?m)^// roots early layer ABI header SHA256: [0-9A-Fa-f]+\n','')
+        [IO.File]::WriteAllText($path,($earlyAbiStamp+[char]10+$updated),$utf8)
+    }
+}
