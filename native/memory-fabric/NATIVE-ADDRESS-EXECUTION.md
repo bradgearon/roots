@@ -37,3 +37,28 @@ CPU or Vulkan as optional alternatives. No claim of arbitrary GPU
 execution or direct storage peer DMA. This does not replace the
 qualified llama Vulkan path; the llama adapter still needs native
 backend integration and model-specific graph/KV correctness.
+
+## Completion-gated native batch pipeline
+
+The standalone batch path now retains all pinned sources and two distinct
+GPU slots until both CUDA streams retire. Copy and compute use separate
+streams; per-region events order consumers and prevent a slot overwrite
+until its previous consumer finishes. Compare identical serial and
+pipelined graphs, with matching transfers, kernel counts and allocations.
+
+    cmake --build build/memory-fabric-native --config Release --target roots-native-cuda-pipeline-check
+    ctest --test-dir build/memory-fabric-native -C Release -R memory-fabric-native-cuda-pipeline --output-on-failure
+    .\build\memory-fabric-native\Release\roots-native-cuda-pipeline-check.exe 64 16 8 3
+
+Arguments: region MiB, reduction rounds per stage, number of stages,
+paired repeats. Test both transfer-dominated and compute-heavy cases.
+Every stage must return the exact expected integer sum. CUDA event
+interval intersection estimates concurrent activity; it is not a
+hardware utilization counter. Wall time includes submission and stream
+drain, excludes allocations, input initialization, JIT warmup, result
+readback and event reporting. The scalar output has its own timing.
+
+This is a scoped batch operation under the existing fabric owner lock.
+It does not yet implement a general concurrent residency lease scheduler
+or llama inference, and its measured speedup must not be extrapolated
+directly to tokens per second.
