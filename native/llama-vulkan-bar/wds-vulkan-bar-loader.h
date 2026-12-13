@@ -75,6 +75,7 @@ struct wds_rootsmap_host_scope {
 // Exact model-weight identity and full token sequence; no partial hits.
 const ggml_tensor* wds_early_qkv_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*);
 bool wds_early_qkv_lookup(const ggml_tensor*,const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,std::vector<float>*);
+const ggml_tensor* wds_early_layer_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const wds_early_layer_spec&);
 bool wds_early_layer_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 void wds_early_prompt_forget(const ggml_tensor*) noexcept;

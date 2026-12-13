@@ -1363,7 +1363,7 @@ struct wds_vulkan_bar_loader::impl {
                                     std::fprintf(stderr,"roots early layer graph: tokens=%zu elements=%zu pending_at_submit=%zu start_ms=%.3f end_ms=%.3f ingress_end_ms=%.3f overlap=%d retired_before_end=%d match=%d reused=0\n",
                                         observer.embedding_tokens.size(),early.values.size(),observer.layer_pending_at_submit,
                                         early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
-                                    if(retired&&match&&enabled("WDS_NVME_EARLY_LAYER_COMPARE"))
+                                    if(retired&&match&&(enabled("WDS_NVME_EARLY_LAYER_COMPARE")||enabled("WDS_NVME_EARLY_LAYER_REUSE")))
                                         scope->early_layer_rows=early.values;
                                 }
                             } catch(const std::exception& e){
@@ -1872,7 +1872,7 @@ wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     roots_host_scope=previous;
 }
 namespace {
-struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; };
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; };
 struct roots_prompt_registry {
     std::mutex mutex;
     std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
@@ -1886,7 +1886,27 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(enabled("WDS_NVME_EARLY_QKV_REUSE"))
         std::fprintf(stderr,"roots early QKV published: tokens=%zu weights=%zu elements=%zu\n",
             early_prompt_tokens.size(),early_qkv_weights.size(),early_qkv_rows.size());
-    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows)};
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer)};
+}
+const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
+        const ggml_tensor* down,const ggml_tensor* wo,const wds_early_layer_spec& actual){
+    if(!tokens||!n||n>128||!down||!wo)return nullptr;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    for(const auto& item:r.entries){
+        const auto& e=item.second;
+        const auto& a=e.layer_spec;
+        if(a.weights.size()<5||a.weights[4]!=down||a.weights[0]!=wo||
+           e.layer_rows.size()!=n*size_t(item.first->ne[0])||e.tokens.size()!=n||
+           a.head_dim!=actual.head_dim||a.heads!=actual.heads||a.kv_heads!=actual.kv_heads||
+           a.ctx_orig!=actual.ctx_orig||a.eps!=actual.eps||a.base!=actual.base||
+           a.scale!=actual.scale||a.ext_factor!=actual.ext_factor||a.attn_factor!=actual.attn_factor||
+           a.beta_fast!=actual.beta_fast||a.beta_slow!=actual.beta_slow||
+           a.kq_scale!=actual.kq_scale||a.temp_scale!=actual.temp_scale||
+           a.temp_offset!=actual.temp_offset||a.temp_length!=actual.temp_length||a.temp_pow!=actual.temp_pow||
+           !std::equal(e.tokens.begin(),e.tokens.end(),tokens))continue;
+        return item.first;
+    }
+    return nullptr;
 }
 bool wds_early_layer_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,std::vector<float>* rows){
     if(!weight||!tokens||!n||n>128)return false;

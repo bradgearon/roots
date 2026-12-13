@@ -182,3 +182,14 @@ that activation (not weights) after the normal graph completes and reports
 exact count, max absolute error, and relative L2 error. Comparison observed
 means finite values were compared, not that a tolerance was passed. This is
 a diagnostic, not a throughput benchmark, and does not replace live KV.
+
+`--early-layer-reuse` is a separate opt-in experiment from live comparison.
+The shared build_cvec layer boundary substitutes the early F32 layer output
+for the exact prompt at positions 0..n-1, single sequence, ordinary F16 KV,
+flash attention, no active adapter, and matching runtime RoPE/temperature
+parameters and weight identities. Ordinary attention and KV writes remain
+in the graph, so attention output projection, FFN and residual work should
+be pruned, not the live cache updates. No conditional context layout change.
+Compare generated tokens with the non-reuse control; timing and pruning
+remain to be measured on hardware. This is not yet a general prefix-cache
+or arbitrary context reuse mechanism.

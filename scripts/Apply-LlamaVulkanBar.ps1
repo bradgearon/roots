@@ -2323,3 +2323,98 @@ int llama_context::encode(
 int llama_context::encode(
 '@
 }
+
+# Consume the validated layer boundary, without bypassing ordinary attention
+# and KV writes (build_attn explicitly expands both before build_cvec).
+# No conditional changes to graph context layout.
+Edit-Source 'src/llama-graph.cpp' 'roots_early_layer_reuse_v1' {
+    param($s)
+    Replace-One $s @'
+ggml_tensor * llm_graph_context::build_cvec(
+         ggml_tensor * cur,
+                 int   il) const {
+    return cvec->apply_to(ctx0, cur, il);
+}
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+namespace {
+class roots_early_layer_reuse_v1 final : public llm_graph_input_i {
+public:
+    const ggml_tensor* weight=nullptr;
+    ggml_tensor* output=nullptr;
+    void set_input(const llama_ubatch* b) override {
+        std::vector<float> rows;
+        if(!b->token||!b->pos||b->embd||b->is_mixed()||b->n_seqs_unq!=1||
+           !wds_early_layer_lookup(weight,b->token,b->n_tokens,&rows)||
+           rows.size()*sizeof(float)!=ggml_nbytes(output))
+            throw std::runtime_error("early layer input mismatch");
+        for(uint32_t i=0;i<b->n_tokens;++i)
+            if(b->pos[i]!=int32_t(i))throw std::runtime_error("early layer position mismatch");
+        ggml_backend_tensor_set(output,rows.data(),0,ggml_nbytes(output));
+        std::fprintf(stderr,"roots early layer reused: tokens=%u elements=%zu kv=ordinary attention=ordinary\n",b->n_tokens,rows.size());
+    }
+    bool can_reuse(const llm_graph_params&) override {return false;}
+};
+}
+#endif
+ggml_tensor * llm_graph_context::build_cvec(
+         ggml_tensor * cur,
+                 int   il) const {
+    auto* ordinary=cvec->apply_to(ctx0,cur,il);
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if(arch==LLM_ARCH_MISTRAL3&&il==0&&std::getenv("WDS_NVME_EARLY_LAYER_REUSE")&&ubatch.n_tokens>1){
+        const char* reason="accepted";
+        const ggml_tensor* weight=nullptr;
+        const auto* kv=dynamic_cast<const llama_kv_cache_context*>(mctx);
+        // Match the dense Mistral residual topology: (FFN down + (wo + embedding)).
+        const auto* down=cur&&cur->op==GGML_OP_ADD?cur->src[0]:nullptr;
+        const auto* residual=cur&&cur->op==GGML_OP_ADD?cur->src[1]:nullptr;
+        const auto* wo=residual&&residual->op==GGML_OP_ADD?residual->src[0]:nullptr;
+        if(!ubatch.token||ubatch.embd||ubatch.is_mixed()||!ubatch.pos||
+           ubatch.n_seqs_unq!=1||ubatch.n_tokens>128)reason="batch_type";
+        else if(cparams.n_seq_max!=1||!cparams.causal_attn||!cparams.flash_attn||
+                cparams.training||cparams.warmup||cparams.cb_eval||
+                !kv||kv->type_k()!=GGML_TYPE_F16||kv->type_v()!=GGML_TYPE_F16)reason="context";
+        else if(ordinary!=cur||!loras||!loras->empty()||hdmd)reason="adapter";
+        else if(!res->t_inp_embd||res->t_inp_embd->op!=GGML_OP_NONE||
+                !(res->t_inp_embd->flags&GGML_TENSOR_FLAG_INPUT))reason="embedding_not_selected";
+        else if(!down||down->op!=GGML_OP_MUL_MAT||!down->src[0]||
+                !wo||wo->op!=GGML_OP_MUL_MAT||!wo->src[0]||
+                residual->src[1]!=res->t_inp_embd||
+                cur->type!=GGML_TYPE_F32||cur->ne[0]!=n_embd||cur->ne[1]!=n_tokens)reason="layer_topology";
+        else{
+            for(uint32_t i=0;i<ubatch.n_tokens;++i)
+                if(ubatch.pos[i]!=int32_t(i)){reason="positions";break;}
+            if(std::strcmp(reason,"accepted")==0){
+                wds_early_layer_spec actual;
+                actual.head_dim=int(n_embd_head_k);
+                actual.heads=int(n_head);actual.kv_heads=int(n_head_kv);actual.ctx_orig=int(n_ctx_orig);
+                actual.eps=norm_rms_eps;actual.base=freq_base;actual.scale=freq_scale;
+                actual.ext_factor=ext_factor;actual.attn_factor=attn_factor;
+                actual.beta_fast=beta_fast;actual.beta_slow=beta_slow;
+                actual.kq_scale=hparams.f_attention_scale==0.0f?1.0f/std::sqrt(float(n_embd_head_k)):hparams.f_attention_scale;
+                actual.temp_scale=hparams.f_attn_temp_scale;actual.temp_offset=hparams.f_attn_temp_offset;
+                actual.temp_length=hparams.n_attn_temp_floor_scale;actual.temp_pow=hparams.attn_temp_pow;
+                weight=wds_early_layer_find_weight(ubatch.token,ubatch.n_tokens,down->src[0],wo->src[0],actual);
+                if(!weight)reason="cache_or_context_mismatch";
+            }
+        }
+        std::fprintf(stderr,"roots early layer reuse admission: tokens=%u selected=%d reason=%s\n",
+            ubatch.n_tokens,int(weight!=nullptr),reason);
+        if(weight){
+            auto input=std::make_unique<roots_early_layer_reuse_v1>();
+            input->weight=weight;
+            input->output=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,n_tokens);
+            ggml_set_input(input->output);
+            // Keep the already selected embedding allocated for set_inputs.
+            ggml_build_forward_expand(gf,res->t_inp_embd);
+            auto* out=input->output;
+            res->add_input(std::move(input));
+            return out;
+        }
+    }
+#endif
+    return ordinary;
+}
+'@
+}
