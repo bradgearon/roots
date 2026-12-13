@@ -198,3 +198,19 @@ regressions. Next: measure initialization and verification gains, add
 typed resident result registers and dependent operands, optimize mixed
 descriptor reuse, then completion-gated asynchronous execution and
 identity-bound mesh admission.
+
+## Device scalar register milestone (v0.9)
+
+Implemented bounded SSA u64 scalar register slots in a job-owned Fabric
+allocation. Reduction writes directly to a register; native register
+addition and low-word u32 affine operands consume device values without
+intermediate readback. Explicit return/check materialize only the
+requested scalar. Compiler validates definitions, dependencies, capacity,
+budget and writable ranges. The bank is reclaimed on success and failure.
+The CUDA path uses validated same-context address tables and synchronous
+retirement; RAM is the reference. Register commands are not inside mixed
+scopes yet. Qualify with qualify-registers.sh and previous regressions.
+Next: integrate register operands into heterogeneous descriptors,
+batch independent reductions into distinct slots, and use event-gated
+dependency scheduling. Authenticated Axon routing and asynchronous
+multi-job execution remain separate milestones.
