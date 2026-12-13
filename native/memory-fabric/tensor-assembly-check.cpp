@@ -48,5 +48,20 @@ int main(){
     t::execute_reference(math,{bind(3,d)});require(d[0]==0&&d[3]==0);
     math.code={{op::fill,0,t::none,t::none,1},{op::log,0,0}};
     t::execute_reference(math,{bind(3,d)});require(d[0]==0);
+    // Matrix reference, explicit parallel reduction and binary fusion.
+    uint16_t ma[6]={0x3c00,0x4000,0x4200,0x3c00,0x4000,0x4200};
+    uint16_t mb[6]={0x3c00,0x3c00,0x3c00,0x3c00,0x3c00,0x3c00};
+    float mc[4]={},sum[1]={};
+    t::program m{{{{7,0,12},t::dtype::f16,2,{2,3,0,0}},{{8,0,12},t::dtype::f16,2,{3,2,0,0}},
+        {{9,0,16},t::dtype::f32,2,{2,2,0,0}},v(10,1)},
+        {{op::matmul,2,0,1},{op::scale,2,2,t::none,0.5f},{op::mul,2,2,2},{op::sum_parallel,3,2}}};
+    auto mr=t::execute_reference(m,{bind(7,ma,false),bind(8,mb,false),bind(9,mc),bind(10,sum)});
+    require(mr.passes==3&&mc[0]==9&&mc[3]==9&&sum[0]==36);
+    m.code[0].matrix=roots::memory::assembly::matrix_route::tensor;rejects([&]{t::compile(m);});
+    t::program reuse{{v(1,4),v(2,4),v(3,4)},{{op::add,2,0,1},{op::mul,2,2,1},{op::add,2,2,2}}};
+    require(t::compile(reuse).passes.size()==1);
+    auto rb=std::vector<t::host_binding>{bind(1,a,false),bind(2,b,false),bind(3,d)};
+    t::execute_reference(reuse,rb,false);std::memcpy(before,d,sizeof(d));t::execute_reference(reuse,rb,true);
+    require(std::memcmp(before,d,sizeof(d))==0);
     std::cout<<"typed registers, 5001 operations, fused/reference parity and fail-closed validation passed\n";
 }

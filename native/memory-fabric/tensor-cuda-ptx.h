@@ -9,7 +9,7 @@ inline uint32_t opcode(op o) {
     case op::copy:return 0;case op::fill:return 1;case op::add:return 2;
     case op::sub:return 3;case op::mul:return 4;case op::div:return 5;
     case op::scale:return 6;case op::exp:return 7;case op::log:return 8;
-    case op::rsqrt:return 9;case op::relu:return 10;case op::sum:return 11;
+    case op::rsqrt:return 9;case op::relu:return 10;case op::sum:return 11;case op::sum_parallel:return 12;case op::matmul:return 13;
     }
     throw std::invalid_argument("unsupported CUDA tensor opcode");
 }
@@ -83,6 +83,10 @@ inline const char* body(uint32_t o){
     case 8:return "    lg2.approx.f32 %f0,%f0;\n    mul.rn.f32 %f0,%f0,0f3f317218;\n";
     case 9:return "    sqrt.rn.f32 %f0,%f0;\n    div.rn.f32 %f0,0f3f800000,%f0;\n";
     case 10:return "    setp.lt.f32 %p3,%f0,0f00000000;\n    @%p3 mov.f32 %f0,0f00000000;\n";
+    case 14:return "    add.rn.f32 %f0,%f0,%f0;\n";
+    case 15:return "    sub.rn.f32 %f0,%f0,%f0;\n";
+    case 16:return "    mul.rn.f32 %f0,%f0,%f0;\n";
+    case 17:return "    div.rn.f32 %f0,%f0,%f0;\n";
     default:throw std::invalid_argument("not CUDA pointwise");
     }
 }
@@ -97,9 +101,9 @@ NEXT:
     ld.global.u32 %r9,[%rd9];
     ld.global.b32 %f2,[%rd9+4];
 )PTX";
-    for(uint32_t o=0;o<11;++o)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
+    for(uint32_t o=0;o<18;++o)if(o<11||o>=14)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
     s<<"    trap;\n";
-    for(uint32_t o=0;o<11;++o)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
+    for(uint32_t o=0;o<18;++o)if(o<11||o>=14)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
     s<<"ADVANCE:\n    add.u32 %r8,%r8,1;\n    bra NEXT;\nSTORE:\n"<<footer;
     s<<R"PTX(
 .visible .entry sum_ordered(.param .u64 dst,.param .u64 src,.param .u32 n){
@@ -123,6 +127,63 @@ SUM_LOOP:
     bra SUM_LOOP;
 SUM_DONE:
     st.global.f32 [%rd0],%f0;
+    ret;
+}
+)PTX";
+    s<<R"PTX(
+.visible .entry sum_tree(.param .u64 dst,.param .u64 src,.param .u32 n){
+    .reg .pred %p<3>;
+    .reg .b32 %r<12>;
+    .reg .b64 %d<12>;
+    .reg .f32 %f<3>;
+    .shared .align 4 .b8 scratch[1024];
+    ld.param.u64 %d0,[dst];
+    ld.param.u64 %d1,[src];
+    ld.param.u32 %r0,[n];
+    mov.u32 %r1,%tid.x;
+    mov.u32 %r2,%ctaid.x;
+    mov.u32 %r3,%nctaid.x;
+    mad.lo.u32 %r4,%r2,256,%r1;
+    mul.lo.u32 %r5,%r3,256;
+    mov.f32 %f0,0f00000000;
+TREE_LOOP:
+    setp.ge.u32 %p0,%r4,%r0;
+    @%p0 bra TREE_STORE;
+    mul.wide.u32 %d2,%r4,4;
+    add.u64 %d3,%d1,%d2;
+    ld.global.f32 %f1,[%d3];
+    add.rn.f32 %f0,%f0,%f1;
+    add.u32 %r4,%r4,%r5;
+    bra TREE_LOOP;
+TREE_STORE:
+    mov.u64 %d4,scratch;
+    mul.wide.u32 %d5,%r1,4;
+    add.u64 %d6,%d4,%d5;
+    st.shared.f32 [%d6],%f0;
+    bar.sync 0;
+    mov.u32 %r6,128;
+TREE_REDUCE:
+    setp.ge.u32 %p1,%r1,%r6;
+    @%p1 bra TREE_SYNC;
+    add.u32 %r7,%r1,%r6;
+    mul.wide.u32 %d7,%r7,4;
+    add.u64 %d8,%d4,%d7;
+    ld.shared.f32 %f0,[%d6];
+    ld.shared.f32 %f1,[%d8];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%d6],%f0;
+TREE_SYNC:
+    bar.sync 0;
+    shr.u32 %r6,%r6,1;
+    setp.ne.u32 %p2,%r6,0;
+    @%p2 bra TREE_REDUCE;
+    setp.ne.u32 %p0,%r1,0;
+    @%p0 bra TREE_END;
+    ld.shared.f32 %f0,[%d6];
+    mul.wide.u32 %d9,%r2,4;
+    add.u64 %d10,%d0,%d9;
+    st.global.f32 [%d10],%f0;
+TREE_END:
     ret;
 }
 )PTX";return s.str();

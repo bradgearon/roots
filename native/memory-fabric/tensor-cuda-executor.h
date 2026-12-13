@@ -2,12 +2,14 @@
 #include "native-cuda-provider.h"
 #include "tensor-cuda-ptx.h"
 #include <map>
+#include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
 // Only a trusted owner can bind symbolic IDs to Fabric allocations.
 struct cuda_binding {uint64_t object;address base;bytes extent;bool writable=true;};
 enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
+    size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -17,8 +19,9 @@ class cuda_executor {
     struct kernel {CUmodule module=nullptr;CUfunction function=nullptr;};
     std::shared_ptr<native_cuda_context> ctx_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
-    CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr;
-    CUdeviceptr code_=0;
+    CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
+    kernel matrix_tensor_,matrix_scalar_;
+    CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
     std::mutex mutex_;bool failed_=false;
@@ -27,6 +30,9 @@ class cuda_executor {
     void cleanup() noexcept {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
+        if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
+        if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
+        if(scratch_)(void)cuMemFree(scratch_);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
         if(code_)(void)cuMemFree(code_);
         if(start_)(void)cuEventDestroy(start_);
@@ -35,14 +41,36 @@ class cuda_executor {
     }
     void init(){
         if(interpreter_)return;
-        CUmodule m=nullptr;CUfunction point=nullptr,sum=nullptr;
+        CUmodule m=nullptr;CUfunction point=nullptr,sum=nullptr,tree=nullptr;
         auto ptx=cuda_detail::interpreter_ptx();
         native_cuda_check(cuModuleLoadData(&m,ptx.c_str()),"load tensor interpreter PTX");
         try{
             native_cuda_check(cuModuleGetFunction(&point,m,"pointwise"),"resolve tensor interpreter");
             native_cuda_check(cuModuleGetFunction(&sum,m,"sum_ordered"),"resolve ordered sum");
+            native_cuda_check(cuModuleGetFunction(&tree,m,"sum_tree"),"resolve parallel sum");
         }catch(...){(void)cuModuleUnload(m);throw;}
-        interpreter_=m;pointwise_=point;sum_=sum;
+        interpreter_=m;pointwise_=point;sum_=sum;tree_=tree;
+    }
+    CUfunction load_matrix(kernel& k,const char* source,const char* name){
+        if(k.function)return k.function;
+        kernel next;
+        native_cuda_check(cuModuleLoadData(&next.module,source),"load matrix PTX");
+        try{native_cuda_check(cuModuleGetFunction(&next.function,next.module,name),"resolve matrix kernel");}
+        catch(...){(void)cuModuleUnload(next.module);throw;}
+        k=next;return k.function;
+    }
+    CUfunction matrix_kernel(const program& p,const instruction& i,const std::vector<CUdeviceptr>& ptr,bool& tensor){
+        auto s=matrix_geometry(p,i);
+        CUdevice device;int major=0;
+        native_cuda_check(cuCtxGetDevice(&device),"matrix device");
+        native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"matrix capability");
+        const bool eligible=s.tensor_aligned()&&major>=7&&ptr[i.a]%32==0&&ptr[i.b]%32==0&&ptr[i.dst]%32==0;
+        if(i.matrix==assembly::matrix_route::tensor&&!eligible)throw std::invalid_argument("tensor route not eligible");
+        if(eligible&&i.matrix!=assembly::matrix_route::scalar){
+            try{auto fn=load_matrix(matrix_tensor_,assembly::matrix_tensor_ptx,"matrix_tensor");tensor=true;return fn;}
+            catch(...){if(i.matrix==assembly::matrix_route::tensor)throw;}
+        }
+        tensor=false;return load_matrix(matrix_scalar_,assembly::matrix_scalar_ptx,"matrix_scalar");
     }
     CUfunction compiled_kernel(const std::string& ptx,cuda_stats& stats){
         auto found=cache_.find(ptx);
@@ -65,6 +93,7 @@ public:
             native_cuda_check(cuEventCreate(&start_,0),"tensor start event");
             native_cuda_check(cuEventCreate(&stop_,0),"tensor stop event");
             native_cuda_check(cuMemAlloc(&code_,max_instructions*sizeof(cuda_detail::encoded)),"tensor instruction storage");
+            native_cuda_check(cuMemAlloc(&scratch_,1024*sizeof(float)),"tensor reduction scratch");
         }catch(...){cleanup();throw;}
     }
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
@@ -83,9 +112,13 @@ public:
             if(i.code==op::sum&&reg(p,i.a).elements()>max_ordered_sum)
                 throw std::invalid_argument("ordered CUDA sum limit; parallel reduction not yet supported");
         }
+        for(auto pass:plan.passes)for(size_t j=1;j<pass.count;++j){
+            const auto& i=p.code[pass.first+j];
+            if(binary(i.code)&&same_view(reg(p,i.b),reg(p,i.dst)))encoded[pass.first+j].code+=12;
+        }
         for(size_t i=0;i<bindings.size();++i){
             const auto& b=bindings[i];
-            if(!b.object||!b.extent||b.base.offset%4||b.extent%4||b.base.space!=address_space::device_memory||
+            if(!b.object||!b.extent||b.base.offset%2||b.extent%2||b.base.space!=address_space::device_memory||
                b.extent>UINT64_MAX-b.base.offset)throw std::invalid_argument("invalid CUDA binding");
             for(size_t j=0;j<i;++j){
                 const auto& a=bindings[j];
@@ -100,7 +133,9 @@ public:
             for(const auto& candidate:bindings)if(candidate.object==v.address.object){b=&candidate;break;}
             if(!b||v.address.offset>b->extent||v.address.bytes>b->extent-v.address.offset||(writes[i]&&!b->writable))
                 throw std::invalid_argument("CUDA tensor outside authorized binding");
-            native.push_back({fabric::offset(b->base,v.address.offset),v.address.bytes,writes[i]});
+            auto location=fabric::offset(b->base,v.address.offset);
+            if(location.offset%element_bytes(v.type))throw std::invalid_argument("unaligned CUDA tensor binding");
+            native.push_back({location,v.address.bytes,writes[i]});
         }
         cuda_stats out;out.instructions=p.code.size();out.passes=plan.passes.size();out.work=plan.work;
         f.with_allocations(native,[&](const std::vector<fabric::native_span>& spans){
@@ -116,10 +151,14 @@ public:
             native_cuda_context::scope scope(*ctx_);
             init();
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
+            std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
             bool need_metadata=false;
             // All JIT and selection completes before any destination write.
             for(auto pass:plan.passes){
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
+                tensor_paths.push_back(false);
+                if(i.code==op::matmul){bool use_tensor=false;auto fn=matrix_kernel(p,i,ptr,use_tensor);tensor_paths.back()=use_tensor;kernels.push_back(fn);continue;}
+                if(i.code==op::sum_parallel){kernels.push_back(tree_);continue;}
                 if(i.code==op::sum){kernels.push_back(sum_);continue;}
                 if(i.code==op::copy&&pass.count==1){kernels.push_back(nullptr);continue;}
                 if(route!=cuda_route::interpreter&&pass.count<=max_jit_ops){
@@ -147,6 +186,26 @@ public:
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
+                    if(i.code==op::matmul){
+                        auto shape=matrix_geometry(p,i);
+                        void* args[]={&a,&b,&d,&shape.m,&shape.n,&shape.k};
+                        bool use_tensor=tensor_paths[j];
+                        uint64_t items=use_tensor?uint64_t(shape.m/16)*(shape.n/16):uint64_t(shape.m)*shape.n;
+                        unsigned units=use_tensor?4:128;
+                        auto blocks=static_cast<unsigned>((items+units-1)/units);
+                        native_cuda_check(cuLaunchKernel(kernels[j],blocks,1,1,128,1,1,0,stream_,args,nullptr),"resident matrix");
+                        ++out.launches;if(use_tensor)++out.matrix_tensor;else ++out.matrix_scalar;
+                        out.logical_bytes+=shape.a_bytes()+shape.b_bytes()+shape.c_bytes();continue;
+                    }
+                    if(i.code==op::sum_parallel){
+                        n=static_cast<uint32_t>(reg(p,i.a).elements());auto blocks=reduction_blocks(n);
+                        auto scratch=scratch_;
+                        void* first[]={&scratch,&a,&n};
+                        native_cuda_check(cuLaunchKernel(tree_,blocks,1,1,256,1,1,0,stream_,first,nullptr),"parallel sum partials");
+                        void* second[]={&d,&scratch,&blocks};
+                        native_cuda_check(cuLaunchKernel(tree_,1,1,1,256,1,1,0,stream_,second,nullptr),"parallel sum finish");
+                        out.launches+=2;++out.parallel_reductions;out.logical_bytes+=uint64_t(n)*4+uint64_t(blocks)*8+4;continue;
+                    }
                     if(i.code==op::sum){
                         n=static_cast<uint32_t>(reg(p,i.a).elements());
                         void* args[]={&d,&a,&n};
@@ -155,8 +214,8 @@ public:
                     }
                     if(i.code==op::copy&&pass.count==1){
                         if(d!=a){
-                            native_cuda_check(cuMemcpyDtoDAsync(d,a,host_size(uint64_t(n)*4),stream_),"resident tensor copy");
-                            out.logical_bytes+=uint64_t(n)*8;
+                            native_cuda_check(cuMemcpyDtoDAsync(d,a,host_size(reg(p,i.dst).address.bytes),stream_),"resident tensor copy");
+                            out.logical_bytes+=reg(p,i.dst).address.bytes*2;
                         }
                         continue;
                     }
