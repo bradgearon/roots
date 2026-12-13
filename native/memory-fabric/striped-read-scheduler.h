@@ -7,8 +7,34 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace roots::memory {
+// Preserve embedding and unclassified tail buckets. Sort only within a
+// bounded group of layer ranks, leaving publication IDs unchanged.
+inline uint64_t striped_locality_bucket(uint64_t rank,uint64_t width){
+    if(!width||rank==0||rank==UINT64_MAX)return rank;
+    return 1+(rank-1)/width;
+}
+template<class Request,class Rank,class Offset>
+size_t striped_locality_order(std::vector<Request>& lane,uint64_t width,Rank rank,Offset offset){
+    if(!width||width>64)throw std::invalid_argument("striped locality window");
+    std::vector<size_t> order(lane.size());
+    for(size_t i=0;i<order.size();++i)order[i]=i;
+    std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
+        const auto ra=striped_locality_bucket(rank(lane[a]),width);
+        const auto rb=striped_locality_bucket(rank(lane[b]),width);
+        return ra!=rb?ra<rb:offset(lane[a])<offset(lane[b]);
+    });
+    size_t moved=0;
+    std::vector<Request> reordered;reordered.reserve(lane.size());
+    for(size_t i=0;i<order.size();++i){
+        moved+=order[i]!=i;
+        reordered.push_back(std::move(lane[order[i]]));
+    }
+    lane.swap(reordered);
+    return moved;
+}
 class striped_read_scheduler {
     struct item {size_t index;uint64_t bytes;};
     struct lane {

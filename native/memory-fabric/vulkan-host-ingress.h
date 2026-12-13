@@ -65,7 +65,7 @@ class vulkan_host_ingress {
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
-    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;unsigned char * host_dest=nullptr;size_t publication_id=SIZE_MAX;};
+    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;size_t lane=SIZE_MAX;unsigned char * host_dest=nullptr;size_t publication_id=SIZE_MAX;bool direct_host=false;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
         return (n+a-1)/a*a;
@@ -182,6 +182,8 @@ class vulkan_host_ingress {
         const auto depth=lanes_*2;
         r.gpu_timestamp_enabled=timestamps_!=VK_NULL_HANDLE;
         std::size_t next=0,reading=0,copying=0;
+        bytes direct_host_bytes=0,direct_host_raw_bytes=0,staged_host_bytes=0;
+        double host_copy_ms=0;
         const char* policy=std::getenv("WDS_NVME_STRIPED_SCHEDULE");
         size_t lane_count=0;
         bool eligible=mode==pass::combined&&!pieces.empty();
@@ -288,7 +290,15 @@ class vulkan_host_ingress {
                 if(p.host_dest){
                     // Same bounded staging slot as GPU reads. CPU publication
                     // finishes before the slot becomes reusable.
-                    std::memcpy(p.host_dest,host_+host_size(bytes(j)*chunk_),got);
+                    if(p.direct_host){
+                        direct_host_bytes+=got;
+                        if(p.unbuffered)direct_host_raw_bytes+=got;
+                    }else{
+                        const auto copy_start=clock::now();
+                        std::memcpy(p.host_dest,host_+host_size(bytes(j)*chunk_),got);
+                        host_copy_ms+=ms(copy_start);
+                        staged_host_bytes+=got;
+                    }
                     MemoryBarrier();
                     r.host_bytes+=got;++r.host_requests;
                     (p.unbuffered?r.host_unbuffered:r.host_buffered)+=got;
@@ -346,7 +356,11 @@ class vulkan_host_ingress {
                     s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
                     s.file=p.source!=INVALID_HANDLE_VALUE?p.source:(p.unbuffered?raw:normal);s.piece_index=index;
                     const auto t=clock::now();
-                    const BOOL ok=ReadFile(s.file,host_+host_size(bytes(j)*chunk_),DWORD(p.length),nullptr,&s.ov);
+                    // Final host memory remains loader-owned until publication.
+                    // Direct reads retain the same slot/event/cancellation lifetime.
+                    auto* read_dest=mode==pass::combined&&p.direct_host?p.host_dest:
+                        host_+host_size(bytes(j)*chunk_);
+                    const BOOL ok=ReadFile(s.file,read_dest,DWORD(p.length),nullptr,&s.ov);
                     const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
                     if(!ok&&error!=ERROR_IO_PENDING)throw std::runtime_error("rolling ReadFile rejected: "+std::to_string(error));
                     s.state=slot_state::reading;++reading;++next;++r.requests;progress=true;occupancy();
@@ -380,6 +394,13 @@ class vulkan_host_ingress {
             }
         }catch(...){cancel_and_join();throw;}
         if(mode==pass::combined && completed!=expected)throw std::runtime_error("incomplete destination publication");
+        if(mode==pass::combined&&r.host_bytes){
+            if(direct_host_bytes+staged_host_bytes!=r.host_bytes)
+                throw std::runtime_error("host ingress accounting mismatch");
+            std::fprintf(stderr,"roots host ingress route: direct=%llu raw_direct=%llu staged=%llu copy_ms=%.3f\n",
+                (unsigned long long)direct_host_bytes,(unsigned long long)direct_host_raw_bytes,
+                (unsigned long long)staged_host_bytes,host_copy_ms);
+        }
         if(scheduler){
             for(size_t i=0;i<scheduler->size();++i){
                 if(scheduler->planned(i)!=scheduler->completed(i))
@@ -517,6 +538,8 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||ranges.empty())throw std::invalid_argument("multi-source rolling ingress configuration");
         std::vector<piece> pieces;bytes total=0,host_total=0;
+        const char* direct_env=std::getenv("WDS_NVME_DIRECT_HOST_INGRESS");
+        const bool direct_requested=direct_env&&std::strcmp(direct_env,"1")==0;
         std::vector<std::pair<HANDLE,bytes>> sizes;
         for(const auto& entry:ranges){
             const auto& r=entry.range;const auto alignment=entry.alignment;const auto file=entry.file;
@@ -538,8 +561,13 @@ public:
             for(bytes at=0;at<r.length;){
                 auto k=std::min<bytes>(chunk_,r.length-at);
                 if(pieces.size()>=1048576)throw std::length_error("multi-source plan too large");
+                auto* host_dest=r.host_dest?r.host_dest+at:nullptr;
+                // Raw offset/length already validated; also require an aligned
+                // final address. Buffered edge reads permit byte alignment.
+                const bool direct=direct_requested&&host_dest&&
+                    reinterpret_cast<uintptr_t>(host_dest)%alignment==0;
                 pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file,entry.lane,
-                    r.host_dest?r.host_dest+at:nullptr,r.publication_id});at+=k;
+                    host_dest,r.publication_id,direct});at+=k;
             }
         }
         gpu_ingress_result result(address{});

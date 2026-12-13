@@ -57,6 +57,17 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
             at+=k;++it;
         }
     }
+    const char* locality=std::getenv("WDS_NVME_STORAGE_RANK_WINDOW");
+    if(locality&&*locality&&std::strcmp(locality,"0")!=0){
+        char* end=nullptr;
+        const auto width=std::strtoul(locality,&end,10);
+        if(*end||!width||width>64)throw std::invalid_argument("invalid storage rank window");
+        size_t moved=0;
+        for(auto& lane:lanes)moved+=striped_locality_order(lane,width,
+            [](const request& x){return x.range.priority;},
+            [](const request& x){return x.range.file_offset;});
+        std::fprintf(stderr,"roots storage locality: window=%lu requests=%zu moved=%zu\n",width,count,moved);
+    }
     std::vector<request> ordered;ordered.reserve(count);
     for(size_t i=0;ordered.size()<count;++i)
         for(auto& lane:lanes)if(i<lane.size())ordered.push_back(lane[i]);

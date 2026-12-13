@@ -22,5 +22,14 @@ int main(){
     }
     if(seen.size()!=11||s.remaining())return 4;
     for(size_t i=0;i<3;++i)if(s.completed(i)!=s.planned(i))return 5;
+    struct request {uint64_t rank,offset;size_t id;};
+    std::vector<request> items={{0,900,0},{1,800,1},{2,200,2},{3,300,3},{4,100,4},{5,0,5},{UINT64_MAX,0,6}};
+    const auto moved=roots::memory::striped_locality_order(items,4,
+        [](const request& x){return x.rank;},[](const request& x){return x.offset;});
+    const std::vector<size_t> expected={0,4,2,3,1,5,6};
+    if(moved!=2)return 6;
+    for(size_t i=0;i<items.size();++i)if(items[i].id!=expected[i])return 7;
+    if(roots::memory::striped_locality_bucket(UINT64_MAX,4)!=UINT64_MAX||
+       roots::memory::striped_locality_bucket(5,4)!=2)return 8;
     std::cout<<"striped scheduler PASS\n";
 }

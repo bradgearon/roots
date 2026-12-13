@@ -109,6 +109,8 @@ def main():
     p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
+    p.add_argument("--direct-host-ingress",action="store_true",help="Read CPU weights directly into final RAM when storage alignment allows")
+    p.add_argument("--storage-rank-window",type=int,default=0,help="Physical offset order within bounded layer-rank windows on each shard (0 disables)")
     p.add_argument("--striped-schedule",choices=("round-robin","adaptive"),default=os.environ.get("WDS_NVME_STRIPED_SCHEDULE","round-robin"))
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
@@ -284,6 +286,10 @@ def main():
             or a.storage_chunk_kib%64 or not 64<=a.storage_inflight_mib<=32*64
             or a.storage_depth*a.storage_chunk_kib>a.storage_inflight_mib*1024):
         p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..2048 MiB; depth times chunk must fit budget")
+    if not 0<=a.storage_rank_window<=64:
+        p.error("storage rank window must be 0..64")
+    if (a.direct_host_ingress or a.storage_rank_window) and (not a.shared_storage or a.normal_engine or a.striped_schedule!="adaptive"):
+        p.error("storage experiments require native shared adaptive storage")
     if a.striped_schedule not in ("round-robin","adaptive"):
         p.error("invalid striped scheduler")
     if a.gpu_retirement and not a.independent_dma: p.error("GPU retirement requires --independent-dma")
@@ -339,6 +345,8 @@ def main():
                WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
+               WDS_NVME_DIRECT_HOST_INGRESS="1" if a.direct_host_ingress else "0",
+               WDS_NVME_STORAGE_RANK_WINDOW=str(a.storage_rank_window),
                WDS_NVME_STRIPED_SCHEDULE=a.striped_schedule,WDS_NVME_GPU_TIMESTAMPS="1" if a.gpu_timestamps else "0",
                WDS_NVME_ROOTSMAP=str(a.map or ""),WDS_NVME_ROOTSMAP_MODEL=str(a.model),
                WDS_NVME_INFLIGHT_MIB=str(a.storage_inflight_mib),WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
@@ -1176,6 +1184,27 @@ def main():
     report["shared_storage_fallback_rows"]=re.findall(r"roots shared storage fallback: ([^\r\n]+)",text)
     report["tensor_readiness_rows"]=[dict(zip(("tracked","ready","shared"),map(int,row))) for row in
         re.findall(r"roots tensor readiness: tracked=(\d+) ready=(\d+) shared=([01])",text)]
+    report["direct_host_ingress_requested"]=a.direct_host_ingress
+    report["host_ingress_route_rows"]=[dict(direct=int(d),raw_direct=int(r),staged=int(s),copy_ms=float(c)) for d,r,s,c in
+        re.findall(r"roots host ingress route: direct=(\d+) raw_direct=(\d+) staged=(\d+) copy_ms=([\d.]+)",text)]
+    report["host_ingress_direct_bytes"]=sum(r["direct"] for r in report["host_ingress_route_rows"])
+    report["host_ingress_raw_direct_bytes"]=sum(r["raw_direct"] for r in report["host_ingress_route_rows"])
+    report["host_ingress_staged_bytes"]=sum(r["staged"] for r in report["host_ingress_route_rows"])
+    report["host_ingress_copy_ms"]=sum(r["copy_ms"] for r in report["host_ingress_route_rows"])
+    report["direct_host_ingress_observed"]=bool(report["host_ingress_direct_bytes"]>0 and
+        report["host_ingress_direct_bytes"]+report["host_ingress_staged_bytes"]==report.get("striped_host_bytes"))
+    report["storage_rank_window_requested"]=a.storage_rank_window
+    report["storage_locality_rows"]=[dict(window=int(w),requests=int(n),moved=int(m)) for w,n,m in
+        re.findall(r"roots storage locality: window=(\d+) requests=(\d+) moved=(\d+)",text)]
+    report["storage_locality_moved_requests"]=sum(r["moved"] for r in report["storage_locality_rows"])
+    report["storage_locality_observed"]=bool(a.storage_rank_window and report["storage_locality_rows"] and
+        all(r["window"]==a.storage_rank_window and 0<=r["moved"]<=r["requests"] for r in report["storage_locality_rows"]))
+    if a.direct_host_ingress and not report["direct_host_ingress_observed"]:
+        report["fast_observed"]=False
+        report["direct_host_ingress_warning"]="No direct CPU ingress or incomplete host byte accounting."
+    if a.storage_rank_window and not report["storage_locality_observed"]:
+        report["fast_observed"]=False
+        report["storage_locality_warning"]="No qualified bounded locality plan."
     report["shared_storage_observed"]=bool(report["shared_storage_rows"] and any(
         row["shared"] and row["tracked"]==row["ready"] and row["tracked"]>0 for row in report["tensor_readiness_rows"]))
     if a.shared_storage and not report["shared_storage_observed"]:
