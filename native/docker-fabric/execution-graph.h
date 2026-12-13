@@ -7,7 +7,7 @@ namespace roots::memory::container_assembly {
 struct access_span {std::string object;uint64_t offset,length;bool write;};
 inline std::vector<access_span> accesses(const command& c){
     switch(c.code){
-    case op::alloc:case op::free:case op::acquire:case op::release:case op::publish:case op::destroy:return {{c.x,0,UINT64_MAX,true}};
+    case op::acquire_write:case op::commit:case op::alloc:case op::free:case op::acquire:case op::release:case op::publish:case op::destroy:return {{c.x,0,UINT64_MAX,true}};
     case op::fill:case op::exec:return {{c.x,c.offset,c.size,true}};
     case op::check:case op::sum:return {{c.x,c.offset,c.size,false}};
     case op::gemm:return {{c.x,0,c.shape.a_bytes(),false},{c.y,0,c.shape.b_bytes(),false},{c.z,0,c.shape.c_bytes(),true}};
@@ -28,8 +28,8 @@ inline graph_plan graph(const plan& p){
     for(std::size_t i=0;i<p.commands.size();++i){
         auto current=accesses(p.commands[i]);std::size_t w=0;
         const auto code=p.commands[i].code;
-        const bool life=code==op::alloc||code==op::free||code==op::acquire||code==op::release||code==op::publish||code==op::destroy;
-        if((code==op::publish||code==op::destroy)&&!widths.empty())w=widths.size();
+        const bool life=code==op::acquire_write||code==op::commit||code==op::alloc||code==op::free||code==op::acquire||code==op::release||code==op::publish||code==op::destroy;
+        if((code==op::commit||code==op::publish||code==op::destroy)&&!widths.empty())w=widths.size();
         if(life&&has_lifecycle)w=std::max(w,lifecycle+1);
         for(std::size_t j=0;j<i;++j){
             bool hazard=false;
