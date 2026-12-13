@@ -2,13 +2,16 @@
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <array>
+#include <memory>
 
 namespace {
 using namespace roots::llama_adapter;
 using clock_type=std::chrono::steady_clock;
 double ms(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
 struct options {
-    std::string command,map,model,device="CUDA0",prompt;
+    std::string command,map,model,device="CUDA0",prompt,map_b,model_b;
+    int layers_b=0,slice=4;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
 int number(const std::string& s,int low,int high){
@@ -20,6 +23,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128\n";
 }
@@ -29,6 +33,8 @@ options parse(int argc,char** argv){
         std::string k=argv[i];if(i+1>=argc)throw std::invalid_argument("missing value for "+k);
         std::string v=argv[++i];
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
+        else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--gpu-layers-b")o.layers_b=number(v,0,256);else if(k=="--slice")o.slice=number(v,1,1024);
         else if(k=="--prompt")o.prompt=v;else if(k=="--gpu-layers")o.layers=number(v,-1,256);
         else if(k=="--context")o.context=number(v,256,32768);else if(k=="--tokens")o.tokens=number(v,1,1024);
         else if(k=="--repeat")o.repeat=number(v,1,20);else if(k=="--threads")o.threads=number(v,1,128);
@@ -36,6 +42,11 @@ options parse(int argc,char** argv){
     }
     if(o.command=="inspect"){
         if(o.map.empty()||!o.model.empty())throw std::invalid_argument("inspect requires --map");
+    }else if(o.command=="interleave"){
+        if(o.prompt.empty()||o.prompt.size()>65536||(o.map.empty()==o.model.empty())||(o.map_b.empty()==o.model_b.empty()))
+            throw std::invalid_argument("interleave requires two sources and a nonempty raw prompt");
+        if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
+        if(o.device!="CPU"&&o.layers<0)throw std::invalid_argument("interleave requires explicit --gpu-layers for capacity control");
     }else if(o.command=="run"||o.command=="verify"){
         if(o.prompt.empty()||o.prompt.size()>65536||
            (o.command=="run"&&(o.map.empty()==o.model.empty()))||
@@ -43,6 +54,7 @@ options parse(int argc,char** argv){
             throw std::invalid_argument("supply source(s) and nonempty raw prompt");
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
+    if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
     return o;
 }
 using sequence=std::vector<llama_token>;
@@ -137,6 +149,136 @@ std::vector<sequence> run(const options& o,bool mapped){
     }
     return outputs;
 }
+ // Actual llama model and context lifetime, independent of request
+ // scheduling. No weight relocation or backend pointer adoption here.
+class live_session {
+    std::string label_;
+    options opt_;
+    std::unique_ptr<mapped_model_source> source_;
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model_{nullptr,llama_model_free};
+    std::unique_ptr<llama_context,decltype(&llama_free)> ctx_{nullptr,llama_free};
+    std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler_{nullptr,llama_sampler_free};
+    const llama_vocab* vocab_=nullptr;
+    sequence prompt_,tokens_;
+    uint64_t source_baseline_=0;
+    bool done_=true;
+    double prefill_ms_=0,decode_ms_=0,first_ms_=0;
+public:
+    live_session(std::string label,const options& opt):label_(std::move(label)),opt_(opt){
+        ggml_backend_dev_t devices[2]={nullptr,nullptr};
+        auto mp=llama_model_default_params();
+        mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.devices=devices;
+        mp.n_gpu_layers=opt_.device=="CPU"?0:opt_.layers;
+        mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
+        if(opt_.device!="CPU"){
+            devices[0]=ggml_backend_dev_by_name(opt_.device.c_str());
+            if(!devices[0]||ggml_backend_dev_type(devices[0])!=GGML_BACKEND_DEVICE_TYPE_GPU)
+                throw std::runtime_error("requested native CUDA device unavailable");
+        }
+        auto begin=clock_type::now();
+        if(!opt_.map.empty())source_=std::make_unique<mapped_model_source>(std::filesystem::u8path(opt_.map));
+        model_.reset(source_?source_->load(mp):llama_model_load_from_file(opt_.model.c_str(),mp));
+        if(!model_)throw std::runtime_error("session model load failed: "+label_);
+        const auto load=ms(begin);
+        if(llama_model_has_encoder(model_.get())||!llama_model_has_decoder(model_.get()))
+            throw std::runtime_error("decoder-only session required");
+        auto cp=llama_context_default_params();
+        cp.n_ctx=opt_.context;cp.n_batch=std::min(256,opt_.context);cp.n_ubatch=std::min(128,opt_.context);
+        cp.n_threads=opt_.threads;cp.n_threads_batch=opt_.batch_threads;
+        if(opt_.device=="CPU"){cp.offload_kqv=false;cp.op_offload=false;}
+        begin=clock_type::now();
+        ctx_.reset(llama_init_from_model(model_.get(),cp));
+        if(!ctx_||!llama_get_memory(ctx_.get()))throw std::runtime_error("session context failed: "+label_);
+        const auto context=ms(begin);
+        vocab_=llama_model_get_vocab(model_.get());prompt_=tokenize(vocab_,opt_.prompt);
+        if(prompt_.size()+static_cast<size_t>(opt_.tokens)>llama_n_ctx(ctx_.get()))
+            throw std::runtime_error("session context capacity");
+        source_baseline_=source_?source_->source_bytes():0;
+        std::cout<<"live_session model="<<label_<<" source="<<(source_?"rootsmap":"stock")
+            <<" gpu_layers="<<mp.n_gpu_layers<<" load_ms="<<load<<" context_ms="<<context
+            <<" prompt_tokens="<<prompt_.size()<<std::endl;
+    }
+    void check_source()const{
+        if(source_&&source_->source_bytes()!=source_baseline_)throw std::runtime_error("session RootsMap reload");
+    }
+    void reset(){
+        llama_synchronize(ctx_.get());llama_memory_clear(llama_get_memory(ctx_.get()),false);
+        sampler_.reset(llama_sampler_init_greedy());
+        if(!sampler_)throw std::runtime_error("session sampler failed");
+        tokens_.clear();done_=false;prefill_ms_=decode_ms_=first_ms_=0;
+        const auto begin=clock_type::now();
+        for(size_t at=0;at<prompt_.size();){
+            const auto n=std::min<size_t>(llama_n_batch(ctx_.get()),prompt_.size()-at);
+            if(llama_decode(ctx_.get(),llama_batch_get_one(prompt_.data()+at,static_cast<int32_t>(n)))!=0)
+                throw std::runtime_error("session prefill failed");
+            at+=n;
+        }
+        llama_synchronize(ctx_.get());prefill_ms_=ms(begin);check_source();
+    }
+    // Retire every sampled nonfinal token into this session's own KV.
+    // Switching never clears KV or recreates the model/context/sampler.
+    void advance(size_t limit){
+        if(done_)return;
+        const auto begin=clock_type::now();
+        for(size_t n=0;n<limit&&!done_;++n){
+            const auto first= tokens_.empty();
+            auto token=llama_sampler_sample(sampler_.get(),ctx_.get(),-1);
+            if(first)first_ms_=prefill_ms_+ms(begin);
+            tokens_.push_back(token);
+            done_=llama_vocab_is_eog(vocab_,token)||tokens_.size()==static_cast<size_t>(opt_.tokens);
+            if(!done_&&llama_decode(ctx_.get(),llama_batch_get_one(&token,1))!=0)
+                throw std::runtime_error("session decode failed");
+        }
+        llama_synchronize(ctx_.get());decode_ms_+=ms(begin);check_source();
+    }
+    bool done()const{return done_;}
+    const sequence& tokens()const{return tokens_;}
+    void report(const char* mode,int round)const{
+        std::cout<<"live_generation mode="<<mode<<" round="<<round<<" model="<<label_
+            <<" prefill_ms="<<prefill_ms_<<" first_token_active_ms="<<first_ms_
+            <<" decode_active_ms="<<decode_ms_<<" generated="<<tokens_.size()
+            <<" active_generated_tps="<<(decode_ms_>0?1000.0*tokens_.size()/decode_ms_:0)
+            <<" rootsmap_reload_bytes="<<(source_?"0":"n/a")<<" tokens=";
+        for(auto token:tokens_)std::cout<<token<<",";
+        std::cout<<"\n";
+    }
+};
+void interleave(const options& o){
+    auto b=o;b.model=o.model_b;b.map=o.map_b;b.layers=o.layers_b;
+    // Reference runs each own exactly one model; release before admitting
+    // both sessions. Placement, prompts and greedy policy remain identical.
+    std::array<sequence,2> reference;
+    for(size_t i=0;i<2;++i){
+        live_session baseline(i?"b":"a",i?b:o);
+        baseline.reset();baseline.advance(static_cast<size_t>(o.tokens));
+        baseline.report("isolated",0);reference[i]=baseline.tokens();
+    }
+    live_session a("a",o),other("b",b);
+    std::array<live_session*,2> sessions{&a,&other};
+    for(int round=1;round<=o.repeat;++round){
+        auto start=clock_type::now();
+        for(auto* session:sessions)session->reset();
+        size_t slices=0,switches=0;live_session* previous=nullptr;
+        for(;;){
+            bool pending=false;
+            for(auto* session:sessions)if(!session->done()){
+                pending=true;if(previous&&previous!=session)++switches;
+                previous=session;++slices;session->advance(static_cast<size_t>(o.slice));
+            }
+            if(!pending)break;
+        }
+        const auto elapsed=ms(start);
+        for(size_t i=0;i<sessions.size();++i){
+            if(sessions[i]->tokens()!=reference[i])throw std::runtime_error("interleaved/isolated greedy token parity failed");
+            sessions[i]->report("interleaved",round);
+        }
+        std::cout<<"live_interleave round="<<round<<" wall_ms="<<elapsed<<" slices="<<slices<<" switches="<<switches
+            <<" generated="<<a.tokens().size()+other.tokens().size()
+            <<" token_parity=yes model_reloads=0 context_recreates=0 validated=yes"<<std::endl;
+    }
+    std::cout<<"live interleave validated=yes sessions=2 rounds="<<o.repeat<<std::endl;
+}
+
 }
 int main(int argc,char** argv){
     if(argc<2||std::string(argv[1])=="--help"||std::string(argv[1])=="help"){help();return 0;}
@@ -156,7 +298,8 @@ int main(int argc,char** argv){
             auto stock=run(o,false);auto mapped=run(o,true);
             if(stock!=mapped)throw std::runtime_error("stock/RootsMap greedy token parity failed");
             std::cout<<"stock_rootsmap_token_parity=yes resident_requests="<<o.repeat<<"\n";
-        }else{(void)run(o,!o.map.empty());std::cout<<"resident_requests_validated=yes\n";}
+        }else if(o.command=="interleave"){interleave(o);}
+        else{(void)run(o,!o.map.empty());std::cout<<"resident_requests_validated=yes\n";}
         return 0;
     }catch(const std::exception& e){std::cerr<<"roots-llama: "<<e.what()<<"\n";return 1;}
 }

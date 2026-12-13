@@ -67,3 +67,28 @@ Next: negotiate a general batched tensor-source interface upstream, use
 the existing address/native memory provider for device destinations and
 completion-backed ranges, integrate the per-model profile tuner, and
 qualify real tensor/KV execution before replacing the fast loader.
+
+## Full-model interleaved session baseline
+
+The `interleave` command runs two complete decoder-only models, each
+with an independent model/context/sampler and persistent KV between
+scheduled token slices. Each model is first executed in isolation at the
+same placement to establish an exact greedy token reference, then both
+are loaded once and interleaved. Each round resets both contexts for a
+new independent prompt; within a round, switching never clears KV or
+recreates either context. Outputs must match both isolated references.
+For example:
+
+    roots-llama interleave --model A.gguf --model-b B.gguf --device CUDA0 --gpu-layers 8 --gpu-layers-b 8 --context 1024 --tokens 32 --slice 4 --repeat 2 --threads 20 --threads-batch 24 --prompt "Write a short C++ hello world."
+
+Use explicit layer counts sized to available VRAM, including both KV
+caches and scratch. CPU-only placement is also supported. Both models
+must fit in combined available host/device memory. The optional --map
+and --map-b use the existing strict mapped source; stock file loading
+is recommended for the first test because mapped Devstral compatibility
+has not been established. Active first-token and decode timing excludes
+time spent running the other model; round wall time includes both
+prefills and all token slices. Stock sources do not report actual disk
+read counts; model_reloads=0 means no explicit model reload calls.
+This baseline retains real KV state but does not use the native fabric's
+fixed GPU slots, asynchronous promotion, or dynamic weight placement.
