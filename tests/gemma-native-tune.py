@@ -36,7 +36,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales", "packed"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -57,10 +57,10 @@ def main():
         if not file.is_file(): p.error("missing file: "+str(file))
     if a.stage in ("storage","host") and a.policy.startswith("ordinary"):
         p.error("storage stage requires a striped policy")
-    if a.stage == "scales" and a.policy != "hybrid":
+    if a.stage in ("scales","packed") and a.policy != "hybrid":
         p.error("scales stage requires --policy hybrid")
-    if a.vk_op_profile and a.stage != "scales":
-        p.error("--vk-op-profile is only supported by the scales stage")
+    if a.vk_op_profile and a.stage not in ("scales","packed"):
+        p.error("--vk-op-profile is only supported by the scales and packed stages")
     if a.stage == "host" and "shared" in a.policy:
         p.error("host sweep requires separate CPU and GPU staging rings")
     # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
@@ -75,8 +75,9 @@ def main():
     elif a.stage == "hybrid":
         configs = [(name,name,a.batch,a.ubatch,12,65536)
                    for name in ("local","mapped","hybrid","hybrid-shared")]
-    elif a.stage == "scales":
-        configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in ("original","direct")]
+    elif a.stage in ("scales","packed"):
+        modes = ("original","direct","packed") if a.stage == "packed" else ("original","direct")
+        configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in modes]
     elif a.stage == "decode":
         decode_configs = {"auto":("auto",0), "mmvq-force":("force",0),
                           "mmvq-disable":("disable",0), "submit-256":("auto",256),
@@ -117,11 +118,12 @@ def main():
             mmvq,nodes = decode_configs.get(name,("auto",0))
             if a.stage == "decode":
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes)]
-            if a.stage == "scales":
+            if a.stage in ("scales","packed"):
                 mmvq,nodes = "disable",256
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes),
                         "--vk-q6-rows","1","--vk-q6-wg","auto"]
                 if name == "direct": cmd += ["--vk-q6-direct-scales"]
+                if name == "packed": cmd += ["--vk-q6-packed-scales"]
                 if a.vk_op_profile: cmd += ["--vk-op-profile"]
             hd,hc = host_configs.get(name,(4,16384))
             if a.stage == "host":
@@ -159,8 +161,11 @@ def main():
                 if r.get(key): reasons.append(r[key])
             response_hash = hashlib.sha256(r.get("text","").encode()).hexdigest() if inference_ok else None
             matches_reference = None
-            if a.stage == "scales":
-                if bool(r.get("vk_q6_direct_scales_configured")) != (name == "direct"):
+            if a.stage in ("scales","packed"):
+                if bool(r.get("vk_q6_packed_scales_configured")) != (name == "packed"):
+                    complete = False
+                    reasons.append("unexpected packed-scale configuration")
+                if bool(r.get("vk_q6_direct_scales_configured")) != (name != "original"):
                     complete = False
                     reasons.append("unexpected direct-scale configuration")
                 if a.vk_op_profile and not r.get("vk_op_profile_top"):
@@ -173,7 +178,7 @@ def main():
                     if not matches_reference:
                         complete = False
                         reasons.append("response differs from original shader reference")
-                elif name == "direct":
+                elif name != "original":
                     complete = False
                     reasons.append("no qualified original shader reference")
             if not complete and not reasons: reasons.append("smoke qualification or process exit failed")
@@ -201,6 +206,7 @@ def main():
                        response_matches_reference=matches_reference,
                        diagnostic_profile=a.vk_op_profile,
                        direct_scales_configured=r.get("vk_q6_direct_scales_configured"),
+                       packed_scales_configured=r.get("vk_q6_packed_scales_configured"),
                        vk_op_profile_blocks=r.get("vk_op_profile_blocks"),
                        vk_op_profile_top=r.get("vk_op_profile_top"),
                        error=r.get("error") or (None if complete else "; ".join(reasons)),
