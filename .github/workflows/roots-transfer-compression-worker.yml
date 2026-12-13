@@ -40,4 +40,5 @@ jobs:
           "%RCP_CMAKE%" --build "%RCP_BUILD%" --config Release --parallel 4 || exit /b 1
           "%RCP_BUILD%\Release\roots-transfer-compression-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-transfer-compression-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-stream-check.exe" || exit /b 1
           echo rcp_gpu_worker_validated=yes

@@ -63,3 +63,20 @@ high-entropy weights may not compress; floating point is treated as raw bits.
    dictionary execution distinct and validate numerical quality independently.
 5. Benchmark real Spark GGUF tensors by type, including raw fallback,
    measured peak allocation, ingress/egress GB/s, and end-to-end inference.
+
+## Bounded streaming transfer object
+
+`resident-transfer.cuh` provides a synchronous host-ingress/device-residency/
+host-egress adapter with a mixed compressed/raw segment directory. It retains
+a single bounded raw ingress allocation at a time and uses a bounded reusable
+device decode window during each read. Logical reads may cross chunks, and
+failed budget checks leave the committed segment list intact. Budget counts
+resident payload and codec directory, not transient scratch, allocator
+overhead or host memory. Statistics count successful ingress and actual
+readback; rejected append work is not included in committed counters.
+
+`roots-transfer-stream-check` tests mixed raw/packed ranges and budget
+rejection, then 64, 256 and 1024 MiB synthetic host-to-device-to-host objects
+using 64 MiB ingress chunks and 4 MiB decode windows. Every word is compared.
+This is a synchronous staging adapter, not NVMe direct DMA, asynchronous
+double buffering, or registration with the live fabric object table.
