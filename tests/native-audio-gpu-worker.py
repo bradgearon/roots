@@ -93,6 +93,8 @@ def main():
     run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
          "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
          "--whisper",whisper,"--talker",talker,"--codec",codec])
+    run([sys.executable,ROOT/"tests/qwen-native-recurrent-parity.py",
+         "--exe",BUILD/"Release/roots-qwen-native-recurrent.exe","--model",talker])
     with tempfile.TemporaryDirectory(prefix="roots-qwen-stack-",dir=local) as temp:
         for stack,model in (("talker",talker),("code_pred",talker),("codec",codec)):
             fixture=pathlib.Path(temp)/(stack+".bin")
