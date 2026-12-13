@@ -1090,3 +1090,25 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_DESTROY_V1' {
     ggml_vk_destroy_buffer(ctx->prealloc_x);
 '@
 }
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'roots_slot_retired' {
+    param($s)
+    Replace-One $s @'
+    vk_semaphore roots_slot_dma {};
+'@ @'
+    vk_semaphore roots_slot_dma {};
+    vk_semaphore roots_slot_retired {};
+'@
+}
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_RETIRE_DESTROY_V1' {
+    param($s)
+    Replace-One $s @'
+    ctx->roots_slot_dma={};
+'@ @'
+    ctx->roots_slot_dma={};
+    // ROOTS_SLOT_RETIRE_DESTROY_V1: regular compute fence and slot DMA drained.
+    if (ctx->roots_slot_retired.s) ctx->device->device.destroySemaphore(ctx->roots_slot_retired.s);
+    ctx->roots_slot_retired={};
+'@
+}

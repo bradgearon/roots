@@ -1700,3 +1700,168 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-wait-time-report-v1' @'
             (long long)(sched->roots_slots?sched->roots_slots->retirement_wait_us-roots_wait_us_start:0),
             (long long)roots_broad_wait_us,roots_broad_waits);
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-ticket-field-v1' @'
+    bool busy;
+};
+struct roots_execution_pool {
+'@ @'
+    bool busy;
+    uint64_t retirement_ticket=0; // roots-slot-retirement-ticket-field-v1
+};
+struct roots_execution_pool {
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-opt-v1' @'
+static roots_execution_slot * roots_find_slot
+'@ @'
+// roots-slot-retirement-opt-v1
+static bool roots_gpu_retirement() {
+    const char * value=getenv("WDS_NVME_GPU_RETIREMENT");
+    return roots_independent_dma() && value && !strcmp(value,"1");
+}
+static roots_execution_slot * roots_find_slot
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-fallback-v1' @'
+        ggml_backend_event_synchronize(slot->retired);
+        sched->roots_slots->retirement_wait_us+=ggml_time_us()-start;
+'@ @'
+        // roots-slot-retirement-fallback-v1
+        if (slot->retirement_ticket) {
+            auto * backend=sched->backends[slot->backend_id];
+            auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            using wait_fn=bool (*)(ggml_backend_t,uint64_t);
+            auto wait=reg?reinterpret_cast<wait_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_retire_wait_v1")):nullptr;
+            GGML_ASSERT(wait && wait(backend,slot->retirement_ticket));
+            slot->retirement_ticket=0;
+        } else {
+            ggml_backend_event_synchronize(slot->retired);
+        }
+        sched->roots_slots->retirement_wait_us+=ggml_time_us()-start;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-replan-v1' @'
+        slot.last_consumer=-1;
+        slot.busy=false;
+'@ @'
+        slot.last_consumer=-1;
+        slot.busy=false;
+        slot.retirement_ticket=0; // roots-slot-retirement-replan-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-counters-v1' @'
+    size_t roots_broad_waits=0;
+'@ @'
+    size_t roots_broad_waits=0;
+    size_t roots_gpu_retire_signals=0,roots_gpu_retire_dependencies=0; // roots-slot-retirement-counters-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-issue-v1' @'
+                for (auto * dst:dsts) roots_wait_slot(sched,dst);
+                // roots-slot-ticket-issue-v1: separate queue timeline only
+                // for a batch whose destinations all belong to the slot pool.
+                using ticket_fn=size_t (*)(ggml_backend_t,ggml_backend_t *,const ggml_tensor * const *,
+                    ggml_tensor * const *,size_t,uint64_t *);
+                ticket_fn ticket_issue=nullptr;
+                bool all_slots=roots_independent_dma();
+                for (auto * dst:dsts) if (!roots_find_slot(sched,dst)) all_slots=false;
+                if (all_slots) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) ticket_issue=reinterpret_cast<ticket_fn>(
+                        ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_dma_issue_v1"));
+                }
+                uint64_t ticket=0;
+                size_t accepted=ticket_issue?ticket_issue(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size(),&ticket):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                if (accepted) {
+'@ @'
+                // roots-slot-ticket-issue-v1 roots-slot-retirement-issue-v1
+                using ticket_fn=size_t (*)(ggml_backend_t,ggml_backend_t *,const ggml_tensor * const *,
+                    ggml_tensor * const *,size_t,uint64_t *);
+                using ticket_v2_fn=size_t (*)(ggml_backend_t,ggml_backend_t *,const ggml_tensor * const *,
+                    ggml_tensor * const *,size_t,const uint64_t *,uint64_t *);
+                ticket_fn ticket_issue=nullptr;
+                ticket_v2_fn issue_v2=nullptr;
+                bool all_slots=roots_independent_dma();
+                for (auto * dst:dsts) if (!roots_find_slot(sched,dst)) all_slots=false;
+                if (all_slots) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) {
+                        ticket_issue=reinterpret_cast<ticket_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_dma_issue_v1"));
+                        if (roots_gpu_retirement()) issue_v2=reinterpret_cast<ticket_v2_fn>(
+                            ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_dma_issue_v2"));
+                    }
+                }
+                std::vector<uint64_t> retire(dsts.size(),0);
+                for (size_t k=0;k<dsts.size();++k) {
+                    auto * slot=roots_find_slot(sched,dsts[k]);
+                    if (issue_v2 && slot && slot->busy && slot->retirement_ticket) retire[k]=slot->retirement_ticket;
+                    else roots_wait_slot(sched,dsts[k]);
+                }
+                uint64_t ticket=0;
+                size_t accepted=issue_v2?issue_v2(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size(),retire.data(),&ticket):
+                    ticket_issue?ticket_issue(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size(),&ticket):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                // Only the accepted prefix has a submitted GPU dependency.
+                // Any rejected destination must be retired by the CPU before
+                // ordinary copy fallback; never clear its busy flag early.
+                for (size_t k=0;k<dsts.size();++k) {
+                    if (k<accepted && retire[k]) {
+                        auto * slot=roots_find_slot(sched,dsts[k]);
+                        slot->busy=false;slot->retirement_ticket=0;
+                        roots_gpu_retire_dependencies++;
+                    } else if (k>=accepted) roots_wait_slot(sched,dsts[k]);
+                }
+                if (accepted) {
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-mixed-batch-v1' @'
+                    if (alias) continue;
+                    sources.push_back(ggml_backend_sched_get_tensor_backend(sched,src));
+'@ @'
+                    if (alias) continue;
+                    // roots-slot-mixed-batch-v1: don't force an otherwise
+                    // eligible private batch onto the shared transfer path.
+                    if (roots_gpu_retirement() && !dsts.empty() &&
+                        bool(roots_find_slot(sched,dsts.front()))!=bool(roots_find_slot(sched,dst))) flush();
+                    sources.push_back(ggml_backend_sched_get_tensor_backend(sched,src));
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-signal-v1' @'
+        if (sched->roots_slots) for (int j=0;j<split->n_inputs;++j) {
+            auto * slot=roots_find_slot(sched,tensor_copy(split->inputs[j],split_backend_id,sched->cur_copy));
+            if (slot) {
+                ggml_backend_event_record(slot->retired,split_backend);
+                slot->busy=true;
+            }
+        }
+'@ @'
+        // roots-slot-retirement-signal-v1: one timeline value per compute
+        // split; same signal may retire several distinct slots.
+        uint64_t retire_ticket=0;
+        bool tried_retire=false;
+        if (sched->roots_slots) for (int j=0;j<split->n_inputs;++j) {
+            auto * slot=roots_find_slot(sched,tensor_copy(split->inputs[j],split_backend_id,sched->cur_copy));
+            if (!slot) continue;
+            if (roots_gpu_retirement() && !tried_retire) {
+                tried_retire=true;
+                auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
+                using retire_fn=uint64_t (*)(ggml_backend_t);
+                auto retire=reg?reinterpret_cast<retire_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_retire_v1")):nullptr;
+                if (retire) retire_ticket=retire(split_backend);
+                if (retire_ticket) roots_gpu_retire_signals++;
+            }
+            if (!retire_ticket) ggml_backend_event_record(slot->retired,split_backend);
+            slot->retirement_ticket=retire_ticket;
+            slot->busy=true;
+        }
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-report-v1' @'
+            (long long)roots_broad_wait_us,roots_broad_waits);
+'@ @'
+            (long long)roots_broad_wait_us,roots_broad_waits);
+        // roots-slot-retirement-report-v1
+        fprintf(stderr,"roots inference GPU retirement: signals=%zu dependencies=%zu\n",roots_gpu_retire_signals,roots_gpu_retire_dependencies);
+'@

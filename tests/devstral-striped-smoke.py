@@ -47,6 +47,7 @@ def main():
     p.add_argument("--lookahead-splits",type=int,default=1,help="Positive split horizon, limited by the actual graph")
     p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget in MiB (0 disables)")
     p.add_argument("--independent-dma",action="store_true",help="Use slot retirement events and transfer timeline instead of broad prefetch fences")
+    p.add_argument("--gpu-retirement",action="store_true",help="Enqueue GPU-side slot-reuse dependencies rather than blocking the scheduler CPU")
     p.add_argument("--cross-split-group",action="store_true",help="Group eligible copies across consumer splits")
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
     p.add_argument("--threads",type=int,default=0)
@@ -63,6 +64,7 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if a.gpu_retirement and not a.independent_dma: p.error("GPU retirement requires --independent-dma")
     size_max=(1 << (8*struct.calcsize("P")))-1
     mib_max=size_max//(1024*1024)
     if not 0<=a.execution_slots_mib<=mib_max or (a.independent_dma and not a.execution_slots_mib):
@@ -117,6 +119,7 @@ def main():
                WDS_NVME_LOOKAHEAD_SPLITS=str(a.lookahead_splits),
                WDS_NVME_EXECUTION_SLOTS_MIB=str(a.execution_slots_mib),
                WDS_NVME_INDEPENDENT_DMA="1" if a.independent_dma else "0",
+               WDS_NVME_GPU_RETIREMENT="1" if a.gpu_retirement else "0",
                WDS_NVME_CROSS_SPLIT_GROUP="1" if a.cross_split_group else "0")
     if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
@@ -270,6 +273,11 @@ def main():
     report["execution_pool_observed"]=bool(pools)
     request_text=raw[offset:].decode("utf-8",errors="replace") if "ready_ms" in report else ""
     waits=re.findall(r"roots inference scheduler waits: retirement_us=(\d+) broad_us=(\d+) broad_calls=(\d+)",request_text)
+    retire=re.findall(r"roots inference GPU retirement: signals=(\d+) dependencies=(\d+)",request_text)
+    report["gpu_retirement_requested"]=a.gpu_retirement
+    report["gpu_retirement_signals"]=sum(int(row[0]) for row in retire)
+    report["gpu_retirement_dependencies"]=sum(int(row[1]) for row in retire)
+    report["gpu_retirement_observed"]=bool(report["gpu_retirement_dependencies"])
     report["scheduler_wait_timing_observed"]=bool(waits)
     report["slot_retirement_wait_ms"]=sum(int(row[0]) for row in waits)/1000 if waits else None
     report["broad_prefetch_wait_ms"]=sum(int(row[1]) for row in waits)/1000 if waits else None

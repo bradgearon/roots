@@ -326,8 +326,8 @@ static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t sou
 // Dedicated slot DMA has its own monotonic timeline. Ordinary graph
 // transfers continue to use the upstream transfer semaphore. The caller
 // owns the persistent destinations and retires their previous consumers.
-static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sources,
-        const ggml_tensor * const * src,ggml_tensor * const * dst,size_t count,uint64_t * ticket) {
+static size_t wds_vk_slot_dma_issue_v2(ggml_backend_t backend,ggml_backend_t * sources,
+        const ggml_tensor * const * src,ggml_tensor * const * dst,size_t count,const uint64_t * retire,uint64_t * ticket) {
     if (ticket) *ticket=0;
     if (!backend || !sources || !src || !dst || !ticket || !count || count>64 || vk_perf_logger_enabled) return 0;
     auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
@@ -349,6 +349,9 @@ static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sour
         regions.push_back({pinned,dc->dev_buffer,offset,to_offset,bytes});
     }
     if (regions.empty()) return 0;
+    uint64_t retirement=0;
+    if (retire) for (size_t i=0;i<regions.size();++i) retirement=std::max(retirement,retire[i]);
+    if (retirement && (!ctx->roots_slot_retired.s || retirement>ctx->roots_slot_retired.value)) return 0;
     if (!ctx->roots_slot_dma.s) {
         vk::SemaphoreTypeCreateInfo type{vk::SemaphoreType::eTimeline,0};
         vk::SemaphoreCreateInfo ci{};ci.setPNext(&type);
@@ -356,6 +359,9 @@ static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sour
     }
     auto cpy=ggml_vk_create_context(ctx,ctx->transfer_cmd_pool);
     ggml_vk_ctx_begin(ctx->device,cpy);
+    // All retirement signals were submitted on compute before this batch.
+    // Wait on the device, not on the scheduling CPU.
+    if (retirement) cpy->s->wait_semaphores.push_back({ctx->roots_slot_retired.s,retirement});
     for (auto & r:regions)
         ggml_vk_buffer_copy_async(cpy,r.to,r.to_offset,r.from,r.from_offset,r.bytes);
     ggml_vk_ctx_end(cpy);
@@ -368,6 +374,41 @@ static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sour
     *ticket=ctx->roots_slot_dma.value;
     return regions.size();
 }
+static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sources,
+        const ggml_tensor * const * src,ggml_tensor * const * dst,size_t count,uint64_t * ticket) {
+    return wds_vk_slot_dma_issue_v2(backend,sources,src,dst,count,nullptr,ticket);
+}
+// One compute-queue signal per consumer split, shared by all its slots.
+// No VkEvent object is needed in the new path. A CPU fallback can still
+// wait on this timeline when a subsequent direct DMA submission rejects.
+static uint64_t wds_vk_slot_retire(ggml_backend_t backend) {
+    if (!backend || vk_perf_logger_enabled) return 0;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx->device->async_use_transfer_queue || ctx->device->serialize_submissions) return 0;
+    if (!ctx->roots_slot_retired.s) {
+        vk::SemaphoreTypeCreateInfo type{vk::SemaphoreType::eTimeline,0};
+        vk::SemaphoreCreateInfo ci{};ci.setPNext(&type);
+        ctx->roots_slot_retired={ctx->device->device.createSemaphore(ci),0};
+    }
+    ggml_vk_submit_transfer_ctx(ctx);
+    auto compute=ggml_vk_get_compute_ctx(ctx);
+    ctx->roots_slot_retired.value++;
+    compute->s->signal_semaphores.push_back(ctx->roots_slot_retired);
+    ggml_vk_ctx_end(compute);
+    ggml_vk_submit(compute,{});
+    ctx->submit_pending=true;
+    ctx->compute_ctx.reset();
+    return ctx->roots_slot_retired.value;
+}
+static bool wds_vk_slot_retire_wait(ggml_backend_t backend,uint64_t ticket) {
+    if (!backend || !ticket) return false;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx->roots_slot_retired.s || ticket>ctx->roots_slot_retired.value) return false;
+    auto sem=ctx->roots_slot_retired.s;
+    vk::SemaphoreWaitInfo info{vk::SemaphoreWaitFlags{},sem,ticket};
+    VK_CHECK(ctx->device->device.waitSemaphores(info,UINT64_MAX),"slot retirement fallback",ctx->device);
+    return true;
+}
 static bool wds_vk_slot_dma_consume(ggml_backend_t backend,uint64_t ticket) {
     if (!backend || !ticket) return false;
     auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
@@ -377,6 +418,9 @@ static bool wds_vk_slot_dma_consume(ggml_backend_t backend,uint64_t ticket) {
 }
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
+    if (name && strcmp(name,"wds_vk_slot_dma_issue_v2")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_issue_v2);
+    if (name && strcmp(name,"wds_vk_slot_retire_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_retire);
+    if (name && strcmp(name,"wds_vk_slot_retire_wait_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_retire_wait);
     if (name && strcmp(name,"wds_vk_slot_dma_issue_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_issue);
     if (name && strcmp(name,"wds_vk_slot_dma_consume_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_consume);
     if (name && strcmp(name,"wds_vk_inference_prefetch_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch);

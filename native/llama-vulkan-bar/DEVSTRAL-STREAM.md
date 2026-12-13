@@ -324,3 +324,7 @@ or model readback. The runner is not a GPU utilization profiler.
 ### Slot wait and failed-startup diagnostics
 
 The scheduler reports host wall time inside slot-retirement event waits and the conservative lookahead synchronization calls, separately. These are not GPU utilization measurements and omit other engine synchronization paths. The smoke report preserves pool allocation records even if readiness fails, and includes the final 60 native log lines and process exit code. A failed startup is not equivalent to zero slot admission. No new fences, content checks or warmup are added.
+
+### GPU-side retirement (opt-in)
+
+--gpu-retirement with --independent-dma uses a compute timeline signal per consumed split, and attaches the greatest prior retirement ticket of each accepted slot-copy batch to the transfer queue submission. Signals are submitted before dependent DMA. Unsupported transfers and rejected prefixes retain CPU retirement waits. Slot-only and ordinary destinations are batched separately in this mode. The existing path is the control. Compare gpu_retirement_dependencies, slot_retirement_wait_ms, broad_prefetch_wait_ms, output IDs and tokens/sec. This does not retain weight contents or remove all backend synchronization. Native build and hardware testing pending.
