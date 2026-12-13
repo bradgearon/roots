@@ -83,18 +83,22 @@ def main():
         pcm=(np.sin(2*np.pi*440*np.arange(2400)/16000)*12000).astype("<i2")
         with wave.open(str(audio),"wb") as w:
             w.setnchannels(1);w.setsampwidth(2);w.setframerate(16000);w.writeframes(pcm.tobytes())
-        subprocess.run([sys.executable,str(root/"tests/prepare-audio-native-fixture.py"),
-                        "--reference",str(audio),"--whisper-model",str(model),"--offset","0","--frames","8",
-                        "--encoder-blocks","2","--decoder-step","--token-id","1","--output",str(fixture)],check=True)
-        result=subprocess.run([str(a.exe.resolve()),"--fixture",str(fixture),"--repeat","2"],
-                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
-        print(result.stdout,end="")
-        if result.returncode:
-            return result.returncode
-        for marker in ("whisper_encoder_chain_validated=yes blocks=2 final_norm=1",
-                       "whisper_decoder_raw_logits_validated=yes layers=2 vocab=16 input_token=1"):
-            if marker not in result.stdout:
-                raise RuntimeError("missing qualification marker: "+marker)
+        for flags,markers in [
+            (["--decoder-step","--token-id","1"], ["whisper_decoder_raw_logits_validated=yes layers=2 vocab=16 input_token=1"]),
+            (["--decoder-prompt","1,2,3"], ["whisper_causal_prefill_validated=yes prompt_rows=3",
+                                          "whisper_decoder_raw_logits_validated=yes layers=2 vocab=16 input_token=1"]),
+        ]:
+            subprocess.run([sys.executable,str(root/"tests/prepare-audio-native-fixture.py"),
+                            "--reference",str(audio),"--whisper-model",str(model),"--offset","0","--frames","8",
+                            "--encoder-blocks","2",*flags,"--output",str(fixture)],check=True)
+            result=subprocess.run([str(a.exe.resolve()),"--fixture",str(fixture),"--repeat","2"],
+                                  stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+            print(result.stdout,end="")
+            if result.returncode:
+                return result.returncode
+            for marker in ["whisper_encoder_chain_validated=yes blocks=2 final_norm=1",*markers]:
+                if marker not in result.stdout:
+                    raise RuntimeError("missing qualification marker: "+marker)
     print("native_audio_chain_smoke_validated=yes")
     return 0
 
