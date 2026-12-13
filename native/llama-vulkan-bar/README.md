@@ -20,6 +20,12 @@ installed vendor display drivers are excluded. Roots build size must
 be measured separately.
 https://github.com/ggml-org/llama.cpp/releases/tag/b11960
 
+## Qualified Devstral startup baseline
+
+See [qualified profile and ownership boundaries](QUALIFIED-DEVSTRAL.md)
+for the reproducible RTX 5080 option set, resident launcher and measured
+qualification. This is opt-in; older examples below are historical.
+
 ## Current transfer correctness policy (supersedes historical results below)
 
 Direct Win32 ReadFile into Vulkan device-local host-visible memory is no

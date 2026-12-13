@@ -12,6 +12,7 @@ import secrets
 import socket
 import subprocess
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -55,8 +56,28 @@ def read_chat_request(path, from_log=False, index=0):
         raise ValueError("chat replay currently measures original non-streaming requests only")
     return body
 
+def qualified_profile_args(profile_id):
+    path=Path(__file__).resolve().parents[1]/"native"/"llama-vulkan-bar"/"profiles"/(profile_id+".json")
+    profile=json.loads(path.read_text(encoding="utf-8"))
+    if profile["schema"]!=1 or profile["id"]!=profile_id:
+        raise ValueError("unsupported Roots llama profile")
+    s,l=profile["storage"],profile["llama"]
+    args=["--placement","native","--striped-cpu","--shared-storage",
+          "--storage-depth",str(s["depth"]),"--storage-chunk-kib",str(s["chunk_kib"]),
+          "--storage-inflight-mib",str(s["inflight_mib"]),"--host-copy-workers",str(s["host_copy_workers"]),
+          "--gpu-reserved-slots",str(s["gpu_reserved_slots"]),"--reserve-rank-lookahead",str(s["reserve_rank_lookahead"]),
+          "--striped-schedule",s["schedule"],"--load-order",s["load_order"],
+          "--gpu-layers",str(l["gpu_layers"]),"--device",l["device"],"--context",str(l["context"]),
+          "--batch",str(l["batch"]),"--ubatch",str(l["ubatch"]),
+          "--threads",str(l["threads"]),"--threads-batch",str(l["threads_batch"])]
+    for key,flag in (("prepare_ingress","--startup-prewarm"),("plan_cache","--startup-plan-cache"),
+                     ("ingress_logits","--startup-ingress-logits")):
+        if profile["startup"][key]:args.append(flag)
+    return args+profile["benchmark"]["args"]
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--profile",choices=("devstral-24b-q6k-5080",),help="Qualified baseline; explicit later flags can override it")
     p.add_argument("--engine",type=Path,required=True)
     p.add_argument("--model",type=Path,required=True)
     p.add_argument("--map",type=Path,help="Striped map (required unless --normal-engine)")
@@ -166,7 +187,14 @@ def main():
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
-    a=p.parse_args()
+    selector=argparse.ArgumentParser(add_help=False)
+    selector.add_argument("--profile",choices=("devstral-24b-q6k-5080",))
+    chosen,_=selector.parse_known_args()
+    try:
+        defaults=qualified_profile_args(chosen.profile) if chosen.profile else []
+    except (OSError,ValueError,KeyError) as e:
+        p.error(f"cannot load qualified profile: {e}")
+    a=p.parse_args(defaults+sys.argv[1:])
     chat_body=None
     if a.request_log or a.request_json:
         try:
@@ -507,7 +535,7 @@ def main():
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"execution_slots_mib":a.execution_slots_mib,"independent_dma_requested":a.independent_dma,"cross_split_group_requested":a.cross_split_group,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False,
             "request_completed":False,"stream_completed":False}
-    report.update(placement=a.placement,normal_engine=a.normal_engine,device=a.device,
+    report.update(profile_requested=a.profile,placement=a.placement,normal_engine=a.normal_engine,device=a.device,
                   gpu_layers_requested=gpu_layers,fit_requested=fit,
                   striped_cpu_requested=a.striped_cpu,
                   source="ordinary_gguf" if a.normal_engine else "rootsmap_native" if native else report["source"],
