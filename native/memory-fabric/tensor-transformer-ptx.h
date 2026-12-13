@@ -644,4 +644,26 @@ END:
     }
     return source;
 }
+// Keep the projection output observable; the residual consumes the same
+// rounded dot product directly, without rereading it from global memory.
+inline std::string projection_residual_ptx(dtype type){
+    auto source=transformer_ptx(type);
+    auto begin=source.find(".visible .entry project_q4(");
+    auto end=source.find(".visible .entry rope_pairs(",begin);
+    if(begin==std::string::npos||end==std::string::npos)throw std::logic_error("projection PTX entry missing");
+    auto entry=source.substr(begin,end-begin);
+    replace_quant_template(entry,".entry project_q4(",".entry project_residual(");
+    replace_quant_template(entry,".param .u32 k){",".param .u32 k,.param .u64 residual,.param .u64 output){");
+    replace_quant_template(entry,"    st.global.f32 [%rd11],%f0;",R"PTX(
+    st.global.f32 [%rd11],%f0;
+    ld.param.u64 %rd12,[residual];
+    ld.param.u64 %rd13,[output];
+    mul.wide.u32 %rd14,%r3,4;
+    add.u64 %rd12,%rd12,%rd14;
+    add.u64 %rd13,%rd13,%rd14;
+    ld.global.f32 %f1,[%rd12];
+    add.rn.f32 %f0,%f1,%f0;
+    st.global.f32 [%rd13],%f0;)PTX");
+    return "\n.version 7.0\n.target sm_53\n.address_size 64\n"+entry;
+}
 }

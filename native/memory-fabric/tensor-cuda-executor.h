@@ -11,7 +11,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
-    size_t grouped_projections=0,fused_swiglu=0;
+    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -26,6 +26,7 @@ class cuda_executor {
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
     std::map<std::pair<dtype,dtype>,kernel> grouped_modules_;
+    std::map<dtype,kernel> residual_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
@@ -38,6 +39,7 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
+        for(auto& item:residual_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:grouped_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:transformer_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
@@ -90,6 +92,26 @@ class cuda_executor {
             grouped_modules_.emplace(key,next);
         }catch(...){(void)cuModuleUnload(next.module);throw;}
         return next.function;
+    }
+    CUfunction residual_kernel(dtype type){
+        auto found=residual_modules_.find(type);
+        if(found!=residual_modules_.end())return found->second.function;
+        kernel next;
+        auto source=cuda_detail::projection_residual_ptx(type);
+        native_cuda_check(cuModuleLoadData(&next.module,source.c_str()),"load projection residual PTX");
+        try{
+            native_cuda_check(cuModuleGetFunction(&next.function,next.module,"project_residual"),"resolve projection residual");
+            residual_modules_.emplace(type,next);
+        }catch(...){(void)cuModuleUnload(next.module);throw;}
+        return next.function;
+    }
+    static bool residual_pair(const program& p,const instruction& a,const instruction& b){
+        if(!quantized_matmul(a.code)||b.code!=op::add||!same_view(reg(p,a.dst),reg(p,b.b)))return false;
+        const auto& residual=reg(p,b.a);
+        const auto& output=reg(p,b.dst);
+        if(overlaps(residual.address,reg(p,a.dst).address)||overlaps(output.address,residual.address))return false;
+        for(auto operand:accesses(p,a))if(overlaps(output.address,operand.address))return false;
+        return true;
     }
     static bool groupable(const program& p,const instruction& a,const instruction& b){
         if(!quantized_matmul(a.code)||!quantized_matmul(b.code)||
@@ -207,7 +229,7 @@ public:
             init();
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
             std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
-            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed
+            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed, 4 projection residual
             bool need_metadata=false;
             // All JIT and selection completes before any destination write.
             for(size_t j=0;j<plan.passes.size();++j){
@@ -220,6 +242,10 @@ public:
                     if(groupable(p,i,next)){
                         fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type);
                         paired[j]=1;paired[j+1]=3;kernels.push_back(fn);continue;
+                    }
+                    if(residual_pair(p,i,next)){
+                        fn=residual_kernel(reg(p,i.b).type);
+                        paired[j]=4;paired[j+1]=3;kernels.push_back(fn);continue;
                     }
                     if(swiglu_pair(p,i,next)){
                         if(route!=cuda_route::interpreter){
@@ -274,6 +300,17 @@ public:
                         ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
                             reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+reg(p,next.b).address.bytes;
+                        continue;
+                    }
+                    if(paired[j]==4){
+                        const auto& next=p.code[plan.passes[j+1].first];
+                        auto residual=ptr[next.a],output=ptr[next.dst];
+                        auto shape=quant_geometry(p,i);
+                        void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&residual,&output};
+                        native_cuda_check(cuLaunchKernel(kernels[j],shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"resident projection residual");
+                        ++out.launches;++out.quantized_projections;++out.transformer_passes;++out.fused_residual;
+                        out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+
+                            reg(p,next.a).address.bytes+reg(p,next.dst).address.bytes;
                         continue;
                     }
                     if(paired[j]==2){

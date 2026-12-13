@@ -128,7 +128,10 @@ static std::vector<object> run(fixture& f,const char* label){
         mem.upload(a,o.data.data(),o.data.size());bindings.push_back({uint64_t(r)+1,a,o.data.size(),o.writable});
     }
     t::cuda_executor exec(ctx);
+    const bool ff=std::string(label)=="feed_forward";
     for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(bool fuse:{false,true}){
+        std::vector<double> warm_kernel,warm_wall;
+        for(unsigned trial=0;trial<(ff?9u:1u);++trial){
         for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
             mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
         auto stats=exec.execute(mem,scheduled,bindings,route,fuse);
@@ -136,7 +139,8 @@ static std::vector<object> run(fixture& f,const char* label){
             check(stats.quantized_projections==3,"feed-forward projection count");
             check(stats.grouped_projections==(fuse?1u:0u),"grouped mixed-format projection");
             check(stats.fused_swiglu==(fuse?1u:0u),"fused SwiGLU");
-            check(stats.launches==(fuse?5u:7u),"feed-forward launch reduction");
+            check(stats.fused_residual==(fuse?1u:0u),"fused projection residual");
+            check(stats.launches==(fuse?4u:7u),"feed-forward launch reduction");
         }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
@@ -146,10 +150,18 @@ static std::vector<object> run(fixture& f,const char* label){
                 near(t::read_f32(actual.data(),k),t::read_f32(ref[r].data.data(),k),label);
         }
         std::cout<<label<<" route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
-            <<" fuse="<<fuse<<" launches="<<stats.launches<<" quantized_projections="<<stats.quantized_projections
+            <<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches<<" quantized_projections="<<stats.quantized_projections
             <<" grouped_projections="<<stats.grouped_projections<<" fused_swiglu="<<stats.fused_swiglu
-            <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
+            <<" fused_residual="<<stats.fused_residual<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
             <<" payload_h2d=0 payload_d2h=0 gpu_validated=yes"<<std::endl;
+        if(trial){warm_kernel.push_back(stats.kernel_ms);warm_wall.push_back(stats.wall_ms);}
+        }
+        if(ff){
+            auto median=[](std::vector<double>& v){std::sort(v.begin(),v.end());return (v[3]+v[4])*0.5;};
+            std::cout<<label<<" route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                <<" fuse="<<fuse<<" warm_trials=8 median_kernel_ms="<<median(warm_kernel)
+                <<" median_wall_ms="<<median(warm_wall)<<std::endl;
+        }
     }
     for(auto a:addresses)mem.release(a);
 #endif
