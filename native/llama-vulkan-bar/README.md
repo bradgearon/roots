@@ -939,3 +939,17 @@ startup with the existing residency pool and fast GPU cache enabled.
 The server lifecycle test accepts --prewarm-buffer-bytes with --fast
 and --gpu-publication-cache. No live Roots/Astro service integration yet;
 no guarantee of physical residency or cold-load throughput improvement.
+
+### Optional device-local prewarm
+
+WDS_NVME_PREWARM_MODE=fill uses vkCmdFillBuffer on the actual unused
+weight buffers, followed by a small host-to-device copy (up to 64 KiB
+per staging slot). All staging RAM is still touched, and the same
+transfer queue and compute visibility handoff are retained. The existing
+copy mode remains the default and control. No readback or model-file
+read is performed by either prewarm. With QD4 the sample copies total
+256 KiB rather than copying the entire synthetic 4 GB over PCIe.
+The reported filled_bytes/host_copy_bytes are logical command payloads,
+not physical PCIe counters. Fill may not reproduce all driver/NVMe
+first-use costs; benchmark both modes with the same profile. Neither
+mode changes the GGUF or qualifies physical peer DMA.

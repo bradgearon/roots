@@ -189,7 +189,17 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
     try{
         const auto start=std::chrono::steady_clock::now();
         const double setup_ms=std::chrono::duration<double,std::milli>(start-setup_start).count();
-        auto result=prewarm?context->ring->prewarm_native_ranges(plan):context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        const char* prewarm_mode=prewarm?std::getenv("WDS_NVME_PREWARM_MODE"):nullptr;
+        const bool device_fill=prewarm_mode&&std::strcmp(prewarm_mode,"fill")==0;
+        if(prewarm_mode&&std::strcmp(prewarm_mode,"copy")!=0&&!device_fill)
+            throw std::invalid_argument("WDS_NVME_PREWARM_MODE must be copy or fill");
+        auto result=prewarm?context->ring->prewarm_native_ranges(plan,device_fill):context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        if(prewarm){
+            const auto sample=device_fill?std::min<size_t>(64*1024,(static_cast<size_t>(plan.front().length)/depth)&~size_t(3))*depth:0;
+            std::fprintf(stderr,"WDS Vulkan GPU prewarm mode: mode=%s filled_bytes=%llu host_copy_bytes=%llu\n",
+                device_fill?"fill":"copy",(unsigned long long)(device_fill?result.gpu_bytes:0),
+                (unsigned long long)(device_fill?sample:result.gpu_bytes));
+        }
         // All source slot fences have completed. Signal on the transfer
         // queue, acquire visibility on compute, wait before publishing.
         // Concurrent sharing handles ownership; this semaphore handles

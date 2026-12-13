@@ -120,8 +120,18 @@ if($ResidencyCheck){
     $check=(Resolve-Path $check).Path
     Push-Location (Split-Path $check -Parent)
     try{
-        $capabilities=(& $check --pool-capabilities 2>&1 | Out-String)
-        $probeExit=$LASTEXITCODE
+        # Windows PowerShell 5.1 turns native stderr into error records.
+        # Capture streams separately and judge the process by its exit code
+        # and capabilities, not routine Vulkan diagnostic stderr.
+        $probeDir=Join-Path ([IO.Path]::GetTempPath()) ('roots-vulkan-probe-'+[guid]::NewGuid())
+        New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
+        try{
+            $stdout=Join-Path $probeDir 'stdout.txt'
+            $stderr=Join-Path $probeDir 'stderr.txt'
+            $probe=Start-Process -FilePath $check -ArgumentList '--pool-capabilities' -WorkingDirectory (Split-Path $check -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -NoNewWindow -Wait -PassThru
+            $probeExit=$probe.ExitCode
+            $capabilities=(Get-Content -LiteralPath $stdout -Raw)+[Environment]::NewLine+(Get-Content -LiteralPath $stderr -Raw)
+        }finally{Remove-Item -LiteralPath $probeDir -Recurse -Force}
         Write-Host $capabilities
         if($probeExit -ne 0 -or $capabilities -notmatch '\bbackend_v7=1\b' -or
             $capabilities -notmatch '\bgpu_ingress_cache=1\b' -or

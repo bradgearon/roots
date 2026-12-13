@@ -160,7 +160,7 @@ class vulkan_host_ingress {
         host_=static_cast<unsigned char*>(mapped_)+host_size(buffer_base_);
         committed_=req.size;
     }
-    enum class pass {combined,storage_only,gpu_only};
+    enum class pass {combined,storage_only,gpu_only,gpu_fill};
     void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined){
         const auto depth=lanes_*2;
         std::size_t next=0,reading=0,copying=0;
@@ -187,9 +187,17 @@ class vulkan_host_ingress {
             barriers[0].buffer=buffer_;barriers[0].offset=buffer_base_+bytes(j)*chunk_;barriers[0].size=p.length;
             barriers[1].srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;barriers[1].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
             barriers[1].buffer=p.dest;barriers[1].offset=p.dest_offset;barriers[1].size=p.length;
-            vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,2,barriers,0,nullptr);
-            VkBufferCopy region{barriers[0].offset,p.dest_offset,p.length};
-            vkCmdCopyBuffer(s.gpu.cmd,buffer_,p.dest,1,&region);
+            // Prewarm uses the same queue and slot machinery, with an
+            // optional device-local fill instead of a full host copy.
+            // Include preceding transfer writes for the fill/sample WAW.
+            barriers[1].srcAccessMask|=VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,
+                mode==pass::gpu_fill?1:2,mode==pass::gpu_fill?&barriers[1]:barriers,0,nullptr);
+            if(mode==pass::gpu_fill)vkCmdFillBuffer(s.gpu.cmd,p.dest,p.dest_offset,p.length,0);
+            else{
+                VkBufferCopy region{barriers[0].offset,p.dest_offset,p.length};
+                vkCmdCopyBuffer(s.gpu.cmd,buffer_,p.dest,1,&region);
+            }
             VkBufferMemoryBarrier done{};done.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
             done.srcQueueFamilyIndex=done.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
             done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;done.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_HOST_READ_BIT;
@@ -239,7 +247,7 @@ class vulkan_host_ingress {
                 for(std::size_t j=0;j<depth&&next<pieces.size();++j){
                     auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
                     const auto& p=pieces[next];
-                    if(mode==pass::gpu_only){s.piece_index=next++;submit_copy(j);progress=true;continue;}
+                    if(mode==pass::gpu_only||mode==pass::gpu_fill){s.piece_index=next++;submit_copy(j);progress=true;continue;}
                     if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
                     s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
                     s.file=p.unbuffered?raw:normal;s.piece_index=next;
@@ -317,7 +325,7 @@ public:
     // Synthetic publication into caller-owned, unused allocations.
     // No file read, no readback, no retained model contents. Every
     // destination byte will be replaced by the actual loader.
-    gpu_ingress_result prewarm_native_ranges(const std::vector<native_range>& ranges){
+    gpu_ingress_result prewarm_native_ranges(const std::vector<native_range>& ranges,bool device_fill=false){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||ranges.empty())throw std::invalid_argument("native prewarm configuration");
         std::vector<piece> pieces;bytes total=0;
@@ -335,9 +343,27 @@ public:
         gpu_ingress_result result(address{});result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
         const auto start=clock::now();
         std::memset(host_,0,host_size(capacity_));
-        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result,pass::gpu_only);
-        result.ingress_ms=ms(start);
+        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result,device_fill?pass::gpu_fill:pass::gpu_only);
         if(result.gpu_bytes!=total||result.requests)throw std::runtime_error("native prewarm incomplete");
+        if(device_fill){
+            // After full-device fill, exercise the real host->GPU copy
+            // path once per slot where capacity permits. No extra arena.
+            // The small copy is counted separately from filled bytes.
+            const auto depth=lanes_*2;
+            const auto sample=std::min<bytes>(64*1024,(ranges.front().length/depth)&~bytes(3));
+            if(!sample)throw std::runtime_error("prewarm sample range too small");
+            std::vector<piece> samples;
+            for(std::size_t j=0;j<depth;++j)
+                samples.push_back({0,ranges.front().buffer,ranges.front().buffer_offset+sample*j,sample,false});
+            gpu_ingress_result copy(address{});
+            rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,samples,copy,pass::gpu_only);
+            if(copy.gpu_bytes!=sample*depth||copy.requests)throw std::runtime_error("prewarm sample copy incomplete");
+            result.gpu_submissions+=copy.gpu_submissions;
+            result.gpu_submit_ms+=copy.gpu_submit_ms;
+            result.gpu_fence_wait_ms+=copy.gpu_fence_wait_ms;
+            result.fence_timeouts+=copy.fence_timeouts;
+        }
+        result.ingress_ms=ms(start);
         return result;
     }
     gpu_ingress_result load_native_ranges(HANDLE file,std::size_t alignment,const std::vector<native_range>& ranges){
