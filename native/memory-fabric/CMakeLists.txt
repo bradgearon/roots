@@ -141,3 +141,10 @@ add_test(NAME memory-fabric-resident-batch-plan COMMAND roots-resident-batch-pla
 add_executable(roots-compute-operations-check compute-operations-check.cpp)
 target_link_libraries(roots-compute-operations-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-compute-operations COMMAND roots-compute-operations-check)
+
+add_executable(rootsmap-reader-check rootsmap-reader-check.cpp)
+target_link_libraries(rootsmap-reader-check PRIVATE roots-memory-fabric)
+if(WIN32)
+  target_compile_definitions(rootsmap-reader-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+endif()
+add_test(NAME memory-fabric-rootsmap-reader COMMAND rootsmap-reader-check "${CMAKE_CURRENT_BINARY_DIR}/rootsmap-reader-fixture")
