@@ -112,7 +112,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 const bool write=item.code!=ca::op::reduce_reg;
                 uint32_t opcode=0,mul=0,add=0,slot=0;
                 if(item.code==ca::op::exec){
-                    auto f=assembly::compile(item.instructions);mul=f.mul;add=f.add;
+                    auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;
                 }else if(item.code==ca::op::fill){
                     opcode=1;add=static_cast<uint32_t>(item.value);
                 }else if(item.code==ca::op::reduce_reg){
@@ -160,7 +160,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 const bool write=item.code==ca::op::exec||item.code==ca::op::fill;
                 cuda_allocation::mixed_op op{};
                 if(item.code==ca::op::exec){
-                    auto f=assembly::compile(item.instructions);op={0,f.mul,f.add,0};
+                    auto f=ca::affine_coefficients(item);op={0,f.mul,f.add,0};
                 }else if(item.code==ca::op::fill)op={1,0,static_cast<uint32_t>(item.value),0};
                 else if(item.code==ca::op::sum||item.code==ca::op::check){
                     op={item.code==ca::op::sum?2u:3u,0,static_cast<uint32_t>(item.value),static_cast<uint32_t>(reads.size())};
@@ -216,7 +216,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             case ca::op::exec:case ca::op::sum:{
                 router::request req;
                 if(c.code==ca::op::exec){
-                    auto fused=assembly::compile(c.instructions);req.op=router::operation::affine_u32;
+                    auto fused=ca::affine_coefficients(c);req.op=router::operation::affine_u32;
                     req.multiplier=fused.mul;req.addend=fused.add;
                 }else req.op=router::operation::sum_u32;
                 router::native_result r{};bool first=true;
@@ -258,7 +258,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                     first=false;
                 });}
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
-                metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
+                metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<ca::instruction_count(c)<<" kernel_launches="<<r.launches
                        <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
                 metrics<<" dispatch="<<(batched?"address_table":"per_span");
                 if(batched)metrics<<" descriptor_cache_hit="<<(table.descriptor_hit?"yes":"no")
@@ -489,7 +489,16 @@ int main(int argc,char** argv){
     try{
         if(argc>2||(argc==2&&std::string_view(argv[1])!="--info"))throw std::invalid_argument("usage: program [--info]");
         auto p=roots_embedded_plan();
-        std::cout<<"format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<" backend="<<(roots_embedded_ram?"ram":"cuda0")<<'\n';
+        std::cout<<"format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<" backend="<<(roots_embedded_ram?"ram":"cuda0")
+                 <<" optimization="<<roots_embedded_opt<<" fused_commands="<<roots_embedded_fused
+                 <<" stored_instructions="<<roots_embedded_stored<<" dependency_waves="<<roots_embedded_waves
+#ifdef ROOTS_EMBEDDED_CUBIN
+                 <<" gpu_architectures="<<roots::rfc_images::architectures<<" gpu_images="<<roots::rfc_images::count
+                 <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" portable="<<ROOTS_CUBIN_PORTABLE
+#else
+                 <<" gpu_architectures=ptx gpu_images=0"
+#endif
+                 <<'\n';
         if(argc==2)return 0;
         admit(p,roots_embedded_ram,false);
         fabric memory;add_backend(memory,roots_embedded_ram,roots_embedded_budget);
