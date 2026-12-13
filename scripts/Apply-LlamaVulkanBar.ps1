@@ -139,6 +139,34 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(
 '@
     $s
 }
+# NVIDIA Q6_K single-column specialization. Keep quantization, workgroup
+# width, reduction order and all multi-column pipelines unchanged.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_ROWS_V1' {
+    param($s)
+    $s=Replace-One $s '    uint32_t rm_iq = 2 * rm_kq;' @'
+    uint32_t rm_iq = 2 * rm_kq;
+    // ROOTS_Q6_ROWS_V1
+    uint32_t roots_q6_rows = rm_kq;
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA) {
+        const char * value = getenv("WDS_NVME_Q6_ROWS");
+        if (value && (value[0] == '1' || value[0] == '2' || value[0] == '4') && value[1] == '\0') {
+            roots_q6_rows = uint32_t(value[0] - '0');
+            GGML_LOG_INFO("roots q6 vector rows: rows=%u default=%u\n", roots_q6_rows, rm_kq);
+        }
+    }
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s=Replace-One $s @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
