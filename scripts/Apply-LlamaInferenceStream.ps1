@@ -517,3 +517,114 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-report-v1' @'
         // roots-cross-cpu-report-v1
         fprintf(stderr, "roots inference cpu overlap submissions: copies=%zu\n", roots_cpu_issued);
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-group-v1' @'
+        const bool roots_cpu_producer = split_backend_id == sched->n_backends-1;
+        auto roots_issue_next = [&]() {
+            // roots-cross-cpu-lookahead-v1: selected next split's immutable weights.
+            // Its allocation interval overlaps next weight destinations by
+            // construction, so they cannot alias. The Vulkan callback also
+            // checks real buffer sharing and submits immediately.
+            if (roots_next) {
+                auto & next = sched->splits[split_id+1];
+                auto * target_backend = sched->backends[next.backend_id];
+                auto issue = roots_lookahead_proc(target_backend);
+                if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                    auto * src = next.inputs[j];
+                    if (!roots_lookahead_weight(src)) continue;
+                    auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                    // Additional actual-range guard for current graph nodes
+                    // and their sources; allocator owns longer-lived ranges.
+                    auto overlaps = [&](const ggml_tensor * other) {
+                        if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                        const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                        return a <= b ? b-a < an : a-b < bn;
+                    };
+                    bool alias = !dst->buffer || !dst->data;
+                    for (int k = 0; !alias && k < split->graph.n_nodes; ++k) {
+                        const auto * node = split->graph.nodes[k];
+                        alias = overlaps(node);
+                        for (int q = 0; !alias && q < GGML_MAX_SRC; ++q) alias = overlaps(node->src[q]);
+                    }
+                    if (!alias && issue(target_backend, ggml_backend_sched_get_tensor_backend(sched, src), src, dst)) {
+                        roots_ready.push_back(src);
+                        roots_issued++;
+                        if (roots_cpu_producer) roots_cpu_issued++;
+                        roots_bytes += ggml_nbytes(src);
+                        const char * trace = getenv("WDS_NVME_INFERENCE_TRACE");
+                        if (trace && !strcmp(trace, "1"))
+                            fprintf(stderr, "roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                    ggml_nbytes(src), src->name, ggml_backend_name(target_backend));
+                    }
+                }
+            }
+        };
+'@ @'
+        const bool roots_cpu_producer = split_backend_id == sched->n_backends-1;
+        auto roots_issue_next = [&]() {
+            // roots-cross-cpu-lookahead-v1: selected next split's immutable weights.
+            // Its allocation interval overlaps next weight destinations by
+            // construction, so they cannot alias. The Vulkan callback also
+            // checks real buffer sharing and submits immediately.
+            if (roots_next) {
+                auto & next = sched->splits[split_id+1];
+                auto * target_backend = sched->backends[next.backend_id];
+                auto issue = roots_lookahead_proc(target_backend);
+                // roots-lookahead-group-v1
+                std::vector<ggml_backend_t> sources;
+                std::vector<const ggml_tensor *> srcs;
+                std::vector<ggml_tensor *> dsts;
+                if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                    auto * src = next.inputs[j];
+                    if (!roots_lookahead_weight(src)) continue;
+                    auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                    // Additional actual-range guard for current graph nodes
+                    // and their sources; allocator owns longer-lived ranges.
+                    auto overlaps = [&](const ggml_tensor * other) {
+                        if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                        const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                        return a <= b ? b-a < an : a-b < bn;
+                    };
+                    bool alias = !dst->buffer || !dst->data;
+                    for (int k = 0; !alias && k < split->graph.n_nodes; ++k) {
+                        const auto * node = split->graph.nodes[k];
+                        alias = overlaps(node);
+                        for (int q = 0; !alias && q < GGML_MAX_SRC; ++q) alias = overlaps(node->src[q]);
+                    }
+                    for (auto * prior : dsts) if (overlaps(prior)) { alias=true; break; }
+                    if (!alias) {
+                        sources.push_back(ggml_backend_sched_get_tensor_backend(sched,src));
+                        srcs.push_back(src);dsts.push_back(dst);
+                    }
+                }
+                using roots_group_fn = size_t (*)(ggml_backend_t, ggml_backend_t *, const ggml_tensor * const *,
+                                                   ggml_tensor * const *,size_t);
+                roots_group_fn group=nullptr;
+                const char * grouped=getenv("WDS_NVME_LOOKAHEAD_GROUP");
+                if (grouped && !strcmp(grouped,"1") && srcs.size()>1) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) group=reinterpret_cast<roots_group_fn>(
+                        ggml_backend_reg_get_proc_address(reg,"wds_vk_inference_prefetch_group_v1"));
+                }
+                size_t accepted=group?group(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size()):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                if (accepted>1) fprintf(stderr,"roots inference grouped submission: copies=%zu\n",accepted);
+                for (size_t j=0;j<srcs.size();++j) {
+                    const auto * src=srcs[j];
+                    if (j>=accepted && !issue(target_backend,sources[j],src,dsts[j])) continue;
+                    roots_ready.push_back(const_cast<ggml_tensor *>(src));
+                    roots_issued++;
+                    if (roots_cpu_producer) roots_cpu_issued++;
+                    roots_bytes+=ggml_nbytes(src);
+                    const char * trace=getenv("WDS_NVME_INFERENCE_TRACE");
+                    if (trace && !strcmp(trace,"1"))
+                        fprintf(stderr,"roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                ggml_nbytes(src),src->name,ggml_backend_name(target_backend));
+                }
+            }
+        };
+'@

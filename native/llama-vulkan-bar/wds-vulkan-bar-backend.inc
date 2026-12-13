@@ -276,9 +276,8 @@ static int wds_vk_gpu_prewarm(void *,size_t alignment,const wds_vk_gpu_range * r
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
     return wds_vk_gpu_publish_impl(nullptr,alignment,ranges,count,chunk,depth,budget,stats,true);
 }
-// Opt-in native lookahead for disjoint graph-copy destinations. The
-// scheduler owns their allocation intervals; this hook owns submission.
-static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t source,
+// Native lookahead for graph-owned disjoint destinations.
+static bool wds_vk_inference_prefetch_eligible(ggml_backend_t backend, ggml_backend_t source,
                                       const ggml_tensor * src, ggml_tensor * dst) {
     if (!backend || !source || !src || !dst || !src->buffer || !dst->buffer ||
         !src->data || !dst->data || src->view_src || dst->view_src ||
@@ -287,7 +286,7 @@ static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t sou
         ggml_nbytes(src) != ggml_nbytes(dst) || ggml_nbytes(src) <= 128*1024) return false;
     auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
     if (!ctx->device->async_use_transfer_queue || ctx->device->serialize_submissions ||
-        !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired()) return false;
+        !ctx->compute_ctx.expired()) return false;
     vk_buffer pinned = nullptr;
     size_t offset = 0;
     ggml_vk_host_get(ctx->device, src->data, pinned, offset);
@@ -296,19 +295,38 @@ static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t sou
         ggml_nbytes(src) > pinned->size-offset) return false;
     if (ctx->device->compute_queue->queue_family_index != ctx->device->transfer_queue->queue_family_index &&
         (!pinned->roots_lookahead_concurrent || !dc->dev_buffer->roots_lookahead_concurrent)) return false;
-    if (!ggml_backend_vk_cpy_tensor_async(source, backend, src, dst)) return false;
-    // A successful copy call records a transfer; submit before returning.
-    // The next split's normal synchronize/compute timeline acquires it.
+    return true;
+}
+// Group only disjoint graph-owned copies. The caller keeps allocations
+// and source tensors alive and fences before consumption. Prefix result
+// allows the scheduler to fall back for every unaccepted tensor.
+static size_t wds_vk_inference_prefetch_group(ggml_backend_t backend, ggml_backend_t * sources,
+        const ggml_tensor * const * src, ggml_tensor * const * dst, size_t count) {
+    if (!backend || !sources || !src || !dst || !count || count>64) return 0;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx->transfer_ctx.expired()) return 0;
+    size_t accepted=0;
+    for (;accepted<count;++accepted) {
+        if (!wds_vk_inference_prefetch_eligible(backend,sources[accepted],src[accepted],dst[accepted])) break;
+        if (!ggml_backend_vk_cpy_tensor_async(sources[accepted],backend,src[accepted],dst[accepted])) break;
+    }
+    if (!accepted) return 0;
+    // Submit the command buffer containing the whole accepted prefix once.
     if (!ggml_vk_submit_transfer_ctx(ctx)) {
         ggml_backend_vk_synchronize(backend);
-        return false;
+        return 0;
     }
-    ctx->submit_pending = true;
-    return true;
+    ctx->submit_pending=true;
+    return accepted;
+}
+static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t source,
+                                      const ggml_tensor * src, ggml_tensor * dst) {
+    return wds_vk_inference_prefetch_group(backend,&source,&src,&dst,1)==1;
 }
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_inference_prefetch_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch);
+    if (name && strcmp(name,"wds_vk_inference_prefetch_group_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch_group);
     if (name && strcmp(name,"wds_vk_gpu_local_info_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_local_info);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);

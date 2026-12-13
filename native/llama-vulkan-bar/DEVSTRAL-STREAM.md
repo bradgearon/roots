@@ -199,3 +199,33 @@ A separate device_local_gpu_bytes counter requires actual native local
 publication rather than reporting a mapped fallback as a pass.
 Native compilation, inference performance and striped source testing
 remain to be established. Test resident first, then host FFN streaming.
+
+### Device-local striped startup and grouped lookahead
+
+Devstral striped smoke now opts into the same non-host-visible device-local
+allocation and owner/offset publication used for Spark's resident fast path.
+Use --mapped-gpu for the previous allocation policy. Both policies use
+RootsMap for eligible native GPU publication. The new pinned-host batch
+loads exact tensor ranges from the same map using one overlapped reader per
+lane (4 x 16 MiB bounded ordinary RAM staging per lane, up to four lanes).
+Only the explicitly selected single-file GGUF and allocated Vulkan_Host
+tensors qualify. Original GGUF still supplies metadata and noneligible
+tensors. A failed admitted host batch aborts; no silent partial success.
+No model byte readback. --original-host selects the previous host path.
+
+Grouped lookahead submits eligible nonaliasing copies for a single target
+split as one Vulkan transfer command buffer (accepted prefix, individual
+fallback for the rest). --ungrouped restores individual submissions.
+The grouped counters only count groups with more than one accepted copy;
+single-input splits cannot benefit. Existing lifetime fences remain.
+--draft <compatible CPU draft GGUF> --draft-max 8 enables draft-simple;
+--spec enables ngram-mod instead. Draft compatibility must be established
+by the engine. These are opt-in experiments, not speed guarantees.
+
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 512
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 512 --mapped-gpu --original-host --ungrouped
+
+Inspect device_local_observed, striped_host_bytes, grouped_submissions,
+grouped_copies, copy bytes, tokens and timings. Deeper-than-one-split
+prefetch and persistent independent device-local execution slots remain
+separate allocator-lifetime work. Hardware qualification pending.
