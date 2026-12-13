@@ -171,3 +171,35 @@ after qualification; no model weights are uploaded.
   The source matrix fixture is only needed for diagnostic delta injection,
   not for standalone RCT execution. No raw activations, weights or logits
   leave the runner. Local temporary files are removed after tests.
+
+## RCP1 + RVQ1 typed compressed assembly bridge
+
+Consumes the lossless RCP1 page format from feature/gpu-transfer-compression,
+pinned at 02e146151cc97387e3aee25690893c6c988890f1. The unmodified shared
+CPU codec header is imported at its original path. The independent transfer
+branch is not modified. Lossless RCP1 wraps already executable RVQ codes,
+scales and residual indices; it is not a second quantizer.
+
+An AOT-shaped typed plan validates the fixed sequence MATVEC_RVQ [RELU].
+The compiled descriptor is dispatched to specialized CUDA kernels with
+base width, dense/sparse residual and ReLU policy fixed at compile time.
+CPU and CUDA read the original RCP1 page directory directly, decoding only
+the addressed words in registers; no complete RVQ stream or dense weight
+matrix is expanded in GPU memory. A raw stream is selected if RCP1 adds
+overhead. The scale stream also tests one scale per 32-bit word against
+compact 16-bit packing (including directory overhead). All resident and
+transfer byte counts include the selected stream payload, page descriptors,
+offset table, and both dictionaries. Logical file header, launch arguments,
+activations, output and LUT scratch are not counted as weight storage.
+
+Run rct-rcp-bridge --self-test or rct-rcp-bridge path/to/rvq.bin.
+Tests include odd-sized raw streams, page boundaries, mixed packed/raw streams,
+sparse and dense residual corrections, invalid instruction sequences, exact
+CPU parity, GPU parity, and optional fused ReLU. The worker uses the actual
+calibrated Spark slice from the preceding qualification, records lossless
+savings and GPU timing, and never exports tensor contents. Encoding happens
+on the host before the measured weight upload. No need for source float
+weights. The RCP1 image is an in-process typed object, not yet an authenticated
+disk container, global Fabric object, production RFA wire opcode or JIT.
+DP4A is used for the LUT here; the existing WMMA route remains available in
+rct-refine-bench. No new model-quality claim or end-to-end speed claim.
