@@ -147,3 +147,10 @@ match. The architecture-local substitution is retired. The ordinary
 norm nodes are constructed but are not used by the selected QKV inputs;
 normal graph expansion should prune them. The consumer emits admission
 records independently of the architecture-local hook.
+
+The v4 consumer removes the conditional graph-context member introduced
+in v3. It identifies the raw selected embedding through the existing graph
+result, validates the weighted RMS norm's input identity, and resolves the
+cache using all four layer weight pointers and exact tokens. This avoids a
+new conditional C++ object layout. The dry-run sizing pass must continue to
+work without any cached activations; the original path is retained on miss.

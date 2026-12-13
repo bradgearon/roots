@@ -1713,14 +1713,17 @@ if($mistralText -match 'roots_early_qkv_input_v1|roots_qkv_cached|roots_qkv_admi
 # Subsequent builds leave the architecture file untouched. The only QKV
 # consumer is the shared graph patch below.
 
-Edit-Source 'src/llama-graph.h' 'roots_qkv_embedding_weight_v3' {
-    param($s)
-    Replace-One $s '    ggml_context * ctx0 = nullptr;' @'
+# Do not change the layout of llm_graph_context. Its header is consumed
+# by multiple translation units, including model unity builds.
+$graphHeader=Join-Path $source 'src/llama-graph.h'
+$graphHeaderText=[IO.File]::ReadAllText($graphHeader).Replace([string][char]13,'')
+if($graphHeaderText.Contains('roots_qkv_embedding_weight_v3')){
+    $graphHeaderText=Replace-One $graphHeaderText @'
 #ifdef WDS_LLAMA_VULKAN_BAR
     mutable const ggml_tensor* roots_qkv_embedding_weight_v3=nullptr;
 #endif
-    ggml_context * ctx0 = nullptr;
-'@
+'@ ''
+    [IO.File]::WriteAllText($graphHeader,$graphHeaderText,$utf8)
 }
 Edit-Source 'src/llama-graph.cpp' 'roots_shared_qkv_input_v3' {
     param($s)
@@ -1827,4 +1830,53 @@ llm_graph_qkv llm_graph_context::build_qkv(
 
     ggml_tensor * Qcur, * Kcur, * Vcur;
 '@
+}
+
+# The shared consumer must not depend on a new graph-context data member.
+# Identify the selected raw embedding in the existing graph and resolve
+# the cache key through the exact four model-owned weight identities.
+Edit-Source 'src/llama-graph.cpp' 'roots_qkv_no_layout_v4' {
+    param($s)
+    $s=Replace-One $s @'
+    if (inp->roots_early_prompt_selected_v1) {
+        idx=1;
+        roots_qkv_embedding_weight_v3=tok_embd;
+    }
+'@ @'
+    if (inp->roots_early_prompt_selected_v1) idx=1;
+'@
+    $s=Replace-One $s @'
+    if (arch==LLM_ARCH_MISTRAL3 && il==0 &&
+        (roots_qkv_embedding_weight_v3 || std::getenv("WDS_NVME_EARLY_QKV_REUSE"))) {
+        const char* reason="accepted";
+'@ @'
+    if (arch==LLM_ARCH_MISTRAL3 && il==0 &&
+        std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
+        const char* reason="accepted"; // roots_qkv_no_layout_v4
+        const ggml_tensor* cached_weight=nullptr;
+'@
+    $s=Replace-One $s @'
+        if (!roots_qkv_embedding_weight_v3) reason="embedding_not_selected";
+        else if (!reshape || !ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
+'@ @'
+        if (!reshape || !ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
+        else if (!res->t_inp_embd || res->t_inp_embd->op!=GGML_OP_NONE ||
+                 !(res->t_inp_embd->flags & GGML_TENSOR_FLAG_INPUT) ||
+                 hparams.n_embd_inp()!=n_embd || hparams.f_embedding_scale!=0.0f)
+            reason="embedding_not_selected";
+'@
+    $s=Replace-One $s @'
+                 !cur->src[0] || cur->src[0]->op!=GGML_OP_RMS_NORM) reason="norm_graph";
+'@ @'
+                 !cur->src[0] || cur->src[0]->op!=GGML_OP_RMS_NORM ||
+                 cur->src[0]->src[0]!=res->t_inp_embd) reason="norm_graph";
+'@
+    $s=Replace-One $s @'
+        else if (!wds_early_qkv_lookup(roots_qkv_embedding_weight_v3,ubatch.token,ubatch.n_tokens,
+                     l.attn_norm,l.wq,l.wk,l.wv,nullptr)) reason="cache_miss";
+'@ @'
+        else if (!(cached_weight=wds_early_qkv_find_weight(ubatch.token,ubatch.n_tokens,
+                     l.attn_norm,l.wq,l.wk,l.wv))) reason="cache_miss";
+'@
+    Replace-One $s '            inp->weight=roots_qkv_embedding_weight_v3;' '            inp->weight=cached_weight;'
 }

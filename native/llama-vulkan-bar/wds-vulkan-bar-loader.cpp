@@ -1738,6 +1738,19 @@ bool wds_early_prompt_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     if(rows)*rows=it->second.rows;
     return true;
 }
+const ggml_tensor* wds_early_qkv_find_weight(const int32_t* tokens,size_t n,
+        const ggml_tensor* norm,const ggml_tensor* q,const ggml_tensor* k,const ggml_tensor* v){
+    if(!tokens||!n||n>128||!norm||!q||!k||!v)return nullptr;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    for(const auto& item:r.entries){
+        const auto& e=item.second;
+        if(e.qkv_weights.size()==4&&e.qkv_weights[0]==norm&&e.qkv_weights[1]==q&&
+           e.qkv_weights[2]==k&&e.qkv_weights[3]==v&&!e.qkv_rows.empty()&&
+           e.tokens.size()==n&&e.qkv_rows.size()==n*size_t(q->ne[1]+k->ne[1]+v->ne[1])&&
+           std::equal(e.tokens.begin(),e.tokens.end(),tokens))return item.first;
+    }
+    return nullptr;
+}
 bool wds_early_qkv_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,
         const ggml_tensor* norm,const ggml_tensor* q,const ggml_tensor* k,const ggml_tensor* v,std::vector<float>* rows){
     if(!weight||!tokens||!n||n>128||!norm||!q||!k||!v)return false;
