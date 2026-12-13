@@ -135,6 +135,7 @@ extern "C" bool roots_cuda_weight_vmm_resident(ggml_backend_buffer_t buffer,bool
     if(!buffer||!ggml_backend_buffer_is_cuda(buffer))return false;
     auto* ctx=static_cast<ggml_backend_cuda_buffer_context*>(buffer->context);
     if(!ctx->roots_reserved)return false;
+    if(ctx->roots_omitted)return !resident;
     ggml_cuda_set_device(ctx->device);
     if(ctx->roots_mapped==resident)return true;
     if(resident)return roots_weight_map(ctx);
@@ -159,4 +160,17 @@ extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t backend){
     // Graph compute returns to stream zero after its internal joins.
     if(ctx->curr_stream_no!=0)return nullptr;
     return reinterpret_cast<CUstream>(ctx->stream());
+}
+
+extern "C" ggml_backend_buffer_t roots_cuda_rct_reserve(ggml_backend_buffer_type_t buft,size_t bytes){
+    const size_t reserved=roots_cuda_weight_vmm_size(buft,bytes);
+    if(!reserved)return nullptr;
+    auto* b=static_cast<ggml_backend_cuda_buffer_type_context*>(buft->context);
+    CUdeviceptr address=0;
+    if(cuMemAddressReserve(&address,reserved,0,0,0)!=CUDA_SUCCESS)return nullptr;
+    auto* ctx=new(std::nothrow) ggml_backend_cuda_buffer_context(b->device,reinterpret_cast<void*>(address));
+    if(!ctx){CU_CHECK(cuMemAddressFree(address,reserved));return nullptr;}
+    ctx->roots_reserved=reserved;ctx->roots_omitted=true;
+    // Intentionally no cuMemCreate, map, access, copy or physical backing.
+    return ggml_backend_buffer_init(buft,ggml_backend_cuda_buffer_interface,ctx,bytes);
 }

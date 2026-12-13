@@ -4,6 +4,7 @@
 #include "fabric-paged.h"
 #include "expert-pipeline.h"
 #include "ffn-executable.h"
+#include "whole-matrix.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
@@ -808,4 +809,106 @@ void ResidentFfn::project_device(Projection role,const float* input,float* outpu
     ++g.pm.calls;g.pm.token_projections+=tokens;g.pm.device_copy_bytes+=std::uint64_t(tokens)*(nx+ny)*sizeof(float);g.pm.wall_ms+=host_ms(start);
 }
 ResidentFfn::ProjectionMetrics ResidentFfn::projection_metrics()const{return p_->pm;}
+}
+
+namespace roots::rct::assembly {
+namespace {
+struct GatherTile{
+    PageView codes,extra,scales;
+    const I8* dict;const I8* residual;
+    unsigned cols,tiles,bits,corrections,extra_bytes;
+    bool wide;
+};
+__global__ void rwm_lookup(const GatherTile* tiles,const int32_t* ids,float* out,unsigned rows,unsigned cols,unsigned col_tiles,unsigned count){
+    unsigned index=blockIdx.x*blockDim.x+threadIdx.x;
+    if(index>=cols*count)return;
+    unsigned col=index%cols,token=index/cols;
+    int id=ids[token];
+    if(id<0||unsigned(id)>=rows){out[index]=nanf("");return;}
+    auto t=tiles[(unsigned(id)/2048)*col_tiles+col/4096];
+    unsigned c=col%4096,r=unsigned(id)%2048,b=r*t.tiles+c/256,g=(c%256)/4,z=c%4;
+    int v=t.dict[4*t.codes.bits(b*(8*t.bits),g,t.bits)+z];
+    for(unsigned j=0;j<t.corrections;++j){
+        unsigned q=t.extra.bits(b*t.extra_bytes,j,t.corrections==64?4:10);
+        if(g==(t.corrections==64?j:q>>4))v+=t.residual[4*(q&15)+z];
+    }
+    unsigned q=scale_at(t.scales,b,t.wide);
+    out[index]=ldexpf(float(v)*float(64+(q&127)),int(q>>7)-262);
+}
+}
+struct ResidentMatrix::Impl{
+    unsigned rows,cols,ops;int device;Metrics m;
+    StreamOwner stream;
+    struct Entry{unsigned row,col;std::unique_ptr<ResidentWeights> w;};
+    std::vector<Entry> tiles;
+    Device<float> input,output,tmp,lut,rlut;
+    Device<GatherTile> gather;
+    GraphOwner graph;
+    Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev){
+        m.weight_bytes=validate_matrix(p);
+        unsigned nl=0,nr=0,mr=0;
+        for(auto& t:p.tiles){auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);}
+        if(ops&1)m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols+mr+nl+nr);
+        if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
+        std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
+        ffn_require(m.weight_bytes<=budget&&m.scratch_bytes<=budget-m.weight_bytes&&m.weight_bytes<=free&&m.scratch_bytes<=free-m.weight_bytes,"RWM1 device budget");
+        for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object)});
+        if(ops&2){
+            std::vector<GatherTile> descriptors;
+            for(auto& t:tiles){const auto& o=*t.w;auto s=o.s;
+                descriptors.push_back({o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,s.cols,s.tiles(),s.bits,s.corrections,s.extra_bytes(),o.wide});}
+            gather.alloc(descriptors.size());gather.upload(descriptors);
+        }
+        if(!(ops&1))return;
+        input.alloc(cols);output.alloc(rows);tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);
+        bool capturing=false;
+        try{
+            ck(cudaMemsetAsync(input.p,0,cols*sizeof(float),stream.p));submit(stream.p);ck(cudaGetLastError());ck(cudaStreamSynchronize(stream.p));
+            ck(cudaStreamBeginCapture(stream.p,cudaStreamCaptureModeThreadLocal));capturing=true;
+            submit(stream.p);ck(cudaGetLastError());
+            auto status=cudaStreamEndCapture(stream.p,&graph.graph);capturing=false;ck(status);
+            ck(cudaGraphInstantiate(&graph.exec,graph.graph,0));
+        }catch(...){
+            if(capturing){cudaGraph_t abandoned=nullptr;(void)cudaStreamEndCapture(stream.p,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);}
+            if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
+        }
+    }
+    void submit(cudaStream_t s){
+        ck(cudaMemsetAsync(output.p,0,rows*sizeof(float),s));
+        for(const auto& t:tiles){
+            auto& o=*t.w;auto sh=o.s;auto* x=input.p+t.col;
+            float_lut<<<(sh.groups()*sh.entries()+255)/256,256,0,s>>>(o.d.p,x,lut.p,sh.groups(),sh.entries());
+            float_lut<<<(sh.groups()*16+255)/256,256,0,s>>>(o.rd.p,x,rlut.p,sh.groups(),16);
+            project_launch<5,false>(o,lut.p,rlut.p,tmp.p,false,s);
+            ffn_accumulate<<<(sh.rows+255)/256,256,0,s>>>(output.p+t.row,tmp.p,sh.rows);
+        }
+    }
+    void ptr(const void* p){
+        cudaPointerAttributes a{};ck(cudaPointerGetAttributes(&a,p));
+        ffn_require(a.type==cudaMemoryTypeDevice&&a.device==device,"RWM1 device ownership");
+    }
+    ~Impl(){(void)cudaSetDevice(device);if(cudaDeviceSynchronize()!=cudaSuccess)std::abort();}
+};
+ResidentMatrix::ResidentMatrix(const MatrixProgram& p,std::size_t budget){
+    int dev=choose_5080();ck(cudaSetDevice(dev));p_=std::make_unique<Impl>(p,budget,dev);
+}
+ResidentMatrix::~ResidentMatrix()=default;
+void ResidentMatrix::matmul(const float* input,float* output,unsigned tokens,void* stream){
+    auto& g=*p_;ffn_require((g.ops&1)&&tokens&&tokens<=128&&stream&&input&&output,"RWM1 matmul request");
+    ck(cudaSetDevice(g.device));g.ptr(input);g.ptr(output);auto s=reinterpret_cast<cudaStream_t>(stream);
+    for(unsigned j=0;j<tokens;++j){
+        ck(cudaMemcpyAsync(g.input.p,input+std::size_t(j)*g.cols,g.cols*sizeof(float),cudaMemcpyDeviceToDevice,s));
+        ck(cudaGraphLaunch(g.graph.exec,s));
+        ck(cudaMemcpyAsync(output+std::size_t(j)*g.rows,g.output.p,g.rows*sizeof(float),cudaMemcpyDeviceToDevice,s));
+    }
+    ++g.m.matmul_calls;g.m.graph_replays+=tokens;g.m.d2d_bytes+=std::uint64_t(tokens)*(g.rows+g.cols)*sizeof(float);
+}
+void ResidentMatrix::lookup(const int32_t* ids,float* output,unsigned tokens,void* stream){
+    auto& g=*p_;ffn_require((g.ops&2)&&tokens&&tokens<=128&&stream&&ids&&output,"RWM1 lookup request");
+    ck(cudaSetDevice(g.device));g.ptr(ids);g.ptr(output);auto s=reinterpret_cast<cudaStream_t>(stream);
+    unsigned n=g.cols*tokens;
+    rwm_lookup<<<(n+255)/256,256,0,s>>>(g.gather.p,ids,output,g.rows,g.cols,(g.cols+4095)/4096,tokens);
+    ck(cudaGetLastError());++g.m.lookup_calls;
+}
+ResidentMatrix::Metrics ResidentMatrix::metrics()const{return p_->m;}
 }

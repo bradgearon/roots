@@ -27,7 +27,7 @@ jobs:
     # Never execute fork or pull-request code on the personal machine.
     if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/compressed-tensor-executable' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 30
+    timeout-minutes: 240
     defaults:
       run:
         shell: cmd
@@ -110,7 +110,7 @@ jobs:
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           "%RCT_BUILD%\Release\rct-rcp-bridge.exe" --self-test || exit /b 1
           "%RCT_BUILD%\Release\rct-rcp-bridge.exe" "%RCT_BUILD%\rct-refined.bin" || exit /b 1
-      - name: Focused preferred RFF1 live scheduler qualification
+      - name: Full-model compressed execution qualification
         if: github.event_name != 'workflow_dispatch' || inputs.suite != 'full'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
@@ -119,7 +119,7 @@ jobs:
         run: |
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
-          "%ROOTS_PYTHON%" -u native/computational-tensor/preferred-worker.py || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/whole-model-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |

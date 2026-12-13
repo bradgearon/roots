@@ -1,0 +1,21 @@
+#pragma once
+#include "ggml.h"
+#include "ggml-backend.h"
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+inline constexpr int32_t ROOTS_RCT_OMITTED=1<<28;
+struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;};
+struct roots_rct_omit_state {
+    std::map<std::string,roots_rct_weight_spec> weights;
+    uint64_t omitted_bytes=0,reserved_bytes=0,skipped_bytes=0,allocations=0,skipped=0;
+};
+inline bool roots_rct_omitted(const ggml_tensor* t) noexcept {
+    while(t){if(t->flags&ROOTS_RCT_OMITTED)return true;t=t->view_src;}return false;
+}
+extern "C" roots_rct_omit_state* roots_rct_omit_set(roots_rct_omit_state*) noexcept;
+extern "C" roots_rct_omit_state* roots_rct_omit_current() noexcept;
+extern "C" ggml_backend_buffer_t roots_cuda_rct_reserve(ggml_backend_buffer_type_t,size_t);
+extern "C" size_t roots_cuda_weight_vmm_backed(ggml_backend_buffer_t);
+extern "C" size_t roots_cuda_weight_vmm_size(ggml_backend_buffer_type_t,size_t);

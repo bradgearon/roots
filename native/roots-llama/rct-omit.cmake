@@ -1,0 +1,123 @@
+# Private pinned model-loader replacement; never mutate the source checkout.
+set(loader "${ROOTS_LLAMA_SOURCE}/src/llama-model-loader.cpp")
+set(model "${ROOTS_LLAMA_SOURCE}/src/llama-model.cpp")
+file(READ "${loader}" source)
+set(old [=[    ggml_context * ctx = ctx_for_buft(buft);
+
+    // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one]=])
+set(new [=[    bool roots_omit = false;
+    if (auto * state = roots_rct_omit_current()) {
+        auto it = state->weights.find(tn.str());
+        if (it != state->weights.end()) {
+            const auto & spec = it->second;
+            if (no_alloc || use_mmap || is_lazy || t_meta.ne[0] != int64_t(spec.cols) ||
+                t_meta.ne[1] != int64_t(spec.rows) || t_meta.ne[2] != 1 || t_meta.ne[3] != 1 ||
+                int(t_meta.type) != spec.type || ggml_nbytes(&t_meta) != spec.bytes) {
+                throw std::runtime_error("RCT omitted tensor metadata mismatch");
+            }
+            auto * dev = ggml_backend_dev_by_name("CUDA0");
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                throw std::runtime_error("RCT CUDA0 unavailable");
+            }
+            buft = ggml_backend_dev_buffer_type(dev);
+            roots_omit = true;
+        }
+    }
+    ggml_context * ctx = ctx_for_buft(buft);
+
+    // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned tensor creation anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[    ggml_set_name(tensor, ggml_get_name(&t_meta));
+
+    if (duplicated) {]=])
+set(new [=[    ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (roots_omit) tensor->flags |= ROOTS_RCT_OMITTED;
+
+    if (duplicated) {]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned tensor flag anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[        size_t n_size = ggml_nbytes(cur);
+
+        const bool from_mapping]=])
+set(new [=[        size_t n_size = ggml_nbytes(cur);
+        if (roots_rct_omitted(cur)) {
+            auto * state = roots_rct_omit_current();
+            if (!state || !cur->buffer || !cur->data || roots_cuda_weight_vmm_backed(cur->buffer) != 0) {
+                throw std::runtime_error("RCT omitted tensor unexpectedly backed");
+            }
+            ++state->skipped;
+            state->skipped_bytes += n_size;
+            size_done += n_size;
+            continue; // no file read, staging allocation, upload or mmap
+        }
+
+        const bool from_mapping]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned loader read anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(prefix [=[#include "roots-rct-omit.h"
+static thread_local roots_rct_omit_state * rct_omit_state = nullptr;
+extern "C" roots_rct_omit_state* roots_rct_omit_set(roots_rct_omit_state* next) noexcept {
+    auto * old = rct_omit_state; rct_omit_state = next; return old;
+}
+extern "C" roots_rct_omit_state* roots_rct_omit_current() noexcept { return rct_omit_state; }
+]=])
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-rct-model-loader.cpp")
+file(WRITE "${generated}.tmp" "${prefix}\n${source}")
+configure_file("${generated}.tmp" "${generated}" COPYONLY)
+set_source_files_properties("${loader}" TARGET_DIRECTORY llama PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(llama PRIVATE "${generated}")
+file(READ "${model}" source)
+set(old [=[        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {]=])
+set(new [=[        std::vector<ggml_tensor *> roots_ordinary, roots_omitted;
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            (roots_rct_omitted(t) ? roots_omitted : roots_ordinary).push_back(t);
+        }
+        if (!roots_omitted.empty()) {
+            auto * state = roots_rct_omit_current();
+            if (!state || ml.no_alloc || ml.use_mmap || is_lazy_mapped || use_mlock) {
+                throw std::runtime_error("RCT omitted allocation requires non-mmap eager load");
+            }
+            for (auto * t : roots_omitted) {
+                auto bytes = ggml_nbytes(t);
+                auto * buf = roots_cuda_rct_reserve(buft, bytes);
+                if (!buf) throw std::runtime_error("RCT unbacked virtual reserve failed");
+                bufs.emplace_back(buf);
+                // Metadata-only tensor. Do not call the CUDA init_tensor
+                // routine: it may zero quantized padding in unmapped pages.
+                t->buffer = buf;
+                t->data = ggml_backend_buffer_get_base(buf);
+                if (!t->data || roots_cuda_weight_vmm_backed(buf) != 0) {
+                    throw std::runtime_error("RCT unexpected physical backing");
+                }
+                ++state->allocations;
+                state->omitted_bytes += bytes;
+                state->reserved_bytes += roots_cuda_weight_vmm_size(buft, bytes);
+            }
+            if (!roots_ordinary.empty()) {
+                auto * buf = ggml_backend_buft_alloc_buffer_n(buft, roots_ordinary.data(), int(roots_ordinary.size()));
+                if (!buf) throw std::runtime_error("RCT ordinary tensor allocation failed");
+                bufs.emplace_back(buf);
+            }
+        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned model allocation anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-rct-model.cpp")
+file(WRITE "${generated}.tmp" "#include \"roots-rct-omit.h\"\n${source}")
+configure_file("${generated}.tmp" "${generated}" COPYONLY)
+set_source_files_properties("${model}" TARGET_DIRECTORY llama PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(llama PRIVATE "${generated}")
+target_include_directories(llama PRIVATE "${ROOTS_LLAMA_SOURCE}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${loader}" "${model}")
