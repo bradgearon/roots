@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -82,7 +82,7 @@ struct instruction {
 inline constexpr uint64_t max_program_work=uint64_t(1)<<38;
 struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work;size_t register_budget=max_registers; };
 inline bool unary(op o) noexcept {
-    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu||o==op::gelu||o==op::tanh;
+    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu||o==op::gelu||o==op::tanh||o==op::sin;
 }
 inline bool binary(op o) noexcept {return o==op::add||o==op::sub||o==op::mul||o==op::div;}
 inline const view& reg(const program& p,uint16_t r) {
@@ -300,6 +300,7 @@ inline float evaluate(op o,float a,float b,float imm) {
     case op::silu:return rounded(a/(1.0f+std::exp(-a)));
     case op::gelu:return rounded(0.5f*a*(1.0f+std::tanh(0.7978845608028654f*a*(1.0f+0.044715f*a*a))));
     case op::tanh:return rounded(std::tanh(a));
+    case op::sin:return rounded(std::sin(a));
     default:throw std::invalid_argument("not a pointwise opcode");
     }
 }
