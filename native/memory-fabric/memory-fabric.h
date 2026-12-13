@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 namespace roots::memory {
 using peer_dma::address;
