@@ -678,6 +678,38 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,
 '@
     $s
 }
+# Correct initialization ordering: the V1 declaration evaluated the default
+# row count before the NVIDIA override was applied. Host mode 2 then issued
+# only one row set while the shader specialization remained disabled.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_PAIR_CONFIG_V2' {
+    param($s)
+    $s=Replace-One $s @'
+    const char * roots_pair_env = getenv("WDS_NVME_Q6_PAIR");
+    // ROOTS_Q6_REGISTER_PAIR_V1
+    const uint32_t roots_q6_pair = device->vendor_id != VK_VENDOR_ID_NVIDIA || !roots_pair_env ? 0u :
+        std::strcmp(roots_pair_env, "1") == 0 ? 1u :
+        std::strcmp(roots_pair_env, "2") == 0 && roots_q6_rows == 1 &&
+            roots_q6_scale_env && std::strcmp(roots_q6_scale_env, "1") == 0 ? 2u : 0u;
+'@ '// ROOTS_Q6_REGISTER_PAIR_V1'
+    # Share exactly one mode parser between pipeline construction and dispatch.
+    $s=Replace-One $s 'static bool ggml_vk_matmul_cm1_int_shmem_support(' @'
+static int roots_vk_q6_pair_mode();
+static bool ggml_vk_matmul_cm1_int_shmem_support(
+'@
+    # Insert after the row and scale overrides, before pipeline creation.
+    $s=Replace-One $s '    const bool use_subgroups = device->subgroup_arithmetic;' @'
+    // ROOTS_Q6_PAIR_CONFIG_V2
+    const uint32_t roots_q6_pair = device->vendor_id == VK_VENDOR_ID_NVIDIA ?
+        uint32_t(roots_vk_q6_pair_mode()) : 0u;
+    if (roots_q6_pair != 0) {
+        GGML_ASSERT(roots_q6_pair != 2 || (roots_q6_rows == 1 && roots_q6_direct_scales == 1));
+        GGML_LOG_INFO("roots q6 pair specialization: mode=%u rows=%u scales=%u\n",
+                      roots_q6_pair, roots_q6_rows, roots_q6_direct_scales);
+    }
+    const bool use_subgroups = device->subgroup_arithmetic;
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
