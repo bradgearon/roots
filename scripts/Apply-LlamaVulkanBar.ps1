@@ -937,3 +937,29 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' '// WDS_VULKAN_BUFFER
 #endif
 '@
 }
+
+# MSBuild has previously missed incremental changes to the included
+# adapter. Stamp the actual translation unit with the content of every
+# copied backend dependency, rather than requiring a new manual marker
+# for each feature. Unchanged inputs leave the source timestamp intact.
+$backendDir=Join-Path $source 'ggml/src/ggml-vulkan'
+$backendInputs=@((Join-Path $backendDir 'wds-vulkan-bar-backend.inc'),(Join-Path $backendDir 'wds-vulkan-gpu-abi.h'))
+$backendInputs+=@(Get-ChildItem -LiteralPath $backendNative -Recurse -File | Sort-Object FullName | ForEach-Object {$_.FullName})
+$hashInput=($backendInputs | ForEach-Object {(Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash}) -join ':'
+$sha256=[Security.Cryptography.SHA256]::Create()
+try{$digest=[BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($hashInput))).Replace('-','').ToLowerInvariant()}
+finally{$sha256.Dispose()}
+$stamp='// WDS_VULKAN_BACKEND_INPUT_SHA256: '+$digest
+$v=[IO.File]::ReadAllText($vkPath).Replace([string][char]13,'')
+$stampPattern='(?m)^// WDS_VULKAN_BACKEND_INPUT_SHA256: [0-9a-f]{64}\n'
+$stampMatches=[regex]::Matches($v,$stampPattern)
+if($stampMatches.Count -gt 1){throw 'Duplicate Vulkan backend input stamp'}
+if($stampMatches.Count -eq 1){
+    $updated=[regex]::Replace($v,$stampPattern,($stamp+[char]10))
+}else{
+    $updated=Replace-One $v $inc ($stamp+[char]10+$inc)
+}
+if($updated -cne $v){
+    [IO.File]::WriteAllText($vkPath,$updated,$utf8)
+    Write-Host "Vulkan backend inputs changed: $digest"
+}

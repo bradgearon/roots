@@ -11,6 +11,13 @@
 #include <vector>
 #include <map>
 #include <stdexcept>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 
 using model_ptr=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
 struct ctx_deleter { void operator()(llama_context * ctx) const { if(ctx){llama_synchronize(ctx);llama_free(ctx);} } };
@@ -27,6 +34,14 @@ int main(int argc,char ** argv) {
         ggml_backend_load_all();
         auto * reg=ggml_backend_reg_by_name("Vulkan");
         const bool ok=reg && ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7");
+        const auto pool_proc=reg?ggml_backend_reg_get_proc_address(reg,"wds_vk_bar_pool_status_v7"):nullptr;
+        HMODULE module=nullptr;
+        char path[32768]{};
+        if(pool_proc && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                          reinterpret_cast<LPCSTR>(pool_proc),&module)){
+            const DWORD length=GetModuleFileNameA(module,path,DWORD(sizeof(path)));
+            if(length&&length<sizeof(path))std::printf("WDS Vulkan loaded backend: %s\n",path);
+        }
         const bool gpu_cache=reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_cache_trim_v1");
         std::printf("WDS Vulkan pool capabilities: backend_v7=%d fast_reloads=1 fast_initial_load=1 metadata_cache=1 gpu_ingress_cache=%d prewarm=%d\n",int(ok),int(gpu_cache),int(reg&&ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_prewarm_v1")));
         return ok?0:1;

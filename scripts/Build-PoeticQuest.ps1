@@ -103,6 +103,11 @@ if($Backend -eq 'Vulkan' -and !$UpstreamVulkanShaders -and $env:OS -eq 'Windows_
 }
 cmake -S $Source -B $Build "-DWDS_VULKAN_SHADER_CACHE_DIR=$shaderDir" @shaderCompilerArgs -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_NUMBER=11960 -DGGML_NATIVE=OFF "-DGGML_CUDA=$cuda" "-DGGML_VULKAN=$vulkan" "-DWDS_DIRECTSTORAGE_SDK=$sdk" -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON
 if($LASTEXITCODE -ne 0){throw 'Quest engine configuration failed.'}
+if($Backend -eq 'Vulkan' -and $env:OS -eq 'Windows_NT'){
+    # Explicitly build the backend even when llama-server loads it dynamically.
+    cmake --build $Build --config Release --target ggml-vulkan --parallel $Jobs
+    if($LASTEXITCODE -ne 0){throw 'Vulkan backend build failed.'}
+}
 cmake --build $Build --config Release --target llama-server --parallel $Jobs
 if($LASTEXITCODE -ne 0){throw 'Quest engine build failed.'}
 if($ResidencyCheck){
@@ -112,8 +117,19 @@ if($ResidencyCheck){
     $check=Join-Path $Build 'bin/Release/roots-vulkan-residency-check.exe'
     if(!(Test-Path $check)){$check=Join-Path $Build 'bin/roots-vulkan-residency-check.exe'}
     if(!(Test-Path $check)){throw 'Residency check executable missing.'}
-    & $check --pool-capabilities
-    if($LASTEXITCODE -ne 0){throw 'Loaded Vulkan backend is missing pool-v7 callback; check matching engine DLLs.'}
+    $check=(Resolve-Path $check).Path
+    Push-Location (Split-Path $check -Parent)
+    try{
+        $capabilities=(& $check --pool-capabilities 2>&1 | Out-String)
+        $probeExit=$LASTEXITCODE
+        Write-Host $capabilities
+        if($probeExit -ne 0 -or $capabilities -notmatch '\bbackend_v7=1\b' -or
+            $capabilities -notmatch '\bgpu_ingress_cache=1\b' -or
+            $capabilities -notmatch '\bfast_initial_load=1\b' -or
+            $capabilities -notmatch '\bprewarm=1\b'){
+            throw 'Built residency executable did not load the required Vulkan pool/cache/prewarm callbacks. See loaded backend path above.'
+        }
+    }finally{Pop-Location}
 }
 # Multi-config MSVC must select the just-built Release binary, not a
 # leftover Debug executable or an arbitrary copy from a recursive scan.
