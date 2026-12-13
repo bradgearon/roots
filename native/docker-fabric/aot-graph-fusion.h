@@ -56,4 +56,21 @@ inline fusion_stats fuse_graphs(plan& p){
     }
     p.commands=std::move(out);stats.stages_removed=old_stages-graph_stages(p);return stats;
 }
+ // Mark, rather than delete, the reduction. The existing serial path
+ // remains a correct fallback and the dependency plan retains both accesses.
+ inline size_t mark_affine_reductions(plan& p){
+     size_t count=0;
+     for(size_t i=0;i+1<p.commands.size();++i){
+         auto& a=p.commands[i];const auto& b=p.commands[i+1];
+         if(a.code!=op::exec||b.code!=op::reduce_reg||!a.chain||a.chain!=b.chain||
+            a.stage>=b.stage||a.x!=b.x||a.offset!=b.offset||a.size!=b.size||
+            a.descriptor_count!=b.descriptor_count)continue;
+         // Require each stage to contain only this command; no sibling
+         // operation can be moved or share the destination register.
+         if(i&&p.commands[i-1].chain==a.chain&&p.commands[i-1].stage==a.stage)continue;
+         if(i+2<p.commands.size()&&p.commands[i+2].chain==b.chain&&p.commands[i+2].stage==b.stage)continue;
+         a.aot_reduce_pair=true;++count;
+     }
+     return count;
+ }
 }
