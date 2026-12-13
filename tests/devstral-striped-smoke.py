@@ -836,7 +836,9 @@ def main():
     report["startup_ingress_logits_rows"]=[dict(dispatch_ms=float(d),finish_ms=float(f),ingress_end_ms=float(e))
         for d,f,e in re.findall(r"roots ingress logits completed: dispatch_ms=([\d.]+) finish_ms=([\d.]+) ingress_end_ms=([\d.]+)",text)]
     report["startup_ingress_logits_fallbacks"]=re.findall(r"roots ingress logits fallback: ([^\r\n]+)",text)
-    report["startup_ingress_logits_observed"]=bool(a.startup_ingress_logits and report["startup_ingress_logits_rows"])
+    report["startup_ingress_logits_prepared"]=bool(a.startup_ingress_logits and report["startup_ingress_logits_rows"])
+    report["startup_ingress_logits_overlapped"]=bool(report["startup_ingress_logits_prepared"] and
+        any(r["dispatch_ms"]<r["ingress_end_ms"] for r in report["startup_ingress_logits_rows"]))
     if (a.startup_prewarm and not report["startup_prewarm_observed"]) or (a.startup_plan_cache and not report["startup_plan_cache_observed"]):
         report["fast_observed"]=False
     report["startup_model_phase_rows"]=[{"phase":phase,"ms":float(ms)} for phase,ms in
@@ -1141,6 +1143,7 @@ def main():
             r["early_top"]==r["live_top"] for r in compared))
     report["early_first_logits_reuse_observed"]=bool(prepared and reused and report["request_completed"] and
         all(all(r[k]==prepared[-1][k] for k in ("layer","tokens","vocab","kv_elements")) for r in reused))
+    report["startup_ingress_logits_observed"]=bool(report["startup_ingress_logits_prepared"] and report["early_first_logits_reuse_observed"])
     if a.early_first_logits and not (report["early_first_logits_reuse_observed"] if a.early_first_logits_reuse else report["early_first_logits_compare_observed"]):
         report["fast_observed"]=False
         report["early_first_logits_warning"]="Storage-completion logits were not exactly qualified or consumed."

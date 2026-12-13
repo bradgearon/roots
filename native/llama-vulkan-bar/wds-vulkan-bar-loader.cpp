@@ -2552,6 +2552,9 @@ void wds_rootsmap_host_scope::prepare_first_logits(){
        early_chain.size()+1!=f.layer||early_chain_rows.size()!=early_chain.size()||
        early_chain_rows.empty()||early_prefix_kv.size()!=f.layer||
        f.spec.qkv.size()!=4){
+        // Ingress may have computed a speculative result; the final
+        // publication gate must reject the payload as well as the log.
+        f.embedding.clear();f.kv.clear();f.logits.clear();f.resident_kv.reset();
         std::fprintf(stderr,"roots early first logits rejected: reason=incomplete_prefix_or_head\n");
         return;
     }

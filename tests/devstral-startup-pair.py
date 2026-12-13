@@ -141,6 +141,7 @@ def main():
                      startup_plan_ms=sum(r["ms"] for r in report.get("startup_plan_cache_rows",[])),
                      startup_plan_hits=sum(r["hits"] for r in report.get("startup_plan_cache_rows",[])),
                      startup_ingress_logits=int(bool(report.get("startup_ingress_logits_observed"))),
+                     startup_ingress_logits_overlap=int(bool(report.get("startup_ingress_logits_overlapped") and report.get("startup_ingress_logits_observed"))),
                      startup_ingress_logits_fallbacks=report.get("startup_ingress_logits_fallbacks",[]),
                      ordinary_staging_bytes=report.get("ordinary_host_staging_bytes"),
                      ordinary_staging_fallback_bytes=report.get("ordinary_host_staging_fallback_bytes"),
@@ -224,7 +225,7 @@ def main():
              "async_host_copy_bytes","async_host_copy_peak","async_host_copy_wait_ms",
              "staging_reserved_gpu_admissions","staging_host_loans","staging_host_peak",
              "staging_rank_guard_host_admissions","staging_rank_guard_gpu_admissions",
-             "startup_prepare_ms","startup_join_ms","startup_plan_ms","startup_plan_hits","startup_ingress_logits",
+             "startup_prepare_ms","startup_join_ms","startup_plan_ms","startup_plan_hits","startup_ingress_logits","startup_ingress_logits_overlap",
              "ordinary_staging_bytes","ordinary_staging_fallback_bytes","ordinary_staging_capacity","ordinary_staging_alloc_ms",
              "range_acquire_ms","acquire_batches","acquire_drain_ms","storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
