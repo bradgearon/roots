@@ -47,6 +47,14 @@ struct cuda_api {
     void* graph_module=nullptr;void* graph_kernel=nullptr;
     void* graph_stream=nullptr;void* graph_event=nullptr;void* graph_host=nullptr;
     deviceptr graph_table=0;
+    void* graph_exec=nullptr;
+    result(*graph_exec_destroy)(void*)=nullptr;
+    std::vector<unsigned char> graph_cached_table;
+    std::vector<uint64_t> graph_cached_key;
+    void clear_graph_replay() noexcept {
+        if(graph_exec&&graph_exec_destroy(graph_exec)!=0)std::abort();
+        graph_exec=nullptr;graph_cached_table.clear();graph_cached_key.clear();
+    }
     result(*graph_free_host)(void*)=nullptr;
     std::vector<table_entry> address_cached;
     std::vector<std::array<uint64_t,2>> address_identities;
@@ -139,7 +147,9 @@ struct cuda_api {
     ~cuda_api(){
         if(graph_host){
             context current=nullptr;
-            if(push(ctx)!=0||graph_free_host(graph_host)!=0||pop(&current)!=0||current!=ctx)std::abort();
+            if(push(ctx)!=0)std::abort();
+            clear_graph_replay();
+            if(graph_free_host(graph_host)!=0||pop(&current)!=0||current!=ctx)std::abort();
         }
         if(ctx)destroy(ctx);
         close_library();
@@ -304,13 +314,14 @@ DONE:
         double setup_ms=0,enqueue_ms=0,wait_ms=0;
         unsigned launches=0,zero_operations=0,completion_waits=0;
         bytes descriptor_upload_bytes=0;
-        bool cache_hit=false;
+        bool cache_hit=false,descriptor_hit=false,replayed=false,captured=false;
+        unsigned graph_launches=0;
     };
     // One ordered nonblocking stream. All graph bindings, including the
     // private bank, remain under the Fabric lock through the terminal event.
     static graph_execution execute_graph(const std::vector<fabric::native_span>& spans,
             const std::vector<fabric::native_binding>& bindings,
-            const std::vector<std::vector<graph_op>>& stages,bool has_bank){
+            const std::vector<std::vector<graph_op>>& stages,bool has_bank,bool stable=false){
         constexpr size_t limit=8192,slots=64;
         if(spans.empty()||spans.size()!=bindings.size()||stages.empty()||stages.size()>limit)
             throw std::invalid_argument("graph bindings");
@@ -432,32 +443,96 @@ DONE:
             api.graph_module=mod;api.graph_kernel=fn;api.graph_stream=stream;api.graph_event=event;
             api.graph_host=host;api.graph_free_host=host_free;api.graph_table=device_table;
         }
-        out.descriptor_upload_bytes=table.size()*sizeof(descriptor);
-        std::memcpy(api.graph_host,table.data(),host_size(out.descriptor_upload_bytes));
-        out.setup_ms=ms(begin);
+        // A single bounded cache per context. Compare the complete descriptor
+        // bytes, stage geometry, zero slots and registration identities.
+        // Only library-owned parameters and a persistent bank may opt in.
+        const size_t table_bytes=table.size()*sizeof(descriptor);
+        std::vector<uint64_t> key;
+        if(stable){
+            key.push_back(bank);key.push_back(dispatches.size());
+            for(const auto& b:bindings){key.push_back(b.base.registration_id);key.push_back(b.base.generation);key.push_back(b.base.offset);key.push_back(b.length);key.push_back(b.writable);}
+            for(const auto& d:dispatches){key.push_back(d.offset);key.push_back(d.regions);key.push_back(d.blocks);}
+            uint64_t mask=0;for(size_t i=0;i<slots;++i)if(zero[i])mask|=uint64_t(1)<<i;
+            key.push_back(mask);
+        }
+        const bool hit=stable&&api.graph_cached_key==key&&api.graph_cached_table.size()==table_bytes&&
+            std::memcmp(api.graph_cached_table.data(),table.data(),table_bytes)==0;
+        out.descriptor_hit=hit;
         auto stream=api.graph_stream;
-        try{
-            begin=clock::now();
-            cuda_check(upload(api.graph_table,api.graph_host,host_size(out.descriptor_upload_bytes),stream));
-            // SSA destinations have no prior readers; zero all reduction
-            // destinations before the first stage, in the same stream.
+        using begin_capture_t=result(*)(void*,int);
+        using end_capture_t=result(*)(void*,void**);
+        using instantiate_t=result(*)(void**,void*,unsigned long long);
+        using graph_destroy_t=result(*)(void*);
+        using graph_launch_t=result(*)(void*,void*);
+        begin_capture_t begin_capture=nullptr;end_capture_t end_capture=nullptr;
+        instantiate_t instantiate=nullptr;graph_destroy_t graph_destroy=nullptr;
+        graph_launch_t graph_launch=nullptr;
+        if(stable){
+            try{
+                begin_capture=api.symbol<begin_capture_t>("cuStreamBeginCapture_v2");
+                end_capture=api.symbol<end_capture_t>("cuStreamEndCapture");
+                instantiate=api.symbol<instantiate_t>("cuGraphInstantiateWithFlags");
+                graph_destroy=api.symbol<graph_destroy_t>("cuGraphDestroy");
+                graph_launch=api.symbol<graph_launch_t>("cuGraphLaunch");
+                api.graph_exec_destroy=api.symbol<graph_destroy_t>("cuGraphExecDestroy");
+            }catch(const std::exception&){begin_capture=nullptr;}
+        }
+        auto enqueue_stages=[&](){
             for(size_t i=0;i<slots;++i)if(zero[i]){
-                cuda_check(memset(bank+i*8,0,8,stream));++out.zero_operations;
+                cuda_check(memset(bank+i*8,0,8,stream));
             }
             for(const auto& d:dispatches){
                 auto device_table=api.graph_table+d.offset;
                 void* args[]={&device_table,&bank};
                 cuda_check(launch(api.graph_kernel,d.blocks,d.regions,1,256,1,1,0,stream,args,nullptr));
-                ++out.launches;
+            }
+        };
+        out.launches=static_cast<unsigned>(dispatches.size());
+        out.zero_operations=static_cast<unsigned>(std::count(zero.begin(),zero.end(),true));
+        try{
+            if(!hit){
+                api.clear_graph_replay();
+                out.descriptor_upload_bytes=table_bytes;
+                std::memcpy(api.graph_host,table.data(),table_bytes);
+                if(stable){
+                    // Synchronous copy before capture: no host pointer is
+                    // embedded in the captured graph, and the table is stable.
+                    cuda_check(api.upload(api.graph_table,api.graph_host,table_bytes));
+                    auto* raw=reinterpret_cast<const unsigned char*>(table.data());
+                    api.graph_cached_table.assign(raw,raw+table_bytes);
+                    api.graph_cached_key=key;
+                }
+            }
+            if(stable&&begin_capture&&!api.graph_exec){
+                // Thread-local capture; only GPU resets and kernel nodes.
+                cuda_check(begin_capture(stream,1));
+                void* captured=nullptr;
+                try{enqueue_stages();}
+                catch(...){if(end_capture(stream,&captured)==0&&captured)graph_destroy(captured);throw;}
+                cuda_check(end_capture(stream,&captured));
+                if(!captured)throw std::runtime_error("empty CUDA graph capture");
+                void* exec=nullptr;
+                auto status=instantiate(&exec,captured,0);
+                auto destroyed=graph_destroy(captured);
+                if(status||destroyed){if(exec)api.graph_exec_destroy(exec);cuda_check(status?status:destroyed);}
+                api.graph_exec=exec;out.captured=true;
+            }
+            out.setup_ms=ms(begin);
+            begin=clock::now();
+            if(api.graph_exec&&stable&&graph_launch){
+                cuda_check(graph_launch(api.graph_exec,stream));
+                out.graph_launches=1;out.replayed=!out.captured;
+            }else{
+                if(!stable)cuda_check(upload(api.graph_table,api.graph_host,table_bytes,stream));
+                enqueue_stages();
             }
             cuda_check(event_record(api.graph_event,stream));out.enqueue_ms=ms(begin);
             begin=clock::now();
             cuda_check(event_sync(api.graph_event));out.wait_ms=ms(begin);out.completion_waits=1;
             return out;
         }catch(...){
-            // Fail closed if completion cannot be established. Do not let
-            // Fabric release any backing or reuse pinned staging in flight.
             if(stream_sync(stream)!=0)std::abort();
+            api.clear_graph_replay();
             throw;
         }
     }
