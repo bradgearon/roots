@@ -28,6 +28,7 @@ struct options {
     bool adaptive_vmm=false,shared_prefetch=false,shared_partial=false,shared_retain=false;
     int retain_limit_mib=-1;
     std::string page_mode_b,page_mode;
+    std::vector<std::string> page_catalog;
     int page_first_b=0,page_count_b=2,page_budget_b_mib=96;
     bool native_pair_b=false,native_pair=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
@@ -42,7 +43,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model --page-first-b N --page-count-b N --page-budget-b-mib N --native-pair-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --native-pair-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -97,7 +98,7 @@ options parse(int argc,char** argv){
 #endif
         if(o.command!="interleave"||o.device=="CPU"||!o.map_b.empty()||
            o.layers_b<=0||o.stream_layer_b>=0||o.shared_vmm_mib||!o.trace.empty()||
-           (o.page_mode_b!="ffn"&&o.page_mode_b!="model"&&!(o.page_mode_b=="native"&&o.native_pair_b)))
+           (o.page_mode_b!="ffn"&&o.page_mode_b!="model"&&o.page_mode_b!="weights"&&!(o.page_mode_b=="native"&&o.native_pair_b)))
             throw std::invalid_argument("paging requires stock dense Gemma model B; omit shared/stream/trace options");
     }
     if(o.shared_retain&&!o.shared_vmm_mib)
@@ -259,7 +260,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog);
             paging_->configure(mp,devices[0]);
         }
 #endif
@@ -366,6 +367,25 @@ public:
     }
     bool done()const{return done_;}
     const sequence& tokens()const{return tokens_;}
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    std::vector<std::string> stock_gpu_catalog()const{
+        auto dev=ggml_backend_dev_by_name(opt_.device.c_str());
+        if(!dev)throw std::runtime_error("stock GPU catalog device unavailable");
+        auto buft=ggml_backend_dev_buffer_type(dev);
+        std::set<std::string> names;
+        for(const auto& item:model_->tensors_by_name){
+            const auto* t=item.second;
+            if(!t||!t->buffer||ggml_backend_buffer_is_host(t->buffer))continue;
+            if(ggml_backend_buffer_get_usage(t->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
+                throw std::runtime_error("non-weight GPU model tensor in stock catalog");
+            if(ggml_backend_buffer_get_type(t->buffer)!=buft||!t->data||t->view_src||t->extra||!ggml_is_contiguous(t))
+                throw std::runtime_error("unsupported stock GPU weight layout: "+item.first);
+            names.insert(item.first);
+        }
+        if(names.empty())throw std::runtime_error("stock GPU weight catalog empty");
+        return {names.begin(),names.end()};
+    }
+#endif
     void report(const char* mode,int round)const{
         std::cout<<"live_generation mode="<<mode<<" round="<<round<<" model="<<label_
             <<" prefill_ms="<<prefill_ms_<<" first_token_active_ms="<<first_ms_
@@ -389,6 +409,12 @@ void interleave(const options& o){
         live_session baseline(i?"b":"a",i?b:o);
         baseline.reset();baseline.advance(static_cast<size_t>(o.tokens));
         baseline.report("isolated",0);reference[i]=baseline.tokens();
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(i==1&&o.page_mode_b=="weights"){
+            b.page_catalog=baseline.stock_gpu_catalog();
+            std::cout<<"live_stock_gpu_catalog names="<<b.page_catalog.size()<<std::endl;
+        }
+#endif
     }
     std::ofstream trace_file;
     if(!o.trace.empty()){

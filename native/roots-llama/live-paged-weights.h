@@ -34,6 +34,7 @@ class live_paged_weights {
     bool native_pair_enabled_=false;
     live_native_pair native_pair_;
     std::regex selector_;
+    std::set<std::string> catalog_;
     int first_,count_;
     uint64_t budget_,reserved_=0,backed_=0,logical_=0,clock_=0;
     ggml_backend_dev_t device_=nullptr;
@@ -65,7 +66,29 @@ class live_paged_weights {
         }
         return nullptr;
     }
-    // Only plain, exact, read-only dense matrix consumers are supported.
+    static bool metadata_only(ggml_op op){
+        return op==GGML_OP_NONE||op==GGML_OP_VIEW||op==GGML_OP_RESHAPE||
+            op==GGML_OP_PERMUTE||op==GGML_OP_TRANSPOSE;
+    }
+    static bool read_only_consumer(ggml_op op){
+        switch(op){
+        case GGML_OP_MUL_MAT:case GGML_OP_ADD:case GGML_OP_SUB:
+        case GGML_OP_MUL:case GGML_OP_DIV:case GGML_OP_GET_ROWS:
+        case GGML_OP_ROPE:case GGML_OP_RMS_NORM:case GGML_OP_NORM:
+        case GGML_OP_DUP:case GGML_OP_CONT:case GGML_OP_SCALE:
+        case GGML_OP_REPEAT:case GGML_OP_CONCAT:return true;
+        default:return metadata_only(op);
+        }
+    }
+    static bool within(const ggml_tensor* t,const entry& e){
+        if(!t||!t->data)return false;
+        const auto base=reinterpret_cast<uintptr_t>(e.gpu->data);
+        const auto addr=reinterpret_cast<uintptr_t>(t->data);
+        return addr>=base&&addr-base<=e.logical&&ggml_nbytes(t)<=e.logical-(addr-base);
+    }
+    // Projection mode accepts only plain dense matrix consumers.
+    // Catalog mode additionally supports checked immutable read-only
+    // consumers and metadata-only views, never writes into weight pages.
     // Reject a cross-backend scheduler copy before it can access an
     // unbacked VA. No hidden use through a view or a graph output.
     void check(ggml_backend_t backend,ggml_tensor* const* nodes,int n,
@@ -74,22 +97,32 @@ class live_paged_weights {
         for(int i=0;i<ni;++i)require(!find(inputs[i]),"paged weight copied across backend split");
         for(int i=0;i<n;++i){
             auto* t=nodes[i];
-            require(t&&!find(t),"paged weight is a graph output or view");
+            require(t!=nullptr,"null graph node");
+            if(auto* e=find(t))
+                require(mode_=="weights"&&metadata_only(t->op)&&within(t,*e),
+                    "paged weight is a writable graph output or unsupported view");
             for(int j=0;j<GGML_MAX_SRC;++j){
                 const auto* src=t->src[j];
                 if(auto* e=find(src)){
-                    require(src==e->source&&!src->view_src&&src->data==e->gpu->data&&
-                        src->buffer==e->buffer&&t->op==GGML_OP_MUL_MAT&&j==0&&
-                        ggml_backend_get_device(backend)==device_,
-                        "unsupported live paged weight consumer");
+                    if(mode_=="weights")
+                        require(within(src,*e)&&read_only_consumer(t->op)&&
+                            (metadata_only(t->op)||ggml_backend_get_device(backend)==device_),
+                            "unsupported catalog weight consumer");
+                    else
+                        require(src==e->source&&!src->view_src&&src->data==e->gpu->data&&
+                            src->buffer==e->buffer&&t->op==GGML_OP_MUL_MAT&&j==0&&
+                            ggml_backend_get_device(backend)==device_,
+                            "unsupported live paged weight consumer");
                 }
             }
         }
     }
     std::set<size_t> dependencies(ggml_tensor* const* nodes,int n)const{
         std::set<size_t> ids;
-        for(int i=0;i<n;++i)for(const auto* src:nodes[i]->src){
-            size_t id=0;if(find(src,&id))ids.insert(id);
+        for(int i=0;i<n;++i){
+            size_t id=0;
+            if(find(nodes[i],&id))ids.insert(id);
+            for(const auto* src:nodes[i]->src)if(find(src,&id))ids.insert(id);
         }
         return ids;
     }
@@ -188,8 +221,10 @@ class live_paged_weights {
         }catch(...){self.failure_=std::current_exception();return -1;}
     }
 public:
-    live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false)
-        :mode_(std::move(mode)),native_pair_enabled_(native_pair),first_(first),count_(count),budget_(budget){}
+    live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
+                       const std::vector<std::string>& catalog={})
+        :mode_(std::move(mode)),native_pair_enabled_(native_pair),
+         catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){}
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         require(device&&budget_,"paged device or budget missing");
         device_=device;
@@ -205,6 +240,19 @@ public:
             // Model-wide eligible dense block projections, not tied
             // embeddings, normalization, bias, expert, or KV storage.
             pattern_="^blk\\.[0-9]+\\.(ffn_(gate|up|down)|attn_(q|k|v|qkv|output))\\.weight$";
+        }else if(mode_=="weights"){
+            require(!catalog_.empty()&&catalog_.size()<=4096,"missing or oversized stock GPU catalog");
+            pattern_="^(";
+            bool first=true;
+            for(const auto& name:catalog_){
+                if(!first)pattern_+="|";
+                first=false;
+                for(char ch:name){
+                    if(std::string("\\.^$|()[]{}*+?").find(ch)!=std::string::npos)pattern_+="\\";
+                    pattern_+=ch;
+                }
+            }
+            pattern_+=")$";
         }else throw std::invalid_argument("unknown paged mode");
         selector_=std::regex(pattern_);
         overrides_[0]={pattern_.c_str(),host_};overrides_[1]={nullptr,nullptr};
@@ -216,18 +264,24 @@ public:
                 std::strcmp(arch,"gemma4")==0,"paged mode supports dense Gemma4 only");
         int n=llama_model_meta_val_str(model,"gemma4.expert_count",experts,sizeof(experts));
         require(n<0||std::strcmp(experts,"0")==0,"paged expert model unsupported");
-        require(gpu_layers>llama_model_n_layer(model),"paged mode requires all layers offloaded");
+        require(mode_=="weights"?gpu_layers>0:gpu_layers>llama_model_n_layer(model),
+            "projection paging requires full offload; catalog paging requires GPU layers");
         if(mode_=="native")return;
         if(mode_=="ffn")require(first_+count_<=llama_model_n_layer(model),"paged layer range");
         // Reserve each VA one at a time. The initialization mapping is
         // immediately retired, so even total reservations larger than the
         // physical budget do not require simultaneous physical backing.
+        std::set<std::string> selected_names;
+        std::set<ggml_tensor*> selected_sources;
         for(const auto& item:model->tensors_by_name){
             if(!std::regex_match(item.first,selector_))continue;
+            selected_names.insert(item.first);
             auto* src=item.second;
+            if(mode_=="weights"&&selected_sources.count(src))continue;
+            selected_sources.insert(src);
             require(src&&src->data&&src->buffer&&!src->view_src&&!src->extra&&
                 ggml_is_contiguous(src)&&src->ne[0]>0&&src->ne[1]>0&&
-                src->ne[2]==1&&src->ne[3]==1&&
+                (mode_=="weights"||(src->ne[2]==1&&src->ne[3]==1))&&
                 ggml_backend_buffer_get_type(src->buffer)==host_&&
                 ggml_backend_buffer_is_host(src->buffer)&&
                 ggml_backend_buffer_get_usage(src->buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
@@ -239,7 +293,7 @@ public:
             for(const auto& other:model->tensors_by_name){
                 auto* t=other.second;
                 if(!t||!t->data||t->buffer!=src->buffer)continue;
-                if(&other==&item)continue;
+                if(&other==&item||(mode_=="weights"&&t==src&&catalog_.count(other.first)))continue;
                 require(!overlap(reinterpret_cast<uintptr_t>(src->data),bytes,
                     reinterpret_cast<uintptr_t>(t->data),ggml_nbytes(t)),"aliased paged source");
             }
@@ -265,13 +319,23 @@ public:
             entries_.push_back(std::move(e));
         }
         require(!entries_.empty()&&(mode_!="ffn"||entries_.size()==size_t(count_)*3),"incomplete paged tensor catalog");
+        if(mode_=="weights"){
+            require(selected_names==catalog_,"stock GPU catalog not fully resolved");
+            for(const auto& item:model->tensors_by_name){
+                auto* t=item.second;
+                if(t&&t->buffer&&!ggml_backend_buffer_is_host(t->buffer)&&
+                   ggml_backend_buffer_get_usage(t->buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
+                    require(selected_sources.count(t)!=0,"unmanaged GPU weight left outside catalog");
+            }
+        }
         for(auto& p:entries_){
             auto& e=*p;e.source->buffer=e.buffer;e.source->data=e.gpu->data;e.bound=true;
         }
         verify();
         std::cout<<"live_page_setup mode="<<mode_<<" tensors="<<entries_.size()
             <<" reserved_bytes="<<reserved_<<" physical_budget_bytes="<<budget_
-            <<" initial_backed_bytes=0"<<std::endl;
+            <<" initial_backed_bytes=0 catalog_names="<<selected_names.size()
+            <<" all_stock_gpu_weights="<<(mode_=="weights"?"yes":"no")<<std::endl;
     }
     void restore_bindings()noexcept{
         for(auto& p:entries_)if(p->bound){

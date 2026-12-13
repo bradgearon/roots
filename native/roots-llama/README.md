@@ -370,3 +370,24 @@ math, so parity is a qualification gate, not a universal guarantee.
 No activation epilogue or full FFN fusion is claimed; this is the
 first real two-projection native fusion inside llama. Use the trusted
 local ROOTS_TENSOR_AOT_DIR if available; otherwise PTX JIT is used.
+
+### Complete stock-GPU-weight catalog paging (experimental)
+
+Use `--page-b weights` with an explicit physical page budget.
+The isolated model B reference collects every actual non-host weight
+tensor name from the stock GPU model placement. The managed session
+overrides those exact names to immutable host storage and reserves
+stable VMM addresses for the full resolved catalog. CPU-resident
+weights retain their original placement; no GPU weight may silently
+remain outside the managed catalog. Exact shared tensor metadata
+aliases are deduplicated, other overlapping storage or unsupported
+layouts are rejected. In addition to dense matmul, a limited whitelist
+of immutable read-only consumers and metadata-only views is checked
+against each backing extent. Cross-backend weight copies and weight
+writes fail before graph execution. This is a model-wide GPU-weight
+residency experiment, not paging of KV, scratch, or GPU contexts.
+The isolated stock reference must fit its chosen offload placement;
+a partially offloaded reference is allowed in this mode and manages
+only its original GPU weights. For initial qualification use Gemma
+and a generous budget, then reduce it. Report exact catalog coverage,
+physical charge and token parity; unsupported models may fail closed.
