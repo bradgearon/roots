@@ -18,13 +18,17 @@ MODULES = {
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--provider-dir", type=Path, required=True)
-    p.add_argument("--ptxas", required=True)
-    p.add_argument("--arch", required=True)
-    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--ptxas")
+    p.add_argument("--arch")
+    p.add_argument("--output", type=Path)
     p.add_argument("--opt", type=int, choices=range(4), default=3)
     p.add_argument("--emit-ptx", type=Path)
     args = p.parse_args()
-    arches = args.arch.split(",")
+    if args.output and not (args.ptxas and args.arch):
+        p.error("CUBIN output requires --ptxas and --arch")
+    if not (args.output or args.emit_ptx):
+        p.error("specify --output or --emit-ptx")
+    arches = args.arch.split(",") if args.arch else []
     if len(arches) != len(set(arches)) or not all(re.fullmatch(r"sm_[0-9]{2,3}", a) for a in arches):
         p.error("architecture list must be unique comma-separated sm_NN values")
     modules = {}
@@ -45,6 +49,8 @@ def main():
         args.emit_ptx.mkdir(parents=True, exist_ok=True)
         for name, body in modules.items():
             (args.emit_ptx / (name + ".ptx")).write_text(body, encoding="utf-8")
+    if not args.output:
+        return
     lines = ["#pragma once", "#include <cstddef>", "#include <string_view>",
              "namespace roots::rfc_images {",
              "struct image { const char* module; int sm; const unsigned char* data; std::size_t size; };"]
