@@ -355,3 +355,165 @@ Edit-Exact 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' 'roots-lookahead-shari
     }
     vk::ExternalMemoryBufferCreateInfo external_memory_bci;
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cpu-ffn-route-v1' @'
+                        const bool wanted = supported && ggml_backend_offload_op(sched->backends[b], tensor);
+'@ @'
+                        // roots-cpu-ffn-route-v1: keep selected pinned FFN
+                        // matrices on CPU; other host weights can still offload.
+                        bool cpu_ffn = false;
+                        const char * layers = getenv("WDS_NVME_CPU_FFN_LAYERS");
+                        if (layers && *layers && tensor->op == GGML_OP_MUL_MAT &&
+                            !strcmp(ggml_backend_buffer_name(src->buffer), "Vulkan_Host") &&
+                            !strncmp(src->name, "blk.", 4)) {
+                            char * end = nullptr;
+                            const long layer = strtol(src->name+4, &end, 10);
+                            if (end && (!strcmp(end, ".ffn_gate.weight") || !strcmp(end, ".ffn_up.weight") ||
+                                        !strcmp(end, ".ffn_down.weight"))) {
+                                for (const char * p = layers; *p;) {
+                                    char * next = nullptr; long id = strtol(p, &next, 10);
+                                    if (next == p || (*next && *next != ',')) break;
+                                    if (id == layer) { cpu_ffn = true; break; }
+                                    p = *next ? next+1 : next;
+                                }
+                            }
+                        }
+                        const bool wanted = supported && !cpu_ffn && ggml_backend_offload_op(sched->backends[b], tensor);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-plan-v1' @'
+            target.backend_id != sched->splits[i-1].backend_id ||
+            !roots_lookahead_proc(sched->backends[target.backend_id])) continue;
+'@ @'
+            !roots_lookahead_proc(sched->backends[target.backend_id])) continue;
+        // roots-cross-cpu-plan-v1: CPU graph execution can overlap independent
+        // immutable weights for the next Vulkan split. Opt-in, single copy.
+        const int prev = sched->splits[i-1].backend_id;
+        const char * cross = getenv("WDS_NVME_LOOKAHEAD_CPU");
+        if (target.backend_id != prev &&
+            !(cross && !strcmp(cross, "1") && prev == sched->n_backends-1)) continue;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-counter-v1' @'
+    size_t roots_issued = 0, roots_bytes = 0;
+'@ @'
+    size_t roots_issued = 0, roots_bytes = 0, roots_cpu_issued = 0; // roots-cross-cpu-counter-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-lookahead-v1' @'
+        roots_ready.clear();
+
+        if (!sched->callback_eval) {
+'@ @'
+        roots_ready.clear();
+
+        const bool roots_cpu_producer = split_backend_id == sched->n_backends-1;
+        auto roots_issue_next = [&]() {
+            // roots-cross-cpu-lookahead-v1: selected next split's immutable weights.
+            // Its allocation interval overlaps next weight destinations by
+            // construction, so they cannot alias. The Vulkan callback also
+            // checks real buffer sharing and submits immediately.
+            if (roots_next) {
+                auto & next = sched->splits[split_id+1];
+                auto * target_backend = sched->backends[next.backend_id];
+                auto issue = roots_lookahead_proc(target_backend);
+                if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                    auto * src = next.inputs[j];
+                    if (!roots_lookahead_weight(src)) continue;
+                    auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                    // Additional actual-range guard for current graph nodes
+                    // and their sources; allocator owns longer-lived ranges.
+                    auto overlaps = [&](const ggml_tensor * other) {
+                        if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                        const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                        return a <= b ? b-a < an : a-b < bn;
+                    };
+                    bool alias = !dst->buffer || !dst->data;
+                    for (int k = 0; !alias && k < split->graph.n_nodes; ++k) {
+                        const auto * node = split->graph.nodes[k];
+                        alias = overlaps(node);
+                        for (int q = 0; !alias && q < GGML_MAX_SRC; ++q) alias = overlaps(node->src[q]);
+                    }
+                    if (!alias && issue(target_backend, ggml_backend_sched_get_tensor_backend(sched, src), src, dst)) {
+                        roots_ready.push_back(src);
+                        roots_issued++;
+                        if (roots_cpu_producer) roots_cpu_issued++;
+                        roots_bytes += ggml_nbytes(src);
+                        const char * trace = getenv("WDS_NVME_INFERENCE_TRACE");
+                        if (trace && !strcmp(trace, "1"))
+                            fprintf(stderr, "roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                    ggml_nbytes(src), src->name, ggml_backend_name(target_backend));
+                    }
+                }
+            }
+        };
+        // For a CPU producer the transfer must be queued BEFORE synchronous
+        // CPU compute. For Vulkan producers it follows graph submission.
+        if (roots_cpu_producer) roots_issue_next();
+        if (!sched->callback_eval) {
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-submit-v1' @'
+        // roots-lookahead-submit-v1: current graph has been submitted.
+        // Its allocation interval overlaps next weight destinations by
+        // construction, so they cannot alias. The Vulkan callback also
+        // checks real buffer sharing and submits immediately.
+        if (roots_next) {
+            auto & next = sched->splits[split_id+1];
+            auto issue = roots_lookahead_proc(split_backend);
+            if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                auto * src = next.inputs[j];
+                if (!roots_lookahead_weight(src)) continue;
+                auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                // Additional actual-range guard for current graph nodes
+                // and their sources; allocator owns longer-lived ranges.
+                auto overlaps = [&](const ggml_tensor * other) {
+                    if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                    const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                    const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                    return a <= b ? b-a < an : a-b < bn;
+                };
+                bool alias = !dst->buffer || !dst->data;
+                for (int k = 0; !alias && k < split->graph.n_nodes; ++k) {
+                    const auto * node = split->graph.nodes[k];
+                    alias = overlaps(node);
+                    for (int q = 0; !alias && q < GGML_MAX_SRC; ++q) alias = overlaps(node->src[q]);
+                }
+                if (!alias && issue(split_backend, ggml_backend_sched_get_tensor_backend(sched, src), src, dst)) {
+                    roots_ready.push_back(src);
+                    roots_issued++;
+                    roots_bytes += ggml_nbytes(src);
+                    const char * trace = getenv("WDS_NVME_INFERENCE_TRACE");
+                    if (trace && !strcmp(trace, "1"))
+                        fprintf(stderr, "roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                ggml_nbytes(src), src->name, ggml_backend_name(split_backend));
+                }
+            }
+        }
+'@ @'
+        // roots-cross-cpu-submit-v1
+        if (!roots_cpu_producer) roots_issue_next();
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-failure-v1' @'
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+'@ @'
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (ec != GGML_STATUS_SUCCESS) {
+                // roots-cross-cpu-failure-v1: retire accepted early writes.
+                if (!roots_ready.empty()) ggml_backend_sched_synchronize(sched);
+                return ec;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-report-v1' @'
+        fprintf(stderr, "roots inference lookahead: copies=%zu bytes=%zu\n", roots_issued, roots_bytes);
+'@ @'
+        fprintf(stderr, "roots inference lookahead: copies=%zu bytes=%zu\n", roots_issued, roots_bytes);
+        // roots-cross-cpu-report-v1
+        fprintf(stderr, "roots inference cpu overlap submissions: copies=%zu\n", roots_cpu_issued);
+'@

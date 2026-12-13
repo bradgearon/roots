@@ -21,6 +21,10 @@ def main():
     p.add_argument("--model",type=Path,required=True)
     p.add_argument("--map",type=Path,required=True)
     p.add_argument("--host-layers",type=int,default=16)
+    p.add_argument("--lookahead-mib",type=int,default=512)
+    p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
+    p.add_argument("--threads",type=int,default=0)
+    p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
     p.add_argument("--spec",action="store_true")
     p.add_argument("--prompt",default="Write a complete minimal C++17 Hello World program using std::cout. Output only the C++ code, no explanation.")
     p.add_argument("--tokens",type=int,default=96)
@@ -28,6 +32,10 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    try: cpu_layers=sorted(set(int(x) for x in a.cpu_layers.split(",") if x.strip()))
+    except ValueError: p.error("invalid CPU layer list")
+    if not 0<=a.lookahead_mib<=1024 or a.threads<0 or any(x<0 or x>=a.host_layers for x in cpu_layers):
+        p.error("invalid lookahead, CPU layer or thread setting")
     if not 1<=a.host_layers<=40 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
         p.error("invalid host layer, context, token or timeout limit")
     a.engine=a.engine.resolve(strict=True)
@@ -56,7 +64,9 @@ def main():
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB="16384",WDS_NVME_QUEUE_DEPTH="12",
                WDS_NVME_ROOTSMAP=str(a.map),WDS_NVME_ROOTSMAP_MODEL=str(a.model),
                WDS_NVME_INFLIGHT_MIB="256",WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
-               WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0")
+               WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0",
+               WDS_NVME_LOOKAHEAD_MIB=str(a.lookahead_mib), WDS_NVME_LOOKAHEAD_CPU="1" if cpu_layers else "0",
+               WDS_NVME_CPU_FFN_LAYERS=",".join(map(str,cpu_layers)))
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
          "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
@@ -64,8 +74,10 @@ def main():
          "--sleep-idle-seconds","-1","--host","127.0.0.1","--port",str(port),
          "--api-key",secret,"--no-webui"]
     if a.spec: cmd += ["--spec-ngram-mod-n-max","8"]
+    if a.threads: cmd += ["--threads",str(a.threads),"--threads-batch",str(a.threads)]
     if a.host_layers:
-        pattern=r"^blk\.("+"|".join(map(str,range(a.host_layers)))+r")\.ffn_(gate|up|down)\.weight$=Vulkan_Host"
+        matrices={"all":"gate|up|down","gate-up":"gate|up","down":"down"}[a.host_matrices]
+        pattern=r"^blk\.("+"|".join(map(str,range(a.host_layers)))+r")\.ffn_("+matrices+r")\.weight$=Vulkan_Host"
         cmd+=["--override-tensor",pattern,"--op-offload"]
         env.update(GGML_VK_ASYNC_USE_TRANSFER_QUEUE="1",GGML_OP_OFFLOAD_MIN_BATCH="1")
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -75,7 +87,7 @@ def main():
             headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host","map":str(a.map),"spec":a.spec,
-            "rootsmap_used":False,"host_layers":a.host_layers,"log":str(log),
+            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
     print("Devstral native log:",log,flush=True)
     with log.open("wb") as output:
@@ -148,9 +160,14 @@ def main():
                                           "sync":sum(int(n) for n,x in copies if x=="0"),
                                           "calls":len(copies)}
         report["host_stream_observed"]=bool(report["request_host_copy_bytes"]["async"])
+        ahead=re.findall(r"roots inference lookahead: copies=(\d+) bytes=(\d+)",later)
+        report["lookahead_copies"]=sum(int(n) for n,b in ahead)
+        report["lookahead_bytes"]=sum(int(b) for n,b in ahead)
+        report["cpu_overlap_submissions"]=sum(int(n) for n in re.findall(r"roots inference cpu overlap submissions: copies=(\d+)",later))
+        report["lookahead_observed"]=bool(report["lookahead_copies"])
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and
-             report["no_weight_reload"] and report["host_stream_observed"])
+             report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
@@ -160,7 +177,7 @@ def main():
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:
         report["diagnostic"]="No async host-weight copy observed. Inspect override, actual buffer and scheduling rows; this does not by itself prove CPU execution."
-    report["note"]="Eligible GPU startup ranges use RootsMap; metadata and host weights use original GGUF. Async host-weight copy is not proof of overlap or NVMe demand paging. No model readback."
+    report["note"]="RootsMap GPU startup; pinned host weights from original GGUF. Lookahead and CPU overlap counters count submissions, not measured hardware overlap. Compare tokens and throughput to same-placement baseline. No model readback."
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")

@@ -132,3 +132,25 @@ the report. No native build changes, no byte readback. Run repeated
 controls in reverse order to reduce run-order effects. Do not claim
 that streaming intrinsically accelerates a fully resident model until
 these controls identify the cause.
+
+### Striped Devstral: compute/transfer overlap
+
+The striped smoke now enables the existing one-split lookahead by default
+(512 MiB max additional logical allocation interval). Use --lookahead-mib 0
+for the same-placement control. 16 host FFN layers are 6.606 GB per
+decode pass; the prior 0.78 t/s run moved 224.605 GB in 1632 requests.
+The experimental --cpu-layers 0,2,4,6 routes selected pinned FFN MUL_MAT
+operations to CPU without globally disabling Vulkan offload. The next
+eligible Vulkan split can prefetch its immutable weights before a CPU
+split executes, with the same allocator live interval and retirement
+checks. CPU overlap is opt-in. The counter is accepted submissions, not
+a GPU utilization measure. Unsupported prefetches retain normal copy.
+No speculative cross-token work, no byte verification, no NVMe paging.
+
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 512
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 16 --lookahead-mib 512 --cpu-layers 0,2,4,6 --threads 8
+
+Try fewer host matrices only if VRAM headroom permits. Compare generated
+token IDs, request time, copy bytes and lookahead counts. CPU routing can
+be slower due to synchronization and CPU memory bandwidth, so never
+promote it without measurement. Native build and hardware tests pending.
