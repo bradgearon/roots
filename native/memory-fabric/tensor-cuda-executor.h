@@ -27,7 +27,7 @@ struct cuda_stats {
     size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
-    double wall_ms=0,kernel_ms=0,jit_ms=0;
+    double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
 };
 class cuda_executor {
     using clock=std::chrono::steady_clock;
@@ -300,7 +300,7 @@ public:
         graph_cache_.clear();
     }
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
-                       cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={}){
+                       cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr){
         const auto begin=clock::now();
         const auto plan=compile(p,fuse);
         if(!options.launch_mac_budget||options.launch_mac_budget>max_work)throw std::invalid_argument("launch MAC budget");
@@ -681,6 +681,14 @@ public:
                 native_cuda_check(cuEventSynchronize(stop_),"tensor completion");
                 float elapsed=0;native_cuda_check(cuEventElapsedTime(&elapsed,start_,stop_),"tensor elapsed");
                 out.kernel_ms=elapsed;
+                // Optional external timed event from the same CUDA context.
+                // Caller owns it and records/retires it before this call.
+                if(timeline_origin){
+                    float first=0,last=0;
+                    native_cuda_check(cuEventElapsedTime(&first,timeline_origin,start_),"tensor timeline start");
+                    native_cuda_check(cuEventElapsedTime(&last,timeline_origin,stop_),"tensor timeline stop");
+                    out.timeline_start_ms=first;out.timeline_end_ms=last;
+                }
                 out.aot_loads=module_loader_.aot_loads-aot_before;
                 out.ptx_loads=module_loader_.ptx_loads-ptx_before;
                 out.aot_misses=module_loader_.aot_misses-miss_before;

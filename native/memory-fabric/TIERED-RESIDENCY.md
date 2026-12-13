@@ -157,3 +157,25 @@ both input sets, with no RAM eviction. Total slot promotion is twice that
 sum. These are real-weight fixture tests, not complete model sessions.
 This fixed-slot policy does not retain arbitrary partial weights across
 switches and does not yet overlap transfers and tensor execution.
+
+## Double-buffered real-weight FFN streaming
+
+Run `roots-gguf-ffn-check A.rffn --pipeline B.rffn`. Both fixture sources
+remain pinned in RAM in one exclusive owner job. Two banks of reusable
+input/scratch allocations are reserved; the copy stream may write only the
+inactive bank. CUDA graph execution is synchronous on its own stream, and
+copy retirement is checked before the incoming bank becomes active. The
+owner job holds all allocations until both streams retire, including on
+failure. There is no unlocked general-purpose allocation lease API.
+
+The test warms both graphs on both banks, then runs identical eight-step
+forced-copy schedules with serialized and overlapping transfer submission.
+The forced-copy control intentionally ignores potential residency hits to
+isolate streaming behavior; normal --slots and --switch remain unchanged.
+Every execution checks its own oracle and requires graph replay without new
+modules. Both paths copy exactly four times the sum of fixture input bytes.
+Host setup, warmup and oracle checks are excluded from measured step times.
+CUDA event interval intersection estimates concurrent copy and graph
+execution on the device timeline, not hardware utilization. The initial
+copy is included in both summary wall times. This is a bounded fixture
+experiment, not yet a general asynchronous model scheduler.

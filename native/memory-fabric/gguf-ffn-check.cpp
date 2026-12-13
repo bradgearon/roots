@@ -27,11 +27,12 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        const bool slots=argc==4&&std::string(argv[2])=="--slots";
+        const bool pipeline=argc==4&&std::string(argv[2])=="--pipeline";
+        const bool slots=pipeline||(argc==4&&std::string(argv[2])=="--slots");
         const bool switching=slots||(argc==4&&std::string(argv[2])=="--switch");
         const bool tiered=switching||(argc==3&&std::string(argv[2])=="--tiered");
         if(argc!=2&&!tiered&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
-            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn|--slots OTHER.rffn]");
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn|--slots OTHER.rffn|--pipeline OTHER.rffn]");
         const bool persistent=argc==4&&!switching,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
@@ -235,6 +236,11 @@ int main(int argc,char** argv){
                 total+=n;
             }
         }
+        if(pipeline){
+            if(weight_budget>UINT64_MAX/2||scratch_reserve>UINT64_MAX/2)
+                throw std::length_error("pipeline slot budget");
+            weight_budget*=2;scratch_reserve*=2;
+        }
         std::cout<<"gguf_cache ram_budget="<<ram_budget<<" weight_budget="<<weight_budget
             <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes
             <<" persistent_executor=yes"<<std::endl;
@@ -266,6 +272,152 @@ int main(int argc,char** argv){
         };
         register_fixture(a,"fixture:a");
         if(other)register_fixture(*other,"fixture:b");
+        if(pipeline){
+            using clock=std::chrono::steady_clock;
+            auto keys=a.keys;keys.insert(keys.end(),other->keys.begin(),other->keys.end());
+            auto begin=clock::now();
+            cache.use_many(keys,tier::ram,[&](fabric& f,const std::vector<tiered_residency::region_view>& v){
+                const auto ram_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
+                native_cuda_context::scope scope(*ctx);
+                CUstream copy=nullptr;CUevent origin=nullptr,copy_end=nullptr;
+                std::array<std::vector<address>,2> buffers;
+                for(auto& b:buffers)b.reserve(capacities.size());
+                auto retire=[&]{
+                    if(copy&&cuStreamSynchronize(copy)!=CUDA_SUCCESS)std::abort();
+                    try{exec.clear_graphs();}catch(...){std::abort();}
+                    if(origin)(void)cuEventDestroy(origin);
+                    if(copy_end)(void)cuEventDestroy(copy_end);
+                    if(copy)(void)cuStreamDestroy(copy);
+                    for(auto& b:buffers)for(auto addr:b)f.release(addr);
+                };
+                try{
+                    native_cuda_check(cuStreamCreate(&copy,CU_STREAM_NON_BLOCKING),"FFN pipeline copy stream");
+                    native_cuda_check(cuEventCreate(&origin,0),"FFN pipeline copy begin");
+                    native_cuda_check(cuEventCreate(&copy_end,0),"FFN pipeline copy end");
+                    for(auto& b:buffers)for(auto n:capacities)b.push_back(f.allocate("gpu",n));
+                    // Both banks and every pinned source are owned by this
+                    // exclusive queue callback until BOTH streams retire.
+                    // The copy submission releases the Fabric mutex before
+                    // compute acquires it; no other owner job can mutate
+                    // these allocations. Only the inactive bank is written.
+                    auto submit_copy=[&](fixture& model,size_t bank){
+                        const size_t offset=&model==&a?0:5;
+                        std::vector<fabric::native_binding> native;
+                        for(size_t j=0;j<5;++j){
+                            const auto& src=v.at(offset+j);
+                            if(src.length!=model.items[j].bytes)throw std::runtime_error("pipeline extent");
+                            native.push_back({src.location,src.length,false});
+                            native.push_back({buffers[bank][j],src.length,true});
+                        }
+                        f.with_allocations(native,[&](const std::vector<fabric::native_span>& spans){
+                            native_cuda_check(cuEventRecord(origin,copy),"FFN copy begin");
+                            native_cuda_check(cuEventSynchronize(origin),"FFN timeline origin");
+                            for(size_t j=0;j<5;++j){
+                                const auto& s=spans[2*j];const auto& t=spans[2*j+1];
+                                auto* host=dynamic_cast<native_cuda_ram*>(s.data);
+                                auto* gpu=dynamic_cast<native_cuda_buffer*>(t.data);
+                                if(!host||!gpu||host->context()!=ctx.get()||gpu->context()!=ctx.get())
+                                    throw std::runtime_error("FFN pipeline provider");
+                                native_cuda_check(cuMemcpyHtoDAsync(gpu->native_range(t.offset,t.length),
+                                    host->mapped_write(s.offset,s.length),host_size(s.length),copy),"FFN pipeline copy");
+                            }
+                            native_cuda_check(cuEventRecord(copy_end,copy),"FFN copy publication");
+                        });
+                    };
+                    auto wait_copy=[&]{
+                        native_cuda_check(cuEventSynchronize(copy_end),"FFN copy retirement");
+                        float ms=0;native_cuda_check(cuEventElapsedTime(&ms,origin,copy_end),"FFN copy elapsed");
+                        return double(ms);
+                    };
+                    auto prepare=[&](fixture& model,size_t bank){
+                        std::vector<t::cuda_binding> bindings;bindings.reserve(model.items.size());
+                        for(size_t j=0;j<model.items.size();++j){
+                            const auto& i=model.items[j];
+                            bindings.push_back({j+1,buffers[bank][j],i.bytes,i.writable});
+                            if(i.writable){
+                                std::vector<float> poison(host_size(i.bytes/4),std::numeric_limits<float>::quiet_NaN());
+                                f.upload(buffers[bank][j],poison.data(),host_size(i.bytes));
+                            }
+                        }
+                        return bindings;
+                    };
+                    auto execute=[&](fixture& model,const std::vector<t::cuda_binding>& bindings,CUevent timeline){
+                        auto opts=t::profile_options({t::projection_policy::automatic,t::graph_policy::fused,1});
+                        if(model.m==1&&model.gt==t::dtype::q6_k&&model.ut==t::dtype::q6_k&&2*model.h<=opts.launch_mac_budget){
+                            opts.grouped_pair_values=true;opts.grouped_warp_reduction=true;
+                        }else opts=t::profile_options({t::projection_policy::automatic,t::graph_policy::concurrent,1});
+                        auto stats=exec.execute(f,t::schedule_subgraph(model.p),bindings,t::cuda_route::compiled,true,opts,timeline);
+                        if(stats.payload_h2d||stats.payload_d2h)throw std::runtime_error("pipeline payload transfer");
+                        return stats;
+                    };
+                    auto validate=[&](fixture& model,size_t bank){
+                        for(size_t j=5;j<model.items.size();++j){
+                            const auto& ref=model.oracle[j-5];std::vector<float> actual(ref.size());
+                            f.download(buffers[bank][j],actual.data(),host_size(model.items[j].bytes));
+                            for(size_t k=0;k<ref.size();++k)
+                                if(!std::isfinite(actual[k])||std::abs(double(actual[k])-ref[k])>0.003*(1+std::abs(ref[k])))
+                                    throw std::runtime_error("pipeline FFN oracle mismatch");
+                        }
+                    };
+                    // Warm each model on each bank; this creates at most
+                    // four graphs and keeps the measured paths identical.
+                    for(auto* model:{&a,&*other})for(size_t bank=0;bank<2;++bank){
+                        submit_copy(*model,bank);(void)wait_copy();
+                        auto bindings=prepare(*model,bank);
+                        (void)execute(*model,bindings,nullptr);validate(*model,bank);
+                    }
+                    std::cout<<"gguf_pipeline ram_acquire_ms="<<ram_ms<<" ram_bytes="<<ram_budget
+                        <<" slot_bytes="<<weight_budget+scratch_reserve<<" warm_graphs=4"<<std::endl;
+                    // Forced streaming control: overwrite the alternate bank
+                    // each step even if an identical source is still there.
+                    // A real residency scheduler would skip such hits.
+                    const std::array<fixture*,8> sequence{&a,&*other,&*other,&a,&a,&*other,&*other,&a};
+                    for(bool overlap:{false,true}){
+                        double total=0,copy_ms=0,compute_ms=0,overlap_ms=0;uint64_t copied=0;
+                        auto initial=clock::now();
+                        submit_copy(*sequence[0],0);copy_ms+=wait_copy();
+                        total+=std::chrono::duration<double,std::milli>(clock::now()-initial).count();
+                        copied+=sequence[0]->input_bytes;
+                        for(size_t step=0;step<sequence.size();++step){
+                            auto& model=*sequence[step];const size_t bank=step%2;
+                            auto bindings=prepare(model,bank);
+                            auto* next=step+1<sequence.size()?sequence[step+1]:nullptr;
+                            const auto start=clock::now();
+                            if(next&&overlap)submit_copy(*next,1-bank);
+                            auto stats=execute(model,bindings,next&&overlap?origin:nullptr);
+                            if(stats.graph_hits!=1||stats.aot_loads||stats.ptx_loads)
+                                throw std::runtime_error("pipeline warm graph contract");
+                            if(next&&!overlap)submit_copy(*next,1-bank);
+                            double transfer=0,intersection=0;
+                            if(next){
+                                transfer=wait_copy();copied+=next->input_bytes;copy_ms+=transfer;
+                                if(overlap)intersection=std::max(0.0,std::min(transfer,stats.timeline_end_ms)-
+                                    std::max(0.0,stats.timeline_start_ms));
+                            }
+                            const auto wall=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                            total+=wall;compute_ms+=stats.kernel_ms;overlap_ms+=intersection;
+                            validate(model,bank);
+                            std::cout<<"gguf_pipeline_step overlap="<<overlap<<" step="<<step
+                                <<" bank="<<bank<<" model="<<(&model==&a?"a":"b")
+                                <<" wall_ms="<<wall<<" copy_ms="<<transfer<<" kernel_ms="<<stats.kernel_ms
+                                <<" timeline_overlap_ms="<<intersection<<" graph_hits="<<stats.graph_hits
+                                <<" validated=yes"<<std::endl;
+                        }
+                        if(copied!=4*ram_budget)throw std::runtime_error("pipeline byte contract");
+                        std::cout<<"gguf_pipeline_summary overlap="<<overlap<<" wall_ms="<<total
+                            <<" copy_ms="<<copy_ms<<" kernel_ms="<<compute_ms<<" timeline_overlap_ms="<<overlap_ms
+                            <<" promoted_bytes="<<copied<<" executions="<<sequence.size()
+                            <<" validated=yes"<<std::endl;
+                    }
+                }catch(...){retire();throw;}
+                retire();
+            }).get();
+            const auto m=cache.stats().get();
+            if(m.source_bytes!=ram_budget||m.ram_bytes!=ram_budget||m.ram_evictions||m.device_bytes||m.promoted_bytes)
+                throw std::runtime_error("pipeline RAM contract");
+            std::cout<<"gguf pipeline validated=yes source_bytes="<<m.source_bytes<<" ram_evictions="<<m.ram_evictions<<std::endl;
+            return 0;
+        }
         if(slots){
             using clock=std::chrono::steady_clock;
             auto keys=a.keys;keys.insert(keys.end(),other->keys.begin(),other->keys.end());
