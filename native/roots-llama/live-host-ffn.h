@@ -1,8 +1,10 @@
 #pragma once
 // Pinned b11960 integration. The upstream scheduler owns destination
 // addresses, retirement events, graph allocation and compute streams.
-// This deliberately does NOT substitute Fabric addresses for GGML buffers.
+// All allocations are GGML-owned or GGML-compatible buffers; the opt-in
+// direct path binds immutable cache allocations before context creation.
 #include "llama-context.h"
+#include "llama-model.h"
 #include "ggml-backend.h"
 #include "llama.h"
 #include <array>
@@ -41,6 +43,30 @@ class live_host_ffn {
     uint64_t budget_=0,used_=0;
     std::array<uint64_t,3> host_bytes_{},device_bytes_{},fills_{},hits_{},bypasses_{};
     bool cache_failed_=false;
+    bool direct_=false;
+    uint64_t direct_upload_=0,direct_calls_=0;
+    struct original_binding {
+        ggml_tensor* tensor=nullptr;
+        ggml_backend_buffer_t buffer=nullptr;
+        void* data=nullptr;
+    };
+    std::array<original_binding,3> original_{};
+
+    void restore_direct()noexcept{
+        for(auto& o:original_)if(o.tensor){
+            o.tensor->buffer=o.buffer;o.tensor->data=o.data;
+            o={};
+        }
+    }
+    void check_direct()const{
+        for(size_t i=0;i<original_.size();++i){
+            const auto* t=original_[i].tensor;
+            const auto* c=cache_[i].tensor;
+            if(!t||!c||t->buffer!=c->buffer||t->data!=c->data||
+               t->extra||t->view_src||ggml_nbytes(t)!=ggml_nbytes(c))
+                throw std::runtime_error("direct immutable weight binding changed");
+        }
+    }
 
     bool admit(size_t i,const ggml_tensor* src){
         auto& e=cache_[i];
@@ -123,7 +149,53 @@ class live_host_ffn {
         return true;
     }
 public:
-    explicit live_host_ffn(int layer,uint64_t budget=0):layer_(layer),budget_(budget){}
+    explicit live_host_ffn(int layer,uint64_t budget=0,bool direct=false)
+        :layer_(layer),budget_(budget),direct_(direct){}
+    // Must be destroyed after all graph consumers, before the model.
+    // Also restores bindings during exception unwinding of construction.
+    class binding_guard {
+        live_host_ffn& owner_;
+    public:
+        explicit binding_guard(live_host_ffn& owner):owner_(owner){}
+        ~binding_guard(){owner_.restore_direct();}
+        binding_guard(const binding_guard&)=delete;
+        binding_guard& operator=(const binding_guard&)=delete;
+    };
+    void bind_direct(llama_model* model){
+        if(!direct_)return;
+        // The pinned model owns the original tensor metadata and RAM
+        // buffers; the cache owns the alternate GPU allocations. Admit
+        // ALL weights before publishing any pointer. No graph exists yet.
+        for(size_t i=0;i<names_.size();++i){
+            const auto* src=model->get_tensor(names_[i].c_str());
+            if(!src||!src->data||!src->buffer||src->view_src||src->extra||
+               ggml_backend_buffer_get_type(src->buffer)!=host_||
+               !ggml_backend_buffer_is_host(src->buffer)||
+               ggml_backend_buffer_get_usage(src->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS||
+               !ggml_is_contiguous(src)||!admit(i,src))
+                throw std::runtime_error("direct weight admission failed: "+names_[i]);
+            const auto* c=cache_[i].tensor;
+            if(!c||c->extra||c->view_src||c->type!=src->type||
+               ggml_backend_buffer_get_type(c->buffer)!=device_buffer_)
+                throw std::runtime_error("direct weight layout unsupported");
+            for(int j=0;j<GGML_MAX_DIMS;++j)
+                if(c->ne[j]!=src->ne[j]||c->nb[j]!=src->nb[j])
+                    throw std::runtime_error("direct weight stride mismatch");
+        }
+        for(size_t i=0;i<names_.size();++i){
+            // get_tensor exposes a const view of the mutable model-owned
+            // metadata. This experimental pinned adapter changes only
+            // buffer/data, not dimensions, strides, ownership or contents.
+            auto* src=const_cast<ggml_tensor*>(cache_[i].source);
+            auto* c=cache_[i].tensor;
+            original_[i]={src,src->buffer,src->data};
+            src->buffer=c->buffer;src->data=c->data;
+            direct_upload_+=ggml_nbytes(c);
+        }
+        check_direct();
+        std::cout<<"live_direct_setup layer="<<layer_<<" allocated_bytes="<<used_
+            <<" h2d_bytes="<<direct_upload_<<" bindings=3 lifetime=context"<<std::endl;
+    }
     bool enabled()const noexcept{return layer_>=0;}
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         if(!enabled())return;
@@ -154,13 +226,23 @@ public:
         if(!enabled())return;
         // Pinned internal getter, no upstream patch. Reinstall before
         // decode in case the context reserved a new scheduler earlier.
+        if(direct_){check_direct();++direct_calls_;}
         auto sched=ctx->get_sched();
         if(!sched)throw std::runtime_error("live scheduler unavailable");
         ggml_backend_sched_set_copy_callback(sched,copy,this);
     }
-    void reset_counts()noexcept{copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;}
+    void reset_counts()noexcept{copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;}
     void report(const std::string& label,int round)const{
         if(!enabled())return;
+        if(direct_){
+            check_direct();
+            if(rejected_||cache_failed_||!direct_calls_||copies_[0]||copies_[1]||copies_[2])
+                throw std::runtime_error("direct weight copy-free contract failed");
+            std::cout<<"live_direct validated=yes model="<<label<<" round="<<round
+                <<" bindings=3 decode_calls="<<direct_calls_<<" allocated_bytes="<<used_
+                <<" callback_h2d_bytes=0 callback_d2d_bytes=0 setup_h2d_bytes="<<direct_upload_<<std::endl;
+            return;
+        }
         if(rejected_||!copies_[0]||!copies_[1]||!copies_[2])
             throw std::runtime_error("host FFN copy callback coverage failed; check GGML_OP_OFFLOAD_MIN_BATCH=1");
         if(cache_failed_)throw std::runtime_error("host FFN cache allocation or source identity failed");

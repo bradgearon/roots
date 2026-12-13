@@ -172,3 +172,23 @@ all callbacks and token parity must still pass. Use 0 (default) for the
 original direct H2D control, 32 for partial admission, and 64 for the tested
 layer's approximately 61.52 MiB logical bytes plus any allocation padding.
 These are GGML-owned persistent allocations, not shared native Fabric slots.
+
+### Experimental direct resident weight binding
+
+Add `--stream-direct-b 1` with `--stream-layer-b 0 --stream-cache-b-mib 64`.
+The three selected dense Gemma weights are initially loaded into the host
+buffer, then admitted into immutable GPU cache allocations before the
+context exists. After all three allocations/layouts validate, the pinned
+model's original tensor metadata points at those GPU allocations. Both
+original host storage and cache storage remain owned by their respective
+owners; no graph address changes while a context lives. A guard restores
+original bindings after context destruction and before model destruction,
+including constructor failure. No partial direct admission is allowed.
+The per-decode check verifies unchanged bindings and the round requires
+zero selected-weight copy callbacks and exact greedy parity. Use the
+optional new TSV trace to independently inspect observed GPU weight
+consumers. The setup upload is reported separately from callback bytes;
+these counters do not measure all device traffic. Direct binding uses
+pinned internal GGML metadata and is experimental, not a public ABI.
+No runtime eviction or rebinding is supported in this mode. The original
+streaming and D2D cache controls remain unchanged.
