@@ -494,7 +494,7 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-cross-cpu-submit-v1' @'
             }
         }
 '@ @'
-        // roots-cross-cpu-submit-v1
+        // roots-cross-cpu-submit-v1 (retains roots-lookahead-submit-v1)
         if (!roots_cpu_producer) roots_issue_next();
 '@
 
