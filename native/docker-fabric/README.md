@@ -760,3 +760,75 @@ C ABI use from C++: include rfc-library.h, link the generated import library,
 call rfc_context_create, rfc_parameter_write, rfc_context_run,
 rfc_parameter_read, then rfc_context_destroy. In C# the same exports may
 be called using P/Invoke (cdecl, IntPtr handles, fixed-width integers).
+
+### RFC 0.3 continued: stable CUDA Graph replay and direct x64 lowering
+
+Library contexts keep the private 512-byte register bank resident when
+the original allocation budget permits it. The reported retained_bytes
+continues to mean user payload, while the execution log separately reports
+persistent_register_bytes. The compiler keeps original peak accounting
+conservative; a tight temporary-allocation plan can use the legacy bank.
+
+The CUDA provider has a one-entry cache for stable library graphs. All
+payload spans must be resident parameters; register graphs also require
+the persistent bank. Every invocation validates ranges and binding
+identities, reconstructs the host descriptor table, and compares it with
+the cached descriptor bytes, stage geometry, register bank and zero mask.
+On a hit no descriptor upload is needed. On a miss the previous graph
+executable is destroyed and a new table is uploaded before capture.
+CUDA stream capture records the reduction resets and graph kernels,
+not transfers from temporary host pointers. One graph launch and one
+completion wait replay the captured sequence. Register readback remains
+synchronous and the kernel_launches field is the number of logical kernel
+nodes; graph_launches is the count of actual graph-launch API calls.
+Missing graph driver entry points use normal stream dispatch, while
+execution/capture errors fail closed. No replay across changing native
+addresses, no multi-entry graph cache, and no general device-wide capture.
+
+To compare the same library in a fresh process, use:
+- ROOTS_RFC_DISABLE_PERSISTENT_BANK=1 (legacy bank)
+- ROOTS_RFC_DISABLE_REPLAY=1 (no graph replay or descriptor cache)
+- ROOTS_RFC_DISABLE_CAPTURE=1 (descriptor cache, normal stream launch)
+- ROOTS_RFC_REQUIRE_REPLAY=1 (test fails unless all warm calls replay)
+
+The library checker accepts an iteration count, verifies the full
+reduction on every invocation with exact modulo-u32 arithmetic, checks
+selected first words, and reports cold, warm median, p95 and minimum
+latency, plus cache hit counts:
+
+    .\build\rfc03-cuda\Release\rfc-library-check.exe resident 10000
+
+For the existing CUDA build, reconfigure with fully quoted -D arguments
+on PowerShell and rebuild. CTest requires real replay when CUDA hardware
+qualification is enabled for the resident program.
+
+At -O3, validated affine identity commands and adjacent exact overwritten
+stores are eliminated, without crossing a check, reduction, register
+observer, differing graph/batch scope, or lifecycle operation. Source
+expanded counts remain intact; dead_commands_removed is reported separately
+from graph_commands_removed. This is a conservative local elimination pass,
+not full dataflow liveness analysis.
+
+For RAM builds at -O2 and -O3 on supported x86-64 toolchains, rfc-plan now
+encodes actual x64 instruction bytes for each constant affine loop (Win64
+or System V ABI). MASM or GNU assembler packages those bytes in the normal
+read-execute text section; there is no runtime code emission or executable
+heap. The executor calls the linked functions on validated uint32 chunks.
+The emitted code is scalar, leaf-only and uses no stack or callee-saved
+registers. All orchestration, allocation, reduction and non-affine CPU
+operations still use the reference runtime. ROOTS_NATIVE_CPU=OFF restores
+the generic RAM path. This is the initial direct machine-code backend,
+not a general CPU optimizer and not necessarily faster than a vectorizing
+C++ compiler yet. Inspect rfc-cpu.asm (Windows) or rfc-cpu.S (Linux) in the
+build directory and cpu_lowering=x64_aot in execution logs.
+
+For a GPU-free native CPU acceptance test:
+
+    cmake -S native/docker-fabric -B build/rfc03-cpu "-DROOTS_LIBRARY_ONLY=ON" "-DROOTS_PROGRAM=rfc-resident-smoke.rfa" "-DROOTS_BACKEND=ram" "-DROOTS_OPT=3"
+    cmake --build build/rfc03-cpu --config Release
+    ctest --test-dir build/rfc03-cpu -C Release --output-on-failure
+    .\build\rfc03-cpu\Release\rfc-library-check.exe resident
+
+This exercises the same fused affine function on CPU, with repeated
+resident buffer mutation and exact return parity. On supported x64
+toolchains the test requires the direct native entry point to execute.
