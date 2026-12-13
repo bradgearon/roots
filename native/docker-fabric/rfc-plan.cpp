@@ -7,8 +7,8 @@ namespace ca=roots::memory::container_assembly;
 namespace a=roots::memory::assembly;
 int main(int argc,char** argv){
     try{
-        if(argc!=5&&argc!=6)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram [0..3]");
-        const auto opt=argc==6?ca::number(argv[5],3):3;
+        if(argc<5||argc>7)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram [0..3] [SPECIALIZATION_MANIFEST]");
+        const auto opt=argc>=6?ca::number(argv[5],3):3;
         auto budget=ca::number(argv[3],4096)*ca::mib;
         const std::string_view backend=argv[4];
         if(backend!="cuda"&&backend!="ram")throw std::invalid_argument("backend must be cuda or ram");
@@ -44,10 +44,23 @@ int main(int argc,char** argv){
                <<"; c.generation="<<std::quoted(c.generation)<<";\n";
 #define FIELD(name) out<<"c." #name "="<<c.name<<"ULL;\n"
             FIELD(value);FIELD(size);FIELD(offset);FIELD(segment);FIELD(copy_bytes);FIELD(write_length);
-            FIELD(line);FIELD(batch);FIELD(chain);FIELD(stage);FIELD(rd);FIELD(ra);FIELD(rb);
+            FIELD(line);FIELD(batch);FIELD(chain);FIELD(stage);FIELD(rd);FIELD(ra);FIELD(rb);FIELD(descriptor_count);
 #undef FIELD
             out<<"c.shape={"<<c.shape.m<<"u,"<<c.shape.n<<"u,"<<c.shape.k<<"u};\n"
                <<"c.route=static_cast<roots::memory::assembly::matrix_route>("<<static_cast<unsigned>(c.route)<<");\n";
+            if(opt>=2&&c.chain){
+                uint32_t op=0,mul=0,add=0,slot=0;
+                switch(c.code){
+                case ca::op::exec:{auto f=a::compile(c.instructions);mul=f.mul;add=f.add;break;}
+                case ca::op::fill:op=1;add=static_cast<uint32_t>(c.value);break;
+                case ca::op::reduce_reg:op=2;slot=static_cast<uint32_t>(c.rd);break;
+                case ca::op::exec_reg:op=c.value==1?4:5;slot=static_cast<uint32_t>(c.ra);break;
+                case ca::op::reg_add:op=6;mul=static_cast<uint32_t>(c.ra);add=static_cast<uint32_t>(c.rb);slot=static_cast<uint32_t>(c.rd);break;
+                default:throw std::logic_error("unsupported graph template");
+                }
+                out<<"c.aot_graph=true; c.graph_opcode="<<op<<"u; c.graph_mul="<<mul
+                   <<"u; c.graph_add="<<add<<"u; c.graph_slot="<<slot<<"u;\n";
+            }
             if(opt&&!c.instructions.empty()){
                 auto f=a::compile(c.instructions);
                 out<<"c.aot_instruction_count="<<c.instructions.size()<<"ULL; c.aot_affine={"<<f.mul<<"u,"<<f.add<<"u};\n";
@@ -64,6 +77,19 @@ int main(int argc,char** argv){
         }
         out<<"return p;\n}\n";out.close();
         if(!out)throw std::runtime_error("generated plan write failed");
+        if(argc==7){
+            std::ofstream manifest(argv[6],std::ios::trunc);
+            if(!manifest)throw std::runtime_error("cannot create specialization manifest");
+            std::vector<std::pair<uint32_t,uint32_t>> seen;
+            if(opt==3)for(const auto& c:p.commands){
+                if(c.code!=ca::op::exec||c.chain||c.batch||seen.size()>=8)continue;
+                auto f=a::compile(c.instructions);
+                auto pair=std::make_pair(f.mul,f.add);
+                if(std::find(seen.begin(),seen.end(),pair)!=seen.end())continue;
+                seen.push_back(pair);manifest<<f.mul<<' '<<f.add<<'\n';
+            }
+            manifest.close();if(!manifest)throw std::runtime_error("manifest write failed");
+        }
         std::cout<<"compiled=yes format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded
                  <<" peak_bytes="<<p.peak_bytes<<" dependency_waves="<<g.waves<<" backend="<<backend
                  <<" optimization="<<opt<<" fused_commands="<<fused_commands<<" stored_instructions="<<stored_instructions<<'\n';
