@@ -238,7 +238,7 @@ def main():
             tune_args[tune_args.index(key)+1]=value
     if map_path.is_file():
         tune_args+=["--map-b",str(map_path),"--require-map","--require-pipeline",
-                    "--striped-routes","striped-pipe-64","striped-pipe-workers-64"]
+                    "--striped-routes","striped-pipe-workers-64","striped-pipe-q4","striped-pipe-q8"]
     else:
         print("optimizer_striped_qualification=skipped reason=no_existing_gemma_or_deepseek_rootsmap",flush=True)
     subprocess.run(tune_args,cwd=ROOT,check=True)

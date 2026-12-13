@@ -24,7 +24,10 @@ STRIPED_ROUTES = {
     "striped-pipe-64": (64, True, True, False),
     "striped-pipe-128": (128, True, True, False),
     "striped-pipe-workers-64": (64, True, True, True),
+    "striped-pipe-q4": (64, True, True, True),
+    "striped-pipe-q8": (64, True, True, True),
 }
+QUEUE_ROUTES = {"striped-pipe-q4": (4, 4096), "striped-pipe-q8": (8, 8192)}
 ROUTES = ("stock", "resident", *STRIPED_ROUTES)
 
 def identity(path, digest=False):
@@ -113,6 +116,9 @@ def command(c,route):
             args+=["--map-pipeline","1"]
         if workers:
             args+=["--map-workers","1"]
+        if route in QUEUE_ROUTES:
+            depth,io_chunk=QUEUE_ROUTES[route]
+            args+=["--map-queue-depth",str(depth),"--map-io-chunk-kib",str(io_chunk)]
     return args
 
 def fields(line):
@@ -140,7 +146,9 @@ def evaluate(lines,route,code):
     if route.startswith("striped-pipe-"):
         if int(session.get("read_ahead_bytes","0"))<=0 or not 0<int(session.get("staging_peak_bytes","0"))<=256*1024*1024:
             raise ValueError("Pipelined read-ahead not exercised or cap exceeded")
-    if route=="striped-pipe-workers-64":
+    if route in QUEUE_ROUTES and int(session.get("queue_requests","0"))<=0:
+        raise ValueError("Completion queue not exercised")
+    if route in STRIPED_ROUTES and STRIPED_ROUTES[route][3]:
         if int(session.get("disk_workers","0"))<2 or int(session.get("disk_worker_jobs","0"))<=0 or int(session.get("pipeline_worker_jobs","0"))<=0:
             raise ValueError("Persistent workers not exercised")
     if not b.get("tokens"):
@@ -155,6 +163,9 @@ def evaluate(lines,route,code):
                   parallel_reads=int(session.get("parallel_reads","0")),
                   raw_read_bytes=int(session.get("raw_read_bytes","0")),
                   read_ahead_bytes=int(session.get("read_ahead_bytes","0")),
+                  queue_requests=int(session.get("queue_requests","0")),
+                  queue_fallback_bytes=int(session.get("queue_fallback_bytes","0")),
+                  queue_peak_pending=int(session.get("queue_peak_pending","0")),
                   disk_workers=int(session.get("disk_workers","0")),
                   disk_worker_jobs=int(session.get("disk_worker_jobs","0")),
                   pipeline_worker_jobs=int(session.get("pipeline_worker_jobs","0")),
@@ -287,10 +298,16 @@ def self_test():
             assert ("--map-workers" in options)==workers
             assert not pipeline or parallel and chunk*2<=256
             assert not workers or parallel
+            if route in QUEUE_ROUTES:
+                depth,io_chunk=QUEUE_ROUTES[route]
+                assert options["--map-queue-depth"]==str(depth)
+                assert options["--map-io-chunk-kib"]==str(io_chunk)
+            else:
+                assert "--map-queue-depth" not in options
         else:
             assert "--map-b" not in options
     mapped = [
-        "live_session model=b source=rootsmap load_ms=50 context_ms=10 weight_read_bytes=100 parallel_reads=2 read_ahead_bytes=50 staging_peak_bytes=128 disk_workers=2 disk_worker_jobs=4 pipeline_worker_jobs=1",
+        "live_session model=b source=rootsmap load_ms=50 context_ms=10 weight_read_bytes=100 parallel_reads=2 read_ahead_bytes=50 staging_peak_bytes=128 disk_workers=2 disk_worker_jobs=4 pipeline_worker_jobs=1 queue_requests=16 queue_peak_pending=2",
         sample[1]+" rootsmap_reload_bytes=0",
         sample[2],
         "live_page_resident_profile model=b validated=yes resident_only=yes evictions=0 lean_windows=10",
@@ -304,6 +321,12 @@ def self_test():
         pass
     else:
         raise AssertionError("Missing persistent-worker coverage should fail")
+    try:
+        evaluate([line.replace("queue_requests=16","queue_requests=0") for line in mapped],"striped-pipe-q4",0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Missing queue coverage should fail")
     print(f"optimizer_self_test validated=yes routes={len(ROUTES)}")
     return 0
 

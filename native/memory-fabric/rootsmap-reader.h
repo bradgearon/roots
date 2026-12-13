@@ -51,9 +51,19 @@ class rootsmap_reader {
     bytes read_bytes_=0,parallel_reads_=0,raw_bytes_=0;
     bool parallel_=false;
     std::vector<std::unique_ptr<rootsmap_worker<bytes>>> workers_;
-    bytes worker_jobs_=0;
+    bytes worker_jobs_=0,queue_requests_=0,queue_fallback_bytes_=0,queue_pending_=0;
+    size_t queue_depth_=1,queue_chunk_=4*striped::mib;
+#ifdef _WIN32
+    std::vector<std::unique_ptr<wds_nvme::queue>> queues_;
+#endif
 public:
-    explicit rootsmap_reader(striped::layout map,bool parallel=false,bool persistent=false):map_(std::move(map)),parallel_(parallel){
+    explicit rootsmap_reader(striped::layout map,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib):map_(std::move(map)),parallel_(parallel),queue_depth_(depth),queue_chunk_(chunk){
+        if(!depth||depth>32||chunk<4096||chunk>64*striped::mib||chunk%4096||depth>256*striped::mib/chunk)
+            throw std::invalid_argument("RootsMap queue bounds");
+        if(depth>1&&(!parallel||!persistent))throw std::invalid_argument("queued RootsMap requires persistent parallel readers");
+#ifndef _WIN32
+        if(depth>1)throw std::invalid_argument("RootsMap completion queues require Windows");
+#endif
         const auto lengths=striped::validate(map_);
         files_.reserve(map_.files.size());
         for(size_t i=0;i<map_.files.size();++i){
@@ -72,8 +82,11 @@ public:
             if(!parallel_)throw std::invalid_argument("persistent RootsMap workers require parallel mode");
             for(size_t i=0;i<files_.size();++i)workers_.push_back(std::make_unique<rootsmap_worker<bytes>>());
         }
+#ifdef _WIN32
+        if(depth>1)for(size_t i=0;i<files_.size();++i)queues_.push_back(std::make_unique<wds_nvme::queue>());
+#endif
     }
-    explicit rootsmap_reader(const std::filesystem::path& manifest,bool parallel=false,bool persistent=false):rootsmap_reader(striped::read_map(manifest),parallel,persistent){}
+    explicit rootsmap_reader(const std::filesystem::path& manifest,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib):rootsmap_reader(striped::read_map(manifest),parallel,persistent,depth,chunk){}
     rootsmap_reader(const rootsmap_reader&)=delete;
     rootsmap_reader& operator=(const rootsmap_reader&)=delete;
     bytes size()const noexcept{return map_.size;}
@@ -82,6 +95,9 @@ public:
     bytes raw_bytes()const{std::lock_guard<std::mutex> lock(mutex_);return raw_bytes_;}
     bytes worker_jobs()const{std::lock_guard<std::mutex> lock(mutex_);return worker_jobs_;}
     size_t worker_count()const noexcept{return workers_.size();}
+    bytes queue_requests()const{std::lock_guard<std::mutex> lock(mutex_);return queue_requests_;}
+    bytes queue_fallback_bytes()const{std::lock_guard<std::mutex> lock(mutex_);return queue_fallback_bytes_;}
+    bytes queue_pending()const{std::lock_guard<std::mutex> lock(mutex_);return queue_pending_;}
     // Exact read; on failure the destination may be partly written and
     // must not be published. Each piece is bounded by the stripe size.
     void read_at(bytes offset,void* destination,size_t count){
@@ -108,8 +124,47 @@ public:
         if(parallel_){
             size_t active=0;
             for(const auto& lane:lanes)if(!lane.empty())++active;
+            struct lane_stats {bytes requests=0,fallback=0,pending=0;};
+            std::vector<lane_stats> measured(lanes.size());
             auto read_lane=[&](size_t i){
                 bytes raw=0;
+#ifdef _WIN32
+                if(queue_depth_>1){
+                    auto& file=*files_[i];auto& queue=*queues_[i];auto& st=measured[i];
+                    std::vector<wds_nvme::range> direct,buffered;
+                    const auto align=file.alignment();
+                    for(const auto& p:lanes[i]){
+                        const bool aligned=align&&p.physical%align==reinterpret_cast<uintptr_t>(p.dest)%align;
+                        const auto head=aligned?std::min(p.n,(align-p.physical%align)%align):p.n;
+                        const auto middle=aligned?(p.n-head)/align*align:0;
+                        if(head)buffered.push_back({p.physical,p.dest,head});
+                        if(middle)direct.push_back({p.physical+head,p.dest+head,middle});
+                        if(p.n-head-middle)buffered.push_back({p.physical+head+middle,p.dest+head+middle,p.n-head-middle});
+                    }
+                    // Ordinary RAM only. Queue depth and chunk size bound
+                    // outstanding requests; no secondary payload staging.
+                    wds_nvme::settings cfg{queue_depth_,queue_chunk_,std::max<size_t>(wds_nvme::max_inflight,queue_depth_*queue_chunk_),false,false,false};
+                    auto run=[&](const std::vector<wds_nvme::range>& ranges,bool unbuffered){
+                        for(size_t at=0;at<ranges.size();){
+                            const auto n=std::min(wds_nvme::max_stream_ranges,ranges.size()-at);
+                            wds_nvme::stats result{};
+                            auto account=[&]{st.requests+=result.requests;st.pending=std::max<bytes>(st.pending,result.peak_pending);};
+                            auto ok=queue.run_many(unbuffered?file.unbuffered_handle():file.buffered_handle(),ranges.data()+at,n,unbuffered?align:1,cfg,result);
+                            account();
+                            if(ok&&unbuffered)raw+=result.completed;
+                            if(!ok&&unbuffered){
+                                // run_many drains before returning. Replay
+                                // the entire batch, never publish partial IO.
+                                ok=queue.run_many(file.buffered_handle(),ranges.data()+at,n,1,cfg,result);account();
+                                if(ok)st.fallback+=result.completed;
+                            }
+                            if(!ok)throw std::runtime_error("RootsMap queued read failed: "+std::to_string(result.error));
+                            at+=n;
+                        }
+                    };
+                    run(direct,true);run(buffered,false);return raw;
+                }
+#endif
                 for(const auto& p:lanes[i])if(files_[i]->read(p.physical,p.dest,p.n))raw+=p.n;
                 return raw;
             };
@@ -132,6 +187,7 @@ public:
                 if(failure)std::rethrow_exception(failure);
                 ++parallel_reads_;
             }else for(size_t i=0;i<lanes.size();++i)if(!lanes[i].empty())raw+=read_lane(i);
+            for(const auto& st:measured){queue_requests_+=st.requests;queue_fallback_bytes_+=st.fallback;queue_pending_=std::max(queue_pending_,st.pending);}
             raw_bytes_+=raw;
             read_bytes_=count>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+count;
         }

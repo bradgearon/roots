@@ -104,7 +104,7 @@ class mapped_model_source {
         weight_bytes_+=n;++tensors_;
     }
 public:
-    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false,bool pipelined=false,bool persistent=false):reader_(path,parallel,persistent),chunk_size_(chunk_mib*1024*1024),page_(page_size),pipelined_(pipelined),persistent_(persistent){
+    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false,bool pipelined=false,bool persistent=false,size_t depth=1,size_t io_chunk=4*1024*1024):reader_(path,parallel,persistent,depth,io_chunk),chunk_size_(chunk_mib*1024*1024),page_(page_size),pipelined_(pipelined),persistent_(persistent){
         if(!chunk_mib||chunk_mib>256||(pipelined_&&chunk_mib>128))throw std::invalid_argument("RootsMap staging cap");
         gguf_init_params params{true,nullptr};
         meta_.reset(gguf_init_from_callback(read_metadata,this,page_size,reader_.size(),params));
@@ -143,6 +143,9 @@ public:
     bytes source_bytes()const{return reader_.read_bytes();}
     bytes parallel_reads()const{return reader_.parallel_reads();}
     bytes raw_bytes()const{return reader_.raw_bytes();}
+    bytes queue_requests()const{return reader_.queue_requests();}
+    bytes queue_fallback_bytes()const{return reader_.queue_fallback_bytes();}
+    bytes queue_pending()const{return reader_.queue_pending();}
     bytes worker_jobs()const{return reader_.worker_jobs();}
     size_t worker_count()const noexcept{return reader_.worker_count();}
     bytes pipeline_jobs()const noexcept{return pipeline_jobs_;}

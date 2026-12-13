@@ -728,3 +728,21 @@ nonzero worker dispatch counts, exact token parity, and residency checks.
 Fixture tests exercise repeated worker reuse and publication failure.
 This is persistent thread scheduling, not a deeper OS overlapped queue
 or verified direct GPU ingress. Existing routes remain selectable.
+
+### Completion-driven per-shard queues (Windows)
+
+With `--map-parallel 1 --map-workers 1 --map-pipeline 1 --map-read-mib 64`,
+`--map-queue-depth 4 --map-io-chunk-kib 4096` selects the existing bounded
+Windows overlapped queue for each shard. Depth 1 preserves the previous
+file reader. Each worker reuses its own queue and event slots, splits
+only validated byte ranges into aligned direct and buffered pieces,
+and drains all outstanding reads before publication. A failed raw batch
+is replayed through the buffered handle; no partially read data is
+published. No additional payload scratch beyond the existing pipeline
+buffers. Queue requests, per-lane peak pending maximum and fallback
+bytes are reported; synchronous completions may show zero pending.
+The optimizer compares persistent 64 MiB loading with depth 4/4 MiB
+and depth 8/8 MiB queue routes. Each must pass exact token parity and
+actual queue/worker coverage. Fixtures test exact aligned and unaligned
+reads, guard bytes and depth bounds; real model qualification still
+requires an existing trusted RootsMap. No automatic cache creation.
