@@ -268,6 +268,9 @@ int main(int argc,char** argv){
         auto q=f.add(1,2,{1,0}),k=f.add(2,2,{1,0,0,1}),v=f.add(2,1,{2,4});
         auto scores=f.add(1,2),att=f.add(1,1);
         a::cross_attention(f.p,{q,k,v,scores,att});
+        // Two heads, two query/key rows; zero Q/K yields uniform probabilities.
+        auto packed=f.add(6,2,{0,0,0,0, 0,0,0,0, 2,4,6,8}),window=f.add(2,2);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::attention_window,window,packed,t::none,2);});
         auto nx=f.add(2,2,{1,3,2,4}),ny=f.add(2,2),sq=f.add(2,2),expanded=f.add(2,2);
         auto rows=f.add(2,1),rowtemp=f.add(2,1),onesc=f.add(1,2,{1,1}),onest=f.add(2,1,{1,1});
         auto gamma=f.add(1,2,{2,3}),beta=f.add(1,2,{1,-1});
@@ -284,6 +287,7 @@ int main(int argc,char** argv){
             expected.push_back((std::max(std::log10(std::max(x,1e-10f)),-6.f)+4)/4);
         f.expect(out,expected,.0001f);
         f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
+        f.expect(window,{4,6,4,6});
         f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
         auto inv=1.f/std::sqrt(1.f+1e-5f);
         f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
