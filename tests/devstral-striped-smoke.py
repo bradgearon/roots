@@ -211,6 +211,9 @@ def main():
         execution=re.findall(r"roots inference execution: slot_copies=(\d+) retirement_waits=(\d+) independent_splits=(\d+) cross_groups=(\d+)",later)
         for idx,key in enumerate(("execution_slot_copies","execution_retirement_waits","independent_dma_splits","cross_split_groups")):
             report[key]=sum(int(row[idx]) for row in execution)
+        tickets=re.findall(r"roots inference slot DMA: batches=(\d+) copies=(\d+) consumer_waits=(\d+)",later)
+        for idx,key in enumerate(("slot_dma_batches","slot_dma_copies","slot_dma_consumer_waits")):
+            report[key]=sum(int(row[idx]) for row in tickets)
         report["lookahead_max_splits"]=max((int(n) for n in re.findall(r"roots inference lookahead horizon: max_splits=(\d+)",later)),default=0)
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and

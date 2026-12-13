@@ -323,8 +323,62 @@ static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t sou
                                       const ggml_tensor * src, ggml_tensor * dst) {
     return wds_vk_inference_prefetch_group(backend,&source,&src,&dst,1)==1;
 }
+// Dedicated slot DMA has its own monotonic timeline. Ordinary graph
+// transfers continue to use the upstream transfer semaphore. The caller
+// owns the persistent destinations and retires their previous consumers.
+static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sources,
+        const ggml_tensor * const * src,ggml_tensor * const * dst,size_t count,uint64_t * ticket) {
+    if (ticket) *ticket=0;
+    if (!backend || !sources || !src || !dst || !ticket || !count || count>64 || vk_perf_logger_enabled) return 0;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired()) return 0;
+    struct region {vk_buffer from,to;size_t from_offset,to_offset,bytes;};
+    std::vector<region> regions;
+    for (size_t i=0;i<count;++i) {
+        if (!wds_vk_inference_prefetch_eligible(backend,sources[i],src[i],dst[i])) break;
+        size_t offset=0,capacity=0;
+        vk_buffer pinned=nullptr;
+        if (!wds_vk_gpu_local_info(dst[i]->buffer,nullptr,&capacity)) break;
+        ggml_vk_host_get(ctx->device,src[i]->data,pinned,offset);
+        auto * dc=static_cast<ggml_backend_vk_buffer_context *>(dst[i]->buffer->context);
+        const auto to_offset=vk_tensor_offset(dst[i]);
+        const auto bytes=ggml_nbytes(src[i]);
+        if (!pinned || !dc || !dc->dev_buffer || !bytes ||
+            offset%4 || to_offset%4 || bytes%4 || offset>pinned->size || bytes>pinned->size-offset ||
+            to_offset>capacity || bytes>capacity-to_offset) break;
+        regions.push_back({pinned,dc->dev_buffer,offset,to_offset,bytes});
+    }
+    if (regions.empty()) return 0;
+    if (!ctx->roots_slot_dma.s) {
+        vk::SemaphoreTypeCreateInfo type{vk::SemaphoreType::eTimeline,0};
+        vk::SemaphoreCreateInfo ci{};ci.setPNext(&type);
+        ctx->roots_slot_dma={ctx->device->device.createSemaphore(ci),0};
+    }
+    auto cpy=ggml_vk_create_context(ctx,ctx->transfer_cmd_pool);
+    ggml_vk_ctx_begin(ctx->device,cpy);
+    for (const auto & r:regions)
+        ggml_vk_buffer_copy_async(cpy,r.to,r.to_offset,r.from,r.from_offset,r.bytes);
+    ggml_vk_ctx_end(cpy);
+    // No host staging or deferred memcpy: sources are already pinned.
+    GGML_ASSERT(cpy->in_memcpys.empty() && cpy->out_memcpys.empty());
+    ctx->roots_slot_dma.value++;
+    cpy->seqs.back().back().signal_semaphores.push_back(ctx->roots_slot_dma);
+    ggml_vk_submit(cpy,{});
+    ctx->submit_pending=true;
+    *ticket=ctx->roots_slot_dma.value;
+    return regions.size();
+}
+static bool wds_vk_slot_dma_consume(ggml_backend_t backend,uint64_t ticket) {
+    if (!backend || !ticket) return false;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx->roots_slot_dma.s || ticket>ctx->roots_slot_dma.value) return false;
+    ctx->roots_slot_requested=std::max(ctx->roots_slot_requested,ticket);
+    return true;
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
+    if (name && strcmp(name,"wds_vk_slot_dma_issue_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_issue);
+    if (name && strcmp(name,"wds_vk_slot_dma_consume_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_consume);
     if (name && strcmp(name,"wds_vk_inference_prefetch_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch);
     if (name && strcmp(name,"wds_vk_inference_prefetch_group_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch_group);
     if (name && strcmp(name,"wds_vk_gpu_local_info_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_local_info);

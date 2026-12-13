@@ -1007,3 +1007,86 @@ Edit-Source 'src/llama-model-loader.cpp' 'rootsmap_host_batch_v1' {
         const bool from_mapping = use_mmap || lazy.has(cur);
 '@
 }
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'roots_slot_requested' {
+    param($s)
+    Replace-One $s @'
+    uint64_t transfer_semaphore_last_submitted {};
+'@ @'
+    uint64_t transfer_semaphore_last_submitted {};
+#ifdef _WIN32
+    vk_semaphore roots_slot_dma {};
+    uint64_t roots_slot_requested {}, roots_slot_last_waited {};
+#endif
+'@
+}
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_CONSUMER_TIMELINE_V1' {
+    param($s)
+    Replace-One $s @'
+        ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    }
+
+    return result;
+}
+
+vk_context ggml_vk_get_transfer_ctx
+'@ @'
+        ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    }
+#ifdef _WIN32
+    // ROOTS_SLOT_CONSUMER_TIMELINE_V1: wait only for the requested
+    // slot batch, never automatically for the latest future transfer.
+    if (ctx->roots_slot_last_waited<ctx->roots_slot_requested) {
+        result->s->wait_semaphores.push_back({ctx->roots_slot_dma.s,ctx->roots_slot_requested});
+        ctx->roots_slot_last_waited=ctx->roots_slot_requested;
+    }
+#endif
+
+    return result;
+}
+
+vk_context ggml_vk_get_transfer_ctx
+'@
+}
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_SYNC_V1' {
+    param($s)
+    Replace-One $s @'
+    VK_LOG_DEBUG("ggml_vk_synchronize()");
+
+    bool do_transfer = !ctx->compute_ctx.expired();
+'@ @'
+    VK_LOG_DEBUG("ggml_vk_synchronize()");
+#ifdef _WIN32
+    // ROOTS_SLOT_SYNC_V1: all independent transfer command buffers must
+    // retire before normal graph cleanup can reset the shared command pool.
+    if (ctx->roots_slot_dma.s && ctx->roots_slot_dma.value) {
+        auto sem=ctx->roots_slot_dma.s;
+        auto val=ctx->roots_slot_dma.value;
+        vk::SemaphoreWaitInfo info{vk::SemaphoreWaitFlags{},sem,val};
+        VK_CHECK(ctx->device->device.waitSemaphores(info,UINT64_MAX),"slot DMA synchronize",ctx->device);
+    }
+#endif
+
+    bool do_transfer = !ctx->compute_ctx.expired();
+'@
+}
+
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_DESTROY_V1' {
+    param($s)
+    Replace-One $s @'
+    ggml_vk_graph_cleanup(ctx);
+
+    ggml_vk_destroy_buffer(ctx->prealloc_x);
+'@ @'
+    ggml_vk_graph_cleanup(ctx);
+#ifdef _WIN32
+    // ROOTS_SLOT_DESTROY_V1: both queues were retired above.
+    if (ctx->roots_slot_dma.s) ctx->device->device.destroySemaphore(ctx->roots_slot_dma.s);
+    ctx->roots_slot_dma={};
+#endif
+
+    ggml_vk_destroy_buffer(ctx->prealloc_x);
+'@
+}

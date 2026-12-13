@@ -271,3 +271,14 @@ The control is the previous four-split scheduler without these options.
 Compare identical output tokens, throughput, execution_pool_slots,
 execution_slot_copies, execution_retirement_waits, independent_dma_splits,
 cross_split_groups. Counters are not GPU utilization measurements.
+
+The independent slot path now has a separate Vulkan timeline semaphore
+and a consumer ticket per batch. It records direct pinned-buffer-to-slot
+copies on the dedicated transfer queue and waits only on the greatest
+ticket required by a consumer, not all future prefetched weights. Normal
+Vulkan transfer operations keep their upstream timeline. Synchronization
+and destruction drain both timelines before command pool reset. A batch
+containing graph-owned destinations retains the old path; unsupported
+slot DMA falls back to normal predictive copies. The separate path is
+disabled with Vulkan GPU performance logging. See slot_dma_batches,
+slot_dma_copies, slot_dma_consumer_waits. No model content verification.

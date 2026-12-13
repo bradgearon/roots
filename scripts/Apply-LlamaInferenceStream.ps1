@@ -1423,3 +1423,75 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-execution-report-v1' @'
         fprintf(stderr,"roots inference execution: slot_copies=%zu retirement_waits=%zu independent_splits=%zu cross_groups=%zu\n",
             roots_slot_copies,sched->roots_slots?sched->roots_slots->waits-roots_wait_start:0,roots_independent_splits,roots_cross_groups);
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-state-v1' @'
+    std::vector<std::vector<int>> roots_targets(sched->n_splits);
+'@ @'
+    std::vector<std::vector<int>> roots_targets(sched->n_splits);
+    std::vector<uint64_t> roots_tickets(sched->n_splits,0); // roots-slot-ticket-state-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-counter-v1' @'
+    size_t roots_slot_copies=0,roots_independent_splits=0,roots_cross_groups=0;
+'@ @'
+    size_t roots_slot_copies=0,roots_independent_splits=0,roots_cross_groups=0;
+    size_t roots_ticket_batches=0,roots_ticket_copies=0,roots_ticket_waits=0; // roots-slot-ticket-counter-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-issue-v1' @'
+                const size_t accepted=group?group(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size()):0;
+                GGML_ASSERT(accepted<=srcs.size());
+'@ @'
+                // roots-slot-ticket-issue-v1: separate queue timeline only
+                // for a batch whose destinations all belong to the slot pool.
+                using ticket_fn=size_t (*)(ggml_backend_t,ggml_backend_t *,const ggml_tensor * const *,
+                    ggml_tensor * const *,size_t,uint64_t *);
+                ticket_fn ticket_issue=nullptr;
+                bool all_slots=roots_independent_dma();
+                for (auto * dst:dsts) if (!roots_find_slot(sched,dst)) all_slots=false;
+                if (all_slots) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) ticket_issue=reinterpret_cast<ticket_fn>(
+                        ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_dma_issue_v1"));
+                }
+                uint64_t ticket=0;
+                size_t accepted=ticket_issue?ticket_issue(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size(),&ticket):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                if (accepted) {
+                    GGML_ASSERT(ticket);
+                    roots_ticket_batches++;roots_ticket_copies+=accepted;
+                    for (size_t k=0;k<accepted;++k)
+                        roots_tickets[consumers[k]]=std::max(roots_tickets[consumers[k]],ticket);
+                } else if (group) {
+                    accepted=group(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size());
+                }
+                GGML_ASSERT(accepted<=srcs.size());
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-consume-v1' @'
+        roots_ready.clear();
+
+        const bool roots_cpu_producer
+'@ @'
+        roots_ready.clear();
+        // roots-slot-ticket-consume-v1: compute will wait on exactly this
+        // consumer's independent transfer ticket (not the newest batch).
+        if (roots_tickets[split_id]) {
+            using consume_fn=bool (*)(ggml_backend_t,uint64_t);
+            auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
+            auto consume=reg?reinterpret_cast<consume_fn>(
+                ggml_backend_reg_get_proc_address(reg,"wds_vk_slot_dma_consume_v1")):nullptr;
+            GGML_ASSERT(consume && consume(split_backend,roots_tickets[split_id]));
+            roots_ticket_waits++;
+        }
+
+        const bool roots_cpu_producer
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-report-v1' @'
+            roots_slot_copies,sched->roots_slots?sched->roots_slots->waits-roots_wait_start:0,roots_independent_splits,roots_cross_groups);
+'@ @'
+            roots_slot_copies,sched->roots_slots?sched->roots_slots->waits-roots_wait_start:0,roots_independent_splits,roots_cross_groups);
+        // roots-slot-ticket-report-v1
+        fprintf(stderr,"roots inference slot DMA: batches=%zu copies=%zu consumer_waits=%zu\n",roots_ticket_batches,roots_ticket_copies,roots_ticket_waits);
+'@
