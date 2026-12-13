@@ -28,6 +28,8 @@ struct command {
     uint64_t value=0, size=0, offset=0, segment=0, copy_bytes=0, write_length=0;
     std::vector<a::instruction> instructions;
     // Only trusted AOT initializers populate this; source validation is unchanged.
+    using cpu_affine_fn=void(*)(uint32_t*,size_t);
+    cpu_affine_fn cpu_affine=nullptr;
     size_t aot_instruction_count=0;
     a::affine aot_affine{};
     size_t descriptor_count=0;
