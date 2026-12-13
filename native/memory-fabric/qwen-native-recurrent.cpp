@@ -1,0 +1,182 @@
+// Resident, single-token Qwen decoder session. Binary stdio protocol RQT1.
+// No GGML inference or external server. Host supplies projected embeddings;
+// hidden/logits are returned for the initial integration controller.
+#include "tensor-audio.h"
+#include "tensor-cuda-executor.h"
+#include "tensor-ggml-lowering.h"
+#include "gguf-cuda-range-loader.h"
+#include <fstream>
+#include <iostream>
+#include <chrono>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+using namespace roots::memory;
+namespace t=compute::tensor;
+namespace a=t::audio;
+static void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
+struct reader{
+    std::ifstream f;uint64_t remaining;
+    explicit reader(const std::filesystem::path& p):f(p,std::ios::binary),remaining(std::filesystem::file_size(p)){require(bool(f),"open Qwen session plan");}
+    void read(void* p,uint64_t n){require(n<=remaining&&bool(f.read(static_cast<char*>(p),std::streamsize(n))),"truncated Qwen session plan");remaining-=n;}
+    uint32_t u32(){unsigned char b[4];read(b,4);return uint32_t(b[0])|uint32_t(b[1])<<8|uint32_t(b[2])<<16|uint32_t(b[3])<<24;}
+    uint64_t u64(){uint64_t lo=u32();return lo|(uint64_t(u32())<<32);}
+    float scalar(){uint32_t b=u32();float x;std::memcpy(&x,&b,4);return x;}
+    std::vector<float> floats(uint64_t n){std::vector<float> v(host_size(n));read(v.data(),n*4);for(float x:v)require(std::isfinite(x),"nonfinite session constant");return v;}
+};
+struct object{
+    uint64_t bytes,offset=0;bool source=false,writable=false;
+    std::vector<float> initial;address allocation{};
+};
+int main(int argc,char** argv){
+#ifdef _WIN32
+    _setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);
+#endif
+    try{
+        require(argc==3,"usage: roots-qwen-native-recurrent MODEL PLAN");
+        auto model=std::filesystem::u8path(argv[1]);auto size=std::filesystem::file_size(model);
+        reader r(std::filesystem::u8path(argv[2]));char magic[8];r.read(magic,8);
+        require(!std::memcmp(magic,"RFQREC1",8),"session magic");
+        const uint64_t capacity=r.u32(),d=r.u32(),ff=r.u32(),nq=r.u32(),nk=r.u32(),hd=r.u32(),layers=r.u32(),vocab=r.u32(),heads=r.u32();
+        const float eps=r.scalar(),theta=r.scalar();
+        require(capacity>=heads+1&&capacity<=2048&&d&&d<=4096&&ff&&ff<=32768&&nq&&nq<=64&&nk&&nk<=nq&&nq%nk==0&&hd&&hd<=256&&hd%2==0&&layers&&layers<=48&&vocab&&vocab<=65536&&heads>=1&&heads<=15&&std::isfinite(eps)&&eps>0&&std::isfinite(theta)&&theta>0,"session geometry");
+        const uint64_t qw=nq*hd,kw=nk*hd;
+        t::program p;p.register_budget=t::max_batch_registers;p.work_budget=t::max_program_work;
+        std::vector<object> objects;
+        auto allocate=[&](t::dtype type,uint64_t nr,uint64_t nc,std::vector<float> data={},bool rank1=false,bool source=false,uint64_t offset=0){
+            require(p.registers.size()<p.register_budget&&nr&&nc&&nr<=t::max_work/nc,"session allocation geometry");
+            auto bytes=t::storage_bytes(type,nr*nc);auto id=uint16_t(p.registers.size());
+            bool writable=!source&&data.empty();
+            require(source||writable||data.size()==nr*nc,"session input geometry");
+            p.registers.push_back({{objects.size()+1,0,bytes},type,uint8_t(rank1?1:2),
+                rank1?std::array<uint64_t,4>{nc,0,0,0}:std::array<uint64_t,4>{nr,nc,0,0}});
+            objects.push_back({bytes,offset,source,writable,std::move(data)});return id;
+        };
+        auto out=[&](uint64_t nr,uint64_t nc){return allocate(t::dtype::f32,nr,nc);};
+        auto norm=[&](uint16_t input,uint64_t nr,uint64_t nc){
+            auto weight=allocate(t::dtype::f32,1,nc,r.floats(nc),true),dest=out(nr,nc);
+            a::emit(p,t::op::rmsnorm,dest,input,weight,eps);return dest;
+        };
+        auto projection=[&](uint16_t input,uint64_t n){
+            auto iv=t::reg(p,input);auto k=iv.shape[1],m=iv.shape[0];
+            auto type=t::ggml_dtype(r.u32());auto offset=r.u64(),bytes=r.u64();
+            require((type==t::dtype::f32||type==t::dtype::f16||type==t::dtype::q8_0)&&bytes==t::storage_bytes(type,n*k)&&(!t::is_quantized(type)||k%32==0),"session projection format");
+            check_range(size,offset,bytes);
+            auto w=allocate(type,n,k,{},false,true,offset),dest=out(m,n);
+            auto op=type==t::dtype::f16?t::op::matmul_f16_weight:type==t::dtype::f32?t::op::matmul_f32_t:t::op::matmul_quantized;
+            a::emit(p,op,dest,input,w);return dest;
+        };
+        auto input=out(1,d),pos=out(1,1);
+        auto rope_table=[&](uint64_t count){
+            std::vector<float> table(capacity*count*hd);
+            for(uint64_t i=0;i<capacity;++i)for(uint64_t h=0;h<count;++h)for(uint64_t j=0;j<hd/2;++j){
+                double angle=double(i)*std::pow(double(theta),-2.0*double(j)/double(hd));
+                auto idx=(i*count+h)*hd+2*j;table[idx]=float(std::cos(angle));table[idx+1]=float(std::sin(angle));
+            }
+            auto lookup=allocate(t::dtype::f32,capacity,count*hd,std::move(table)),row=out(1,count*hd);
+            a::emit(p,t::op::token_gather,row,lookup,pos);
+            return a::slice(p,row,0,count*hd,count,hd);
+        };
+        auto qt=rope_table(nq),kt=rope_table(nk);
+        auto qk=[&](uint16_t x,uint64_t count,uint16_t table){
+            auto view=a::slice(p,x,0,count*hd,count,hd),n=norm(view,count,hd),rot=out(count,hd);
+            a::emit(p,t::op::rope_split,rot,n,table);
+            return a::slice(p,rot,0,count*hd,1,count*hd);
+        };
+        auto expand=[&](uint16_t x){
+            if(nq==nk)return x;
+            auto y=out(1,qw);
+            for(uint64_t h=0;h<nq;++h){
+                auto src=a::slice(p,x,(h/(nq/nk))*hd,hd);
+                auto dst=a::slice(p,y,h*hd,hd);a::emit(p,t::op::copy,dst,src);
+            }
+            return y;
+        };
+        auto residual=[&](uint16_t x,uint16_t y){auto z=out(1,d);a::emit(p,t::op::add,z,x,y);return z;};
+        auto x=input;
+        for(uint64_t layer=0;layer<layers;++layer){
+            auto h=norm(x,1,d);
+            auto q=projection(h,qw),k=projection(h,kw),v=projection(h,kw);
+            q=qk(q,nq,qt);k=expand(qk(k,nk,kt));v=expand(v);
+            auto packed=out(1+2*capacity,qw);
+            auto qrow=a::slice(p,packed,0,qw,1,qw);
+            auto kc=a::slice(p,packed,qw,capacity*qw,capacity,qw);
+            auto vc=a::slice(p,packed,(1+capacity)*qw,capacity*qw,capacity,qw);
+            a::emit(p,t::op::copy,qrow,q);
+            a::emit(p,t::op::kv_store,kc,k,pos);a::emit(p,t::op::kv_store,vc,v,pos);
+            auto att=out(1,qw);a::emit(p,t::op::attention_window,att,packed,pos,float(nq));
+            x=residual(x,projection(att,d));
+            h=norm(x,1,d);
+            auto gate=projection(h,ff),up=projection(h,ff);
+            a::emit(p,t::op::silu,gate,gate);a::emit(p,t::op::mul,gate,gate,up);
+            x=residual(x,projection(gate,d));
+        }
+        auto hidden=norm(x,1,d);
+        auto trunk_end=p.code.size();
+        std::vector<uint16_t> logits;
+        for(uint64_t i=0;i<heads;++i)logits.push_back(projection(hidden,vocab));
+        require(!r.remaining,"session plan trailing bytes");
+        auto phase=[&](size_t begin,size_t end){
+            t::program q;q.registers=p.registers;q.register_budget=p.register_budget;q.work_budget=p.work_budget;
+            q.code.assign(p.code.begin()+begin,p.code.begin()+end);return t::schedule_subgraph(q);
+        };
+        std::vector<t::program> programs;programs.push_back(phase(0,trunk_end));
+        for(size_t h=0;h<heads;++h)programs.push_back(phase(trunk_end+h,trunk_end+h+1));
+        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+        uint64_t total=0;for(auto& o:objects)total+=o.bytes;
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
+        striped::file file(model,false);gguf_cuda_range_loader loader(ctx);std::vector<t::cuda_binding> bindings;
+        for(size_t i=0;i<objects.size();++i){
+            auto& o=objects[i];o.allocation=mem.allocate("gpu",o.bytes);
+            if(o.source)loader.load(mem,o.allocation,o.bytes,file,o.offset,size);
+            else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
+            // Initializing mutable buffers also avoids speculative loads of uninitialized KV.
+            else {std::vector<unsigned char> zero(host_size(o.bytes));mem.upload(o.allocation,zero.data(),o.bytes);}
+            bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
+        }
+        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
+        std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
+        auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
+        uint64_t position=0;
+        auto launch=[&](size_t i){
+            t::cuda_stats stats{};
+            if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats))
+                stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
+            require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
+        };
+        auto step=[&](const std::vector<float>& value,uint32_t head){
+            require(position<capacity&&head<heads,"session context or head limit");
+            float pf=float(position++);mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(pos),&pf,4);
+            launch(0);launch(head+1);
+        };
+        // Warm every head graph twice, with actual model weights and dynamic KV.
+        const auto warm_start=std::chrono::steady_clock::now();
+        std::vector<float> zero(d,0.01f);
+        for(unsigned pass=0;pass<2;++pass){
+            position=0;for(uint32_t h=0;h<heads;++h)step(zero,h);
+        }
+        for(auto& g:graphs)require(g.ready(),"session graph warmup failed");
+        // Reset logical length. Old cache rows cannot be observed because the
+        // dynamic attention kernel only reads [0,current_position].
+        position=0;
+        std::cerr<<"qwen_recurrent_ready=yes heads="<<heads<<" capacity="<<capacity<<" resident_bytes="<<total
+                 <<" warm_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count()<<"\n";
+        std::cout.write("RQT1",4).flush();
+        std::vector<float> value(d),h(d),scores(vocab);
+        for(;;){
+            char command=0;if(!std::cin.get(command)||command=='Q')break;
+            if(command=='R'){position=0;std::cout.put('K').flush();continue;}
+            require(command=='S',"session command");
+            uint32_t head=0;require(bool(std::cin.read(reinterpret_cast<char*>(&head),4))&&bool(std::cin.read(reinterpret_cast<char*>(value.data()),d*4)),"truncated session input");
+            for(float f:value)require(std::isfinite(f),"nonfinite session input");
+            step(value,head);
+            mem.download(ptr(hidden),h.data(),d*4);mem.download(ptr(logits[head]),scores.data(),vocab*4);
+            for(float f:h)require(std::isfinite(f),"nonfinite session hidden");
+            for(float f:scores)require(std::isfinite(f),"nonfinite session logits");
+            std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
+            std::cout.write(reinterpret_cast<const char*>(scores.data()),vocab*4).flush();
+        }
+        return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}
