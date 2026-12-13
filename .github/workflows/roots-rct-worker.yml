@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Focused quality recovery by default; whole model rebuild or historical sweep on request'
+        description: 'Focused generation diagnosis by default; executable, runtime or rebuild on request'
         type: choice
-        options: [focused, runtime, whole, full]
+        options: [focused, executable, runtime, whole, full]
         default: focused
       rebuild_preferred:
         description: 'Recreate the locally cached preferred RFF1 archive'
@@ -130,7 +130,7 @@ jobs:
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/runtime-worker.py || exit /b 1
       - name: Build and run qualified compressed model executable
-        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'executable'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
@@ -138,6 +138,15 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/executable-worker.py || exit /b 1
+      - name: Diagnose free-running generation on published executable profile
+        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/generation-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |

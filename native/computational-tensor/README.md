@@ -626,3 +626,28 @@ identical request, greedy token parity and a 160 TPS goal). The goal is
 reported, not a correctness gate. No new compression, no runtime mode
 promotion without existing qualification, no request EOS changes, and no
 model upload. Physical striping and RAX/DMA host integration remain separate.
+
+## Free-running diagnostic after executable publication
+
+The fused-direct mode passed runtime parity (exact paired logits, 9.35%
+decode improvement), and run 49148536190 published the native package
+and launcher. The 32-token raw greedy smoke test produced repeated
+"This." text. It proved executable operation, not useful generation.
+The focused worker now runs a bounded comparison using the original
+Q8 control, conventional Q4 base, and the exact published hybrid
+profile. Each gets the same raw greedy test and formatted greedy
+and seeded temperature-0.7 test. Use the actual model chat template
+when supported; otherwise report it unavailable and use a plain
+question/answer completion. Log generated text and repeated trigram
+counts; these are diagnostic, not a semantic quality guarantee.
+No re-encoding, quantization, publication or automatic retry. The
+existing launcher remains unchanged. Manual suite=executable builds
+and publishes a new executable package when requested.
+
+The comparison additionally checks the actual KV sequence position after
+each decode, greedy sampling against raw argmax, exact consecutive
+logit equality, tokenizer metadata, token IDs, and short completion and
+arithmetic prompts. The comparison uses fresh contexts deliberately to
+isolate the already-observed repetition from the new --speed context
+reuse option. The prior speed qualification remains a manual executable
+suite; no existing speed changes are removed.
