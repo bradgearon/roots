@@ -1,0 +1,10 @@
+# Persistent caller-owned logical input, initially zero.
+param x 1
+graph.begin
+exec x add:3
+exec x mul:2
+exec x add:1
+reduce x total
+graph.submit
+free x
+return total
