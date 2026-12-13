@@ -30,6 +30,9 @@ struct command {
     // Only trusted AOT initializers populate this; source validation is unchanged.
     size_t aot_instruction_count=0;
     a::affine aot_affine{};
+    size_t descriptor_count=0;
+    bool aot_graph=false;
+    uint32_t graph_opcode=0,graph_mul=0,graph_add=0,graph_slot=0;
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
     size_t line=0,batch=0,chain=0,stage=0;
@@ -254,7 +257,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(hazard||descriptors>max_segments-batch_descriptors){
                     ++batch_id;batch_start=out.commands.size();batch_descriptors=0;
                 }
-                c.batch=batch_id;batch_descriptors+=descriptors;
+                c.batch=batch_id;c.descriptor_count=descriptors;batch_descriptors+=descriptors;
             }
             if(in_graph){
                 const auto seg=c.code==op::reg_add?0:get(c.x).segment;
@@ -275,7 +278,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(hazard||descriptors>max_segments-stage_descriptors){
                     ++stage_id;stage_start=out.commands.size();stage_descriptors=0;
                 }
-                c.chain=chain_id;c.stage=stage_id;stage_descriptors+=descriptors;chain_descriptors+=descriptors;
+                c.chain=chain_id;c.stage=stage_id;c.descriptor_count=descriptors;stage_descriptors+=descriptors;chain_descriptors+=descriptors;
             }
             out.commands.push_back(std::move(c));
         }catch(const std::exception& e){throw std::invalid_argument("line "+std::to_string(line_no)+": "+e.what());}
