@@ -96,8 +96,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="roots-qwen-stack-",dir=local) as temp:
         for stack,model in (("talker",talker),("code_pred",talker),("codec",codec)):
             fixture=pathlib.Path(temp)/(stack+".bin")
+            flags=["--codes"] if stack=="codec" else []
             run([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",model,
-                 "--stack",stack,"--rows","3","--output",fixture])
+                 "--stack",stack,"--rows","3","--output",fixture,*flags])
             run([BUILD/"Release/roots-qwen-native-stack-check.exe",model,fixture,"5"])
             print(f"grasshoppah_qwen_stack_validated=yes stack={stack}",flush=True)
         dac_fixture=pathlib.Path(temp)/"dac.bin"
