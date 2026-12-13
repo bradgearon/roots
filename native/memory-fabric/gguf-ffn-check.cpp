@@ -27,12 +27,13 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        const bool pipeline=argc==4&&std::string(argv[2])=="--pipeline";
+        const bool predictive=argc==5&&std::string(argv[2])=="--predictive";
+        const bool pipeline=predictive||(argc==4&&std::string(argv[2])=="--pipeline");
         const bool slots=pipeline||(argc==4&&std::string(argv[2])=="--slots");
         const bool switching=slots||(argc==4&&std::string(argv[2])=="--switch");
         const bool tiered=switching||(argc==3&&std::string(argv[2])=="--tiered");
         if(argc!=2&&!tiered&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
-            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn|--slots OTHER.rffn|--pipeline OTHER.rffn]");
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn|--slots OTHER.rffn|--pipeline OTHER.rffn|--predictive B.rffn C.rffn]");
         const bool persistent=argc==4&&!switching,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
@@ -101,11 +102,17 @@ int main(int argc,char** argv){
         return model;
         };
         auto a=load_fixture(std::filesystem::u8path(argv[1]));
-        std::optional<fixture> other;
+        std::optional<fixture> other,third;
         if(switching){
             const auto second=std::filesystem::u8path(argv[3]);
             if(std::filesystem::equivalent(a.path,second))throw std::invalid_argument("switch requires distinct fixtures");
             other.emplace(load_fixture(second));
+            if(predictive){
+                const auto path=std::filesystem::u8path(argv[4]);
+                if(std::filesystem::equivalent(a.path,path)||std::filesystem::equivalent(second,path))
+                    throw std::invalid_argument("predictive requires three distinct fixtures");
+                third.emplace(load_fixture(path));
+            }
         }
         // One executor for the entire benchmark lifetime. Module caches,
         // instruction storage and reduction scratch survive model switches.
@@ -220,7 +227,10 @@ int main(int argc,char** argv){
         if(!tiered){run(a,mem,a.bindings,"resident");exec.clear_graphs();for(auto& i:a.items)mem.release(i.a);return 0;}
         const auto input_bytes=a.input_bytes;
         const auto other_bytes=other?other->input_bytes:0;
-        const auto ram_budget=input_bytes+other_bytes;
+        const auto third_bytes=third?third->input_bytes:0;
+        if(other_bytes>UINT64_MAX-input_bytes||third_bytes>UINT64_MAX-input_bytes-other_bytes)
+            throw std::length_error("RAM budget overflow");
+        const auto ram_budget=input_bytes+other_bytes+third_bytes;
         auto weight_budget=std::max(input_bytes,other_bytes);
         auto scratch_reserve=std::max(a.budget-input_bytes,other?other->budget-other_bytes:uint64_t(0));
         std::vector<bytes> capacities;
@@ -230,6 +240,7 @@ int main(int argc,char** argv){
             weight_budget=0;scratch_reserve=0;
             for(size_t j=0;j<a.items.size();++j){
                 auto n=std::max(a.items[j].bytes,other->items[j].bytes);
+                if(third)n=std::max(n,third->items[j].bytes);
                 capacities.push_back(n);
                 auto& total=j<5?weight_budget:scratch_reserve;
                 if(n>UINT64_MAX-total)throw std::length_error("slot capacity overflow");
@@ -243,7 +254,7 @@ int main(int argc,char** argv){
         }
         std::cout<<"gguf_cache ram_budget="<<ram_budget<<" weight_budget="<<weight_budget
             <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes
-            <<" persistent_executor=yes"<<std::endl;
+            <<" c_bytes="<<third_bytes<<" persistent_executor=yes"<<std::endl;
         auto engine=std::make_shared<native_cuda_engine>(ctx);
         using tier=tiered_residency::tier;
         tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),ram_budget,
@@ -272,9 +283,11 @@ int main(int argc,char** argv){
         };
         register_fixture(a,"fixture:a");
         if(other)register_fixture(*other,"fixture:b");
+        if(third)register_fixture(*third,"fixture:c");
         if(pipeline){
             using clock=std::chrono::steady_clock;
             auto keys=a.keys;keys.insert(keys.end(),other->keys.begin(),other->keys.end());
+            if(third)keys.insert(keys.end(),third->keys.begin(),third->keys.end());
             auto begin=clock::now();
             cache.use_many(keys,tier::ram,[&](fabric& f,const std::vector<tiered_residency::region_view>& v){
                 const auto ram_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
@@ -301,7 +314,7 @@ int main(int argc,char** argv){
                     // compute acquires it; no other owner job can mutate
                     // these allocations. Only the inactive bank is written.
                     auto submit_copy=[&](fixture& model,size_t bank){
-                        const size_t offset=&model==&a?0:5;
+                        const size_t offset=&model==&a?0:&model==&*other?5:10;
                         std::vector<fabric::native_binding> native;
                         for(size_t j=0;j<5;++j){
                             const auto& src=v.at(offset+j);
@@ -361,53 +374,88 @@ int main(int argc,char** argv){
                     };
                     // Warm each model on each bank; this creates at most
                     // four graphs and keeps the measured paths identical.
-                    for(auto* model:{&a,&*other})for(size_t bank=0;bank<2;++bank){
+                    std::vector<fixture*> models{&a,&*other};
+                    if(third)models.push_back(&*third);
+                    for(auto* model:models)for(size_t bank=0;bank<2;++bank){
                         submit_copy(*model,bank);(void)wait_copy();
                         auto bindings=prepare(*model,bank);
                         (void)execute(*model,bindings,nullptr);validate(*model,bank);
                     }
                     std::cout<<"gguf_pipeline ram_acquire_ms="<<ram_ms<<" ram_bytes="<<ram_budget
-                        <<" slot_bytes="<<weight_budget+scratch_reserve<<" warm_graphs=4"<<std::endl;
-                    // Forced streaming control: overwrite the alternate bank
-                    // each step even if an identical source is still there.
-                    // A real residency scheduler would skip such hits.
-                    const std::array<fixture*,8> sequence{&a,&*other,&*other,&a,&a,&*other,&*other,&a};
-                    for(bool overlap:{false,true}){
-                        double total=0,copy_ms=0,compute_ms=0,overlap_ms=0;uint64_t copied=0;
-                        auto initial=clock::now();
-                        submit_copy(*sequence[0],0);copy_ms+=wait_copy();
-                        total+=std::chrono::duration<double,std::milli>(clock::now()-initial).count();
-                        copied+=sequence[0]->input_bytes;
-                        for(size_t step=0;step<sequence.size();++step){
-                            auto& model=*sequence[step];const size_t bank=step%2;
-                            auto bindings=prepare(model,bank);
-                            auto* next=step+1<sequence.size()?sequence[step+1]:nullptr;
-                            const auto start=clock::now();
-                            if(next&&overlap)submit_copy(*next,1-bank);
-                            auto stats=execute(model,bindings,next&&overlap?origin:nullptr);
-                            if(stats.graph_hits!=1||stats.aot_loads||stats.ptx_loads)
-                                throw std::runtime_error("pipeline warm graph contract");
-                            if(next&&!overlap)submit_copy(*next,1-bank);
-                            double transfer=0,intersection=0;
-                            if(next){
-                                transfer=wait_copy();copied+=next->input_bytes;copy_ms+=transfer;
-                                if(overlap)intersection=std::max(0.0,std::min(transfer,stats.timeline_end_ms)-
-                                    std::max(0.0,stats.timeline_start_ms));
+                        <<" slot_bytes="<<weight_budget+scratch_reserve<<" warm_graph_candidates="<<2*models.size()<<std::endl;
+                    // Three sources and two banks force genuine misses,
+                    // while immediate repeats and interleaved requests
+                    // exercise both same-bank and alternate-bank hits.
+                    const std::vector<fixture*> sequence=predictive?
+                        std::vector<fixture*>{&a,&*other,&a,&*third,&a,&*other,&*other,&*third,&a,&*third,&*other,&a}:
+                        std::vector<fixture*>{&a,&*other,&*other,&a,&a,&*other,&*other,&a};
+                    uint64_t forced_bytes=0;for(auto* model:sequence)forced_bytes+=model->input_bytes;
+                    uint64_t serial_resident_bytes=0;size_t serial_hits=0;
+                    for(bool resident:{false,true}){
+                        if(resident&&!predictive)continue;
+                        for(bool overlap:{false,true}){
+                            // Reset logical residency between controls,
+                            // regardless of physical bytes left by warmup.
+                            std::array<fixture*,2> contents{nullptr,nullptr};
+                            size_t bank=0,hits=0,copies=1;
+                            double total=0,copy_ms=0,compute_ms=0,overlap_ms=0;uint64_t copied=0;
+                            auto initial=clock::now();
+                            submit_copy(*sequence[0],bank);copy_ms+=wait_copy();
+                            contents[bank]=sequence[0];
+                            total+=std::chrono::duration<double,std::milli>(clock::now()-initial).count();
+                            copied+=sequence[0]->input_bytes;
+                            for(size_t step=0;step<sequence.size();++step){
+                                auto& model=*sequence[step];
+                                if(contents[bank]!=&model)throw std::runtime_error("pipeline active slot identity");
+                                auto bindings=prepare(model,bank);
+                                auto* next=step+1<sequence.size()?sequence[step+1]:nullptr;
+                                size_t next_bank=1-bank;
+                                bool hit=false;
+                                if(next&&resident){
+                                    if(contents[bank]==next){next_bank=bank;hit=true;}
+                                    else if(contents[1-bank]==next){next_bank=1-bank;hit=true;}
+                                }
+                                const bool missing=next&&!hit;
+                                const auto start=clock::now();
+                                if(missing&&overlap){contents[next_bank]=nullptr;submit_copy(*next,next_bank);}
+                                auto stats=execute(model,bindings,missing&&overlap?origin:nullptr);
+                                if(stats.graph_hits!=1||stats.aot_loads||stats.ptx_loads)
+                                    throw std::runtime_error("pipeline warm graph contract");
+                                if(missing&&!overlap){contents[next_bank]=nullptr;submit_copy(*next,next_bank);}
+                                double transfer=0,intersection=0;
+                                if(missing){
+                                    transfer=wait_copy();contents[next_bank]=next;
+                                    copied+=next->input_bytes;copy_ms+=transfer;++copies;
+                                    if(overlap)intersection=std::max(0.0,std::min(transfer,stats.timeline_end_ms)-
+                                        std::max(0.0,stats.timeline_start_ms));
+                                }else if(hit)++hits;
+                                const auto wall=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                                total+=wall;compute_ms+=stats.kernel_ms;overlap_ms+=intersection;
+                                validate(model,bank);
+                                std::cout<<"gguf_pipeline_step resident="<<resident<<" overlap="<<overlap<<" step="<<step
+                                    <<" bank="<<bank<<" model="<<(&model==&a?"a":&model==&*other?"b":"c")
+                                    <<" next_hit="<<hit<<" wall_ms="<<wall<<" copy_ms="<<transfer<<" kernel_ms="<<stats.kernel_ms
+                                    <<" timeline_overlap_ms="<<intersection<<" graph_hits="<<stats.graph_hits
+                                    <<" validated=yes"<<std::endl;
+                                bank=next_bank;
                             }
-                            const auto wall=std::chrono::duration<double,std::milli>(clock::now()-start).count();
-                            total+=wall;compute_ms+=stats.kernel_ms;overlap_ms+=intersection;
-                            validate(model,bank);
-                            std::cout<<"gguf_pipeline_step overlap="<<overlap<<" step="<<step
-                                <<" bank="<<bank<<" model="<<(&model==&a?"a":"b")
-                                <<" wall_ms="<<wall<<" copy_ms="<<transfer<<" kernel_ms="<<stats.kernel_ms
-                                <<" timeline_overlap_ms="<<intersection<<" graph_hits="<<stats.graph_hits
-                                <<" validated=yes"<<std::endl;
+                            if(copies+hits!=sequence.size()||(!resident&&(hits||copied!=forced_bytes)))
+                                throw std::runtime_error("pipeline byte contract");
+                            if(resident){
+                                // Independent fixed-sequence oracle:
+                                // Validate exact totals in addition to comparing
+                                // serial and overlapping residency policies.
+                                const auto expected=3*input_bytes+3*other_bytes+2*third_bytes;
+                                if(hits!=4||copied!=expected)throw std::runtime_error("predictive residency contract");
+                                if(!overlap){serial_resident_bytes=copied;serial_hits=hits;}
+                                else if(copied!=serial_resident_bytes||hits!=serial_hits)
+                                    throw std::runtime_error("predictive control mismatch");
+                            }
+                            std::cout<<"gguf_pipeline_summary resident="<<resident<<" overlap="<<overlap<<" wall_ms="<<total
+                                <<" copy_ms="<<copy_ms<<" kernel_ms="<<compute_ms<<" timeline_overlap_ms="<<overlap_ms
+                                <<" promoted_bytes="<<copied<<" copies="<<copies<<" residency_hits="<<hits
+                                <<" executions="<<sequence.size()<<" validated=yes"<<std::endl;
                         }
-                        if(copied!=4*ram_budget)throw std::runtime_error("pipeline byte contract");
-                        std::cout<<"gguf_pipeline_summary overlap="<<overlap<<" wall_ms="<<total
-                            <<" copy_ms="<<copy_ms<<" kernel_ms="<<compute_ms<<" timeline_overlap_ms="<<overlap_ms
-                            <<" promoted_bytes="<<copied<<" executions="<<sequence.size()
-                            <<" validated=yes"<<std::endl;
                     }
                 }catch(...){retire();throw;}
                 retire();

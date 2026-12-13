@@ -179,3 +179,21 @@ CUDA event interval intersection estimates concurrent copy and graph
 execution on the device timeline, not hardware utilization. The initial
 copy is included in both summary wall times. This is a bounded fixture
 experiment, not yet a general asynchronous model scheduler.
+
+## Residency-aware lookahead streaming
+
+Run `roots-gguf-ffn-check A.rffn --predictive B.rffn C.rffn`.
+Three distinct real-weight fixtures share two stable banks and a retained
+RAM catalog. The fixed twelve-request trace tests immediate and alternate
+bank hits and unavoidable replacements. One-request lookahead reuses a
+published bank when possible; otherwise it copies into the inactive bank.
+Copy publication happens only after retirement; current computation and
+validation finish before that bank may be overwritten. All six model/bank
+graph candidates are warmed. Four controls compare forced versus resident
+and serialized versus overlapped submission using the same request trace,
+weights and allocations. Logical residency resets at each control. Expected
+resident trace: 4 hits, 3/3/2 A/B/C copies; all numerical outputs
+and byte counts must pass. The --pipeline two-source mode retains its
+original forced-copy controls. Timings exclude warmup, setup and oracle
+checks. This is deterministic one-step lookahead, not learned prediction,
+full-model decoding, or a general asynchronous lease mechanism.
