@@ -65,6 +65,12 @@ jobs:
           set "RCT_CMAKE=cmake"
           if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCT_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
           "%RCT_CMAKE%" -S native/computational-tensor -B "%RCT_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
-          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench --parallel 4 || exit /b 1
+          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench rct-refine-bench --parallel 4 || exit /b 1
           "%RCT_BUILD%\Release\rct-dictionary-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" || exit /b 1
-          del "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin"
+      - name: Qualify optimized scales and executable residuals
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          "%RCT_BUILD%\Release\rct-refine-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-refined.bin" || exit /b 1
+          "%RCT_BUILD%\Release\rct-refine-bench.exe" --run "%RCT_BUILD%\rct-refined.bin" || exit /b 1
+          del "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" "%RCT_BUILD%\rct-refined.bin"
+

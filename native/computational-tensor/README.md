@@ -109,3 +109,37 @@ Prioritize GPU resident hot experts and CPU-executed cold RAM experts;
 page from NVMe only when needed. Test matched-quality single-stream decode,
 expert cache hit rate, PCIe bytes/token and CPU DRAM throughput. Do not assume
 all 120 GB can fit host RAM without measuring available capacity.
+
+## RCT-RVQ1: adaptive block scales and executable sparse residuals
+
+The second experimental encoder replaces power-of-two-only scales with a
+16-bit custom floating scale: nine biased exponent bits and seven fractional
+bits, decoded as (64 + low7) * 2^(high9 - 256 - 6). Only canonical mantissas
+64..127 are emitted (low7 <= 63); the runtime rejects unsupported exponents.
+Fit a weighted shared vector dictionary to normalized training samples, then
+alternate base-code assignment and least-squares scale optimization per
+256-weight tile. Learn a second dictionary on large base residuals. Fixed
+per-tile residual quotas choose the largest nonnegative reconstruction
+improvements; a sparse correction is a packed 6-bit position and 4-bit
+code. A full residual plane stores only 4-bit codes. Refit the block scale
+after choosing corrections, accepting the new scale only if it reduces SSE.
+Base dictionaries contain 16 or 32 four-dimensional signed int8 vectors;
+residual dictionary contains 16. Zero code is reserved.
+
+CPU and CUDA build integer dot-product LUTs for each four-activation group.
+The CUDA backend uses DP4A and warp-per-tile reductions, not tensor cores.
+No dense decoded weights are needed by these paths. A standalone RCT-RVQ1
+binary (fixed little-endian header, dictionaries, scales, codes and residuals)
+is saved and reloaded; the runtime can execute the packed file without the
+original source. This is a prototype container, not yet the RFA graph ABI,
+cryptographically authenticated or a full model compiler.
+
+Qualification uses actual Q8_0 weight slices, four deterministic synthetic
+activation vectors, exact CPU encoded-reference parity for the first vector,
+row-local Cauchy-Schwarz source error bounds, and GPU parity. It reports
+weight error, aggregate matvec error, actual effective bits/weight, timings,
+and hypothetical 671B storage. It measures host RAM and the RTX 5080's
+memory capacity/free space at run time. It is not real-activation or Hessian
+calibration, full model inference, tokens/s, or a claim of acceptable
+DeepSeek quality. Candidate files are local to the worker and removed
+after qualification; no model weights are uploaded.
