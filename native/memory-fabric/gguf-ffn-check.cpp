@@ -27,10 +27,11 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        const bool switching=argc==4&&std::string(argv[2])=="--switch";
+        const bool slots=argc==4&&std::string(argv[2])=="--slots";
+        const bool switching=slots||(argc==4&&std::string(argv[2])=="--switch");
         const bool tiered=switching||(argc==3&&std::string(argv[2])=="--tiered");
         if(argc!=2&&!tiered&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
-            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn]");
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered|--switch OTHER.rffn|--slots OTHER.rffn]");
         const bool persistent=argc==4&&!switching,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
@@ -108,7 +109,7 @@ int main(int argc,char** argv){
         // One executor for the entire benchmark lifetime. Module caches,
         // instruction storage and reduction scratch survive model switches.
         t::cuda_executor exec(ctx);
-        auto run=[&](fixture& model,fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase){
+        auto run=[&](fixture& model,fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase,bool expect_replay=false){
         const auto m=model.m,h=model.h,f=model.f;
         const auto gt=model.gt,ut=model.ut,dt=model.dt;
         auto& items=model.items;auto& oracle=model.oracle;auto& p=model.p;
@@ -139,7 +140,7 @@ int main(int argc,char** argv){
                     mem.upload(items[j].a,poison.data(),host_size(items[j].bytes));
                 }
                 auto stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts);
-                if(stats.payload_h2d||stats.payload_d2h||(graph&&trial&&stats.graph_hits!=1)||
+                if(stats.payload_h2d||stats.payload_d2h||(graph&&(trial||expect_replay)&&stats.graph_hits!=1)||
                     (paired&&(stats.grouped_paired_decodes!=1||stats.grouped_projection_chunks!=
                         (f+std::min<uint64_t>(opts.launch_mac_budget/(2*h),1u<<20)-1)/
                         std::min<uint64_t>(opts.launch_mac_budget/(2*h),1u<<20))))
@@ -219,8 +220,21 @@ int main(int argc,char** argv){
         const auto input_bytes=a.input_bytes;
         const auto other_bytes=other?other->input_bytes:0;
         const auto ram_budget=input_bytes+other_bytes;
-        const auto weight_budget=std::max(input_bytes,other_bytes);
-        const auto scratch_reserve=std::max(a.budget-input_bytes,other?other->budget-other_bytes:uint64_t(0));
+        auto weight_budget=std::max(input_bytes,other_bytes);
+        auto scratch_reserve=std::max(a.budget-input_bytes,other?other->budget-other_bytes:uint64_t(0));
+        std::vector<bytes> capacities;
+        if(slots){
+            // One reusable allocation per logical binding, large enough
+            // for either shape. Different shapes can have different maxima.
+            weight_budget=0;scratch_reserve=0;
+            for(size_t j=0;j<a.items.size();++j){
+                auto n=std::max(a.items[j].bytes,other->items[j].bytes);
+                capacities.push_back(n);
+                auto& total=j<5?weight_budget:scratch_reserve;
+                if(n>UINT64_MAX-total)throw std::length_error("slot capacity overflow");
+                total+=n;
+            }
+        }
         std::cout<<"gguf_cache ram_budget="<<ram_budget<<" weight_budget="<<weight_budget
             <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes
             <<" persistent_executor=yes"<<std::endl;
@@ -252,6 +266,74 @@ int main(int argc,char** argv){
         };
         register_fixture(a,"fixture:a");
         if(other)register_fixture(*other,"fixture:b");
+        if(slots){
+            using clock=std::chrono::steady_clock;
+            auto keys=a.keys;keys.insert(keys.end(),other->keys.begin(),other->keys.end());
+            auto begin=clock::now();
+            // Own both RAM working sets and all GPU slots within one
+            // exclusive callback. No borrowed address escapes the job.
+            cache.use_many(keys,tier::ram,[&](fabric& f,const std::vector<tiered_residency::region_view>& v){
+                const auto ram_acquire_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
+                std::vector<address> buffers;buffers.reserve(capacities.size());
+                fixture* active=nullptr;
+                auto execute_slot=[&](fixture& model,size_t offset,const char* label,bool replay){
+                    const auto start=clock::now();
+                    const auto before=engine->stats();
+                    const bool reload=active!=&model;
+                    if(reload){
+                        // Previous execution is synchronous. Graphs only
+                        // retain addresses, so contents may now change.
+                        active=nullptr;
+                        for(size_t j=0;j<5;++j){
+                            if(v.at(offset+j).length!=model.items[j].bytes)
+                                throw std::runtime_error("slot input extent");
+                            engine->promote(f,v.at(offset+j).location,buffers[j],model.items[j].bytes);
+                        }
+                        active=&model;
+                    }
+                    std::vector<t::cuda_binding> bindings;bindings.reserve(buffers.size());
+                    for(size_t j=0;j<buffers.size();++j){
+                        model.items[j].a=buffers[j];
+                        bindings.push_back({j+1,buffers[j],model.items[j].bytes,model.items[j].writable});
+                    }
+                    const auto acquisition=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                    const auto after=engine->stats();
+                    const auto copied=after.promoted-before.promoted;
+                    if(copied!=(reload?model.input_bytes:0))throw std::runtime_error("slot promotion contract");
+                    run(model,f,bindings,label,replay);
+                    std::cout<<"gguf_slot phase="<<label<<" acquire_ms="<<acquisition
+                        <<" transfer_bytes="<<copied<<" transfer_ms="<<after.transfer_ms-before.transfer_ms
+                        <<" stable_bindings=yes expected_replay="<<replay
+                        <<" slot_bytes="<<weight_budget+scratch_reserve<<std::endl;
+                };
+                try{
+                    for(auto n:capacities)buffers.push_back(f.allocate("gpu",n));
+                    std::cout<<"gguf_slot ram_acquire_ms="<<ram_acquire_ms<<" ram_bytes="<<ram_budget<<std::endl;
+                    execute_slot(a,0,"slot_a_first",false);
+                    execute_slot(a,0,"slot_a_hot",true);
+                    execute_slot(*other,5,"slot_b_first",false);
+                    execute_slot(*other,5,"slot_b_hot",true);
+                    execute_slot(a,0,"slot_a_return",true);
+                    execute_slot(*other,5,"slot_b_return",true);
+                    if(engine->stats().promoted!=2*ram_budget)
+                        throw std::runtime_error("slot total promotion contract");
+                }catch(...){
+                    try{exec.clear_graphs();}catch(...){std::abort();}
+                    for(auto addr:buffers)f.release(addr);
+                    throw;
+                }
+                // All graph instances must be destroyed before the
+                // stable addresses are released, including on failure.
+                try{exec.clear_graphs();}catch(...){std::abort();}
+                for(auto addr:buffers)f.release(addr);
+            }).get();
+            const auto m=cache.stats().get();
+            if(m.source_bytes!=ram_budget||m.ram_bytes!=ram_budget||m.ram_evictions||m.device_bytes||m.promoted_bytes)
+                throw std::runtime_error("slot RAM retention contract");
+            std::cout<<"gguf slots validated=yes source_bytes="<<m.source_bytes
+                <<" promoted_bytes="<<engine->stats().promoted<<" ram_evictions="<<m.ram_evictions<<std::endl;
+            return 0;
+        }
         auto phase=[&](fixture& model,const char* label){
             auto& items=model.items;const auto& keys=model.keys;
             using clock=std::chrono::steady_clock;

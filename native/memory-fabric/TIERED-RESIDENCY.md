@@ -134,3 +134,26 @@ are still live, before releasing phase scratch or permitting eviction.
 Hot phases therefore still rebuild graphs on first use, but should avoid
 reloading already compiled modules. This is not persistent KV state,
 per-model graph rebinding, or asynchronous transfer/compute overlap.
+
+## Stable GPU slots and graph replay across models
+
+Use `roots-gguf-ffn-check A.rffn --slots B.rffn`. The opt-in experiment
+loads both distinct immutable fixtures into pinned RAM in one owner job,
+then allocates reusable GPU input and scratch slots sized to the maximum
+extent of each corresponding binding. The physical slot budget can exceed
+the larger fixture size when maxima occur in different fixtures. The
+existing demand cache and --switch behavior are unchanged.
+
+A first/hot, B first/hot, A return, B return share the exact same allocation
+addresses. A model switch overwrites the five input slots synchronously;
+hot phases do not copy inputs. Every graph candidate must hit its existing
+graph on trial zero in hot and return phases, in addition to the ordinary
+within-phase replay and independent numerical checks. Graphs are retired
+before slot release. The executor is not concurrent with slot writes.
+
+Slot ingress is reported separately via the native transfer engine rather
+than as demand-cache device promotions. Source bytes must equal the sum of
+both input sets, with no RAM eviction. Total slot promotion is twice that
+sum. These are real-weight fixture tests, not complete model sessions.
+This fixed-slot policy does not retain arbitrary partial weights across
+switches and does not yet overlap transfers and tensor execution.
