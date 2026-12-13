@@ -1,0 +1,26 @@
+name: Roots SQL index
+on:
+  push:
+    branches: [feature/sql-gpu-index]
+    paths: ['src/Roots.Memory.SqlServer/**','src/Roots.Memory/**','tests/Roots.SqlIndexChecks/**','native/sql-index/**','native/memory-fabric/**','.github/workflows/sql-index.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  managed:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet run --project tests/Roots.SqlIndexChecks -c Release
+      - run: dotnet pack src/Roots.Memory -c Release -o artifacts/nuget
+      - run: dotnet pack src/Roots.Memory.SqlServer -c Release -o artifacts/nuget
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-sql-index-${{ matrix.os }}
+          path: artifacts/nuget/*.nupkg

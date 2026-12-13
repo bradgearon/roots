@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(roots_sql_index LANGUAGES CXX)
+find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
+add_library(roots_sql_index SHARED sql-index.cpp)
+target_compile_features(roots_sql_index PRIVATE cxx_std_17)
+target_compile_definitions(roots_sql_index PRIVATE NOMINMAX)
+target_link_libraries(roots_sql_index PRIVATE CUDA::cuda_driver Threads::Threads)
