@@ -1,0 +1,14 @@
+# Explicitly require Tensor Cores; no scalar fallback.
+alloc a 1
+alloc b 1
+alloc c 1
+fill a 0x3c003c00
+fill b 0x40004000
+fill c 0
+gemm a b c 512 512 64 tensor
+check c 0x43000000
+gemm a b c 512 512 64 tensor
+check c 0x43000000
+free a
+free b
+free c
