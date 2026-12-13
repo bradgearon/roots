@@ -1,4 +1,5 @@
 #include "native-cuda-provider.h"
+#include "execution-rpc.h"
 #include <iostream>
 using namespace roots::memory;
 #define CHECK(x) do{if(!(x))throw std::runtime_error(#x);}while(false)
@@ -44,6 +45,16 @@ int main(int argc,char** argv){
         use("b",1);
         m=cache.stats().get();gpu=engine->stats();
         CHECK(m.source_bytes==2*n&&m.promoted_bytes==4*n&&gpu.kernels==5);
+        // Scoped execution against a resident region, with only a scalar response.
+        cache.use("b",tier::device,[&](fabric& f,const address& a,bytes k){
+            execution_rpc::service service(f,[&](fabric& owner,const address& src,bytes length){return engine->sum_u32(owner,src,length);});
+            auto lease=service.grant("test-peer",a,std::min<bytes>(k,16),1,std::chrono::seconds(60));
+            auto send=[&](const rpc::packet& p){return service.handle("test-peer",p);};
+            CHECK(execution_rpc::sum(send,lease,4,8)==7);
+            CHECK(service.handle("test-peer",execution_rpc::request(lease,0,4))[3]!=0);
+        }).get();
+        CHECK(engine->stats().kernels==6);
+        std::cout<<"execution_rpc_validated=yes execution_rpc_scalar_bytes=8 ";
         std::cout<<"source_bytes="<<m.source_bytes<<" promoted_bytes="<<m.promoted_bytes
                  <<" device_hits="<<m.device_hits<<" transfer_ms="<<gpu.transfer_ms
                  <<" transfer_GBps="<<(gpu.transfer_ms?gpu.promoted/gpu.transfer_ms/1e6:0)
