@@ -97,6 +97,7 @@ def main():
     p.add_argument("--vk-q6-wg",choices=("auto","small","large","ffn-large"),default="auto",help="Experimental NVIDIA Q6_K single-column workgroup selection")
     p.add_argument("--vk-q6-rows",type=int,choices=(0,1,2,4),default=0,help="Experimental NVIDIA Q6_K single-column rows per workgroup; 0 uses upstream default")
     p.add_argument("--vk-mmvq",choices=("auto","force","disable"),default="auto",help="Vulkan quantized matrix-vector dispatch")
+    p.add_argument("--vk-decode-schedule",choices=("adaptive","nodes-only"),default="adaptive",help="Experimental node-budget scheduling for single-token dense Q6 graphs")
     p.add_argument("--vk-submit-nodes",type=int,default=0,help="Vulkan graph submission node limit; 0 uses engine default")
     p.add_argument("--weight-local-only",action="store_true",help="Strict device-local sector weights; leave ordinary Vulkan allocations host-visible eligible")
     p.add_argument("--host-visible-vram",choices=("default","allow","disable"),default="default",
@@ -154,6 +155,8 @@ def main():
     elif a.chat_max_tokens is not None or a.chat_seed is not None or a.request_index:
         p.error("chat options require a saved request")
     native=a.placement=="native"
+    if a.vk_decode_schedule != "adaptive" and (a.normal_engine or not a.device.startswith("Vulkan") or not a.vk_submit_nodes):
+        p.error("nodes-only scheduling requires patched Vulkan engine and explicit --vk-submit-nodes")
     if not 0<=a.vk_submit_nodes<=4096:
         p.error("Vulkan submission node limit must be 0..4096")
     if (a.vk_mmvq!="auto" or a.vk_submit_nodes or a.vk_op_profile) and not a.device.startswith("Vulkan"):
@@ -351,6 +354,7 @@ def main():
         env["GGML_VK_FORCE_MMVQ" if a.vk_mmvq=="force" else "GGML_VK_DISABLE_MMVQ"]="1"
     if a.vk_submit_nodes:
         env["GGML_VK_MAX_NODES_PER_SUBMIT"]=str(a.vk_submit_nodes)
+    if a.vk_decode_schedule == "nodes-only": env["WDS_NVME_DECODE_NODES_ONLY"]="1"
     if a.vk_q6_direct_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="1"
     if a.vk_q6_packed_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="2"
     if a.vk_q6_pair: env["WDS_NVME_Q6_PAIR"]="1"
@@ -418,6 +422,7 @@ def main():
                   host_visible_vram_disabled=disable_visible,
                   weight_local_only_requested=a.weight_local_only,
                   vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes,
+                  vk_decode_schedule_requested=a.vk_decode_schedule,
                   vk_op_profile_requested=a.vk_op_profile,vk_q6_rows_requested=a.vk_q6_rows,
                   vk_q6_wg_requested=a.vk_q6_wg,
                   vk_q6_direct_scales_requested=a.vk_q6_direct_scales,
@@ -920,12 +925,34 @@ def main():
         report["fast_observed"]=False
         report["vk_q6_pair_warning"]="No eligible paired Q6_K dispatch observed; inspect graph ordering, alignment and engine build."
     report["vk_q6_pair_modes_observed"]=[int(n) for n in re.findall(r"roots q6 pair mode: mode=(\d+)",text)]
-    report["vk_q6_register_pair_observed"]=report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
+    report["vk_q6_pair_specializations"]=[dict(mode=int(m),rows=int(r),scales=int(sc)) for m,r,sc in
+        re.findall(r"roots q6 pair specialization: mode=(\d+) rows=(\d+) scales=(\d+)",text)]
+    expected_pair_mode=2 if a.vk_q6_register_pair else (1 if a.vk_q6_pair else 0)
+    pair_specs=report["vk_q6_pair_specializations"]
+    if expected_pair_mode:
+        if (not pair_specs or any(row["mode"]!=expected_pair_mode for row in pair_specs) or
+                expected_pair_mode not in report["vk_q6_pair_modes_observed"] or
+                (expected_pair_mode==2 and any(row["rows"]!=1 or row["scales"]!=1 for row in pair_specs))):
+            report["fast_observed"]=False
+            report["vk_q6_pair_specialization_warning"]="Host dispatch mode and shader pipeline specialization disagree or were not logged."
+    elif pair_specs or report["vk_q6_pair_observed"]:
+        report["fast_observed"]=False
+        report["vk_q6_pair_specialization_warning"]="Unexpected paired projection route in baseline."
+    report["vk_q6_register_pair_observed"]=(report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
+        and bool(pair_specs) and all(row["mode"]==2 and row["rows"]==1 and row["scales"]==1 for row in pair_specs))
     if a.vk_q6_register_pair and not report["vk_q6_register_pair_observed"]:
         report["fast_observed"]=False
         report["vk_q6_register_pair_warning"]="Dual-accumulator route not observed; check engine rebuild and eligible graph."
     if a.vk_q6_pair and report["vk_q6_register_pair_observed"]:
         report["fast_observed"]=False
+    report["vk_decode_node_budget_rows"]=[dict(nodes=int(n),submits=int(c),max_nodes=int(m)) for n,c,m in
+        re.findall(r"roots decode node budget: nodes=(\d+) submits=(\d+) max_nodes=(\d+)",text)]
+    budgets=report["vk_decode_node_budget_rows"]
+    report["vk_decode_nodes_only_observed"]=bool(budgets and all(
+        r["max_nodes"]==a.vk_submit_nodes and r["submits"]>0 for r in budgets))
+    if (a.vk_decode_schedule=="nodes-only") != report["vk_decode_nodes_only_observed"]:
+        report["fast_observed"]=False
+        report["vk_decode_schedule_warning"]="Requested scheduling path not observed or mismatched node budget."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
