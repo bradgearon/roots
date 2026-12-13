@@ -152,3 +152,13 @@ add_test(NAME memory-fabric-rootsmap-reader COMMAND rootsmap-reader-check "${CMA
 add_executable(roots-tensor-assembly-check tensor-assembly-check.cpp)
 target_link_libraries(roots-tensor-assembly-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-tensor-assembly COMMAND roots-tensor-assembly-check)
+
+add_executable(roots-tensor-cuda-ptx-check tensor-cuda-ptx-check.cpp)
+target_link_libraries(roots-tensor-cuda-ptx-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tensor-cuda-ptx COMMAND roots-tensor-cuda-ptx-check)
+if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+  add_executable(roots-tensor-cuda-check tensor-cuda-check.cpp)
+  target_link_libraries(roots-tensor-cuda-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
+  add_test(NAME memory-fabric-tensor-cuda-hardware COMMAND roots-tensor-cuda-check)
+  set_tests_properties(memory-fabric-tensor-cuda-hardware PROPERTIES SKIP_RETURN_CODE 77)
+endif()
