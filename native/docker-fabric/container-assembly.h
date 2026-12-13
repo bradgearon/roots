@@ -9,11 +9,13 @@ namespace roots::memory::container_assembly {
 namespace a = assembly;
 inline constexpr uint64_t mib=1024*1024;
 inline constexpr size_t max_source=1024*1024, max_commands=4096, max_live=64, max_expanded=65536;
-enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy };
-using catalog=std::unordered_map<std::string,uint64_t>;
+enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy, acquire_write, commit };
+struct publication_info {uint64_t length;std::string generation;};
+using catalog=std::unordered_map<std::string,publication_info>;
+inline bool valid_generation(std::string_view s){return s.size()==32&&s.find_first_not_of("0123456789abcdef")==std::string_view::npos;}
 struct command {
     op code;
-    std::string x,y,z;
+    std::string x,y,z,generation;
     uint64_t value=0, size=0, offset=0;
     std::vector<a::instruction> instructions;
     a::matrix_shape shape{};
@@ -39,9 +41,9 @@ inline bool valid_name(std::string_view s) {
 inline plan compile(std::string_view source,uint64_t budget,const catalog* published=nullptr) {
     if(source.size()>max_source||!budget||source.find('\0')!=std::string_view::npos)
         throw std::invalid_argument("invalid source or budget");
-    struct object {uint64_t bytes;bool initialized=false,borrowed=false;};
+    struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;};
     uint64_t reserved=0;
-    if(published){for(const auto& entry:*published){if(entry.second>budget-reserved)throw std::invalid_argument("retained budget");reserved+=entry.second;}}
+    if(published){for(const auto& entry:*published){if(entry.second.length>budget-reserved)throw std::invalid_argument("retained budget");reserved+=entry.second.length;}}
     bool terminal=false;
     std::unordered_map<std::string,object> live;
     plan out;uint64_t used=0;size_t line_no=0;
@@ -53,7 +55,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
             std::istringstream tokens(line);std::vector<std::string> t;
             for(std::string s;tokens>>s;)t.push_back(std::move(s));
             if(t.empty())continue;
-            if(terminal)throw std::invalid_argument("publish or destroy must be final");
+            if(terminal)throw std::invalid_argument("publish, commit or destroy must be final");
             if(out.commands.size()==max_commands)throw std::length_error("command limit");
             if(t.size()<2||!valid_name(t[1]))throw std::invalid_argument("object name required");
             auto exact=[&](size_t n){if(t.size()!=n)throw std::invalid_argument("wrong operand count");};
@@ -75,7 +77,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 exact(3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
                 if(!count||c.size>budget-reserved-used||live.size()==max_live||live.contains(c.x))
                     throw std::invalid_argument("allocation size, budget, count or duplicate name");
-                live.emplace(c.x,object{c.size});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
+                live.emplace(c.x,object{c.size,false,false,{},{}});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
             }else if(t[0]=="fill"){
                 exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=writable(c.x).bytes;get(c.x).initialized=true;
             }else if(t[0]=="exec"||t[0]=="repeat"||t[0]=="exec.range"){
@@ -112,21 +114,36 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 exact(3);c.code=op::publish;c.y=t[2];
                 if(!published||!valid_name(c.y)||published->contains(c.y)||published->size()>=max_live||live.size()!=1)
                     throw std::invalid_argument("publication requires owner, unused name and final owned object");
-                c.size=initialized(c.x).bytes;(void)writable(c.x);live.erase(c.x);terminal=true;
-            }else if(t[0]=="acquire"){
-                exact(3);c.code=op::acquire;c.y=t[2];
+                c.size=initialized(c.x).bytes;if(!writable(c.x).write_target.empty())throw std::invalid_argument("write lease requires commit or free");live.erase(c.x);terminal=true;
+            }else if(t[0]=="acquire"||t[0]=="acquire.write"){
+                const bool write=t[0]=="acquire.write";
+                if((write&&t.size()!=4)||(!write&&t.size()!=3&&t.size()!=4))throw std::invalid_argument("acquire operand count");
+                c.code=write?op::acquire_write:op::acquire;c.y=t[2];
                 if(!published||!published->contains(c.y)||live.contains(c.x)||live.size()==max_live)
                     throw std::invalid_argument("unknown publication or duplicate local name");
-                c.size=published->at(c.y);live.emplace(c.x,object{c.size,true,true});
+                const auto& item=published->at(c.y);c.size=item.length;c.generation=item.generation;
+                if(t.size()==4&&(!valid_generation(t[3])||t[3]!=item.generation))throw std::invalid_argument("stale publication generation");
+                if(write){
+                    if(c.size>budget-reserved-used)throw std::length_error("working copy exceeds budget");
+                    used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
+                    live.emplace(c.x,object{c.size,true,false,c.y,c.generation});
+                }else live.emplace(c.x,object{c.size,true,true,{},{}});
+            }else if(t[0]=="commit"){
+                exact(2);c.code=op::commit;auto& o=writable(c.x);
+                if(o.write_target.empty()||live.size()!=1)throw std::invalid_argument("commit requires final write lease");
+                c.y=o.write_target;c.generation=o.generation;c.size=o.bytes;live.erase(c.x);terminal=true;
             }else if(t[0]=="release"){
                 exact(2);c.code=op::release;
                 if(!get(c.x).borrowed)throw std::invalid_argument("release requires borrowed object");
                 live.erase(c.x);
             }else if(t[0]=="destroy"){
-                exact(2);c.code=op::destroy;
+                if(t.size()!=2&&t.size()!=3)throw std::invalid_argument("destroy operand count");
+                c.code=op::destroy;
                 if(!published||!published->contains(c.x)||!out.commands.empty())
                     throw std::invalid_argument("destroy requires a standalone owner job and existing name");
-                c.size=published->at(c.x);terminal=true;
+                const auto& item=published->at(c.x);c.size=item.length;c.generation=item.generation;
+                if(t.size()==3&&(!valid_generation(t[2])||t[2]!=c.generation))throw std::invalid_argument("stale publication generation");
+                terminal=true;
             }else throw std::invalid_argument("unknown command "+t[0]);
             out.commands.push_back(std::move(c));
         }catch(const std::exception& e){throw std::invalid_argument("line "+std::to_string(line_no)+": "+e.what());}
