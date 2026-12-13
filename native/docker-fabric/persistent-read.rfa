@@ -1,0 +1,5 @@
+# Independent reader: 64 MiB stays on the owner GPU.
+acquire x shared_data
+sum x 117440512
+sum.range x 4 8 14
+release x
