@@ -18,32 +18,37 @@ ranges=importlib.util.module_from_spec(spec);spec.loader.exec_module(ranges)
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model",type=Path,required=True)
-    p.add_argument("--stack",choices=("talker","code_pred"),required=True)
+    p.add_argument("--stack",choices=("talker","code_pred","codec"),required=True)
     p.add_argument("--layers",type=int,default=0)
     p.add_argument("--rows",type=int,default=3)
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args()
     reader=GGUFReader(str(a.model),"r")
+    codec=a.stack=="codec"
     def meta(key):
-        field=reader.get_field("qwen3-tts."+a.stack+"."+key)
+        field=reader.get_field(("qwen3-tts-tokenizer.decoder." if codec else "qwen3-tts."+a.stack+".")+key)
         if field is None or len(field.data)!=1:
             raise ValueError("missing scalar model metadata: "+key)
         return field.parts[field.data[0]].item()
-    d=int(meta("embedding_length")); ff=int(meta("feed_forward_length"))
-    nq=int(meta("attention.head_count")); nk=int(meta("attention.head_count_kv")); hd=int(meta("attention.key_length"))
-    total=int(meta("block_count")); layers=a.layers or total
-    eps=float(meta("attention.layer_norm_rms_epsilon")); theta=float(meta("rope.freq_base"))
+    d=int(meta("hidden_size" if codec else "embedding_length")); ff=int(meta("intermediate_size" if codec else "feed_forward_length"))
+    nq=int(meta("num_attention_heads" if codec else "attention.head_count")); nk=int(meta("num_key_value_heads" if codec else "attention.head_count_kv")); hd=int(meta("head_dim" if codec else "attention.key_length"))
+    total=int(meta("num_hidden_layers" if codec else "block_count")); layers=a.layers or total
+    eps=float(meta("rms_norm_eps" if codec else "attention.layer_norm_rms_epsilon")); theta=float(meta("rope_theta" if codec else "rope.freq_base"))
+    window=int(meta("sliding_window")) if codec else a.rows
     if not (1<=a.rows<=8 and 1<=layers<=total<=48 and nq%nk==0 and hd%2==0 and eps>0 and theta>0):
         raise ValueError("unsupported stack geometry")
     index={t["name"]:t for t in ranges.qwen(a.model)["tensors"]}
-    head=a.stack+(".codec_head.weight" if a.stack=="talker" else ".lm_head.0.weight")
+    prefix_base="tok_dec.pre_tfm" if codec else a.stack
+    head=prefix_base+(".output_proj.weight" if codec else ".codec_head.weight" if a.stack=="talker" else ".lm_head.0.weight")
     vocab,head_width=index[head]["shape"]
     if head_width!=d: raise ValueError("head width")
-    x=(np.sin(np.arange(a.rows*d,dtype=np.float64)*.017)*.15).reshape(a.rows,d).astype("<f4")
+    input_width=index[prefix_base+".input_proj.weight"]["shape"][1] if codec else d
+    x=(np.sin(np.arange(a.rows*input_width,dtype=np.float64)*.017)*.15).reshape(a.rows,input_width).astype("<f4")
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve()==a.model.resolve(): raise ValueError("output aliases checkpoint")
     with a.model.open("rb") as model,a.output.open("wb") as out:
-        out.write(struct.pack("<8s8I2f",b"RFQST01\0",a.rows,d,ff,nq,nk,hd,layers,vocab,eps,theta))
+        out.write(struct.pack("<8s8I2f",b"RFQST02\0" if codec else b"RFQST01\0",a.rows,d,ff,nq,nk,hd,layers,vocab,eps,theta))
+        if codec: out.write(struct.pack("<II",input_width,window))
         def emit(v): out.write(np.asarray(v,dtype="<f4").tobytes())
         emit(x)
         def tensor(name,shape,projection=False):
@@ -73,31 +78,39 @@ def main():
         def rotate(x):
             u,v=np.split(x,2,axis=-1)
             return np.concatenate((u*cos-v*sin,u*sin+v*cos),axis=-1)
+        if codec:
+            x=proj(x,prefix_base+".input_proj.weight",d)+tensor(prefix_base+".input_proj.bias",(d,))
         for i in range(layers):
-            prefix=f"{a.stack}.blk.{i}."
+            prefix=f"{prefix_base}.blk.{i}."
             h=norm(x,tensor(prefix+"attn_norm.weight",(d,)))
             q=proj(h,prefix+"attn_q.weight",nq*hd).reshape(a.rows,nq,hd)
             k=proj(h,prefix+"attn_k.weight",nk*hd).reshape(a.rows,nk,hd)
             v=proj(h,prefix+"attn_v.weight",nk*hd).reshape(a.rows,nk,hd)
-            q=rotate(norm(q,tensor(prefix+"attn_q_norm.weight",(hd,))))
-            k=rotate(norm(k,tensor(prefix+"attn_k_norm.weight",(hd,))))
+            q=rotate(q if codec else norm(q,tensor(prefix+"attn_q_norm.weight",(hd,))))
+            k=rotate(k if codec else norm(k,tensor(prefix+"attn_k_norm.weight",(hd,))))
             k=np.repeat(k,nq//nk,axis=1);v=np.repeat(v,nq//nk,axis=1)
             q,k,v=[z.transpose(1,0,2) for z in (q,k,v)]
             scores=q@k.transpose(0,2,1)/np.sqrt(hd)
-            scores=np.where(np.tri(a.rows,dtype=bool)[None,:,:],scores,-np.inf)
+            delta=np.arange(a.rows)[:,None]-np.arange(a.rows)[None,:]
+            scores=np.where(((delta>=0)&(delta<window))[None,:,:],scores,-np.inf)
             prob=np.exp(scores-scores.max(axis=-1,keepdims=True))
             prob/=prob.sum(axis=-1,keepdims=True)
             attended=(prob@v).transpose(1,0,2).reshape(a.rows,nq*hd).astype(np.float32)
-            x=x+proj(attended,prefix+"attn_output.weight",d)
+            projected=proj(attended,prefix+"attn_output.weight",d)
+            if codec: projected=projected*tensor(prefix+"attn_scale",(d,))
+            x=x+projected
             h=norm(x,tensor(prefix+"ffn_norm.weight",(d,)))
             gate=proj(h,prefix+"ffn_gate.weight",ff)
             up=proj(h,prefix+"ffn_up.weight",ff)
             silu=gate/(1+np.exp(-np.clip(gate,-80,80)))
-            x=(x+proj(silu*up,prefix+"ffn_down.weight",d)).astype(np.float32)
+            projected=proj(silu*up,prefix+"ffn_down.weight",d)
+            if codec: projected=projected*tensor(prefix+"ffn_scale",(d,))
+            x=(x+projected).astype(np.float32)
             emit(x)
             print(f"qwen_reference_layer={i} stack={a.stack}",flush=True)
-        h=norm(x,tensor(a.stack+".output_norm.weight",(d,)))
-        logits=proj(h[-1:],head,vocab)
+        h=norm(x,tensor(prefix_base+(".norm.weight" if codec else ".output_norm.weight"),(d,)))
+        logits=proj(h if codec else h[-1:],head,vocab)
+        if codec: logits=logits+tensor(prefix_base+".output_proj.bias",(vocab,))
         emit(h);emit(logits)
     print(f"qwen_stack_fixture=yes stack={a.stack} layers={layers} rows={a.rows} heads={nq}/{nk} head_dim={hd}",flush=True)
 
