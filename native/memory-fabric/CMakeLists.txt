@@ -107,3 +107,13 @@ add_test(NAME memory-fabric-tensor-range-dependencies COMMAND roots-tensor-range
 add_executable(roots-tiered-residency-check tiered-residency-check.cpp)
 target_link_libraries(roots-tiered-residency-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-tiered-residency COMMAND roots-tiered-residency-check)
+
+# Native NVIDIA driver only. Independent of Vulkan, cudart and nvcc.
+option(ROOTS_MEMORY_FABRIC_CUDA_DRIVER "Build direct CUDA driver residency/compute test" OFF)
+if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+  find_package(CUDAToolkit REQUIRED)
+  add_executable(roots-native-cuda-residency-check native-cuda-residency-check.cpp)
+  target_link_libraries(roots-native-cuda-residency-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
+  add_test(NAME memory-fabric-native-cuda-residency COMMAND roots-native-cuda-residency-check)
+  set_tests_properties(memory-fabric-native-cuda-residency PROPERTIES SKIP_RETURN_CODE 77)
+endif()
