@@ -212,4 +212,51 @@ st.global.f32 [%d1],%f2;)PTX");
     return s;
 }
 
+inline constexpr const char* token_gather_ptx=R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry token_gather(.param .u64 dst,.param .u64 table,.param .u64 token,.param .u32 rows,.param .u32 width){
+.reg .pred %p<5>;
+.reg .b32 %r<10>;
+.reg .b64 %d<10>;
+.reg .f32 %f<3>;
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[table];
+ld.param.u64 %d2,[token];
+ld.param.u32 %r0,[rows];
+ld.param.u32 %r1,[width];
+mov.u32 %r2,%ctaid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r2,256,%r3;
+setp.ge.u32 %p0,%r4,%r1;
+@%p0 bra DONE;
+ld.global.f32 %f0,[%d2];
+testp.finite.f32 %p1,%f0;
+@!%p1 bra INVALID;
+setp.lt.f32 %p1,%f0,0f00000000;
+@%p1 bra INVALID;
+cvt.rn.f32.u32 %f1,%r0;
+setp.ge.f32 %p1,%f0,%f1;
+@%p1 bra INVALID;
+cvt.rzi.u32.f32 %r5,%f0;
+cvt.rn.f32.u32 %f1,%r5;
+setp.ne.f32 %p1,%f0,%f1;
+@%p1 bra INVALID;
+mad.lo.u32 %r6,%r5,%r1,%r4;
+mul.wide.u32 %d3,%r6,4;
+add.u64 %d3,%d1,%d3;
+ld.global.f32 %f2,[%d3];
+bra STORE;
+INVALID:
+mov.b32 %f2,0x7fc00000;
+STORE:
+mul.wide.u32 %d4,%r4,4;
+add.u64 %d4,%d0,%d4;
+st.global.f32 [%d4],%f2;
+DONE:
+ret;
+}
+)PTX";
+
 }
