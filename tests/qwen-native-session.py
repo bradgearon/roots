@@ -175,6 +175,9 @@ class Acoustic:
             self.languages=dict(zip((name.lower() for name in names),ids))
             self.capacity=capacity
             self.prefix_language=None;self.prefix_count=0
+            self.prefix_embeddings={}
+            self.projected_role=self.project([int(model.scalar("qwen3-tts.text.im_start_id"))]+self.bpe.encode("assistant\n"))
+            if self.projected_role.shape[0]!=3: raise ValueError("unexpected Qwen role tokenization")
         except BaseException:
             self.stack.close();raise
     def project(self,ids):
@@ -183,15 +186,16 @@ class Acoustic:
         h=h/(1+np.exp(-np.clip(h,-80,80)))
         return (h@self.text2.T+self.text2b).astype(np.float32)
     def prompt(self,text,language):
-        role=[self.bpe.vocab["<|im_start|>"]]+self.bpe.encode("assistant\n")
-        if len(role)!=3: raise ValueError("unexpected Qwen role tokenization")
         ids=self.bpe.encode(text)
         if not ids: raise ValueError("empty text")
         c=self.cs;t=self.special;table=self.tables[0]
-        prefix=[c["nothink"],c["think_bos"],c["think_eos"]] if language=="auto" else [c["think"],c["think_bos"],self.languages[language],c["think_eos"]]
-        rows=list(self.project(role))
-        rows.extend(t["pad"]+table[i] for i in prefix)
-        rows.extend((t["pad"]+self.voice,t["bos"]+table[c["pad"]]))
+        if language not in self.prefix_embeddings:
+            prefix=[c["nothink"],c["think_bos"],c["think_eos"]] if language=="auto" else [c["think"],c["think_bos"],self.languages[language],c["think_eos"]]
+            rows=list(self.projected_role)
+            rows.extend(t["pad"]+table[i] for i in prefix)
+            rows.extend((t["pad"]+self.voice,t["bos"]+table[c["pad"]]))
+            self.prefix_embeddings[language]=tuple(rows)
+        rows=self.prefix_embeddings[language]
         tail=list(self.project(ids)+table[c["pad"]])
         tail.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
         return rows,tail
@@ -207,7 +211,8 @@ class Acoustic:
         indices=np.argpartition(z,-min(topk,len(z)))[-min(topk,len(z)):]
         p=np.exp((z[indices]-z[indices].max())/temp);p/=p.sum()
         return int(rng.choice(indices,p=p))
-    def generate(self,text,language="english",max_frames=128,seed=42):
+    def generate(self,text,language="english",max_frames=128,seed=42,min_frames=0):
+        if not 0<=min_frames<=max_frames: raise ValueError("generation frame bounds")
         start=time.perf_counter();prefix,prompt=self.prompt(text,language)
         if len(prefix)+len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
         first=None;stop="limit"
@@ -219,7 +224,7 @@ class Acoustic:
         rng=np.random.default_rng(seed);frames=[];seen=[]
         for x in prompt: h,scores=self.talker.step(x)
         for i in range(max_frames):
-            eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score
+            eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score if i>=min_frames else -np.inf
             c0=self.sample(scores,rng,repeat=seen)
             if c0==eos:
                 stop="eos";break
@@ -283,15 +288,19 @@ class TTS:
             self.requests=0
             # Real text passes through every component before readiness.
             print("qwen_tts_startup_stage=warm_utterance",flush=True)
-            warm,stats=self.synthesize("Hello.",seed=3)
+            warm,stats=self.synthesize("Hello.",seed=3,warmup=True)
             if not len(warm) or not np.isfinite(warm).all() or np.max(np.abs(warm))<1e-7:
                 raise RuntimeError("end-to-end warmup failed")
             self.requests=0
         except BaseException:
             self.stack.close();raise
-    def synthesize(self,text,seed=42):
+    def synthesize(self,text,seed=42,warmup=False):
         start=time.perf_counter()
-        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed)
+        # Force two acoustic frames only for startup qualification. Every
+        # predictor head and a subsequent talker decode must execute.
+        # Normal requests keep the original EOS policy.
+        limit=min(2,self.frames) if warmup else self.frames
+        codes,stats=self.acoustic.generate(text,max_frames=limit,seed=seed,min_frames=limit if warmup else 0)
         if not len(codes): raise RuntimeError("no acoustic frames generated")
         padded=np.zeros((self.frames,16),dtype=np.float32);padded[:len(codes)]=codes
         mid=time.perf_counter()
