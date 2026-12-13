@@ -10,6 +10,10 @@
 #include <fstream>
 #include <cstdio>
 #include <exception>
+#include <future>
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+#include <cuda.h>
+#endif
 
 namespace {
 using namespace roots::llama_adapter;
@@ -20,7 +24,7 @@ struct options {
     bool quiet=false;
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
-    bool adaptive_vmm=false;
+    bool adaptive_vmm=false,shared_prefetch=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -33,7 +37,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -45,6 +49,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--shared-prefetch")o.shared_prefetch=number(v,0,1)!=0;
         else if(k=="--shared-vmm-mib")o.shared_vmm_mib=number(v,1,16384);
         else if(k=="--stream-layer-a")o.stream_layer_a=number(v,0,255);
         else if(k=="--stream-park-b")o.stream_park_b=number(v,0,1)!=0;
@@ -72,6 +77,7 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.shared_prefetch&&!o.shared_vmm_mib)throw std::invalid_argument("prefetch requires shared VMM");
     if(o.shared_vmm_mib){
 #ifndef ROOTS_LLAMA_WEIGHT_VMM
         throw std::invalid_argument("shared residency requires ROOTS_LLAMA_VMM=ON");
@@ -359,6 +365,9 @@ void interleave(const options& o){
     for(int round=1;round<=o.repeat;++round){
         auto start=clock_type::now();
         size_t requests=0,hits=0,evictions=0,restores=0;
+        size_t prefetch_submitted=0,prefetch_blocked=0,prefetch_consumed=0;
+        double prefetch_worker_ms=0,prefetch_wait_ms=0,prefetch_overlap_ms=0;
+        live_session* prefetched=nullptr;
         uint64_t peak=0;
         double admission_ms=0;
         auto admit=[&](live_session* session){
@@ -370,7 +379,10 @@ void interleave(const options& o){
             auto occupied=victim->selected_backed();
             const auto wanted=session->selected_charge();
             if(current!=0&&current!=wanted)throw std::runtime_error("partial selected backing");
-            if(current==wanted)++hits;
+            if(current==wanted){
+                if(prefetched==session){++restores;++prefetch_consumed;prefetched=nullptr;}
+                else ++hits;
+            }
             else{
                 if(occupied>shared_budget-wanted){
                     victim->park_selected();++evictions;
@@ -386,7 +398,68 @@ void interleave(const options& o){
             admission_ms+=ms(begin);
         };
         if(shared_budget)for(auto* session:sessions)session->begin_residency_round();
-        for(auto* session:sessions){admit(session);session->reset();}
+        bool prefills_done=false;
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(o.shared_prefetch){
+            // A parked set can be restored concurrently only if its FULL
+            // physical charge fits alongside the active set. With two
+            // sessions this normally happens once, at initial admission.
+            live_session* missing=nullptr;
+            live_session* resident=nullptr;
+            if(!a.selected_backed()&&other.selected_backed()==other.selected_charge()){
+                missing=&a;resident=&other;
+            }else if(!other.selected_backed()&&a.selected_backed()==a.selected_charge()){
+                missing=&other;resident=&a;
+            }
+            if(missing){
+                if(resident->selected_backed()>shared_budget-missing->selected_charge()){
+                    ++prefetch_blocked;
+                }else{
+                    // Both objects stay alive until the worker is joined.
+                    // The CUDA primary context is current on this thread
+                    // after the VMM setup; explicitly attach it to the worker.
+                    CUcontext cuda_context=nullptr;
+                    if(cuCtxGetCurrent(&cuda_context)!=CUDA_SUCCESS||!cuda_context)
+                        throw std::runtime_error("prefetch requires a current CUDA context");
+                    struct interval {clock_type::time_point start,end;};
+                    const auto submit=clock_type::now();
+                    auto future=std::async(std::launch::async,[missing,cuda_context](){
+                        if(cuCtxPushCurrent(cuda_context)!=CUDA_SUCCESS)
+                            throw std::runtime_error("prefetch CUDA context attach failed");
+                        struct guard {
+                            ~guard(){CUcontext popped=nullptr;if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::terminate();}
+                        } context_guard;
+                        const auto start=clock_type::now();
+                        missing->resume_selected();
+                        return interval{start,clock_type::now()};
+                    });
+                    ++prefetch_submitted;
+                    admission_ms+=ms(submit);
+                    // Do NOT call admit() while the worker owns missing:
+                    // admit inspects both sessions' mapping counters.
+                    // Resident was fully backed and the missing charge was
+                    // reserved against the cap before launching the worker.
+                    ++requests;++hits;
+                    const auto compute_start=clock_type::now();
+                    resident->reset();
+                    const auto compute_end=clock_type::now();
+                    const auto wait=clock_type::now();
+                    const auto worker=future.get();
+                    prefetch_wait_ms=ms(wait);
+                    admission_ms+=prefetch_wait_ms;
+                    prefetch_worker_ms=std::chrono::duration<double,std::milli>(worker.end-worker.start).count();
+                    const auto overlap_start=std::max(worker.start,compute_start);
+                    const auto overlap_end=std::min(worker.end,compute_end);
+                    if(overlap_end>overlap_start)
+                        prefetch_overlap_ms=std::chrono::duration<double,std::milli>(overlap_end-overlap_start).count();
+                    prefetched=missing;
+                    admit(missing);missing->reset();
+                    prefills_done=true;
+                }
+            }
+        }
+#endif
+        if(!prefills_done)for(auto* session:sessions){admit(session);session->reset();}
         size_t slices=0,switches=0;live_session* previous=nullptr;
         for(;;){
             bool pending=false;
@@ -403,7 +476,7 @@ void interleave(const options& o){
         }
         if(shared_budget){
             const bool both_fit=a.selected_charge()<=shared_budget-other.selected_charge();
-            if(requests!=hits+restores||requests!=slices+2||peak>shared_budget||
+            if(prefetched||prefetch_submitted!=prefetch_consumed||requests!=hits+restores||requests!=slices+2||peak>shared_budget||
                (both_fit&&(evictions||a.selected_backed()!=a.selected_charge()||
                 other.selected_backed()!=other.selected_charge()||(round>1&&restores)))||
                (!both_fit&&(!evictions||!restores)))
@@ -412,6 +485,10 @@ void interleave(const options& o){
                 <<" peak_backed_bytes="<<peak<<" final_backed_bytes="<<a.selected_backed()+other.selected_backed()
                 <<" requests="<<requests<<" hits="<<hits<<" evictions="<<evictions<<" restores="<<restores
                 <<" admission_ms="<<admission_ms<<" both_fit="<<(both_fit?"yes":"no")<<std::endl;
+            if(o.shared_prefetch)std::cout<<"live_shared_prefetch validated=yes round="<<round
+                <<" submitted="<<prefetch_submitted<<" consumed="<<prefetch_consumed
+                <<" blocked_by_budget="<<prefetch_blocked<<" worker_ms="<<prefetch_worker_ms
+                <<" wait_ms="<<prefetch_wait_ms<<" host_overlap_ms="<<prefetch_overlap_ms<<std::endl;
         }
         std::cout<<"live_interleave round="<<round<<" wall_ms="<<elapsed<<" slices="<<slices<<" switches="<<switches
             <<" generated="<<a.tokens().size()+other.tokens().size()

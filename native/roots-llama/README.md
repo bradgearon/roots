@@ -240,3 +240,25 @@ separately and included in round wall time, not active generation time.
 The scheduler is synchronous, two-session and FFN-granular, not whole-model
 or global GPU capacity management. No upstream rebuild is needed beyond
 the already enabled VMM backend.
+
+### Capacity-checked asynchronous initial lookahead
+
+Add `--shared-prefetch 1` to either shared VMM budget control. If one
+session is parked and the full charge fits alongside the resident
+session, a worker attaches to the current CUDA context and restores
+the missing weights while the resident session performs prefill.
+This deliberately reverses the two independent prefills in that case,
+then joins the worker before inspecting or executing the restored
+session. Existing token slice order is unchanged. The worker is joined
+even on unwinding (std::async future lifetime); no concurrent access to
+the restored session occurs before joining. The cap is checked before
+submission and again before consumption. A 96 MiB cap blocks prefetch
+because two 66 MiB sets cannot coexist. The 160 MiB cap should permit
+one asynchronous restore in round one, with no further restores once
+warm. The scheduler does not attempt to overlap an eviction with an
+active consumer. The worker uses the existing synchronous per-thread
+CUDA uploads, not a new DMA engine. Reported host_overlap_ms is the
+intersection of worker and prefill wall-clock intervals, not measured
+GPU DMA/kernel concurrency. Compare round wall times; prefill order
+and driver contention can influence them. No generated CUDA source
+changes are required.
