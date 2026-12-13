@@ -1008,6 +1008,18 @@ Edit-Source 'src/llama-model.cpp' 'WDS Vulkan pool release:' {
 '@
     $s
 }
+Copy-Changed (Join-Path $native 'roots-q6-pair-check.cpp') (Join-Path $source 'src/roots-q6-pair-check.cpp')
+Edit-Source 'src/CMakeLists.txt' 'add_executable(roots-q6-pair-check' {
+    param($s)
+    $s+@'
+
+if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_executable(roots-q6-pair-check EXCLUDE_FROM_ALL roots-q6-pair-check.cpp)
+    target_compile_features(roots-q6-pair-check PRIVATE cxx_std_17)
+    target_link_libraries(roots-q6-pair-check PRIVATE ggml)
+endif()
+'@
+}
 Edit-Source 'src/CMakeLists.txt' 'add_executable(roots-vulkan-residency-check' {
     param($s)
     $s+@'
