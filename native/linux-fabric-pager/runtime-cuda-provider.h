@@ -4,6 +4,7 @@
 #include "../memory-fabric/fabric-assembly.h"
 #include "runtime-matrix-ptx.h"
 #include "runtime-address-ptx.h"
+#include "runtime-mixed-ptx.h"
 #include <array>
 #include <dlfcn.h>
 #include <iostream>
@@ -23,6 +24,8 @@ struct cuda_api {
     static_assert(sizeof(table_entry)==16);
     void* address_module=nullptr;void* address_affine=nullptr;void* address_sum=nullptr;
     deviceptr address_table=0,address_scalar=0;
+    void* mixed_module=nullptr;void* mixed_kernel=nullptr;
+    deviceptr mixed_table=0,mixed_results=0;
     std::vector<table_entry> address_cached;
     std::vector<std::array<uint64_t,2>> address_identities;
     void* matrix_tensor_module=nullptr;void* matrix_tensor_kernel=nullptr;
@@ -210,6 +213,92 @@ DONE:
             if(sync()!=0)std::abort();
             throw;
         }
+    }
+    struct mixed_op {uint32_t opcode,mul,add,slot;};
+    struct mixed_execution {
+        double setup_ms=0,execution_ms=0;
+        bool cache_hit=false;
+        unsigned launches=0,blocks=0;
+        bytes descriptor_upload_bytes=0,scalar_readback_bytes=0;
+        std::vector<uint64_t> results;
+    };
+    static mixed_execution execute_mixed(const std::vector<fabric::native_span>& spans,
+            const std::vector<fabric::native_binding>& bindings,const std::vector<mixed_op>& ops,size_t result_count){
+        if(spans.empty()||spans.size()>1024||spans.size()!=bindings.size()||
+           spans.size()!=ops.size()||result_count>1024)throw std::invalid_argument("mixed table geometry");
+        struct descriptor {deviceptr pointer;uint32_t words,op,mul,add,slot,reserved;};
+        static_assert(sizeof(descriptor)==32);
+        auto& api=*dynamic_cast<cuda_allocation&>(*spans.front().data).api_;
+        std::vector<descriptor> table;table.reserve(spans.size());
+        uint64_t max_words=0,total=0;
+        for(size_t i=0;i<spans.size();++i){
+            const auto& s=spans[i];const auto& b=bindings[i];const auto& o=ops[i];
+            auto& a=dynamic_cast<cuda_allocation&>(*s.data);
+            check_range(a.n_,s.offset,s.length);
+            if(a.api_.get()!=&api||!s.length||s.offset%4||s.length%4||s.length/4>UINT32_MAX-262144ull||
+               b.length!=s.length||b.base.offset!=s.offset||o.opcode>3||
+               (o.opcode<2&&!b.writable)||(o.opcode>=2&&o.slot>=result_count)||
+               s.length>8ull*1024*1024*1024-total)throw std::invalid_argument("mixed table span");
+            total+=s.length;
+            auto words=static_cast<uint32_t>(s.length/4);
+            table.push_back({a.ptr_+s.offset,words,o.opcode,o.mul,o.add,o.slot,0});
+            max_words=std::max(max_words,uint64_t(words));
+        }
+        // Physical alias check also covers different local names referring
+        // to the same registration. Read/read sharing is allowed.
+        auto ordered=table;
+        std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.pointer<b.pointer;});
+        uint64_t read_end=0,write_end=0;
+        for(const auto& d:ordered){
+            const auto end=uint64_t(d.pointer)+uint64_t(d.words)*4;
+            if(d.pointer<write_end||(d.op<2&&d.pointer<read_end))
+                throw std::invalid_argument("mixed table overlapping write");
+            if(d.op<2)write_end=std::max(write_end,end);
+            else read_end=std::max(read_end,end);
+        }
+        using clock=std::chrono::steady_clock;
+        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
+        mixed_execution out;out.results.resize(result_count);
+        cuda_api::scope scope(api);
+        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
+        auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
+        auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
+        auto sync=api.symbol<result(*)()>("cuCtxSynchronize");
+        auto begin=clock::now();out.cache_hit=api.mixed_module!=nullptr;
+        if(!api.mixed_module){
+            void* mod=nullptr;void* fn=nullptr;deviceptr t=0,r=0;
+            cuda_check(load(&mod,roots::memory::mixed_batch::ptx));
+            try{
+                cuda_check(get(&fn,mod,"mixed_table"));
+                cuda_check(api.alloc(&t,1024*sizeof(descriptor)));
+                cuda_check(api.alloc(&r,1024*sizeof(uint64_t)));
+            }catch(...){
+                if(t&&api.free_mem(t)!=0)std::abort();
+                if(r&&api.free_mem(r)!=0)std::abort();
+                if(unload(mod)!=0)std::abort();
+                throw;
+            }
+            api.mixed_module=mod;api.mixed_kernel=fn;api.mixed_table=t;api.mixed_results=r;
+        }
+        try{
+            out.descriptor_upload_bytes=table.size()*sizeof(descriptor);
+            cuda_check(api.upload(api.mixed_table,table.data(),host_size(out.descriptor_upload_bytes)));
+            if(result_count)cuda_check(api.upload(api.mixed_results,out.results.data(),result_count*sizeof(uint64_t)));
+            out.setup_ms=ms(begin);
+            const auto blocks=static_cast<unsigned>(std::min<uint64_t>((max_words+255)/256,
+                std::max<uint64_t>(1,std::min<uint64_t>(128,2048/spans.size()))));
+            out.blocks=blocks*static_cast<unsigned>(spans.size());
+            auto t=api.mixed_table,r=api.mixed_results;void* args[]={&t,&r};
+            begin=clock::now();
+            cuda_check(launch(api.mixed_kernel,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
+            cuda_check(sync());
+            if(result_count){
+                out.scalar_readback_bytes=result_count*sizeof(uint64_t);
+                cuda_check(api.download(out.results.data(),r,host_size(out.scalar_readback_bytes)));
+            }
+            out.execution_ms=ms(begin);out.launches=1;return out;
+        }catch(...){if(sync()!=0)std::abort();throw;}
     }
     struct table_execution {
         linux_execution_router::native_result result{};
