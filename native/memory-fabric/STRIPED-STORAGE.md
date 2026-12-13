@@ -133,3 +133,28 @@ Poetic Quest: rebuild Vulkan, then run tests/devstral-striped-smoke.py --engine
 The explicit map and model pair must correspond to the exact original snapshot.
 Eligible native GPU startup publication reads from stripes; fallback and pinned
 host weights still read the original. No live NVMe paging or cross-process pool.
+
+### Read-only NVMe saturation diagnostic (Windows)
+
+The original probe drains every 64 MiB. The new probe-saturation command
+compares that batched baseline with one continuous overlapped read queue
+per shard, independently or simultaneously. Direct mode reads into
+ordinary aligned RAM without a CPU staging copy; staged mode measures
+an additional streaming publication copy. It checks I/O completion and
+length only, not weight content. Anonymous scratch pages are touched
+before timing; this setup is separately reported and is not model warmup.
+The full-sample RAM destination is diagnostic only (8 GiB total limit,
+4 GiB per lane). No writes, repartitioning or cache replacement.
+
+    roots-striped-hello probe-saturation <map> 1073741824 all 16 1024 direct
+    roots-striped-hello probe-saturation <map> 1073741824 0 8 8192 batched
+
+scripts/Test-StripedSaturation.ps1 sweeps depth/chunk settings on each
+lane and on all lanes together, saves raw logs and CSVs, and proposes
+relative stripe weights from the fastest concurrent configuration.
+Per-lane rates in simultaneous tests are average rates until each
+lane finishes; they are not an independent proof of sustained concurrent
+bandwidth. The aggregate uses total bytes divided by common wall time.
+The suggested weights must be validated by a later end-to-end layout
+test. Optional -Gpu runs the existing native Vulkan publication test
+separately. No production loader changes in this diagnostic.

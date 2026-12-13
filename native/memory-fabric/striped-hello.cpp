@@ -1,4 +1,5 @@
 #include "striped-storage.h"
+#include "striped-saturation.h"
 #ifdef ROOTS_STRIPED_VULKAN
 #include "vulkan-provider.h"
 #include "vulkan-copy.h"
@@ -227,6 +228,10 @@ static void probe_drives(const ss::layout& m,bytes sample){
 int main(int argc,char** argv){
     try{
 #ifdef _WIN32
+        if(argc==8&&std::string(argv[1])=="probe-saturation"){
+            ss::probe_saturation(ss::read_map(argv[2]),std::stoull(argv[3]),argv[4],
+                host_size(std::stoull(argv[5])),host_size(std::stoull(argv[6])),argv[7]);return 0;
+        }
         if((argc==3||argc==4)&&std::string(argv[1])=="probe"){
             probe_drives(ss::read_map(argv[2]),argc==4?std::stoull(argv[3]):1024*ss::mib);return 0;
         }
@@ -290,6 +295,7 @@ int main(int argc,char** argv){
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
                  <<"       roots-striped-hello hello-gpu-native <workspace> (Windows Vulkan)"<<std::endl
                  <<"       roots-striped-hello load-gpu-native <manifest> <offset> <length> [total-slots chunk-MiB repeats queue prewarm]"<<std::endl
+                 <<"       roots-striped-hello probe-saturation <manifest> <sample-bytes> <lane|all> <depth> <chunk-KiB> <direct|staged|batched>"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl
                  <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes> [depth chunk-MiB]"<<std::endl
                  <<"       roots-striped-hello load-staged <manifest> <offset-bytes> <length-bytes>"<<std::endl
