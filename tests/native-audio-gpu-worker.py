@@ -100,6 +100,12 @@ def main():
                  "--stack",stack,"--rows","3","--output",fixture])
             run([BUILD/"Release/roots-qwen-native-stack-check.exe",model,fixture,"5"])
             print(f"grasshoppah_qwen_stack_validated=yes stack={stack}",flush=True)
+        dac_fixture=pathlib.Path(temp)/"dac.bin"
+        run([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,
+             "--rows","1","--output",dac_fixture])
+        run([exe,"--dac-fixture",dac_fixture,"3"])
+        print("grasshoppah_qwen_dac_validated=yes",flush=True)
+
     print("full_context_checkpoint_qualification_started=yes",flush=True)
     qualify_fixture(exe,FIXTURE,log.with_suffix(".checkpoint.log"),whisper)
     print("grasshoppah_checkpoint_context_validated=yes",flush=True)
