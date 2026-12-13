@@ -100,3 +100,16 @@ occurs. Both return phases must promote from retained RAM without reading
 source bytes; all intermediate values are independently checked. Executors
 and graphs are still scoped per phase. This qualifies source switching,
 not full-model sessions, live token generation or copy/compute overlap.
+
+## Heterogeneous fixture switching
+
+The same `--switch` command now accepts independently shaped fixtures,
+including different supported quantization formats, token counts and RMS
+epsilon. Each fixture owns its tensor program, oracle and source catalog.
+The shared RAM budget is the sum of both input sets; the VRAM weight budget
+is the larger input set with separate maximum scratch reservation. A smaller
+set may coexist with part of the larger set, so return phases check bounded
+nonzero promotion, no source reloads and no RAM eviction rather than forcing
+full reloads. Equal-size fixtures retain the strict original eviction test.
+Executors remain scoped to each phase; this does not establish full-model
+session persistence, stable graph pointers or asynchronous promotion.

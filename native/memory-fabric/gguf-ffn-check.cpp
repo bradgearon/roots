@@ -34,20 +34,31 @@ int main(int argc,char** argv){
         const bool persistent=argc==4&&!switching,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
-        const auto path=std::filesystem::u8path(argv[1]);
+        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+        struct item{address a;uint64_t bytes;bool writable;};
+        struct fixture{
+            std::filesystem::path path;
+            uint64_t m=0,h=0,f=0,budget=0,input_bytes=0,file_bytes=0;
+            t::dtype gt{},ut{},dt{};
+            t::program p;
+            std::vector<item> items;
+            std::vector<t::cuda_binding> bindings;
+            std::vector<std::vector<float>> oracle;
+            std::vector<std::string> keys;
+        };
+        auto load_fixture=[&](const std::filesystem::path& path){
+        fixture model;model.path=path;model.file_bytes=std::filesystem::file_size(path);
         reader r(path);char magic[8];r.read(magic,8);
         if(std::memcmp(magic,"RFFN001",8))throw std::invalid_argument("fixture magic");
-        uint64_t m=r.u32(),h=r.u32(),f=r.u32();
-        auto gt=t::ggml_dtype(r.u32()),ut=t::ggml_dtype(r.u32()),dt=t::ggml_dtype(r.u32());
+        const auto m=model.m=r.u32(),h=model.h=r.u32(),f=model.f=r.u32();
+        const auto gt=model.gt=t::ggml_dtype(r.u32()),ut=model.ut=t::ggml_dtype(r.u32()),dt=model.dt=t::ggml_dtype(r.u32());
         uint32_t eb=r.u32();float epsilon;std::memcpy(&epsilon,&eb,4);
         if(!m||m>128||!h||!f||h>t::max_work/f||m>t::max_work/std::max(h,f)||
            !t::is_quantized(gt)||!t::is_quantized(ut)||!t::is_quantized(dt)||!std::isfinite(epsilon)||epsilon<=0)
             throw std::invalid_argument("fixture geometry");
-        t::program p;p.work_budget=t::max_program_work;
-        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
-        uint64_t budget=0;
-        struct item{address a;uint64_t bytes;bool writable;};
-        std::vector<item> items;
+        auto& p=model.p;p.work_budget=t::max_program_work;
+        auto& budget=model.budget;
+        auto& items=model.items;
         auto view=[&](t::dtype type,uint64_t rows,uint64_t cols,bool writable,bool rank1=false){
             uint64_t bytes=t::storage_bytes(type,rows*cols);auto id=uint16_t(p.registers.size());
             p.registers.push_back({{uint64_t(id)+1,0,bytes},type,uint8_t(rank1?1:2),rank1?std::array<uint64_t,4>{cols,0,0,0}:std::array<uint64_t,4>{rows,cols,0,0}});
@@ -62,12 +73,13 @@ int main(int argc,char** argv){
         uint64_t expected=0;for(auto& i:items)expected+=i.bytes;
         if(expected!=r.remaining)throw std::invalid_argument("fixture byte extent");
         if(!tiered)mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
-        std::vector<t::cuda_binding> bindings;
-        std::vector<std::vector<float>> oracle;
+        auto& bindings=model.bindings;
+        auto& oracle=model.oracle;
         for(size_t j=0;j<items.size();++j){
             auto& i=items[j];
             if(!tiered){i.a=mem.allocate("gpu",i.bytes);bindings.push_back({j+1,i.a,i.bytes,i.writable});}
             if(!i.writable){
+                model.input_bytes+=i.bytes;
                 if(tiered){
                     if(i.bytes>r.remaining||!r.in.seekg(static_cast<std::streamoff>(i.bytes),std::ios::cur))
                         throw std::runtime_error("fixture weight extent");
@@ -84,7 +96,19 @@ int main(int argc,char** argv){
                 for(float v:oracle.back())if(!std::isfinite(v))throw std::invalid_argument("nonfinite fixture oracle");
             }
         }
-        auto run=[&](fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase){
+        return model;
+        };
+        auto a=load_fixture(std::filesystem::u8path(argv[1]));
+        std::optional<fixture> other;
+        if(switching){
+            const auto second=std::filesystem::u8path(argv[3]);
+            if(std::filesystem::equivalent(a.path,second))throw std::invalid_argument("switch requires distinct fixtures");
+            other.emplace(load_fixture(second));
+        }
+        auto run=[&](fixture& model,fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase){
+        const auto m=model.m,h=model.h,f=model.f;
+        const auto gt=model.gt,ut=model.ut,dt=model.dt;
+        auto& items=model.items;auto& oracle=model.oracle;auto& p=model.p;
         t::cuda_executor exec(ctx);
         const char* names[]={"norm","gate_product","up","down","residual"};
         auto scheduled=t::schedule_subgraph(p);
@@ -189,34 +213,21 @@ int main(int argc,char** argv){
             }
         }
         };
-        if(!tiered){run(mem,bindings,"resident");for(auto& i:items)mem.release(i.a);return 0;}
-        uint64_t input_bytes=0;for(size_t j=0;j<5;++j)input_bytes+=items[j].bytes;
-        const auto file_bytes=std::filesystem::file_size(path);
-        std::filesystem::path second;
-        std::vector<std::vector<float>> second_oracle;
-        if(switching){
-            second=std::filesystem::u8path(argv[3]);
-            if(std::filesystem::equivalent(path,second))throw std::invalid_argument("switch requires distinct fixtures");
-            reader first(path),other(second);
-            char h1[36],h2[36];first.read(h1,sizeof(h1));other.read(h2,sizeof(h2));
-            if(std::memcmp(h1,h2,sizeof(h1))||std::filesystem::file_size(second)!=file_bytes)
-                throw std::invalid_argument("switch fixtures require identical geometry, formats and epsilon");
-            if(input_bytes>other.remaining||!other.in.seekg(static_cast<std::streamoff>(input_bytes),std::ios::cur))
-                throw std::runtime_error("switch fixture input extent");
-            other.remaining-=input_bytes;
-            for(size_t j=5;j<items.size();++j){
-                second_oracle.emplace_back(host_size(items[j].bytes/4));
-                other.read(second_oracle.back().data(),items[j].bytes);
-                for(float v:second_oracle.back())if(!std::isfinite(v))throw std::invalid_argument("switch oracle nonfinite");
-            }
-            if(other.remaining)throw std::invalid_argument("switch fixture trailing data");
-        }
+        if(!tiered){run(a,mem,a.bindings,"resident");for(auto& i:a.items)mem.release(i.a);return 0;}
+        const auto input_bytes=a.input_bytes;
+        const auto other_bytes=other?other->input_bytes:0;
+        const auto ram_budget=input_bytes+other_bytes;
+        const auto weight_budget=std::max(input_bytes,other_bytes);
+        const auto scratch_reserve=std::max(a.budget-input_bytes,other?other->budget-other_bytes:uint64_t(0));
+        std::cout<<"gguf_cache ram_budget="<<ram_budget<<" weight_budget="<<weight_budget
+            <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes<<std::endl;
         auto engine=std::make_shared<native_cuda_engine>(ctx);
         using tier=tiered_residency::tier;
-        tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),input_bytes*(switching?2:1),
-            "gpu",std::make_shared<native_cuda_provider>(ctx,false),input_bytes,32,
-            [engine](fabric& f,const address& a,const address& b,bytes n){return engine->promote(f,a,b,n);},budget-input_bytes);
-        auto register_fixture=[&](const std::filesystem::path& path,const std::string& version){
+        tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),ram_budget,
+            "gpu",std::make_shared<native_cuda_provider>(ctx,false),weight_budget,32,
+            [engine](fabric& f,const address& a,const address& b,bytes n){return engine->promote(f,a,b,n);},scratch_reserve);
+        auto register_fixture=[&](fixture& model,const std::string& version){
+        const auto path=model.path;const auto file_bytes=model.file_bytes;
         cache.register_source(version,file_bytes,[path,file_bytes](fabric& f,const std::string& hw,bytes off,bytes n){
             if(std::filesystem::file_size(path)!=file_bytes)throw std::runtime_error("fixture changed");
             std::ifstream in(path,std::ios::binary);
@@ -230,17 +241,16 @@ int main(int argc,char** argv){
                 });return a;
             }catch(...){f.release(a);throw;}
         }).get();
-        std::vector<std::string> keys;uint64_t offset=36;
+        uint64_t offset=36;
         for(size_t j=0;j<5;++j){
-            keys.push_back(version+":input:"+std::to_string(j));
-            cache.register_region(keys.back(),version,offset,items[j].bytes,j).get();offset+=items[j].bytes;
+            model.keys.push_back(version+":input:"+std::to_string(j));
+            cache.register_region(model.keys.back(),version,offset,model.items[j].bytes,j).get();offset+=model.items[j].bytes;
         }
-        return keys;
         };
-        auto keys=register_fixture(path,"fixture:a");
-        std::vector<std::string> second_keys;
-        if(switching)second_keys=register_fixture(second,"fixture:b");
-        auto phase=[&](const char* label){
+        register_fixture(a,"fixture:a");
+        if(other)register_fixture(*other,"fixture:b");
+        auto phase=[&](fixture& model,const char* label){
+            auto& items=model.items;const auto& keys=model.keys;
             using clock=std::chrono::steady_clock;
             const auto begin=clock::now();
             const auto ingress_before=engine->stats();
@@ -251,11 +261,14 @@ int main(int argc,char** argv){
                 b.reserve(items.size());scratch.reserve(items.size()-v.size());
                 try{
                     for(size_t j=0;j<items.size();++j){
-                        if(j<v.size())items[j].a=v[j].location;
+                        if(j<v.size()){
+                            if(v[j].length!=items[j].bytes)throw std::runtime_error("fixture binding extent");
+                            items[j].a=v[j].location;
+                        }
                         else{items[j].a=f.allocate("gpu",items[j].bytes);scratch.push_back(items[j].a);}
                         b.push_back({j+1,items[j].a,items[j].bytes,items[j].writable});
                     }
-                    run(f,b,label);
+                    run(model,f,b,label);
                 }catch(...){for(auto a:scratch)f.release(a);throw;}
                 for(auto a:scratch)f.release(a);
             }).get();
@@ -274,32 +287,36 @@ int main(int argc,char** argv){
                 <<" device_evictions="<<m.device_evictions<<" ram_evictions="<<m.ram_evictions<<std::endl;
             return m;
         };
-        auto cold=phase("cold"),hot=phase("hot");
+        auto cold=phase(a,"cold"),hot=phase(a,"hot");
         if(cold.source_bytes!=input_bytes||cold.promoted_bytes!=input_bytes||
             hot.source_bytes!=cold.source_bytes||hot.promoted_bytes!=cold.promoted_bytes||
-            hot.device_hits!=cold.device_hits+keys.size())throw std::runtime_error("hot residency contract");
-        if(switching){
-            // Both sources stay in RAM; the weight cache fits only one.
-            // No explicit trim: eviction must happen during demand admission.
-            keys.swap(second_keys);oracle.swap(second_oracle);
-            auto b=phase("b_cold"),bh=phase("b_hot");
-            if(b.source_bytes!=2*input_bytes||b.promoted_bytes!=2*input_bytes||
-                b.device_evictions!=keys.size()||b.ram_evictions||
-                bh.promoted_bytes!=b.promoted_bytes||bh.device_hits!=b.device_hits+keys.size())
+            hot.device_hits!=cold.device_hits+a.keys.size())throw std::runtime_error("hot residency contract");
+        if(other){
+            // A smaller working set may coexist with some of the larger one.
+            // Assert byte accounting without requiring unnecessary evictions.
+            auto b=phase(*other,"b_cold"),bh=phase(*other,"b_hot");
+            if(b.source_bytes!=ram_budget||b.promoted_bytes!=ram_budget||
+                !b.device_evictions||b.ram_evictions||
+                bh.source_bytes!=b.source_bytes||bh.promoted_bytes!=b.promoted_bytes||
+                bh.device_hits!=b.device_hits+other->keys.size())
                 throw std::runtime_error("switch B residency contract");
-            keys.swap(second_keys);oracle.swap(second_oracle);
-            auto a2=phase("a_return");
-            keys.swap(second_keys);oracle.swap(second_oracle);
-            auto b2=phase("b_return");
-            if(a2.source_bytes!=2*input_bytes||b2.source_bytes!=a2.source_bytes||
-                a2.promoted_bytes!=3*input_bytes||b2.promoted_bytes!=4*input_bytes||
-                b2.provider_copy_bytes!=4*input_bytes||b2.device_evictions!=3*keys.size()||
-                b2.ram_evictions||b2.ram_bytes!=2*input_bytes||b2.device_bytes!=input_bytes)
+            auto a2=phase(a,"a_return"),b2=phase(*other,"b_return");
+            const auto ap=a2.promoted_bytes-bh.promoted_bytes;
+            const auto bp=b2.promoted_bytes-a2.promoted_bytes;
+            if(a2.source_bytes!=ram_budget||b2.source_bytes!=ram_budget||
+                !ap||ap>input_bytes||!bp||bp>other_bytes||
+                b2.provider_copy_bytes!=b2.promoted_bytes||
+                a2.device_evictions<=bh.device_evictions||b2.device_evictions<=a2.device_evictions||
+                b2.ram_evictions||b2.ram_bytes!=ram_budget||b2.device_bytes>weight_budget)
                 throw std::runtime_error("switch retained RAM contract");
+            // Preserve exact full-eviction acceptance for equal byte sizes.
+            if(input_bytes==other_bytes&&(ap!=input_bytes||bp!=other_bytes||
+                b2.device_evictions!=3*a.keys.size()||b2.device_bytes!=weight_budget))
+                throw std::runtime_error("equal-size switch contract");
             std::cout<<"gguf switch validated=yes"<<std::endl;return 0;
         }
         cache.trim(tier::device).get();
-        auto warm=phase("ram_repromotion");
+        auto warm=phase(a,"ram_repromotion");
         if(warm.source_bytes!=cold.source_bytes||warm.promoted_bytes!=2*input_bytes||
             warm.provider_copy_bytes!=2*input_bytes)throw std::runtime_error("RAM repromotion contract");
         std::cout<<"gguf tiered residency validated=yes"<<std::endl;return 0;
