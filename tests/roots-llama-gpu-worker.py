@@ -1,0 +1,80 @@
+"""Owner-only GRASSHOPPAH qualification. Model files stay on the worker."""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import re
+
+ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+BUILD = ROOT / "build" / "roots-llama-worker"
+UPSTREAM = pathlib.Path(os.environ.get("ROOTS_LLAMA_SOURCE") or r"U:\llama-roots-stock")
+SPARK = pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
+GEMMA = pathlib.Path(os.environ.get("ROOTS_LLAMA_GEMMA") or r"R:\models\llm\gemma-4-E4B-it-Q6_K.gguf")
+
+def main():
+    if sys.platform != "win32" or os.environ.get("RUNNER_NAME", "").upper() != "GRASSHOPPAH":
+        raise SystemExit("Only the authorized GRASSHOPPAH Windows worker may run")
+    print("worker_identity_validated=yes", flush=True)
+    for label, path in (("pinned source", UPSTREAM / "include" / "llama.h"),
+                        ("Spark GGUF", SPARK), ("Gemma GGUF", GEMMA)):
+        if not path.is_file():
+            raise SystemExit(f"{label} is not visible to the worker account; check repository path variables")
+    cmake = shutil.which("cmake") or r"C:\Program Files\CMake\bin\cmake.exe"
+    subprocess.run([cmake, "-S", str(ROOT / "native/roots-llama"), "-B", str(BUILD),
+                    "-G", "Visual Studio 17 2022", "-A", "x64",
+                    f"-DROOTS_LLAMA_SOURCE={UPSTREAM}", "-DROOTS_LLAMA_CUDA=ON",
+                    "-DROOTS_LLAMA_VMM=ON", "-DROOTS_LLAMA_LIVE_GRAPH=ON",
+                    "-DCMAKE_CUDA_ARCHITECTURES=120"], cwd=ROOT, check=True)
+    subprocess.run([cmake, "--build", str(BUILD), "--config", "Release",
+                    "--target", "roots-llama", "--parallel", "12"], cwd=ROOT, check=True)
+    exe = BUILD / "Release" / "roots-llama.exe"
+    env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")
+    common = ["--device","CUDA0","--gpu-layers","256","--gpu-layers-b","256",
+              "--context","1024","--tokens","16","--slice","4","--repeat","2",
+              "--threads","20","--threads-batch","24","--quiet","1",
+              "--prompt","Write a short C++ hello world."]
+    paging = ["--page-b","weights","--page-budget-b-mib","1024",
+              "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1"]
+    cases = [
+        ("packed", SPARK, paging + ["--page-pack-b","1"], ["live_page_pack","live_page","live_page_dma"]),
+        ("ffn", SPARK, ["--native-ffn-b","1"], ["live_native_ffn"]),
+        ("global", GEMMA, paging + ["--global-page-mib","1536","--page-pack-b","1"], ["live_global_page","live_page"]),
+    ]
+    local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
+    local.mkdir(parents=True, exist_ok=True)
+    failures = []
+    for label, model_a, args, required in cases:
+        print(f"qualification_started={label}", flush=True)
+        path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+".log")
+        markers = {}
+        parity = 0
+        with path.open("w", encoding="utf-8") as log:
+            with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
+                                   *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+                for line in proc.stdout:
+                    log.write(line)
+                    log.flush()
+                    line = line.strip()
+                    # Only diagnostics, no generated tokens or source paths.
+                    if line.startswith("live_generation "):
+                        print(line.split(" tokens=", 1)[0], flush=True)
+                    elif re.match(r"^live_(page|native|global|interleave)", line):
+                        print(line, flush=True)
+                    for marker in required:
+                        if line.startswith(marker+" validated=yes"):
+                            markers[marker] = markers.get(marker,0)+1
+                    if line.startswith("live_interleave round=") and "token_parity=yes" in line and "validated=yes" in line:
+                        parity += 1
+                code = proc.wait()
+        ok = code == 0 and parity == 2 and all(markers.get(m,0) >= (1 if m=="live_page_pack" else 2) for m in required)
+        print(f"qualification={label} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={parity}", flush=True)
+        if not ok:
+            failures.append(label)
+    if failures:
+        raise SystemExit("Failed qualification(s): "+", ".join(failures)+"; raw logs retained locally")
+    print("grasshoppah_live_llama_validated=yes", flush=True)
+
+if __name__ == "__main__":
+    main()
