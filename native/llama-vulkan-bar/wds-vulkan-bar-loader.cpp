@@ -10,6 +10,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <mutex>
 #include <cmath>
 #include <cerrno>
 #include <cstdint>
@@ -145,13 +146,14 @@ struct early_embedding_result {
     double start_ms=0,end_ms=0;
     std::vector<float> values;
 };
-early_embedding_result roots_compute_embedding(ggml_tensor* weight,int32_t token,
+early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::vector<int32_t>& tokens,
         std::chrono::steady_clock::time_point epoch) {
     const auto now_ms=[&]{return std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-epoch).count();};
     if(!weight||!weight->buffer||!weight->data||weight->op!=GGML_OP_NONE||
        weight->view_src||!ggml_is_matrix(weight)||!ggml_is_contiguous(weight)||
-       !ggml_backend_buffer_is_host(weight->buffer)||token<0||token>=weight->ne[1]||
+       !ggml_backend_buffer_is_host(weight->buffer)||tokens.empty()||tokens.size()>128||
+       std::any_of(tokens.begin(),tokens.end(),[&](int32_t t){return t<0||t>=weight->ne[1];})||
        weight->ne[0]<=0||weight->ne[0]>65536)
         throw std::runtime_error("early embedding weight/token eligibility");
     auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -162,7 +164,7 @@ early_embedding_result roots_compute_embedding(ggml_tensor* weight,int32_t token
     // Only the graph metadata, one token and one output row are allocated.
     ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead()+ggml_graph_overhead_custom(16,false)+4096,nullptr,true}));
     if(!ctx)throw std::runtime_error("early embedding graph context");
-    auto* ids=ggml_new_tensor_1d(ctx.get(),GGML_TYPE_I32,1);
+    auto* ids=ggml_new_tensor_1d(ctx.get(),GGML_TYPE_I32,tokens.size());
     auto* output=ggml_get_rows(ctx.get(),weight,ids);
     if(output->type!=GGML_TYPE_F32||!ggml_backend_supports_op(backend.get(),output))
         throw std::runtime_error("early embedding GET_ROWS unsupported");
@@ -170,13 +172,13 @@ early_embedding_result roots_compute_embedding(ggml_tensor* weight,int32_t token
     ggml_build_forward_expand(graph,output);
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(),backend.get()));
     if(!buffer)throw std::runtime_error("early embedding graph allocation");
-    ggml_backend_tensor_set(ids,&token,0,sizeof(token));
+    ggml_backend_tensor_set(ids,tokens.data(),0,tokens.size()*sizeof(int32_t));
     early_embedding_result result;
     result.start_ms=now_ms();
     if(ggml_backend_graph_compute(backend.get(),graph)!=GGML_STATUS_SUCCESS)
         throw std::runtime_error("early embedding graph execution");
     result.end_ms=now_ms();
-    result.values.resize(static_cast<size_t>(weight->ne[0]));
+    result.values.resize(static_cast<size_t>(weight->ne[0])*tokens.size());
     ggml_backend_tensor_get(output,result.values.data(),0,result.values.size()*sizeof(float));
     for(float v:result.values)if(!std::isfinite(v))throw std::runtime_error("early embedding nonfinite");
     return result;
@@ -189,6 +191,7 @@ struct raw_tensor_observer {
     size_t embedding_range=SIZE_MAX,embedding_pending=0;
     ggml_tensor* embedding=nullptr;
     int32_t embedding_token=1;
+    std::vector<int32_t> embedding_tokens;
     // Last member: the async future joins before the observer is destroyed,
     // including exception paths; model/weight owners outlive this scope.
     std::future<early_embedding_result> embedding_task;
@@ -206,10 +209,10 @@ struct raw_tensor_observer {
                 if(self.embedding_task.valid())throw std::logic_error("early embedding duplicate");
                 self.embedding_pending=self.dependencies.ranges_pending();
                 auto* weight=self.embedding;
-                const auto token=self.embedding_token;
+                const auto tokens=self.embedding_tokens.empty()?std::vector<int32_t>{self.embedding_token}:self.embedding_tokens;
                 const auto epoch=self.started;
-                self.embedding_task=std::async(std::launch::async,[weight,token,epoch]{
-                    return roots_compute_embedding(weight,token,epoch);
+                self.embedding_task=std::async(std::launch::async,[weight,tokens,epoch]{
+                    return roots_compute_embedding(weight,tokens,epoch);
                 });
             }
             return true;
@@ -1057,6 +1060,7 @@ struct wds_vulkan_bar_loader::impl {
                         for(size_t i=0;i<hosts.size();++i)
                             observer.dependencies.add({merged.size()+i},false);
                         if(enabled("WDS_NVME_EARLY_EMBEDDING")){
+                            observer.embedding_tokens=scope->early_prompt_tokens;
                             if(const char* value=std::getenv("WDS_NVME_EARLY_EMBEDDING_TOKEN")){
                                 char* end=nullptr;errno=0;
                                 const long parsed=std::strtol(value,&end,10);
@@ -1084,14 +1088,20 @@ struct wds_vulkan_bar_loader::impl {
                             if(status==1){
                                 // Compare a single computed output row after
                                 // ingress, not the model bytes or GPU memory.
-                                const auto reference=roots_compute_embedding(observer.embedding,observer.embedding_token,observer.started);
+                                const auto tokens=observer.embedding_tokens.empty()?std::vector<int32_t>{observer.embedding_token}:observer.embedding_tokens;
+                                const auto reference=roots_compute_embedding(observer.embedding,tokens,observer.started);
                                 const bool match=early.values==reference.values;
                                 const bool overlap=observer.embedding_pending>0&&early.start_ms<ingress_end;
                                 const bool retired_before_end=overlap&&early.end_ms<=ingress_end;
                                 std::fprintf(stderr,"roots early embedding graph: token=%d elements=%zu pending_at_submit=%zu start_ms=%.3f end_ms=%.3f ingress_end_ms=%.3f overlap=%d retired_before_end=%d match=%d reused=0\n",
-                                    observer.embedding_token,early.values.size(),observer.embedding_pending,early.start_ms,early.end_ms,ingress_end,
+                                    tokens.front(),early.values.size(),observer.embedding_pending,early.start_ms,early.end_ms,ingress_end,
                                     int(overlap),int(retired_before_end),int(match));
                                 if(!match)throw std::runtime_error("early embedding graph output mismatch");
+                                if(!observer.embedding_tokens.empty()&&retired_before_end){
+                                    scope->early_prompt_weight=observer.embedding;
+                                    scope->early_prompt_rows=early.values;
+                                    std::fprintf(stderr,"roots early prompt prepared: tokens=%zu elements=%zu\n",tokens.size(),early.values.size());
+                                }
                             }
                         }
                         if(status==1){
@@ -1594,6 +1604,34 @@ void wds_rootsmap_host_scope::require_publication() const {
 wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     if(task.valid())task.wait();
     roots_host_scope=previous;
+}
+namespace {
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; };
+struct roots_prompt_registry {
+    std::mutex mutex;
+    std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
+};
+roots_prompt_registry& prompt_registry(){static roots_prompt_registry r;return r;}
+}
+void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
+    if(!weight||weight!=early_prompt_weight||early_prompt_tokens.empty()||
+       early_prompt_rows.size()!=early_prompt_tokens.size()*static_cast<size_t>(weight->ne[0]))return;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows)};
+}
+bool wds_early_prompt_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,std::vector<float>* rows){
+    if(!weight||!tokens||!n||n>128)return false;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    const auto it=r.entries.find(weight);
+    if(it==r.entries.end()||it->second.tokens.size()!=n||
+       !std::equal(it->second.tokens.begin(),it->second.tokens.end(),tokens))return false;
+    if(rows)*rows=it->second.rows;
+    return true;
+}
+void wds_early_prompt_forget(const ggml_tensor* weight) noexcept {
+    if(!weight)return;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    r.entries.erase(weight);
 }
 bool wds_rootsmap_host_load_or_join(const llama_file & original,const std::vector<wds_rootsmap_host_range> & ranges){
     auto * scope=roots_host_scope;

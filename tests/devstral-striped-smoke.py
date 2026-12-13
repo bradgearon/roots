@@ -104,6 +104,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-prompt-reuse",action="store_true",help="Precompute exact completion prompt embeddings during ingress and select cached graph input")
     p.add_argument("--early-embedding-token",type=int,default=1,help="Token ID for the experimental embedding graph")
     p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
     p.add_argument("--inference-timestamps",action="store_true",help="Bounded GPU compute and DMA timestamps")
@@ -150,6 +151,10 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_prompt_reuse:
+        if chat_body is not None or a.normal_engine or not a.prompt or len(a.prompt.encode("utf-8"))>16384:
+            p.error("early prompt reuse requires a native plain completion prompt up to 16 KiB")
+        a.early_embedding=True
     if a.early_embedding and (not a.early_range_acquire or not a.shared_storage):
         p.error("--early-embedding requires --early-range-acquire and --shared-storage")
     if not 0<=a.early_embedding_token<=2147483647:
@@ -275,6 +280,8 @@ def main():
     env["WDS_NVME_EARLY_RANGE_ACQUIRE"]="1" if a.early_range_acquire else "0"
     env["WDS_NVME_EARLY_EMBEDDING"]="1" if a.early_embedding else "0"
     env["WDS_NVME_EARLY_EMBEDDING_TOKEN"]=str(a.early_embedding_token)
+    env.pop("WDS_NVME_EARLY_PROMPT",None)
+    if a.early_prompt_reuse: env["WDS_NVME_EARLY_PROMPT"]=a.prompt
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -589,6 +596,16 @@ def main():
     if a.early_embedding and not report["early_embedding_observed"]:
         report["fast_observed"]=False
         report["early_embedding_warning"]="Actual embedding execution before ingress completion not qualified."
+    report["early_prompt_reuse_requested"]=a.early_prompt_reuse
+    report["early_prompt_prepared_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
+        re.findall(r"roots early prompt prepared: tokens=(\d+) elements=(\d+)",text)]
+    report["early_prompt_reused_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
+        re.findall(r"roots early prompt reused: tokens=(\d+) elements=(\d+)",text)]
+    report["early_prompt_reuse_observed"]=bool(report["request_completed"] and report["early_embedding_observed"] and
+        any(row in report["early_prompt_prepared_rows"] for row in report["early_prompt_reused_rows"]))
+    if a.early_prompt_reuse and not report["early_prompt_reuse_observed"]:
+        report["fast_observed"]=False
+        report["early_prompt_reuse_warning"]="Exact prompt embedding input reuse not qualified."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]

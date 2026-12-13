@@ -45,6 +45,10 @@ struct wds_rootsmap_host_scope {
     std::future<bool> task;
     bool loaded=false, joined=false, shared_pending=false, shared_used=false;
     std::unordered_map<const ggml_tensor *,bool> publication;
+    std::vector<int32_t> early_prompt_tokens;
+    std::vector<float> early_prompt_rows;
+    const ggml_tensor* early_prompt_weight=nullptr;
+    void publish_early_prompt(const ggml_tensor* weight);
     void require_publication() const;
     std::chrono::steady_clock::time_point started;
     wds_rootsmap_host_scope(llama_model_loader &,const std::vector<ggml_context *> &,bool mlock);
@@ -54,6 +58,9 @@ struct wds_rootsmap_host_scope {
     bool active()const{return task.valid()||shared_pending;}
     bool join();
 };
+// Exact model-weight identity and full token sequence; no partial hits.
+bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
+void wds_early_prompt_forget(const ggml_tensor*) noexcept;
 bool wds_rootsmap_host_load_or_join(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;

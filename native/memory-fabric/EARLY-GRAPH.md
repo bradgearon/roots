@@ -82,3 +82,20 @@ not reuse the output in the request or execute transformer layers yet, and
 requires the embedding to be in the mixed host plan. The smoke test only
 qualifies the probe if the graph finishes before ingress ends and the
 computed results match. No GPU model readback is performed.
+
+## Exact prompt reuse (experimental)
+
+`--early-prompt-reuse` pretokenizes the known plain completion prompt with
+the model vocabulary, bounds it to 128 tokens, and computes the whole
+embedding batch while weights are arriving. An exact output comparison
+against the post-ingress gather is required before caching. The model
+publishes the cache after postprocessing and erases it at destruction.
+A matching unmodified Llama graph selects the existing raw embedding
+input branch, preserving the original token IDs for other inputs.
+Different tokens, mixed inputs, LoRA, embedding transforms/scales, and
+unsupported architectures fall back. Cached graphs are not reused;
+ordinary graphs are rebuilt if the cached branch is applicable.
+The report must show a completed request, early compute retirement, and
+matching prepared/reused row sizes. Compare generated token IDs against
+a normal control as an additional end-to-end check. No transformer
+execution is moved into ingress by this patch.

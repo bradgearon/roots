@@ -1392,3 +1392,96 @@ Edit-Source 'src/llama-model.cpp' 'roots_parallel_host_scope_v1.require_publicat
     wds_roots_startup_stage("weight_io_complete");
 '@
 }
+
+# Experimental exact-prompt embedding reuse. Only the selected graph path
+# changes; ordinary token, mixed, adapter and transform paths remain intact.
+Edit-Source 'src/llama-model.cpp' 'roots_early_prompt_tokens_v1' {
+    param($s)
+    $s=Replace-One $s '    wds_rootsmap_host_scope roots_parallel_host_scope_v1(ml,roots_host_contexts,use_mlock);' @'
+    wds_rootsmap_host_scope roots_parallel_host_scope_v1(ml,roots_host_contexts,use_mlock);
+    if (arch == LLM_ARCH_LLAMA && roots_parallel_host_scope_v1.active()) {
+        if (const char* prompt=std::getenv("WDS_NVME_EARLY_PROMPT")) {
+            if (*prompt && std::strlen(prompt)<=16384) {
+                auto roots_early_prompt_tokens_v1=vocab.tokenize(std::string(prompt),true,true);
+                if (!roots_early_prompt_tokens_v1.empty() && roots_early_prompt_tokens_v1.size()<=128)
+                    roots_parallel_host_scope_v1.early_prompt_tokens=std::move(roots_early_prompt_tokens_v1);
+            }
+        }
+    }
+'@
+    $s=Replace-One $s '    wds_roots_startup_stage("postprocessing_complete");' @'
+    wds_roots_startup_stage("postprocessing_complete");
+    roots_parallel_host_scope_v1.publish_early_prompt(tok_embd);
+'@
+    Replace-One $s 'llama_model::~llama_model() {' @'
+llama_model::~llama_model() {
+#ifdef WDS_LLAMA_VULKAN_BAR
+    wds_early_prompt_forget(tok_embd);
+#endif
+'@
+}
+Edit-Source 'src/llama-graph.h' 'roots_early_prompt_selected_v1' {
+    param($s)
+    Replace-One $s '    float scale_tok = 1.0f;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    const ggml_tensor* roots_early_prompt_weight=nullptr;
+    bool roots_early_prompt_selected_v1=false;
+#endif
+    float scale_tok = 1.0f;
+'@
+}
+Edit-Source 'src/llama-graph.cpp' 'roots_early_prompt_selected_v1' {
+    param($s)
+    $s=Replace-One $s '#include "llama-graph.h"' @'
+#include "llama-graph.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#endif
+'@
+    $s=Replace-One $s 'void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {' @'
+void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if (roots_early_prompt_selected_v1) {
+        std::vector<float> rows;
+        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
+            !wds_early_prompt_lookup(roots_early_prompt_weight,ubatch->token,ubatch->n_tokens,&rows) ||
+            !embd || rows.size()*sizeof(float)!=ggml_nbytes(embd))
+            throw std::runtime_error("early prompt graph input mismatch");
+        ggml_backend_tensor_set(embd,rows.data(),0,ggml_nbytes(embd));
+        std::fprintf(stderr,"roots early prompt reused: tokens=%u elements=%zu\n",
+            ubatch->n_tokens,rows.size());
+    }
+#endif
+'@
+    $s=Replace-One $s 'bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {' @'
+bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // A different select branch changes graph topology. Rebuild instead
+    // of using a reservation/previous graph with the wrong input path.
+    if (roots_early_prompt_selected_v1 ||
+        (roots_early_prompt_weight && !params.ubatch.embd && !params.ubatch.is_mixed() &&
+         wds_early_prompt_lookup(roots_early_prompt_weight,params.ubatch.token,params.ubatch.n_tokens,nullptr)))
+        return false;
+#endif
+'@
+    $s=Replace-One $s '    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);' @'
+    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // Preserve token semantics for all other graph inputs. Only unscaled,
+    // unmodified Llama embeddings can bypass GET_ROWS via raw embeddings.
+    if (arch==LLM_ARCH_LLAMA && n_embd_inp==n_embd && tok_scale==1.0f &&
+        hparams.f_embedding_scale==0.0f && loras && loras->empty() &&
+        (!hdmd || hdmd->inv.find(tok_embd)==hdmd->inv.end())) {
+        inp->roots_early_prompt_weight=tok_embd;
+        inp->roots_early_prompt_selected_v1=!ubatch.embd && !ubatch.is_mixed() &&
+            wds_early_prompt_lookup(tok_embd,ubatch.token,ubatch.n_tokens,nullptr);
+    }
+#endif
+'@
+    Replace-One $s '    const int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;' @'
+    int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if (inp->roots_early_prompt_selected_v1) idx=1;
+#endif
+'@
+}
