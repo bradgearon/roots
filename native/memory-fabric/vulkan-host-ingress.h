@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <thread>
+#include <condition_variable>
+#include <deque>
 namespace roots::memory {
 using range_retired_callback = std::function<void(std::size_t,bool)>;
 struct gpu_ingress_result : file_ingress_result {
@@ -55,7 +58,7 @@ class vulkan_host_ingress {
         bool busy=false;
     };
     std::array<wave,2> waves_{};
-    enum class slot_state {free,reading,copying};
+    enum class slot_state {free,reading,copying,host_copying};
     struct rolling_slot {
         wave gpu;
         HANDLE event=nullptr,file=INVALID_HANDLE_VALUE;
@@ -184,6 +187,54 @@ class vulkan_host_ingress {
         std::size_t next=0,reading=0,copying=0;
         bytes direct_host_bytes=0,direct_host_raw_bytes=0,staged_host_bytes=0;
         double host_copy_ms=0;
+        size_t host_copying=0,host_copy_peak=0,host_copy_jobs=0;
+        bytes host_async_bytes=0;
+        double host_copy_wait_ms=0;
+        const char* workers_env=std::getenv("WDS_NVME_HOST_COPY_WORKERS");
+        size_t worker_count=0;
+        if(mode==pass::combined&&workers_env&&*workers_env){
+            char* end=nullptr;
+            const auto n=std::strtoul(workers_env,&end,10);
+            if(*end||n>8)throw std::invalid_argument("host copy worker count");
+            worker_count=std::min<size_t>(n,depth);
+            if(!std::any_of(pieces.begin(),pieces.end(),[](const piece& p){return p.host_dest&&!p.direct_host;}))
+                worker_count=0;
+        }
+        // Workers copy immutable jobs; the ring owns all publication and slot transitions.
+        std::mutex host_mutex;
+        std::condition_variable host_cv;
+        struct host_job {size_t slot;unsigned char* dest;const unsigned char* source;size_t length;};
+        std::deque<host_job> host_jobs;
+        struct host_done {bool ready=false;double duration=0;};
+        std::array<host_done,wds_nvme::max_depth> host_completed{};
+        std::vector<std::thread> host_workers;
+        bool host_stop=false;
+        auto stop_host_workers=[&](){
+            {std::lock_guard<std::mutex> guard(host_mutex);host_stop=true;}
+            host_cv.notify_all();
+            for(auto& worker:host_workers)if(worker.joinable())worker.join();
+        };
+        auto run_host_worker=[&](){
+            for(;;){
+                host_job job{};
+                {
+                    std::unique_lock<std::mutex> guard(host_mutex);
+                    host_cv.wait(guard,[&]{return host_stop||!host_jobs.empty();});
+                    if(host_jobs.empty())return;
+                    job=host_jobs.front();host_jobs.pop_front();
+                }
+                const auto start=clock::now();
+                std::memcpy(job.dest,job.source,job.length);
+                MemoryBarrier();
+                const auto elapsed=ms(start);
+                {
+                    std::lock_guard<std::mutex> guard(host_mutex);
+                    host_completed[job.slot]={true,elapsed};
+                    // Signal under the completion lock; cannot signal a reused slot.
+                    (void)SetEvent(rolling_slots_[job.slot].event);
+                }
+            }
+        };
         const char* policy=std::getenv("WDS_NVME_STRIPED_SCHEDULE");
         size_t lane_count=0;
         bool eligible=mode==pass::combined&&!pieces.empty();
@@ -225,7 +276,7 @@ class vulkan_host_ingress {
         auto occupancy=[&]{
             r.peak_pending=std::max(r.peak_pending,reading);
             r.peak_gpu_pending=std::max(r.peak_gpu_pending,copying);
-            r.peak_slots_busy=std::max(r.peak_slots_busy,reading+copying);
+            r.peak_slots_busy=std::max(r.peak_slots_busy,reading+copying+host_copying);
             std::size_t io_bytes=0;
             for(std::size_t j=0;j<depth;++j)if(rolling_slots_[j].state==slot_state::reading)
                 io_bytes+=host_size(pieces[rolling_slots_[j].piece_index].length);
@@ -274,6 +325,11 @@ class vulkan_host_ingress {
             s.state=slot_state::copying;++copying;++r.gpu_submissions;
             r.gpu_submit_ms+=ms(t);occupancy();
         };
+        auto publish_host=[&](const piece& p){
+            r.host_bytes+=p.length;++r.host_requests;
+            (p.unbuffered?r.host_unbuffered:r.host_buffered)+=p.length;
+            published(p);
+        };
         auto complete_read=[&](std::size_t j,bool block){
             auto& s=rolling_slots_[j];const auto& p=pieces[s.piece_index];
             DWORD got=0;const auto t=clock::now();
@@ -293,6 +349,16 @@ class vulkan_host_ingress {
                     if(p.direct_host){
                         direct_host_bytes+=got;
                         if(p.unbuffered)direct_host_raw_bytes+=got;
+                    }else if(worker_count){
+                        if(!ResetEvent(s.event))throw std::runtime_error("reset host copy event");
+                        {
+                            std::lock_guard<std::mutex> guard(host_mutex);
+                            host_jobs.push_back({j,p.host_dest,host_+host_size(bytes(j)*chunk_),size_t(got)});
+                            s.state=slot_state::host_copying;++host_copying;++host_copy_jobs;
+                            host_copy_peak=std::max(host_copy_peak,host_copying);
+                        }
+                        host_cv.notify_one();occupancy();
+                        return true;
                     }else{
                         const auto copy_start=clock::now();
                         std::memcpy(p.host_dest,host_+host_size(bytes(j)*chunk_),got);
@@ -300,9 +366,7 @@ class vulkan_host_ingress {
                         staged_host_bytes+=got;
                     }
                     MemoryBarrier();
-                    r.host_bytes+=got;++r.host_requests;
-                    (p.unbuffered?r.host_unbuffered:r.host_buffered)+=got;
-                    published(p);
+                    publish_host(p);
                 }else submit_copy(j);
             }
             return true;
@@ -318,8 +382,25 @@ class vulkan_host_ingress {
             for(auto& s:rolling_slots_)s.state=slot_state::free;
         };
         try{
-            while(next<pieces.size()||reading||copying){
+            host_workers.reserve(worker_count);
+            for(size_t i=0;i<worker_count;++i)host_workers.emplace_back(run_host_worker);
+            while(next<pieces.size()||reading||copying||host_copying){
                 bool progress=false;
+                for(size_t j=0;j<depth;++j){
+                    auto& s=rolling_slots_[j];
+                    if(s.state!=slot_state::host_copying)continue;
+                    host_done done{};
+                    {
+                        std::lock_guard<std::mutex> guard(host_mutex);
+                        if(!host_completed[j].ready)continue;
+                        done=host_completed[j];host_completed[j]={};
+                    }
+                    const auto& p=pieces[s.piece_index];
+                    host_copy_ms+=done.duration;
+                    staged_host_bytes+=p.length;host_async_bytes+=p.length;
+                    publish_host(p);
+                    s.state=slot_state::free;--host_copying;progress=true;
+                }
                 for(std::size_t j=0;j<depth;++j){
                     auto& s=rolling_slots_[j];
                     if(s.state==slot_state::copying){
@@ -381,18 +462,23 @@ class vulkan_host_ingress {
                     std::array<VkFence,wds_nvme::max_depth> fences{};uint32_t count=0;
                     for(auto& s:rolling_slots_)if(s.state==slot_state::copying)fences[count++]=s.gpu.fence;
                     const auto t=clock::now();
-                    const auto status=vkWaitForFences(device_,count,fences.data(),VK_FALSE,reading?100000ull:UINT64_MAX);
+                    const auto status=vkWaitForFences(device_,count,fences.data(),VK_FALSE,(reading||host_copying)?100000ull:UINT64_MAX);
                     r.gpu_fence_wait_ms+=ms(t);
                     if(status==VK_TIMEOUT)++r.fence_timeouts;else vk_check(status);
-                }else if(reading){
+                }else if(reading||host_copying){
                     std::array<HANDLE,wds_nvme::max_depth> events{};DWORD count=0;
-                    for(auto& s:rolling_slots_)if(s.state==slot_state::reading)events[count++]=s.event;
-                    const auto t=clock::now();const DWORD status=WaitForMultipleObjects(count,events.data(),FALSE,INFINITE);
-                    r.wait_ms+=ms(t);
-                    if(status-WAIT_OBJECT_0>=count)throw std::runtime_error("rolling storage wait failed");
+                    for(auto& s:rolling_slots_)if(s.state==slot_state::reading||s.state==slot_state::host_copying)events[count++]=s.event;
+                    const auto t=clock::now();
+                    const DWORD status=WaitForMultipleObjects(count,events.data(),FALSE,host_copying?1:INFINITE);
+                    const auto elapsed=ms(t);
+                    if(host_copying)host_copy_wait_ms+=elapsed;else r.wait_ms+=elapsed;
+                    if(status!=WAIT_TIMEOUT&&status-WAIT_OBJECT_0>=count)throw std::runtime_error("rolling storage wait failed");
                 }
             }
-        }catch(...){cancel_and_join();throw;}
+            stop_host_workers();
+        }catch(...){
+            stop_host_workers();cancel_and_join();throw;
+        }
         if(mode==pass::combined && completed!=expected)throw std::runtime_error("incomplete destination publication");
         if(mode==pass::combined&&r.host_bytes){
             if(direct_host_bytes+staged_host_bytes!=r.host_bytes)
@@ -400,6 +486,12 @@ class vulkan_host_ingress {
             std::fprintf(stderr,"roots host ingress route: direct=%llu raw_direct=%llu staged=%llu copy_ms=%.3f\n",
                 (unsigned long long)direct_host_bytes,(unsigned long long)direct_host_raw_bytes,
                 (unsigned long long)staged_host_bytes,host_copy_ms);
+        }
+        if(worker_count){
+            if(host_async_bytes!=staged_host_bytes||host_copying)
+                throw std::runtime_error("async host copy accounting mismatch");
+            std::fprintf(stderr,"roots async host copy: workers=%zu jobs=%zu bytes=%llu peak=%zu copy_sum_ms=%.3f wait_ms=%.3f\n",
+                worker_count,host_copy_jobs,(unsigned long long)host_async_bytes,host_copy_peak,host_copy_ms,host_copy_wait_ms);
         }
         if(scheduler){
             for(size_t i=0;i<scheduler->size();++i){

@@ -13,8 +13,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
-    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire","direct-host","locality"),default="placement",
+    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress","acquire","direct-host","locality","host-copy"),default="placement",
                         help="Compare placement, reserve, activation readback, or ingress configuration")
+    parser.add_argument("--candidate-host-copy-workers",type=int,default=2)
     parser.add_argument("--candidate-rank-window",type=int,default=4)
     parser.add_argument("--candidate-depth",type=int,default=16)
     parser.add_argument("--candidate-chunk-kib",type=int,default=65536)
@@ -29,12 +30,15 @@ def main():
         parser.error("positive repeat and fixed GPU layer count required")
     if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine","--mistral3-reserve-fast") for x in args):
         parser.error("the paired harness owns placement, GPU count and output")
-    if a.stage in ("activation","ingress","acquire","direct-host","locality") and "--early-token-delivery" not in args:
+    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy") and "--early-token-delivery" not in args:
         parser.error("cold-start tests require --early-token-delivery")
-    if a.stage in ("activation","ingress","acquire","direct-host","locality") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
+    if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
         parser.error("cold-start tests require --early-kv-resident and --early-gpu-worker on both sides")
-    if a.stage in ("direct-host","locality") and not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")):
+    if a.stage in ("direct-host","locality","host-copy") and not all(flag in args for flag in ("--early-defer-activation","--early-async-acquire","--shared-storage")):
         parser.error("storage experiments require the qualified deferred and async acquire path")
+    if a.stage=="host-copy" and (not 1<=a.candidate_host_copy_workers<=8 or
+            any(x.split("=",1)[0] in ("--host-copy-workers","--direct-host-ingress","--storage-rank-window") for x in args)):
+        parser.error("host-copy stage owns workers; keep direct and locality experiments disabled")
     if a.stage=="direct-host" and "--direct-host-ingress" in args:
         parser.error("direct-host stage owns --direct-host-ingress")
     if a.stage=="locality" and (not 1<=a.candidate_rank_window<=64 or
@@ -60,7 +64,7 @@ def main():
     control,tuned={"placement":("auto","fixed"),"reserve":("ordinary","fast"),
                    "activation":("readback","deferred"),"ingress":("baseline","candidate"),
                    "acquire":("synchronous","asynchronous"),"direct-host":("staged","direct"),
-                   "locality":("rank","locality")}[a.stage]
+                   "locality":("rank","locality"),"host-copy":("inline-copy","worker-copy")}[a.stage]
     reference=None
     for i in range(a.repeat):
         pair={}
@@ -71,12 +75,14 @@ def main():
             cmd=[sys.executable,str(smoke),*args,"--placement","native",
                  "--gpu-layers","auto" if label=="auto" else str(a.fixed_gpu_layers),
                  "--out",str(dest)]
-            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress","acquire","direct-host","locality"):
+            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy"):
                 cmd.append("--mistral3-reserve-fast")
             if a.stage=="activation" and label==tuned:
                 cmd.append("--early-defer-activation")
             if a.stage=="acquire" and label==tuned:
                 cmd.append("--early-async-acquire")
+            if a.stage=="host-copy" and label==tuned:
+                cmd += ["--host-copy-workers",str(a.candidate_host_copy_workers)]
             if a.stage=="direct-host" and label==tuned:
                 cmd.append("--direct-host-ingress")
             if a.stage=="locality" and label==tuned:
@@ -97,6 +103,9 @@ def main():
                      host_raw_direct_bytes=report.get("host_ingress_raw_direct_bytes"),
                      host_staged_bytes=report.get("host_ingress_staged_bytes"),
                      host_copy_ms=report.get("host_ingress_copy_ms"),
+                     async_host_copy_bytes=report.get("async_host_copy_bytes"),
+                     async_host_copy_peak=report.get("async_host_copy_peak"),
+                     async_host_copy_wait_ms=report.get("async_host_copy_wait_ms"),
                      locality_moved_requests=report.get("storage_locality_moved_requests"),
                      range_acquire_ms=sum(r["handoff_ms"] for r in report.get("early_range_acquire_rows",[])),
                      acquire_batches=(sum(r["batches"] for r in report.get("early_async_acquire_rows",[]))
@@ -124,13 +133,13 @@ def main():
                 report.get("no_weight_reload") and report.get("tokens") and
                 row["launch_to_first_token_ms"] is not None and
                 (row["gpu_bytes"] or 0)>0 and (row["host_bytes"] or 0)>0)
-            if a.stage in ("activation","ingress","acquire","direct-host","locality"):
+            if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy"):
                 row["completed"]=bool(row["completed"] and report.get("early_token_delivery_observed") and
                     row["early_token_launch_ms"] is not None)
             if a.stage=="acquire":
                 row["completed"]=bool(row["completed"] and report.get("early_defer_activation_observed") and
                     report.get("early_async_acquire_observed",False)==(label==tuned))
-            if a.stage in ("direct-host","locality"):
+            if a.stage in ("direct-host","locality","host-copy"):
                 row["completed"]=bool(row["completed"] and report.get("early_defer_activation_observed") and
                     report.get("early_async_acquire_observed") and
                     row["host_direct_bytes"] is not None and row["host_staged_bytes"] is not None and
@@ -139,6 +148,10 @@ def main():
                 row["completed"]=bool(row["completed"] and report.get("direct_host_ingress_observed",False)==(label==tuned))
             if a.stage=="locality":
                 row["completed"]=bool(row["completed"] and report.get("storage_locality_observed",False)==(label==tuned))
+            if a.stage=="host-copy":
+                row["completed"]=bool(row["completed"] and
+                    report.get("async_host_copy_observed",False)==(label==tuned) and
+                    row["async_host_copy_bytes"]==(row["host_staged_bytes"] if label==tuned else 0))
             # Weight placement, exact admitted prefix, output IDs and prompt
             # count must agree before comparing speed. No automatic fallback
             # from a failed fixed placement to auto.
@@ -156,6 +169,7 @@ def main():
         for row,_ in pair.values(): row["pair_qualified"]=qualified
     metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","early_token_launch_ms","storage_ms",
              "host_direct_bytes","host_raw_direct_bytes","host_staged_bytes","host_copy_ms","locality_moved_requests",
+             "async_host_copy_bytes","async_host_copy_peak","async_host_copy_wait_ms",
              "range_acquire_ms","acquire_batches","acquire_drain_ms","storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
     summary={}
@@ -164,7 +178,7 @@ def main():
         summary[label]={"qualified":len(good),**{k:statistics.median(r[k] for r in good if r[k] is not None)
             if any(r[k] is not None for r in good) else None for k in metrics}}
     paired_savings=[]
-    metric="early_token_launch_ms" if a.stage in ("activation","ingress","acquire","direct-host","locality") else "launch_to_first_token_ms"
+    metric="early_token_launch_ms" if a.stage in ("activation","ingress","acquire","direct-host","locality","host-copy") else "launch_to_first_token_ms"
     for i in range(1,a.repeat+1):
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:
@@ -172,6 +186,7 @@ def main():
     output={"stage":a.stage,"paired_metric":metric,"rows":rows,"summary":summary,
             "candidate_ingress":({"depth":a.candidate_depth,"chunk_kib":a.candidate_chunk_kib,
                 "inflight_mib":a.candidate_inflight_mib} if a.stage=="ingress" else None),
+            "candidate_host_copy_workers":a.candidate_host_copy_workers if a.stage=="host-copy" else None,
             "candidate_rank_window":a.candidate_rank_window if a.stage=="locality" else None,
             "median_paired_launch_savings_ms":
             statistics.median(paired_savings) if paired_savings else None}
