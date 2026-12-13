@@ -246,6 +246,15 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
 }
 // Full dense layer-zero prefill probe. Independent causal F16 K/V
 // attention, no mutation of the live request's KV cache.
+// Compare public GGML tensor metadata; the pinned engine does not expose
+// ggml_are_same_layout to this translation unit.
+bool roots_same_activation_layout(const ggml_tensor* a,const ggml_tensor* b){
+    if(a->type!=b->type)return false;
+    for(int i=0;i<GGML_MAX_DIMS;++i){
+        if(a->ne[i]!=b->ne[i]||a->nb[i]!=b->nb[i])return false;
+    }
+    return true;
+}
 // Ingress-local owner: retain only the most recent GPU graph allocation.
 struct roots_resident_boundary {
     ggml_backend_ptr backend;
@@ -319,7 +328,7 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         if(!resident->buffer||!resident->ctx||!prev->buffer||!prev->data||prev->view_src||
            ggml_backend_buffer_is_host(prev->buffer)||
            ggml_backend_buffer_get_type(prev->buffer)!=ggml_backend_get_default_buffer_type(backend)||
-           !ggml_are_same_layout(prev,x)||
+           !roots_same_activation_layout(prev,x)||
            ggml_backend_tensor_alloc(prev->buffer,x,prev->data)!=GGML_STATUS_SUCCESS)
             throw std::runtime_error("early resident GPU boundary alias");
     }
