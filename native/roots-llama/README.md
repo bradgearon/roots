@@ -130,3 +130,26 @@ allocation manifest. Budget excludes KV, scratch, streaming buffers and
 other GPU overhead. First-use traces do not establish safe release times;
 full dependency/lifetime validation and a backend integration are required
 before enabling actual migration. No model execution or weight changes.
+
+## Live host FFN copy experiment (dense Gemma 4 only)
+
+Set `GGML_OP_OFFLOAD_MIN_BATCH=1` before process initialization and run
+interleave with `--stream-layer-b 0` and stock Gemma E4B as model B.
+This moves the selected layer's gate/up/down weights to the CUDA host
+buffer type through upstream tensor buffer overrides. Isolated references
+retain normal placement; interleaved B installs a narrow copy callback
+using the pinned internal context scheduler getter. It submits uploads on
+GGML's own CUDA compute stream after the scheduler's destination reuse
+wait. Ordinary copies fall back to the stock generic path; this mode is
+restricted to dense Gemma 4 because installing a callback replaces the
+stock expert-copy optimization. Each selected tensor must actually pass
+through the callback, and greedy output must match the reference. No
+callback means a failed qualification, not a silent success. Submission
+bytes are not device-event transfer timings. Existing interleave and trace
+behavior remain unchanged when the option is omitted.
+
+This is live explicit host placement with scheduler-owned temporary GPU
+destinations, NOT a shared native Fabric allocation, permanent pin-plan
+application, asynchronous prefetch across splits, or GPU pointer rebinding.
+The experiment may be slower than permanent residency. It establishes a
+safe consumer boundary before attempting the latter changes.

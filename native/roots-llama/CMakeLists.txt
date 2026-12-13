@@ -31,6 +31,8 @@ set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory("${ROOTS_LLAMA_SOURCE}" llama-upstream EXCLUDE_FROM_ALL)
 add_executable(roots-llama main.cpp)
 target_compile_features(roots-llama PRIVATE cxx_std_17)
+# The experimental host-weight copy hook uses the pinned context getter.
+target_include_directories(roots-llama PRIVATE "${ROOTS_LLAMA_SOURCE}/src")
 target_link_libraries(roots-llama PRIVATE llama ggml)
 if(WIN32)
   target_compile_definitions(roots-llama PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)

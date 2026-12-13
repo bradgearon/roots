@@ -1,5 +1,6 @@
 #include "mapped-model-source.h"
 #include "live-weight-trace.h"
+#include "live-host-ffn.h"
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -17,7 +18,7 @@ double ms(clock_type::time_point t){return std::chrono::duration<double,std::mil
 struct options {
     std::string command,map,model,device="CUDA0",prompt,map_b,model_b,trace;
     bool quiet=false;
-    int layers_b=0,slice=4;
+    int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
 int number(const std::string& s,int low,int high){
@@ -29,7 +30,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -41,6 +42,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--stream-layer-b")o.stream_layer_b=number(v,0,255);
         else if(k=="--gpu-layers-b")o.layers_b=number(v,0,256);else if(k=="--slice")o.slice=number(v,1,1024);
         else if(k=="--prompt")o.prompt=v;else if(k=="--gpu-layers")o.layers=number(v,-1,256);
         else if(k=="--context")o.context=number(v,256,32768);else if(k=="--tokens")o.tokens=number(v,1,1024);
@@ -62,6 +64,8 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.stream_layer_b>=0&&(o.command!="interleave"||o.device=="CPU"||o.layers_b<=0||!o.map_b.empty()))
+        throw std::invalid_argument("stream layer requires stock model B with CUDA offload");
     if(o.command!="interleave"&&!o.trace.empty())throw std::invalid_argument("trace requires interleave");
     return o;
 }
@@ -163,6 +167,7 @@ class live_session {
     std::string label_;
     options opt_;
     live_weight_trace trace_;
+    live_host_ffn stream_;
     size_t trace_round_=0,trace_decode_=0;
     std::unique_ptr<mapped_model_source> source_;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model_{nullptr,llama_model_free};
@@ -174,7 +179,7 @@ class live_session {
     bool done_=true;
     double prefill_ms_=0,decode_ms_=0,first_ms_=0;
 public:
-    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_){
+    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_),stream_(opt.stream_layer){
         ggml_backend_dev_t devices[2]={nullptr,nullptr};
         auto mp=llama_model_default_params();
         mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.devices=devices;
@@ -186,16 +191,19 @@ public:
                 throw std::runtime_error("requested native CUDA device unavailable");
         }
         auto begin=clock_type::now();
+        if(stream_.enabled())stream_.configure(mp,devices[0]);
         if(!opt_.map.empty())source_=std::make_unique<mapped_model_source>(std::filesystem::u8path(opt_.map));
         model_.reset(source_?source_->load(mp):llama_model_load_from_file(opt_.model.c_str(),mp));
         if(!model_)throw std::runtime_error("session model load failed: "+label_);
         const auto load=ms(begin);
+        stream_.check_model(model_.get());
         if(llama_model_has_encoder(model_.get())||!llama_model_has_decoder(model_.get()))
             throw std::runtime_error("decoder-only session required");
         auto cp=llama_context_default_params();
         cp.n_ctx=opt_.context;cp.n_batch=std::min(256,opt_.context);cp.n_ubatch=std::min(128,opt_.context);
         cp.n_threads=opt_.threads;cp.n_threads_batch=opt_.batch_threads;
         if(opt_.device=="CPU"){cp.offload_kqv=false;cp.op_offload=false;}
+        if(stream_.enabled())cp.op_offload=true;
         if(trace_.enabled()){cp.cb_eval=live_weight_trace::callback;cp.cb_eval_user_data=&trace_;}
         begin=clock_type::now();
         ctx_.reset(llama_init_from_model(model_.get(),cp));
@@ -214,12 +222,14 @@ public:
     }
     void traced_decode(llama_token* tokens,int32_t count,const char* phase){
         trace_.begin(trace_round_,++trace_decode_,phase);
+        stream_.install(ctx_.get());
         if(llama_decode(ctx_.get(),llama_batch_get_one(tokens,count))!=0)
             throw std::runtime_error("session decode failed: "+std::string(phase));
         if(trace_.enabled()){llama_synchronize(ctx_.get());trace_.end();}
     }
     void reset(){
         ++trace_round_;trace_decode_=0;
+        stream_.reset_counts();
         llama_synchronize(ctx_.get());llama_memory_clear(llama_get_memory(ctx_.get()),false);
         sampler_.reset(llama_sampler_init_greedy());
         if(!sampler_)throw std::runtime_error("session sampler failed");
@@ -257,6 +267,7 @@ public:
             <<" rootsmap_reload_bytes="<<(source_?"0":"n/a")<<" tokens=";
         for(auto token:tokens_)std::cout<<token<<",";
         std::cout<<"\n";
+        stream_.report(label_,round);
     }
 };
 void interleave(const options& o){
@@ -283,6 +294,7 @@ void interleave(const options& o){
         if(!trace_file)throw std::runtime_error("open trace output");
         trace_file<<"kind\tmodel\tround\tphase\tdecode\tnode\top\tweight\ttype\tbuffer\thost\tbytes\tnodes\thost_weight_bytes\tdevice_weight_bytes\n";
     }
+    b.stream_layer=o.stream_layer_b;
     live_session a("a",o,o.trace.empty()?nullptr:&trace_file),other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
     for(int round=1;round<=o.repeat;++round){
