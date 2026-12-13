@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 90
     defaults:
       run:
-        shell: pwsh
+        shell: powershell
     steps:
       - name: Confirm intended runner
         run: |
@@ -64,7 +64,6 @@ jobs:
           ROOTS_AUDIO_FIXTURE: ${{ vars.ROOTS_AUDIO_FIXTURE }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
           $fixture = $env:ROOTS_AUDIO_FIXTURE
           if ([string]::IsNullOrWhiteSpace($fixture)) {
             $fixture = 'U:\roots-vulkan\build\elusiaa-full-context.bin'
@@ -77,8 +76,13 @@ jobs:
           $dir = Join-Path $env:RUNNER_WORKSPACE 'roots-audio-worker-logs'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $log = Join-Path $dir "$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).log"
-          & $exe --fixture $fixture --repeat 3 --graph --gpu-only 2>&1 | ForEach-Object { $_.ToString() } | Out-File -LiteralPath $log -Encoding utf8
-          $code = $LASTEXITCODE
+          $err = "$log.stderr"
+          # Start-Process avoids Windows PowerShell 5 treating native stderr as a terminating error.
+          $process = Start-Process -FilePath $exe -ArgumentList @('--fixture', ('"' + $fixture + '"'), '--repeat', '3', '--graph', '--gpu-only') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
+          $code = $process.ExitCode
+          if (Test-Path -LiteralPath $err) {
+            Get-Content -LiteralPath $err | Add-Content -LiteralPath $log
+          }
           # Public logs contain only fixed, allowlisted numerical benchmark fields.
           $patterns = @(
             '^registers=\d+ objects=\d+$',
