@@ -277,3 +277,66 @@ range update, verifies unchanged neighbors, rejects stale reads/writes/
 destroy, destroys and republishes the same name, and releases all memory.
 Run it only against a dedicated test owner without a shared_data object.
 The CI counterpart uses a RAM owner; CUDA hardware qualification is separate.
+
+## Segmented copy-on-write (v0.6)
+
+A new allocation can be explicitly segmented, using independent registered
+native allocations rather than a contiguous virtual GPU address:
+
+    alloc.segmented x 64 256
+    fill x 7
+    publish x segmented_data
+
+Arguments are object MiB and segment KiB (power of two, 64..2048).
+Maximum 1024 segments per object. A normal alloc remains contiguous.
+Use a generation-aware range lease to copy only the intersecting pieces:
+
+    acquire.write.range x segmented_data GENERATION 4 8
+    exec.range x 4 8 add:5
+    sum.range x 4 8 24
+    commit x
+
+The offset and count are bytes, nonempty and 4-byte aligned. The lease
+can read the entire logical object but may write only its declared range.
+Acquisition copies all intersecting segments eagerly; unchanged segments
+retain their registrations. This is range-declared copy-on-write, not
+transparent fault-driven paging. A range crossing a boundary copies both
+segments. Free or a pre-commit error releases only the private pieces;
+commit swaps the mapping after synchronous retirement and reclaims the old
+replaced pieces, preserving the untouched ones. Full acquire.write still
+works for both contiguous and segmented objects.
+
+Example: a 64 MiB allocation with 256 KiB segments requires 256 KiB
+of extra payload for an 8-byte update within one segment, or 512 KiB
+when it crosses a segment boundary. These are payload counts, not driver
+physical residency or performance measurements. Both versions count
+against the same owner budget. The owner reports copy_bytes,
+copied_segments, reused_segments, replaced_bytes and staged_bytes.
+Native D2D copying is required; host staging is not an accepted path.
+
+Integer fill, affine execution, reduction and check dispatch across
+registered pieces. Reductions combine one scalar per segment on the
+owner CPU, with scalar_readback_bytes reporting the actual GPU scalar
+readbacks. A whole-object operation may require many launches, so
+segmented layout is not universally faster. GEMM still requires
+contiguous objects. The execution owner remains serial, volatile and
+same-UID trusted; no remote identity grants, asynchronous graph
+dispatch, contiguous CUDA VMM remapping, or transparent Docker paging.
+
+Build v0.6 and start a fresh dedicated owner with at least 65 MiB budget.
+The qualification script uses independent Docker clients and verifies
+rollback, explicit abort, range enforcement, one- and two-segment copy
+volume, unchanged neighbors, full-object sum, stale version rejection
+and complete reclamation.
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-segments.sh roots-fabric:v06 "$sock6"
+
+Use the existing v0.5 qualify-versions.sh to test the contiguous path
+as well (requires at least 128 MiB). The image build also executes a RAM
+segment ownership test checking registration identity, tight-budget
+failure cleanup and actual content preservation.
+
+Hardware baseline from v0.5 (RTX 5080 WSL Docker): all 14 qualification
+jobs behaved as expected; 64 MiB native copy 1.10343 ms, no staged bytes,
+commit 0.273202 ms, final retained and temporary allocation bytes zero.
+v0.6 performance is not yet measured.
