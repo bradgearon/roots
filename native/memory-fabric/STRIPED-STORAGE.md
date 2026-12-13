@@ -1,0 +1,44 @@
+# Addressed multi-channel storage
+
+Opt-in version 1 of a local striped cache. Preparation assigns each logical
+byte to a channel and explicit file offset using throughput weights, and
+writes independent shards concurrently. It never modifies the original.
+Each lane has one bounded staging buffer; total scratch is at most 256 MiB
+by default. Windows uses explicit-offset overlapped ReadFile/WriteFile,
+tries unbuffered aligned reads, and uses unbuffered writes for an entire
+eligible shard (otherwise buffered). Unbuffered writes that fail abort
+preparation; no partial manifest is published. Flushes precede publication.
+No raw physical-device writes or direct GPU-to-NVMe DMA are claimed.
+
+The small versioned .rootsmap lists absolute shard paths and logical/
+physical offsets. It is a snapshot, not automatically invalidated if the
+original changes later. Do not mutate shard files. The original can be
+retained for fallback. Use distinct physical NVMe drives, not just drive
+letters or partitions. Channel weights are relative measured throughput;
+the caller chooses them. No automatic device discovery or probing in v1.
+
+Build:
+    cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_VULKAN=ON
+    cmake --build build/memory-fabric --config Release --target roots-striped-hello
+    ctest --test-dir build/memory-fabric -C Release -R striped-hello --output-on-failure
+
+Run the tiny C++ test with RAM or an actual mapped discrete Vulkan device:
+    .\build\memory-fabric\Release\roots-striped-hello.exe hello .
+    .\build\memory-fabric\Release\roots-striped-hello.exe hello-gpu .
+
+The fixture intentionally splits the 16-byte greeting across two directories,
+deletes the original, reads it through the fabric, tests a cross-stripe range
+and rejects a truncated shard. Tiny reads use buffered IO. The GPU test
+does a mapped allocation round trip, not a shader or independent readback.
+
+Prepare a real model, using existing directories on distinct physical disks:
+    .\build\memory-fabric\Release\roots-striped-hello.exe prepare R:\models\devstral.gguf R:\models\devstral.rootsmap R:\roots-cache 7 U:\roots-cache 5
+    .\build\memory-fabric\Release\roots-striped-hello.exe load R:\models\devstral.rootsmap 0 5368709120
+
+The load CLI imports the requested logical range into RAM and reports
+elapsed time and completed unbuffered bytes. The library can target any
+registered fabric provider, including Vulkan. Provider uploads serialize
+within the existing fabric lock; other lanes can read concurrently.
+No automatic llama.cpp interception yet: the existing Vulkan model loader
+still opens its original GGUF, and needs a separate map-aware adapter.
+No readback or content comparison in production preparation or loading.
