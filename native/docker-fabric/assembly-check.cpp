@@ -32,7 +32,8 @@ int main(){
     catalog empty;
     auto publish=compile("alloc x 1\nfill x 7\npublish x data",mib,&empty);
     require(publish.commands.back().code==op::publish&&publish.peak_bytes==mib);
-    catalog shared{{"data",mib}};
+    const std::string gen="0123456789abcdef0123456789abcdef";
+    catalog shared{{"data",{mib,gen}}};
     auto borrow=compile("acquire r data\nsum.range r 0 8 14\nrelease r",mib,&shared);
     require(borrow.peak_bytes==0&&borrow.commands[0].size==mib);
     require(compile("destroy data",mib,&shared).commands.size()==1);
@@ -45,5 +46,17 @@ int main(){
     rejects([&]{compile("alloc x 1\nfill x 7\npublish x data\nalloc y 1\nfree y",mib,&empty);});
     rejects([&]{compile("alloc x 1\npublish x data",mib,&empty);});
     rejects([&]{compile("acquire r missing\nrelease r",mib,&shared);});
-    std::cout<<"container assembly, dependency graph and publication contract passed\n";
+    auto write=compile("acquire.write x data "+gen+"\nexec x add:1\ncommit x",2*mib,&shared);
+    require(write.peak_bytes==mib&&write.commands[0].generation==gen&&write.commands.back().code==op::commit);
+    auto wg=graph(write);require(wg.wave.back()>wg.wave[1]);
+    require(compile("acquire x data "+gen+"\nrelease x",mib,&shared).commands[0].generation==gen);
+    rejects([&]{compile("acquire.write x data "+gen+"\ncommit x",mib,&shared);});
+    rejects([&]{compile("acquire.write x data 00000000000000000000000000000000\ncommit x",2*mib,&shared);});
+    rejects([&]{compile("acquire.write x data\ncommit x",2*mib,&shared);});
+    rejects([&]{compile("acquire.write x data "+gen+"\npublish x other",2*mib,&shared);});
+    rejects([&]{compile("acquire.write x data "+gen+"\ncommit x\nrelease x",2*mib,&shared);});
+    rejects([&]{compile("acquire x data "+gen+"\ncommit x",2*mib,&shared);});
+    rejects([&]{compile("destroy data 00000000000000000000000000000000",mib,&shared);});
+    require(compile("acquire.write x data "+gen+"\nfree x",2*mib,&shared).commands.back().code==op::free);
+    std::cout<<"container assembly, graph, publication and version contract passed\n";
 }
