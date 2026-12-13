@@ -55,6 +55,12 @@ def main():
                 h1b,_=r.step(x[1]);h2b,scoresb=r.step(x[2])
                 if not (np.array_equal(h1,h1b) and np.array_equal(h2,h2b) and np.array_equal(scores,scoresb)):
                     raise RuntimeError("native prefix restore did not reproduce request")
+                r.reset()
+                r.prefill(x[0]);r.prefill(x[1])
+                scores_only=r.logits(x[2])
+                if not np.array_equal(scores,scores_only):
+                    raise RuntimeError("trunk-only prefill or logits-only parity")
+                print(f"qwen_recurrent_selective_readback_validated=yes stack={stack}",flush=True)
                 print(f"qwen_recurrent_parity_validated=yes stack={stack} relative_l2={rel:.8g} logits_relative_l2={lrel:.8g} prefix_replay_exact=yes",flush=True)
 
 if __name__=="__main__":
