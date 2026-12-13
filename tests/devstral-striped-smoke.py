@@ -90,6 +90,7 @@ def main():
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
     p.add_argument("--vk-op-profile",action="store_true",help="Diagnostic Vulkan per-operation timestamps; not a throughput benchmark")
+    p.add_argument("--vk-q6-register-pair",action="store_true",help="Experimental dual-accumulator workgroup sharing activation reads")
     p.add_argument("--vk-q6-pair",action="store_true",help="Experimental paired Q6_K projection dispatch; requires eligible adjacent GPU projections")
     p.add_argument("--vk-q6-packed-scales",action="store_true",help="Experimental packed signed 16-bit Q6_K scale loads")
     p.add_argument("--vk-q6-direct-scales",action="store_true",help="Experimental NVIDIA Q6_K single-column direct scale loads instead of scale-cache barriers")
@@ -160,6 +161,8 @@ def main():
         p.error("require 1 <= ubatch <= batch <= context")
     if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
         p.error("host-visible VRAM policy requires Vulkan")
+    if a.vk_q6_register_pair and (a.vk_q6_pair or not a.vk_q6_direct_scales or a.vk_q6_rows != 1 or a.vk_q6_wg != "auto" or a.vk_mmvq != "disable"):
+        p.error("--vk-q6-register-pair requires direct scales, rows=1, auto workgroup and disabled MMVQ; do not combine with --vk-q6-pair")
     if a.vk_q6_packed_scales and a.vk_q6_direct_scales:
         p.error("choose direct or packed Q6_K scales, not both")
     if (a.vk_q6_rows or a.vk_q6_wg!="auto" or a.vk_q6_direct_scales or a.vk_q6_packed_scales or a.vk_q6_pair) and (a.normal_engine or not a.device.startswith("Vulkan") or a.vk_mmvq=="force"):
@@ -342,6 +345,7 @@ def main():
     if a.vk_q6_direct_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="1"
     if a.vk_q6_packed_scales: env["WDS_NVME_Q6_DIRECT_SCALES"]="2"
     if a.vk_q6_pair: env["WDS_NVME_Q6_PAIR"]="1"
+    if a.vk_q6_register_pair: env["WDS_NVME_Q6_PAIR"]="2"
     if a.vk_q6_rows: env["WDS_NVME_Q6_ROWS"]=str(a.vk_q6_rows)
     if a.vk_q6_wg!="auto": env["WDS_NVME_Q6_WG"]=a.vk_q6_wg
     if a.vk_op_profile:
@@ -409,7 +413,8 @@ def main():
                   vk_q6_wg_requested=a.vk_q6_wg,
                   vk_q6_direct_scales_requested=a.vk_q6_direct_scales,
                   vk_q6_packed_scales_requested=a.vk_q6_packed_scales,
-                  vk_q6_pair_requested=a.vk_q6_pair)
+                  vk_q6_pair_requested=a.vk_q6_pair,
+                  vk_q6_register_pair_requested=a.vk_q6_register_pair)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
@@ -870,6 +875,13 @@ def main():
     if a.vk_q6_pair and not report["vk_q6_pair_observed"]:
         report["fast_observed"]=False
         report["vk_q6_pair_warning"]="No eligible paired Q6_K dispatch observed; inspect graph ordering, alignment and engine build."
+    report["vk_q6_pair_modes_observed"]=[int(n) for n in re.findall(r"roots q6 pair mode: mode=(\d+)",text)]
+    report["vk_q6_register_pair_observed"]=report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
+    if a.vk_q6_register_pair and not report["vk_q6_register_pair_observed"]:
+        report["fast_observed"]=False
+        report["vk_q6_register_pair_warning"]="Dual-accumulator route not observed; check engine rebuild and eligible graph."
+    if a.vk_q6_pair and report["vk_q6_register_pair_observed"]:
+        report["fast_observed"]=False
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
