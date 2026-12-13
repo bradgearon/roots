@@ -183,3 +183,18 @@ parallelism or live Axon routing is claimed. Qualification exercises
 cache invalidation after a commit. Next: compare measured warm/cold
 performance, reduce initialization/check overhead, add heterogeneous
 operation descriptors and completion-gated asynchronous graph scheduling.
+
+## Heterogeneous instruction dispatch (v0.8)
+
+Implemented opt-in ordered mixed batches with fill, fused u32 affine,
+sum and GPU-side mismatch counting, compact logical result slots and
+dependency/capacity barriers. Native binding validation and alias
+rejection precede every launch; private transaction rollback remains
+the failure boundary. Existing homogeneous kernels and contiguous GEMM
+are retained. Mixed scratch is bounded and context-resident, descriptors
+uploaded each submission; results are not yet persistent registers.
+Acceptance: compile, RAM reference, CUDA qualify-mixed.sh and prior
+regressions. Next: measure initialization and verification gains, add
+typed resident result registers and dependent operands, optimize mixed
+descriptor reuse, then completion-gated asynchronous execution and
+identity-bound mesh admission.
