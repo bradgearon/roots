@@ -138,3 +138,12 @@ weights, not unrelated layers, while still rejecting transformed token
 embeddings. Preparation, publication and graph admission are logged
 separately, with actual versus expected projection dimensions. A cache
 miss or any semantic rejection retains the normal graph.
+
+The v3 consumer lives in shared llama-graph.cpp build_qkv, the same
+translation unit as the validated embedding consumer. It requires the
+actual embedding branch to have been selected, the original weighted RMS
+normalization graph to be present, and the cached weight identities to
+match. The architecture-local substitution is retired. The ordinary
+norm nodes are constructed but are not used by the selected QKV inputs;
+normal graph expansion should prune them. The consumer emits admission
+records independently of the architecture-local hook.

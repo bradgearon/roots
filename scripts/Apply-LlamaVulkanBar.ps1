@@ -1842,3 +1842,272 @@ Edit-Source 'src/models/mistral3.cpp' '// roots_qkv_stdlib_v2' {
 #include <cstdlib> // roots_qkv_stdlib_v2
 '@
 }
+
+# Retire the architecture-local consumer. The shared graph source is
+# already proven active by the embedding reuse telemetry.
+Edit-Source 'src/models/mistral3.cpp' 'roots_qkv_consumer_moved_v3' {
+    param($s)
+    $s=Replace-One $s @'
+#include "models.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "../wds-vulkan-bar-loader.h"
+#include <cstdio>
+#include <cstdlib> // roots_qkv_stdlib_v2
+#include <stdexcept>
+namespace {
+class roots_early_qkv_input_v1 final : public llm_graph_input_i {
+public:
+    const ggml_tensor* weight=nullptr;
+    const ggml_tensor* norm=nullptr;
+    const ggml_tensor* wq=nullptr;
+    const ggml_tensor* wk=nullptr;
+    const ggml_tensor* wv=nullptr;
+    ggml_tensor* q=nullptr;
+    ggml_tensor* k=nullptr;
+    ggml_tensor* v=nullptr;
+    void set_input(const llama_ubatch* ubatch) override {
+        std::vector<float> rows;
+        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
+            !wds_early_qkv_lookup(weight,ubatch->token,ubatch->n_tokens,norm,wq,wk,wv,&rows) ||
+            rows.size()*sizeof(float)!=ggml_nbytes(q)+ggml_nbytes(k)+ggml_nbytes(v))
+            throw std::runtime_error("early QKV graph input mismatch");
+        size_t offset=0;
+        for (auto* t:{q,k,v}) {
+            ggml_backend_tensor_set(t,rows.data()+offset,0,ggml_nbytes(t));
+            offset+=ggml_nbytes(t)/sizeof(float);
+        }
+        std::fprintf(stderr,"roots early QKV reused: tokens=%u elements=%zu\n",ubatch->n_tokens,rows.size());
+    }
+    bool can_reuse(const llm_graph_params&) override { return false; }
+};
+}
+#endif
+'@ @'
+#include "models.h"
+// roots_qkv_consumer_moved_v3: roots_early_qkv_input_v1 roots_qkv_admission_v2 // roots_qkv_stdlib_v2
+'@
+    $s=Replace-One $s @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        const auto& l=model.layers[il];
+        bool roots_qkv_cached=false;
+        if (il==0 && std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
+            const char* reason="accepted"; // roots_qkv_admission_v2
+            auto precision_override=[&](const ggml_tensor* w) {
+                return prec_policy && (prec_policy->prec_src1.count(w) || prec_policy->prec_acc.count(w));
+            };
+            auto transformed=[&](const ggml_tensor* w) {
+                return model.hdmd.rot.count(w) || (hdmd && hdmd->rot.count(w));
+            };
+            if (!ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
+            else if (hparams.n_embd_inp()!=n_embd || hparams.f_embedding_scale!=0.0f) reason="embedding_shape_or_scale";
+            else if (hparams.f_clamp_kqv!=0.0f) reason="clamp";
+            else if (!loras || !loras->empty()) reason="lora";
+            else if (!l.attn_norm || !l.wq || !l.wk || !l.wv || l.wqkv) reason="weight_layout";
+            else if (l.wq_b || l.wk_b || l.wv_b || l.wq_s || l.wk_s || l.wv_s) reason="bias_or_scale";
+            else if (model.hdmd.inv.count(model.tok_embd) || (hdmd && hdmd->inv.count(model.tok_embd)) ||
+                     transformed(l.wq) || transformed(l.wk) || transformed(l.wv)) reason="hadamard";
+            else if (precision_override(l.wq) || precision_override(l.wk) || precision_override(l.wv) ||
+                     l.wq->type==GGML_TYPE_NVFP4 || l.wk->type==GGML_TYPE_NVFP4 || l.wv->type==GGML_TYPE_NVFP4) reason="precision";
+            else if (l.wq->ne[1]!=n_embd_head*n_head ||
+                     l.wk->ne[1]!=n_embd_head*n_head_kv || l.wv->ne[1]!=n_embd_head*n_head_kv) reason="projection_shape";
+            else if (!wds_early_qkv_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,
+                         l.attn_norm,l.wq,l.wk,l.wv,nullptr)) reason="cache_miss";
+            else roots_qkv_cached=true;
+            if (ubatch.n_tokens>1)
+                std::fprintf(stderr,"roots early QKV graph admission: tokens=%u selected=%d reason=%s q=%lld k=%lld v=%lld expected_q=%lld expected_kv=%lld\n",
+                    ubatch.n_tokens,int(roots_qkv_cached),reason,
+                    (long long)(l.wq?l.wq->ne[1]:0),(long long)(l.wk?l.wk->ne[1]:0),(long long)(l.wv?l.wv->ne[1]:0),
+                    (long long)(n_embd_head*n_head),(long long)(n_embd_head*n_head_kv));
+        }
+        if (!roots_qkv_cached)
+#endif
+        {
+            // norm
+            cur = build_norm(inpL,
+                    model.layers[il].attn_norm, NULL,
+                    LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+        }
+'@ @'
+#include "models.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "../wds-vulkan-bar-loader.h"
+#include <cstdio>
+#include <stdexcept>
+namespace {
+class roots_early_qkv_input_v1 final : public llm_graph_input_i {
+public:
+    const ggml_tensor* weight=nullptr;
+    const ggml_tensor* norm=nullptr;
+    const ggml_tensor* wq=nullptr;
+    const ggml_tensor* wk=nullptr;
+    const ggml_tensor* wv=nullptr;
+    ggml_tensor* q=nullptr;
+    ggml_tensor* k=nullptr;
+    ggml_tensor* v=nullptr;
+    void set_input(const llama_ubatch* ubatch) override {
+        std::vector<float> rows;
+        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
+            !wds_early_qkv_lookup(weight,ubatch->token,ubatch->n_tokens,norm,wq,wk,wv,&rows) ||
+            rows.size()*sizeof(float)!=ggml_nbytes(q)+ggml_nbytes(k)+ggml_nbytes(v))
+            throw std::runtime_error("early QKV graph input mismatch");
+        size_t offset=0;
+        for (auto* t:{q,k,v}) {
+            ggml_backend_tensor_set(t,rows.data()+offset,0,ggml_nbytes(t));
+            offset+=ggml_nbytes(t)/sizeof(float);
+        }
+        std::fprintf(stderr,"roots early QKV reused: tokens=%u elements=%zu\n",ubatch->n_tokens,rows.size());
+    }
+    bool can_reuse(const llm_graph_params&) override { return false; }
+};
+}
+#endif
+'@
+    $s=Replace-One $s @'
+        // norm
+        cur = build_norm(inpL,
+                model.layers[il].attn_norm, NULL,
+                LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+'@
+    Replace-One $s @'
+            auto [Qcur, Kcur, Vcur] = [&]() -> llm_graph_qkv {
+#ifdef WDS_LLAMA_VULKAN_BAR
+                if (roots_qkv_cached) {
+                    auto inp=std::make_unique<roots_early_qkv_input_v1>();
+                    inp->weight=model.tok_embd;
+                    inp->norm=l.attn_norm; inp->wq=l.wq; inp->wk=l.wk; inp->wv=l.wv;
+                    inp->q=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head,n_tokens);
+                    inp->k=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                    inp->v=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                    cb(inp->q,"roots_early_q",il); ggml_set_input(inp->q);
+                    cb(inp->k,"roots_early_k",il); ggml_set_input(inp->k);
+                    cb(inp->v,"roots_early_v",il); ggml_set_input(inp->v);
+                    llm_graph_qkv result={inp->q,inp->k,inp->v};
+                    res->add_input(std::move(inp));
+                    return result;
+                }
+#endif
+                return build_qkv(model.layers[il], cur,n_embd_head,n_head,n_head_kv,il);
+            }();
+'@ @'
+            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                    n_embd_head, n_head, n_head_kv, il);
+'@
+}
+
+Edit-Source 'src/llama-graph.h' 'roots_qkv_embedding_weight_v3' {
+    param($s)
+    Replace-One $s '    ggml_context * ctx0 = nullptr;' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    mutable const ggml_tensor* roots_qkv_embedding_weight_v3=nullptr;
+#endif
+    ggml_context * ctx0 = nullptr;
+'@
+}
+Edit-Source 'src/llama-graph.cpp' 'roots_shared_qkv_input_v3' {
+    param($s)
+    $s=Replace-One $s '    if (inp->roots_early_prompt_selected_v1) idx=1;' @'
+    if (inp->roots_early_prompt_selected_v1) {
+        idx=1;
+        roots_qkv_embedding_weight_v3=tok_embd;
+    }
+'@
+    $s=Replace-One $s @'
+llm_graph_qkv llm_graph_context::build_qkv(
+        const llama_layer & layer,
+              ggml_tensor * cur,
+                  int64_t   n_embd_head,
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+namespace {
+class roots_shared_qkv_input_v3 final : public llm_graph_input_i {
+public:
+    const ggml_tensor* weight=nullptr;
+    const ggml_tensor* norm=nullptr;
+    const ggml_tensor* wq=nullptr;
+    const ggml_tensor* wk=nullptr;
+    const ggml_tensor* wv=nullptr;
+    ggml_tensor* q=nullptr;
+    ggml_tensor* k=nullptr;
+    ggml_tensor* v=nullptr;
+    void set_input(const llama_ubatch* ubatch) override {
+        std::vector<float> rows;
+        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
+            !wds_early_qkv_lookup(weight,ubatch->token,ubatch->n_tokens,norm,wq,wk,wv,&rows) ||
+            rows.size()*sizeof(float)!=ggml_nbytes(q)+ggml_nbytes(k)+ggml_nbytes(v))
+            throw std::runtime_error("early QKV graph input mismatch");
+        size_t offset=0;
+        for (auto* t:{q,k,v}) {
+            ggml_backend_tensor_set(t,rows.data()+offset,0,ggml_nbytes(t));
+            offset+=ggml_nbytes(t)/sizeof(float);
+        }
+        std::fprintf(stderr,"roots early QKV reused: tokens=%u elements=%zu\n",ubatch->n_tokens,rows.size());
+    }
+    bool can_reuse(const llm_graph_params&) override { return false; }
+};
+}
+#endif
+llm_graph_qkv llm_graph_context::build_qkv(
+        const llama_layer & layer,
+              ggml_tensor * cur,
+                  int64_t   n_embd_head,
+'@
+    Replace-One $s @'
+    const int64_t n_embd_q = n_embd_head_q * n_head_q;
+    const int64_t n_embd_k = n_embd_head_k * n_head_k;
+
+    ggml_tensor * Qcur, * Kcur, * Vcur;
+'@ @'
+    const int64_t n_embd_q = n_embd_head_q * n_head_q;
+    const int64_t n_embd_k = n_embd_head_k * n_head_k;
+
+#ifdef WDS_LLAMA_VULKAN_BAR
+    if (arch==LLM_ARCH_MISTRAL3 && il==0 &&
+        (roots_qkv_embedding_weight_v3 || std::getenv("WDS_NVME_EARLY_QKV_REUSE"))) {
+        const char* reason="accepted";
+        auto precision_override=[&](const ggml_tensor* w) {
+            return prec_policy && (prec_policy->prec_src1.count(w) || prec_policy->prec_acc.count(w));
+        };
+        auto transformed=[&](const ggml_tensor* w) { return hdmd && hdmd->rot.count(w); };
+        const auto& l=layer;
+        if (!roots_qkv_embedding_weight_v3) reason="embedding_not_selected";
+        else if (!reshape || !ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
+        else if (!loras || !loras->empty()) reason="lora";
+        else if (hparams.f_clamp_kqv!=0.0f) reason="clamp";
+        else if (!l.attn_norm || !l.wq || !l.wk || !l.wv || l.wqkv) reason="weight_layout";
+        else if (!cur || cur->op!=GGML_OP_MUL || cur->src[1]!=l.attn_norm ||
+                 !cur->src[0] || cur->src[0]->op!=GGML_OP_RMS_NORM) reason="norm_graph";
+        else if (l.wq_b || l.wk_b || l.wv_b || l.wq_s || l.wk_s || l.wv_s) reason="bias_or_scale";
+        else if (transformed(l.wq) || transformed(l.wk) || transformed(l.wv)) reason="hadamard";
+        else if (precision_override(l.wq) || precision_override(l.wk) || precision_override(l.wv) ||
+                 l.wq->type==GGML_TYPE_NVFP4 || l.wk->type==GGML_TYPE_NVFP4 || l.wv->type==GGML_TYPE_NVFP4) reason="precision";
+        else if (l.wq->ne[1]!=n_embd_q || l.wk->ne[1]!=n_embd_k ||
+                 l.wv->ne[1]!=n_embd_head_v*n_head_v) reason="projection_shape";
+        else if (!wds_early_qkv_lookup(roots_qkv_embedding_weight_v3,ubatch.token,ubatch.n_tokens,
+                     l.attn_norm,l.wq,l.wk,l.wv,nullptr)) reason="cache_miss";
+        const bool selected=std::strcmp(reason,"accepted")==0;
+        if (ubatch.n_tokens>1)
+            std::fprintf(stderr,"roots early QKV graph admission: tokens=%u selected=%d reason=%s q=%lld k=%lld v=%lld expected_q=%lld expected_kv=%lld\n",
+                ubatch.n_tokens,int(selected),reason,
+                (long long)(l.wq?l.wq->ne[1]:0),(long long)(l.wk?l.wk->ne[1]:0),(long long)(l.wv?l.wv->ne[1]:0),
+                (long long)n_embd_q,(long long)n_embd_k);
+        if (selected) {
+            auto inp=std::make_unique<roots_shared_qkv_input_v3>();
+            inp->weight=roots_qkv_embedding_weight_v3;
+            inp->norm=l.attn_norm; inp->wq=l.wq; inp->wk=l.wk; inp->wv=l.wv;
+            inp->q=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head_q,n_head_q,n_tokens);
+            inp->k=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head_k,n_head_k,n_tokens);
+            inp->v=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head_v,n_head_v,n_tokens);
+            for(auto* t:{inp->q,inp->k,inp->v}) ggml_set_input(t);
+            cb(inp->q,"Qcur",il); cb(inp->k,"Kcur",il); cb(inp->v,"Vcur",il);
+            llm_graph_qkv out={inp->q,inp->k,inp->v};
+            res->add_input(std::move(inp));
+            return out;
+        }
+    }
+#endif
+
+    ggml_tensor * Qcur, * Kcur, * Vcur;
+'@
+}
