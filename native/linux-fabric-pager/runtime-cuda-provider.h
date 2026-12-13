@@ -33,6 +33,9 @@ struct cuda_api {
     void* lib=nullptr; context ctx=nullptr;
     void* increment_module=nullptr; void* increment_kernel=nullptr;
     void* fused_module=nullptr;void* affine_kernel=nullptr;void* sum_kernel=nullptr;
+#ifdef ROOTS_EMBEDDED_CUBIN
+    std::unordered_map<std::string,void*> specialized_affine;
+#endif
     deviceptr scalar_scratch=0;
     struct table_entry {deviceptr pointer;uint32_t words,reserved;bool operator==(const table_entry&)const=default;};
     static_assert(sizeof(table_entry)==16);
@@ -773,7 +776,11 @@ SUM_DONE:
         router::native_result out;out.cache_hit=api_->fused_module!=nullptr;
         if(!out.cache_hit){
             void* module=nullptr;void* affine=nullptr;void* sum=nullptr;deviceptr scratch=0;
+#ifdef ROOTS_EMBEDDED_CUBIN
+            cuda_check(load(&module,roots::rfc_images::specialization_count?roots::rfc_images::affine_ptx:ptx));
+#else
             cuda_check(load(&module,ptx));
+#endif
             try{
                 cuda_check(get(&affine,module,"affine_words"));
                 cuda_check(get(&sum,module,"sum_words"));
@@ -788,8 +795,19 @@ SUM_DONE:
             begin=clock::now();
             if(req.op==router::operation::affine_u32){
                 auto c=router::fused_coefficients(req);
+                void* kernel=api_->affine_kernel;
+#ifdef ROOTS_EMBEDDED_CUBIN
+                if(const auto* name=roots::rfc_images::specialization(c.mul,c.add)){
+                    auto found=api_->specialized_affine.find(name);
+                    if(found==api_->specialized_affine.end()){
+                        cuda_check(get(&kernel,api_->fused_module,name));
+                        api_->specialized_affine.emplace(name,kernel);
+                        std::cout<<"gpu_specialization="<<name<<'\n';
+                    }else kernel=found->second;
+                }
+#endif
                 void* args[]={&address,&count,&c.mul,&c.add};
-                cuda_check(launch(api_->affine_kernel,static_cast<unsigned>((uint64_t(count)+255)/256),1,1,256,1,1,0,nullptr,args,nullptr));
+                cuda_check(launch(kernel,static_cast<unsigned>((uint64_t(count)+255)/256),1,1,256,1,1,0,nullptr,args,nullptr));
                 cuda_check(sync());
             }else{
                 const uint64_t zero=0;
