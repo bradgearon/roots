@@ -1,5 +1,6 @@
 // Included only by the embedded library translation unit, after executor.
 #include "rfc-library.h"
+#include "rfc-prepared-plan.h"
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -26,12 +27,16 @@ struct rfc_context {
     fabric memory;
     parameter_map parameters;
     std::optional<address> persistent_bank;
+    std::optional<rfc_prepared_plan> prepared;
+    uint32_t result_count=0;
+    std::vector<uint64_t> values;
     bool replay=true;
     uint64_t retained_bytes=0,invocations=0;
     bool poisoned=false;
     std::string last_log;
     rfc_context(){
         const auto& p=library_plan();
+        result_count=return_count(p);values.reserve(result_count);
         admit(p,roots_embedded_ram,false);
         add_backend(memory,roots_embedded_ram,roots_embedded_budget);
         const auto* disable=std::getenv("ROOTS_RFC_DISABLE_REPLAY");
@@ -57,6 +62,8 @@ struct rfc_context {
         if(registers&&!(legacy&&std::string_view(legacy)=="1")&&
            (only_parameters||roots_embedded_budget-p.peak_bytes>=ca::register_bytes))
             persistent_bank.emplace(memory.allocate(library_hw(),ca::register_bytes));
+        prepared=rfc_prepared_plan::build(memory,p,parameters,persistent_bank?&*persistent_bank:nullptr,
+                                          roots_embedded_ram,replay);
     }
 };
 extern "C" {
@@ -92,14 +99,18 @@ int32_t RFC_CALL rfc_context_run(rfc_context* ctx,uint64_t* results,uint32_t cap
     try{
         std::lock_guard<std::mutex> lock(ctx->mutex);
         if(ctx->poisoned)return fail(RFC_POISONED,"context poisoned by previous failure; destroy and recreate");
-        const auto& p=library_plan();const auto count=return_count(p);
+        const auto& p=library_plan();const auto count=ctx->result_count;
         if(capacity<count||(!results&&count)){*written=count;return fail(RFC_BUFFER_SMALL,"result buffer too small");}
-        std::vector<uint64_t> values;values.reserve(count);
+        auto& values=ctx->values;values.clear();
         std::ostringstream log;publications registry;
         const auto start=clock_type::now();
         try{
-            execute(ctx->memory,p,roots_embedded_ram,log,registry,&ctx->parameters,&values,
-                    ctx->persistent_bank?&*ctx->persistent_bank:nullptr,ctx->replay);
+            if(ctx->prepared)ctx->prepared->run(ctx->memory,log,values);
+            else {
+                log<<"prepared_plan=no\n";
+                execute(ctx->memory,p,roots_embedded_ram,log,registry,&ctx->parameters,&values,
+                        ctx->persistent_bank?&*ctx->persistent_bank:nullptr,ctx->replay);
+            }
             if(!registry.empty()||values.size()!=count||ctx->memory.stats(library_hw()).allocated!=ctx->retained_bytes+(ctx->persistent_bank?ca::register_bytes:0))
                 throw std::logic_error("library result or resource accounting mismatch");
             ctx->last_log=log.str();
