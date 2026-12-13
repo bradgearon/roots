@@ -11,6 +11,7 @@ on:
       - 'native/memory-fabric/tensor-attention-ptx.h'
       - 'tests/prepare-audio-native-fixture.py'
       - 'tests/audio-native-chain-smoke.py'
+      - 'tests/native-audio-gpu-worker.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,93 +26,23 @@ jobs:
     timeout-minutes: 90
     defaults:
       run:
-        shell: powershell
+        shell: cmd
     steps:
       - name: Confirm intended runner
         run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_NAME -ne 'GRASSHOPPAH') {
-            throw 'This job is authorized only on GRASSHOPPAH'
-          }
-          nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv
-          if ($LASTEXITCODE -ne 0) { throw 'CUDA device discovery failed' }
-      - uses: actions/checkout@v4
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Configure isolated CUDA build
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $python = (Get-Command python -ErrorAction Stop).Source
-          & $python -c "import numpy; print('NumPy', numpy.__version__)"
-          if ($LASTEXITCODE -ne 0) { throw 'Runner Python needs NumPy' }
-          cmake -S native/memory-fabric -B build/audio-worker -G "Visual Studio 17 2022" -A x64 "-DPython3_EXECUTABLE=$python" -DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON
-          if ($LASTEXITCODE -ne 0) { throw 'CUDA configure failed' }
-      - name: Build native audio tests
-        run: |
-          cmake --build build/audio-worker --config Release --target roots-tensor-audio-check roots-tensor-audio-cuda-check --parallel 12
-          if ($LASTEXITCODE -ne 0) { throw 'Native audio build failed' }
-      - name: Run model-free regressions
-        run: |
-          $result = @(ctest --test-dir build/audio-worker -C Release -R "memory-fabric-(tensor-audio|audio-model-ranges)" --no-tests=error --output-on-failure 2>&1)
-          $code = $LASTEXITCODE
-          $result | Write-Output
-          if ($code -ne 0 -or ($result -match '(?i)\b(skipped|not run)\b') -or -not ($result -match '100% tests passed.*out of 5')) {
-            throw 'Audio regression qualification incomplete'
-          }
-      - name: Qualify existing full-context fixture locally
+      - name: Build and qualify native audio
         env:
           ROOTS_AUDIO_FIXTURE: ${{ vars.ROOTS_AUDIO_FIXTURE }}
+          PYTHONUNBUFFERED: '1'
         run: |
-          $ErrorActionPreference = 'Stop'
-          $fixture = $env:ROOTS_AUDIO_FIXTURE
-          if ([string]::IsNullOrWhiteSpace($fixture)) {
-            $fixture = 'U:\roots-vulkan\build\elusiaa-full-context.bin'
-          }
-          if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) {
-            throw 'Full-context fixture not visible to the runner account; configure ROOTS_AUDIO_FIXTURE or expose the existing local drive.'
-          }
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'build/audio-worker/Release/roots-tensor-audio-cuda-check.exe'
-          # Raw log remains on the machine, outside checkout and outside Actions artifacts.
-          $dir = Join-Path $env:RUNNER_WORKSPACE 'roots-audio-worker-logs'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $log = Join-Path $dir "$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).log"
-          $err = "$log.stderr"
-          # Start-Process avoids Windows PowerShell 5 treating native stderr as a terminating error.
-          $process = Start-Process -FilePath $exe -ArgumentList @('--fixture', ('"' + $fixture + '"'), '--repeat', '3', '--graph', '--gpu-only') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
-          $code = $process.ExitCode
-          if (Test-Path -LiteralPath $err) {
-            Get-Content -LiteralPath $err | Add-Content -LiteralPath $log
-          }
-          # Public logs contain only fixed, allowlisted numerical benchmark fields.
-          $patterns = @(
-            '^registers=\d+ objects=\d+$',
-            '^resident_execution_phases=\d+$',
-            '^cpu_reference_skipped=yes independent_fixture_reference=yes$',
-            '^instructions=\d+ passes=\d+ work=\d+$',
-            '^resident_fixture_bytes=\d+ fabric_budget_bytes=\d+$',
-            '^resident_phase=\d+ route=(interpreter|compiled) iteration=\d+ execute_ms=[\d.eE+-]+ kernel_ms=[\d.eE+-]+ prepared_hit=\d+$',
-            '^cuda_route=(interpreter|compiled) iteration=\d+ execute_ms=[\d.eE+-]+ kernel_ms=[\d.eE+-]+ graph=[01] prepared_hit=\d+$',
-            '^cuda_route=(interpreter|compiled) first_ms=[\d.eE+-]+ warm_median_ms=[\d.eE+-]+ warm_min_ms=[\d.eE+-]+ warm_max_ms=[\d.eE+-]+ warm_runs=\d+ between_run_uploads=0$',
-            '^resident_decode_route=(interpreter|compiled) warm_ms_per_token=[\d.eE+-]+ raw_tokens_per_second=[\d.eE+-]+ decode_steps=\d+$',
-            '^cuda_independent_fixture_outputs_validated=yes outputs=\d+$',
-            '^cuda_validated=yes payload_h2d=0 payload_d2h=0$',
-            '^whisper_encoder_chain_validated=yes blocks=\d+ final_norm=[01]$',
-            '^whisper_causal_prefill_validated=yes prompt_rows=\d+$',
-            '^whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes$',
-            '^real_audio_fixture_validated=yes frames=\d+ mels=\d+ normalization=window_global$',
-            '^(tensor work budget|tensor program budget|tensor extent limit|audio numeric mismatch|audio CUDA parity|cannot open real audio fixture)$'
+          if exist "C:\Python312\python.exe" (
+            "C:\Python312\python.exe" -u tests/native-audio-gpu-worker.py
+          ) else (
+            python -u tests/native-audio-gpu-worker.py
           )
-          foreach ($line in Get-Content -LiteralPath $log) {
-            foreach ($pattern in $patterns) {
-              if ($line -cmatch $pattern) { Write-Output $line; break }
-            }
-          }
-          if ($code -ne 0) { throw "Full-context native audio qualification failed (exit $code); raw diagnostic log retained on runner." }
-          if (-not (Select-String -LiteralPath $log -Pattern '^real_audio_fixture_validated=yes frames=3000 ' -Quiet)) {
-            throw 'Full-context completion marker missing'
-          }
-          if (-not (Select-String -LiteralPath $log -Pattern '^whisper_resident_decode_validated=yes ' -Quiet)) {
-            throw 'Resident decode completion marker missing'
-          }
-          Write-Output 'grasshoppah_full_context_validated=yes'
+          exit /b %errorlevel%
