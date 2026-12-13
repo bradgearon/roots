@@ -39,7 +39,7 @@ class Model:
     def strings(self,key):
         f=self.field(key);return [bytes(f.parts[i]).decode("utf-8") for i in f.data]
     def numbers(self,key):
-        f=self.field(key);return [int(f.parts[i].item()) for i in f.data]
+        f=self.field(key);return [int(v) for i in f.data for v in np.asarray(f.parts[i]).reshape(-1)]
     def tensor(self,name,ids=None):
         t=self.index[name];shape=tuple(t["shape"])
         if ids is None:
@@ -158,7 +158,9 @@ class Acoustic:
             self.talker=self.stack.enter_context(Recurrent(exe,model,"talker",work,capacity))
             self.pred=self.stack.enter_context(Recurrent(exe,model,"code_pred",work,16))
             if self.voice.size!=self.talker.d or not np.isfinite(self.voice).all(): raise ValueError("voice embedding width")
+            print("qwen_tts_startup_stage=tokenizer",flush=True)
             self.bpe=BPE(model)
+            print("qwen_tts_startup_stage=conditioning_weights",flush=True)
             self.text1=model.tensor("talker.text_proj.fc1.weight");self.text1b=model.tensor("talker.text_proj.fc1.bias")
             self.text2=model.tensor("talker.text_proj.fc2.weight");self.text2b=model.tensor("talker.text_proj.fc2.bias")
             self.tables=[model.tensor("talker.codec_embd.weight")]+[model.tensor(f"code_pred.codec_embd.{g}.weight") for g in range(15)]
@@ -167,7 +169,10 @@ class Acoustic:
             self.cs={k:int(model.scalar("qwen3-tts.codec."+k+"_id")) for k in ("pad","bos","eos","think","nothink","think_bos","think_eos")}
             self.ts={k:int(model.scalar("qwen3-tts.text.tts_"+k+"_id")) for k in ("pad","bos","eos")}
             self.special={k:self.project([v])[0] for k,v in self.ts.items()}
-            self.languages=dict(zip(model.strings("qwen3-tts.codec.language_names"),model.numbers("qwen3-tts.codec.language_ids")))
+            names=model.strings("qwen3-tts.codec.language_names")
+            ids=model.numbers("qwen3-tts.codec.language_ids")
+            if len(names)!=len(ids): raise ValueError("language table extent")
+            self.languages=dict(zip((name.lower() for name in names),ids))
             self.capacity=capacity
             self.prefix_language=None;self.prefix_count=0
         except BaseException:
@@ -259,20 +264,25 @@ class TTS:
     def __init__(self,build,model,codec,voice,work,frames):
         self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
         try:
+            print("qwen_tts_startup_stage=acoustic",flush=True)
             self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work))
             cp=work/"codec.bin";dp=work/"dac.bin"
             # Generate independent fixed-shape warmup fixtures once per session.
             # The PCM and embeddings are never put in repository files.
+            print("qwen_tts_startup_stage=codec_plans",flush=True)
             for command,name in [
                 ([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",codec,"--stack","codec","--codes","--rows",frames,"--output",cp],"codec-plan"),
                 ([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,"--upsample","--rows",frames,"--output",dp],"dac-plan")
             ]:
                 with (work/(name+".log")).open("wb") as log:
                     subprocess.run([str(x) for x in command],check=True,stdout=log,stderr=subprocess.STDOUT)
+            print("qwen_tts_startup_stage=codec_graph",flush=True)
             self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log"))
+            print("qwen_tts_startup_stage=dac_graph",flush=True)
             self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log"))
             self.requests=0
             # Real text passes through every component before readiness.
+            print("qwen_tts_startup_stage=warm_utterance",flush=True)
             warm,stats=self.synthesize("Hello.",seed=3)
             if not len(warm) or not np.isfinite(warm).all() or np.max(np.abs(warm))<1e-7:
                 raise RuntimeError("end-to-end warmup failed")
@@ -376,4 +386,8 @@ def main():
         print("qwen_native_tts_session_complete=yes",flush=True)
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print("qwen_tts_error_type="+type(exc).__name__,flush=True)
+        raise
