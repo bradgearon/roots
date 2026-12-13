@@ -196,11 +196,11 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
 // Opt-in benchmark: real projection dimensions, independently generated
 // packed weights. Repeated row patterns bound the CPU oracle cost without
 // reducing the physical GPU allocation or the bytes read by the kernels.
-static void model_projection(t::dtype type,const char* label,uint32_t rows,uint32_t cols,bool grouped,bool compare_routes=false){
+static void model_projection(t::dtype type,const char* label,uint32_t rows,uint32_t cols,bool grouped,bool compare_routes=false,uint32_t tokens=1){
     using namespace roots::memory;
     fixture f;
-    auto x=f.add(t::dtype::f32,1,cols,false);
-    for(uint32_t i=0;i<cols;++i)f.f32(x,i,float(int((i*13+i/17)%37)-18)/64);
+    auto x=f.add(t::dtype::f32,tokens,cols,false);
+    for(uint32_t i=0;i<tokens*cols;++i)f.f32(x,i,float(int((i*13+i/17)%37)-18)/64);
     auto fmt=t::format_of(type);
     const uint32_t patterns=std::min(rows,257u);
     const uint64_t row_bytes=t::storage_bytes(type,cols);
@@ -209,18 +209,18 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     uint64_t packed_bytes=0;
     for(unsigned projection=0;projection<(grouped?2u:1u);++projection){
         auto w=f.add(type,rows,cols,false);
-        auto y=f.add(t::dtype::f32,1,rows,true);
+        auto y=f.add(t::dtype::f32,tokens,rows,true);
         outputs.push_back(y);
-        expected.emplace_back(patterns);
+        expected.emplace_back(uint64_t(tokens)*patterns);
         for(uint32_t row=0;row<patterns;++row){
-            double dot=0;
+            std::vector<double> dot(tokens,0);
             for(uint32_t block=0;block<cols/fmt.values;++block){
                 auto values=f.packed_block(w,uint64_t(row)*(cols/fmt.values)+block,
                     row*17+block*7+projection*29+1,0x1c00);
-                for(unsigned j=0;j<fmt.values;++j)
-                    dot+=double(values[j])*t::read_f32(f.objects[x].data.data(),uint64_t(block)*fmt.values+j);
+                for(uint32_t token=0;token<tokens;++token)for(unsigned j=0;j<fmt.values;++j)
+                    dot[token]+=double(values[j])*t::read_f32(f.objects[x].data.data(),uint64_t(token)*cols+uint64_t(block)*fmt.values+j);
             }
-            expected.back()[row]=float(dot);
+            for(uint32_t token=0;token<tokens;++token)expected.back()[uint64_t(token)*patterns+row]=float(dot[token]);
         }
         auto* dst=f.objects[w].data.data();
         for(uint32_t row=patterns;row<rows;++row)
@@ -228,7 +228,9 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         f.p.code.push_back({op::matmul_quantized,y,x,w});
         packed_bytes+=f.objects[w].data.size();
     }
-    auto work=t::validate(f.p); // retain the normal execution work limit
+    // Opt in to the exact workload, with the per-launch safety cap unchanged.
+    f.p.work_budget=std::max<uint64_t>(t::max_work,uint64_t(tokens)*rows*cols*outputs.size());
+    auto work=t::validate(f.p);
     auto ctx=std::make_shared<native_cuda_context>();
     uint64_t budget=0;
     for(const auto& o:f.objects)budget+=o.data.size();
@@ -244,7 +246,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         bindings.push_back({uint64_t(i)+1,a,o.data.size(),o.writable});
     }
     t::cuda_executor exec(ctx);
-    std::vector<float> actual(rows);
+    std::vector<float> actual(uint64_t(tokens)*rows);
     std::cout<<std::fixed<<std::setprecision(6);
     struct mode_config {const char* name;t::execution_options opts;bool fuse;};
     t::execution_options generic,automatic,tiled,graph;
@@ -254,7 +256,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     std::vector<mode_config> modes;
     if(compare_routes){
         modes.push_back({"generic",generic,false});
-        modes.push_back({"specialized",automatic,false});
+        modes.push_back({tokens==1?"specialized":"automatic",automatic,false});
         if(!grouped)modes.push_back({"tiled",tiled,false});
         if(grouped)modes.push_back({"grouped",automatic,true});
         modes.push_back({"graph",graph,false});
@@ -264,6 +266,8 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     }
     for(const auto& mode:modes){
         const bool fuse=mode.fuse;
+        const auto planned=t::plan_projection({tokens,rows,cols},type,mode.opts);
+        const size_t expected_launches=fuse?1:outputs.size()*planned.chunks.size();
         std::vector<double> kernel,wall;
         for(unsigned trial=0;trial<9;++trial){
             auto stats=exec.execute(mem,f.p,bindings,t::cuda_route::compiled,fuse,mode.opts);
@@ -275,25 +279,27 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
                 check(stats.specialized_gemv==0&&stats.tiled_gemm==0,"generic projection route");
             if(mode.opts.projection==t::projection_policy::tiled)
                 check(stats.tiled_gemm==outputs.size(),"tiled projection route");
-            if(mode.opts.projection==t::projection_policy::automatic&&!fuse)
+            if(mode.opts.projection==t::projection_policy::automatic&&!fuse&&tokens==1)
                 check(stats.specialized_gemv==outputs.size(),"specialized single-token route");
             check(stats.quantized_projections==outputs.size(),"model projection count");
-            check(stats.launches==(grouped&&!fuse?2u:1u),"model projection launches");
+            check(stats.launches==expected_launches,"model projection launches");
+            if(!fuse)check(stats.projection_chunks==expected_launches,"model projection chunks");
             check(stats.grouped_projections==(fuse?1u:0u),"model projection grouping");
             check(stats.payload_h2d==0&&stats.payload_d2h==0,"model resident payload transfers");
             double max_error=0;
             for(size_t p=0;p<outputs.size();++p){
-                mem.download(addresses[outputs[p]],actual.data(),uint64_t(rows)*sizeof(float));
-                for(uint32_t row=0;row<rows;++row){
-                    float want=expected[p][row%patterns];
-                    near(actual[row],want,"model projection oracle");
-                    max_error=std::max(max_error,std::abs(double(actual[row])-want));
+                mem.download(addresses[outputs[p]],actual.data(),uint64_t(tokens)*rows*sizeof(float));
+                for(uint32_t token=0;token<tokens;++token)for(uint32_t row=0;row<rows;++row){
+                    float want=expected[p][uint64_t(token)*patterns+row%patterns];
+                    float got=actual[uint64_t(token)*rows+row];
+                    near(got,want,"model projection oracle");
+                    max_error=std::max(max_error,std::abs(double(got)-want));
                 }
             }
             if(trial){kernel.push_back(stats.kernel_ms);wall.push_back(stats.wall_ms);}
             std::cout<<"model_projection name="<<label<<" format="<<fmt.name
-                <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
-                <<" route="<<mode.name<<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches
+                <<" tokens="<<tokens<<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
+                <<" route="<<mode.name<<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches<<" chunks="<<stats.projection_chunks
                 <<" specialized_gemv="<<stats.specialized_gemv<<" tiled_gemm="<<stats.tiled_gemm
                 <<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
                 <<" packed_bytes="<<packed_bytes<<" work="<<work
@@ -304,10 +310,12 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         std::sort(kernel.begin(),kernel.end());std::sort(wall.begin(),wall.end());
         double km=(kernel[3]+kernel[4])*0.5,wm=(wall[3]+wall[4])*0.5;
         std::cout<<"model_summary name="<<label<<" format="<<fmt.name
-            <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
-            <<" route="<<mode.name<<" fuse="<<fuse<<" warm_trials=8 packed_bytes="<<packed_bytes
+            <<" tokens="<<tokens<<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
+            <<" route="<<mode.name<<" fuse="<<fuse<<" launches="<<expected_launches<<" warm_trials=8 packed_bytes="<<packed_bytes
             <<" median_kernel_ms="<<km<<" median_wall_ms="<<wm
             <<" median_packed_GBps="<<(km?packed_bytes/km/1e6:0)
+            <<" median_effective_MAC_Gps="<<(km?work/km/1e6:0)
+            <<" median_token_ms="<<km/tokens
             <<" min_kernel_ms="<<kernel.front()<<" max_kernel_ms="<<kernel.back()<<std::endl;
     }
     for(auto a:addresses)mem.release(a);
@@ -322,6 +330,11 @@ static void model_benchmark(bool compare_routes=false){
         // Two 32768-row projections exceed the existing 2^28 work cap.
         // A half-row tile allows apples-to-apples grouped vs separate dispatch.
         model_projection(type,"ffn_gate_up_half_tile",16384,5120,true,compare_routes);
+        if(compare_routes){
+            model_projection(type,"query",4096,5120,false,true,4);
+            model_projection(type,"ffn_gate_or_up",32768,5120,false,true,4);
+            model_projection(type,"ffn_down",5120,32768,false,true,4);
+        }
     }
     std::cout<<"model-sized resident projection benchmark validated=yes\n";
 }
