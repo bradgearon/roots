@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Write a short C++ hello world."
-ROUTES = ("stock", "resident", "striped-serial", "striped-128", "striped-256", "striped-pipe-64", "striped-pipe-128")
+ROUTES = ("stock", "resident", "striped-serial", "striped-128", "striped-256", "striped-pipe-64", "striped-pipe-128", "striped-pipe-workers-64")
 
 def identity(path, digest=False):
     p = Path(path).resolve(strict=True)
@@ -97,9 +97,11 @@ def command(c,route):
         if not c["map_b"]:
             raise ValueError("Striped route needs a matching map")
         args+=["--map-b",c["map_b"]["path"],"--map-parallel","0" if route=="striped-serial" else "1",
-               "--map-read-mib",{"striped-serial":"8","striped-128":"128","striped-256":"256","striped-pipe-64":"64","striped-pipe-128":"128"}[route]]
+               "--map-read-mib",{"striped-serial":"8","striped-128":"128","striped-256":"256","striped-pipe-64":"64",striped-pipe-128":"128","striped-pipe-workers-64":"64"}[route]]
         if route.startswith("striped-pipe-"):
             args+=["--map-pipeline","1"]
+        if route=="striped-pipe-workers-64":
+            args+=["--map-workers","1"]
     return args
 
 def fields(line):
@@ -127,6 +129,9 @@ def evaluate(lines,route,code):
     if route.startswith("striped-pipe-"):
         if int(session.get("read_ahead_bytes","0"))<=0 or not 0<int(session.get("staging_peak_bytes","0"))<=256*1024*1024:
             raise ValueError("Pipelined read-ahead not exercised or cap exceeded")
+    if route=="striped-pipe-workers-64":
+        if int(session.get("disk_workers","0"))<2 or int(session.get("disk_worker_jobs","0"))<=0 or int(session.get("pipeline_worker_jobs","0"))<=0:
+            raise ValueError("Persistent workers not exercised")
     if not b.get("tokens"):
         raise ValueError("Missing token sequence")
     result={k:float(v) for k,v in {
@@ -139,6 +144,9 @@ def evaluate(lines,route,code):
                   parallel_reads=int(session.get("parallel_reads","0")),
                   raw_read_bytes=int(session.get("raw_read_bytes","0")),
                   read_ahead_bytes=int(session.get("read_ahead_bytes","0")),
+                  disk_workers=int(session.get("disk_workers","0")),
+                  disk_worker_jobs=int(session.get("disk_worker_jobs","0")),
+                  pipeline_worker_jobs=int(session.get("pipeline_worker_jobs","0")),
                   staging_peak_bytes=int(session.get("staging_peak_bytes","0")),
                   read_publish_overlap_ms=float(session.get("read_publish_overlap_ms","0")),
                   token_digest=hashlib.sha256(b["tokens"].encode()).hexdigest())

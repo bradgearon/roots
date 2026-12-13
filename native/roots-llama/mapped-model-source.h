@@ -20,7 +20,8 @@ class mapped_model_source {
     std::unique_ptr<memory::striped::scratch> staging_;
     std::unique_ptr<memory::rootsmap_pipeline> pipeline_;
     bool pipelined_=false;
-    bytes ahead_bytes_=0,staging_peak_=0;
+    bytes ahead_bytes_=0,staging_peak_=0,pipeline_jobs_=0;
+    bool persistent_=false;
     double overlap_ms_=0;
     bytes page_offset_=0;
     size_t page_length_=0;
@@ -80,11 +81,11 @@ class mapped_model_source {
         memory::check_range(reader_.size(),base,n);
         if(!n)throw std::runtime_error("empty tensor");
         if(pipelined_){
-            if(!pipeline_)pipeline_=std::make_unique<memory::rootsmap_pipeline>(chunk_size_);
+            if(!pipeline_)pipeline_=std::make_unique<memory::rootsmap_pipeline>(chunk_size_,persistent_);
             pipeline_->read(reader_,base,n,[&](bytes at,const void* data,size_t k){
                 ggml_backend_tensor_set(t,data,memory::host_size(at),k);
             });
-            ahead_bytes_=pipeline_->read_ahead_bytes();
+            ahead_bytes_=pipeline_->read_ahead_bytes();pipeline_jobs_=pipeline_->worker_jobs();
             overlap_ms_=pipeline_->overlap_ms();
             staging_peak_=std::max(staging_peak_,pipeline_->staging_bytes());
         }else{
@@ -103,7 +104,7 @@ class mapped_model_source {
         weight_bytes_+=n;++tensors_;
     }
 public:
-    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false,bool pipelined=false):reader_(path,parallel),chunk_size_(chunk_mib*1024*1024),page_(page_size),pipelined_(pipelined){
+    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false,bool pipelined=false,bool persistent=false):reader_(path,parallel,persistent),chunk_size_(chunk_mib*1024*1024),page_(page_size),pipelined_(pipelined),persistent_(persistent){
         if(!chunk_mib||chunk_mib>256||(pipelined_&&chunk_mib>128))throw std::invalid_argument("RootsMap staging cap");
         gguf_init_params params{true,nullptr};
         meta_.reset(gguf_init_from_callback(read_metadata,this,page_size,reader_.size(),params));
@@ -142,6 +143,9 @@ public:
     bytes source_bytes()const{return reader_.read_bytes();}
     bytes parallel_reads()const{return reader_.parallel_reads();}
     bytes raw_bytes()const{return reader_.raw_bytes();}
+    bytes worker_jobs()const{return reader_.worker_jobs();}
+    size_t worker_count()const noexcept{return reader_.worker_count();}
+    bytes pipeline_jobs()const noexcept{return pipeline_jobs_;}
     bytes ahead_bytes()const noexcept{return ahead_bytes_;}
     bytes staging_peak()const noexcept{return staging_peak_;}
     double overlap_ms()const noexcept{return overlap_ms_;}

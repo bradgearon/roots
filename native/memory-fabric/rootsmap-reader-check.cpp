@@ -37,9 +37,9 @@ int main(int argc,char** argv){
             r.read_at(4093,actual.data(),4101);CHECK(std::equal(actual.begin(),actual.begin()+4101,input.begin()+4093));
             CHECK(r.read_bytes()==input.size()+4101);CHECK(r.parallel_reads()>0);
         }
-        {
-            rootsmap_reader r(manifest,true);
-            rootsmap_pipeline pipe(4096);
+        for(bool persistent:{false,true}){
+            rootsmap_reader r(manifest,true,persistent);
+            rootsmap_pipeline pipe(4096,persistent);
             std::vector<unsigned char> actual(input.size());
             pipe.read(r,0,input.size(),[&](bytes at,const void* src,size_t n){
                 std::memcpy(actual.data()+host_size(at),src,n);
@@ -48,6 +48,8 @@ int main(int argc,char** argv){
             CHECK(pipe.completed_bytes()==input.size());
             CHECK(pipe.read_ahead_bytes()==input.size()-4096);
             CHECK(pipe.staging_bytes()==8192);
+            CHECK(pipe.worker_jobs()==(persistent?3:0));
+            CHECK(r.worker_count()==(persistent?2:0));
             // Exercise unaligned cross-stripe ranges and reuse.
             pipe.read(r,4093,4101,[&](bytes at,const void* src,size_t n){
                 std::memcpy(actual.data()+host_size(at),src,n);
@@ -58,6 +60,14 @@ int main(int argc,char** argv){
             catch(const std::runtime_error&){rejected=true;}
             CHECK(rejected); // pending read must have retired on unwind
             CHECK(r.read_bytes()==input.size()+4101+8192);
+            rejected=false;try{pipe.read(r,0,1,[](bytes,const void*,size_t){});}catch(const std::logic_error&){rejected=true;}
+            CHECK(rejected);
+        }
+        {
+            rootsmap_reader r(manifest,true,true);
+            std::vector<unsigned char> actual(input.size());
+            for(int trial=0;trial<8;++trial){r.read_at(0,actual.data(),actual.size());CHECK(actual==input);}
+            CHECK(r.worker_count()==2);CHECK(r.worker_jobs()==16);CHECK(r.parallel_reads()==8);
         }
         std::filesystem::resize_file(m.files[0],0);
         bool rejected=false;try{rootsmap_reader r(manifest);}catch(const std::runtime_error&){rejected=true;}

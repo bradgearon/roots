@@ -713,3 +713,18 @@ existing Gemma map or, if absent, DeepSeek at the qualified 26-layer
 8 GiB resident configuration; override with ROOTS_LLAMA_GEMMA_MAP
 or ROOTS_LLAMA_DEEPSEEK_MAP. No automatic cache generation or rewriting.
 If neither exists, real mapped inference remains explicitly skipped.
+
+### Persistent shard and read-ahead workers
+
+`--map-workers 1` (requires parallel mapped reads) creates one reusable
+worker per shard and, with pipelining enabled, one read-ahead worker.
+Each shard owns its existing file/event, with at most one outstanding
+request per worker; the reader drains all submitted jobs on success or
+failure. The publication thread remains the only GGML caller. A failed
+pipeline is invalidated after draining pending reads. No additional
+payload buffers beyond the existing 256 MiB staging cap. The optimizer
+compares striped-pipe-workers-64 against striped-pipe-64, requiring
+nonzero worker dispatch counts, exact token parity, and residency checks.
+Fixture tests exercise repeated worker reuse and publication failure.
+This is persistent thread scheduling, not a deeper OS overlapped queue
+or verified direct GPU ingress. Existing routes remain selectable.
