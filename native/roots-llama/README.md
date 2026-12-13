@@ -192,3 +192,27 @@ these counters do not measure all device traffic. Direct binding uses
 pinned internal GGML metadata and is experimental, not a public ABI.
 No runtime eviction or rebinding is supported in this mode. The original
 streaming and D2D cache controls remain unchanged.
+
+### Experimental physical backing retirement (CUDA VMM)
+
+Configure with `-DROOTS_LLAMA_VMM=ON` using the existing pinned clean
+upstream checkout. A generated CUDA translation unit gives the stock
+buffer class a separate virtual-memory ownership mode, preserving its
+existing buffer interface and type. Physical allocation is rounded to
+CUDA granularity and charged to the explicit cache budget. Add
+`--stream-park-b 1` to direct binding, using e.g. a 96 MiB budget to allow
+for allocation granularity. After synchronized prefill and each token
+slice, selected weights release physical backing with cuMemUnmap (the
+allocation handle is released after mapping). Virtual addresses remain
+reserved. Before the next slice, map new physical backing at the same
+addresses, initialize padding and upload original immutable host weights.
+All GPU streams are conservatively synchronized before unmapping;
+transfers are synchronous and no overlapping promotion is claimed.
+Measured prefill/decode active times include parking and resumption.
+Greedy parity, stable bindings, zero selected callback copies and exact
+park/restore byte accounting are mandatory. The new live_vmm counters
+separately report remapping uploads; live_direct callback counters do
+not include those transfers. This is forced single-model parking, not a
+shared cross-model eviction policy. Driver memory accounting can differ
+from the mapped physical backing size. The original CUDA build remains
+the default and the pinned checkout is unchanged.

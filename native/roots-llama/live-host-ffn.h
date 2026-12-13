@@ -14,7 +14,14 @@
 #include <iostream>
 #include <cstdint>
 #include <limits>
+#include <chrono>
 
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+extern "C" size_t roots_cuda_weight_vmm_size(ggml_backend_buffer_type_t,size_t);
+extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc(ggml_backend_buffer_type_t,size_t);
+extern "C" bool roots_cuda_weight_vmm_resident(ggml_backend_buffer_t,bool);
+extern "C" size_t roots_cuda_weight_vmm_backed(ggml_backend_buffer_t);
+#endif
 namespace roots::llama_adapter {
 class live_host_ffn {
     int layer_;
@@ -43,7 +50,9 @@ class live_host_ffn {
     uint64_t budget_=0,used_=0;
     std::array<uint64_t,3> host_bytes_{},device_bytes_{},fills_{},hits_{},bypasses_{};
     bool cache_failed_=false;
-    bool direct_=false;
+    bool direct_=false,parking_=false,parked_=false;
+    uint64_t restores_=0,parks_=0,restore_bytes_=0;
+    double restore_ms_=0,park_ms_=0;
     uint64_t direct_upload_=0,direct_calls_=0;
     struct original_binding {
         ggml_tensor* tensor=nullptr;
@@ -75,7 +84,11 @@ class live_host_ffn {
         if(e.attempted||!budget_)return false;
         e.attempted=true;
         const auto required=ggml_backend_buft_get_alloc_size(device_buffer_,src);
-        if(!required||required>budget_-used_)return false;
+        size_t charge=required;
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(parking_)charge=roots_cuda_weight_vmm_size(device_buffer_,required);
+#endif
+        if(!charge||charge>budget_-used_)return false;
         ggml_init_params params{};
         params.mem_size=ggml_tensor_overhead();
         params.no_alloc=true;
@@ -83,6 +96,10 @@ class live_host_ffn {
         if(!e.ctx){cache_failed_=true;return false;}
         auto* tensor=ggml_dup_tensor(e.ctx,src);
         if(!tensor){cache_failed_=true;return false;}
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(parking_)e.buffer=roots_cuda_weight_vmm_alloc(device_buffer_,required);
+        else
+#endif
         e.buffer=ggml_backend_buft_alloc_buffer(device_buffer_,required);
         if(!e.buffer){cache_failed_=true;return false;}
         const auto allocated=ggml_backend_buffer_get_size(e.buffer);
@@ -90,7 +107,14 @@ class live_host_ffn {
             ggml_backend_buffer_free(e.buffer);e.buffer=nullptr;
             cache_failed_=true;return false;
         }
-        used_+=allocated;
+        if(parking_){
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+            if(roots_cuda_weight_vmm_backed(e.buffer)!=charge){cache_failed_=true;return false;}
+#else
+            throw std::runtime_error("VMM unavailable");
+#endif
+        }
+        used_+=parking_?charge:allocated;
         ggml_backend_buffer_set_usage(e.buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         if(ggml_backend_tensor_alloc(e.buffer,tensor,ggml_backend_buffer_get_base(e.buffer))!=GGML_STATUS_SUCCESS){
             cache_failed_=true;return false;
@@ -149,8 +173,8 @@ class live_host_ffn {
         return true;
     }
 public:
-    explicit live_host_ffn(int layer,uint64_t budget=0,bool direct=false)
-        :layer_(layer),budget_(budget),direct_(direct){}
+    explicit live_host_ffn(int layer,uint64_t budget=0,bool direct=false,bool parking=false)
+        :layer_(layer),budget_(budget),direct_(direct),parking_(parking){}
     // Must be destroyed after all graph consumers, before the model.
     // Also restores bindings during exception unwinding of construction.
     class binding_guard {
@@ -161,6 +185,37 @@ public:
         binding_guard(const binding_guard&)=delete;
         binding_guard& operator=(const binding_guard&)=delete;
     };
+    // Called only at retired token-slice boundaries. Retain immutable
+    // original host storage; no device-to-host writeback is required.
+    void park(){
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(!parking_||parked_)return;
+        const auto start=std::chrono::steady_clock::now();
+        check_direct();
+        for(auto& e:cache_)if(!roots_cuda_weight_vmm_resident(e.buffer,false)||
+            roots_cuda_weight_vmm_backed(e.buffer))throw std::runtime_error("VMM park failed");
+        parked_=true;++parks_;
+        park_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+#endif
+    }
+    void resume(){
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(!parking_||!parked_)return;
+        const auto start=std::chrono::steady_clock::now();
+        check_direct();
+        for(size_t i=0;i<cache_.size();++i){
+            auto& e=cache_[i];auto* t=e.tensor;
+            if(!roots_cuda_weight_vmm_resident(e.buffer,true)||!roots_cuda_weight_vmm_backed(e.buffer))
+                throw std::runtime_error("VMM restore failed");
+            // Reinitialize quantized padding when physical pages change.
+            ggml_backend_buffer_clear(e.buffer,0);
+            ggml_backend_tensor_set(t,original_[i].data,0,ggml_nbytes(t));
+            restore_bytes_+=ggml_nbytes(t);
+        }
+        parked_=false;++restores_;check_direct();
+        restore_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+#endif
+    }
     void bind_direct(llama_model* model){
         if(!direct_)return;
         // The pinned model owns the original tensor metadata and RAM
@@ -226,18 +281,32 @@ public:
         if(!enabled())return;
         // Pinned internal getter, no upstream patch. Reinstall before
         // decode in case the context reserved a new scheduler earlier.
-        if(direct_){check_direct();++direct_calls_;}
+        if(direct_){if(parked_)throw std::runtime_error("decode on parked weights");check_direct();++direct_calls_;}
         auto sched=ctx->get_sched();
         if(!sched)throw std::runtime_error("live scheduler unavailable");
         ggml_backend_sched_set_copy_callback(sched,copy,this);
     }
-    void reset_counts()noexcept{copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;}
+    void reset_counts()noexcept{copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;restores_=parks_=restore_bytes_=0;restore_ms_=park_ms_=0;}
     void report(const std::string& label,int round)const{
         if(!enabled())return;
         if(direct_){
             check_direct();
             if(rejected_||cache_failed_||!direct_calls_||copies_[0]||copies_[1]||copies_[2])
                 throw std::runtime_error("direct weight copy-free contract failed");
+            if(parking_){
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+                if(!parked_||!parks_||!restores_||restore_bytes_!=restores_*direct_upload_||
+                   parks_!=restores_+(round==1?1:0))
+                    throw std::runtime_error("VMM residency cycle accounting");
+                for(const auto& e:cache_)if(roots_cuda_weight_vmm_backed(e.buffer))
+                    throw std::runtime_error("VMM physical backing retained");
+                std::cout<<"live_vmm validated=yes model="<<label<<" round="<<round
+                    <<" reserved_bytes="<<used_<<" backed_bytes=0 parks="<<parks_
+                    <<" restores="<<restores_<<" restore_h2d_bytes="<<restore_bytes_
+                    <<" restore_ms="<<restore_ms_<<" park_ms="<<park_ms_
+                    <<" stable_addresses=yes"<<std::endl;
+#endif
+            }
             std::cout<<"live_direct validated=yes model="<<label<<" round="<<round
                 <<" bindings=3 decode_calls="<<direct_calls_<<" allocated_bytes="<<used_
                 <<" callback_h2d_bytes=0 callback_d2d_bytes=0 setup_h2d_bytes="<<direct_upload_<<std::endl;

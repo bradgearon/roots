@@ -20,7 +20,7 @@ struct options {
     bool quiet=false;
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int stream_cache_mib=0,stream_cache_b_mib=0;
-    bool stream_direct=false,stream_direct_b=false;
+    bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
 int number(const std::string& s,int low,int high){
@@ -32,7 +32,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -44,6 +44,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--stream-park-b")o.stream_park_b=number(v,0,1)!=0;
         else if(k=="--stream-direct-b")o.stream_direct_b=number(v,0,1)!=0;
         else if(k=="--stream-cache-b-mib")o.stream_cache_b_mib=number(v,0,16384);
         else if(k=="--stream-layer-b")o.stream_layer_b=number(v,0,255);
@@ -68,6 +69,10 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.stream_park_b&&!o.stream_direct_b)throw std::invalid_argument("parking requires direct bindings");
+#ifndef ROOTS_LLAMA_WEIGHT_VMM
+    if(o.stream_park_b)throw std::invalid_argument("parking requires ROOTS_LLAMA_VMM=ON build");
+#endif
     if(o.stream_direct_b&&(!o.stream_cache_b_mib||o.stream_layer_b<0))throw std::invalid_argument("direct binding requires stream layer and positive cache budget");
     if(o.stream_cache_b_mib&&o.stream_layer_b<0)throw std::invalid_argument("stream cache requires --stream-layer-b");
     if(o.stream_layer_b>=0&&(o.command!="interleave"||o.device=="CPU"||o.layers_b<=0||!o.map_b.empty()))
@@ -187,7 +192,7 @@ class live_session {
     bool done_=true;
     double prefill_ms_=0,decode_ms_=0,first_ms_=0;
 public:
-    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_),stream_(opt.stream_layer,uint64_t(opt.stream_cache_mib)*1048576,opt.stream_direct){
+    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_),stream_(opt.stream_layer,uint64_t(opt.stream_cache_mib)*1048576,opt.stream_direct,opt.stream_park){
         ggml_backend_dev_t devices[2]={nullptr,nullptr};
         auto mp=llama_model_default_params();
         mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.devices=devices;
@@ -245,18 +250,20 @@ public:
         if(!sampler_)throw std::runtime_error("session sampler failed");
         tokens_.clear();done_=false;prefill_ms_=decode_ms_=first_ms_=0;
         const auto begin=clock_type::now();
+        stream_.resume();
         for(size_t at=0;at<prompt_.size();){
             const auto n=std::min<size_t>(llama_n_batch(ctx_.get()),prompt_.size()-at);
             traced_decode(prompt_.data()+at,static_cast<int32_t>(n),"prefill");
             at+=n;
         }
-        llama_synchronize(ctx_.get());prefill_ms_=ms(begin);check_source();
+        llama_synchronize(ctx_.get());stream_.park();prefill_ms_=ms(begin);check_source();
     }
     // Retire every sampled nonfinal token into this session's own KV.
     // Switching never clears KV or recreates the model/context/sampler.
     void advance(size_t limit){
         if(done_)return;
         const auto begin=clock_type::now();
+        stream_.resume();
         for(size_t n=0;n<limit&&!done_;++n){
             const auto first= tokens_.empty();
             auto token=llama_sampler_sample(sampler_.get(),ctx_.get(),-1);
@@ -265,7 +272,7 @@ public:
             done_=llama_vocab_is_eog(vocab_,token)||tokens_.size()==static_cast<size_t>(opt_.tokens);
             if(!done_)traced_decode(&token,1,"decode");
         }
-        llama_synchronize(ctx_.get());decode_ms_+=ms(begin);check_source();
+        llama_synchronize(ctx_.get());stream_.park();decode_ms_+=ms(begin);check_source();
     }
     bool done()const{return done_;}
     const sequence& tokens()const{return tokens_;}
@@ -307,6 +314,7 @@ void interleave(const options& o){
     b.stream_layer=o.stream_layer_b;
     b.stream_cache_mib=o.stream_cache_b_mib;
     b.stream_direct=o.stream_direct_b;
+    b.stream_park=o.stream_park_b;
     live_session a("a",o,o.trace.empty()?nullptr:&trace_file),other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
     for(int round=1;round<=o.repeat;++round){
