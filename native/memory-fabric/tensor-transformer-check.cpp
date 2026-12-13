@@ -196,7 +196,7 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
 // Opt-in benchmark: real projection dimensions, independently generated
 // packed weights. Repeated row patterns bound the CPU oracle cost without
 // reducing the physical GPU allocation or the bytes read by the kernels.
-static void model_projection(t::dtype type,const char* label,uint32_t rows,uint32_t cols,bool grouped){
+static void model_projection(t::dtype type,const char* label,uint32_t rows,uint32_t cols,bool grouped,bool compare_routes=false){
     using namespace roots::memory;
     fixture f;
     auto x=f.add(t::dtype::f32,1,cols,false);
@@ -246,11 +246,37 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     t::cuda_executor exec(ctx);
     std::vector<float> actual(rows);
     std::cout<<std::fixed<<std::setprecision(6);
-    for(unsigned mode=0;mode<(grouped?2u:1u);++mode){
-        const bool fuse=mode==1;
+    struct mode_config {const char* name;t::execution_options opts;bool fuse;};
+    t::execution_options generic,automatic,tiled,graph;
+    generic.projection=t::projection_policy::generic;
+    tiled.projection=t::projection_policy::tiled;
+    graph.graph=true;
+    std::vector<mode_config> modes;
+    if(compare_routes){
+        modes.push_back({"generic",generic,false});
+        modes.push_back({"specialized",automatic,false});
+        if(!grouped)modes.push_back({"tiled",tiled,false});
+        if(grouped)modes.push_back({"grouped",automatic,true});
+        modes.push_back({"graph",graph,false});
+    }else{
+        modes.push_back({"automatic",automatic,false});
+        if(grouped)modes.push_back({"grouped",automatic,true});
+    }
+    for(const auto& mode:modes){
+        const bool fuse=mode.fuse;
         std::vector<double> kernel,wall;
         for(unsigned trial=0;trial<9;++trial){
-            auto stats=exec.execute(mem,f.p,bindings,t::cuda_route::compiled,fuse);
+            auto stats=exec.execute(mem,f.p,bindings,t::cuda_route::compiled,fuse,mode.opts);
+            if(mode.opts.graph){
+                check(stats.graph_launches==1,"model graph submission");
+                check(trial?stats.graph_hits==1:stats.graph_misses==1,"model graph cache");
+            }else check(stats.graph_launches==0,"unexpected model graph");
+            if(mode.opts.projection==t::projection_policy::generic)
+                check(stats.specialized_gemv==0&&stats.tiled_gemm==0,"generic projection route");
+            if(mode.opts.projection==t::projection_policy::tiled)
+                check(stats.tiled_gemm==outputs.size(),"tiled projection route");
+            if(mode.opts.projection==t::projection_policy::automatic&&!fuse)
+                check(stats.specialized_gemv==outputs.size(),"specialized single-token route");
             check(stats.quantized_projections==outputs.size(),"model projection count");
             check(stats.launches==(grouped&&!fuse?2u:1u),"model projection launches");
             check(stats.grouped_projections==(fuse?1u:0u),"model projection grouping");
@@ -267,7 +293,9 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
             if(trial){kernel.push_back(stats.kernel_ms);wall.push_back(stats.wall_ms);}
             std::cout<<"model_projection name="<<label<<" format="<<fmt.name
                 <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
-                <<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches
+                <<" route="<<mode.name<<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches
+                <<" specialized_gemv="<<stats.specialized_gemv<<" tiled_gemm="<<stats.tiled_gemm
+                <<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
                 <<" packed_bytes="<<packed_bytes<<" work="<<work
                 <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                 <<" packed_GBps="<<(stats.kernel_ms?packed_bytes/stats.kernel_ms/1e6:0)
@@ -277,23 +305,23 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         double km=(kernel[3]+kernel[4])*0.5,wm=(wall[3]+wall[4])*0.5;
         std::cout<<"model_summary name="<<label<<" format="<<fmt.name
             <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
-            <<" fuse="<<fuse<<" warm_trials=8 packed_bytes="<<packed_bytes
+            <<" route="<<mode.name<<" fuse="<<fuse<<" warm_trials=8 packed_bytes="<<packed_bytes
             <<" median_kernel_ms="<<km<<" median_wall_ms="<<wm
             <<" median_packed_GBps="<<(km?packed_bytes/km/1e6:0)
             <<" min_kernel_ms="<<kernel.front()<<" max_kernel_ms="<<kernel.back()<<std::endl;
     }
     for(auto a:addresses)mem.release(a);
 }
-static void model_benchmark(){
+static void model_benchmark(bool compare_routes=false){
     for(auto type:{t::dtype::q4_k,t::dtype::q6_k}){
-        model_projection(type,"query",4096,5120,false);
-        model_projection(type,"key_value_each",1024,5120,false);
-        model_projection(type,"attention_output",5120,4096,false);
-        model_projection(type,"ffn_gate_or_up",32768,5120,false);
-        model_projection(type,"ffn_down",5120,32768,false);
+        model_projection(type,"query",4096,5120,false,compare_routes);
+        model_projection(type,"key_value_each",1024,5120,false,compare_routes);
+        model_projection(type,"attention_output",5120,4096,false,compare_routes);
+        model_projection(type,"ffn_gate_or_up",32768,5120,false,compare_routes);
+        model_projection(type,"ffn_down",5120,32768,false,compare_routes);
         // Two 32768-row projections exceed the existing 2^28 work cap.
         // A half-row tile allows apples-to-apples grouped vs separate dispatch.
-        model_projection(type,"ffn_gate_up_half_tile",16384,5120,true);
+        model_projection(type,"ffn_gate_up_half_tile",16384,5120,true,compare_routes);
     }
     std::cout<<"model-sized resident projection benchmark validated=yes\n";
 }
@@ -305,8 +333,9 @@ int main(int argc,char** argv){
     try{
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
         if(argc==2&&std::string(argv[1])=="--model-sized"){model_benchmark();return 0;}
+        if(argc==2&&std::string(argv[1])=="--model-routes"){model_benchmark(true);return 0;}
 #endif
-        if(argc!=1)throw std::invalid_argument("usage: transformer-check [--model-sized on CUDA build]");
+        if(argc!=1)throw std::invalid_argument("usage: transformer-check [--model-sized | --model-routes on CUDA build]");
         // Independent fixture covers high scale/min bits, all 8 groups,
         // both nibble halves, block and row boundaries, multi-token projection.
         fixture q;
