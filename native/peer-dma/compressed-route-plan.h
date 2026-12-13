@@ -28,7 +28,17 @@ struct link {
     double bytes_per_second=0,setup_us=0,queue_us=0;
     bool measured=false;
 };
-struct movement {size_t from,to;uint64_t bytes;};
+struct movement {
+    size_t from,to;uint64_t bytes;
+    uint64_t source_delta=0,destination_delta=0;
+};
+inline bool same_registration(const address& a,const address& b)noexcept{
+    return a.hardware_id==b.hardware_id&&a.space==b.space&&a.registration_id==b.registration_id&&a.generation==b.generation;
+}
+// Offsets have already passed their enclosing region's extent check.
+inline bool ranges_overlap(const address& a,uint64_t na,const address& b,uint64_t nb)noexcept{
+    return same_registration(a,b)&&(a.offset<=b.offset?b.offset-a.offset<na:a.offset-b.offset<nb);
+}
 struct path {
     std::vector<size_t> links;
     double serial_us=0;
@@ -75,14 +85,25 @@ public:
     }
     size_t size()const{return nodes_.size();}
     const link& edge(size_t i)const{return links_.at(i);}
-    std::optional<path> plan(movement m)const{
+    size_t link_count()const{return links_.size();}
+    const endpoint& node(size_t i)const{return nodes_.at(i);}
+    // Optional relay mask restricts a route to one owner's reserved
+    // ring slot. Source/destination byte offsets may vary per chunk.
+    std::optional<path> plan(movement m,const std::vector<bool>* relay_mask=nullptr)const{
         if(m.from>=nodes_.size()||m.to>=nodes_.size()||!m.bytes||m.bytes>max_transfer)
             throw std::invalid_argument("compressed route request");
         const auto& src=nodes_[m.from];const auto& dst=nodes_[m.to];
-        if(!contains(src.storage,src.location(),m.bytes,false))return {};
-        // Identity is a read lease, not a write or copy.
-        if(m.from==m.to)return path{};
-        if(!contains(dst.storage,dst.location(),m.bytes,true))return {};
+        if(relay_mask&&relay_mask->size()!=nodes_.size())throw std::invalid_argument("compressed route relay mask");
+        auto sa=src.location(),da=dst.location();
+        if(m.source_delta>src.storage.length-src.offset||m.destination_delta>dst.storage.length-dst.offset)return {};
+        sa.offset+=m.source_delta;da.offset+=m.destination_delta;
+        if(!contains(src.storage,sa,m.bytes,false))return {};
+        // Identical live range is a read lease, not a write or copy.
+        if(same_registration(sa,da)&&sa.offset==da.offset)return path{};
+        if(m.from==m.to||!contains(dst.storage,da,m.bytes,true)||ranges_overlap(sa,m.bytes,da,m.bytes))return {};
+        const auto location=[&](size_t node){
+            return node==m.from?sa:node==m.to?da:nodes_[node].location();
+        };
         const auto n=nodes_.size();
         const double inf=(std::numeric_limits<double>::infinity)();
         const size_t none=(std::numeric_limits<size_t>::max)();
@@ -98,9 +119,10 @@ public:
             done[u]=true;
             for(size_t e=0;e<links_.size();++e){
                 const auto& l=links_[e];
-                if(l.from!=u||done[l.to]||(l.to!=m.to&&!nodes_[l.to].relay)||!eligible(l))continue;
+                if(l.from!=u||done[l.to]||(l.to!=m.to&&(!nodes_[l.to].relay||(relay_mask&&!(*relay_mask)[l.to])))||!eligible(l))continue;
                 const auto& a=nodes_[u];const auto& b=nodes_[l.to];
-                if(!validate({a.location(),b.location(),m.bytes},a.storage,b.storage))continue;
+                const auto x=location(u),y=location(l.to);
+                if(!validate({x,y,m.bytes},a.storage,b.storage)||ranges_overlap(x,m.bytes,y,m.bytes))continue;
                 const double cost=l.setup_us+l.queue_us+double(m.bytes)/l.bytes_per_second*1e6;
                 if(std::isfinite(cost)&&dist[u]+cost<dist[l.to]){
                     dist[l.to]=dist[u]+cost;parent[l.to]=e;

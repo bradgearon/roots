@@ -157,3 +157,29 @@ matvec scalar, SIMD and four-worker throughput. The route planner
 chooses among these measured local CPU alternatives. No GPU timing
 or physical DMA is inferred from this CPU fixture. VNNI, AMX, RVQ
 vectorization and live MoE placement remain follow-on work.
+
+## Chunked completion-dependent route planning
+
+A movement can now bind logical source/destination offsets within a
+registered region. The optional relay mask restricts a path to its
+explicitly reserved slot. The pipeline planner splits an immutable source
+into bounded chunks and tries up to eight disjoint ring slots per chunk.
+It constructs transfer-hop, verify/publish and execution events with
+explicit dependencies on the preceding hop, each shared resource and
+the previous slot consumer. Ordered execution is retained for output
+accumulation. Per-edge resource IDs model shared disk and PCIe contention.
+An earlier transfer may overlap a previous chunk's execution, but a
+slot never becomes reusable until its consumer retires.
+
+The deterministic test uses a source larger than either GPU or pinned
+slot, a partial tail, unqualified direct-route fallback, simulated
+qualified peer access and a shared-engine contention control. It
+reports estimated makespan and useful/staged/direct bytes only; it
+does not allocate or program physical DMA. The caller must prove
+different registrations do not alias the same physical memory, reserve
+all resources before submission and enforce every dependency with the
+actual provider's completion fences. Chunk boundaries must be selected
+by the real codec/range compiler to respect tensor records, alignment,
+checksums and operation geometry. Arbitrary byte chunks do not by
+themselves form executable matrix tiles. Cancellation and provider
+retirement are still runtime integration work.

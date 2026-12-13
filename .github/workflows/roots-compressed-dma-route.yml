@@ -33,6 +33,7 @@ jobs:
           "%DMA_CMAKE%" --build "%DMA_BUILD%" --config Release --parallel 4 || exit /b 1
           "%DMA_BUILD%\Release\roots-peer-dma-address-check.exe" || exit /b 1
           "%DMA_BUILD%\Release\roots-compressed-dma-route-check.exe" || exit /b 1
+          "%DMA_BUILD%\Release\roots-compressed-pipeline-check.exe" || exit /b 1
       - name: Qualify packed CPU arithmetic
         run: |
           set "DMA_BUILD=%RUNNER_TEMP%\roots-dma-route-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
