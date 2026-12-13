@@ -23,6 +23,7 @@ def main():
     p.add_argument("--output", type=Path)
     p.add_argument("--opt", type=int, choices=range(4), default=3)
     p.add_argument("--emit-ptx", type=Path)
+    p.add_argument("--manifest", type=Path, help="trusted compiler-generated affine coefficients")
     args = p.parse_args()
     if args.output and not (args.ptxas and args.arch):
         p.error("CUBIN output requires --ptxas and --arch")
@@ -45,6 +46,30 @@ def main():
         if set(found) != set(expected):
             raise RuntimeError(f"PTX inventory changed: {file}: {list(found)} != {expected}")
         modules.update(found)
+    pairs = []
+    if args.manifest and args.opt == 3:
+        for line in args.manifest.read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if len(fields) != 2 or not all(re.fullmatch(r"[0-9]+", f) for f in fields):
+                raise RuntimeError("invalid affine specialization manifest")
+            pair = tuple(map(int, fields))
+            if any(v > 0xffffffff for v in pair) or pair in pairs or len(pairs) >= 8:
+                raise RuntimeError("affine specialization limit or duplicate")
+            pairs.append(pair)
+    if pairs:
+        base = modules["affine_words"]
+        start = base.index(".visible .entry affine_words(")
+        end = base.index(".visible .entry sum_words(")
+        template = base[start:end]
+        for mul, add in pairs:
+            name = f"affine_const_{mul}_{add}"
+            body = template.replace("affine_words(", name + "(", 1)
+            body = body.replace("ld.param.u32 %r6,[mul];", f"mov.u32 %r6,{mul};")
+            body = body.replace("ld.param.u32 %r7,[add];", f"mov.u32 %r7,{add};")
+            if "ld.param.u32 %r6,[mul];" in body or "ld.param.u32 %r7,[add];" in body or body == template:
+                raise RuntimeError("affine specialization template changed")
+            base += "\n" + body
+        modules["affine_words"] = base
     if args.emit_ptx:
         args.emit_ptx.mkdir(parents=True, exist_ok=True)
         for name, body in modules.items():
@@ -54,6 +79,12 @@ def main():
     lines = ["#pragma once", "#include <cstddef>", "#include <string_view>",
              "namespace roots::rfc_images {",
              "struct image { const char* module; int sm; const unsigned char* data; std::size_t size; };"]
+    lines.append('inline constexpr char affine_ptx[]=R"RFCPTX(' + modules["affine_words"] + ')RFCPTX";')
+    lines.append("inline constexpr std::size_t specialization_count=" + str(len(pairs)) + ";")
+    lines.append("inline const char* specialization(unsigned mul,unsigned add){")
+    for mul, add in pairs:
+        lines.append(f'if(mul=={mul}u&&add=={add}u)return "affine_const_{mul}_{add}";')
+    lines += ["(void)mul;(void)add;return nullptr;", "}"]
     entries = []
     with tempfile.TemporaryDirectory(prefix="rfc-cubin-") as tmp:
         temp = Path(tmp)
