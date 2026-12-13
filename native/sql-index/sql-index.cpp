@@ -45,7 +45,7 @@ LOOP:
 setp.ge.u32 %p1,%r7,%r10; @%p1 bra FINISH;
 shl.b32 %r11,%r7,5; add.u32 %r11,%r11,%r8;
 setp.lt.u32 %p2,%r11,%r0;
-mov.pred %p3,0;
+setp.ne.u32 %p3,%r8,%r8;
 @!%p2 bra BALLOT;
 mul.wide.u32 %d9,%r11,8;
 add.u64 %d10,%d0,%d9; add.u64 %d11,%d1,%d9;

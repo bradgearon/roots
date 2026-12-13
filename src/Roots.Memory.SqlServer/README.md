@@ -85,3 +85,20 @@ Local package source must contain both packages. Linux build uses CMake and
 libroots_sql_index.so, RID linux-x64. GPU qualification and real SQL Server
 rowstore/columnstore comparisons must be performed independently. Synthetic
 resident scans exclude snapshot load time and SQL query/network overhead.
+
+## Actual SQL Server comparison
+
+Use a disposable benchmark database (the harness creates only connection-local
+temporary tables but can consume substantial tempdb space). Set the connection
+string in the environment; do not commit credentials. The test compares identical
+COUNT_BIG predicates on a clustered rowstore, clustered columnstore and a
+covering predicate index, plus the resident CPU/CUDA paths. It checks identical
+counts, records snapshot build time separately, warms each route and reports
+median/minimum of ten operations. SQL includes the client round trip; inspect
+actual plans and server-side statistics separately for engine-only comparisons.
+No production data is used. SQL Server version/edition must support columnstore.
+
+```powershell
+# Set ROOTS_SQL_BENCH_CONNECTION securely before invoking.
+dotnet run --project tests/Roots.SqlServerBenchmarks -c Release -- --gpu --rows 1000000
+```
