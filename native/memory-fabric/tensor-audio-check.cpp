@@ -1,0 +1,88 @@
+#include "tensor-audio.h"
+#include <iostream>
+#ifdef ROOTS_AUDIO_CUDA
+#include "tensor-cuda-executor.h"
+#endif
+namespace t=roots::memory::compute::tensor;
+namespace a=t::audio;
+static void check(bool x,const char* why){if(!x)throw std::runtime_error(why);}
+struct fixture{
+    t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
+    uint16_t add(uint64_t rows,uint64_t cols,std::vector<float> values={}){
+        auto id=static_cast<uint16_t>(data.size());auto n=rows*cols;
+        bool write=values.empty();if(write)values.resize(n);
+        check(values.size()==n,"fixture extent");
+        p.registers.push_back({{uint64_t(id)+1,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
+        data.push_back(std::move(values));writable.push_back(write);return id;
+    }
+    void run(){
+        auto scheduled=t::schedule_subgraph(p);
+        auto ref=data;std::vector<t::host_binding> b;
+        for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
+        auto stats=t::execute_reference(scheduled,b);
+        std::cout<<"instructions="<<stats.instructions<<" passes="<<stats.passes<<" work="<<stats.work<<"\n";
+#ifdef ROOTS_AUDIO_CUDA
+        using namespace roots::memory;
+        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),64ull*1024*1024);
+        std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
+        for(size_t i=0;i<data.size();++i){
+            auto n=data[i].size()*4;auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
+            mem.upload(addr,data[i].data(),n);bindings.push_back({uint64_t(i)+1,addr,n,writable[i]});
+        }
+        t::cuda_executor exec(ctx);t::execution_options opts;
+        auto gpu=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts);
+        check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
+        for(size_t i=0;i<data.size();++i){
+            std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
+            for(size_t j=0;j<v.size();++j)check(std::isfinite(v[j])&&std::abs(v[j]-ref[i][j])<.002f,"audio CUDA parity");
+        }
+        std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
+#endif
+        data=std::move(ref);
+    }
+    void expect(uint16_t r,const std::vector<float>& expected,float eps=1e-5f){
+        check(data[r].size()==expected.size(),"expected size");
+        for(size_t i=0;i<expected.size();++i)
+            check(std::isfinite(data[r][i])&&std::abs(data[r][i]-expected[i])<=eps,"audio numeric mismatch");
+    }
+};
+int main(){
+#ifdef ROOTS_AUDIO_CUDA
+    int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
+#endif
+    try{
+        fixture f;
+        auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
+        auto w=a::hann_dft(4);
+        auto wr=f.add(4,3,w.real),wi=f.add(4,3,w.imag),real=f.add(2,3),imag=f.add(2,3),pow=f.add(2,3);
+        auto mel=f.add(3,3,{1,0,0,0,1,0,0,0,1}),out=f.add(2,3),tmp=f.add(2,3);
+        auto ma=f.add(1,3),mb=f.add(1,3),sc=f.add(1,1),ones=f.add(1,6,{1,1,1,1,1,1});
+        a::frames(f.p,pcm,fr,2);a::power_spectrum(f.p,{fr,wr,wi,real,imag,pow});
+        a::logmel(f.p,{pow,mel,out,tmp,ma,mb,sc,ones});
+        auto x=f.add(4,1,{1,2,3,4}),weight=f.add(2,1,{2,3}),patch=f.add(3,2),y=f.add(3,1);
+        auto bias=f.add(1,1,{1}),one=f.add(3,1,{1,1,1}),bt=f.add(3,1);
+        a::conv1d(f.p,{x,weight,patch,y,bias,one,bt},2);
+        auto dw=f.add(2,1,{1,2}),dp=f.add(2,2),dy=f.add(2,1);
+        a::conv1d(f.p,{x,dw,dp,dy},2,1,2);
+        auto tw=f.add(1,2,{1,2}),tp=f.add(4,2),ty=f.add(5,1);
+        a::convtranspose1d(f.p,{x,tw,tp,ty},2);
+        auto sel=f.add(2,3,{0,1,0,0,0,1}),table=f.add(3,2,{1,2,3,4,5,6}),codes=f.add(2,2);
+        a::codebook_project(f.p,sel,table,codes);
+        auto q=f.add(1,2,{1,0}),k=f.add(2,2,{1,0,0,1}),v=f.add(2,1,{2,4});
+        auto scores=f.add(1,2),att=f.add(1,1);
+        a::cross_attention(f.p,{q,k,v,scores,att});
+        const auto prior=f.p.code.size();bool rejected=false;
+        try{a::frames(f.p,pcm,fr,99);}catch(const std::exception&){rejected=true;}
+        check(rejected&&f.p.code.size()==prior,"invalid geometry accepted or mutated plan");
+        f.run();
+        f.expect(fr,{1,2,3,4,3,4,5,6});
+        f.expect(pow,{36,10,0,100,26,0},.0001f);
+        std::vector<float> expected;for(float x:{36.f,10.f,0.f,100.f,26.f,0.f})
+            expected.push_back((std::max(std::log10(std::max(x,1e-10f)),-6.f)+4)/4);
+        f.expect(out,expected,.0001f);
+        f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
+        f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
+        std::cout<<"audio_macro_assembly_validated=yes\n";return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}
