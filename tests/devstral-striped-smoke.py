@@ -116,6 +116,7 @@ def main():
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
     p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
+    p.add_argument("--early-gpu-resident",action="store_true",help="Alias consecutive fused GPU activation buffers; retain diagnostic readbacks")
     p.add_argument("--early-gpu-fused",action="store_true",help="Merge GPU QKV and transformer graphs; qualify by live comparison before reuse")
     p.add_argument("--early-gpu-chain-reuse",action="store_true",help="Consume the contiguous retired CPU/GPU prefix and install its ordinary KV cache rows")
     p.add_argument("--early-gpu-chain",action="store_true",help="Probe the contiguous GPU suffix during storage ingress; compare against normal graph")
@@ -193,6 +194,7 @@ def main():
         a.early_layer_chain_reuse=True
     if a.early_layer_chain_reuse and (a.early_layer_chain_trace or a.early_layer_compare or a.early_layer_reuse):
         p.error("prefix reuse and comparison/individual layer reuse are separate experiments")
+    if a.early_gpu_resident: a.early_gpu_fused=True
     if a.early_gpu_fused: a.early_gpu_chain=True
     if a.early_gpu_chain: a.early_gpu_layer=True
     if a.early_gpu_layer:
@@ -361,6 +363,8 @@ def main():
     if a.early_gpu_chain: env["WDS_NVME_EARLY_GPU_CHAIN"]="1"
     env.pop("WDS_NVME_EARLY_GPU_FUSED",None)
     if a.early_gpu_fused: env["WDS_NVME_EARLY_GPU_FUSED"]="1"
+    env.pop("WDS_NVME_EARLY_GPU_RESIDENT",None)
+    if a.early_gpu_resident: env["WDS_NVME_EARLY_GPU_RESIDENT"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_COMPACT",None)
@@ -948,6 +952,22 @@ def main():
     if a.early_gpu_fused and not report["early_gpu_fused_observed"]:
         report["fast_observed"]=False
         report["early_gpu_fused_warning"]="Merged GPU graph did not qualify across the retired GPU prefix."
+    report["early_gpu_resident_requested"]=a.early_gpu_resident
+    report["early_gpu_resident_rows"]=[
+        dict(layer=int(l),aliased=bool(int(a)),upload_elided=int(u),diagnostic_readback=int(r))
+        for l,a,u,r in re.findall(r"roots early GPU resident: layer=(\d+) aliased=([01]) upload_elided=(\d+) diagnostic_readback=(\d+)",text)]
+    resident=[r for r in report["early_gpu_resident_rows"] if any(
+        g["layer"]==r["layer"] and g["retired"] for g in report["early_gpu_layer_rows"])]
+    report["early_gpu_resident_upload_elided_bytes"]=sum(r["upload_elided"] for r in resident)
+    report["early_gpu_resident_diagnostic_readback_bytes"]=sum(r["diagnostic_readback"] for r in resident)
+    report["early_gpu_resident_aliases"]=sum(r["aliased"] for r in resident)
+    report["early_gpu_resident_observed"]=bool(report["early_gpu_fused_observed"] and len(resident)>1 and
+        [r["layer"] for r in resident]==[r["layer"] for r in fused_retired] and
+        all(r["aliased"]==(i>0) and r["upload_elided"]==(r["diagnostic_readback"] if i>0 else 0)
+            and r["diagnostic_readback"]>0 for i,r in enumerate(resident)))
+    if a.early_gpu_resident and not report["early_gpu_resident_observed"]:
+        report["fast_observed"]=False
+        report["early_gpu_resident_warning"]="Contiguous GPU-local activation aliases not qualified."
     report["early_prefix_compact_requested"]=a.early_prefix_compact
     report["early_prefix_compact_rows"]=[
         dict(layer=int(l),activation_bytes=int(a),kv_bytes=int(k),boundary=bool(int(b)))

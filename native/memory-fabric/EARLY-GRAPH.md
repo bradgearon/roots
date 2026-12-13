@@ -405,3 +405,21 @@ comparison. For the 27-token 29-GPU-layer case the expected elided
 payload is 54,521,856 bytes (not measured physical PCIe traffic).
 This does not yet keep consecutive layer boundaries GPU-resident or
 separate the compute queue from the ingress callback.
+
+## GPU-resident activation boundary
+
+The fused graph diagnostic qualified 29/29 GPU layers and 39 total, with
+54,521,856 logical bytes eliminated, 191.269 ms summed dispatch-to-finish
+and ingress completion at 2378.473 ms. The next opt-in
+`--early-gpu-resident` retains the previous graph's completed output
+allocation and binds a new graph input leaf to the same device address
+via ggml_backend_tensor_alloc. No source graph links or copy fallback.
+Reuse one backend for the chain; retain at most two stage graph allocations
+while executing, releasing the preceding allocation only after synchronous
+compute and diagnostic reads complete. Validate same device buffer type,
+layout and actual input alias after graph allocation. Keep existing host
+readbacks for numerical comparison and KV publication; they do not feed
+subsequent GPU stages. Expected 28 aliases and 15,482,880 further bytes of
+logical input uploads avoided for the qualified 29-layer, 27-token case.
+Still synchronous ingress callback, not persistent request-side KV or
+independent queue execution. Compare exact ordinary outputs first.
