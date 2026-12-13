@@ -30,11 +30,19 @@ inline std::vector<uint8_t> x64_affine_bytes(a::affine f,bool windows){
     return code;
 }
 inline void write_x64_code(std::ostream& out,const std::string& name,const std::vector<uint8_t>& code,bool windows){
-    if(windows)out<<"ALIGN 16\nPUBLIC "<<name<<"\n"<<name<<" PROC\nDB ";
-    else out<<".p2align 4\n.globl "<<name<<"\n.hidden "<<name<<"\n.type "<<name<<", @function\n"<<name<<":\n.byte ";
-    for(size_t i=0;i<code.size();++i){if(i)out<<',';out<<static_cast<unsigned>(code[i]);}
-    if(windows)out<<"\n"<<name<<" ENDP\n";
-    else out<<"\n.size "<<name<<", .-"<<name<<"\n";
+    if(windows)out<<"ALIGN 16\nPUBLIC "<<name<<"\n"<<name<<" PROC\n";
+    else out<<".p2align 4\n.globl "<<name<<"\n.hidden "<<name<<"\n.type "<<name<<", @function\n"<<name<<":\n";
+    // MASM limits both expression complexity and source line length. Emit
+    // consecutive short byte directives; no padding between chunks.
+    constexpr size_t bytes_per_line=16;
+    for(size_t i=0;i<code.size();++i){
+        if(i%bytes_per_line==0)out<<(windows?"DB ":".byte ");
+        else out<<',';
+        out<<static_cast<unsigned>(code[i]);
+        if(i%bytes_per_line==bytes_per_line-1||i+1==code.size())out<<'\n';
+    }
+    if(windows)out<<name<<" ENDP\n";
+    else out<<".size "<<name<<", .-"<<name<<"\n";
 }
 inline void write_x64_affine(std::ostream& out,const std::string& name,a::affine f,bool windows){
     write_x64_code(out,name,x64_affine_bytes(f,windows),windows);
