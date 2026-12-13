@@ -81,3 +81,7 @@ add_test(NAME memory-fabric-striped-aligned COMMAND roots-striped-hello hello-io
 add_executable(roots-striped-scheduler-check striped-scheduler-check.cpp)
 target_link_libraries(roots-striped-scheduler-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-striped-scheduler COMMAND roots-striped-scheduler-check)
+
+add_executable(roots-publication-gate-check publication-gate-check.cpp)
+target_link_libraries(roots-publication-gate-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-publication-gate COMMAND roots-publication-gate-check)

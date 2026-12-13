@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 namespace roots::memory {
+using range_retired_callback = std::function<void(std::size_t,bool)>;
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
     bytes host_bytes=0,host_unbuffered=0,host_buffered=0,host_requests=0,published_ranges=0;
@@ -176,7 +178,7 @@ class vulkan_host_ingress {
         committed_=req.size;
     }
     enum class pass {combined,storage_only,gpu_only,gpu_fill};
-    void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined){
+    void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined,const range_retired_callback& on_retired={}){
         const auto depth=lanes_*2;
         r.gpu_timestamp_enabled=timestamps_!=VK_NULL_HANDLE;
         std::size_t next=0,reading=0,copying=0;
@@ -215,6 +217,7 @@ class vulkan_host_ingress {
                     if(!r.first_host_range_ms)r.first_host_range_ms=elapsed;
                     r.last_host_range_ms=elapsed;
                 }else r.last_gpu_range_ms=elapsed; // transfer retirement; compute acquire follows
+                if(on_retired)on_retired(p.publication_id,p.host_dest!=nullptr);
             }
         };
         auto occupancy=[&]{
@@ -506,7 +509,8 @@ public:
     // staging slots. Order is supplied by the caller (normally round robin).
     // All handles and destination allocations outlive this synchronous call.
     struct native_source_range {HANDLE file;size_t alignment;native_range range;size_t lane=SIZE_MAX;};
-    gpu_ingress_result load_native_sources(const std::vector<native_source_range>& ranges){
+    gpu_ingress_result load_native_sources(const std::vector<native_source_range>& ranges,
+            const range_retired_callback& on_retired={}){
         std::lock_guard<std::mutex> lock(mutex_);
         if(!rolling_||ranges.empty())throw std::invalid_argument("multi-source rolling ingress configuration");
         std::vector<piece> pieces;bytes total=0,host_total=0;
@@ -538,7 +542,7 @@ public:
         gpu_ingress_result result(address{});
         result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
         const auto start=clock::now();
-        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result);
+        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result,pass::combined,on_retired);
         result.ingress_ms=ms(start);
         if(result.gpu_bytes!=total-host_total||result.host_bytes!=host_total||result.unbuffered+result.buffered!=total)
             throw std::runtime_error("multi-source destination ingress incomplete");

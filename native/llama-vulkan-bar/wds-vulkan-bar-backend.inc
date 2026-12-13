@@ -1,6 +1,7 @@
 #ifdef _WIN32
 #include "roots-native/memory-fabric/vulkan-host-ingress.h"
 #include "roots-native/memory-fabric/striped-native-map.h"
+#include "roots-native/memory-fabric/publication-gate.h"
 #include "wds-vulkan-gpu-abi.h"
 // Private load-time callback on an actual Vulkan-owned mapping, never on
 // the synthetic tensor pointer used by GGML's Vulkan buffer interface.
@@ -233,6 +234,11 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         const bool device_fill=prewarm_mode&&std::strcmp(prewarm_mode,"fill")==0;
         if(prewarm_mode&&std::strcmp(prewarm_mode,"copy")!=0&&!device_fill)
             throw std::invalid_argument("WDS_NVME_PREWARM_MODE must be copy or fill");
+        std::vector<bool> host_domains;
+        if(host_count)for(const auto& range:plan)host_domains.push_back(range.host_dest!=nullptr);
+        publication_gate dependencies(std::move(host_domains));
+        range_retired_callback on_retired;
+        if(host_count)on_retired=[&](size_t id,bool host){dependencies.retire(id,host);};
         gpu_ingress_result result(address{});
         if(prewarm)result=context->ring->prewarm_native_ranges(plan,device_fill);
         else{
@@ -244,7 +250,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 identity.value=CreateFileW(original,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
                 if(identity.value==INVALID_HANDLE_VALUE)throw std::runtime_error("RootsMap original unavailable");
                 if(striped::same_windows_file(identity.value,static_cast<HANDLE>(file))){
-                    result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk);
+                    result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,on_retired);
                     std::fprintf(stderr,"WDS Vulkan RootsMap ingress: bytes=%llu unbuffered=%llu buffered=%llu submissions=%llu rolling_ms=%.3f%c",
                         (unsigned long long)result.gpu_bytes,(unsigned long long)(result.unbuffered-result.host_unbuffered),
                         (unsigned long long)(result.buffered-result.host_buffered),(unsigned long long)result.gpu_submissions,result.ingress_ms,10);
@@ -277,6 +283,15 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
             throw std::runtime_error("compute queue handoff failed");
         if(host_count){
+            const auto before=dependencies.snapshot();
+            if(before.pending || before.visible!=host_count || before.retired!=count)
+                throw std::runtime_error("mixed publication dependency retirement mismatch");
+            for(size_t i=0;i<plan.size();++i)if(!plan[i].host_dest)dependencies.acquire(i);
+            const auto after=dependencies.snapshot();
+            if(after.visible!=plan.size() || after.pending || after.retired)
+                throw std::runtime_error("mixed publication dependency acquire mismatch");
+            std::fprintf(stderr,"roots range dependencies: host_visible=%zu gpu_retired=%zu compute_visible=%zu early_graph=0\n",
+                before.visible,before.retired,after.visible);
             uint64_t expected=0;for(size_t j=0;j<host_count;++j)expected+=hosts[j].bytes;
             if(result.host_bytes!=expected||result.published_ranges!=plan.size())
                 throw std::runtime_error("shared RootsMap publication incomplete");

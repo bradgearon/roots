@@ -10,7 +10,8 @@ inline bool same_windows_file(HANDLE a,HANDLE b){
         x.dwVolumeSerialNumber==y.dwVolumeSerialNumber&&x.nFileIndexHigh==y.nFileIndexHigh&&x.nFileIndexLow==y.nFileIndexLow;
 }
 inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& manifest,HANDLE original,
-        const std::vector<vulkan_host_ingress::native_range>& ranges,size_t chunk){
+        const std::vector<vulkan_host_ingress::native_range>& ranges,size_t chunk,
+        const range_retired_callback& on_retired={}){
     auto m=read_map(manifest);auto sizes=validate(m);
     LARGE_INTEGER size{};
     if(!GetFileSizeEx(original,&size)||size.QuadPart<=0||bytes(size.QuadPart)!=m.size)
@@ -59,6 +60,6 @@ inline gpu_ingress_result publish_map(vulkan_host_ingress& ring,const fs::path& 
     std::vector<request> ordered;ordered.reserve(count);
     for(size_t i=0;ordered.size()<count;++i)
         for(auto& lane:lanes)if(i<lane.size())ordered.push_back(lane[i]);
-    return ring.load_native_sources(ordered);
+    return ring.load_native_sources(ordered,on_retired);
 }
 }
