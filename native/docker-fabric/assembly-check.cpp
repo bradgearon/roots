@@ -1,4 +1,5 @@
 #include "aot-graph-fusion.h"
+#include "aot-cpu-x64.h"
 #include <iostream>
 using namespace roots::memory::container_assembly;
 void require(bool b){if(!b)throw std::runtime_error("contract check failed");}
@@ -121,6 +122,17 @@ int main(){
     rejects([]{compile("alloc x 1\ngraph.begin\nfill x 7",mib);});
     rejects([]{compile("alloc x 1\nfill x 7\ngraph.begin\nexec.reg x mul r0\ngraph.submit\nfree x",2*mib);});
     rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ngraph.begin\nreduce x r0\nexec.reg.range x 0 4 mul r0\ngraph.submit\ncommit x",65*mib,&chunks);});
+    auto dead_plan=compile("alloc x 1\nfill x 3\nexec x add:0\nexec x add:4\nfill x 9\ncheck x 9\nexec x add:1\ncheck x 10\nfree x",mib);
+    require(eliminate_dead(dead_plan).commands_removed==3&&dead_plan.commands.size()==6);
+    require(dead_plan.commands[1].code==op::fill&&dead_plan.commands[1].value==9);
+    require(dead_plan.commands[2].code==op::check&&dead_plan.commands[3].code==op::exec);
+    for(bool win:{false,true}){
+        auto code=x64_affine_bytes({565473185u,4126639792u},win);
+        require(code.front()==0xf3&&code.back()==0xc3);
+        require(code[6]==(win?0xd2:0xf6));
+        require(size_t(9+code[8])==code.size()-1);
+        require(static_cast<int>(code.size()-1)+static_cast<int8_t>(code[code.size()-2])==9);
+    }
     auto resident=compile("param x 1\ngraph.begin\nexec x add:3\nexec x mul:2\nexec x add:1\nreduce x total\ngraph.submit\nfree x\nreturn total",2*mib,nullptr,true);
     require(resident.peak_bytes==mib+register_bytes&&resident.expanded==3);
     const auto fused=fuse_graphs(resident);
