@@ -128,4 +128,56 @@ inline void codebook_project(program& p,uint16_t selectors,uint16_t table,uint16
     append(p,[&](program& c){emit(c,op::matmul_f32,output,selectors,table);});
 }
 inline void cross_attention(program& p,attention_registers r){append_attention(p,r);}
+
+// Whisper affine layer norm over time-major rows. All ones tensors contain
+// literal 1. Row scratch is [T,1], matrix scratch is [T,C].
+struct layer_norm_regs{
+    uint16_t input,output,squared,expanded,rows,row_temp,ones_channels,ones_time,gamma,beta;
+};
+inline void layer_norm(program& p,layer_norm_regs r,float epsilon=1e-5f){
+    auto x=reg(p,r.input);(void)extent(p,r.input);
+    require(x.rank==2&&std::isfinite(epsilon)&&epsilon>0,"audio layer norm geometry");
+    auto time=x.shape[0],channels=x.shape[1];
+    require(extent(p,r.ones_channels)==channels&&extent(p,r.ones_time)==time&&
+        extent(p,r.gamma)==channels&&extent(p,r.beta)==channels,"audio layer norm weights");
+    disjoint_scratch(p,{r.input,r.ones_channels,r.ones_time,r.gamma,r.beta},
+        {r.output,r.squared,r.expanded,r.rows,r.row_temp});
+    append(p,[&](program& c){
+        auto col=slice(c,r.ones_channels,0,channels,channels,1);
+        auto row=slice(c,r.ones_channels,0,channels,1,channels);
+        auto time_col=slice(c,r.ones_time,0,time,time,1);
+        auto gamma=slice(c,r.gamma,0,channels,1,channels);
+        auto beta=slice(c,r.beta,0,channels,1,channels);
+        emit(c,op::matmul_f32,r.rows,r.input,col);
+        emit(c,op::scale,r.rows,r.rows,none,1.f/float(channels));
+        emit(c,op::matmul_f32,r.expanded,r.rows,row);
+        emit(c,op::sub,r.output,r.input,r.expanded);
+        emit(c,op::mul,r.squared,r.output,r.output);
+        emit(c,op::matmul_f32,r.rows,r.squared,col);
+        emit(c,op::scale,r.rows,r.rows,none,1.f/float(channels));
+        emit(c,op::fill,r.row_temp,none,none,epsilon);
+        emit(c,op::add,r.rows,r.rows,r.row_temp);emit(c,op::rsqrt,r.rows,r.rows);
+        emit(c,op::matmul_f32,r.expanded,r.rows,row);emit(c,op::mul,r.output,r.output,r.expanded);
+        emit(c,op::matmul_f32,r.expanded,time_col,gamma);emit(c,op::mul,r.output,r.output,r.expanded);
+        emit(c,op::matmul_f32,r.expanded,time_col,beta);emit(c,op::add,r.output,r.output,r.expanded);
+    });
+}
+// Qwen3-TTS codec SnakeBeta: x + sin^2(x*exp(alpha))/(exp(beta)+eps).
+// alpha and beta are learned log-domain channel parameters.
+struct snake_regs{uint16_t input,output,alpha,beta,ones_time,alpha_temp,beta_temp;};
+inline void snake_beta(program& p,snake_regs r,float epsilon=1e-9f){
+    auto x=reg(p,r.input);(void)extent(p,r.input);
+    require(x.rank==2&&std::isfinite(epsilon)&&epsilon>0,"audio snake geometry");
+    auto time=x.shape[0],channels=x.shape[1];
+    require(extent(p,r.alpha)==channels&&extent(p,r.beta)==channels&&extent(p,r.ones_time)==time,"audio snake weights");
+    disjoint_scratch(p,{r.input,r.alpha,r.beta,r.ones_time},{r.output,r.alpha_temp,r.beta_temp});
+    append(p,[&](program& c){
+        auto one=slice(c,r.ones_time,0,time,time,1),a=slice(c,r.alpha,0,channels,1,channels),b=slice(c,r.beta,0,channels,1,channels);
+        emit(c,op::matmul_f32,r.alpha_temp,one,a);emit(c,op::exp,r.alpha_temp,r.alpha_temp);
+        emit(c,op::mul,r.output,r.input,r.alpha_temp);emit(c,op::sin,r.output,r.output);emit(c,op::mul,r.output,r.output,r.output);
+        emit(c,op::matmul_f32,r.beta_temp,one,b);emit(c,op::exp,r.beta_temp,r.beta_temp);
+        emit(c,op::fill,r.alpha_temp,none,none,epsilon);emit(c,op::add,r.beta_temp,r.beta_temp,r.alpha_temp);
+        emit(c,op::div,r.output,r.output,r.beta_temp);emit(c,op::add,r.output,r.output,r.input);
+    });
+}
 }
