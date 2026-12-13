@@ -4,8 +4,19 @@ on:
     branches: [feature/compressed-tensor-executable]
     paths:
       - 'native/computational-tensor/**'
+      - 'native/roots-llama/**'
       - '.github/workflows/roots-rct-worker.yml'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Focused live integration by default; full historical sweep only on request'
+        type: choice
+        options: [focused, full]
+        default: focused
+      rebuild_preferred:
+        description: 'Recreate the locally cached preferred RFF1 archive'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -28,6 +39,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Compile and qualify compressed executable
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
         run: |
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "RCT_CMAKE=cmake"
@@ -44,6 +56,7 @@ jobs:
           )
           echo rct_worker_validated=yes
       - name: Import local Spark matrix
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
         env:
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
           PYTHONUNBUFFERED: '1'
@@ -53,6 +66,7 @@ jobs:
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/spark-fixture.py "%RCT_BUILD%\spark-matrix.bin" || exit /b 1
       - name: Qualify CPU dictionary execution and archive codecs
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
         run: |
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "ROOTS_PYTHON=python"
@@ -60,11 +74,57 @@ jobs:
           "%RCT_BUILD%\Release\rct-dictionary-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" || exit /b 1
           "%ROOTS_PYTHON%" -u native/computational-tensor/archive-check.py "%RCT_BUILD%\rct-dict.bin" || exit /b 1
       - name: Compile and qualify CUDA dictionary execution
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
         run: |
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "RCT_CMAKE=cmake"
           if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCT_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
           "%RCT_CMAKE%" -S native/computational-tensor -B "%RCT_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
-          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench --parallel 4 || exit /b 1
+          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench rct-refine-bench rct-rcp-bridge rct-ffn-executable --parallel 4 || exit /b 1
           "%RCT_BUILD%\Release\rct-dictionary-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" || exit /b 1
-          del "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin"
+      - name: Qualify predictive expert residency policy
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/expert-residency.py || exit /b 1
+      - name: Qualify real Spark activation calibration and decoder injection
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+        env:
+          ROOTS_LLAMA_MOE: ${{ vars.ROOTS_LLAMA_MOE }}
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-worker.py "%RCT_BUILD%" || exit /b 1
+      - name: Qualify optimized scales and executable residuals
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          "%RCT_BUILD%\Release\rct-refine-bench.exe" --run "%RCT_BUILD%\rct-refined.bin" || exit /b 1
+      - name: Qualify fused RCP1 RVQ compressed assembly
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          "%RCT_BUILD%\Release\rct-rcp-bridge.exe" --self-test || exit /b 1
+          "%RCT_BUILD%\Release\rct-rcp-bridge.exe" "%RCT_BUILD%\rct-refined.bin" || exit /b 1
+      - name: Focused preferred RFF1 live scheduler qualification
+        if: github.event_name != 'workflow_dispatch' || inputs.suite != 'full'
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+          RCT_REBUILD_PREFERRED: ${{ inputs.rebuild_preferred && '1' || '0' }}
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/preferred-worker.py || exit /b 1
+      - name: Remove local tensor fixtures
+        if: always()
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          for %%F in (spark-matrix.bin rct-dict.bin rct-refined.bin rct-activations.bin rct-uncalibrated.bin) do if exist "%RCT_BUILD%\%%F" del "%RCT_BUILD%\%%F"
+          if exist "%RCT_BUILD%\rct-layer0" rmdir /s /q "%RCT_BUILD%\rct-layer0"
+          exit /b 0
+

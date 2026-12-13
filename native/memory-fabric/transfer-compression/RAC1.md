@@ -321,3 +321,23 @@ execution on the same Spark slices, checks identical outputs, tests
 invalid metadata/corruption/truncation/budget rejection, and reports
 actual compressed bytes uploaded. File timings can include OS cache
 hits; they are not cold-storage benchmarks.
+
+## Combined RCT/RAC integration
+
+Both parent histories are retained. RCP1 has one shared implementation
+(the source blobs were identical). RCT's optimized RVQ, RFF1, resident
+CUDA graphs, Fabric leases, expert pipeline and live GGML projection
+replacement are retained. RAC1/RAG1/RAX1 remain independent numerical
+formats and execution paths. The original RCT GGUF catalog, full-layer
+importer and preferred-cache fingerprint are unchanged. The RAC fixture
+adapter uses the same catalog and tile importer, adding optional raw Q8
+bytes and distinct bounded matrix selection.
+
+The merged qualification compiles both native targets, runs RCT CUDA
+bridge/resident graph synthetic tests, RAC GPU and real-weight tests,
+and a same-translation-unit CPU contract using an exactly representable
+matrix in both codecs. A synthetic GGUF tests both CLI paths and the
+full FFN importer. No shared mixed-codec GPU graph, RFF1/RAX1 wire
+compatibility, whole-model replacement or new live decoder result is
+claimed. Future shared scheduling should reuse RCT Fabric residency
+and graph replay rather than duplicate those layers.
