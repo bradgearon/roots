@@ -62,3 +62,29 @@ This is a scoped batch operation under the existing fabric owner lock.
 It does not yet implement a general concurrent residency lease scheduler
 or llama inference, and its measured speedup must not be extrapolated
 directly to tokens per second.
+
+## Scoped retained-region scheduling
+
+A pure address-based planner now optionally retains immutable region
+contents inside a known ordered batch. It chooses an empty slot first,
+then the region with the farthest next use. A hit avoids the copy
+entirely. A slot overwrite waits on its last consumer (including hits).
+All source addresses and slot lifetimes remain scoped to the batch;
+the plan is not a persistent cache across calls. The backend still
+validates each range and drains both streams.
+
+The original overlap test now changes contents on every slot reuse.
+The previous 0,1,0,1 pattern did not independently test this hazard.
+The cache benchmark compares two pipelined schedules with identical
+kernels, two GPU slots, and three immutable RAM regions. Its known
+0,1,0,2 pattern yields three hits and five transfers in eight stages.
+The checksum is a reduction, not a proof of every byte.
+
+    cmake --build build/memory-fabric-native --config Release --target roots-native-cuda-pipeline-check roots-resident-batch-plan-check
+    ctest --test-dir build/memory-fabric-native -C Release -R "memory-fabric-(native-cuda-(pipeline|cache)|resident-batch-plan)" --output-on-failure
+    .\build\memory-fabric-native\Release\roots-native-cuda-pipeline-check.exe 256 16 8 3 cache
+
+This does not yet connect batch slots to the cross-request residency
+controller or a real model. It provides a bounded policy for a later
+event-backed lease scheduler. For arbitrary workloads without future
+knowledge use a different eviction policy.

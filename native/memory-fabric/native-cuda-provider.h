@@ -3,6 +3,7 @@
 // or cuBLAS dependency. Logical addresses remain owned by fabric.
 #include "tiered-residency.h"
 #include "fabric-assembly.h"
+#include "resident-batch-plan.h"
 #include <cuda.h>
 #include <cstdlib>
 
@@ -227,7 +228,7 @@ public:
     }
     struct pipeline_result {
         std::vector<uint64_t> sums;
-        bytes promoted=0,kernels=0;
+        bytes promoted=0,kernels=0,cache_hits=0;
         double wall_ms=0,copy_ms=0,compute_ms=0,overlap_ms=0,readback_ms=0;
     };
     // Batch owns every source and reusable GPU slot until both streams retire.
@@ -236,7 +237,7 @@ public:
     // changes. CUDA event intervals describe the GPU timeline, not counters
     // of physical copy-engine occupancy.
     pipeline_result pipeline_sum_u32(fabric& f,const std::vector<address>& sources,
-            const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap){
+            const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap,bool retain=false){
         if(sources.empty()||sources.size()>128||slots.empty()||slots.size()>8||
            !n||n%4||n/4>UINT32_MAX-262144ull||!rounds||rounds>64)
             throw std::invalid_argument("native pipeline geometry");
@@ -252,6 +253,7 @@ public:
                 throw std::invalid_argument("pipeline requires distinct slot allocations");
             bindings.push_back({a,n,true});
         }
+        const auto plan=plan_resident_batch(sources,slots.size(),retain);
         pipeline_result out;out.sums.resize(sources.size());
         f.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
             std::vector<const void*> hosts;
@@ -287,9 +289,12 @@ public:
             try{
                 native_cuda_check(cuMemAlloc(&results,out.sums.size()*sizeof(uint64_t)),"pipeline results");
                 native_cuda_check(cuEventCreate(&origin,0),"pipeline origin");
-                for(auto& e:timeline){
-                    native_cuda_check(cuEventCreate(&e.copy_begin,0),"copy begin");
-                    native_cuda_check(cuEventCreate(&e.copy_end,0),"copy end");
+                for(size_t i=0;i<timeline.size();++i){
+                    auto& e=timeline[i];
+                    if(plan[i].copy){
+                        native_cuda_check(cuEventCreate(&e.copy_begin,0),"copy begin");
+                        native_cuda_check(cuEventCreate(&e.copy_end,0),"copy end");
+                    }
                     native_cuda_check(cuEventCreate(&e.compute_begin,0),"compute begin");
                     native_cuda_check(cuEventCreate(&e.compute_end,0),"compute end");
                 }
@@ -299,15 +304,24 @@ public:
                 uint32_t count=static_cast<uint32_t>(n/4);
                 const auto blocks=static_cast<unsigned>(std::min<uint64_t>(1024,(uint64_t(count)+255)/256));
                 for(size_t i=0;i<sources.size();++i){
-                    auto& e=timeline[i];auto ptr=gpus[i%gpus.size()];
-                    // Recycle a slot only after its last consumer finishes.
-                    // Control waits on the immediately preceding consumer.
-                    const size_t gap=overlap?gpus.size():1;
-                    if(i>=gap)native_cuda_check(cuStreamWaitEvent(transfer_,timeline[i-gap].compute_end,0),"slot retirement");
-                    native_cuda_check(cuEventRecord(e.copy_begin,transfer_),"copy begin record");
-                    native_cuda_check(cuMemcpyHtoDAsync(ptr,hosts[i],host_size(n),transfer_),"pipeline native copy");
-                    native_cuda_check(cuEventRecord(e.copy_end,transfer_),"copy end record");
-                    native_cuda_check(cuStreamWaitEvent(compute_,e.copy_end,0),"wait on region publication");
+                    auto& e=timeline[i];const auto& step=plan[i];auto ptr=gpus[step.slot];
+                    if(step.copy){
+                        // Recycle only after the last consumer of this exact
+                        // slot, including previous cache hits. For the serial
+                        // control wait on the immediately preceding consumer.
+                        const size_t previous=overlap?step.previous_consumer:(i?i-1:resident_batch_none);
+                        if(previous!=resident_batch_none)native_cuda_check(cuStreamWaitEvent(transfer_,timeline[previous].compute_end,0),"slot retirement");
+                        native_cuda_check(cuEventRecord(e.copy_begin,transfer_),"copy begin record");
+                        native_cuda_check(cuMemcpyHtoDAsync(ptr,hosts[i],host_size(n),transfer_),"pipeline native copy");
+                        native_cuda_check(cuEventRecord(e.copy_end,transfer_),"copy end record");
+                        native_cuda_check(cuStreamWaitEvent(compute_,e.copy_end,0),"wait on region publication");
+                        out.promoted+=n;
+                    }else{
+                        // Earlier consumer on the same ordered compute
+                        // stream already waited on the producer. A later
+                        // overwrite must wait for this consumer as well.
+                        ++out.cache_hits;
+                    }
                     native_cuda_check(cuEventRecord(e.compute_begin,compute_),"compute begin record");
                     auto dst=results+i*sizeof(uint64_t);
                     native_cuda_check(cuMemsetD8Async(dst,0,sizeof(uint64_t),compute_),"clear result");
@@ -326,9 +340,11 @@ public:
                 struct interval{double start,end;};
                 std::vector<interval> copies,computes;
                 for(const auto& e:timeline){
-                    copies.push_back({stamp(e.copy_begin),stamp(e.copy_end)});
+                    if(e.copy_begin){
+                        copies.push_back({stamp(e.copy_begin),stamp(e.copy_end)});
+                        out.copy_ms+=std::max(0.0,copies.back().end-copies.back().start);
+                    }
                     computes.push_back({stamp(e.compute_begin),stamp(e.compute_end)});
-                    out.copy_ms+=std::max(0.0,copies.back().end-copies.back().start);
                     out.compute_ms+=std::max(0.0,computes.back().end-computes.back().start);
                 }
                 // Intersect two ordered interval lists; no double counting.
@@ -341,7 +357,7 @@ public:
                 auto read_start=clock::now();
                 native_cuda_check(cuMemcpyDtoH(out.sums.data(),results,out.sums.size()*sizeof(uint64_t)),"pipeline scalar results");
                 out.readback_ms=ms(read_start);
-                out.promoted=n*sources.size();out.kernels=bytes(rounds)*sources.size();
+                out.kernels=bytes(rounds)*sources.size();
             }catch(...){
                 // All waits refer to events already recorded by a producer.
                 // Do not free a slot or result if retirement cannot be proven.
