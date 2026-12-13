@@ -32,7 +32,10 @@ def main():
     p.add_argument("--decoder-step", action="store_true", help="append all decoder blocks for one initial token and tied vocabulary logits; requires complete encoder")
     p.add_argument("--token-id", type=int, default=50258, help="initial decoder token ID")
     p.add_argument("--decoder-prompt", help="comma-separated decoder token IDs (1..32); implies decoder-step")
+    p.add_argument("--decode-steps", type=int, default=0, help="additional greedy tokens after prompt (0..8)")
     a = p.parse_args()
+    if not 0 <= a.decode_steps <= 8 or (a.decode_steps and not a.decoder_prompt):
+        p.error("decode-steps must be 0..8 and requires --decoder-prompt")
     if a.decoder_prompt:
         a.decoder_step = True
         try:
@@ -51,8 +54,8 @@ def main():
         a.encoder_block = True
     if a.encoder_block:
         a.encoder_convs = True
-    if not (1 <= a.frames <= 64 and 0 <= a.offset):
-        p.error("frames must be 1..64 and offset nonnegative")
+    if not (1 <= a.frames <= 512 and 0 <= a.offset):
+        p.error("frames must be 1..512 and offset nonnegative")
     root = Path(__file__).resolve().parents[1]
     bench = load_module("audio_bench",root/"tests/audio-reference-bench.py")
     importer = load_module("audio_ranges",root/"native/memory-fabric/audio-model-ranges.py")
@@ -172,13 +175,23 @@ def main():
             if a.decoder_step:
                 hp = manifest["hparams"]
                 decoder_layers, decoder_heads, vocab = hp["n_text_layer"],hp["n_text_head"],hp["n_vocab"]
-                if hp["n_text_state"] != width or width % decoder_heads or not all(0 <= t < vocab for t in prompt) or len(prompt)>hp["n_text_ctx"]:
+                if hp["n_text_state"] != width or width % decoder_heads or not all(0 <= t < vocab for t in prompt) or len(prompt)+a.decode_steps>hp["n_text_ctx"]:
                     p.error("unsupported decoder dimensions or token")
                 if not 1 <= decoder_layers <= 32 or not 1 <= decoder_heads <= 32:
                     p.error("unsupported decoder layers or heads")
                 encoded = x
+                # Store each decoder weight once. Later reference steps deliberately
+                # recompute the entire causal prefix, independent of native KV reuse.
+                decoder_weights = {}
+                def w(name, shape):
+                    key = prefix+name
+                    if key not in decoder_weights:
+                        decoder_weights[key] = weight(key,shape)
+                        extra.append(decoder_weights[key])
+                    return decoder_weights[key]
                 token_table = weight("decoder.token_embedding.weight",(vocab,width))
-                position = weight("decoder.positional_embedding",(hp["n_text_ctx"],width))[:len(prompt)].copy()
+                all_positions = weight("decoder.positional_embedding",(hp["n_text_ctx"],width))[:len(prompt)+a.decode_steps].copy()
+                position = all_positions[:len(prompt)]
                 token = token_table[prompt].copy()
                 extra.extend((token,position))
                 x = token + position
@@ -192,33 +205,45 @@ def main():
                     prob = np.exp(score)
                     prob /= prob.sum(axis=-1,keepdims=True)
                     return (prob @ vh).transpose(1,0,2).reshape(len(q),width).astype(np.float32)
-                for block in range(decoder_layers):
-                    prefix = f"decoder.blocks.{block}."
-                    z = norm(x,"attn_ln")
-                    q = linear(z,"attn.query",width)
-                    k = linear(z,"attn.key",width,False)
-                    v = linear(z,"attn.value",width)
-                    x = x + linear(attention(q,k,v,True),"attn.out",width)
-                    z = norm(x,"cross_attn_ln")
-                    q = linear(z,"cross_attn.query",width)
-                    k = linear(encoded,"cross_attn.key",width,False)
-                    v = linear(encoded,"cross_attn.value",width)
-                    x = x + linear(attention(q,k,v),"cross_attn.out",width)
-                    z = norm(x,"mlp_ln")
-                    z = gelu(linear(z,"mlp.0",hidden))
-                    x = x + linear(z,"mlp.2",width)
-                    extra.append(x)
-                    print(f"actual_decoder_block={block} prompt={prompt}")
-                prefix = "decoder."
-                x = norm(x,"ln")
-                logits = (x[-1:].astype(np.float64) @ token_table.astype(np.float64).T).astype(np.float32)
+                def evaluate_decoder(ids, capture):
+                    nonlocal prefix
+                    x = token_table[ids] + all_positions[:len(ids)]
+                    for block in range(decoder_layers):
+                        prefix = f"decoder.blocks.{block}."
+                        z = norm(x,"attn_ln")
+                        q = linear(z,"attn.query",width)
+                        k = linear(z,"attn.key",width,False)
+                        v = linear(z,"attn.value",width)
+                        x = x + linear(attention(q,k,v,True),"attn.out",width)
+                        z = norm(x,"cross_attn_ln")
+                        q = linear(z,"cross_attn.query",width)
+                        k = linear(encoded,"cross_attn.key",width,False)
+                        v = linear(encoded,"cross_attn.value",width)
+                        x = x + linear(attention(q,k,v),"cross_attn.out",width)
+                        z = norm(x,"mlp_ln")
+                        z = gelu(linear(z,"mlp.0",hidden))
+                        x = x + linear(z,"mlp.2",width)
+                        if capture:
+                            extra.append(x)
+                            print(f"actual_decoder_block={block} prompt={ids}")
+                    prefix = "decoder."
+                    x = norm(x,"ln")
+                    logits = (x[-1:].astype(np.float64) @ token_table.astype(np.float64).T).astype(np.float32)
+                    return x,logits
+                x,logits = evaluate_decoder(prompt,True)
                 extra.extend((x,token_table,logits))
                 print(f"decoder_raw_logit_reference=yes vocab={vocab} argmax={int(logits.argmax())}")
+                ids = list(prompt)
+                for step in range(a.decode_steps):
+                    ids.append(int(logits.argmax()))
+                    x,logits = evaluate_decoder(ids,False)
+                    extra.extend((all_positions[len(ids)-1:len(ids)],logits))
+                    print(f"decoder_incremental_reference step={step+1} input_token={ids[-1]} raw_argmax={int(logits.argmax())}")
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve() in (a.reference.resolve(),a.whisper_model.resolve()):
         p.error("output would overwrite source")
     with a.output.open("wb") as f:
-        f.write(struct.pack("<8sIII",b"RFAUD6\0\0" if a.decoder_prompt else b"RFAUD5\0\0" if a.decoder_step else b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
+        f.write(struct.pack("<8sIII",b"RFAUD7\0\0" if a.decode_steps else b"RFAUD6\0\0" if a.decoder_prompt else b"RFAUD5\0\0" if a.decoder_step else b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
         if a.encoder_convs:
             f.write(struct.pack("<I",width))
         if a.encoder_block:
@@ -230,6 +255,8 @@ def main():
         if a.decoder_prompt:
             f.write(struct.pack("<I",len(prompt)))
             f.write(struct.pack("<"+"I"*len(prompt),*prompt))
+        if a.decode_steps:
+            f.write(struct.pack("<I",a.decode_steps))
         for v in (pcm,filters,power,logmel,*extra):
             f.write(np.asarray(v,dtype="<f4",order="C").tobytes())
     print(f"native_audio_fixture={a.output} frames={a.frames} mels={mels} offset={a.offset}s samples={n}")
