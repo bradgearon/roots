@@ -147,6 +147,12 @@ def main():
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
             for diagnostic in session.glob("*.log"):
                 shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
+            dac_log=session/"dac.log"
+            if dac_log.is_file():
+                for line in dac_log.read_text(encoding="utf-8",errors="replace").splitlines():
+                    if re.fullmatch(r"qwen_dac_route_calibrated=yes baseline_ms=[\d.eE+-]+ tiled_ms=[\d.eE+-]+ tiled_parity=(yes|no) tiled_launches=\d+ selected=(tiled|baseline)",line):
+                        print(line,flush=True)
+
             ready=complete=False;requests=0
             for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
                 if re.fullmatch(r"qwen_tts_startup_stage=(acoustic|tokenizer|conditioning_weights|codec_plans|codec_graph|dac_graph|warm_utterance)",line):
