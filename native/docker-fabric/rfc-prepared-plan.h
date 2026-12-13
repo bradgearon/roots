@@ -17,6 +17,7 @@ struct rfc_prepared_plan {
     size_t return_count=0;
     ca::cpu_policy cpu{};
     graph_packet graph;
+    cuda_allocation::graph_prevalidation gpu_validation;
     std::vector<cpu_step> cpu_steps;
     std::vector<const ca::command*> observations;
     std::vector<fabric::native_span> scratch;
@@ -139,7 +140,7 @@ struct rfc_prepared_plan {
                 // repeated lock acquisitions or temporary payload copies.
                 bank.data->write(bank.offset,registers.data(),ca::register_bytes);
             }else{
-                gpu=cuda_allocation::execute_graph(spans,graph.bindings,graph.stages,true,graph.stable,readback_mask);
+                gpu=cuda_allocation::execute_graph(spans,graph.bindings,graph.stages,true,graph.stable,readback_mask,&gpu_validation);
                 registers=gpu.scalar_values;
                 // Legacy comparison: individual synchronous DtoH reads.
                 // Duplicate scalar observations share the local snapshot.
@@ -160,6 +161,7 @@ struct rfc_prepared_plan {
             log<<" stages="<<graph.stages.size()<<" descriptors="<<graph.descriptors
                <<" kernel_launches="<<gpu.launches<<" completion_waits="<<gpu.completion_waits
                <<" descriptor_upload_bytes="<<gpu.descriptor_upload_bytes
+               <<" host_validation_hit="<<(gpu.host_validation_hit?"yes":"no")
                <<" descriptor_cache_hit="<<(gpu.descriptor_hit?"yes":"no")
                <<" graph_replay="<<(gpu.replayed?"yes":"no")<<" graph_captured="<<(gpu.captured?"yes":"no")
                <<" graph_launches="<<gpu.graph_launches<<" async_scalar_readback="<<(gpu.readback_mask?"yes":"no")
