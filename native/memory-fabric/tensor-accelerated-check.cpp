@@ -1,6 +1,7 @@
 #include "tensor-cuda-executor.h"
 #include <iostream>
 #include <iomanip>
+#include <algorithm>
 using namespace roots::memory;
 namespace t=compute::tensor;
 using t::op;
@@ -59,8 +60,33 @@ int main(int argc,char** argv){
             <<" launches="<<q.launches<<" actual="<<actual<<" expected="<<expected<<std::endl;
         require(expected==-14.5f);
         require(q.launches==2);
+        if(actual!=expected){
+            // Only inspect the input AFTER the failed computation: a readback
+            // before dispatch could accidentally serialize a missing upload fence.
+            std::vector<float> observed(count);
+            f.download(x,observed.data(),host_size(count*4));
+            auto mismatch=std::mismatch(hx.begin(),hx.end(),observed.begin());
+            std::cerr<<"post_failure_input_matches="<<(mismatch.first==hx.end())<<std::endl;
+        }
         require(actual==expected);
         std::cout<<"nonuniform_sum validated=yes"<<std::endl;
+        // Fresh pageable input immediately consumed on the nonblocking stream.
+        // Exercise partial blocks and the second-stage grid-stride path.
+        for(uint64_t length:{1ull,255ull,256ull,257ull,65535ull,65536ull,65537ull,100003ull}){
+            std::vector<float> fresh(length,0.25f);
+            fresh.back()=-3.5f;
+            f.upload(x,fresh.data(),host_size(length*4));
+            auto sub=reduction;
+            sub.registers[0].address.bytes=length*4;
+            sub.registers[0].shape[0]=length;
+            auto result=exec.execute(f,sub,{{5,x,count*4,false},{4,s,4}});
+            float value=0;f.download(s,&value,4);
+            const float want=t::parallel_reference(reinterpret_cast<unsigned char*>(fresh.data()),length);
+            std::cout<<"upload_reduce count="<<length<<" actual="<<value<<" expected="<<want<<std::endl;
+            require(result.launches==2&&value==want&&want==float(length-1)*0.25f-3.5f);
+        }
+        // Restore the nonuniform vector, and consume it immediately below.
+        f.upload(x,hx.data(),host_size(count*4));
         // Check nonuniform external-RHS reuse and self operations against CPU.
         t::program chain{{reduction.registers[0],{{6,0,count*4},t::dtype::f32,1,{count,0,0,0}}},
             {{op::add,1,0,0},{op::mul,1,1,0},{op::add,1,1,1}}};

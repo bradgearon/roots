@@ -178,7 +178,7 @@ public:
             }
             if(need_metadata){
                 out.metadata_bytes=encoded.size()*sizeof(encoded[0]);
-                native_cuda_check(cuMemcpyHtoD(code_,encoded.data(),host_size(out.metadata_bytes)),"upload tensor instructions");
+                native_cuda_upload_retired(code_,encoded.data(),host_size(out.metadata_bytes));
             }
             try{
                 native_cuda_check(cuEventRecord(start_,stream_),"tensor start");

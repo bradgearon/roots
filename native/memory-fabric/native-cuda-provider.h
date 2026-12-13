@@ -13,6 +13,20 @@ inline void native_cuda_check(CUresult status,const char* action){
     const char* name=nullptr;cuGetErrorName(status,&name);
     throw std::runtime_error(std::string(action)+": "+(name?name:std::to_string(int(status))));
 }
+// The synchronous driver HtoD API can return after pageable staging,
+// before the DMA reaches its destination. A nonblocking compute stream
+// does not implicitly wait on the default stream. Retire the actual copy
+// before the synchronous Fabric provider publishes the range.
+// Caller holds the relevant context and allocation lifetime.
+inline void native_cuda_upload_retired(CUdeviceptr dst,const void* src,size_t n){
+    if(!n)return;
+    auto status=cuMemcpyHtoD(dst,src,n);
+    auto retired=cuStreamSynchronize(nullptr);
+    // As with native execution, never release an allocation if retirement
+    // cannot be established. Do not replay a possibly partial write.
+    if(retired!=CUDA_SUCCESS)std::abort();
+    native_cuda_check(status,"device upload");
+}
 // Share one retained primary context with all owned buffers and streams.
 // Preserve whatever context the calling thread previously had.
 class native_cuda_context {
@@ -73,7 +87,7 @@ public:
     }
     void write(bytes o,const void* p,size_t n)override{
         if(!n)return;native_cuda_context::scope scope(*ctx_);
-        native_cuda_check(cuMemcpyHtoD(native_range(o,n),p,n),"device write");
+        native_cuda_upload_retired(native_range(o,n),p,n);
     }
 };
 class native_cuda_provider final:public provider {
