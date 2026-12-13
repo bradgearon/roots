@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "roots-native/memory-fabric/vulkan-host-ingress.h"
+#include "roots-native/memory-fabric/striped-native-map.h"
 #include "wds-vulkan-gpu-abi.h"
 // Private load-time callback on an actual Vulkan-owned mapping, never on
 // the synthetic tensor pointer used by GGML's Vulkan buffer interface.
@@ -193,7 +194,24 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         const bool device_fill=prewarm_mode&&std::strcmp(prewarm_mode,"fill")==0;
         if(prewarm_mode&&std::strcmp(prewarm_mode,"copy")!=0&&!device_fill)
             throw std::invalid_argument("WDS_NVME_PREWARM_MODE must be copy or fill");
-        auto result=prewarm?context->ring->prewarm_native_ranges(plan,device_fill):context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        gpu_ingress_result result(address{});
+        if(prewarm)result=context->ring->prewarm_native_ranges(plan,device_fill);
+        else{
+            const auto* manifest=_wgetenv(L"WDS_NVME_ROOTSMAP");
+            const auto* original=_wgetenv(L"WDS_NVME_ROOTSMAP_MODEL");
+            if(manifest&&*manifest){
+                if(!original||!*original)throw std::invalid_argument("WDS_NVME_ROOTSMAP_MODEL required");
+                file_detail::handle identity;
+                identity.value=CreateFileW(original,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                if(identity.value==INVALID_HANDLE_VALUE)throw std::runtime_error("RootsMap original unavailable");
+                if(striped::same_windows_file(identity.value,static_cast<HANDLE>(file))){
+                    result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk);
+                    std::fprintf(stderr,"WDS Vulkan RootsMap ingress: bytes=%llu unbuffered=%llu buffered=%llu submissions=%llu rolling_ms=%.3f%c",
+                        (unsigned long long)result.gpu_bytes,(unsigned long long)result.unbuffered,
+                        (unsigned long long)result.buffered,(unsigned long long)result.gpu_submissions,result.ingress_ms,10);
+                }else result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+            }else result=context->ring->load_native_ranges(static_cast<HANDLE>(file),alignment,plan);
+        }
         if(prewarm){
             const auto sample=device_fill?std::min<size_t>(64*1024,(static_cast<size_t>(plan.front().length)/depth)&~size_t(3))*depth:0;
             std::fprintf(stderr,"WDS Vulkan GPU prewarm mode: mode=%s filled_bytes=%llu host_copy_bytes=%llu\n",

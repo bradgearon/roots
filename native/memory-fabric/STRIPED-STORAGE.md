@@ -123,3 +123,13 @@ are hardware/run specific. The optional probe measures up to 1 GiB of
 each shard independently with direct unbuffered RAM reads. Use those
 numbers as initial relative preparation weights, not as an assertion of
 concurrent bandwidth. Automatic redistribution is not enabled.
+
+Optional first-use experiment: append prewarm to load-gpu-native. It fills the actual
+unused GPU allocations and samples the host copy ring before real data loading.
+Prewarm time is reported separately; include it when comparing total cold latency.
+No readback. The default remains no synthetic warmup.
+Poetic Quest: rebuild Vulkan, then run tests/devstral-striped-smoke.py --engine
+<server.exe> --model <original.gguf> --map <matching.rootsmap> --host-layers 16.
+The explicit map and model pair must correspond to the exact original snapshot.
+Eligible native GPU startup publication reads from stripes; fallback and pinned
+host weights still read the original. No live NVMe paging or cross-process pool.

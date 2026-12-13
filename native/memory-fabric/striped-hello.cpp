@@ -142,7 +142,7 @@ static void gpu_load(const ss::layout& m,bytes offset,bytes length,ss::queue_opt
 }
 
 static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slots,size_t chunk,size_t repeats,
-                       transfer_queue_policy policy,bool verify_fixture=false){
+                       transfer_queue_policy policy,bool verify_fixture=false,bool prewarm=false){
     if(!repeats||repeats>100)throw std::invalid_argument("repeats 1..100");
     with_gpu([&](VkPhysicalDevice physical,VkDevice device,uint32_t family){
         using clock=std::chrono::steady_clock;
@@ -158,6 +158,11 @@ static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slot
             <<" allocation_ms="<<allocation_ms<<" ring_setup_ms="<<ring_ms
             <<" host_committed_bytes="<<ingress.host_committed_bytes()
             <<" native_p2p_qualified=false"<<std::endl;
+        if(prewarm){
+            auto start=clock::now();auto warm=ingress.prewarm(f,dest,length);
+            std::cout<<"prewarm_mode=fill prewarm_bytes="<<warm.gpu_bytes
+                <<" prewarm_ms="<<ms(start)<<" prewarm_submissions="<<warm.gpu_submissions<<std::endl;
+        }
         for(size_t i=0;i<repeats;++i){
             auto start=clock::now();auto r=ingress.load_into(f,dest,offset,length);const auto wall=ms(start);
             std::cout<<"trial="<<(i+1)<<" read_bytes="<<r.unbuffered+r.buffered
@@ -238,14 +243,15 @@ int main(int argc,char** argv){
 
 #if defined(_WIN32) && defined(ROOTS_STRIPED_VULKAN)
         if(argc==3&&std::string(argv[1])=="hello-gpu-native"){gpu_native_hello(argv[2]);return 0;}
-        if(argc>=5&&argc<=9&&std::string(argv[1])=="load-gpu-native"){
+        if(argc>=5&&argc<=10&&std::string(argv[1])=="load-gpu-native"){
             auto m=ss::read_map(argv[2]);auto offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
             auto slots=argc>5?std::stoull(argv[5]):24,chunk=argc>6?std::stoull(argv[6]):8,repeats=argc>7?std::stoull(argv[7]):3;
             auto queue=argc>8?std::string(argv[8]):"auto";
             if(slots<2||slots>32||slots%2||!chunk||chunk>64||slots*chunk>256||!repeats||repeats>100||
                 (queue!="auto"&&queue!="transfer"&&queue!="graphics"))throw std::invalid_argument("native slots even 2..32, chunk MiB 1..64, total <=256 MiB, repeats 1..100, queue auto|transfer|graphics");
             auto policy=queue=="auto"?transfer_queue_policy::automatic:queue=="transfer"?transfer_queue_policy::transfer:transfer_queue_policy::graphics;
-            gpu_native(m,offset,length,host_size(slots),host_size(chunk*ss::mib),host_size(repeats),policy);return 0;
+            if(argc==10&&std::string(argv[9])!="prewarm")throw std::invalid_argument("last argument must be prewarm");
+            gpu_native(m,offset,length,host_size(slots),host_size(chunk*ss::mib),host_size(repeats),policy,false,argc==10);return 0;
         }
 #endif
         if(argc>=6&&std::string(argv[1])=="prepare"){
@@ -283,7 +289,7 @@ int main(int argc,char** argv){
                  <<"       roots-striped-hello hello-io <workspace> [channel0 channel1]"<<std::endl
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
                  <<"       roots-striped-hello hello-gpu-native <workspace> (Windows Vulkan)"<<std::endl
-                 <<"       roots-striped-hello load-gpu-native <manifest> <offset> <length> [total-slots chunk-MiB repeats queue]"<<std::endl
+                 <<"       roots-striped-hello load-gpu-native <manifest> <offset> <length> [total-slots chunk-MiB repeats queue prewarm]"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl
                  <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes> [depth chunk-MiB]"<<std::endl
                  <<"       roots-striped-hello load-staged <manifest> <offset-bytes> <length-bytes>"<<std::endl

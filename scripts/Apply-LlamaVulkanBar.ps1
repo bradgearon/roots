@@ -106,11 +106,18 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATIO
 #include "wds-vulkan-bar-backend.inc"
 '@
 }
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_ROOTSMAP_V1' {
+    param($s)
+    Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
+ // WDS_VULKAN_ROOTSMAP_V1
+#include "wds-vulkan-bar-backend.inc"
+'@
+}
 Copy-Changed (Join-Path $native 'wds-vulkan-bar-backend.inc') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-bar-backend.inc')
 Copy-Changed (Join-Path $native 'wds-vulkan-gpu-abi.h') (Join-Path $source 'ggml/src/ggml-vulkan/wds-vulkan-gpu-abi.h')
 $rootNative=Split-Path $native -Parent
 $backendNative=Join-Path $source 'ggml/src/ggml-vulkan/roots-native'
-foreach($rel in @('memory-fabric/vulkan-host-ingress.h','memory-fabric/windows-ingress.h','memory-fabric/async-fabric.h','memory-fabric/memory-fabric.h','memory-fabric/vulkan-provider.h','memory-fabric/vulkan-readback.h','memory-fabric/arena-provider.h','peer-dma/transfer-address.h','windows-nvme-bar/wds-overlapped-read.h')){
+foreach($rel in @('memory-fabric/vulkan-host-ingress.h','memory-fabric/striped-storage.h','memory-fabric/striped-native-map.h','memory-fabric/windows-ingress.h','memory-fabric/async-fabric.h','memory-fabric/memory-fabric.h','memory-fabric/vulkan-provider.h','memory-fabric/vulkan-readback.h','memory-fabric/arena-provider.h','peer-dma/transfer-address.h','windows-nvme-bar/wds-overlapped-read.h')){
     $dest=Join-Path $backendNative $rel
     New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
     Copy-Changed (Join-Path $rootNative $rel) $dest

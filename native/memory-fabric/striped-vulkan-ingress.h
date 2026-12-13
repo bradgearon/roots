@@ -26,6 +26,19 @@ public:
         }
     }
     bytes host_committed_bytes()const noexcept{return ring_.host_committed_bytes();}
+    gpu_ingress_result prewarm(fabric& f,const address& dest,bytes length){
+        gpu_ingress_result result(dest);
+        f.with_allocation(dest,length,[&](allocation& owner,bytes offset,bytes n){
+            std::vector<vulkan_host_ingress::native_range> ranges;
+            owner.visit_spans(offset,n,[&](allocation& part,bytes local,bytes k){
+                auto* v=dynamic_cast<vulkan_allocation*>(&backing_allocation(part,local));
+                if(!v||v->device()!=device_||!k||k%4||local%4)throw std::runtime_error("prewarm span");
+                ranges.push_back({0,v->buffer(),local,k});
+            });
+            result=ring_.prewarm_native_ranges(ranges,true);result.location=dest;
+        });
+        return result;
+    }
     // Caller owns one live, unused destination. Repeated calls reuse the
     // same host ring, file handles and device allocation. No readback.
     gpu_ingress_result load_into(fabric& f,const address& dest,bytes offset,bytes length){
