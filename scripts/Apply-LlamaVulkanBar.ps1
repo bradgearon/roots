@@ -1543,3 +1543,22 @@ Edit-Source 'src/llama-graph.cpp' 'roots_early_prompt_graph_v2' {
             llm_arch_name(arch),ubatch.n_tokens,int(roots_early_prompt_graph_v2),int(inp->roots_early_prompt_selected_v1));
 '@
 }
+
+Edit-Source 'src/llama-model.cpp' 'roots_early_qkv_v1' {
+    param($s)
+    Replace-One $s '    if (roots_parallel_host_scope_v1.active()) {' @'
+    // roots_early_qkv_v1: raw Mistral3 first-layer projections only.
+    if (std::getenv("WDS_NVME_EARLY_QKV") &&
+        arch==LLM_ARCH_MISTRAL3 && !roots_parallel_host_scope_v1.early_prompt_tokens.empty() &&
+        hparams.f_embedding_scale==0.0f && hparams.n_embd_inp()==hparams.n_embd &&
+        hparams.f_clamp_kqv==0.0f && hparams.n_layer()>0) {
+        auto& l=layers[0];
+        if (l.attn_norm && l.wq && l.wk && l.wv && !l.wqkv &&
+            !l.wq_b && !l.wk_b && !l.wv_b && !l.wq_s && !l.wk_s && !l.wv_s) {
+            roots_parallel_host_scope_v1.early_qkv_weights={l.attn_norm,l.wq,l.wk,l.wv};
+            roots_parallel_host_scope_v1.early_qkv_eps=hparams.f_norm_rms_eps;
+        }
+    }
+    if (roots_parallel_host_scope_v1.active()) {
+'@
+}

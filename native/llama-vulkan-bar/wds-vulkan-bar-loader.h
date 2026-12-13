@@ -46,6 +46,8 @@ struct wds_rootsmap_host_scope {
     bool loaded=false, joined=false, shared_pending=false, shared_used=false;
     std::unordered_map<const ggml_tensor *,bool> publication;
     std::vector<int32_t> early_prompt_tokens;
+    std::vector<ggml_tensor*> early_qkv_weights;
+    float early_qkv_eps=0;
     std::vector<float> early_prompt_rows;
     const ggml_tensor* early_prompt_weight=nullptr;
     void publish_early_prompt(const ggml_tensor* weight);

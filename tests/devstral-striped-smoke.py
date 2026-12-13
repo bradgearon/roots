@@ -107,6 +107,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-qkv",action="store_true",help="Qualify early first-layer host RMS norm and Q/K/V projections; not reused")
     p.add_argument("--early-prompt-reuse",action="store_true",help="Precompute exact completion prompt embeddings during ingress and select cached graph input")
     p.add_argument("--early-embedding-token",type=int,default=1,help="Token ID for the experimental embedding graph")
     p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
@@ -158,6 +159,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_qkv: a.early_prompt_reuse=True
     if a.early_prompt_reuse:
         if chat_body is not None or a.normal_engine or not a.prompt or len(a.prompt.encode("utf-8"))>16384:
             p.error("early prompt reuse requires a native plain completion prompt up to 16 KiB")
@@ -291,6 +293,8 @@ def main():
     env["WDS_NVME_EARLY_EMBEDDING_TOKEN"]=str(a.early_embedding_token)
     env.pop("WDS_NVME_EARLY_PROMPT",None)
     if a.early_prompt_reuse: env["WDS_NVME_EARLY_PROMPT"]=a.prompt
+    env.pop("WDS_NVME_EARLY_QKV",None)
+    if a.early_qkv: env["WDS_NVME_EARLY_QKV"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -632,6 +636,19 @@ def main():
     if a.early_prompt_reuse and not report["early_prompt_reuse_observed"]:
         report["fast_observed"]=False
         report["early_prompt_reuse_warning"]="Exact prompt embedding input reuse not qualified."
+    report["early_qkv_requested"]=a.early_qkv
+    report["early_qkv_admission_rows"]=[dict(host_weights=int(w),tokens=int(n)) for w,n in
+        re.findall(r"roots early QKV admission: host_weights=(\d+) tokens=(\d+)",text)]
+    report["early_qkv_rows"]=[
+        dict(tokens=int(n),elements=int(e),pending_at_submit=int(p),start_ms=float(start),end_ms=float(end),
+             ingress_end_ms=float(ingress),overlap=bool(int(overlap)),retired_before_end=bool(int(retired)),
+             match=bool(int(match)),reused=bool(int(reused)))
+        for n,e,p,start,end,ingress,overlap,retired,match,reused in re.findall(
+            r"roots early QKV graph: tokens=(\d+) elements=(\d+) pending_at_submit=(\d+) start_ms=([\d.]+) end_ms=([\d.]+) ingress_end_ms=([\d.]+) overlap=([01]) retired_before_end=([01]) match=([01]) reused=([01])",text)]
+    report["early_qkv_observed"]=any(r["retired_before_end"] and r["match"] and r["elements"]>0 for r in report["early_qkv_rows"])
+    if a.early_qkv and not report["early_qkv_observed"]:
+        report["fast_observed"]=False
+        report["early_qkv_warning"]="First-layer QKV execution before ingress completion not qualified."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]

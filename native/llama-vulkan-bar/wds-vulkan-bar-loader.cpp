@@ -183,6 +183,61 @@ early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::ve
     for(float v:result.values)if(!std::isfinite(v))throw std::runtime_error("early embedding nonfinite");
     return result;
 }
+// CPU-only, separate Q/K/V Mistral3 projection, using the actual loaded
+// model weights and early prompt activation. No RoPE, KV writes or FFN yet.
+early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weights,float eps,
+        const std::vector<float>& input,size_t tokens,std::chrono::steady_clock::time_point epoch) {
+    if(weights.size()!=4||!tokens||tokens>128||!std::isfinite(eps)||eps<=0)
+        throw std::runtime_error("early QKV eligibility");
+    auto* norm=weights[0];
+    const auto width=norm->ne[0];
+    if(width<=0||width>65536||input.size()!=size_t(width)*tokens||
+       norm->type!=GGML_TYPE_F32||norm->ne[1]!=1||norm->ne[2]!=1||norm->ne[3]!=1)
+        throw std::runtime_error("early QKV norm shape");
+    auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if(!dev)throw std::runtime_error("early QKV CPU backend unavailable");
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev,nullptr));
+    if(!backend)throw std::runtime_error("early QKV CPU backend init");
+    for(auto* w:weights){
+        if(!w||!w->buffer||!w->data||w->view_src||w->op!=GGML_OP_NONE||
+           !ggml_is_contiguous(w)||!ggml_backend_buffer_is_host(w->buffer)||
+           !ggml_backend_supports_buft(backend.get(),ggml_backend_buffer_get_type(w->buffer))||
+           w->ne[0]!=width||w->ne[1]<=0||w->ne[1]>65536||w->ne[2]!=1||w->ne[3]!=1)
+            throw std::runtime_error("early QKV weight shape/buffer");
+    }
+    ggml_context_ptr ctx(ggml_init({16*ggml_tensor_overhead()+ggml_graph_overhead_custom(32,false)+4096,nullptr,true}));
+    if(!ctx)throw std::runtime_error("early QKV graph context");
+    auto* x=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_F32,width,tokens);
+    auto* rms=ggml_rms_norm(ctx.get(),x,eps);
+    auto* scaled=ggml_mul(ctx.get(),rms,norm);
+    auto* graph=ggml_new_graph_custom(ctx.get(),32,false);
+    std::vector<ggml_tensor*> outputs;
+    for(size_t i=1;i<weights.size();++i){
+        auto* y=ggml_mul_mat(ctx.get(),weights[i],scaled);
+        if(y->type!=GGML_TYPE_F32||!ggml_backend_supports_op(backend.get(),y))
+            throw std::runtime_error("early QKV matmul unsupported");
+        ggml_build_forward_expand(graph,y);
+        outputs.push_back(y);
+    }
+    if(!ggml_backend_supports_op(backend.get(),rms)||!ggml_backend_supports_op(backend.get(),scaled))
+        throw std::runtime_error("early QKV norm unsupported");
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(),backend.get()));
+    if(!buffer)throw std::runtime_error("early QKV graph allocation");
+    ggml_backend_tensor_set(x,input.data(),0,input.size()*sizeof(float));
+    const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-epoch).count();};
+    early_embedding_result result;
+    result.start_ms=now();
+    if(ggml_backend_graph_compute(backend.get(),graph)!=GGML_STATUS_SUCCESS)
+        throw std::runtime_error("early QKV graph execution");
+    result.end_ms=now();
+    for(auto* y:outputs){
+        const auto offset=result.values.size();
+        result.values.resize(offset+size_t(ggml_nelements(y)));
+        ggml_backend_tensor_get(y,result.values.data()+offset,0,ggml_nbytes(y));
+    }
+    for(float v:result.values)if(!std::isfinite(v))throw std::runtime_error("early QKV nonfinite");
+    return result;
+}
 struct raw_tensor_observer {
     roots::memory::tensor_range_dependencies dependencies;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
@@ -194,7 +249,12 @@ struct raw_tensor_observer {
     std::vector<int32_t> embedding_tokens;
     // Last member: the async future joins before the observer is destroyed,
     // including exception paths; model/weight owners outlive this scope.
-    std::future<early_embedding_result> embedding_task;
+    std::shared_future<early_embedding_result> embedding_task;
+    std::vector<ggml_tensor*> qkv_weights;
+    std::vector<size_t> qkv_pending_ranges;
+    float qkv_eps=0;
+    size_t qkv_pending_at_submit=0;
+    std::future<early_embedding_result> qkv_task;
     explicit raw_tensor_observer(size_t n):dependencies(n){}
     static bool publish(void* opaque,size_t id) noexcept {
         try {
@@ -213,6 +273,19 @@ struct raw_tensor_observer {
                 const auto epoch=self.started;
                 self.embedding_task=std::async(std::launch::async,[weight,tokens,epoch]{
                     return roots_compute_embedding(weight,tokens,epoch);
+                }).share();
+            }
+            auto& pending=self.qkv_pending_ranges;
+            pending.erase(std::remove(pending.begin(),pending.end(),id),pending.end());
+            if(!self.qkv_weights.empty()&&pending.empty()&&self.embedding_task.valid()&&!self.qkv_task.valid()){
+                self.qkv_pending_at_submit=self.dependencies.ranges_pending();
+                const auto embedding=self.embedding_task;
+                const auto weights=self.qkv_weights;
+                const auto eps=self.qkv_eps;
+                const auto n=self.embedding_tokens.size();
+                const auto epoch=self.started;
+                self.qkv_task=std::async(std::launch::async,[embedding,weights,eps,n,epoch]{
+                    return roots_compute_qkv(weights,eps,embedding.get().values,n,epoch);
                 });
             }
             return true;
@@ -1078,6 +1151,21 @@ struct wds_vulkan_bar_loader::impl {
                             if(!observer.embedding)
                                 std::fprintf(stderr,"roots early embedding unsupported: host embedding not in mixed plan\n");
                         }
+                        if(!scope->early_qkv_weights.empty()&&observer.embedding&&!observer.embedding_tokens.empty()){
+                            observer.qkv_weights=scope->early_qkv_weights;
+                            observer.qkv_eps=scope->early_qkv_eps;
+                            for(auto* w:observer.qkv_weights){
+                                const auto it=std::find_if(scope->plan.begin(),scope->plan.end(),
+                                    [w](const auto& h){return h.tensor==w;});
+                                if(it==scope->plan.end()){
+                                    observer.qkv_weights.clear();observer.qkv_pending_ranges.clear();break;
+                                }
+                                observer.qkv_pending_ranges.push_back(merged.size()+size_t(it-scope->plan.begin()));
+                            }
+                        }
+                        if(enabled("WDS_NVME_EARLY_QKV"))
+                            std::fprintf(stderr,"roots early QKV admission: host_weights=%zu tokens=%zu\n",
+                                observer.qkv_weights.size(),observer.embedding_tokens.size());
                         observer.started=std::chrono::steady_clock::now();
                         status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
                             hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
@@ -1102,6 +1190,20 @@ struct wds_vulkan_bar_loader::impl {
                                     scope->early_prompt_rows=early.values;
                                     std::fprintf(stderr,"roots early prompt prepared: tokens=%zu elements=%zu\n",tokens.size(),early.values.size());
                                 }
+                            }
+                        }
+                        if(observer.qkv_task.valid()){
+                            const auto early=observer.qkv_task.get();
+                            if(status==1){
+                                const auto reference=roots_compute_qkv(observer.qkv_weights,observer.qkv_eps,
+                                    observer.embedding_task.get().values,observer.embedding_tokens.size(),observer.started);
+                                const bool match=early.values==reference.values;
+                                const bool overlap=observer.qkv_pending_at_submit>0&&early.start_ms<ingress_end;
+                                const bool retired=overlap&&early.end_ms<=ingress_end;
+                                std::fprintf(stderr,"roots early QKV graph: tokens=%zu elements=%zu pending_at_submit=%zu start_ms=%.3f end_ms=%.3f ingress_end_ms=%.3f overlap=%d retired_before_end=%d match=%d reused=0\n",
+                                    observer.embedding_tokens.size(),early.values.size(),observer.qkv_pending_at_submit,
+                                    early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
+                                if(!match)throw std::runtime_error("early QKV output mismatch");
                             }
                         }
                         if(status==1){

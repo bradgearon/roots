@@ -105,3 +105,16 @@ both pinned model graph builders call the shared unscaled build_inp_embd.
 The semantic gates (no transforms, scales or LoRA) are unchanged. Model
 and graph admission rows identify unsupported architectures, inactive
 scope, prompt length/token count, and exact-match selection failures.
+
+## First transformer projections
+
+`--early-qkv` implies exact prompt reuse and adds an experimental CPU graph
+for layer zero's RMS norm and separate Q/K/V matmuls. The model supplies
+actual tensor identities and RMS epsilon; all four weights must be in
+the host publication plan, with no projection biases/scales or clamp.
+An independent worker waits on the embedding future only after all four
+range dependencies retire. Ingress continues; the producer never waits
+on the worker until ingress ends. Output comparison is against the same
+post-ingress graph. No RoPE, attention, KV cache or FFN is performed and
+QKV output is not reused yet. Unsupported placement fails qualification
+without reading unavailable weights. Ordinary inference is unchanged.
