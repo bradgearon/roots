@@ -58,8 +58,11 @@ struct wds_early_resident_kv {
     ggml_backend_buffer_ptr buffer;
     ggml_tensor* k=nullptr;
     ggml_tensor* v=nullptr;
+    ggml_tensor* activation=nullptr;
 };
 using wds_early_kv_ptr=std::shared_ptr<wds_early_resident_kv>;
+size_t wds_early_activation_elements(const std::vector<float>&,const wds_early_kv_ptr&);
+void wds_early_activation_materialize(std::vector<float>&,const wds_early_kv_ptr&);
 size_t wds_early_kv_elements(const std::vector<float>&,const wds_early_kv_ptr&);
 void wds_early_kv_place(ggml_backend_sched_t,const wds_early_kv_ptr&,ggml_tensor*,ggml_tensor*);
 void wds_early_kv_install(size_t,const std::vector<float>&,const wds_early_kv_ptr&,ggml_tensor*,ggml_tensor*);
@@ -93,6 +96,7 @@ struct wds_rootsmap_host_scope {
     std::vector<float> early_prompt_rows;
     const ggml_tensor* early_prompt_weight=nullptr;
     wds_early_logits_result early_first_logits;
+    ggml_backend_ptr early_gpu_backend;
     void prepare_first_logits();
     void publish_early_prompt(const ggml_tensor* weight);
     void require_publication() const;

@@ -117,6 +117,7 @@ def main():
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
     p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
+    p.add_argument("--early-defer-activation",action="store_true",help="Keep compact GPU activations resident and materialize only an ordinary fallback boundary")
     p.add_argument("--early-kv-resident",action="store_true",help="Retain device-local F32 K/V and install through native device copies")
     p.add_argument("--early-gpu-worker",action="store_true",help="Independent GPU worker consumes acquired tensor stages during storage IO")
     p.add_argument("--early-token-delivery",action="store_true",help="Dedicated greedy startup client receives first token before health readiness; verifies HTTP replay")
@@ -198,6 +199,8 @@ def main():
         if a.spec or a.draft or a.tokens<1:
             p.error("early token delivery requires ordinary greedy completion")
         a.early_first_logits_reuse=True
+    if a.early_defer_activation:
+        a.early_kv_resident=True
     if a.early_kv_resident: a.early_first_logits=True
     if a.early_gpu_worker: a.early_gpu_resident=True
     if a.early_first_logits_reuse: a.early_first_logits=True
@@ -383,6 +386,8 @@ def main():
     if a.early_gpu_resident: env["WDS_NVME_EARLY_GPU_RESIDENT"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
+    env.pop("WDS_NVME_EARLY_DEFER_ACTIVATION",None)
+    if a.early_defer_activation: env["WDS_NVME_EARLY_DEFER_ACTIVATION"]="1"
     env.pop("WDS_NVME_EARLY_KV_RESIDENT",None)
     env.pop("WDS_NVME_EARLY_GPU_WORKER",None)
     env.pop("WDS_NVME_EARLY_GREEDY_NONCE",None)
@@ -1040,10 +1045,21 @@ def main():
     report["early_gpu_resident_upload_elided_bytes"]=sum(r["upload_elided"] for r in resident)
     report["early_gpu_resident_diagnostic_readback_bytes"]=sum(r["diagnostic_readback"] for r in resident)
     report["early_gpu_resident_aliases"]=sum(r["aliased"] for r in resident)
+    report["early_defer_activation_requested"]=a.early_defer_activation
+    deferred={int(l):int(b) for l,b in re.findall(r"roots early activation deferred: layer=(\d+) bytes=(\d+)",text)}
+    report["early_activation_deferred_bytes"]=sum(deferred.values())
+    report["early_activation_materialized_bytes"]=sum(map(int,re.findall(r"roots early activation materialized: bytes=(\d+)",text)))
+    report["early_final_activation_alias_rows"]=[dict(bytes=int(b),backend_reused=bool(int(r))) for b,r in
+        re.findall(r"roots early final activation alias: bytes=(\d+) backend_reused=([01])",text)]
+    report["early_defer_activation_observed"]=bool(resident and len(deferred)==len(resident) and
+        all(r["diagnostic_readback"]==0 and deferred.get(r["layer"],0)>0 for r in resident) and
+        report["early_final_activation_alias_rows"] and
+        all(r["backend_reused"] for r in report["early_final_activation_alias_rows"]))
+    if a.early_defer_activation and not report["early_defer_activation_observed"]:report["fast_observed"]=False
     report["early_gpu_resident_observed"]=bool(report["early_gpu_fused_observed"] and len(resident)>1 and
         [r["layer"] for r in resident]==[r["layer"] for r in fused_retired] and
-        all(r["aliased"]==(i>0) and r["upload_elided"]==(r["diagnostic_readback"] if i>0 else 0)
-            and r["diagnostic_readback"]>0 for i,r in enumerate(resident)))
+        all(r["aliased"]==(i>0) and r["upload_elided"]==((r["diagnostic_readback"] or deferred.get(r["layer"],0)) if i>0 else 0)
+            and (r["diagnostic_readback"]>0 or deferred.get(r["layer"],0)>0) for i,r in enumerate(resident)))
     if a.early_gpu_resident and not report["early_gpu_resident_observed"]:
         report["fast_observed"]=False
         report["early_gpu_resident_warning"]="Contiguous GPU-local activation aliases not qualified."

@@ -13,8 +13,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
-    parser.add_argument("--stage",choices=("placement","reserve"),default="placement",
+    parser.add_argument("--stage",choices=("placement","reserve","activation","ingress"),default="placement",
                         help="Compare auto vs fixed placement, or ordinary vs fast reserve at fixed placement")
+    parser.add_argument("--candidate-depth",type=int,default=16)
+    parser.add_argument("--candidate-chunk-kib",type=int,default=65536)
+    parser.add_argument("--candidate-inflight-mib",type=int,default=1024)
     parser.add_argument("--repeat",type=int,default=3)
     parser.add_argument("--out",type=Path)
     parser.add_argument("smoke_args",nargs=argparse.REMAINDER,
@@ -25,13 +28,21 @@ def main():
         parser.error("positive repeat and fixed GPU layer count required")
     if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine","--mistral3-reserve-fast") for x in args):
         parser.error("the paired harness owns placement, GPU count and output")
+    if a.stage in ("activation","ingress") and "--early-token-delivery" not in args:
+        parser.error("cold-start tests require --early-token-delivery")
+    if a.stage=="activation" and "--early-defer-activation" in args:
+        parser.error("activation stage owns --early-defer-activation")
+    if a.stage=="ingress" and (a.candidate_depth<2 or a.candidate_chunk_kib<1 or
+            a.candidate_inflight_mib*1024<a.candidate_depth*a.candidate_chunk_kib):
+        parser.error("candidate budget must accommodate every staging slot")
     if "--early-prefix-compact" not in args:
         parser.error("pass --early-prefix-compact to qualify the same inference path")
     root=a.out.resolve() if a.out else Path(tempfile.mkdtemp(prefix="roots-devstral-startup-pair-"))
     root.mkdir(parents=True,exist_ok=True)
     smoke=Path(__file__).with_name("devstral-striped-smoke.py")
     rows=[]
-    control,tuned=("auto","fixed") if a.stage=="placement" else ("ordinary","fast")
+    control,tuned={"placement":("auto","fixed"),"reserve":("ordinary","fast"),
+                   "activation":("readback","deferred"),"ingress":("baseline","candidate")}[a.stage]
     reference=None
     for i in range(a.repeat):
         pair={}
@@ -42,8 +53,13 @@ def main():
             cmd=[sys.executable,str(smoke),*args,"--placement","native",
                  "--gpu-layers","auto" if label=="auto" else str(a.fixed_gpu_layers),
                  "--out",str(dest)]
-            if a.stage=="reserve" and label==tuned:
+            if (a.stage=="reserve" and label==tuned) or a.stage in ("activation","ingress"):
                 cmd.append("--mistral3-reserve-fast")
+            if a.stage=="activation" and label==tuned:
+                cmd.append("--early-defer-activation")
+            if a.stage=="ingress" and label==tuned:
+                cmd += ["--storage-depth",str(a.candidate_depth),"--storage-chunk-kib",str(a.candidate_chunk_kib),
+                        "--storage-inflight-mib",str(a.candidate_inflight_mib)]
             with (dest/"console.log").open("w",encoding="utf-8") as log:
                 result=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT)
             report_path=dest/"report.json"
@@ -51,6 +67,10 @@ def main():
             timing=report.get("timings") or {}
             row=dict(pair=i+1,config=label,exit_code=result.returncode,report=str(report_path),
                      ready_ms=report.get("ready_ms"),ttft_ms=report.get("ttft_ms"),
+                     early_token_launch_ms=report.get("early_token_launch_ms"),
+                     storage_ms=report.get("striped_host_ms"),
+                     activation_readback_bytes=report.get("early_gpu_resident_diagnostic_readback_bytes"),
+                     activation_materialized_bytes=report.get("early_activation_materialized_bytes"),
                      launch_to_first_token_ms=report.get("launch_to_first_token_ms"),
                      prompt_tps=timing.get("prompt_per_second"),generation_tps=timing.get("predicted_per_second"),
                      model_passes=len(report.get("startup_model_passes",[])),
@@ -67,6 +87,9 @@ def main():
                 report.get("no_weight_reload") and report.get("tokens") and
                 row["launch_to_first_token_ms"] is not None and
                 (row["gpu_bytes"] or 0)>0 and (row["host_bytes"] or 0)>0)
+            if a.stage in ("activation","ingress"):
+                row["completed"]=bool(row["completed"] and report.get("early_token_delivery_observed") and
+                    row["early_token_launch_ms"] is not None)
             # Weight placement, exact admitted prefix, output IDs and prompt
             # count must agree before comparing speed. No automatic fallback
             # from a failed fixed placement to auto.
@@ -82,7 +105,8 @@ def main():
         qualified=bool(reference is not None and all(
             row["completed"] and signature==reference for row,signature in pair.values()))
         for row,_ in pair.values(): row["pair_qualified"]=qualified
-    metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","prompt_tps","generation_tps",
+    metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","early_token_launch_ms","storage_ms",
+             "activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
     summary={}
     for label in (control,tuned):
@@ -90,11 +114,12 @@ def main():
         summary[label]={"qualified":len(good),**{k:statistics.median(r[k] for r in good if r[k] is not None)
             if any(r[k] is not None for r in good) else None for k in metrics}}
     paired_savings=[]
+    metric="early_token_launch_ms" if a.stage in ("activation","ingress") else "launch_to_first_token_ms"
     for i in range(1,a.repeat+1):
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:
-            paired_savings.append(good[control]["launch_to_first_token_ms"]-good[tuned]["launch_to_first_token_ms"])
-    output={"stage":a.stage,"rows":rows,"summary":summary,"median_paired_launch_savings_ms":
+            paired_savings.append(good[control][metric]-good[tuned][metric])
+    output={"stage":a.stage,"paired_metric":metric,"rows":rows,"summary":summary,"median_paired_launch_savings_ms":
             statistics.median(paired_savings) if paired_savings else None}
     (root/"summary.json").write_text(json.dumps(output,indent=2),encoding="utf-8")
     print(json.dumps(output,indent=2))

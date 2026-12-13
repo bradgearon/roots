@@ -3744,3 +3744,29 @@ Edit-Source 'src/llama-model.cpp' 'roots_early_delivery_v1' {
     }
 '@
 }
+
+# Keep compact GPU activation snapshots as part of the existing resident
+# KV allocation. Only a real ordinary-layer fallback needs a host row.
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_deferred_activation_v1' {
+    param($s)
+    $s=Replace-One $s 'input->activation_elements=input->rows.size();' 'input->activation_elements=wds_early_activation_elements(input->rows,input->resident_kv); // roots_early_deferred_activation_v1'
+    Replace-One $s @'
+           (out?(rows.size()!=activation_elements||rows.size()*sizeof(float)!=ggml_nbytes(out)):
+                (!compact||!rows.empty()))||
+'@ @'
+           (out?(wds_early_activation_elements(rows,resident_kv)!=activation_elements||
+                 activation_elements*sizeof(float)!=ggml_nbytes(out)):
+                (!compact||!rows.empty()))||
+'@
+}
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_deferred_activation_install_v1' {
+    param($s)
+    Replace-One $s '        if(out)ggml_backend_tensor_set(out,rows.data(),0,ggml_nbytes(out));' @'
+        if(out){
+            // roots_early_deferred_activation_install_v1: a partial hit
+            // or comparison request must still receive the exact boundary.
+            wds_early_activation_materialize(rows,resident_kv);
+            ggml_backend_tensor_set(out,rows.data(),0,ggml_nbytes(out));
+        }
+'@
+}
