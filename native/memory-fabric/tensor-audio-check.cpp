@@ -1,4 +1,6 @@
 #include "tensor-audio.h"
+#include "whisper-checkpoint-ranges.h"
+#include <memory>
 #include <iostream>
 #include <fstream>
 #include <cstring>
@@ -6,6 +8,7 @@
 #include <algorithm>
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
+#include "gguf-cuda-range-loader.h"
 #endif
 namespace t=roots::memory::compute::tensor;
 namespace a=t::audio;
@@ -14,6 +17,18 @@ struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
     std::vector<size_t> phase_ends;
     unsigned repeat_decode=0;
+    std::unique_ptr<a::whisper_checkpoint_ranges> checkpoint;
+    std::map<size_t,a::checkpoint_tensor> source_ranges;
+    uint64_t object_bytes(size_t i)const{
+        auto it=source_ranges.find(i);return it==source_ranges.end()?uint64_t(data.at(i).size())*4:it->second.bytes;
+    }
+    uint16_t add_source(uint64_t rows,uint64_t cols,const a::checkpoint_tensor& range){
+        check(p.registers.size()<p.register_budget&&p.registers.size()<t::none,"source register budget");
+        auto id=uint16_t(p.registers.size());auto object=uint64_t(data.size())+1;
+        p.registers.push_back({{object,0,range.bytes},range.type,2,{rows,cols,0,0}});
+        (void)p.registers.back().elements();source_ranges.emplace(data.size(),range);
+        data.emplace_back();writable.push_back(false);return id;
+    }
     void seal_phase(){check(phase_ends.empty()||phase_ends.back()<p.code.size(),"empty audio phase");phase_ends.push_back(p.code.size());}
     uint16_t add(uint64_t rows,uint64_t cols,std::vector<float> values={}){
         // Macro lowering appends slice registers without allocating new objects.
@@ -31,6 +46,7 @@ struct fixture{
         check(!gpu_only,"--gpu-only requires CUDA executable");
 #endif
         check(!gpu_only||!checks.empty(),"GPU-only requires independent expected outputs");
+        check(source_ranges.empty()||gpu_only,"checkpoint ranges require --gpu-only");
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto ends=phase_ends;
         if(ends.empty()||ends.back()!=p.code.size())ends.push_back(p.code.size());
@@ -69,15 +85,33 @@ struct fixture{
         using namespace roots::memory;
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t bytes=0;
-        for(const auto& object:data)bytes+=uint64_t(object.size())*4;
+        for(size_t i=0;i<data.size();++i)bytes+=object_bytes(i);
         const uint64_t budget=std::max<uint64_t>((transformer?256ull:64ull)*1024*1024,bytes+uint64_t(data.size())*65536+64ull*1024*1024);
         std::cout<<"resident_fixture_bytes="<<bytes<<" fabric_budget_bytes="<<budget<<"\n";
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
-        for(size_t i=0;i<data.size();++i){
-            auto n=data[i].size()*4;auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
-            mem.upload(addr,data[i].data(),n);bindings.push_back({uint64_t(i)+1,addr,n,writable[i]});
+        std::unique_ptr<striped::file> original;
+        std::unique_ptr<gguf_cuda_range_loader> loader;
+        if(!source_ranges.empty()){
+            original=std::make_unique<striped::file>(checkpoint->path(),false);
+            loader=std::make_unique<gguf_cuda_range_loader>(ctx);
         }
+        uint64_t half_bytes=0;
+        const auto load_start=std::chrono::steady_clock::now();
+        for(size_t i=0;i<data.size();++i){
+            auto n=object_bytes(i);auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
+            auto range=source_ranges.find(i);
+            if(range!=source_ranges.end()){
+                loader->load(mem,addr,n,*original,range->second.offset,checkpoint->size());
+                if(range->second.type==t::dtype::f16)half_bytes+=n;
+            }else mem.upload(addr,data[i].data(),n);
+            bindings.push_back({uint64_t(i)+1,addr,n,writable[i]});
+        }
+        if(loader)std::cout<<"whisper_checkpoint_ranges_loaded=yes tensors="<<source_ranges.size()
+            <<" fp16_bytes="<<half_bytes<<" staged_dma_bytes="<<loader->uploaded
+            <<" physical_read="<<loader->physical_read<<" unbuffered="<<loader->unbuffered
+            <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-load_start).count()<<"\n";
+        loader.reset();original.reset();
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
         opts.graph=graph&&route==t::cuda_route::compiled;
@@ -167,7 +201,7 @@ struct fixture{
     }
 };
 
-static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool gpu_only=false){
+static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool gpu_only=false,const std::string& checkpoint_path={}){
     std::ifstream file(path,std::ios::binary);
     check(bool(file),"cannot open real audio fixture");
     char magic[8]{};uint32_t frames=0,mels=0,samples=0;
@@ -228,6 +262,19 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         w2=read(size_t(3)*width*width);b2=read(width);y2=read(size_t((frames+1)/2)*width);}
 
     fixture f;
+    if(!checkpoint_path.empty()){
+        check(gpu_only&&transformer,"--checkpoint requires --gpu-only and encoder weights");
+        f.checkpoint=std::make_unique<a::whisper_checkpoint_ranges>(std::filesystem::u8path(checkpoint_path));
+    }
+    auto matrix=[&](const std::string& name,uint64_t rows,uint64_t cols){
+        if(!f.checkpoint)return f.add(rows,cols,read(rows*cols));
+        const auto& range=f.checkpoint->matrix(name,rows,cols);
+        const auto offset=file.tellg();
+        check(offset>=0&&uint64_t(offset)<=std::filesystem::file_size(path)&&rows*cols*4<=std::filesystem::file_size(path)-uint64_t(offset),"fixture matrix extent");
+        file.seekg(std::streamoff(rows*cols*4),std::ios::cur);check(bool(file),"skip expanded fixture matrix");
+        return f.add_source(rows,cols,range);
+    };
+    auto projection=[&](uint16_t weights){return t::reg(f.p,weights).type==t::dtype::f16?t::op::matmul_f16_weight:t::op::matmul_f32_t;};
     auto input=f.add(1,samples,std::move(pcm)),fr=f.add(frames,400);
     auto w=a::hann_dft(400);
     auto wr=f.add(400,201,std::move(w.real)),wi=f.add(400,201,std::move(w.imag));
@@ -278,14 +325,15 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,ones_channel,ones_time,gamma,beta});
             return out;
         };
-        auto linear=[&](uint16_t input,uint64_t out_channels,bool has_bias=true){
+        std::string prefix;
+        auto linear=[&](uint16_t input,uint64_t out_channels,const char* name,bool has_bias=true){
             const auto in_channels=t::reg(f.p,input).shape[1];
-            auto weights=f.add(out_channels,in_channels,read(out_channels*in_channels));
+            auto weights=matrix(prefix+name+".weight",out_channels,in_channels);
             auto out=f.add(rows,out_channels);
             uint16_t bias=t::none,tmp=t::none;
             if(has_bias){bias=f.add(1,out_channels,read(out_channels));tmp=f.add(rows,out_channels);}
             a::append(f.p,[&](t::program& c){
-                a::emit(c,t::op::matmul_f32_t,out,input,weights);
+                a::emit(c,projection(weights),out,input,weights);
                 if(has_bias){
                     a::emit(c,t::op::matmul_f32,tmp,ones_time,bias);
                     a::emit(c,t::op::add,out,out,tmp);
@@ -294,8 +342,9 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             return out;
         };
         for(uint32_t layer_index=0;layer_index<blocks;++layer_index){
+            prefix="encoder.blocks."+std::to_string(layer_index)+".";
             auto z=norm(x);
-            auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
+            auto q=linear(z,d,"attn.query"),k=linear(z,d,"attn.key",false),v=linear(z,d,"attn.value");
             // Three whole-plane copies, then one window-attention instruction.
             auto attended=f.add(rows,d),packed=f.add(3*rows,d);
             a::append(f.p,[&](t::program& c){
@@ -306,13 +355,13 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                 }
                 a::emit(c,t::op::attention_window,attended,packed,t::none,float(heads));
             });
-            auto projection=linear(attended,d);
+            auto projected=linear(attended,d,"attn.out");
             auto residual=f.add(rows,d);
-            a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,residual,x,projection);});
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,residual,x,projected);});
             z=norm(residual);
-            auto ff=linear(z,hidden);
+            auto ff=linear(z,hidden,"mlp.0");
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
-            auto ffout=linear(ff,d);
+            auto ffout=linear(ff,d,"mlp.2");
             auto block_result=f.add(rows,d);
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,block_result,residual,ffout);});
             block_results.push_back(block_result);
@@ -336,9 +385,10 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         std::vector<cache> caches(decoder_layers);
         bool decoding=false;size_t cursor=0;
         uint16_t dynamic_pos=t::none;
-        auto parameters=[&](uint64_t wr,uint64_t wc,bool bias,uint64_t bias_size){
+        std::string prefix;
+        auto parameters=[&](uint64_t wr,uint64_t wc,bool bias,uint64_t bias_size,const char* name=nullptr){
             if(decoding){check(cursor<params.size(),"decoder parameter cursor");return params[cursor++];}
-            auto w=f.add(wr,wc,read(wr*wc));
+            auto w=name?matrix(prefix+name+".weight",wr,wc):f.add(wr,wc,read(wr*wc));
             auto b=bias?f.add(1,bias_size,read(bias_size)):t::none;
             cached_weights pair{w,b};params.push_back(pair);return pair;
         };
@@ -352,9 +402,9 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,channels,ones,gamma,beta});
             return out;
         };
-        auto linear=[&](uint16_t input,uint64_t out_channels,bool has_bias=true){
+        auto linear=[&](uint16_t input,uint64_t out_channels,const char* name,bool has_bias=true){
             auto iv=t::reg(f.p,input);const auto rows=iv.shape[0],in_channels=iv.shape[1];
-            auto pair=parameters(out_channels,in_channels,has_bias,out_channels);
+            auto pair=parameters(out_channels,in_channels,has_bias,out_channels,name);
             auto weights=pair.w,bias=pair.b;
             auto out=f.add(rows,out_channels);
             uint16_t tmp=t::none,ones_rows=t::none;
@@ -363,7 +413,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                 ones_rows=rows==nr?ones:f.add(rows,1,std::vector<float>(rows,1));
             }
             a::append(f.p,[&](t::program& c){
-                a::emit(c,t::op::matmul_f32_t,out,input,weights);
+                a::emit(c,projection(weights),out,input,weights);
                 if(has_bias){a::emit(c,t::op::matmul_f32,tmp,ones_rows,bias);a::emit(c,t::op::add,out,out,tmp);}
             });
             return out;
@@ -413,8 +463,9 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         auto x=input;
         for(uint32_t block=0;block<decoder_layers;++block){
             auto& cache=caches[block];
+            prefix="decoder.blocks."+std::to_string(block)+".";
             auto z=norm(x);
-            auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
+            auto q=linear(z,d,"attn.query"),k=linear(z,d,"attn.key",false),v=linear(z,d,"attn.value");
             uint16_t attended=t::none;
             if(!decoding){
                 if(steps){
@@ -435,22 +486,22 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                 });
                 attended=attention(q,cache.self_k,cache.self_v,dynamic_pos);
             }
-            x=residual(x,linear(attended,d));
+            x=residual(x,linear(attended,d,"attn.out"));
             z=norm(x);
-            q=linear(z,d);
+            q=linear(z,d,"cross_attn.query");
             if(!decoding){
-                k=linear(normalized,d,false);v=linear(normalized,d);
+                k=linear(normalized,d,"cross_attn.key",false);v=linear(normalized,d,"cross_attn.value");
                 cache.cross_k=k;cache.cross_v=v;
             }else{
                 // Keep parameter cursor aligned, but do not execute encoder K/V projections again.
                 (void)parameters(d,d,false,d);(void)parameters(d,d,true,d);
                 k=cache.cross_k;v=cache.cross_v;
             }
-            x=residual(x,linear(attention(q,k,v),d));
+            x=residual(x,linear(attention(q,k,v),d,"cross_attn.out"));
             z=norm(x);
-            auto ff=linear(z,hidden);
+            auto ff=linear(z,hidden,"mlp.0");
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
-            x=residual(x,linear(ff,d));
+            x=residual(x,linear(ff,d,"mlp.2"));
             if(!decoding){decoder_results.push_back(x);decoder_expected.push_back(read(nr*d));}
         }
         return norm(x);
@@ -588,20 +639,21 @@ int main(int argc,char** argv){
 #endif
     try{
         if(argc>=3&&std::string(argv[1])=="--fixture"){
-            unsigned repeat=1;bool graph=false,gpu_only=false;
+            unsigned repeat=1;bool graph=false,gpu_only=false;std::string checkpoint;
             for(int arg=3;arg<argc;++arg){
                 const std::string flag=argv[arg];
                 if(flag=="--graph"){graph=true;continue;}
                 if(flag=="--gpu-only"){gpu_only=true;continue;}
+                if(flag=="--checkpoint"){check(arg+1<argc,"checkpoint path required");checkpoint=argv[++arg];continue;}
                 check(flag=="--repeat"&&arg+1<argc,"expected --repeat N, --graph or --gpu-only");
                 std::string value=argv[++arg];size_t consumed=0;
                 auto count=std::stoul(value,&consumed);
                 check(consumed==value.size()&&count>=1&&count<=100,"repeat must be 1..100");
                 repeat=static_cast<unsigned>(count);
             }
-            real_fixture(argv[2],repeat,graph,gpu_only);return 0;
+            real_fixture(argv[2],repeat,graph,gpu_only,checkpoint);return 0;
         }
-        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph] [--gpu-only]]");
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph] [--gpu-only] [--checkpoint MODEL]]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
