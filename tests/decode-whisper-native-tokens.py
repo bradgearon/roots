@@ -42,6 +42,8 @@ def main():
     p.add_argument("--log",type=Path,required=True)
     p.add_argument("--eot",type=int,default=50257)
     a = p.parse_args()
+    if not a.log.is_file():
+        p.error(f"native decode log not found: {a.log}; run the CUDA fixture successfully before rendering tokens")
     text = a.log.read_bytes()
     # Windows PowerShell 5 Tee/Out-File may emit UTF-16; PowerShell 7 emits UTF-8.
     if text.startswith((b"\xff\xfe",b"\xfe\xff")):
