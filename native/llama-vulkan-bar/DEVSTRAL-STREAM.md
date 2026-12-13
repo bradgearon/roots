@@ -154,3 +154,23 @@ Try fewer host matrices only if VRAM headroom permits. Compare generated
 token IDs, request time, copy bytes and lookahead counts. CPU routing can
 be slower due to synchronization and CPU memory bandwidth, so never
 promote it without measurement. Native build and hardware tests pending.
+
+### Resident graph/loader diagnostic matrix
+
+All four matched resident settings returned 8.40–8.47 t/s at 32 tokens,
+with identical tokens and zero further traced weight copies. The async
+queue and explicit offload toggles alone did not account for the
+4-layer streamed result of 48.68 t/s. Use --host-layers 0 with
+--resident-profile matched and --resident-diagnostic none|mapped|
+device-local|no-fusion|no-graph-optimize|submit16|submit1|concurrent.
+
+The mapped case disables the experimental Vulkan loader/publication
+without changing the GGUF; the device-local case additionally disables
+host-visible VRAM allocations. Compare device-local to mapped, not
+only to the native loader. The graph controls retain the native loader
+and change just the named setting. Concurrent requests the existing
+lookahead buffer-sharing path without placing any host FFN tensors.
+No new native patch. Mapped controls have separate success accounting;
+not fast GPU-publication qualification. No byte readback. These are
+experimental controls, not changes to production defaults. Hardware
+results pending.

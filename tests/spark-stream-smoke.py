@@ -24,12 +24,14 @@ def main():
     p.add_argument("--prompt",default="Question: What is 2 + 3?\nAnswer:")
     p.add_argument("--lookahead-mib",type=int,default=0,help="One-split graph lookahead budget (0 disables).")
     p.add_argument("--resident-profile",choices=("default","transfer","offload","matched"),default="default",help="For --host-layers 0, isolate streaming queue and offload settings without moving weights to host.")
+    p.add_argument("--resident-diagnostic",choices=("none","mapped","device-local","no-fusion","no-graph-optimize","submit16","submit1","concurrent"),default="none",
+                   help="Isolate loader, memory placement, graph optimization and submission behavior in a fully resident run.")
     p.add_argument("--tokens",type=int,default=16)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
-    if a.host_layers and a.resident_profile!="default": p.error("--resident-profile is for --host-layers 0 only")
+    if a.host_layers and (a.resident_profile!="default" or a.resident_diagnostic!="none"): p.error("resident controls are for --host-layers 0 only")
     if not 0<=a.lookahead_mib<=1024 or (a.lookahead_mib and not a.host_layers): p.error("lookahead requires host layers and 0..1024 MiB")
     if not 0<=a.host_layers<=28 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
         p.error("invalid host layer, context, token or timeout limit")
@@ -47,7 +49,10 @@ def main():
     env={k:v for k,v in os.environ.items() if not k.upper().startswith("LLAMA_ARG_")}
     for k in ("WDS_NVME_PREWARM_BUFFER_BYTES","WDS_NVME_SERVER_WARM_SECONDS",
               "ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES",
-              "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH"):
+              "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH",
+              "GGML_VK_DISABLE_FUSION","GGML_VK_DISABLE_GRAPH_OPTIMIZE","GGML_VK_MAX_NODES_PER_SUBMIT",
+              "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM","GGML_VK_PREFER_HOST_MEMORY","GGML_VK_ALLOW_SYSMEM_FALLBACK",
+              "WDS_NVME_ROOTSMAP","WDS_NVME_ROOTS_MAP"):
         env.pop(k,None)
     env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
                WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
@@ -73,6 +78,19 @@ def main():
     if use_offload:
         cmd.append("--op-offload")
         env["GGML_OP_OFFLOAD_MIN_BATCH"]="1"
+    diagnostic=a.resident_diagnostic
+    mapped_control=diagnostic in ("mapped","device-local")
+    if mapped_control:
+        env.update(WDS_LLAMA_VULKAN_BAR="0",WDS_NVME_GPU_PUBLICATION="0",
+                   WDS_NVME_GPU_PUBLICATION_FAST="0",WDS_NVME_GPU_PUBLICATION_CACHE="0")
+    if diagnostic=="device-local": env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
+    if diagnostic=="no-fusion": env["GGML_VK_DISABLE_FUSION"]="1"
+    if diagnostic=="no-graph-optimize": env["GGML_VK_DISABLE_GRAPH_OPTIMIZE"]="1"
+    if diagnostic in ("submit16","submit1"): env["GGML_VK_MAX_NODES_PER_SUBMIT"]=diagnostic[6:]
+    if diagnostic=="concurrent":
+        # Same patched concurrent buffer allocation option as streaming,
+        # but no host weight inputs, hence no eligible lookahead copies.
+        env["WDS_NVME_LOOKAHEAD_MIB"]="128"
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(path,body=None,timeout=2):
         req=urllib.request.Request(f"http://127.0.0.1:{port}{path}",
@@ -81,7 +99,8 @@ def main():
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"original_gguf",
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"log":str(log),
-            "resident_profile":a.resident_profile,"async_transfer_queue_requested":use_transfer,
+            "resident_profile":a.resident_profile,"resident_diagnostic":diagnostic,
+            "mapped_control_requested":mapped_control,"async_transfer_queue_requested":use_transfer,
             "explicit_op_offload_requested":use_offload,"offload_min_batch":env.get("GGML_OP_OFFLOAD_MIN_BATCH"),
             "fast_observed":False,"host_stream_observed":False}
     print("Spark native log:",log,flush=True)
@@ -172,10 +191,17 @@ def main():
     if a.host_layers and not report["host_stream_observed"]:
         report["diagnostic"]="No async host-weight copy observed. Inspect override, actual buffer and scheduling rows; this does not by itself prove CPU execution."
     report["note"]="Async host-weight copy acceptance is not proof of physical DMA overlap. No byte qualification; no RootsMap interception."
+    if mapped_control:
+        # A mapped control is not a fast GPU-publication pass. Never
+        # silently promote the control to fast_observed.
+        initial=report.get("startup_storage",{})
+        report["mapped_control_observed"]=bool(report.get("stream_completed") and
+            report.get("no_weight_reload") and initial.get("gpu_publication_bytes")==0 and
+            initial.get("verified_bytes")==0)
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")
-    return 0 if report["fast_observed"] and not report.get("error") else 1
+    return 0 if (report.get("mapped_control_observed") if mapped_control else report["fast_observed"]) and not report.get("error") else 1
 
 if __name__=="__main__":
     raise SystemExit(main())
