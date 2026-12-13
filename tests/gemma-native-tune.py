@@ -68,7 +68,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales", "packed", "pair", "register-pair", "submit"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales", "packed", "pair", "register-pair", "submit", "submit-fine"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -93,10 +93,10 @@ def main():
         if not file.is_file(): p.error("missing file: "+str(file))
     if a.stage in ("storage","host") and a.policy.startswith("ordinary"):
         p.error("storage stage requires a striped policy")
-    if a.stage in ("scales","packed","pair","register-pair","submit") and a.policy != "hybrid":
+    if a.stage in ("scales","packed","pair","register-pair","submit","submit-fine") and a.policy != "hybrid":
         p.error("scales stage requires --policy hybrid")
-    if a.vk_op_profile and a.stage not in ("scales","packed","pair","register-pair","submit"):
-        p.error("--vk-op-profile is only supported by scales, packed, pair, register-pair and submit stages")
+    if a.vk_op_profile and a.stage not in ("scales","packed","pair","register-pair","submit","submit-fine"):
+        p.error("--vk-op-profile is only supported by scales, packed, pair, register-pair, submit and submit-fine stages")
     if a.stage == "host" and "shared" in a.policy:
         p.error("host sweep requires separate CPU and GPU staging rings")
     # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
@@ -111,8 +111,11 @@ def main():
     elif a.stage == "hybrid":
         configs = [(name,name,a.batch,a.ubatch,12,65536)
                    for name in ("local","mapped","hybrid","hybrid-shared")]
-    elif a.stage in ("scales","packed","pair","register-pair","submit"):
-        modes = ("adaptive-256","nodes-128","nodes-256","nodes-512","nodes-1024") if a.stage == "submit" else (("direct","paired","register-paired") if a.stage == "register-pair" else (("direct","paired") if a.stage == "pair" else (("original","direct","packed") if a.stage == "packed" else ("original","direct"))))
+    elif a.stage in ("scales","packed","pair","register-pair","submit","submit-fine"):
+        if a.stage == "submit-fine":
+            modes = ("adaptive-256","adaptive-128","nodes-32","nodes-64","nodes-96","nodes-128","register-nodes-128")
+        else:
+            modes = ("adaptive-256","nodes-128","nodes-256","nodes-512","nodes-1024") if a.stage == "submit" else (("direct","paired","register-paired") if a.stage == "register-pair" else (("direct","paired") if a.stage == "pair" else (("original","direct","packed") if a.stage == "packed" else ("original","direct"))))
         configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in modes]
     elif a.stage == "decode":
         decode_configs = {"auto":("auto",0), "mmvq-force":("force",0),
@@ -154,14 +157,14 @@ def main():
             mmvq,nodes = decode_configs.get(name,("auto",0))
             if a.stage == "decode":
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes)]
-            if a.stage in ("scales","packed","pair","register-pair","submit"):
-                mmvq,nodes = "disable",int(name.rsplit("-",1)[1]) if a.stage == "submit" else 256
+            if a.stage in ("scales","packed","pair","register-pair","submit","submit-fine"):
+                mmvq,nodes = "disable",int(name.rsplit("-",1)[1]) if a.stage in ("submit","submit-fine") else 256
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes),
                         "--vk-q6-rows","1","--vk-q6-wg","auto"]
-                if name in ("direct","paired","register-paired") or a.stage == "submit": cmd += ["--vk-q6-direct-scales"]
-                if a.stage == "submit" and name.startswith("nodes-"): cmd += ["--vk-decode-schedule","nodes-only"]
+                if name in ("direct","paired","register-paired") or a.stage in ("submit","submit-fine"): cmd += ["--vk-q6-direct-scales"]
+                if a.stage in ("submit","submit-fine") and (name.startswith("nodes-") or name.startswith("register-nodes-")): cmd += ["--vk-decode-schedule","nodes-only"]
                 if name == "paired": cmd += ["--vk-q6-pair"]
-                if name == "register-paired": cmd += ["--vk-q6-register-pair"]
+                if name == "register-paired" or name.startswith("register-nodes-"): cmd += ["--vk-q6-register-pair"]
                 if name == "packed": cmd += ["--vk-q6-packed-scales"]
                 if a.vk_op_profile: cmd += ["--vk-op-profile"]
             hd,hc = host_configs.get(name,(4,16384))
@@ -214,7 +217,7 @@ def main():
                 if r.get(key): reasons.append(r[key])
             response_hash = hashlib.sha256(r.get("text","").encode()).hexdigest() if inference_ok else None
             matches_reference = None
-            if a.stage in ("scales","packed","pair","register-pair","submit"):
+            if a.stage in ("scales","packed","pair","register-pair","submit","submit-fine"):
                 if a.stage in ("pair","register-pair") and bool(r.get("vk_q6_pair_observed")) != (name in ("paired","register-paired")):
                     complete = False
                     reasons.append("paired dispatch not observed as requested")
@@ -230,10 +233,16 @@ def main():
                 if a.vk_op_profile and not r.get("vk_op_profile_top"):
                     complete = False
                     reasons.append("no Vulkan operation timings")
-                if a.stage == "submit" and bool(r.get("vk_decode_nodes_only_observed")) != name.startswith("nodes-"):
-                    complete = False
-                    reasons.append("node-budget schedule not observed as requested")
-                baseline = "adaptive-256" if a.stage == "submit" else ("direct" if a.stage in ("pair","register-pair") else "original")
+                if a.stage in ("submit","submit-fine"):
+                    expect_nodes = name.startswith("nodes-") or name.startswith("register-nodes-")
+                    expect_pair = name.startswith("register-nodes-")
+                    if bool(r.get("vk_decode_nodes_only_observed")) != expect_nodes:
+                        complete = False
+                        reasons.append("node-budget schedule not observed as requested")
+                    if bool(r.get("vk_q6_pair_observed")) != expect_pair or bool(r.get("vk_q6_register_pair_observed")) != expect_pair:
+                        complete = False
+                        reasons.append("register-pair route not observed as requested")
+                baseline = "adaptive-256" if a.stage in ("submit","submit-fine") else ("direct" if a.stage in ("pair","register-pair") else "original")
                 if name == baseline and complete and reference_hash is None:
                     reference_hash = response_hash
                 if reference_hash is not None:
@@ -282,10 +291,12 @@ def main():
             if smi:
                 print("GPU telemetry:",json.dumps(gpu),flush=True)
                 if not gpu.get("decode_samples"): print("WARNING: no timestamped decode samples; inspect gpu-telemetry.csv",flush=True)
+            if a.stage in ("submit","submit-fine") and row.get("decode_node_budget"):
+                print("Decode node budget:",json.dumps(row["decode_node_budget"]),flush=True)
             rows.append(row)
             (root/"runs.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
             print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","weight_local_only","host_read_ms","error")}),flush=True)
-            if a.stage == "submit" and rep == 0 and name == "adaptive-256" and not complete:
+            if a.stage in ("submit","submit-fine") and rep == 0 and name == "adaptive-256" and not complete:
                 print("STOP: adaptive baseline failed; remaining scheduling variants cannot be compared.",flush=True)
                 print("Baseline engine log:",folder/"server.log",flush=True)
                 print("Baseline report:",report_path,flush=True)
@@ -303,6 +314,10 @@ def main():
             telemetry = [r["gpu_telemetry"] for r in group if r["gpu_telemetry"].get("decode_samples")]
             item["gpu_decode_samples"] = sum(r["decode_samples"] for r in telemetry)
             for key in GPU_KEYS: item["decode_"+key] = median(telemetry,"decode_"+key)
+        if a.stage in ("submit","submit-fine"):
+            budgets = [b for r in group for b in (r.get("decode_node_budget") or [])]
+            item["observed_graph_nodes"] = median(budgets,"nodes")
+            item["observed_graph_submits"] = median(budgets,"submits")
         item["unqualified_generation_tps"] = median([r for r in observed if not r["ok"]],"generation_tps")
         item["prompt_counts"] = ",".join(map(str,sorted({r["prompt_tokens"] for r in group})))
         item["output_counts"] = ",".join(map(str,sorted({r["output_tokens"] for r in group})))
