@@ -1,4 +1,5 @@
 """Focused owner-only local MoE route capture. No model download/upload."""
+import argparse
 import ctypes
 import os
 import pathlib
@@ -16,8 +17,8 @@ def free_ram():
         raise RuntimeError("physical memory query failed")
     return s.available
 
-def discover(catalog, limit):
-    explicit=os.environ.get("ROOTS_LLAMA_MOE")
+def discover(catalog, limit, explicit=None):
+    explicit=explicit or os.environ.get("ROOTS_LLAMA_MOE")
     paths=[]
     if explicit:
         paths=[pathlib.Path(explicit)]
@@ -64,6 +65,10 @@ def discover(catalog, limit):
 def main():
     if sys.platform!="win32" or os.environ.get("RUNNER_NAME","").upper()!="GRASSHOPPAH":
         raise SystemExit("unauthorized worker")
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--model")
+    ap.add_argument("--sample-experts",action="store_true")
+    args=ap.parse_args()
     root=pathlib.Path(os.environ["GITHUB_WORKSPACE"])
     source=root/"native/computational-tensor"
     catalog=runpy.run_path(str(source/"spark-fixture.py"))["catalog"]
@@ -71,7 +76,7 @@ def main():
     # context, current applications and model-loader allocations.
     available=free_ram()
     limit=min(64*2**30,max(0,int(available*.60)-2*2**30))
-    size,path,arch,experts=discover(catalog,limit)
+    size,path,arch,experts=discover(catalog,limit,args.model)
     print(f"moe_selected=yes filename={pathlib.Path(path).name} architecture={arch} experts={experts} file_bytes={size} capture_backend=cpu stock_model=yes",flush=True)
     upstream=pathlib.Path(os.environ.get("ROOTS_LLAMA_SOURCE") or r"U:\llama-roots-stock")
     if not (upstream/"include"/"llama.h").is_file():raise RuntimeError("pinned llama source not visible")
@@ -84,7 +89,15 @@ def main():
     run(cmake,"-S",root/"native/roots-llama","-B",build,"-G","Visual Studio 17 2022","-A","x64",
         f"-DROOTS_LLAMA_SOURCE={upstream}","-DROOTS_LLAMA_CUDA=ON","-DROOTS_LLAMA_VMM=ON",
         "-DROOTS_LLAMA_LIVE_GRAPH=ON","-DCMAKE_CUDA_ARCHITECTURES=120","-DROOTS_LLAMA_RCT_PROBE=ON")
-    run(cmake,"--build",build,"--config","Release","--target","rct-layer-probe","--parallel","6")
+    targets=["rct-layer-probe"]
+    if args.sample_experts:targets.append("roots-quant-tile")
+    run(cmake,"--build",build,"--config","Release","--target",*targets,"--parallel","4")
+    rix_build=None
+    if args.sample_experts:
+        env["CUDA_VISIBLE_DEVICES"]=""
+        rix_build=pathlib.Path(os.environ["RUNNER_TEMP"])/("roots-routed-rix-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+        run(cmake,"-S",root/"native/compressed-interleave","-B",rix_build,"-G","Visual Studio 17 2022","-A","x64","-DCMAKE_CUDA_ARCHITECTURES=120")
+        run(cmake,"--build",rix_build,"--config","Release","--target","roots-rix-quant-check","--parallel","4")
     # Recheck admission immediately before load.
     if size>max(0,int(free_ram()*.60)-2*2**30):raise RuntimeError("available RAM fell below capture admission")
     with tempfile.TemporaryDirectory(prefix="roots-moe-",dir=os.environ["RUNNER_TEMP"]) as tmp:
@@ -93,5 +106,9 @@ def main():
         run(sys.executable,source/"route-policy.py",trace)
         for capacity in (2,4,8):
             run(sys.executable,source/"moe-byte-route.py",trace,"--gpu-gib",capacity)
+        if args.sample_experts:
+            sampler=runpy.run_path(str(source/"moe-routed-samples.py"))
+            sampler["qualify"](pathlib.Path(path),trace,build/"Release"/"roots-quant-tile.exe",
+                rix_build/"Release"/"roots-rix-quant-check.exe",pathlib.Path(tmp),env)
     print("moe_actual_router_qualification=yes raw_trace_removed=yes",flush=True)
 if __name__=="__main__":main()

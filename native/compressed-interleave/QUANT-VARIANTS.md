@@ -39,3 +39,21 @@ or registry support is not a full-model qualification. No weights
 are downloaded/uploaded or overwritten; temporary float tiles
 are removed on exit. The existing separate MoE route probe still
 requires a complete supported single-file model fitting admission.
+
+## Route-selected Gemma expert qualification
+
+The focused MoE worker defaults to the user-provided Gemma 4 26B A4B
+Q4_K_M local GGUF, with workflow input or repository-variable overrides
+for other variants. It retains the existing physical RAM admission gate
+and captures stock CPU router selections, then replays actual observed
+expert requests and sizes. From first/middle/last observed layers it
+selects the most frequently requested expert (stable tie-breaking) and
+extracts its actual named expert projection slices with the GGML adapter.
+Router weights are not modified. A bounded tile-level candidate decision
+uses at most 2.5% additional weight NRMSE and requires at least 5% savings
+for both packed execution bytes and RIX1 archive bytes including record
+overhead. Otherwise the source representation remains the candidate.
+This is a storage/precision test, not measured native-vs-RIX speed,
+token-level quality, or live model replacement. Byte-budget replay still
+uses stock expert sizes and assumed rates; do not apply sampled ratios
+to all experts. All temporary traces and decoded tiles remain local.

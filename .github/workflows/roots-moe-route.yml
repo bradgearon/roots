@@ -5,8 +5,14 @@ on:
     paths:
       - 'native/computational-tensor/moe-route-worker.py'
       - 'native/computational-tensor/moe-byte-route.py'
+      - 'native/computational-tensor/moe-routed-samples.py'
       - '.github/workflows/roots-moe-route.yml'
   workflow_dispatch:
+    inputs:
+      model_path:
+        description: Local GGUF path on GRASSHOPPAH
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
@@ -25,11 +31,11 @@ jobs:
           persist-credentials: false
       - name: Capture real local MoE routing and replay byte budgets
         env:
-          ROOTS_LLAMA_MOE: ${{ vars.ROOTS_LLAMA_MOE }}
+          ROOTS_LLAMA_MOE: ${{ inputs.model_path || vars.ROOTS_LLAMA_MOE || 'R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf' }}
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           PYTHONUNBUFFERED: '1'
         run: |
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/moe-byte-route.py --self-test || exit /b 1
-          "%ROOTS_PYTHON%" -u native/computational-tensor/moe-route-worker.py || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/moe-route-worker.py --sample-experts || exit /b 1
