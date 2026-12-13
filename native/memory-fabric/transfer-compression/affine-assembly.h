@@ -43,11 +43,25 @@ public:
     metadata get()const{return m_;}
     double error_bound()const{return error_;}
     void add_grid(integer b){scalar_check(b);set(m_.gain,m_.bias+b);}
-    void mul_grid(integer a){scalar_check(a);set(m_.gain*a,m_.bias*a);error_*=double(magnitude(a));}
+    void mul_grid(integer a){
+        scalar_check(a);
+        const double factor=double(magnitude(a));
+        double error=error_*factor;
+        if(!std::isfinite(error))throw std::overflow_error("RAC1 error envelope");
+        if(error_!=0&&factor!=0&&(error==0||std::fma(error_,factor,-error)>0))
+            error=std::nextafter(error,(std::numeric_limits<double>::infinity)());
+        if(!std::isfinite(error))throw std::overflow_error("RAC1 error envelope");
+        set(m_.gain*a,m_.bias*a);error_=error;
+    }
     void shift_exponent(int delta){
         const integer e=integer(m_.exponent)+delta;
         if(e<min_exp||e>max_exp)throw std::overflow_error("RAC1 shifted exponent");
-        error_=std::ldexp(error_,delta);m_.exponent=int(e);
+        double error=std::ldexp(error_,delta);
+        if(!std::isfinite(error))throw std::overflow_error("RAC1 shifted error envelope");
+        if(error_!=0&&(error==0||std::ldexp(error,-delta)<error_))
+            error=std::nextafter(error,(std::numeric_limits<double>::infinity)());
+        if(!std::isfinite(error))throw std::overflow_error("RAC1 shifted error envelope");
+        error_=error;m_.exponent=int(e);
     }
     void mul_dyadic(integer numerator,int shift){
         auto next=*this;next.mul_grid(numerator);next.shift_exponent(shift);*this=next;

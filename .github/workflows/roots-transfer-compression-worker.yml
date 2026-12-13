@@ -45,4 +45,5 @@ jobs:
           "%RCP_BUILD%\Release\roots-affine-compressed-cuda-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-affine-graph-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-affine-graph-cuda-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-adaptive-check.exe" || exit /b 1
           echo rcp_gpu_worker_validated=yes

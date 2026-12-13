@@ -87,3 +87,27 @@ Qualification compares both paths, including every packed descriptor and
 lane against an independent CPU oracle on a 4099x1024 nonconstant
 dyadic fixture with a partial tail block. Explicit diagnostic readback
 is outside timed execution. This is not yet a generic scheduler lowering.
+
+## Adaptive input compression with an explicit precision budget
+
+PACK.ADAPTIVE is a CPU encoder for the existing RAC1 numerical format.
+The caller supplies a maximum absolute per-value error, maximum lane width
+(0, 4 or 8), and a conservative integer grid envelope (default 2^20).
+It selects a common binary exponent with integer headroom, then tries
+constant, 4-bit and 8-bit candidates per block in that order. It considers
+exact GCD, integer and power-of-two strides and alternate anchors. Every
+accepted value is checked against the original FP32 input with an upward
+rounded absolute error bound, including a post-encoding check. The search
+is deliberately bounded and can reject feasible inputs; it is not a global
+rate-distortion optimizer. Zero error is exact-mode only. IEEE NaN/infinity
+are rejected and signed zero is canonicalized. The stored error is carried
+by state and the existing conservative dot-error calculation. Unsupported
+constraints fail closed. The existing int64 accumulator check still applies.
+
+The GPU consumes the resulting packed representation directly, with exact
+integer dot parity against the CPU and a bounded difference from the
+original FP32 data. Approximate inputs remain marked approximate; exact
+graph output repacking rejects them. Adaptive approximate graph output,
+per-block binary exponents, GPU numerical input encoding, and model-level
+quality evaluation are separate later milestones. No actual Spark tensor
+or inference benchmark is claimed by these synthetic tests.

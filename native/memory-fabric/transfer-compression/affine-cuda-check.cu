@@ -1,4 +1,5 @@
 #include "affine-cuda.cuh"
+#include "affine-adaptive-fixture.h"
 #include <chrono>
 #include <iostream>
 using namespace roots::memory::affine;
@@ -73,5 +74,21 @@ int main()try{
              <<" packed_weight_bytes="<<da.resident_bytes()<<" packed_activation_bytes="<<dx.resident_bytes()
              <<" result_bytes="<<u64(rows)*8<<" median_matvec_ms="<<times[times.size()/2]
              <<" dense_materialization_bytes=0 packed_dp4a=yes validated=yes\n";
+    {
+        auto values=adaptive_fixture::values();
+        auto a=pack_adaptive(values,adaptive_fixture::options);
+        device_tensor d(a.tensor,stream);
+        require(d.matches_encoding(a.tensor,stream),"adaptive GPU encoding parity");
+        auto output=d.dot(d,stream);
+        const auto got=download(output,stream);
+        const auto expected=dot(a.tensor,a.tensor);
+        require(got[0]==expected.grid&&output.exponent==expected.exponent,"adaptive GPU exact encoded dot");
+        double dense=0;for(float v:values)dense+=double(v)*v;
+        const double observed=std::fabs(result{got[0],output.exponent}.real()-dense);
+        const double error=dot_error_bound(a.tensor,a.tensor);
+        require(observed<=error&&!output.exact,"adaptive GPU numerical error/provenance");
+        std::cout<<"rac_adaptive_gpu_dot_error="<<observed<<" certified_dot_error_bound="<<error
+                 <<" dense_materialization_bytes=0 validated=yes\n";
+    }
     std::cout<<"RAC1 CUDA floating affine execution passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
