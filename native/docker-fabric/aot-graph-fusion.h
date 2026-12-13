@@ -3,6 +3,22 @@
 
 namespace roots::memory::container_assembly {
 struct fusion_stats {size_t commands_removed=0,stages_removed=0;};
+struct dead_stats {size_t commands_removed=0;};
+// All checks, reductions, register observations and lifetime operations remain.
+// Exact adjacent overwrites need no alias inference; a source-validated identity
+// transform has no observable memory effect. Keep source expanded counts.
+inline dead_stats eliminate_dead(plan& p){
+    dead_stats stats;std::vector<command> out;out.reserve(p.commands.size());
+    for(auto& c:p.commands){
+        if(c.code==op::exec){auto f=affine_coefficients(c);if(f.mul==1&&!f.add){++stats.commands_removed;continue;}}
+        if(c.code==op::fill&&!out.empty()){
+            const auto& q=out.back();
+            if((q.code==op::fill||q.code==op::exec)&&q.x==c.x&&q.offset==c.offset&&q.size==c.size&&q.chain==c.chain&&q.batch==c.batch){out.pop_back();++stats.commands_removed;}
+        }
+        out.push_back(std::move(c));
+    }
+    p.commands=std::move(out);return stats;
+}
 // Within a graph, fuse adjacent transforms on exactly the same logical
 // span. No observer, register dependency, allocation or assertion is crossed.
 // Preserve source stage order and all bounds/ownership checks. The first
