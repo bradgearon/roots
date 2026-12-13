@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iomanip>
 #include <cstdlib>
+#include <optional>
 #include <sys/random.h>
 #include <type_traits>
 using namespace roots::memory;
@@ -60,12 +61,15 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     const std::string hw=ram?"ram":"cuda0";
     admit(p,ram,false);
     std::unordered_map<std::string,rv::view> objects,borrowed;
+    std::optional<address> bank;
     // A job owns every address it creates; no names survive a failed job.
     struct cleanup {
-        fabric& mem;std::unordered_map<std::string,rv::view>& owned;
+        fabric& mem;std::unordered_map<std::string,rv::view>& owned;std::optional<address>& bank;
         ~cleanup(){for(auto& entry:owned)try{rv::release(mem,entry.second);}
-            catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}}
-    } guard{memory,objects};
+            catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}
+            if(bank)try{mem.release(*bank);}catch(const std::exception& e){std::cerr<<"register cleanup: "<<e.what()<<'\n';}
+        }
+    } guard{memory,objects,bank};
     auto get=[&](const std::string& name)->const rv::view&{auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
     using router=linux_execution_router;
     for(size_t index=0;index<p.commands.size();++index){
@@ -189,6 +193,73 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:batched?table.scalar_readback_bytes:8*dispatched);
                 break;
             }
+            case ca::op::reduce_reg:case ca::op::exec_reg:{
+                const bool write=c.code==ca::op::exec_reg;
+                if(!bank){
+                    if(write)throw std::logic_error("missing register bank");
+                    bank.emplace(memory.allocate(hw,ca::register_bytes));
+                }
+                std::vector<fabric::native_binding> data;
+                rv::visit(get(c.x),c.offset,c.size,write,[&](const address& h,bytes n){data.push_back({h,n,write});});
+                auto all=data;
+                const auto slot=(write?c.ra:c.rd)*8;
+                all.push_back({fabric::offset(*bank,slot),8,!write});
+                cuda_allocation::table_execution result{};
+                memory.with_allocations(all,[&](const std::vector<fabric::native_span>& spans){
+                    const auto& scalar=spans.back();
+                    if(ram){
+                        uint64_t value=0;
+                        if(write)scalar.data->read(scalar.offset,&value,8);
+                        std::vector<uint32_t> scratch(16*1024);
+                        for(size_t i=0;i<data.size();++i){
+                            const auto& span=spans[i];
+                            for(bytes at=0;at<span.length;){
+                                auto n=std::min<bytes>(scratch.size()*4,span.length-at);
+                                span.data->read(span.offset+at,scratch.data(),host_size(n));
+                                if(write){
+                                    const auto operand=static_cast<uint32_t>(value);
+                                    for(size_t j=0;j<n/4;++j)scratch[j]=c.value==1?scratch[j]+operand:scratch[j]*operand;
+                                    span.data->write(span.offset+at,scratch.data(),host_size(n));
+                                }else for(size_t j=0;j<n/4;++j)value+=scratch[j];
+                                at+=n;
+                            }
+                        }
+                        if(!write)scalar.data->write(scalar.offset,&value,8);
+                    }else{
+                        router::request req;req.op=write?router::operation::affine_u32:router::operation::sum_u32;
+                        std::vector<fabric::native_span> payload(spans.begin(),spans.end()-1);
+                        result=cuda_allocation::fused_table(payload,data,req,
+                            &dynamic_cast<cuda_allocation&>(*scalar.data),scalar.offset,write?static_cast<unsigned>(c.value):0);
+                    }
+                });
+                metrics<<" dispatch="<<(ram?"ram_register":"device_register")<<" register="<<c.y
+                       <<" register_slot="<<(write?c.ra:c.rd)<<" register_op="<<(write?(c.value==1?"add":"mul"):"reduce")
+                       <<" kernel_launches="<<result.result.launches<<" segments_dispatched="<<data.size()
+                       <<" scalar_readback_bytes="<<result.scalar_readback_bytes<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
+                       <<" kernel_ms="<<result.result.execution_ms;
+                break;
+            }
+            case ca::op::reg_add:{
+                if(!bank)throw std::logic_error("missing register bank");
+                double ms=0;
+                memory.with_allocation(*bank,ca::register_bytes,[&](allocation& a,bytes off,bytes){
+                    if(ram){
+                        uint64_t lhs=0,rhs=0;
+                        a.read(off+c.ra*8,&lhs,8);a.read(off+c.rb*8,&rhs,8);
+                        auto value=lhs+rhs;a.write(off+c.rd*8,&value,8);
+                    }else ms=dynamic_cast<cuda_allocation&>(a).add_register(off+c.rd*8,off+c.ra*8,off+c.rb*8);
+                });
+                metrics<<" dispatch="<<(ram?"ram_register":"device_register")<<" register_op=reg.add register_slot="<<c.rd
+                       <<" kernel_launches="<<(ram?0:1)<<" scalar_readback_bytes=0 kernel_ms="<<ms;
+                break;
+            }
+            case ca::op::return_reg:case ca::op::check_reg:{
+                if(!bank)throw std::logic_error("missing register bank");
+                uint64_t value=0;memory.download(fabric::offset(*bank,c.ra*8),&value,8);
+                if(c.code==ca::op::check_reg&&value!=c.value)throw std::runtime_error("register mismatch");
+                metrics<<" register="<<c.x<<" result="<<value<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:8)
+                       <<" validated=yes";break;
+            }
             case ca::op::gemm:{
                 cuda_allocation::matrix_execution r;
                 memory.with_allocations({{rv::contiguous(get(c.x)),c.shape.a_bytes(),false},{rv::contiguous(get(c.y)),c.shape.b_bytes(),false},{rv::contiguous(get(c.z)),c.shape.c_bytes(),true}},
@@ -278,6 +349,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                      <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
+    if(bank){memory.release(*bank);bank.reset();}
     if(!objects.empty()||!borrowed.empty()||memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("allocation leak");
     log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)<<'\n';
 }
