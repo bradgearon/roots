@@ -879,7 +879,8 @@ struct ResidentMatrix::Impl{
             auto& o=*t.w;auto sh=o.s;auto* x=input.p+t.col;
             float_lut<<<(sh.groups()*sh.entries()+255)/256,256,0,s>>>(o.d.p,x,lut.p,sh.groups(),sh.entries());
             float_lut<<<(sh.groups()*16+255)/256,256,0,s>>>(o.rd.p,x,rlut.p,sh.groups(),16);
-            project_launch<5,false>(o,lut.p,rlut.p,tmp.p,false,s);
+            if(sh.corrections==64)project_launch<5,true>(o,lut.p,rlut.p,tmp.p,false,s);
+            else project_launch<5,false>(o,lut.p,rlut.p,tmp.p,false,s);
             ffn_accumulate<<<(sh.rows+255)/256,256,0,s>>>(output.p+t.row,tmp.p,sh.rows);
         }
     }

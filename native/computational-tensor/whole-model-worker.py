@@ -44,6 +44,12 @@ def main():
         "engine":"8642541b255bfb5dc39cd351a178be09013a55d6",
         "source":{n:sha(source/n) for n in ("whole-model-probe.cpp","whole-matrix.h","spark-fixture.py","spark-probe.cpp",
         "row-feedback.h","refine-bench.cpp","refine-format.h","ffn-executable.h","rcp-rvq-assembly.h","resident-graph.h")}}
+    # Validation-only relaxation for dense residuals does not change the v1 encoder.
+    old=b'ffn_require(s.bits==5&&s.corrections==2,"RWM1 preferred rate");'
+    new=b'ffn_require(s.bits==5&&(s.corrections==2||s.corrections==64),"RWM1 preferred rate");'
+    header=(source/"whole-matrix.h").read_bytes()
+    if header.count(new)!=1:raise RuntimeError("unexpected RWM1 validation source")
+    profile["source"]["whole-matrix.h"]=hashlib.sha256(header.replace(new,old)).hexdigest()
     profile["source"]["rcp_codec"]=sha(root/"native/memory-fabric/transfer-compression/compression-assembly.h")
     key=hashlib.sha256(json.dumps(profile,sort_keys=True).encode()).hexdigest()[:24]
     cache=workspace/"roots-rct-whole-v1"/key;cache.mkdir(parents=True,exist_ok=True)

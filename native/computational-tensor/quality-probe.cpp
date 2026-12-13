@@ -241,10 +241,26 @@ static void test(const char* original,const char* q4,const std::vector<Spec>& li
         <<" original_low_rate_archive_unchanged=yes\n";
 }
 }
+ #include "dense-residual.h"
 int main(int argc,char** argv)try{
-    require(argc==4||argc==8,"usage: rct-quality-probe quantize source.gguf q4.gguf | test original q4 selected.txt cache rank.txt output.txt");
+    require(argc==4||argc==5||argc==7||argc==8,"usage: rct-quality-probe quantize source.gguf q4.gguf | test original q4 selected.txt cache rank.txt output.txt");
     std::string mode=argv[1];
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    if(mode=="dense-capture"){
+        require(argc==5,"dense capture args");capture(argv[2],argv[3],argv[4]);return 0;
+    }
+    if(mode=="dense-encode"){
+        require(argc==8,"dense encode args");
+        auto list=specs(argv[3]);unsigned id=unsigned(std::stoul(argv[4]));
+        auto it=std::find_if(list.begin(),list.end(),[&](const Spec& s){return s.id==id;});
+        require(it!=list.end(),"dense matrix ID");
+        dense::encode(argv[2],*it,argv[5],argv[6],argv[7]);return 0;
+    }
+    if(mode=="dense-test"){
+        require(argc==7,"dense test args");
+        llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
+        dense::test(argv[2],argv[3],specs(argv[4]),argv[5],argv[6]);return 0;
+    }
     if(mode=="quantize"){
         require(argc==4,"quality quantize args");
         auto p=llama_model_quantize_default_params();p.nthread=20;p.ftype=LLAMA_FTYPE_MOSTLY_Q4_K_M;

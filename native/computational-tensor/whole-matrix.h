@@ -16,7 +16,7 @@ inline std::size_t validate_matrix(const MatrixProgram& p){
         const auto& t=p.tiles[i++];auto s=t.object.shape;
         ffn_require(t.row==r&&t.col==c&&s.rows==std::min(2048u,p.rows-r)&&s.cols==std::min(4096u,p.cols-c),"RWM1 tile coverage");
         validate_ffn_object(t.object);
-        ffn_require(s.bits==5&&s.corrections==2,"RWM1 preferred rate");
+        ffn_require(s.bits==5&&(s.corrections==2||s.corrections==64),"RWM1 preferred rate");
         ffn_require(t.object.bytes()<=ffn_wire::max_file-bytes,"RWM1 byte budget");bytes+=t.object.bytes();
     }
     ffn_require(i==p.tiles.size(),"RWM1 excess tile");return bytes;

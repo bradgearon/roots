@@ -512,3 +512,33 @@ Q4 file are retained on disk; reported hybrid size is logical active
 weights, not total disk usage. This is not a 120 GB DeepSeek quality
 claim. Manual suite=whole rebuilds/validates the low-rate model;
 suite=full remains the historical regression suite.
+
+## Progressive dense residual upgrade
+
+The 2026-12-13 quality run qualified a four-matrix 2.534 GB hybrid
+(81.25% top-token agreement, KL .342, 189.45 decode TPS). Keep its
+manifest immutable. For the next eight ranked FFN matrices, the
+dense worker loads each cached sparse RWM1 tile, preserves the existing
+32-entry base dictionary, fits a new 16-entry residual dictionary to
+source errors, and assigns one residual ID to every four-weight group.
+Joint base/residual assignment and scale fitting, followed by ridge-2
+row feedback accepted on reserved rows, use the original source tile
+only during encoding. The resulting 5-bit + 4-bit dense representation
+uses about 2.3 bits/weight, with actual RCP bytes reported.
+
+RWM1 validation now permits either two sparse corrections or 64 dense
+corrections; ResidentMatrix dispatches the existing dense CUDA template
+for the latter. No new wire format, full dense weight materialization
+at inference, or full-model re-encoding. The v1 cache key reconstructs
+the exact previous validation line; all other encoder hashes remain
+strict. New images are separately cached by model, source, encoder and
+qualified hybrid hashes. The prior Q4_K_M/Q6_K file and four original
+ultra-low-rate matrices are reused. The worker captures activations
+only for eight candidates, then screens up to three prefixes (all eight,
+half, quarter). The paired control is the existing hybrid. The winner
+is physically omitted from the Q4 load and evaluated on the same
+96-token held-out benchmark, with CPU/GPU parity audits. This benchmark
+has been reused across development, not an independent generalization
+test. A failed quality gate leaves the existing profile untouched. A
+new manifest is published only if the candidate passes. No automatic
+retry or historical benchmark suite.
