@@ -5,6 +5,7 @@
 #include "runtime-matrix-ptx.h"
 #include "runtime-address-ptx.h"
 #include "runtime-mixed-ptx.h"
+#include "runtime-register-graph-ptx.h"
 #include <array>
 #include <dlfcn.h>
 #include <iostream>
@@ -27,6 +28,10 @@ struct cuda_api {
     deviceptr address_table=0,address_scalar=0;
     void* mixed_module=nullptr;void* mixed_kernel=nullptr;
     deviceptr mixed_table=0,mixed_results=0;
+    void* graph_module=nullptr;void* graph_kernel=nullptr;
+    void* graph_stream=nullptr;void* graph_event=nullptr;void* graph_host=nullptr;
+    deviceptr graph_table=0;
+    result(*graph_free_host)(void*)=nullptr;
     std::vector<table_entry> address_cached;
     std::vector<std::array<uint64_t,2>> address_identities;
     void* matrix_tensor_module=nullptr;void* matrix_tensor_kernel=nullptr;
@@ -59,7 +64,13 @@ struct cuda_api {
             cuda_check(set(nullptr));
         }catch(...){if(ctx)destroy(ctx);dlclose(lib);throw;}
     }
-    ~cuda_api(){if(ctx)destroy(ctx);if(lib)dlclose(lib);} // context owns cached module lifetime
+    ~cuda_api(){
+        if(graph_host){
+            if(set(ctx)!=0||graph_free_host(graph_host)!=0||set(nullptr)!=0)std::abort();
+        }
+        if(ctx)destroy(ctx);
+        if(lib)dlclose(lib);
+    } // context owns cached device scratch, streams, events and modules
     cuda_api(const cuda_api&)=delete;cuda_api& operator=(const cuda_api&)=delete;
     struct scope{
         cuda_api& a;
@@ -212,6 +223,168 @@ DONE:
         }catch(...){
             // Drain submissions before the Fabric scope is released.
             if(sync()!=0)std::abort();
+            throw;
+        }
+    }
+    struct graph_op {size_t binding;uint32_t opcode,mul,add,slot;};
+    struct graph_execution {
+        double setup_ms=0,enqueue_ms=0,wait_ms=0;
+        unsigned launches=0,zero_operations=0,completion_waits=0;
+        bytes descriptor_upload_bytes=0;
+        bool cache_hit=false;
+    };
+    // One ordered nonblocking stream. All graph bindings, including the
+    // private bank, remain under the Fabric lock through the terminal event.
+    static graph_execution execute_graph(const std::vector<fabric::native_span>& spans,
+            const std::vector<fabric::native_binding>& bindings,
+            const std::vector<std::vector<graph_op>>& stages,bool has_bank){
+        constexpr size_t limit=8192,slots=64;
+        if(spans.empty()||spans.size()!=bindings.size()||stages.empty()||stages.size()>limit)
+            throw std::invalid_argument("graph bindings");
+        struct descriptor {deviceptr pointer;uint32_t words,op,mul,add,slot,reserved;};
+        static_assert(sizeof(descriptor)==32);
+        constexpr size_t capacity=limit*sizeof(descriptor);
+        auto& api=*dynamic_cast<cuda_allocation&>(*spans.front().data).api_;
+        const size_t payload=spans.size()-(has_bank?1:0);
+        deviceptr bank=0;
+        cuda_allocation* bank_allocation=nullptr;
+        if(has_bank){
+            const auto& b=spans.back();
+            bank_allocation=&dynamic_cast<cuda_allocation&>(*b.data);
+            check_range(bank_allocation->n_,b.offset,b.length);
+            if(bank_allocation->api_.get()!=&api||b.offset||b.length!=slots*8||
+               !bindings.back().writable||bindings.back().base.offset!=0||bindings.back().length!=b.length)
+                throw std::invalid_argument("graph register bank");
+            bank=bank_allocation->ptr_;
+        }
+        struct dispatch {size_t offset;unsigned regions,blocks;};
+        std::vector<descriptor> table;table.reserve(std::min(limit,payload+slots));
+        std::vector<dispatch> dispatches;dispatches.reserve(stages.size());
+        std::array<bool,slots> zero{},defined{};
+        uint64_t total=0;
+        for(const auto& stage:stages){
+            if(stage.empty()||stage.size()>1024||stage.size()>limit-table.size())
+                throw std::invalid_argument("graph stage limit");
+            const auto first=table.size();
+            uint64_t max_words=1;
+            std::array<bool,slots> reads{},writes{},reductions{};
+            for(const auto& o:stage){
+                if(o.opcode>6||o.opcode==3||(o.opcode>=2&&!has_bank)||
+                   (o.opcode>=2&&o.slot>=slots))
+                    throw std::invalid_argument("graph opcode or register");
+                if(o.opcode==6){
+                    if(o.binding!=SIZE_MAX||o.mul>=slots||o.add>=slots||o.slot==o.mul||o.slot==o.add||writes[o.slot])
+                        throw std::invalid_argument("graph register addition");
+                    reads[o.mul]=reads[o.add]=true;writes[o.slot]=true;
+                    table.push_back({0,1,6,o.mul,o.add,o.slot,0});
+                    continue;
+                }
+                if(o.binding>=payload)throw std::invalid_argument("graph payload index");
+                const auto& s=spans[o.binding];const auto& b=bindings[o.binding];
+                auto& a=dynamic_cast<cuda_allocation&>(*s.data);
+                check_range(a.n_,s.offset,s.length);
+                const bool write=o.opcode!=2;
+                if(&a==bank_allocation||a.api_.get()!=&api||!s.length||s.offset%4||s.length%4||
+                   s.length/4>UINT32_MAX-262144ull||b.length!=s.length||b.base.offset!=s.offset||
+                   (write&&!b.writable)||s.length>8ull*1024*1024*1024-total)
+                    throw std::invalid_argument("graph payload span");
+                total+=s.length;
+                if(o.opcode==2){
+                    if(writes[o.slot]&&!reductions[o.slot])throw std::invalid_argument("graph register output collision");
+                    writes[o.slot]=reductions[o.slot]=true;
+                }else if(o.opcode>=4)reads[o.slot]=true;
+                const auto words=static_cast<uint32_t>(s.length/4);
+                table.push_back({a.ptr_+s.offset,words,o.opcode,o.mul,o.add,o.slot,0});
+                max_words=std::max(max_words,uint64_t(words));
+            }
+            // A stage has no cross-block dependencies. SSA output slots
+            // are distinct across stages; repeated reduction pieces share a slot.
+            for(size_t i=0;i<slots;++i)if(writes[i]){
+                if(reads[i]||defined[i])throw std::invalid_argument("graph register dependency hazard");
+                defined[i]=true;zero[i]=reductions[i];
+            }
+            auto ordered=std::vector<descriptor>(table.begin()+first,table.end());
+            std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.pointer<b.pointer;});
+            uint64_t read_end=0,write_end=0;
+            for(const auto& d:ordered){
+                if(d.op==6)continue;
+                const auto end=uint64_t(d.pointer)+uint64_t(d.words)*4;
+                if(d.pointer<write_end||(d.op!=2&&d.pointer<read_end))
+                    throw std::invalid_argument("graph stage overlapping write");
+                if(d.op!=2)write_end=std::max(write_end,end);
+                else read_end=std::max(read_end,end);
+            }
+            const auto blocks=static_cast<unsigned>(std::min<uint64_t>((max_words+255)/256,
+                std::max<uint64_t>(1,std::min<uint64_t>(128,2048/stage.size()))));
+            dispatches.push_back({first*sizeof(descriptor),static_cast<unsigned>(stage.size()),blocks});
+        }
+        using clock=std::chrono::steady_clock;
+        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
+        cuda_api::scope scope(api);
+        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
+        auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
+        auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
+        auto stream_create=api.symbol<result(*)(void**,unsigned)>("cuStreamCreate");
+        auto stream_destroy=api.symbol<result(*)(void*)>("cuStreamDestroy_v2");
+        auto stream_sync=api.symbol<result(*)(void*)>("cuStreamSynchronize");
+        auto event_create=api.symbol<result(*)(void**,unsigned)>("cuEventCreate");
+        auto event_destroy=api.symbol<result(*)(void*)>("cuEventDestroy_v2");
+        auto event_record=api.symbol<result(*)(void*,void*)>("cuEventRecord");
+        auto event_sync=api.symbol<result(*)(void*)>("cuEventSynchronize");
+        auto host_alloc=api.symbol<result(*)(void**,size_t,unsigned)>("cuMemHostAlloc");
+        auto host_free=api.symbol<result(*)(void*)>("cuMemFreeHost");
+        auto upload=api.symbol<result(*)(deviceptr,const void*,size_t,void*)>("cuMemcpyHtoDAsync_v2");
+        auto memset=api.symbol<result(*)(deviceptr,unsigned char,size_t,void*)>("cuMemsetD8Async");
+        graph_execution out;auto begin=clock::now();
+        out.cache_hit=api.graph_module!=nullptr;
+        if(!api.graph_module){
+            void* mod=nullptr;void* fn=nullptr;void* stream=nullptr;void* event=nullptr;void* host=nullptr;
+            deviceptr device_table=0;
+            cuda_check(load(&mod,roots::memory::register_graph::ptx));
+            try{
+                cuda_check(get(&fn,mod,"graph_stage"));
+                cuda_check(stream_create(&stream,1)); // CU_STREAM_NON_BLOCKING
+                cuda_check(event_create(&event,2)); // CU_EVENT_DISABLE_TIMING
+                cuda_check(host_alloc(&host,capacity,0));
+                cuda_check(api.alloc(&device_table,capacity));
+            }catch(...){
+                if(device_table&&api.free_mem(device_table)!=0)std::abort();
+                if(host&&host_free(host)!=0)std::abort();
+                if(event&&event_destroy(event)!=0)std::abort();
+                if(stream&&stream_destroy(stream)!=0)std::abort();
+                if(unload(mod)!=0)std::abort();
+                throw;
+            }
+            api.graph_module=mod;api.graph_kernel=fn;api.graph_stream=stream;api.graph_event=event;
+            api.graph_host=host;api.graph_free_host=host_free;api.graph_table=device_table;
+        }
+        out.descriptor_upload_bytes=table.size()*sizeof(descriptor);
+        std::memcpy(api.graph_host,table.data(),host_size(out.descriptor_upload_bytes));
+        out.setup_ms=ms(begin);
+        auto stream=api.graph_stream;
+        try{
+            begin=clock::now();
+            cuda_check(upload(api.graph_table,api.graph_host,host_size(out.descriptor_upload_bytes),stream));
+            // SSA destinations have no prior readers; zero all reduction
+            // destinations before the first stage, in the same stream.
+            for(size_t i=0;i<slots;++i)if(zero[i]){
+                cuda_check(memset(bank+i*8,0,8,stream));++out.zero_operations;
+            }
+            for(const auto& d:dispatches){
+                auto device_table=api.graph_table+d.offset;
+                void* args[]={&device_table,&bank};
+                cuda_check(launch(api.graph_kernel,d.blocks,d.regions,1,256,1,1,0,stream,args,nullptr));
+                ++out.launches;
+            }
+            cuda_check(event_record(api.graph_event,stream));out.enqueue_ms=ms(begin);
+            begin=clock::now();
+            cuda_check(event_sync(api.graph_event));out.wait_ms=ms(begin);out.completion_waits=1;
+            return out;
+        }catch(...){
+            // Fail closed if completion cannot be established. Do not let
+            // Fabric release any backing or reuse pinned staging in flight.
+            if(stream_sync(stream)!=0)std::abort();
             throw;
         }
     }
