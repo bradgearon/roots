@@ -46,6 +46,8 @@ struct wds_early_layer_spec {
     float temp_scale=0,temp_offset=0;
     uint32_t temp_length=0;
     bool temp_pow=false;
+    // Diagnostic-only Qwen2: weights[5..7] are Q/K/V bias dependencies.
+    bool qwen2_biases=false;
 };
 struct wds_early_chain_spec {
     std::vector<ggml_tensor*> qkv;
