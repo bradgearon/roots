@@ -52,3 +52,9 @@ of a capability tool is unknown, not an unsupported verdict.
 References:
 https://docs.vulkan.org/refpages/latest/refpages/source/vkGetMemoryRemoteAddressNV.html
 https://docs.nvidia.com/cuda/gpudirect-rdma/
+
+## Compressed executable routes
+
+See [COMPRESSED-EXECUTION.md](COMPRESSED-EXECUTION.md) for the combined
+CPU/GPU and DMA endpoint design. The deterministic planner test uses
+synthetic link costs, not physical DMA or measured hardware.

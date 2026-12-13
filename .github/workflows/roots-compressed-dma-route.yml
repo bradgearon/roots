@@ -1,0 +1,33 @@
+name: Roots compressed DMA route contract
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/peer-dma/**'
+      - '.github/workflows/roots-compressed-dma-route.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Verify intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and qualify registered-route planner
+        run: |
+          set "DMA_BUILD=%RUNNER_TEMP%\roots-dma-route-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "DMA_CMAKE=cmake"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "DMA_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          "%DMA_CMAKE%" -S native/peer-dma -B "%DMA_BUILD%" -G "Visual Studio 17 2022" -A x64 || exit /b 1
+          "%DMA_CMAKE%" --build "%DMA_BUILD%" --config Release --parallel 4 || exit /b 1
+          "%DMA_BUILD%\Release\roots-peer-dma-address-check.exe" || exit /b 1
+          "%DMA_BUILD%\Release\roots-compressed-dma-route-check.exe" || exit /b 1
