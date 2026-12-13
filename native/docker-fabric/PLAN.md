@@ -1,0 +1,79 @@
+# Container execution architecture and staged plan
+
+Goal: run cooperating Docker workloads against Roots-owned RAM, VRAM and
+storage with typed operations and explicit residency, without emulating
+ordinary CPU instructions on the GPU. Preserve the existing RFA1 wire
+format and CUDA/Vulkan separation.
+
+## Phase 0 — direct execution in one container (implemented, qualify)
+
+- Compile symbolic assembly into a validated ordered plan. Reuse the current
+  affine compiler, GPU reduction, matrix routes and Fabric release API.
+- Own allocations in the container process; initialize, execute, check,
+  release. Use normal Docker security defaults, no pager or host daemon.
+- Compare native Linux/WSL and Docker using identical programs, GPU, driver,
+  object sizes, warmed/cold context, JIT and synchronized kernel timings.
+- Acceptance: build and parser checks pass; GPU tests check exact integer
+  results, sum, scalar/auto GEMM, forced tensor route, no leaked logical
+  allocations. Capture nvidia-smi before/after (driver context overhead
+  remains possible). Record end-to-end/container startup separately.
+
+## Phase 1 — common execution IR and SDK
+
+- Stabilize the typed command contract (allocation, fill, affine, sum, GEMM,
+  release). Preserve RFA1 for existing clients; add versioned graph encoding
+  for multi-object workloads, not arbitrary executable code.
+- Define dtype/shape/stride and range descriptors, explicit read/write sets,
+  validation and failure semantics. Build C ABI, C++ and managed bindings.
+- Add CPU reference backend and compare identical integer and matrix inputs;
+  floating-point comparisons use documented tolerance where appropriate.
+- Acceptance: malformed programs rejected before allocation, deterministic
+  integer results, numerical equivalence within declared FP tolerances.
+
+## Phase 2 — isolated shared Fabric service
+
+- Add filesystem Unix SOCK_SEQPACKET endpoint in a protected mounted directory
+  (existing abstract sockets are network-namespace scoped). Keep default
+  same-user local service unchanged. Prefer direct resident backend; pager
+  optional. Client container needs no GPU or CUDA library.
+- Authenticate peers with mapped UID plus independently authorized session
+  identity; object handles scoped to the authenticated tenant, quotas for
+  bytes/commands/inflight work, disconnect cleanup and explicit shared leases.
+  Same UID/session guards alone are insufficient for separate tenants.
+- Add bounded fair scheduling and request IDs/completion receipts; no blind
+  retry of mutations. Test cross-tenant denial and release with pending work.
+- Acceptance: two containers, one GPU context, separate budgets and handles,
+  explicit sharing only, correct cleanup and no host payload copying during
+  native compute.
+
+## Phase 3 — dependency-aware execution
+
+- Extend typed operations: DOT, REDUCE variants, GATHER, SCATTER, SELECT,
+  CONV, COPY and PREFETCH, with explicit ranges and hazard checks.
+- Lower independent nodes to groups, dependencies to completion events;
+  add asynchronous fences and lifetime leases before freeing in-flight data.
+- Fuse only algebraically legal operations; never silently change integer
+  overflow or floating-point order promises. Add Vulkan compute and
+  cooperative-matrix capability negotiation as a separate backend.
+- Acceptance: compare serial vs batched graphs, prove dependency correctness,
+  report physical bytes separately from eliminated logical passes.
+
+## Phase 4 — heterogeneous placement and opt-in CPU memory
+
+- Use existing RootsMap, Fabric paging and storage work for immutable
+  read-only or explicit ownership-transfer mappings. Test CPU/GPU/NVMe
+  residency with bounded caches, backpressure and dirty-range tracking.
+- Evaluate opt-in allocator interposition separately. CPU loads/stores need
+  CPU-accessible pages or supported unified memory; VRAM does not become
+  normal CPU RAM at GPU bandwidth. Do not attempt arbitrary x86 translation.
+- Acceptance: sparse/dense workloads, eviction/refault, fault overhead,
+  correctness under quiescent handoffs, Docker security/cgroup accounting.
+
+## Measurements and limits
+
+Report allocation, compilation, dispatch, synchronized kernel, explicit
+readback, end-to-end latency, host payload bytes, logical and physical
+memory metrics, GPU utilization and energy. Separate cold startup from
+warm execution. Run same hardware and workload for each baseline. No
+claimed performance until measurements; single-container runner is not
+yet a shared service, a general-purpose OS or a persistent memory store.
