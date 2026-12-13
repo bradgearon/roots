@@ -49,7 +49,7 @@ class vulkan_host_ingress {
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
-    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;};
+    struct piece {bytes file_offset;VkBuffer dest;bytes dest_offset,length;bool unbuffered;HANDLE source=INVALID_HANDLE_VALUE;};
     static bytes round_up(bytes n,bytes a){
         if(!a||n>UINT64_MAX-(a-1))throw std::length_error("host import alignment");
         return (n+a-1)/a*a;
@@ -250,7 +250,7 @@ class vulkan_host_ingress {
                     if(mode==pass::gpu_only||mode==pass::gpu_fill){s.piece_index=next++;submit_copy(j);progress=true;continue;}
                     if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
                     s.ov={};s.ov.hEvent=s.event;s.ov.Offset=DWORD(p.file_offset);s.ov.OffsetHigh=DWORD(p.file_offset>>32);
-                    s.file=p.unbuffered?raw:normal;s.piece_index=next;
+                    s.file=p.source!=INVALID_HANDLE_VALUE?p.source:(p.unbuffered?raw:normal);s.piece_index=next;
                     const auto t=clock::now();
                     const BOOL ok=ReadFile(s.file,host_+host_size(bytes(j)*chunk_),DWORD(p.length),nullptr,&s.ov);
                     const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
@@ -387,6 +387,47 @@ public:
         gpu_ingress_result result(address{});result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
         auto start=clock::now();rolling_read(file,file,pieces,result);result.ingress_ms=ms(start);
         if(result.gpu_bytes!=total||result.unbuffered+result.buffered!=total)throw std::runtime_error("native GPU ingress incomplete");
+        return result;
+    }
+
+    // Multiple independently opened shard handles share the same rolling
+    // staging slots. Order is supplied by the caller (normally round robin).
+    // All handles and destination allocations outlive this synchronous call.
+    struct native_source_range {HANDLE file;size_t alignment;native_range range;};
+    gpu_ingress_result load_native_sources(const std::vector<native_source_range>& ranges){
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!rolling_||ranges.empty())throw std::invalid_argument("multi-source rolling ingress configuration");
+        std::vector<piece> pieces;bytes total=0;
+        std::vector<std::pair<HANDLE,bytes>> sizes;
+        for(const auto& entry:ranges){
+            const auto& r=entry.range;const auto alignment=entry.alignment;const auto file=entry.file;
+            if(!file||file==INVALID_HANDLE_VALUE||!alignment||alignment>chunk_||chunk_%alignment||
+               reinterpret_cast<uintptr_t>(host_)%alignment||!r.buffer||!r.length||
+               r.file_offset%alignment||r.length%alignment||r.buffer_offset%4||r.length%4||
+               r.length>UINT64_MAX-r.buffer_offset||r.length>UINT64_MAX-total)
+                throw std::invalid_argument("multi-source GPU ingress range");
+            auto found=std::find_if(sizes.begin(),sizes.end(),[&](const auto& p){return p.first==file;});
+            if(found==sizes.end()){
+                LARGE_INTEGER size{};
+                if(!GetFileSizeEx(file,&size)||size.QuadPart<=0)throw std::runtime_error("multi-source file length");
+                sizes.push_back({file,bytes(size.QuadPart)});found=std::prev(sizes.end());
+            }
+            if(r.file_offset>found->second||r.length>found->second-r.file_offset)
+                throw std::invalid_argument("multi-source file bounds");
+            total+=r.length;
+            for(bytes at=0;at<r.length;){
+                auto k=std::min<bytes>(chunk_,r.length-at);
+                if(pieces.size()>=1048576)throw std::length_error("multi-source plan too large");
+                pieces.push_back({r.file_offset+at,r.buffer,r.buffer_offset+at,k,alignment>1,file});at+=k;
+            }
+        }
+        gpu_ingress_result result(address{});
+        result.staging_capacity=capacity_;result.retained_staging_bytes=committed_;
+        const auto start=clock::now();
+        rolling_read(INVALID_HANDLE_VALUE,INVALID_HANDLE_VALUE,pieces,result);
+        result.ingress_ms=ms(start);
+        if(result.gpu_bytes!=total||result.unbuffered+result.buffered!=total)
+            throw std::runtime_error("multi-source GPU ingress incomplete");
         return result;
     }
     gpu_ingress_result load(fabric& f,const std::string& hw,const std::filesystem::path& path,const ingress_initializer& init={},bool diagnose=false){

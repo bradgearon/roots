@@ -3,6 +3,10 @@
 #include "vulkan-provider.h"
 #include "vulkan-copy.h"
 #include "segmented-provider.h"
+#include "vulkan-transfer-queue.h"
+#ifdef _WIN32
+#include "striped-vulkan-ingress.h"
+#endif
 #endif
 #include <iostream>
 using namespace roots::memory;
@@ -91,10 +95,11 @@ static void hello_io(const fs::path& root,const fs::path& a,const fs::path& b){
     std::cout<<text<<std::endl<<"PASS: 8 MiB aligned striped round trip"<<std::endl;
 }
 #ifdef ROOTS_STRIPED_VULKAN
-template<class F> static void with_gpu(F fn){
+template<class F> static void with_gpu(F fn,transfer_queue_policy policy=transfer_queue_policy::graphics){
     VkInstance instance=VK_NULL_HANDLE;VkDevice device=VK_NULL_HANDLE;
     try{
-        VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;vk_check(vkCreateInstance(&ci,nullptr,&instance));
+        VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;vk_check(vkCreateInstance(&ci,nullptr,&instance));
         uint32_t count=0;vk_check(vkEnumeratePhysicalDevices(instance,&count,nullptr));std::vector<VkPhysicalDevice> list(count);vk_check(vkEnumeratePhysicalDevices(instance,&count,list.data()));
         VkPhysicalDevice selected=VK_NULL_HANDLE;uint32_t family=0;
         for(auto p:list){
@@ -105,7 +110,8 @@ template<class F> static void with_gpu(F fn){
             bool mapped=false;for(uint32_t i=0;i<mp.memoryTypeCount;++i)if((mp.memoryTypes[i].propertyFlags&flags)==flags)mapped=true;
             if(!mapped)continue;
             uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&n,nullptr);std::vector<VkQueueFamilyProperties> q(n);vkGetPhysicalDeviceQueueFamilyProperties(p,&n,q.data());
-            for(uint32_t i=0;i<n;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_COMPUTE_BIT)){selected=p;family=i;break;}
+            auto chosen=select_transfer_family(q,policy);
+            if(chosen!=UINT32_MAX){selected=p;family=chosen;std::cout<<"queue_family="<<family<<" transfer_only="<<dedicated_transfer(q[family])<<std::endl;}
             if(selected){std::cout<<"gpu="<<props.deviceName<<std::endl;break;}
         }
         if(!selected)throw std::runtime_error("no suitable discrete Vulkan device");
@@ -134,6 +140,52 @@ static void gpu_load(const ss::layout& m,bytes offset,bytes length,ss::queue_opt
         f.release(r.location);
     });
 }
+
+static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slots,size_t chunk,size_t repeats,
+                       transfer_queue_policy policy,bool verify_fixture=false){
+    if(!repeats||repeats>100)throw std::invalid_argument("repeats 1..100");
+    with_gpu([&](VkPhysicalDevice physical,VkDevice device,uint32_t family){
+        using clock=std::chrono::steady_clock;
+        auto ms=[](clock::time_point t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
+        VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
+        fabric f;
+        f.add_device("gpu",std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(physical,device),256*ss::mib),length);
+        auto t=clock::now();auto dest=f.allocate("gpu",length);const auto allocation_ms=ms(t);
+        t=clock::now();
+        ss::vulkan_striped_ingress ingress(m,physical,device,queue,family,chunk,slots);
+        const auto ring_ms=ms(t);
+        std::cout<<"route=vulkan_native_queue slots_total="<<slots<<" chunk_bytes="<<chunk
+            <<" allocation_ms="<<allocation_ms<<" ring_setup_ms="<<ring_ms
+            <<" host_committed_bytes="<<ingress.host_committed_bytes()
+            <<" native_p2p_qualified=false"<<std::endl;
+        for(size_t i=0;i<repeats;++i){
+            auto start=clock::now();auto r=ingress.load_into(f,dest,offset,length);const auto wall=ms(start);
+            std::cout<<"trial="<<(i+1)<<" read_bytes="<<r.unbuffered+r.buffered
+                <<" unbuffered_read_bytes="<<r.unbuffered<<" buffered_read_bytes="<<r.buffered
+                <<" gpu_bytes="<<r.gpu_bytes<<" requests="<<r.requests<<" gpu_submissions="<<r.gpu_submissions
+                <<" peak_io="<<r.peak_pending<<" peak_gpu="<<r.peak_gpu_pending<<" peak_slots="<<r.peak_slots_busy
+                <<" staging_capacity_bytes="<<r.staging_capacity<<" gpu_submit_ms="<<r.gpu_submit_ms
+                <<" gpu_fence_wait_ms="<<r.gpu_fence_wait_ms<<" fence_timeouts="<<r.fence_timeouts
+                <<" elapsed_ms="<<r.ingress_ms<<" wall_ms="<<wall
+                <<" GBps="<<(wall?length/wall/1e6:0)<<std::endl;
+        }
+        if(verify_fixture){
+            std::string out(host_size(length),' ');f.download(dest,out.data(),out.size());
+            if(out!="Hello, world!   ")throw std::runtime_error("native striped GPU fixture mismatch");
+            std::cout<<out<<std::endl<<"PASS: multi-source native Vulkan queue copy"<<std::endl;
+        }
+        f.release(dest);
+    },policy);
+}
+static void gpu_native_hello(const fs::path& root){
+    fixture tmp(root);
+    fs::create_directory(tmp.path/"lane0");fs::create_directory(tmp.path/"lane1");
+    auto src=tmp.path/"hello.bin",map=tmp.path/"hello.rootsmap";
+    {std::ofstream out(src,std::ios::binary);out<<"Hello, world!   ";out.close();if(!out)throw std::runtime_error("native fixture write");}
+    ss::prepare(src,map,{{tmp.path/"lane0",1},{tmp.path/"lane1",1}},4,8);
+    fs::remove(src);
+    gpu_native(ss::read_map(map),0,16,4,ss::mib,2,transfer_queue_policy::graphics,true);
+}
 #endif
 #endif
 int main(int argc,char** argv){
@@ -146,6 +198,19 @@ int main(int argc,char** argv){
         }
 #ifdef ROOTS_STRIPED_VULKAN
         if(argc==3&&std::string(argv[1])=="hello-gpu"){gpu_hello(argv[2]);return 0;}
+#endif
+
+#if defined(_WIN32) && defined(ROOTS_STRIPED_VULKAN)
+        if(argc==3&&std::string(argv[1])=="hello-gpu-native"){gpu_native_hello(argv[2]);return 0;}
+        if(argc>=5&&argc<=9&&std::string(argv[1])=="load-gpu-native"){
+            auto m=ss::read_map(argv[2]);auto offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
+            auto slots=argc>5?std::stoull(argv[5]):24,chunk=argc>6?std::stoull(argv[6]):8,repeats=argc>7?std::stoull(argv[7]):3;
+            auto queue=argc>8?std::string(argv[8]):"auto";
+            if(slots<2||slots>32||slots%2||!chunk||chunk>64||slots*chunk>256||!repeats||repeats>100||
+                (queue!="auto"&&queue!="transfer"&&queue!="graphics"))throw std::invalid_argument("native slots even 2..32, chunk MiB 1..64, total <=256 MiB, repeats 1..100, queue auto|transfer|graphics");
+            auto policy=queue=="auto"?transfer_queue_policy::automatic:queue=="transfer"?transfer_queue_policy::transfer:transfer_queue_policy::graphics;
+            gpu_native(m,offset,length,host_size(slots),host_size(chunk*ss::mib),host_size(repeats),policy);return 0;
+        }
 #endif
         if(argc>=6&&std::string(argv[1])=="prepare"){
             std::vector<ss::channel> channels;
@@ -181,6 +246,8 @@ int main(int argc,char** argv){
         std::cerr<<"usage: roots-striped-hello hello <existing-directory>"<<std::endl
                  <<"       roots-striped-hello hello-io <workspace> [channel0 channel1]"<<std::endl
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
+                 <<"       roots-striped-hello hello-gpu-native <workspace> (Windows Vulkan)"<<std::endl
+                 <<"       roots-striped-hello load-gpu-native <manifest> <offset> <length> [total-slots chunk-MiB repeats queue]"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl
                  <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes> [depth chunk-MiB]"<<std::endl
                  <<"       roots-striped-hello load-staged <manifest> <offset-bytes> <length-bytes>"<<std::endl

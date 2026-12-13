@@ -92,3 +92,24 @@ unaligned RAM loading. Report fields distinguish direct_ram_bytes,
 staged_gpu_bytes, request count, sum of lane peak pending (not a
 simultaneous global peak), staging capacity and allocation_ms separately
 from ingress elapsed_ms. No hardware speed claim until measured.
+
+## Shared native Vulkan queue (Windows)
+
+    roots-striped-hello.exe hello-gpu-native .
+    roots-striped-hello.exe load-gpu-native model.rootsmap 0 5368709120 24 8 3 auto
+
+The native route uses the existing rolling Vulkan host ingress engine,
+extended to accept multiple file handles in one request plan. Chunks are
+interleaved across lanes and completed reads are submitted directly as
+Vulkan buffer copies from a coherent non-device-local host ring. No CPU
+payload memcpy into the GPU destination. A dedicated transfer family is
+preferred in auto mode; graphics selects a general-purpose queue.
+The host ring, open shard handles and segmented VRAM allocation are reused
+within this process across all repeats. No model verification or prefill.
+The fixture explicitly tests a 16-byte GPU round trip; it is not a model
+verification. Native route supports four-byte-aligned destination extents;
+unaligned storage ranges use buffered reads. Read failures invalidate the
+load, with no silent fallback to another route. Allocation/setup costs are
+separate from trial wall_ms and rolling ingress elapsed_ms. Slots are
+TOTAL across all lanes (even 2..32), not per drive. No interprocess pool,
+no llama.cpp striped integration, and no physical peer DMA claim.
