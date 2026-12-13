@@ -1230,3 +1230,57 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
         (unsigned long long)stats.requests,stats.ms);
     return true;
 }
+
+
+namespace {
+thread_local wds_rootsmap_host_scope * roots_host_scope=nullptr;
+}
+wds_rootsmap_host_scope::wds_rootsmap_host_scope(llama_model_loader & ml,const std::vector<ggml_context *> & contexts,bool mlock) {
+    previous=roots_host_scope;
+    if(enabled("WDS_NVME_PARALLEL_HOST") && enabled("WDS_NVME_ROOTSMAP_HOST") &&
+       ml.use_mmap && !ml.check_tensors && !mlock && ml.files.size()==1 &&
+       !enabled("WDS_LLAMA_VULKAN_BAR_VERIFY")) {
+        for(auto * context:contexts) for(auto * t=ggml_get_first_tensor(context);t;t=ggml_get_next_tensor(context,t)){
+            const auto * w=ml.get_weight(ggml_get_name(t));
+            if(w && w->idx==0 && !ml.lazy.has(t) && w->tensor &&
+               ggml_nbytes(w->tensor)==ggml_nbytes(t) && w->tensor->type==t->type &&
+               t->data && t->buffer && !t->view_src && !t->view_offs && ggml_is_contiguous(t) &&
+               ggml_backend_buffer_is_host(t->buffer) && strcmp(ggml_backend_buffer_name(t->buffer),"Vulkan_Host")==0)
+                plan.push_back({w->offs,t});
+        }
+        if(!plan.empty()){
+            original=ml.files.at(0).get();
+            started=std::chrono::steady_clock::now();
+            task=std::async(std::launch::async,[this]{return wds_rootsmap_host_load(*original,plan);});
+        }
+    }
+    roots_host_scope=this;
+}
+bool wds_rootsmap_host_scope::join(){
+    if(!joined && task.valid()){
+        const auto begin=std::chrono::steady_clock::now();
+        loaded=task.get();joined=true;
+        const auto now=std::chrono::steady_clock::now();
+        std::fprintf(stderr,"roots parallel host: tensors=%zu loaded=%d elapsed_ms=%.3f join_ms=%.3f\n",
+            plan.size(),int(loaded),std::chrono::duration<double,std::milli>(now-started).count(),
+            std::chrono::duration<double,std::milli>(now-begin).count());
+    }
+    return loaded;
+}
+wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
+    if(task.valid())task.wait();
+    roots_host_scope=previous;
+}
+bool wds_rootsmap_host_load_or_join(const llama_file & original,const std::vector<wds_rootsmap_host_range> & ranges){
+    auto * scope=roots_host_scope;
+    if(scope && scope->original==&original){
+        // Only skip copies when all requested destinations were prepared.
+        const bool loaded=scope->join();
+        if(loaded && std::all_of(ranges.begin(),ranges.end(),[&](const auto & r){
+            return std::any_of(scope->plan.begin(),scope->plan.end(),[&](const auto & p){
+                return p.tensor==r.tensor && p.offset==r.offset;
+            });
+        }))return true;
+    }
+    return wds_rootsmap_host_load(original,ranges);
+}

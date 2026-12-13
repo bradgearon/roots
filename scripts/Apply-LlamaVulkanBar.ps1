@@ -1112,3 +1112,180 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_SLOT_RETIRE_DESTROY_V1
     ctx->roots_slot_retired={};
 '@
 }
+
+
+Edit-Source 'src/llama-model-loader.cpp' 'rootsmap_host_load_or_join(' {
+    param($s)
+    Replace-One $s 'wds_rootsmap_host_load(*files.at(0),rootsmap_host)' 'wds_rootsmap_host_load_or_join(*files.at(0),rootsmap_host)'
+}
+Edit-Source 'src/llama-model.cpp' 'roots_parallel_host_scope_v1' {
+    param($s)
+    Replace-One $s @'
+    // load tensor data
+    for (auto & [ctx, bufs] : ctx_bufs) {
+'@ @'
+    // load tensor data
+#ifdef WDS_LLAMA_VULKAN_BAR
+    std::vector<ggml_context *> roots_host_contexts;
+    for (const auto & entry:ctx_bufs) roots_host_contexts.push_back(entry.first);
+    wds_rootsmap_host_scope roots_parallel_host_scope_v1(ml,roots_host_contexts,use_mlock);
+    if (roots_parallel_host_scope_v1.active()) {
+        // All destination buffers already exist. Load device contexts while
+        // the worker reads disjoint pinned host tensors. Host contexts join
+        // via load_all_data before accounting those tensors as complete.
+        std::stable_partition(ctx_bufs.begin(),ctx_bufs.end(),[](const auto & x){
+            return !x.second.empty() && !ggml_backend_buffer_is_host(x.second[0]);
+        });
+    }
+#endif
+    for (auto & [ctx, bufs] : ctx_bufs) {
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'roots_graph_retirement_ticket' {
+    param($s)
+    Replace-One $s '    vk_semaphore roots_slot_retired {};' @'
+    vk_semaphore roots_slot_retired {};
+    uint64_t roots_graph_retirement_ticket=0;
+    uint64_t roots_fused_retirement_count=0;
+    VkQueryPool roots_inference_queries=VK_NULL_HANDLE;
+    struct roots_query { uint32_t bits; bool dma; bool ended; uint64_t bytes; };
+    std::vector<roots_query> roots_inference_samples;
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'roots_inference_query_index' {
+    param($s)
+    Replace-One $s '    vk_command_pool * p {};' @'
+    vk_command_pool * p {};
+#ifdef _WIN32
+    uint32_t roots_inference_query_index=UINT32_MAX;
+#endif
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_INFERENCE_PROFILE_V1' {
+    param($s)
+    Replace-One $s 'bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){' @'
+#ifdef _WIN32
+// ROOTS_INFERENCE_PROFILE_V1: bounded query pairs, collected only after
+// existing queue synchronization, never wait for profiling on the hot path.
+static bool roots_vk_flag(const char * name) {
+    const char * p=std::getenv(name);return p && std::strcmp(p,"1")==0;
+}
+static void roots_vk_profile_begin(ggml_backend_vk_context * ctx,vk_context & command,bool dma,uint64_t bytes=0) {
+    if (!roots_vk_flag("WDS_NVME_INFERENCE_TIMESTAMPS") || vk_perf_logger_enabled ||
+        command->roots_inference_query_index!=UINT32_MAX || ctx->roots_inference_samples.size()>=4096) return;
+    const auto family=dma?ctx->device->transfer_queue->queue_family_index:ctx->device->compute_queue->queue_family_index;
+    const auto props=ctx->device->physical_device.getQueueFamilyProperties();
+    if(family>=props.size() || !props[family].timestampValidBits || props[family].timestampValidBits>64)return;
+    if(!ctx->roots_inference_queries){
+        VkQueryPoolCreateInfo info{};info.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        info.queryType=VK_QUERY_TYPE_TIMESTAMP;info.queryCount=8192;
+        if(vkCreateQueryPool(static_cast<VkDevice>(ctx->device->device),&info,nullptr,&ctx->roots_inference_queries)!=VK_SUCCESS)return;
+    }
+    const uint32_t i=uint32_t(ctx->roots_inference_samples.size());
+    ctx->roots_inference_samples.push_back({props[family].timestampValidBits,dma,false,bytes});
+    command->roots_inference_query_index=i;
+    auto cmd=static_cast<VkCommandBuffer>(command->s->buffer->buf);
+    vkCmdResetQueryPool(cmd,ctx->roots_inference_queries,i*2,2);
+    vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,ctx->roots_inference_queries,i*2);
+}
+static void roots_vk_profile_end(ggml_backend_vk_context * ctx,vk_context & command) {
+    const auto i=command->roots_inference_query_index;
+    if(i==UINT32_MAX || i>=ctx->roots_inference_samples.size() || !command->s)return;
+    if(ctx->roots_inference_samples[i].ended)return;
+    vkCmdWriteTimestamp(static_cast<VkCommandBuffer>(command->s->buffer->buf),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx->roots_inference_queries,i*2+1);
+    ctx->roots_inference_samples[i].ended=true;
+}
+static void roots_vk_profile_collect(ggml_backend_vk_context * ctx) {
+    if(ctx->roots_inference_samples.empty() && !ctx->roots_fused_retirement_count)return;
+    uint64_t copies=0,compute=0,bytes=0,missing=0;
+    double dma_ms=0,compute_ms=0,dma_max=0,compute_max=0;
+    for(uint32_t i=0;i<ctx->roots_inference_samples.size();++i){
+        const auto & s=ctx->roots_inference_samples[i];
+        uint64_t q[2]{};
+        if(!s.ended || vkGetQueryPoolResults(static_cast<VkDevice>(ctx->device->device),ctx->roots_inference_queries,
+             i*2,2,sizeof(q),q,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS){++missing;continue;}
+        const uint64_t mask=s.bits==64?UINT64_MAX:((uint64_t(1)<<s.bits)-1);
+        const double ms=double((q[1]-q[0])&mask)*ctx->device->properties.limits.timestampPeriod/1e6;
+        if(s.dma){++copies;bytes+=s.bytes;dma_ms+=ms;dma_max=std::max(dma_max,ms);}
+        else{++compute;compute_ms+=ms;compute_max=std::max(compute_max,ms);}
+    }
+    std::fprintf(stderr,"roots inference GPU profile: dma_samples=%llu dma_bytes=%llu dma_ms=%.3f dma_max_ms=%.3f compute_samples=%llu compute_ms=%.3f compute_max_ms=%.3f missing=%llu fused_retirements=%llu\n",
+        (unsigned long long)copies,(unsigned long long)bytes,dma_ms,dma_max,(unsigned long long)compute,compute_ms,compute_max,
+        (unsigned long long)missing,(unsigned long long)ctx->roots_fused_retirement_count);
+    ctx->roots_inference_samples.clear();ctx->roots_fused_retirement_count=0;
+}
+#endif
+bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_COMPUTE_PROFILE_BEGIN_V1' {
+    param($s)
+    Replace-One $s @'
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+
+    {
+        // This logic detects dependencies
+'@ @'
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+#ifdef _WIN32
+    roots_vk_profile_begin(ctx,compute_ctx,false); // ROOTS_COMPUTE_PROFILE_BEGIN_V1
+#endif
+
+    {
+        // This logic detects dependencies
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_FUSED_RETIREMENT_V1' {
+    param($s)
+    Replace-One $s @'
+    if (submit || last_node) {
+        ggml_vk_ctx_end(compute_ctx);
+'@ @'
+    if (submit || last_node) {
+#ifdef _WIN32
+        roots_vk_profile_end(ctx,compute_ctx);
+        // ROOTS_FUSED_RETIREMENT_V1: signal on the final actual compute
+        // submission, preserving the same timeline ordering. The existing
+        // retire callback remains the fallback for an empty or unusual graph.
+        if(last_node && ctx->roots_slot_retired.s && !vk_perf_logger_enabled &&
+           ctx->device->async_use_transfer_queue && !ctx->device->serialize_submissions &&
+           roots_vk_flag("WDS_NVME_FUSE_RETIREMENT")){
+            ctx->roots_slot_retired.value++;
+            compute_ctx->s->signal_semaphores.push_back(ctx->roots_slot_retired);
+            ctx->roots_graph_retirement_ticket=ctx->roots_slot_retired.value;
+            ++ctx->roots_fused_retirement_count;
+        }
+#endif
+        ggml_vk_ctx_end(compute_ctx);
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_GRAPH_RETIREMENT_RESET_V1' {
+    param($s)
+    Replace-One $s @'
+    ctx->device->diag_cgraph = nullptr;
+    ctx->device->diag_prev_start = -1;
+'@ @'
+#ifdef _WIN32
+    ctx->roots_graph_retirement_ticket=0; // ROOTS_GRAPH_RETIREMENT_RESET_V1
+#endif
+    ctx->device->diag_cgraph = nullptr;
+    ctx->device->diag_prev_start = -1;
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_PROFILE_COLLECT_V1' {
+    param($s)
+    Replace-One $s '    VK_LOG_DEBUG("ggml_vk_graph_cleanup()");' @'
+    VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
+#ifdef _WIN32
+    roots_vk_profile_collect(ctx); // ROOTS_PROFILE_COLLECT_V1
+#endif
+'@
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_PROFILE_DESTROY_V1' {
+    param($s)
+    Replace-One $s '    ctx->roots_slot_retired={};' @'
+    ctx->roots_slot_retired={};
+    if(ctx->roots_inference_queries)vkDestroyQueryPool(static_cast<VkDevice>(ctx->device->device),ctx->roots_inference_queries,nullptr);
+    ctx->roots_inference_queries=VK_NULL_HANDLE; // ROOTS_PROFILE_DESTROY_V1
+'@
+}

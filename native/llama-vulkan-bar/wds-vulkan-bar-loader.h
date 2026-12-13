@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <chrono>
 #include <memory>
+#include <future>
 #include <vector>
 #include "ggml-cpp.h"
 #include <unordered_map>
@@ -31,6 +32,23 @@ struct wds_rootsmap_host_range { size_t offset; ggml_tensor * tensor; };
 // Single-file explicitly selected original/map pair, all destinations
 // already allocated, synchronous completion before the caller publishes.
 bool wds_rootsmap_host_load(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
+// Owner-thread scope across all model contexts. Future destruction joins
+// on cancellation/exception, before the model or original file is freed.
+struct wds_rootsmap_host_scope {
+    wds_rootsmap_host_scope * previous=nullptr;
+    const llama_file * original=nullptr;
+    std::vector<wds_rootsmap_host_range> plan;
+    std::future<bool> task;
+    bool loaded=false, joined=false;
+    std::chrono::steady_clock::time_point started;
+    wds_rootsmap_host_scope(llama_model_loader &,const std::vector<ggml_context *> &,bool mlock);
+    ~wds_rootsmap_host_scope();
+    wds_rootsmap_host_scope(const wds_rootsmap_host_scope &)=delete;
+    wds_rootsmap_host_scope & operator=(const wds_rootsmap_host_scope &)=delete;
+    bool active()const{return task.valid();}
+    bool join();
+};
+bool wds_rootsmap_host_load_or_join(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
 uint64_t wds_vulkan_pool_session();
 void wds_vulkan_pool_recycle(uint64_t session,ggml_backend_buffer_ptr & buffer) noexcept;
 void wds_vulkan_pool_trim_unused(uint64_t session) noexcept;

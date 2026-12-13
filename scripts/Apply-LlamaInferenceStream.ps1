@@ -2045,3 +2045,49 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-report-v1' @'
             roots_retained_hits,roots_retained_saved,roots_retained_fills);
         fprintf(stderr, "roots inference lookahead: copies=%zu bytes=%zu\n", roots_issued, roots_bytes);
 '@
+
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-auto-retained-backend-v1' @'
+    size_t retained_budget=0, retained_capacity=0; // roots-retained-pool-budget-v1
+'@ @'
+    size_t retained_budget=0, retained_capacity=0; // roots-retained-pool-budget-v1
+    int auto_backend=-1; // roots-auto-retained-backend-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-auto-retained-budget-v1' @'
+        sched->roots_slots->budget=budget;
+        sched->roots_slots->retained_budget=std::min(roots_retained_budget(),budget);
+    }
+    auto & pool=*sched->roots_slots;
+    if (pool.budget!=budget || pool.retained_budget!=std::min(roots_retained_budget(),budget)) return false;
+'@ @'
+        sched->roots_slots->budget=budget;
+        sched->roots_slots->retained_budget=std::min(roots_retained_budget(),budget);
+        // roots-auto-retained-budget-v1: freeze an admission snapshot for
+        // the scheduler lifetime; never resize buffers under a live graph.
+        const char * automatic=getenv("WDS_NVME_AUTO_RETAINED");
+        if (automatic && strcmp(automatic,"1")==0 && roots_gpu_retirement()) {
+            using headroom_fn=bool (*)(ggml_backend_t,size_t *);
+            auto headroom=reinterpret_cast<headroom_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_local_headroom_v1"));
+            size_t free_bytes=0;
+            const size_t reserve_mib=roots_numeric_env("WDS_NVME_VRAM_RESERVE_MIB",1024);
+            const size_t rolling_mib=roots_numeric_env("WDS_NVME_AUTO_ROLLING_MIB",768);
+            const size_t mib=1024*1024;
+            const size_t reserve=reserve_mib>SIZE_MAX/mib?SIZE_MAX:reserve_mib*mib;
+            const size_t rolling=rolling_mib>SIZE_MAX/mib?SIZE_MAX:rolling_mib*mib;
+            auto & auto_pool=*sched->roots_slots;
+            auto_pool.auto_backend=backend_id;
+            const bool known=headroom && headroom(backend,&free_bytes);
+            auto_pool.budget=known && free_bytes>reserve?std::min(budget,free_bytes-reserve):0;
+            const size_t room=auto_pool.budget>rolling?auto_pool.budget-rolling:0;
+            const size_t cap=roots_retained_budget();
+            auto_pool.retained_budget=cap?std::min(cap,room):room;
+            fprintf(stderr,"roots inference auto budget: known=%d free_bytes=%zu reserve_bytes=%zu rolling_bytes=%zu pool_bytes=%zu retained_bytes=%zu\n",
+                int(known),free_bytes,reserve,rolling,auto_pool.budget,auto_pool.retained_budget);
+        }
+    }
+    auto & pool=*sched->roots_slots;
+    if (pool.auto_backend>=0) {
+        if (pool.auto_backend!=backend_id || !pool.budget) return false;
+    } else if (pool.budget!=budget || pool.retained_budget!=std::min(roots_retained_budget(),budget)) return false;
+'@

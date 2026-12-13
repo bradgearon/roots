@@ -63,6 +63,12 @@ def main():
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
     p.add_argument("--striped-schedule",choices=("round-robin","adaptive"),default=os.environ.get("WDS_NVME_STRIPED_SCHEDULE","round-robin"))
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
+    p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
+    p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
+    p.add_argument("--inference-timestamps",action="store_true",help="Bounded GPU compute and DMA timestamps")
+    p.add_argument("--auto-retained",action="store_true",help="Cap execution pool and retained weights using actual free VRAM")
+    p.add_argument("--vram-reserve-mib",type=int,default=1024)
+    p.add_argument("--auto-rolling-mib",type=int,default=768)
     p.add_argument("--ungrouped",action="store_true",help="One submission per prefetched matrix control")
     p.add_argument("--prompt",default="Write a complete minimal C++17 Hello World program using std::cout. Output only the C++ code, no explanation.")
     p.add_argument("--tokens",type=int,default=96)
@@ -70,6 +76,12 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if a.auto_retained and (not a.gpu_retirement or not a.execution_slots_mib):
+        p.error("auto retained requires GPU retirement and execution slots")
+    if a.fuse_retirement and not a.gpu_retirement:
+        p.error("fused retirement requires GPU retirement")
+    if not 0<=a.vram_reserve_mib<=65536 or not 1<=a.auto_rolling_mib<=65536:
+        p.error("invalid auto budget reserves")
     if (not 2<=a.storage_depth<=32 or a.storage_depth%2 or not 64<=a.storage_chunk_kib<=65536
             or a.storage_chunk_kib%64 or not 64<=a.storage_inflight_mib<=32*64
             or a.storage_depth*a.storage_chunk_kib>a.storage_inflight_mib*1024):
@@ -139,6 +151,12 @@ def main():
                WDS_NVME_GPU_RETIREMENT="1" if a.gpu_retirement else "0",
                WDS_NVME_RETAINED_WEIGHTS_MIB=str(a.retained_weights_mib),
                WDS_NVME_CROSS_SPLIT_GROUP="1" if a.cross_split_group else "0")
+    env.update(WDS_NVME_PARALLEL_HOST="1" if a.parallel_host else "0",
+               WDS_NVME_FUSE_RETIREMENT="1" if a.fuse_retirement else "0",
+               WDS_NVME_INFERENCE_TIMESTAMPS="1" if a.inference_timestamps else "0",
+               WDS_NVME_AUTO_RETAINED="1" if a.auto_retained else "0",
+               WDS_NVME_VRAM_RESERVE_MIB=str(a.vram_reserve_mib),
+               WDS_NVME_AUTO_ROLLING_MIB=str(a.auto_rolling_mib))
     if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
@@ -281,6 +299,14 @@ def main():
     report["adaptive_schedule_completed_bytes"]=sum(int(row[2]) for row in lane_rows)
     if a.striped_schedule=="adaptive" and not lane_rows:
         report["adaptive_schedule_warning"]="Adaptive scheduler requested but no native lane records; rebuild or inspect startup route."
+    report["parallel_host_rows"]=re.findall(r"roots parallel host: ([^\r\n]+)",text)
+    report["auto_retained_rows"]=re.findall(r"roots inference auto budget: ([^\r\n]+)",text)
+    report["inference_gpu_profile_rows"]=re.findall(r"roots inference GPU profile: ([^\r\n]+)",text)
+    report["fused_retirement_signals"]=sum(map(int,re.findall(r"roots inference GPU profile: [^\r\n]*fused_retirements=(\d+)",text)))
+    report["parallel_host_requested"]=a.parallel_host
+    report["auto_retained_requested"]=a.auto_retained
+    report["inference_timestamps_requested"]=a.inference_timestamps
+    report["fuse_retirement_requested"]=a.fuse_retirement
     report["startup_gpu_timestamp_rows"]=re.findall(r"WDS Vulkan GPU ingress timestamps: ([^\r\n]+)",text)
     if a.gpu_timestamps and not report["startup_gpu_timestamp_rows"]:
         report["gpu_timestamps_warning"]="No native timestamp report observed; rebuild or inspect startup route."

@@ -365,8 +365,11 @@ static size_t wds_vk_slot_dma_issue_v2(ggml_backend_t backend,ggml_backend_t * s
     // All retirement signals were submitted on compute before this batch.
     // Wait on the device, not on the scheduling CPU.
     if (retirement) cpy->s->wait_semaphores.push_back({ctx->roots_slot_retired.s,retirement});
+    uint64_t profile_bytes=0;for(const auto & r:regions)profile_bytes+=r.bytes;
+    roots_vk_profile_begin(ctx,cpy,true,profile_bytes);
     for (auto & r:regions)
         ggml_vk_buffer_copy_async(cpy,r.to,r.to_offset,r.from,r.from_offset,r.bytes);
+    roots_vk_profile_end(ctx,cpy);
     ggml_vk_ctx_end(cpy);
     // No host staging or deferred memcpy: sources are already pinned.
     GGML_ASSERT(cpy->in_memcpys.empty() && cpy->out_memcpys.empty());
@@ -392,6 +395,11 @@ static uint64_t wds_vk_slot_retire(ggml_backend_t backend) {
         vk::SemaphoreTypeCreateInfo type{vk::SemaphoreType::eTimeline,0};
         vk::SemaphoreCreateInfo ci{};ci.setPNext(&type);
         ctx->roots_slot_retired={ctx->device->device.createSemaphore(ci),0};
+    }
+    if(ctx->roots_graph_retirement_ticket){
+        const auto ticket=ctx->roots_graph_retirement_ticket;
+        ctx->roots_graph_retirement_ticket=0;
+        return ticket;
     }
     ggml_vk_submit_transfer_ctx(ctx);
     auto compute=ggml_vk_get_compute_ctx(ctx);
@@ -419,8 +427,31 @@ static bool wds_vk_slot_dma_consume(ggml_backend_t backend,uint64_t ticket) {
     ctx->roots_slot_requested=std::max(ctx->roots_slot_requested,ticket);
     return true;
 }
+// Return actual driver-budget headroom for non-host-visible local heaps.
+// Never substitute total installed VRAM when the extension is unavailable.
+static bool wds_vk_local_headroom(ggml_backend_t backend,size_t * free_bytes){
+    if(!backend||!free_bytes)return false;
+    auto * ctx=static_cast<ggml_backend_vk_context *>(backend->context);
+    if(!ctx||!ctx->device||ctx->device->uma)return false;
+    const auto physical=ctx->device->physical_device;
+    const auto exts=physical.enumerateDeviceExtensionProperties();
+    if(std::none_of(exts.begin(),exts.end(),[](const auto & e){return std::strcmp(e.extensionName.data(),VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)==0;}))return false;
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    vk::PhysicalDeviceMemoryProperties2 props{};props.pNext=&budget;physical.getMemoryProperties2(&props);
+    size_t available=0;
+    for(uint32_t i=0;i<props.memoryProperties.memoryTypeCount;++i){
+        const auto & type=props.memoryProperties.memoryTypes[i];
+        if(!(type.propertyFlags&vk::MemoryPropertyFlagBits::eDeviceLocal) ||
+           (type.propertyFlags&vk::MemoryPropertyFlagBits::eHostVisible))continue;
+        const auto heap=type.heapIndex;
+        const auto limit=std::min(budget.heapBudget[heap],props.memoryProperties.memoryHeaps[heap].size);
+        if(limit>budget.heapUsage[heap])available=std::max(available,size_t(limit-budget.heapUsage[heap]));
+    }
+    *free_bytes=available;return true;
+}
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
+    if (name && strcmp(name,"wds_vk_local_headroom_v1")==0) return reinterpret_cast<void *>(wds_vk_local_headroom);
     if (name && strcmp(name,"wds_vk_slot_dma_issue_v2")==0) return reinterpret_cast<void *>(wds_vk_slot_dma_issue_v2);
     if (name && strcmp(name,"wds_vk_slot_retire_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_retire);
     if (name && strcmp(name,"wds_vk_slot_retire_wait_v1")==0) return reinterpret_cast<void *>(wds_vk_slot_retire_wait);
