@@ -215,7 +215,7 @@ inline constexpr const char* window_attention_ptx=R"PTX(
 .target sm_70
 .address_size 64
 .visible .entry window_attention(
-.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 width,.param .u32 heads,.param .u32 kvrows){
+.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 width,.param .u32 heads,.param .u32 kvrows,.param .u64 position){
 .reg .pred %p<8>;
 .reg .b32 %r<24>;
 .reg .b64 %d<24>;
@@ -245,6 +245,23 @@ mad.lo.u32 %r12,%r4,%r1,%r7;
 mul.wide.u32 %d5,%r12,4;
 add.u64 %d6,%d1,%d5;
 add.u64 %d7,%d0,%d5;
+ld.param.u64 %d19,[position];
+setp.eq.u64 %p6,%d19,0;
+@%p6 bra POSITION_OK;
+ld.global.f32 %f10,[%d19];
+testp.finite.f32 %p6,%f10;
+@!%p6 bra POSITION_BAD;
+setp.lt.f32 %p6,%f10,0f00000000;
+@%p6 bra POSITION_BAD;
+cvt.rn.f32.u32 %f11,%r0;
+setp.ge.f32 %p6,%f10,%f11;
+@%p6 bra POSITION_BAD;
+cvt.rzi.u32.f32 %r19,%f10;
+cvt.rn.f32.u32 %f11,%r19;
+setp.ne.f32 %p6,%f10,%f11;
+@%p6 bra POSITION_BAD;
+add.u32 %r0,%r19,1;
+POSITION_OK:
 mov.u64 %d8,scores;
 cvt.rn.f32.u32 %f9,%r6;
 rsqrt.approx.f32 %f9,%f9;
@@ -353,6 +370,17 @@ add.u32 %r16,%r16,128;
 bra COL;
 DONE:
 ret;
+POSITION_BAD:
+mov.u32 %r16,%r8;
+mov.b32 %f6,0x7fc00000;
+BAD_COL:
+setp.ge.u32 %p5,%r16,%r6;
+@%p5 bra DONE;
+mul.wide.u32 %d17,%r16,4;
+add.u64 %d18,%d7,%d17;
+st.global.f32 [%d18],%f6;
+add.u32 %r16,%r16,128;
+bra BAD_COL;
 }
 )PTX";
 
