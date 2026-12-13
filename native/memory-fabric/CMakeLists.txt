@@ -133,3 +133,7 @@ add_test(NAME memory-fabric-execution-rpc COMMAND roots-execution-rpc-check)
 add_executable(roots-resident-batch-plan-check resident-batch-plan-check.cpp)
 target_link_libraries(roots-resident-batch-plan-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-resident-batch-plan COMMAND roots-resident-batch-plan-check)
+
+add_executable(roots-compute-operations-check compute-operations-check.cpp)
+target_link_libraries(roots-compute-operations-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-compute-operations COMMAND roots-compute-operations-check)
