@@ -189,31 +189,15 @@ static void real_fixture(const char* path,unsigned repeat){
         };
         auto z=norm(x);
         auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
-        // Pack strided time-major head slices into contiguous resident buffers.
-        // All heads execute in the same program; no CPU materialization.
-        auto attended=f.add(rows,d);
-        auto qh=f.add(rows,dh),kh=f.add(rows,dh),vh=f.add(rows,dh);
-        auto scores=f.add(rows,rows),oh=f.add(rows,dh);
+        // Three whole-plane copies, then one window-attention instruction.
+        auto attended=f.add(rows,d),packed=f.add(3*rows,d);
         a::append(f.p,[&](t::program& c){
-            for(uint64_t h=0;h<heads;++h){
-                for(uint64_t row=0;row<rows;++row){
-                    auto pack=[&](uint16_t source,uint16_t target){
-                        auto src=a::slice(c,source,row*d+h*dh,dh);
-                        auto dst=a::slice(c,target,row*dh,dh);
-                        a::emit(c,t::op::copy,dst,src);
-                    };
-                    pack(q,qh);pack(k,kh);pack(v,vh);
-                }
-                a::emit(c,t::op::matmul_f32_t,scores,qh,kh);
-                a::emit(c,t::op::scale,scores,scores,t::none,1.f/std::sqrt(float(dh)));
-                a::emit(c,t::op::softmax,scores,scores);
-                a::emit(c,t::op::matmul_f32,oh,scores,vh);
-                for(uint64_t row=0;row<rows;++row){
-                    auto src=a::slice(c,oh,row*dh,dh);
-                    auto dst=a::slice(c,attended,row*d+h*dh,dh);
-                    a::emit(c,t::op::copy,dst,src);
-                }
+            uint64_t plane=0;
+            for(auto source:{q,k,v}){
+                auto dst=a::slice(c,packed,plane++*rows*d,rows*d,rows,d);
+                a::emit(c,t::op::copy,dst,source);
             }
+            a::emit(c,t::op::attention_window,attended,packed,t::none,float(heads));
         });
         auto projection=linear(attended,d);
         auto residual=f.add(rows,d);
