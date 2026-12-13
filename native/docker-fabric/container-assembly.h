@@ -11,6 +11,7 @@ inline constexpr uint64_t mib=1024*1024;
 inline constexpr size_t max_source=1024*1024, max_commands=4096, max_live=64, max_expanded=65536;
 enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy, acquire_write, commit, reduce_reg, reg_add, exec_reg, return_reg, check_reg };
 inline constexpr size_t register_count=64,register_bytes=register_count*8;
+inline constexpr size_t graph_descriptor_limit=8192;
 struct publication_info {uint64_t length;std::string generation;uint64_t segment=0;};
 inline constexpr uint64_t max_segments=1024;
 inline uint64_t dirty_capacity(uint64_t length,uint64_t segment,uint64_t offset,uint64_t count){
@@ -28,7 +29,7 @@ struct command {
     std::vector<a::instruction> instructions;
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
-    size_t line=0,batch=0;
+    size_t line=0,batch=0,chain=0,stage=0;
     size_t rd=0,ra=0,rb=0;
 };
 struct plan {std::vector<command> commands;uint64_t peak_bytes=0;size_t expanded=0;};
@@ -53,7 +54,8 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
     struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;uint64_t segment=0,charge=0,write_offset=0,write_length=0;};
     uint64_t reserved=0;
     if(published){for(const auto& entry:*published){if(entry.second.length>budget-reserved)throw std::invalid_argument("retained budget");reserved+=entry.second.length;}}
-    bool terminal=false,in_batch=false;
+    bool terminal=false,in_batch=false,in_graph=false;
+    size_t chain_id=0,stage_id=0,stage_start=0,stage_descriptors=0,chain_descriptors=0,chain_start=0;
     size_t batch_id=0,batch_start=0,batch_descriptors=0,block_start=0;
     std::unordered_map<std::string,object> live;
     plan out;uint64_t used=0;size_t line_no=0;
@@ -76,6 +78,21 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
             for(std::string s;tokens>>s;)t.push_back(std::move(s));
             if(t.empty())continue;
             if(terminal)throw std::invalid_argument("publish, commit or destroy must be final");
+            if(t[0]=="graph.begin"||t[0]=="graph.submit"){
+                if(t.size()!=1||in_batch)throw std::invalid_argument("graph marker or nested scope");
+                if(t[0]=="graph.begin"){
+                    if(in_graph)throw std::invalid_argument("nested graph");
+                    in_graph=true;++chain_id;stage_id=1;chain_start=stage_start=out.commands.size();
+                    stage_descriptors=chain_descriptors=0;
+                }else{
+                    if(!in_graph||chain_start==out.commands.size())throw std::invalid_argument("empty or unmatched graph");
+                    in_graph=false;
+                }
+                continue;
+            }
+            if(in_graph&&t[0]!="fill"&&t[0]!="exec"&&t[0]!="repeat"&&t[0]!="exec.range"&&
+               t[0]!="reduce"&&t[0]!="reduce.range"&&t[0]!="reg.add"&&t[0]!="exec.reg"&&t[0]!="exec.reg.range")
+                throw std::invalid_argument("graph supports fill, affine and resident register instructions only");
             if(t[0]=="batch.begin"||t[0]=="batch.submit"){
                 if(t.size()!=1)throw std::invalid_argument("batch marker operands");
                 if(t[0]=="batch.begin"){
@@ -232,10 +249,31 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 }
                 c.batch=batch_id;batch_descriptors+=descriptors;
             }
+            if(in_graph){
+                const auto seg=c.code==op::reg_add?0:get(c.x).segment;
+                const size_t descriptors=seg?1+(c.offset+c.size-1)/seg-c.offset/seg:1;
+                if(descriptors>graph_descriptor_limit-chain_descriptors)throw std::length_error("graph descriptor limit");
+                const auto writes=[](op code){return code==op::fill||code==op::exec||code==op::exec_reg;};
+                const auto defines=[](op code){return code==op::reduce_reg||code==op::reg_add;};
+                const auto uses=[](const command& q,size_t r){return
+                    (q.code==op::exec_reg&&q.ra==r)||(q.code==op::reg_add&&(q.ra==r||q.rb==r));};
+                bool hazard=false;
+                for(size_t i=stage_start;i<out.commands.size();++i){
+                    const auto& prev=out.commands[i];
+                    if(prev.code!=op::reg_add&&c.code!=op::reg_add&&prev.x==c.x&&
+                       (writes(prev.code)||writes(c.code))&&c.offset<prev.offset+prev.size&&prev.offset<c.offset+c.size)
+                        hazard=true;
+                    if(defines(prev.code)&&uses(c,prev.rd))hazard=true;
+                }
+                if(hazard||descriptors>max_segments-stage_descriptors){
+                    ++stage_id;stage_start=out.commands.size();stage_descriptors=0;
+                }
+                c.chain=chain_id;c.stage=stage_id;stage_descriptors+=descriptors;chain_descriptors+=descriptors;
+            }
             out.commands.push_back(std::move(c));
         }catch(const std::exception& e){throw std::invalid_argument("line "+std::to_string(line_no)+": "+e.what());}
     }
-    if(in_batch)throw std::invalid_argument("unterminated batch");
+    if(in_batch||in_graph)throw std::invalid_argument("unterminated scope");
     if(out.commands.empty()||!live.empty())throw std::invalid_argument("empty program or objects not explicitly freed");
     return out;
 }
