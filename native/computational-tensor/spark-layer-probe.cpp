@@ -159,7 +159,8 @@ static void feedback_layer(const fs::path& dir){
 struct RouteRow {unsigned prompt,step,layer,row,rows,experts;std::vector<int> ids;};
 struct LayerProbe {
     std::vector<Matrix> matrices;
-    bool inject=false,route=false;
+    bool inject=false,route=false,collect_down=false;
+    std::vector<std::array<unsigned,3>> paired_keys;
     unsigned prompt=0,step=0;
     std::set<unsigned> seen;
     std::vector<RouteRow> routes;
@@ -210,6 +211,14 @@ struct LayerProbe {
         ++m.calls;const unsigned tokens=unsigned(x->ne[1]);
         std::vector<float> a(std::size_t(m.cols)*tokens);
         ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
+        if(collect_down&&m.name=="blk.0.ffn_down.weight"){
+            require(m.samples.size()+tokens<=768,"paired down activation limit");
+            for(unsigned n=0;n<tokens;++n){
+                paired_keys.push_back({prompt,step,n});
+                m.samples.emplace_back(a.begin()+std::size_t(n)*m.cols,a.begin()+std::size_t(n+1)*m.cols);
+            }
+            return; // the down output itself remains stock during paired capture
+        }
         if(!inject){
             for(unsigned n=0;n<tokens&&m.samples.size()<256;++n)
                 m.samples.emplace_back(a.begin()+std::size_t(n)*m.cols,a.begin()+std::size_t(n+1)*m.cols);
@@ -271,6 +280,201 @@ static std::vector<Step> run_layer(llama_model* model,const std::string& prompt,
     }
     return result;
 }
+
+namespace closed_loop {
+using Samples=std::vector<std::vector<float>>;
+struct Paired {Samples teacher,student;};
+struct Target {
+    // All arrays are row-major [output row][sample].
+    std::vector<double> y,bias;
+};
+static Paired subset(const Paired& source,unsigned col,unsigned cols){
+    Paired out;
+    for(std::size_t j=0;j<source.teacher.size();++j){
+        const auto& a=source.teacher[j];const auto& b=source.student[j];
+        require(a.size()==b.size()&&col<=a.size()&&cols<=a.size()-col,"paired column slice");
+        out.teacher.emplace_back(a.begin()+col,a.begin()+col+cols);
+        out.student.emplace_back(b.begin()+col,b.begin()+col+cols);
+    }
+    return out;
+}
+static Target targets(const std::vector<float>& w,Shape shape,const Paired& p){
+    require(!p.teacher.empty()&&p.teacher.size()==p.student.size()&&w.size()==std::size_t(shape.rows)*shape.cols,"paired targets shape");
+    const auto n=p.teacher.size();
+    Target t;t.y.resize(std::size_t(shape.rows)*n);t.bias.resize(t.y.size());
+    for(unsigned r=0;r<shape.rows;++r){
+        const float* row=w.data()+std::size_t(r)*shape.cols;
+        for(std::size_t j=0;j<n;++j){
+            const auto& a=p.teacher[j];const auto& b=p.student[j];
+            require(a.size()==shape.cols&&b.size()==shape.cols,"paired target columns");
+            double y=0,d=0;
+            for(unsigned k=0;k<shape.cols;++k){
+                y+=double(row[k])*a[k];
+                d+=double(row[k])*(double(b[k])-a[k]);
+            }
+            const auto i=std::size_t(r)*n+j;
+            require(std::isfinite(y)&&std::isfinite(d),"paired target finite");
+            t.y[i]=y;t.bias[i]=d;
+        }
+    }
+    return t;
+}
+static std::vector<double> residual(const Packed& p,const Samples& x,const Target& t){
+    const auto n=x.size();require(t.y.size()==std::size_t(p.s.rows)*n,"paired residual shape");
+    std::vector<double> out(t.y.size());
+    for(std::size_t j=0;j<n;++j){
+        require(x[j].size()==p.s.cols,"paired residual columns");
+        auto y=execute_float(p,x[j].data());
+        for(unsigned r=0;r<p.s.rows;++r){
+            auto i=std::size_t(r)*n+j;out[i]=y[r]-t.y[i];
+            require(std::isfinite(out[i]),"paired residual finite");
+        }
+    }
+    return out;
+}
+static double sumsq(const std::vector<double>& v){double z=0;for(double x:v)z+=x*x;return z;}
+static void add(std::vector<double>& a,const std::vector<double>& b,double scale=1){
+    require(a.size()==b.size(),"paired sum shape");for(std::size_t i=0;i<a.size();++i)a[i]+=scale*b[i];
+}
+struct Part {
+    unsigned row=0,col=0;
+    Packed p;
+    std::vector<float> w;
+    Paired train,val;
+    Target train_target,val_target;
+    std::vector<double> train_err,val_err;
+};
+static const Matrix& down(const LayerProbe& p){
+    for(const auto& m:p.matrices)if(m.name=="blk.0.ffn_down.weight")return m;
+    throw std::runtime_error("paired down projection missing");
+}
+static Paired select(const LayerProbe& teacher,const LayerProbe& student,bool validation){
+    const auto& a=down(teacher).samples;const auto& b=down(student).samples;
+    require(teacher.paired_keys==student.paired_keys&&a.size()==b.size()&&a.size()==teacher.paired_keys.size(),"teacher/student token alignment");
+    std::vector<std::size_t> ix;
+    for(std::size_t i=0;i<a.size();++i)if((teacher.paired_keys[i][0]>=8)==validation)ix.push_back(i);
+    require(ix.size()>=16,"paired prompt split");
+    Paired out;const auto n=std::min<std::size_t>(validation?48:64,ix.size());
+    for(std::size_t j=0;j<n;++j){const auto k=ix[j*ix.size()/n];out.teacher.push_back(a[k]);out.student.push_back(b[k]);}
+    return out;
+}
+static void encode(llama_model* model,const fs::path& dir){
+    auto catalogued=catalog(dir);
+    LayerProbe teacher,student;
+    teacher.collect_down=true;student.collect_down=true;student.inject=true;
+    unsigned down_idx=0;bool found=false;
+    student.matrices=catalogued;
+    std::uint64_t bytes=0,weights=0;
+    for(unsigned i=0;i<student.matrices.size();++i){
+        auto& m=student.matrices[i];
+        if(m.name=="blk.0.ffn_down.weight"){
+            require(!found,"duplicate down projection");found=true;down_idx=i;
+            teacher.matrices.push_back(catalogued[i]);continue;
+        }
+        for(auto& t:m.tiles){
+            t.original=source_tile(dir,i,t);auto path=file(dir,"feedback",i,t.r,t.c).string();
+            t.packed=load(path.c_str());require(t.packed.s.rows==t.rows&&t.packed.s.cols==t.cols,"paired upstream shape");
+            auto dst=file(dir,"closed",i,t.r,t.c).string();save(t.packed,dst.c_str());
+            bytes+=t.packed.bytes();weights+=t.original.size();
+        }
+    }
+    require(found,"missing down projection");
+    // Train and validation prompts are disjoint and separate from decoder
+    // evaluation prompts. Match every token using stock teacher forcing.
+    const char* prompts[]={
+        "Describe the process of making bread from flour and yeast.",
+        "Write a short explanation of a mutex in a multithreaded program.",
+        "Translate to Spanish: The library closes at six in the evening.",
+        "Explain why ocean tides change during the day.",
+        "Give an example of a recursive function and explain its base case.",
+        "Write a polite response to an invitation to a meeting.",
+        "How do plants convert sunlight into chemical energy?",
+        "Explain the difference between a debit card and a credit card.",
+        "Describe how a railway signal keeps trains separated.",
+        "Write a brief summary of the water cycle.",
+        "Explain what an operating system does when an application opens.",
+        "Translate to Japanese: A small bird landed on a branch."
+    };
+    for(unsigned i=0;i<12;++i){
+        auto stock=run_layer(model,prompts[i],&teacher,nullptr,i);
+        (void)run_layer(model,prompts[i],&student,&stock,i);
+    }
+    auto train=select(teacher,student,false),val=select(teacher,student,true);
+    const auto& mat=catalogued[down_idx];
+    std::cout<<"spark_closed_loop_capture=yes paired_rows="<<teacher.paired_keys.size()
+        <<" train_rows="<<train.teacher.size()<<" validation_rows="<<val.teacher.size()
+        <<" train_prompts=8 validation_prompts=4 aligned_teacher_tokens=yes compressed_upstream=yes\n";
+    double global_before=0,global_after=0,global_norm=0;
+    unsigned selected=0,tiles=0;std::uint64_t updates=0,scales=0;
+    for(unsigned row0=0;row0<mat.rows;row0+=2048){
+        std::vector<Part> parts;
+        for(const auto& t:mat.tiles)if(t.r==row0){
+            Part part;part.row=t.r;part.col=t.c;part.w=source_tile(dir,down_idx,t);
+            auto path=file(dir,"feedback",down_idx,t.r,t.c).string();part.p=load(path.c_str());
+            require(part.p.s.rows==t.rows&&part.p.s.cols==t.cols,"paired down tile shape");
+            part.train=subset(train,t.c,t.cols);part.val=subset(val,t.c,t.cols);
+            part.train_target=targets(part.w,part.p.s,part.train);
+            part.val_target=targets(part.w,part.p.s,part.val);
+            part.train_err=residual(part.p,part.train.student,part.train_target);
+            part.val_err=residual(part.p,part.val.student,part.val_target);
+            parts.push_back(std::move(part));
+        }
+        require(!parts.empty(),"empty paired row block");
+        std::vector<double> train_sum(parts[0].train_err.size()),val_sum(parts[0].val_err.size()),teacher_sum(val_sum.size());
+        for(const auto& p:parts){
+            add(train_sum,p.train_err);add(val_sum,p.val_err);add(teacher_sum,p.val_target.y);
+        }
+        const double before=sumsq(val_sum),norm=sumsq(teacher_sum);
+        require(norm>0&&std::isfinite(norm),"paired reference norm");
+        for(auto& p:parts){
+            // Optimize one column tile while all other tiles remain fixed.
+            // The offset makes the sample-space objective the complete
+            // projection row, rather than the isolated tile contribution.
+            auto offset=train_sum;add(offset,p.train_err,-1);add(offset,p.train_target.bias);
+            auto other=val_sum;add(other,p.val_err,-1);
+            double best=sumsq(val_sum),lambda_chosen=0;
+            std::vector<double> best_val=p.val_err;
+            Packed best_p=p.p;std::uint64_t best_codes=0,best_scales=0;
+            const auto original_bytes=p.p.bytes();
+            for(double lambda:{2.0,8.0}){
+                auto start=Clock::now();
+                auto trial=feedback::refine(p.p,p.w,p.train.student,lambda,2,&offset);
+                auto e=residual(trial.p,p.val.student,p.val_target);
+                auto candidate=other;add(candidate,e);
+                double score=sumsq(candidate);
+                std::cout<<"spark_closed_loop_candidate=yes row="<<row0<<" col="<<p.col<<" lambda="<<lambda
+                    <<" full_row_validation_l2="<<std::sqrt(score/norm)
+                    <<" objective_ratio="<<trial.after/std::max(trial.before,1e-30)
+                    <<" encode_ms="<<ms(start)<<std::endl;
+                if(score<best){
+                    best=score;lambda_chosen=lambda;best_val=std::move(e);
+                    best_p=std::move(trial.p);best_codes=trial.changed;best_scales=trial.scale_changed;
+                }
+            }
+            add(train_sum,p.train_err,-1);add(val_sum,p.val_err,-1);
+            p.p=std::move(best_p);
+            p.train_err=residual(p.p,p.train.student,p.train_target);p.val_err=std::move(best_val);
+            add(train_sum,p.train_err);add(val_sum,p.val_err);
+            require(p.p.bytes()==original_bytes,"paired down byte budget");
+            auto dst=file(dir,"closed",down_idx,p.row,p.col).string();save(p.p,dst.c_str());
+            weights+=p.w.size();bytes+=p.p.bytes();++tiles;selected+=lambda_chosen>0;updates+=best_codes;scales+=best_scales;
+            std::cout<<"spark_closed_loop_tile=yes row="<<row0<<" col="<<p.col
+                <<" selected_lambda="<<lambda_chosen<<" full_row_validation_l2="<<std::sqrt(sumsq(val_sum)/norm)
+                <<" same_bytes=yes\n";
+        }
+        const double after=sumsq(val_sum);
+        require(after<=before+1e-9*std::max(1.0,before),"paired validation regression");
+        global_before+=before;global_after+=after;global_norm+=norm;
+    }
+    require(tiles&&weights&&global_norm>0,"paired closed loop empty");
+    std::cout<<"spark_closed_loop_encoded=yes weights="<<weights<<" stored_bytes="<<bytes<<" bpw="<<8.0*bytes/weights
+        <<" down_tiles="<<tiles<<" selected_tiles="<<selected<<" code_updates="<<updates<<" scale_updates="<<scales
+        <<" paired_down_baseline_l2="<<std::sqrt(global_before/global_norm)
+        <<" paired_down_selected_l2="<<std::sqrt(global_after/global_norm)
+        <<" same_rvq_format=yes additional_weight_bytes=0 full_row_cross_tile_error=yes\n";
+}
+} // namespace closed_loop
+
 static void write_capture(const fs::path& dir,const LayerProbe& p){
     for(unsigned i=0;i<p.matrices.size();++i){
         const auto& m=p.matrices[i];require(m.calls&&m.samples.size()>=8,"missing full FFN projection activations");
@@ -296,11 +500,11 @@ static unsigned expert_count(llama_model* model){
     auto x=std::stoul(value);require(x<=4096,"expert count limit");return unsigned(x);
 }
 int main(int argc,char** argv)try{
-    require(argc>=3,"usage: rct-layer-probe encode|feedback dir | capture model dir | compare model dir budget|quality|feedback | routes model trace");
+    require(argc>=3,"usage: rct-layer-probe encode|feedback dir | capture|closed-loop model dir | compare|compare-expanded model dir budget|quality|feedback|closed | routes model trace");
     std::string mode=argv[1];
     if(mode=="encode"){require(argc==3,"encode args");encode_layer(argv[2]);return 0;}
     if(mode=="feedback"){require(argc==3,"feedback args");feedback_layer(argv[2]);return 0;}
-    require((argc==4&&(mode=="capture"||mode=="routes"))||(argc==5&&mode=="compare"),"layer probe args");
+    require((argc==4&&(mode=="capture"||mode=="routes"||mode=="closed-loop"))||(argc==5&&(mode=="compare"||mode=="compare-expanded")),"layer probe args");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[2]={ggml_backend_dev_by_name("CUDA0"),nullptr};
@@ -329,7 +533,9 @@ int main(int argc,char** argv)try{
         std::cout<<"rct_router_capture=yes actual_model_routes=yes layers="<<layers.size()<<" experts="<<experts
             <<" rows="<<p.routes.size()<<" requests="<<requests<<" prompts=5\n";return 0;
     }
-    fs::path dir=argv[3];p.matrices=catalog(dir);
+    fs::path dir=argv[3];
+    if(mode=="closed-loop"){closed_loop::encode(model.get(),dir);return 0;}
+    p.matrices=catalog(dir);
     if(mode=="capture"){
         unsigned i=0;
         for(const char* prompt:{"Explain how a database index improves a lookup query. Give a short example.",
@@ -339,7 +545,7 @@ int main(int argc,char** argv)try{
             (void)run_layer(model.get(),prompt,&p,nullptr,i++);
         write_capture(dir,p);return 0;
     }
-    std::string label=argv[4];require(label=="budget"||label=="quality"||label=="feedback","invalid FFN tier");
+    std::string label=argv[4];require(label=="budget"||label=="quality"||label=="feedback"||label=="closed","invalid FFN tier");
     p.inject=true;std::uint64_t count_weights=0,stored=0;
     for(unsigned i=0;i<p.matrices.size();++i)for(auto& t:p.matrices[i].tiles){
         t.original=source_tile(dir,i,t);auto path=file(dir,label.c_str(),i,t.r,t.c).string();
@@ -347,8 +553,14 @@ int main(int argc,char** argv)try{
         count_weights+=t.original.size();stored+=t.packed.bytes();
     }
     unsigned count=0,correct=0,i=0;double kl=0,nll=0,stock_ms=0,probe_ms=0;
-    for(const char* prompt:{"Why do leaves change color in autumn?","Show a simple example of a binary search algorithm.",
-        "Summarize the purpose of a mutual exclusion lock."}){
+    const std::vector<const char*> prompts=mode=="compare-expanded"?std::vector<const char*>{
+        "Explain why metal expands when heated.","Give a short example of how a hash table handles collisions.",
+        "Describe how a violin produces sound.","Translate to French: The train arrived earlier than expected.",
+        "Explain what a transaction rollback does.","How does a refrigerator remove heat?",
+        "Give three ways a gardener can conserve water.","Write a short description of a mountain at sunrise."}:
+        std::vector<const char*>{"Why do leaves change color in autumn?","Show a simple example of a binary search algorithm.",
+        "Summarize the purpose of a mutual exclusion lock."};
+    for(const char* prompt:prompts){
         auto t=Clock::now();auto baseline=run_layer(model.get(),prompt,nullptr,nullptr,i);stock_ms+=ms(t);
         t=Clock::now();auto candidate=run_layer(model.get(),prompt,&p,&baseline,i++);probe_ms+=ms(t);
         for(unsigned k=0;k<baseline.size();++k){
@@ -365,7 +577,7 @@ int main(int argc,char** argv)try{
         std::cout<<"spark_full_ffn_injected=yes tensor="<<m.name<<" rows="<<m.rows<<" cols="<<m.cols
             <<" callbacks="<<m.calls<<" changed="<<m.changed<<" complete_weight_extent=yes\n";
     }
-    std::cout<<"spark_full_ffn_decoder=yes label="<<label<<" projections="<<p.matrices.size()
+    std::cout<<"spark_full_ffn_decoder=yes label="<<label<<" evaluation="<<(mode=="compare-expanded"?"expanded":"original")<<" projections="<<p.matrices.size()
         <<" weights="<<count_weights<<" stored_bytes="<<stored<<" bpw="<<8.0*stored/count_weights
         <<" teacher_tokens="<<count<<" top1_agreement="<<double(correct)/count<<" mean_kl="<<kl/count
         <<" teacher_nll_delta="<<nll/count<<" callbacks="<<calls<<" changed_output_values="<<changed

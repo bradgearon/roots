@@ -341,3 +341,27 @@ budget and quality tiers. The optimizer covers cross-group and cross-block
 correlations within each tile's columns, not correlations across tiles
 or sequentially compressed layers. It may overfit; unchanged tiles remain
 valid candidates. This is a quality experiment, not a quality guarantee.
+
+## Closed-loop FFN down-projection correction
+
+After row-feedback, run rct-layer-probe closed-loop model dir. Capture
+aligned teacher/student first-layer down-projection inputs under teacher
+forcing. The teacher uses stock weights and the student injects the already
+compressed gate/up projections; the down projection itself is not injected
+during capture. Eight new training prompts and four separate validation
+prompts produce up to 64/48 sampled rows. Match prompt, decode step and
+token row exactly before fitting. The encoder uses W_teacher X_teacher
+as its target, with actual compressed-upstream X_student as features.
+
+For each output row block, the fixed sample-space error includes all other
+column tiles plus the uncompressed-weight response difference. Coordinate
+descent changes only existing RVQ code IDs and scales, and chooses between
+ridge 2/8 or the unchanged tile based on whole-row held-out output error.
+Gate/up files, residual positions, format, exact byte counts and runtime
+operations remain unchanged. The row optimizer reconstructs the residual
+with its fixed offset to verify monotone regularized training objective.
+The full row validation error may not translate to decoder improvement.
+The worker compares feedback and closed-loop on the original 36-token
+decoder test and on a separate expanded 96-token teacher-forced test.
+These are still stock-matmul delta-injection diagnostics, not actual
+replacement, full-model inference, or a guarantee of generalization.

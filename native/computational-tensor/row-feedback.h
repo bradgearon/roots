@@ -9,7 +9,7 @@ struct Group {
 };
 struct Features {
     unsigned cols=0,n=0;
-    double ridge=0;
+    double ridge=0,normalization=0;
     std::vector<double> x; // [input dimension][sample]
     std::vector<Group> groups;
     Features(const Packed& p,const std::vector<std::vector<float>>& samples,double lambda):
@@ -22,7 +22,7 @@ struct Features {
         }
         const double mean=energy/(double(cols)*n);
         require(mean>0&&std::isfinite(mean),"feedback degenerate calibration");
-        const double inv=1/std::sqrt(mean*n);
+        const double inv=normalization=1/std::sqrt(mean*n);
         for(unsigned c=0;c<cols;++c)for(unsigned j=0;j<n;++j)x[std::size_t(c)*n+j]=samples[j][c]*inv;
         auto norms=[&](const Metric& h,const std::vector<I8>& dict){
             std::vector<double> out(dict.size()/4);
@@ -81,18 +81,26 @@ inline unsigned choose(const Features& f,unsigned g,double scale,unsigned old,
     return best;
 }
 inline Result refine(const Packed& initial,const std::vector<float>& w,
-                     const std::vector<std::vector<float>>& samples,double lambda,unsigned sweeps){
+                     const std::vector<std::vector<float>>& samples,double lambda,unsigned sweeps,
+                     const std::vector<double>* fixed_output_error=nullptr){
     validate(initial);require(sweeps>=1&&sweeps<=4,"feedback sweeps");
     Result result{initial};auto& p=result.p;const auto s=p.s;
     require(w.size()==std::size_t(s.rows)*s.cols,"feedback weight extent");
     Features f(p,samples,lambda);
+    if(fixed_output_error){
+        require(fixed_output_error->size()==std::size_t(s.rows)*f.n,"feedback fixed error geometry");
+        for(double v:*fixed_output_error)require(std::isfinite(v),"feedback fixed error finite");
+    }
     std::vector<U8> base(s.groups()),rid(s.groups()),active(s.groups());
     std::vector<double> err(s.cols),res(f.n);
     auto integer_value=[&](unsigned g,unsigned z){
         return int(p.dict[4*base[g]+z])+(active[g]?int(p.residual[4*rid[g]+z]):0);
     };
+    auto reset_residual=[&](unsigned r){
+        for(unsigned j=0;j<f.n;++j)res[j]=fixed_output_error?(*fixed_output_error)[std::size_t(r)*f.n+j]*f.normalization:0;
+    };
     for(unsigned r=0;r<s.rows;++r){
-        std::fill(res.begin(),res.end(),0);std::fill(active.begin(),active.end(),0);std::fill(rid.begin(),rid.end(),0);
+        reset_residual(r);std::fill(active.begin(),active.end(),0);std::fill(rid.begin(),rid.end(),0);
         const auto* src=w.data()+std::size_t(r)*s.cols;
         for(unsigned t=0;t<s.tiles();++t){
             const auto b=std::size_t(r)*s.tiles()+t;
@@ -169,7 +177,7 @@ inline Result refine(const Packed& initial,const std::vector<float>& w,
         }
         // Independently reconstruct the encoded row and verify incremental
         // residual bookkeeping, rather than trusting the update arithmetic.
-        std::fill(res.begin(),res.end(),0);
+        reset_residual(r);
         for(unsigned t=0;t<s.tiles();++t){
             const auto b=std::size_t(r)*s.tiles()+t;double scale=decode(p.scales[b]);
             for(unsigned g=t*64;g<(t+1)*64;++g)for(unsigned z=0;z<4;++z){

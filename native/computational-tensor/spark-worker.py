@@ -44,6 +44,10 @@ def main():
             run(layer_exe,"compare",spark,layer,"quality")
             run(layer_exe,"feedback",layer)
             run(layer_exe,"compare",spark,layer,"feedback")
+            run(layer_exe,"closed-loop",spark,layer)
+            run(layer_exe,"compare",spark,layer,"closed")
+            run(layer_exe,"compare-expanded",spark,layer,"feedback")
+            run(layer_exe,"compare-expanded",spark,layer,"closed")
             # Optional explicit model or bounded discovery in the known local
             # model directory. Never download weights or load a huge model.
             import importlib.util
