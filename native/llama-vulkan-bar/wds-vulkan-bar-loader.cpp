@@ -1868,8 +1868,14 @@ struct wds_vulkan_bar_loader::impl {
                                     ++retained;
                                 }
                             }
-                            if(retained==observer.gpu_chain.size()&&enabled("WDS_NVME_EARLY_DEFER_ACTIVATION"))
+                            if(retained==observer.gpu_chain.size()&&enabled("WDS_NVME_EARLY_DEFER_ACTIVATION")){
+                                // The compact snapshots have separate allocation owners.
+                                // Retire the temporary graph before transferring its backend.
+                                observer.gpu_boundary.out=nullptr;
+                                observer.gpu_boundary.buffer.reset();
+                                observer.gpu_boundary.ctx.reset();
                                 scope->early_gpu_backend=std::move(observer.gpu_boundary.backend);
+                            }
                             std::fprintf(stderr,"roots early GPU chain retained: layers=%zu\n",retained);
                         }
                         if(status==1){

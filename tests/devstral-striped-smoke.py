@@ -1054,7 +1054,8 @@ def main():
     report["early_defer_activation_observed"]=bool(resident and len(deferred)==len(resident) and
         all(r["diagnostic_readback"]==0 and deferred.get(r["layer"],0)>0 for r in resident) and
         report["early_final_activation_alias_rows"] and
-        all(r["backend_reused"] for r in report["early_final_activation_alias_rows"]))
+        all(r["backend_reused"] for r in report["early_final_activation_alias_rows"]) and
+        (not a.early_first_logits_reuse or report["early_activation_materialized_bytes"]==0))
     if a.early_defer_activation and not report["early_defer_activation_observed"]:report["fast_observed"]=False
     report["early_gpu_resident_observed"]=bool(report["early_gpu_fused_observed"] and len(resident)>1 and
         [r["layer"] for r in resident]==[r["layer"] for r in fused_retired] and

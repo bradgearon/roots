@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alternate automatic fitting and explicit placement in separate processes."""
+"""Alternate qualified cold-start configurations in separate processes."""
 import argparse
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ def main():
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
     parser.add_argument("--stage",choices=("placement","reserve","activation","ingress"),default="placement",
-                        help="Compare auto vs fixed placement, or ordinary vs fast reserve at fixed placement")
+                        help="Compare placement, reserve, activation readback, or ingress configuration")
     parser.add_argument("--candidate-depth",type=int,default=16)
     parser.add_argument("--candidate-chunk-kib",type=int,default=65536)
     parser.add_argument("--candidate-inflight-mib",type=int,default=1024)
@@ -30,9 +30,13 @@ def main():
         parser.error("the paired harness owns placement, GPU count and output")
     if a.stage in ("activation","ingress") and "--early-token-delivery" not in args:
         parser.error("cold-start tests require --early-token-delivery")
+    if a.stage in ("activation","ingress") and not all(flag in args for flag in ("--early-kv-resident","--early-gpu-worker")):
+        parser.error("cold-start tests require --early-kv-resident and --early-gpu-worker on both sides")
     if a.stage=="activation" and "--early-defer-activation" in args:
         parser.error("activation stage owns --early-defer-activation")
-    if a.stage=="ingress" and (a.candidate_depth<2 or a.candidate_chunk_kib<1 or
+    if a.stage=="ingress" and (not 2<=a.candidate_depth<=32 or a.candidate_depth%2 or
+            not 64<=a.candidate_chunk_kib<=65536 or a.candidate_chunk_kib%64 or
+            not 64<=a.candidate_inflight_mib<=2048 or
             a.candidate_inflight_mib*1024<a.candidate_depth*a.candidate_chunk_kib):
         parser.error("candidate budget must accommodate every staging slot")
     if "--early-prefix-compact" not in args:
@@ -69,6 +73,10 @@ def main():
                      ready_ms=report.get("ready_ms"),ttft_ms=report.get("ttft_ms"),
                      early_token_launch_ms=report.get("early_token_launch_ms"),
                      storage_ms=report.get("striped_host_ms"),
+                     storage_gbps=(report["adaptive_schedule_completed_bytes"]/report["striped_host_ms"]/1e6
+                         if report.get("adaptive_schedule_completed_bytes") and report.get("striped_host_ms") else None),
+                     token_before_ready_ms=(report["ready_ms"]-report["early_token_launch_ms"]
+                         if report.get("ready_ms") is not None and report.get("early_token_launch_ms") is not None else None),
                      activation_readback_bytes=report.get("early_gpu_resident_diagnostic_readback_bytes"),
                      activation_materialized_bytes=report.get("early_activation_materialized_bytes"),
                      launch_to_first_token_ms=report.get("launch_to_first_token_ms"),
@@ -106,7 +114,7 @@ def main():
             row["completed"] and signature==reference for row,signature in pair.values()))
         for row,_ in pair.values(): row["pair_qualified"]=qualified
     metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","early_token_launch_ms","storage_ms",
-             "activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
+             "storage_gbps","token_before_ready_ms","activation_readback_bytes","activation_materialized_bytes","prompt_tps","generation_tps",
              "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
     summary={}
     for label in (control,tuned):
@@ -119,7 +127,10 @@ def main():
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:
             paired_savings.append(good[control][metric]-good[tuned][metric])
-    output={"stage":a.stage,"paired_metric":metric,"rows":rows,"summary":summary,"median_paired_launch_savings_ms":
+    output={"stage":a.stage,"paired_metric":metric,"rows":rows,"summary":summary,
+            "candidate_ingress":({"depth":a.candidate_depth,"chunk_kib":a.candidate_chunk_kib,
+                "inflight_mib":a.candidate_inflight_mib} if a.stage=="ingress" else None),
+            "median_paired_launch_savings_ms":
             statistics.median(paired_savings) if paired_savings else None}
     (root/"summary.json").write_text(json.dumps(output,indent=2),encoding="utf-8")
     print(json.dumps(output,indent=2))
