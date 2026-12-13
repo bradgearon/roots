@@ -26,6 +26,7 @@ int main(int argc,char** argv){
         for(const auto& c:p.commands)if(c.code==ca::op::alloc&&c.parameter)++parameter_count;
         ca::fusion_stats fusion{};ca::dead_stats dead{};
         if(opt==3){dead=ca::eliminate_dead(p);fusion=ca::fuse_graphs(p);dead.commands_removed+=ca::eliminate_dead(p).commands_removed;}
+        const auto reduction_pairs=opt==3?ca::mark_affine_reductions(p):0;
         auto g=ca::graph(p);
         if(backend=="ram")for(const auto& c:p.commands)if(c.code==ca::op::gemm)
             throw std::invalid_argument("RAM reference does not implement GEMM");
@@ -33,7 +34,8 @@ int main(int argc,char** argv){
         for(const auto& c:p.commands)if(ca::instruction_count(c)){
             if(opt)++fused_commands;else stored_instructions+=ca::instruction_count(c);
         }
-        std::vector<std::pair<size_t,std::string>> cpu_entries;
+        struct cpu_entry {size_t index;std::string name,field;bool returns_sum;};
+        std::vector<cpu_entry> cpu_entries;
         if(argc==9){
             std::ofstream cpu(argv[8],std::ios::binary|std::ios::trunc);
             if(!cpu)throw std::runtime_error("cannot create CPU assembly");
@@ -45,10 +47,22 @@ int main(int argc,char** argv){
             cpu<<".text\n";
 #endif
             if(backend=="ram"&&opt>=2)for(size_t i=0;i<p.commands.size();++i){
-                const auto& c=p.commands[i];if(c.code!=ca::op::exec)continue;
-                auto name="rfc_cpu_"+std::to_string(i);
-                ca::write_x64_affine(cpu,name,ca::affine_coefficients(c),windows);
-                cpu_entries.emplace_back(i,std::move(name));
+                const auto& c=p.commands[i];
+                const bool affine=c.code==ca::op::exec;
+                const bool sum=c.code==ca::op::reduce_reg||c.code==ca::op::sum;
+                if(!affine&&!sum)continue;
+                const auto f=affine?ca::affine_coefficients(c):a::affine{1,0};
+                const auto name="rfc_cpu_"+std::to_string(i);
+                if(affine){
+                    ca::write_x64_affine(cpu,name,f,windows);
+                    cpu_entries.push_back({i,name,"cpu_affine",false});
+                }
+                ca::write_x64_code(cpu,name+"_avx2",ca::x64_avx2_bytes(f,windows,affine,sum),windows);
+                cpu_entries.push_back({i,name+"_avx2","cpu_vector",true});
+                if(c.aot_reduce_pair){
+                    ca::write_x64_code(cpu,name+"_fused",ca::x64_avx2_bytes(f,windows,true,true),windows);
+                    cpu_entries.push_back({i,name+"_fused","cpu_fused",true});
+                }
             }
             if(windows)cpu<<"END\n";
             else cpu<<".section .note.GNU-stack,\"\",@progbits\n";
@@ -68,8 +82,9 @@ int main(int argc,char** argv){
            <<"inline constexpr size_t roots_embedded_stages_removed="<<fusion.stages_removed<<"ULL;\n"
            <<"inline constexpr size_t roots_embedded_parameters="<<parameter_count<<"ULL;\n"
            <<"inline constexpr size_t roots_embedded_dead_removed="<<dead.commands_removed<<"ULL;\n"
-           <<"inline constexpr size_t roots_embedded_cpu_kernels="<<cpu_entries.size()<<"ULL;\n";
-        for(const auto& e:cpu_entries)out<<"extern \"C\" void "<<e.second<<"(uint32_t*,size_t);\n";
+           <<"inline constexpr size_t roots_embedded_cpu_kernels="<<cpu_entries.size()<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_reduce_pairs="<<reduction_pairs<<"ULL;\n";
+        for(const auto& e:cpu_entries)out<<"extern \"C\" "<<(e.returns_sum?"uint64_t ":"void ")<<e.name<<"(uint32_t*,size_t);\n";
         out<<"inline ca::plan roots_embedded_plan(){\nca::plan p;\n"
            <<"p.peak_bytes="<<p.peak_bytes<<"ULL; p.expanded="<<p.expanded<<"ULL;\n"
            <<"p.commands.reserve("<<p.commands.size()<<");\n";
@@ -83,7 +98,8 @@ int main(int argc,char** argv){
             FIELD(value);FIELD(size);FIELD(offset);FIELD(segment);FIELD(copy_bytes);FIELD(write_length);
             FIELD(line);FIELD(batch);FIELD(chain);FIELD(stage);FIELD(rd);FIELD(ra);FIELD(rb);FIELD(descriptor_count);
             if(c.parameter)out<<"c.parameter=true;\n";
-            for(const auto& e:cpu_entries)if(e.first==command_index)out<<"c.cpu_affine=&"<<e.second<<";\n";
+            if(c.aot_reduce_pair)out<<"c.aot_reduce_pair=true;\n";
+            for(const auto& e:cpu_entries)if(e.index==command_index)out<<"c."<<e.field<<"=&"<<e.name<<";\n";
             ++command_index;
 #undef FIELD
             out<<"c.shape={"<<c.shape.m<<"u,"<<c.shape.n<<"u,"<<c.shape.k<<"u};\n"
@@ -135,7 +151,7 @@ int main(int argc,char** argv){
                  <<" optimization="<<opt<<" fused_commands="<<fused_commands<<" stored_instructions="<<stored_instructions<<" source_commands="<<source_commands
                  <<" graph_commands_removed="<<fusion.commands_removed<<" graph_stages_removed="<<fusion.stages_removed
                  <<" parameters="<<parameter_count<<" dead_commands_removed="<<dead.commands_removed
-                 <<" cpu_native_kernels="<<cpu_entries.size()<<'\n';
+                 <<" cpu_native_kernels="<<cpu_entries.size()<<" affine_reduce_pairs="<<reduction_pairs<<'\n';
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
