@@ -65,7 +65,7 @@ def main():
          "-G", "Visual Studio 17 2022", "-A", "x64",
          f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
     run([cmake, "--build", BUILD, "--config", "Release", "--target",
-         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "--parallel", "12"])
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "--parallel", "12"])
     result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
                              "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
                              "--no-tests=error", "--output-on-failure"],
@@ -93,6 +93,13 @@ def main():
     run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
          "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
          "--whisper",whisper,"--talker",talker,"--codec",codec])
+    with tempfile.TemporaryDirectory(prefix="roots-qwen-stack-",dir=local) as temp:
+        for stack,model in (("talker",talker),("code_pred",talker),("codec",codec)):
+            fixture=pathlib.Path(temp)/(stack+".bin")
+            run([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",model,
+                 "--stack",stack,"--rows","3","--output",fixture])
+            run([BUILD/"Release/roots-qwen-native-stack-check.exe",model,fixture,"5"])
+            print(f"grasshoppah_qwen_stack_validated=yes stack={stack}",flush=True)
     print("full_context_checkpoint_qualification_started=yes",flush=True)
     qualify_fixture(exe,FIXTURE,log.with_suffix(".checkpoint.log"),whisper)
     print("grasshoppah_checkpoint_context_validated=yes",flush=True)
