@@ -74,3 +74,44 @@ These are primitive qualification targets, not end-to-end ASR/TTS qualification.
 - https://github.com/ggml-org/whisper.cpp/blob/master/models/convert-pt-to-ggml.py
 - https://github.com/QwenLM/Qwen3-TTS
 - https://github.com/QwenLM/Qwen3-TTS/blob/main/qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py
+
+
+## Actual speech qualification and warm voice contract
+
+The supplied Elusiaa WAV is a local fixture (24 kHz mono PCM16, 15.44 s,
+SHA-256 0ab04a71049172c1b9f8e42408ba2ff9088761d430a7735b0b2b81783ee89b3c).
+It is not checked into this repository. The expected transcript is the
+Six Stars Elusiaa profile transcript; inspect STT output to confirm it matches.
+The benchmark refuses a different waveform without an explicit transcript.
+
+1. tests/prepare-audio-native-fixture.py creates an independent NumPy RFFT
+   reference using a bounded window of the recording and actual Whisper
+   checkpoint mel filters. It resamples on the host, and the native executables
+   accept --fixture FILE to verify spectral power and log-mel on CPU and both
+   CUDA routes. This qualifies frontend primitives on actual speech, not whole
+   utterance normalization or a native decoder.
+2. tests/audio-reference-bench.py exercises local whisper.cpp (/inference or
+   an explicit compatible transcription URL) and qwentts.cpp (/v1/audio/voices
+   and /v1/audio/speech). It registers a content-addressed voice exactly once
+   if absent, then completes an unmeasured warmup, and sends repeat requests
+   by voice ID only. First audio, total time, real-time factor, WER and output
+   WAVs are written to a per-run report. Host input preparation (including
+   ASR resampling) is outside the inference timer. These results are external
+   reference-engine results, not Roots inference throughput.
+3. scripts/Start-AudioReference.ps1 launches a dedicated local Qwen Base model
+   server, waits for health, registers the voice, runs warm synthesis and
+   writes ready.json with the process ID and voice ID. The process stays
+   alive; the caller is responsible for its eventual shutdown. It is not a
+   network access gate, so clients must wait for ready.json themselves.
+   Existing server processes are never stopped by the startup script.
+   A separate benchmark run finds the cached voice by content-addressed name.
+
+For the future native Qwen session: distinguish persistent model allocations,
+persistent speaker embedding/reference RVQ codes and per-utterance mutable
+KV/cache state. Prepare the voice and complete representative codec/talker
+warmup before publishing voice-ready. Reuse immutable conditioning on each
+request; reset the request's decode cursor and KV state independently.
+Invalidate prepared conditioning on reference/model/tokenizer changes or
+residency revocation. Do not claim zero host conditioning traffic for the
+reference server: its registry stores host latents and copies them into each
+request; GPU-resident voice conditioning must be independently qualified.
