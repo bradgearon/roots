@@ -25,6 +25,12 @@ jobs:
         run: cmake --build build/rfc --config Release --parallel 2
       - name: Qualify
         run: ctest --test-dir build/rfc -C Release --output-on-failure
+      - name: Configure resident library
+        run: cmake -S native/docker-fabric -B build/rfc-resident -DROOTS_BACKEND=ram -DROOTS_LIBRARY_ONLY=ON -DROOTS_PROGRAM=rfc-resident-smoke.rfa -DROOTS_OPT=3
+      - name: Build resident library
+        run: cmake --build build/rfc-resident --config Release --parallel 2
+      - name: Qualify resident library
+        run: ctest --test-dir build/rfc-resident -C Release --output-on-failure
       - name: Package executable
         uses: actions/upload-artifact@v4
         with:
