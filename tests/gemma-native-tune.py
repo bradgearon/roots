@@ -36,7 +36,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -47,6 +47,7 @@ def main():
     p.add_argument("--log-verbosity", type=int, choices=range(6), default=4)
     p.add_argument("--batch", type=int, default=256)
     p.add_argument("--ubatch", type=int, default=128)
+    p.add_argument("--vk-op-profile", action="store_true", help="Diagnostic scale comparison with per-operation timings; not a throughput benchmark")
     a = p.parse_args()
     if not (1 <= a.repeat <= 20 and 0 <= a.max_tokens < a.context and a.pause >= 0):
         p.error("invalid repeat, token cap or pause")
@@ -56,6 +57,10 @@ def main():
         if not file.is_file(): p.error("missing file: "+str(file))
     if a.stage in ("storage","host") and a.policy.startswith("ordinary"):
         p.error("storage stage requires a striped policy")
+    if a.stage == "scales" and a.policy != "hybrid":
+        p.error("scales stage requires --policy hybrid")
+    if a.vk_op_profile and a.stage != "scales":
+        p.error("--vk-op-profile is only supported by the scales stage")
     if a.stage == "host" and "shared" in a.policy:
         p.error("host sweep requires separate CPU and GPU staging rings")
     # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
@@ -70,6 +75,8 @@ def main():
     elif a.stage == "hybrid":
         configs = [(name,name,a.batch,a.ubatch,12,65536)
                    for name in ("local","mapped","hybrid","hybrid-shared")]
+    elif a.stage == "scales":
+        configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in ("original","direct")]
     elif a.stage == "decode":
         decode_configs = {"auto":("auto",0), "mmvq-force":("force",0),
                           "mmvq-disable":("disable",0), "submit-256":("auto",256),
@@ -93,6 +100,7 @@ def main():
               "--timeout", str(a.timeout), "--log-verbosity", str(a.log_verbosity)]
     if a.max_tokens: common += ["--chat-max-tokens", str(a.max_tokens)]
     rows = []
+    reference_hash = None
     for rep in range(a.repeat):
         # Alternate order to reduce systematic warming/thermal bias.
         order = configs if rep % 2 == 0 else list(reversed(configs))
@@ -109,6 +117,12 @@ def main():
             mmvq,nodes = decode_configs.get(name,("auto",0))
             if a.stage == "decode":
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes)]
+            if a.stage == "scales":
+                mmvq,nodes = "disable",256
+                cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes),
+                        "--vk-q6-rows","1","--vk-q6-wg","auto"]
+                if name == "direct": cmd += ["--vk-q6-direct-scales"]
+                if a.vk_op_profile: cmd += ["--vk-op-profile"]
             hd,hc = host_configs.get(name,(4,16384))
             if a.stage == "host":
                 cmd += ["--host-storage-depth",str(hd),"--host-storage-chunk-kib",str(hc),
@@ -143,6 +157,25 @@ def main():
             if not r.get("native_no_stream_observed"): reasons.append("native no-stream check not satisfied")
             for key in ("native_loader_warning","shared_storage_warning","adaptive_schedule_warning","weight_local_only_warning"):
                 if r.get(key): reasons.append(r[key])
+            response_hash = hashlib.sha256(r.get("text","").encode()).hexdigest() if inference_ok else None
+            matches_reference = None
+            if a.stage == "scales":
+                if bool(r.get("vk_q6_direct_scales_configured")) != (name == "direct"):
+                    complete = False
+                    reasons.append("unexpected direct-scale configuration")
+                if a.vk_op_profile and not r.get("vk_op_profile_top"):
+                    complete = False
+                    reasons.append("no Vulkan operation timings")
+                if name == "original" and complete and reference_hash is None:
+                    reference_hash = response_hash
+                if reference_hash is not None:
+                    matches_reference = response_hash == reference_hash
+                    if not matches_reference:
+                        complete = False
+                        reasons.append("response differs from original shader reference")
+                elif name == "direct":
+                    complete = False
+                    reasons.append("no qualified original shader reference")
             if not complete and not reasons: reasons.append("smoke qualification or process exit failed")
             host_ms = r.get("striped_host_ms")
             host_bytes = r.get("striped_host_bytes")
@@ -164,7 +197,12 @@ def main():
                        rootsmap=r.get("rootsmap_used"), device_local=r.get("device_local_observed"),
                        shared_storage=r.get("shared_storage_observed"), gpu_bytes=r.get("striped_gpu_bytes"),
                        host_bytes=r.get("striped_host_bytes"), finish_reason=r.get("finish_reason"),
-                       response_hash=hashlib.sha256(r.get("text","").encode()).hexdigest() if complete else None,
+                       response_hash=response_hash,
+                       response_matches_reference=matches_reference,
+                       diagnostic_profile=a.vk_op_profile,
+                       direct_scales_configured=r.get("vk_q6_direct_scales_configured"),
+                       vk_op_profile_blocks=r.get("vk_op_profile_blocks"),
+                       vk_op_profile_top=r.get("vk_op_profile_top"),
                        error=r.get("error") or (None if complete else "; ".join(reasons)),
                        folder=str(folder))
             rows.append(row)
@@ -181,6 +219,8 @@ def main():
         item["unqualified_generation_tps"] = median([r for r in observed if not r["ok"]],"generation_tps")
         item["prompt_counts"] = ",".join(map(str,sorted({r["prompt_tokens"] for r in group})))
         item["output_counts"] = ",".join(map(str,sorted({r["output_tokens"] for r in group})))
+        item["diagnostic_profile"] = a.vk_op_profile
+        item["matching_reference_runs"] = sum(r["response_matches_reference"] is True for r in group)
         item["unique_responses"] = len({r["response_hash"] for r in group})
         item["response_hashes"] = ",".join(sorted({r["response_hash"] for r in group if r["response_hash"]}))
         summary.append(item)
@@ -189,6 +229,8 @@ def main():
         writer.writeheader()
         writer.writerows(summary)
     for item in summary: print(json.dumps(item),flush=True)
+    if a.vk_op_profile:
+        print("DIAGNOSTIC ONLY: instrumentation affects throughput; inspect runs.json and server.log for operation timings.")
     print("Summary:",root/"summary.csv")
     return 0 if all(item["passed"] == a.repeat for item in summary) else 1
 
