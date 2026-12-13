@@ -1,5 +1,6 @@
 #include "affine-cuda.cuh"
 #include "affine-graph-fixture.h"
+#include "affine-output-fixture.h"
 #include <chrono>
 #include <iostream>
 using namespace roots::memory::affine;
@@ -129,5 +130,46 @@ int main()try{
     std::cout<<"rac_graph_layers=2 hidden_elements="<<f::hidden<<" hidden_fp32_bytes="<<u64(f::hidden)*4
              <<" hidden_packed_bytes="<<hidden_bytes<<" repack_metadata_d2h_bytes=12 intermediate_payload_d2h_bytes=0"
              <<" dense_fp32_materialization_bytes=0 median_graph_ms="<<times[times.size()/2]<<" validated=yes\n";
+    {
+        namespace v=output_fixture;
+        // Test output packing independently of the matvec, including
+        // odd-width cross-word tails and a following partial block.
+        for(word bits=1;bits<=8;++bits){
+            for(word n:{3u,17u,33u,65u,255u,259u}){
+                const auto a=v::accumulator(bits,n);
+                std::vector<integer> input;input.reserve(n);
+                for(auto x:a)input.push_back(x.grid);
+                const auto ref=repack_exact(a,v::op);
+                const auto src=make_fixture_result(std::move(input),-13);
+                auto h=device_tensor::repack_exact(src,v::op,stream);
+                require(h.matches_encoding(ref,stream),"GPU variable-width repack every word");
+            }
+        }
+        const auto a=v::matrix(),x=v::activation(),ref=v::oracle();
+        device_tensor da(a,stream),dx(x,stream);
+        auto acc=da.matvec(v::rows,v::k,dx,stream);
+        auto split=device_tensor::repack_exact(acc,v::op,stream);
+        auto fused=da.matvec_packed(v::rows,v::k,dx,v::op,stream);
+        auto legacy=device_tensor::repack_exact(acc,{-5,2,false,false},stream);
+        require(split.matches_encoding(ref,stream)&&fused.matches_encoding(ref,stream),"GPU variable output split/fused encoding parity");
+        require(fused.resident_bytes()<legacy.resident_bytes(),"GPU variable output storage reduction");
+        // Feed compressed output directly into a second independent
+        // matrix-vector operation; use one row to permit the tail.
+        std::vector<std::int32_t> second(v::rows);
+        for(word i=0;i<v::rows;++i)second[i]=int(i%7)-3;
+        auto w=image::pack(second,-3,0,true);
+        device_tensor dw(w,stream);
+        auto y=dw.matvec(1,v::rows,fused,stream);
+        const auto expected=v::expected();
+        integer total=0;
+        for(word i=0;i<v::rows;++i)total+=integer(second[i])*expected[i];
+        require(y.exponent==-8&&download(y,stream)[0]==total,"GPU variable output second layer");
+        reject([&]{(void)device_tensor::repack_exact(acc,{-4,0,false,true},stream);});
+        require(fused.matches_encoding(ref,stream),"GPU variable output rejection preserves result");
+        std::cout<<"rac_variable_output_gpu_rows="<<v::rows<<" packed_bytes="<<fused.resident_bytes()
+                 <<" legacy_bytes="<<legacy.resident_bytes()
+                 <<" all_widths=1_to_8 split_fused_parity=yes chained_matvec=yes"
+                 <<" fused_dense_global_accumulator_bytes=0 validated=yes\n";
+    }
     std::cout<<"RAC1 CUDA exact graph passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

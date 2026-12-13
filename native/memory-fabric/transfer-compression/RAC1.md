@@ -196,3 +196,22 @@ rate planners with identical tensor and block RMS constraints; each
 result reports a histogram for widths 0..8. Exact CPU/GPU tests cover
 every width, cross-word groups and partial blocks, plus both GPU batch
 backends. Native sub-byte MMA is not introduced by this change.
+
+## Variable-width exact graph outputs
+
+The fourth field of repack_op, all_widths, enables exact 0..8-bit
+selection in CPU REPACK.EXACT, GPU split repacking and fused MATVEC.PACKED.
+Default false preserves 0/4/8 compatibility. Each packed word is written
+by one lane/thread, including codes straddling two words. No extra
+global dense tensor is needed for fused output; the existing provisional
+packed slots, scan and compaction are retained. The shared 16-byte
+descriptor and binary exponent remain unchanged. Exact regrid, source
+provenance and range rejection are unchanged.
+
+The test exercises every width on multiple tail lengths and a mixed-width
+2081x256 synthetic matrix, validates every output descriptor and payload
+word against independent expected integer row values, and executes a
+second matrix-vector operation directly on the fused result. It compares
+resident bytes with the original 0/4/8 output format. Approximate output
+graph propagation, scheduler lowering, and real model activation
+qualification are still separate gates.

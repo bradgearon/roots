@@ -34,7 +34,7 @@ static __global__ void analyze(const integer* src,word n,word nb,int delta,repac
         const u64 envelope=u64(lo<0?-integer(lo):integer(lo))+span;
         const word high=stride?span/stride:0;
         if(envelope>u64(grid_limit)||high>255){atomicOr(&stats->invalid,2u);desc[b]={0,0,0,0};sizes[b]=0;return;}
-        const word bits=high==0?0:high<=15?4:8;
+        const word bits=output_width(high,op.all_widths);
         desc[b]={lo,stride,0,bits};sizes[b]=(len*bits+31)/32;
         atomicMax(&stats->bound,word(envelope));
     }
@@ -49,14 +49,15 @@ static __global__ void pack(const integer* src,word n,word nb,int delta,repack_o
     if(!lane)desc[b].offset=offset;
     if(!bits)return;
     const word start=b*block_words,len=n-start<block_words?n-start:block_words;
-    const word per=32/bits,packed=(len+per-1)/per;
+    const word packed=(len*bits+31)/32;
     for(word j=lane;j<packed;j+=32){
         word v=0;
-        for(word k=0;k<per&&j*per+k<len;++k){
+        for(word k=j*32/bits;k<len&&k*bits<(j+1)*32;++k){
             std::int32_t x=0;
             // Previous analyze pass validated the same immutable input.
-            (void)regrid(src[start+j*per+k],delta,op.bias,op.relu,x);
-            v|=word((integer(x)-base)/stride)<<(k*bits);
+            (void)regrid(src[start+k],delta,op.bias,op.relu,x);
+            const word q=word((integer(x)-base)/stride);
+            v|=word_contribution(q,k,bits,j);
         }
         payload[offset+j]=v;
     }

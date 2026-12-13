@@ -109,7 +109,7 @@ static __global__ void matrix_pack_tiles(const descriptor* ad,const word* ap,met
         stride=g;
         const word high=g?word(integer(hi)-base)/g:0;
         if(high>255)bad|=2u;
-        bits=bad?0:high==0?0:high<=15?4:8;
+        bits=bad?0:output_width(high,op.all_widths);
         used=(len*bits+31)/32;
         desc[tile]={base,stride,0,bits};
         sizes[tile]=used;
@@ -117,10 +117,11 @@ static __global__ void matrix_pack_tiles(const descriptor* ad,const word* ap,met
     }
     __syncthreads();
     if(t<used){
-        const word per=32/bits;
         word payload=0;
-        for(word j=0;j<per&&t*per+j<len;++j)
-            payload|=word((integer(values[t*per+j])-base)/stride)<<(j*bits);
+        for(word j=t*32/bits;j<len&&j*bits<(t+1)*32;++j){
+            const word q=word((integer(values[j])-base)/stride);
+            payload|=word_contribution(q,j,bits,t);
+        }
         provisional[tile*slot_words+t]=payload;
     }
 }
