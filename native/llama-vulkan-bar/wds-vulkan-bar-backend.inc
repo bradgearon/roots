@@ -262,6 +262,9 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             prewarm?"prewarm":"ingress",family,compute.queue_family_index,unsigned(flags),int((flags&VK_QUEUE_TRANSFER_BIT)&&!(flags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))),int(cache_enabled),int(cache_hit),setup_ms,result.ingress_ms,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-handoff_start).count(),result.submit_ms,result.wait_ms,result.gpu_submit_ms,result.gpu_fence_wait_ms,
             result.peak_io_bytes,result.peak_gpu_pending,result.peak_slots_busy,(unsigned long long)result.fence_timeouts);
+        if(!prewarm)std::fprintf(stderr,"WDS Vulkan GPU ingress timestamps: enabled=%d samples=%llu copy_sum_ms=%.3f copy_max_ms=%.3f first_retired_copy_ms=%.3f submit_to_retire_sum_ms=%.3f submit_to_retire_max_ms=%.3f\n",
+            int(result.gpu_timestamp_enabled),(unsigned long long)result.gpu_timestamp_samples,result.gpu_copy_sum_ms,
+            result.gpu_copy_max_ms,result.gpu_first_copy_ms,result.gpu_submit_to_retire_sum_ms,result.gpu_submit_to_retire_max_ms);
         std::fflush(stderr);cleanup();return 1;
     }catch(const std::exception& e){
         (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();

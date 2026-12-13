@@ -58,6 +58,11 @@ def main():
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU allocation control")
     p.add_argument("--original-host",action="store_true",help="Load pinned weights from original instead of stripes")
+    p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
+    p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
+    p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
+    p.add_argument("--striped-schedule",choices=("round-robin","adaptive"),default=os.environ.get("WDS_NVME_STRIPED_SCHEDULE","round-robin"))
+    p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--ungrouped",action="store_true",help="One submission per prefetched matrix control")
     p.add_argument("--prompt",default="Write a complete minimal C++17 Hello World program using std::cout. Output only the C++ code, no explanation.")
     p.add_argument("--tokens",type=int,default=96)
@@ -65,6 +70,12 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if (not 2<=a.storage_depth<=32 or a.storage_depth%2 or not 64<=a.storage_chunk_kib<=65536
+            or a.storage_chunk_kib%64 or not 64<=a.storage_inflight_mib<=256
+            or a.storage_depth*a.storage_chunk_kib>a.storage_inflight_mib*1024):
+        p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..256 MiB; depth times chunk must fit budget")
+    if a.striped_schedule not in ("round-robin","adaptive"):
+        p.error("invalid striped scheduler")
     if a.gpu_retirement and not a.independent_dma: p.error("GPU retirement requires --independent-dma")
     if not 0<=a.retained_weights_mib<a.execution_slots_mib and a.retained_weights_mib:
         p.error("retained weight budget must be nonnegative and smaller than the execution pool")
@@ -112,9 +123,10 @@ def main():
                WDS_NVME_GPU_PUBLICATION="1",WDS_NVME_GPU_PUBLICATION_FAST="1",
                WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
-               WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB="16384",WDS_NVME_QUEUE_DEPTH="12",
+               WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
+               WDS_NVME_STRIPED_SCHEDULE=a.striped_schedule,WDS_NVME_GPU_TIMESTAMPS="1" if a.gpu_timestamps else "0",
                WDS_NVME_ROOTSMAP=str(a.map),WDS_NVME_ROOTSMAP_MODEL=str(a.model),
-               WDS_NVME_INFLIGHT_MIB="256",WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
+               WDS_NVME_INFLIGHT_MIB=str(a.storage_inflight_mib),WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
                WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0",
                WDS_NVME_LOOKAHEAD_MIB=str(a.lookahead_mib), WDS_NVME_LOOKAHEAD_CPU="1" if cpu_layers else "0",
                WDS_NVME_CPU_FFN_LAYERS=",".join(map(str,cpu_layers)),
@@ -152,6 +164,9 @@ def main():
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"execution_slots_mib":a.execution_slots_mib,"independent_dma_requested":a.independent_dma,"cross_split_group_requested":a.cross_split_group,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
+    report.update(storage_depth_requested=a.storage_depth,storage_chunk_kib_requested=a.storage_chunk_kib,
+                  storage_inflight_mib_requested=a.storage_inflight_mib,striped_schedule_requested=a.striped_schedule,
+                  gpu_timestamps_requested=a.gpu_timestamps)
     print("Devstral native log:",log,flush=True)
     with log.open("wb") as output:
         started=time.perf_counter()
@@ -260,6 +275,15 @@ def main():
              and (not a.host_layers or a.original_host or report["striped_host_bytes"]>0))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
+    lane_rows=re.findall(r"striped scheduler=adaptive lane=(\d+) planned_bytes=(\d+) completed_bytes=(\d+) peak_pending=(\d+) peak_pending_bytes=(\d+)",text)
+    report["adaptive_lane_rows"]=[dict(zip(("lane","planned_bytes","completed_bytes","peak_pending","peak_pending_bytes"),map(int,row))) for row in lane_rows]
+    report["adaptive_schedule_observed"]=bool(lane_rows)
+    report["adaptive_schedule_completed_bytes"]=sum(int(row[2]) for row in lane_rows)
+    if a.striped_schedule=="adaptive" and not lane_rows:
+        report["adaptive_schedule_warning"]="Adaptive scheduler requested but no native lane records; rebuild or inspect startup route."
+    report["startup_gpu_timestamp_rows"]=re.findall(r"WDS Vulkan GPU ingress timestamps: ([^\r\n]+)",text)
+    if a.gpu_timestamps and not report["startup_gpu_timestamp_rows"]:
+        report["gpu_timestamps_warning"]="No native timestamp report observed; rebuild or inspect startup route."
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
     report["route_rows"]=list(dict.fromkeys(re.findall(r"roots inference route: ([^\r\n]+)",text)))[:100]
     report["offload_rows"]=list(dict.fromkeys(re.findall(r"roots inference offload: ([^\r\n]+)",text)))[:100]
