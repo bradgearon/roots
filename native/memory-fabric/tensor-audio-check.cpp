@@ -175,7 +175,8 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool incremental=std::memcmp(magic,"RFAUD7\0\0",8)==0;
+    const bool policy=std::memcmp(magic,"RFAUD8\0\0",8)==0;
+    const bool incremental=policy||std::memcmp(magic,"RFAUD7\0\0",8)==0;
     const bool prefill=incremental||std::memcmp(magic,"RFAUD6\0\0",8)==0;
     const bool decoder=prefill||std::memcmp(magic,"RFAUD5\0\0",8)==0;
     const bool chain=decoder||std::memcmp(magic,"RFAUD4\0\0",8)==0;
@@ -210,7 +211,9 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         }
     }
     uint32_t steps=0;
-    if(incremental){file.read(reinterpret_cast<char*>(&steps),4);check(bool(file)&&steps>=1&&steps<=8,"invalid decode steps");}
+    if(incremental){file.read(reinterpret_cast<char*>(&steps),4);check(bool(file)&&(policy||steps>=1)&&steps<=8,"invalid decode steps");}
+    uint32_t eot=0;
+    if(policy){file.read(reinterpret_cast<char*>(&eot),4);check(bool(file)&&eot<vocab,"invalid EOT");}
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -455,12 +458,19 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         decoder_norm=run_decoder(x,0);decoder_norm_expected=read(nr*d);
         auto table=f.add(vocab,d,read(uint64_t(vocab)*d));
         logits=f.add(1,vocab);selected_token=f.add(1,1);
+        logits_expected=read(vocab);
+        uint16_t mask=t::none;
+        if(policy){
+            auto values=read(vocab);
+            check(values[eot]==0&&std::all_of(values.begin(),values.end(),[](float x){return x==0||x==-1e9f;}),"invalid suppression mask");
+            mask=f.add(1,vocab,std::move(values));
+        }
         a::append(f.p,[&](t::program& c){
             auto last=a::slice(c,decoder_norm,(nr-1)*d,d,1,d);
             a::emit(c,t::op::matmul_f32_t,logits,last,table);
+            if(policy)a::emit(c,t::op::add,logits,logits,mask);
             a::emit(c,t::op::argmax_token,selected_token,logits);
         });
-        logits_expected=read(vocab);
         if(steps){
             std::vector<float> positions(uint64_t(prompt_rows+steps)*d,0.f);
             for(uint32_t step=0;step<steps;++step){
@@ -489,6 +499,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             auto scores=f.add(1,vocab);
             a::append(f.p,[&](t::program& c){
                 a::emit(c,t::op::matmul_f32_t,scores,state,table);
+                if(policy)a::emit(c,t::op::add,scores,scores,mask);
                 a::emit(c,t::op::argmax_token,current,scores);
                 a::emit(c,t::op::kv_store,history,scores,dynamic_pos);
                 a::emit(c,t::op::kv_store,ids,current,dynamic_pos);
@@ -549,6 +560,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         f.expect(selected_token,{float(expected)},0);
         std::cout<<"whisper_resident_argmax_validated=yes token="<<actual<<"\n";
         if(prefill)std::cout<<"whisper_causal_prefill_validated=yes prompt_rows="<<prompt_rows<<"\n";
+        if(policy)std::cout<<"whisper_token_suppression_validated=yes eot="<<eot<<"\n";
         for(size_t i=0;i<step_logits.size();++i){
             f.expect(step_logits[i],step_expected[i],.08f,.003f);
             auto id=std::distance(step_expected[i].begin(),std::max_element(step_expected[i].begin(),step_expected[i].end()));
