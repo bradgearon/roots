@@ -29,7 +29,7 @@ int main(int argc,char** argv){
     try{
         require(argc==4,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT");
         const auto model=std::filesystem::u8path(argv[1]);auto size=std::filesystem::file_size(model);
-        reader r(std::filesystem::u8path(argv[2]));char magic[8];r.read(magic,8);const bool codec=!std::memcmp(magic,"RFQST02",8);require(codec||!std::memcmp(magic,"RFQST01",8),"Qwen fixture magic");
+        reader r(std::filesystem::u8path(argv[2]));char magic[8];r.read(magic,8);const bool codes=!std::memcmp(magic,"RFQST03",8);const bool codec=codes||!std::memcmp(magic,"RFQST02",8);require(codec||!std::memcmp(magic,"RFQST01",8),"Qwen fixture magic");
         const uint64_t rows=r.u32(),d=r.u32(),ff=r.u32(),nq=r.u32(),nk=r.u32(),hd=r.u32(),layers=r.u32(),vocab=r.u32();
         const float eps=r.scalar(),theta=r.scalar();const auto repeat=std::stoul(argv[3]);
         const uint64_t input_width=codec?r.u32():d,window=codec?r.u32():rows;
@@ -115,7 +115,46 @@ int main(int argc,char** argv){
             auto weight=allocate(t::dtype::f32,shape[0],shape[1],std::move(repeated)),dest=out(shape[0],shape[1]);
             a::emit(p,op,dest,input,weight);return dest;
         };
-        auto x=allocate(t::dtype::f32,rows,input_width,r.floats(rows*input_width));
+        uint16_t x=t::none;
+        if(codes){
+            auto ids=r.floats(rows*16);
+            for(float id:ids)require(id>=0&&id<2048&&std::floor(id)==id,"RVQ code ID");
+            auto all_ids=allocate(t::dtype::f32,rows,16,std::move(ids));
+            std::vector<uint16_t> groups;
+            for(uint64_t group=0;group<2;++group){
+                const uint64_t first=group?1:0,count=group?15:1;
+                auto acc=out(rows,256);
+                a::emit(p,t::op::fill,acc);
+                for(uint64_t book=0;book<count;++book){
+                    auto table=allocate(t::dtype::f32,2048,256,r.floats(2048*256));
+                    auto gathered=out(rows,256);
+                    for(uint64_t row=0;row<rows;++row){
+                        auto id=a::slice(p,all_ids,row*16+first+book,1,1,1);
+                        auto dst=a::slice(p,gathered,row*256,256,1,256);
+                        a::emit(p,t::op::token_gather,dst,table,id);
+                    }
+                    a::emit(p,t::op::add,acc,acc,gathered);
+                }
+                groups.push_back(projection(acc,512));
+            }
+            auto rvq=out(rows,512);a::emit(p,t::op::add,rvq,groups[0],groups[1]);
+            checks.push_back({rvq,r.floats(rows*512)});
+            auto kernel=r.floats(input_width*512*3);
+            // The source conv is widened from FP16 in the reference. Q8_0
+            // model conv weights are stored F16 already.
+            auto padded=out(rows+2,512);a::emit(p,t::op::fill,padded);
+            auto interior=a::slice(p,padded,1024,rows*512,rows,512);
+            a::emit(p,t::op::copy,interior,rvq);
+            x=out(rows,input_width);auto temp=out(rows,input_width);a::emit(p,t::op::fill,x);
+            for(uint64_t tap=0;tap<3;++tap){
+                std::vector<float> weight(input_width*512);
+                for(uint64_t j=0;j<weight.size();++j)weight[j]=kernel[j*3+tap];
+                auto w=allocate(t::dtype::f32,input_width,512,std::move(weight));
+                auto src=a::slice(p,padded,tap*512,rows*512,rows,512);
+                a::emit(p,t::op::matmul_f32_t,temp,src,w);a::emit(p,t::op::add,x,x,temp);
+            }
+            x=affine(x,t::op::add);checks.push_back({x,r.floats(rows*input_width)});
+        }else x=allocate(t::dtype::f32,rows,input_width,r.floats(rows*input_width));
         if(codec)x=affine(projection(x,d),t::op::add);
         for(uint64_t layer=0;layer<layers;++layer){
             auto h=norm(x,rows,d);
@@ -187,6 +226,8 @@ int main(int argc,char** argv){
             }
             std::cout<<"qwen_stack_iteration="<<i+1<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms<<" prepared_hit="<<stats.prepared_hits<<" payload_h2d=0 payload_d2h=0\n";
         }
-        std::cout<<"qwen_native_stack_validated=yes layers="<<layers<<" rows="<<rows<<" heads="<<nq<<"/"<<nk<<" head_dim="<<hd<<" output_width="<<vocab<<" codec="<<codec<<"\n";return 0;
+        std::cout<<"qwen_native_stack_validated=yes layers="<<layers<<" rows="<<rows<<" heads="<<nq<<"/"<<nk<<" head_dim="<<hd<<" output_width="<<vocab<<" codec="<<codec<<"\n";
+        if(codes)std::cout<<"qwen_rvq_codec_validated=yes codebooks=16 rows="<<rows<<" output_width="<<vocab<<"\n";
+        return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }
