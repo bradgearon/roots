@@ -2,6 +2,7 @@
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
 #include "roots-live-graph-hook.h"
 #include "live-host-ffn.h"
+#include "live-native-pair.h"
 #include <algorithm>
 #include <exception>
 #include <memory>
@@ -30,6 +31,8 @@ class live_paged_weights {
         entry& operator=(const entry&)=delete;
     };
     std::string mode_,pattern_;
+    bool native_pair_enabled_=false;
+    live_native_pair native_pair_;
     std::regex selector_;
     int first_,count_;
     uint64_t budget_,reserved_=0,backed_=0,logical_=0,clock_=0;
@@ -90,12 +93,17 @@ class live_paged_weights {
         }
         return ids;
     }
-    int window(ggml_backend_t,ggml_tensor* const* nodes,int n){
+    int window(ggml_backend_t backend,ggml_tensor* const* nodes,int n){
         require(n>0,"empty paged graph window");
         std::set<size_t> required;
         uint64_t bytes=0;
         int at=0;
         for(;at<n;++at){
+            if(native_pair_enabled_&&native_pair_.eligible(backend,device_,device_buffer_,nodes+at,n-at)){
+                auto pair_ids=dependencies(nodes+at,2);
+                uint64_t pair_charge=0;for(auto id:pair_ids)pair_charge+=entries_[id]->charge;
+                if(pair_charge<=budget_){if(at)return at;return 2;}
+            }
             auto ids=dependencies(nodes+at,1);
             uint64_t add=0;
             for(auto id:ids)if(!required.count(id))add+=entries_[id]->charge;
@@ -172,16 +180,23 @@ class live_paged_weights {
         auto& self=*static_cast<live_paged_weights*>(p);
         try{self.prepare(b,n,c);return true;}catch(...){self.failure_=std::current_exception();return false;}
     }
-    static int dispatch_cb(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return 0;}
+    static int dispatch_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& self=*static_cast<live_paged_weights*>(p);
+        try{
+            if(!self.native_pair_enabled_||c!=2||!self.native_pair_.eligible(b,self.device_,self.device_buffer_,n,c))return 0;
+            self.native_pair_.run(n);return 1;
+        }catch(...){self.failure_=std::current_exception();return -1;}
+    }
 public:
-    live_paged_weights(std::string mode,int first,int count,uint64_t budget)
-        :mode_(std::move(mode)),first_(first),count_(count),budget_(budget){}
+    live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false)
+        :mode_(std::move(mode)),native_pair_enabled_(native_pair),first_(first),count_(count),budget_(budget){}
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         require(device&&budget_,"paged device or budget missing");
         device_=device;
         host_=ggml_backend_dev_host_buffer_type(device);
         device_buffer_=ggml_backend_dev_buffer_type(device);
         require(host_&&device_buffer_,"paged CUDA buffer types unavailable");
+        if(mode_=="native"){require(native_pair_enabled_,"native-only mode needs native dispatch");return;}
         if(mode_=="ffn"){
             pattern_="^blk\\.(";
             for(int i=0;i<count_;++i){if(i)pattern_+="|";pattern_+=std::to_string(first_+i);}
@@ -202,6 +217,7 @@ public:
         int n=llama_model_meta_val_str(model,"gemma4.expert_count",experts,sizeof(experts));
         require(n<0||std::strcmp(experts,"0")==0,"paged expert model unsupported");
         require(gpu_layers>llama_model_n_layer(model),"paged mode requires all layers offloaded");
+        if(mode_=="native")return;
         if(mode_=="ffn")require(first_+count_<=llama_model_n_layer(model),"paged layer range");
         // Reserve each VA one at a time. The initialization mapping is
         // immediately retired, so even total reservations larger than the
@@ -280,10 +296,12 @@ public:
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
     void reset_counts(){
         verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
-        observed_.clear();peak_=backed_;start_logical_=logical_;
+        observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
     }
     void report(const std::string& label,int round)const{
         verify();
+        if(native_pair_enabled_)native_pair_.report(label,round);
+        if(mode_=="native")return;
         require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
             "paged graph byte accounting or coverage");
         std::cout<<"live_page validated=yes model="<<label<<" round="<<round

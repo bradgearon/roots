@@ -348,3 +348,25 @@ graph consumers fail closed. Trace is excluded in this experiment because
 the window hook replaces the original evaluation callback path.
 Each round checks physical backing, logical conservation, actual observed
 tensor coverage and token parity. No native fused dispatch in this commit.
+
+### Native grouped FFN projection dispatch inside llama
+
+With the live graph build, use `--native-pair-b 1` on stock dense
+Gemma B. With no page option, this creates native-only graph windows;
+it can also be combined with `--page-b ffn` or `model`. Adjacent
+single-token gate/up MUL_MAT nodes with a common contiguous FP32
+activation, compatible Q4_K/Q6_K packed matrices, separate validated
+GPU output ranges and no dependency/alias hazards are lowered through
+the existing GGML-to-native ISA bridge. The existing grouped native
+PTX kernel executes both projections in one launch (paired Q6
+decoder where applicable), using actual GGML-owned buffers and a
+persistent module/stream. No payload copies, new weight ownership, or
+pointer caching. The stream retires before returning to the scheduler;
+unsupported windows remain stock GGML. A launch failure never replays
+a possibly partial write. The run requires at least one actual native
+pair each round and the same greedy tokens as the isolated reference.
+Native FP32 activation math differs from stock quantized activation
+math, so parity is a qualification gate, not a universal guarantee.
+No activation epilogue or full FFN fusion is claimed; this is the
+first real two-projection native fusion inside llama. Use the trusted
+local ROOTS_TENSOR_AOT_DIR if available; otherwise PTX JIT is used.

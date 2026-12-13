@@ -29,6 +29,7 @@ struct options {
     int retain_limit_mib=-1;
     std::string page_mode_b,page_mode;
     int page_first_b=0,page_count_b=2,page_budget_b_mib=96;
+    bool native_pair_b=false,native_pair=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -41,7 +42,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model --page-first-b N --page-count-b N --page-budget-b-mib N]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model --page-first-b N --page-count-b N --page-budget-b-mib N --native-pair-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -53,6 +54,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
         else if(k=="--page-b")o.page_mode_b=v;
         else if(k=="--page-first-b")o.page_first_b=number(v,0,255);
         else if(k=="--page-count-b")o.page_count_b=number(v,1,256);
@@ -88,13 +90,14 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.native_pair_b&&o.page_mode_b.empty())o.page_mode_b="native";
     if(!o.page_mode_b.empty()){
 #ifndef ROOTS_LLAMA_LIVE_GRAPH
         throw std::invalid_argument("paging requires ROOTS_LLAMA_LIVE_GRAPH=ON");
 #endif
         if(o.command!="interleave"||o.device=="CPU"||!o.map_b.empty()||
            o.layers_b<=0||o.stream_layer_b>=0||o.shared_vmm_mib||!o.trace.empty()||
-           (o.page_mode_b!="ffn"&&o.page_mode_b!="model"))
+           (o.page_mode_b!="ffn"&&o.page_mode_b!="model"&&!(o.page_mode_b=="native"&&o.native_pair_b)))
             throw std::invalid_argument("paging requires stock dense Gemma model B; omit shared/stream/trace options");
     }
     if(o.shared_retain&&!o.shared_vmm_mib)
@@ -256,7 +259,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair);
             paging_->configure(mp,devices[0]);
         }
 #endif
@@ -406,6 +409,7 @@ void interleave(const options& o){
     b.stream_direct=o.stream_direct_b;
     b.stream_park=o.stream_park_b;
     b.page_mode=o.page_mode_b;
+    b.native_pair=o.native_pair_b;
     auto aopt=o;
     const uint64_t shared_budget=uint64_t(o.shared_vmm_mib)*1048576;
     if(shared_budget){

@@ -1,0 +1,166 @@
+#pragma once
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+#include "../memory-fabric/tensor-ggml-bridge.h"
+#include "../memory-fabric/tensor-transformer-ptx.h"
+#include "../memory-fabric/tensor-aot-loader.h"
+#include <cuda.h>
+#include <array>
+#include <map>
+#include <string>
+#include <cstdlib>
+
+namespace roots::llama_adapter {
+namespace nt=roots::memory::compute::tensor;
+// The graph scheduler has retired earlier work, and the paging owner
+// has published all required weight pages before invoking this adapter.
+// GGML continues to own all tensor storage; no native address is retained
+// in a module or graph cache. The module is independent of tensor pointers.
+class live_native_pair {
+    struct kernel {CUmodule module=nullptr;CUfunction fn=nullptr;};
+    roots::memory::compute::tensor::tensor_module_loader loader_;
+    std::map<std::pair<nt::dtype,nt::dtype>,kernel> modules_;
+    CUcontext context_=nullptr;
+    CUdevice device_{};
+    CUstream stream_=nullptr;
+    uint64_t pairs_=0,launches_=0,macs_=0;
+    double kernel_wall_ms_=0;
+    using roots_check_tag=int;
+    static void check(CUresult status,const char* action){roots::memory::native_cuda_check(status,action);}
+    static bool gpu_tensor(const ggml_tensor* t,ggml_backend_buffer_type_t type){
+        if(!t||!t->buffer||!t->data||!ggml_is_contiguous(t)||
+           ggml_backend_buffer_get_type(t->buffer)!=type||
+           ggml_backend_buffer_is_host(t->buffer)||t->ne[0]<=0||t->ne[1]<=0||
+           t->ne[2]!=1||t->ne[3]!=1)return false;
+        const auto base=reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+        const auto addr=reinterpret_cast<uintptr_t>(t->data);
+        const auto extent=ggml_backend_buffer_get_size(t->buffer),n=ggml_nbytes(t);
+        return base&&addr>=base&&addr-base<=extent&&n&&n<=extent-(addr-base)&&
+            n<=UINTPTR_MAX-addr&&addr%(t->type==GGML_TYPE_F32?4:2)==0;
+    }
+    static bool overlaps(const ggml_tensor* a,const ggml_tensor* b){
+        const auto x=reinterpret_cast<uintptr_t>(a->data),y=reinterpret_cast<uintptr_t>(b->data);
+        return x<y+ggml_nbytes(b)&&y<x+ggml_nbytes(a);
+    }
+    static bool ffn_pair(const ggml_tensor* a,const ggml_tensor* b){
+        std::string x=ggml_get_name(a),y=ggml_get_name(b);
+        const std::string up=".ffn_up.weight",gate=".ffn_gate.weight";
+        auto prefix=[](const std::string& s,const std::string& suffix){
+            if(s.size()<=suffix.size()||s.compare(s.size()-suffix.size(),suffix.size(),suffix))return std::string{};
+            return s.substr(0,s.size()-suffix.size());
+        };
+        auto u=prefix(x,up),g=prefix(y,gate);
+        if(!u.empty()&&u==g)return true;
+        u=prefix(y,up);g=prefix(x,gate);
+        return !u.empty()&&u==g;
+    }
+    void init(){
+        CUcontext current=nullptr;
+        check(cuCtxGetCurrent(&current),"native pair current context");
+        if(context_){
+            if(current!=context_)throw std::runtime_error("native pair CUDA context changed");
+            return;
+        }
+        if(!current)throw std::runtime_error("native pair CUDA context missing");
+        check(cuCtxGetDevice(&device_),"native pair device");
+        check(cuDevicePrimaryCtxRetain(&context_,device_),"retain native pair context");
+        if(context_!=current){
+            check(cuDevicePrimaryCtxRelease(device_),"release incompatible pair context");context_=nullptr;
+            throw std::runtime_error("native pair requires GGML primary context");
+        }
+        check(cuStreamCreate(&stream_,CU_STREAM_NON_BLOCKING),"native pair stream");
+    }
+    CUfunction function(nt::dtype a,nt::dtype b){
+        auto key=std::make_pair(a,b);
+        auto it=modules_.find(key);if(it!=modules_.end())return it->second.fn;
+        kernel k;
+        const bool packed_pair=a==nt::dtype::q6_k&&b==nt::dtype::q6_k;
+        const auto ptx=nt::cuda_detail::grouped_projection_ptx(a,b,false,true,false,packed_pair);
+        loader_.load(&k.module,ptx);
+        try{
+            check(cuModuleGetFunction(&k.fn,k.module,"grouped_project"),"native grouped projection");
+            modules_.emplace(key,k);
+        }catch(...){(void)cuModuleUnload(k.module);throw;}
+        return k.fn;
+    }
+public:
+    live_native_pair()=default;
+    live_native_pair(const live_native_pair&)=delete;
+    live_native_pair& operator=(const live_native_pair&)=delete;
+    ~live_native_pair(){
+        if(!context_)return;
+        if(cuCtxPushCurrent(context_)!=CUDA_SUCCESS)std::abort();
+        if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
+        for(auto& m:modules_)if(m.second.module)(void)cuModuleUnload(m.second.module);
+        if(stream_)(void)cuStreamDestroy(stream_);
+        CUcontext popped=nullptr;
+        if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
+        (void)cuDevicePrimaryCtxRelease(device_);
+    }
+    bool eligible(ggml_backend_t backend,ggml_backend_dev_t dev,
+                  ggml_backend_buffer_type_t type,ggml_tensor* const* nodes,int count)const{
+        if(count<2||ggml_backend_get_device(backend)!=dev)return false;
+        auto* a=nodes[0];auto* b=nodes[1];
+        if(!a||!b||a->op!=GGML_OP_MUL_MAT||b->op!=GGML_OP_MUL_MAT||
+           !a->src[0]||!b->src[0]||!a->src[1]||a->src[1]!=b->src[1])return false;
+        auto* w=a->src[0];auto* v=b->src[0];auto* x=a->src[1];
+        auto supported=[](ggml_type t){return t==GGML_TYPE_Q4_K||t==GGML_TYPE_Q6_K;};
+        if(!supported(w->type)||!supported(v->type)||!ffn_pair(w,v)||
+           a->type!=GGML_TYPE_F32||b->type!=GGML_TYPE_F32||x->type!=GGML_TYPE_F32||
+           a->view_src||b->view_src||w->view_src||v->view_src||
+           w->ne[0]!=v->ne[0]||w->ne[1]!=v->ne[1]||
+           x->ne[0]!=w->ne[0]||x->ne[1]!=1||
+           a->ne[0]!=w->ne[1]||b->ne[0]!=w->ne[1]||a->ne[1]!=1||b->ne[1]!=1||
+           w->ne[0]<=0||w->ne[0]%256||w->ne[0]>UINT32_MAX||
+           w->ne[1]<=0||w->ne[1]>(1<<20)||
+           uint64_t(w->ne[0])*uint64_t(w->ne[1])>nt::max_work/2)return false;
+        for(int j=2;j<GGML_MAX_SRC;++j)if(a->src[j]||b->src[j])return false;
+        for(auto* t:{a,b,w,v,x})if(!gpu_tensor(t,type))return false;
+        if(overlaps(a,b))return false;
+        for(auto* t:{w,v,x})if(overlaps(a,t)||overlaps(b,t))return false;
+        // Use the existing checked GGML -> native ISA lowering as an
+        // independent geometry/format/precision validation. Addresses
+        // are only logical IDs here; actual buffers were checked above.
+        try{
+            std::map<const ggml_tensor*,uint64_t> ids;
+            auto p=nt::lower_native_ggml_nodes(std::vector<const ggml_tensor*>{a,b},
+                [&](const ggml_tensor& t){
+                    auto it=ids.emplace(&t,ids.size()+1).first;
+                    return roots::memory::compute::range{it->second,0,ggml_nbytes(&t)};
+                });
+            return p.code.size()==2&&p.code[0].code==nt::op::matmul_quantized&&
+                p.code[1].code==nt::op::matmul_quantized;
+        }catch(const std::invalid_argument&){return false;}
+         catch(const std::length_error&){return false;}
+    }
+    void run(ggml_tensor* const* nodes){
+        using clock=std::chrono::steady_clock;
+        const auto start=clock::now();
+        auto* a=nodes[0];auto* b=nodes[1];
+        auto* w=a->src[0];auto* v=b->src[0];auto* x=a->src[1];
+        init();
+        auto fn=function(nt::ggml_dtype(w->type),nt::ggml_dtype(v->type));
+        CUdeviceptr da=reinterpret_cast<CUdeviceptr>(a->data),db=reinterpret_cast<CUdeviceptr>(b->data),
+            wx=reinterpret_cast<CUdeviceptr>(w->data),wy=reinterpret_cast<CUdeviceptr>(v->data),
+            input=reinterpret_cast<CUdeviceptr>(x->data);
+        uint32_t n=uint32_t(w->ne[1]),k=uint32_t(w->ne[0]);
+        void* args[]={&da,&input,&wx,&db,&wy,&n,&k};
+        const auto launch=cuLaunchKernel(fn,n,1,1,128,1,1,0,stream_,args,nullptr);
+        // No fallback after a possible output write. Establish retirement
+        // even on an error; otherwise abort instead of releasing live pages.
+        if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
+        check(launch,"native grouped projection launch");
+        ++pairs_;++launches_;macs_+=2ull*n*k;
+        kernel_wall_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+    }
+    void reset()noexcept{pairs_=launches_=macs_=0;kernel_wall_ms_=0;}
+    void report(const std::string& label,int round)const{
+        if(!pairs_||pairs_!=launches_)throw std::runtime_error("native FFN pair dispatch coverage missing");
+        std::cout<<"live_native_pair validated=yes model="<<label<<" round="<<round
+            <<" fused_pairs="<<pairs_<<" replaced_nodes="<<pairs_*2
+            <<" launches="<<launches_<<" macs="<<macs_
+            <<" native_wall_ms="<<kernel_wall_ms_<<" aot_loads="<<loader_.aot_loads
+            <<" ptx_loads="<<loader_.ptx_loads<<" payload_transfers=0"<<std::endl;
+    }
+};
+}
+#endif
