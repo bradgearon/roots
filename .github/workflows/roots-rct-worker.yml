@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Focused live integration by default; full historical sweep only on request'
+        description: 'Focused quality recovery by default; whole model rebuild or historical sweep on request'
         type: choice
-        options: [focused, full]
+        options: [focused, whole, full]
         default: focused
       rebuild_preferred:
         description: 'Recreate the locally cached preferred RFF1 archive'
@@ -111,7 +111,7 @@ jobs:
           "%RCT_BUILD%\Release\rct-rcp-bridge.exe" --self-test || exit /b 1
           "%RCT_BUILD%\Release\rct-rcp-bridge.exe" "%RCT_BUILD%\rct-refined.bin" || exit /b 1
       - name: Full-model compressed execution qualification
-        if: github.event_name != 'workflow_dispatch' || inputs.suite != 'full'
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'whole'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
@@ -120,6 +120,15 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/whole-model-worker.py || exit /b 1
+      - name: Focused quality recovery using cached matrices
+        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused'
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/quality-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |

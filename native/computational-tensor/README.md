@@ -481,3 +481,34 @@ qualification are separate: a 1.4 bpw whole-model encoding may generate
 unusable text even if every compressed operation is numerically correct.
 The quality threshold remains the prior loose first-FFN diagnostic
 guard, not a claim of production-quality inference.
+
+## Focused quality recovery after the full 1.378 bpw run
+
+Run 49143450890 executed 217 matrices covering 99.99545534% of the
+4,112,079,360 parameters, with 709,167,208 combined logical weight
+bytes and 832,569,344 measured model VRAM bytes. Numerical parity
+passed but teacher-token agreement was zero, so it is NOT a qualified
+usable model. Do not deploy that profile as a quality model.
+
+The default worker now reuses the complete validated RWM1 cache and
+creates one local Q4_K_M fallback from the original Q8 source with
+Q6_K token embedding/output overrides. Requantization is lossy and
+must be measured. No repeated full RVQ calibration. The recorded
+FFN per-matrix proxy from the preceding run ranks the 32 lowest-error
+eligible candidates (not an end-to-end sensitivity measurement).
+Attention and embedding/output remain at conventional packed precision.
+Screening on three new teacher-forced prompts tests up to six prefixes,
+starting at four matrices, expanding if accepted and refining the
+boundary. Candidates must pass the previous loose quality gate and
+stay close to the measured Q4-only control. The search is heuristic,
+not an exhaustive global optimum; nonmonotonic improvements can be
+missed. Screening holds stock Q4 weights and cached GPU matrices.
+The winner is loaded again with actual original Q4 payload omission
+and validated on the separate 96-token evaluation; a failed winner
+triggers only one Q4-only fallback evaluation. Quality qualification
+is separate from kernel correctness. A passing manifest is published
+locally, bound to source and archive hashes. The original GGUF and
+Q4 file are retained on disk; reported hybrid size is logical active
+weights, not total disk usage. This is not a 120 GB DeepSeek quality
+claim. Manual suite=whole rebuilds/validates the low-rate model;
+suite=full remains the historical regression suite.
