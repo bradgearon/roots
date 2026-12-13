@@ -1,0 +1,42 @@
+#pragma once
+#include "execution-graph.h"
+
+namespace roots::memory::container_assembly {
+struct fusion_stats {size_t commands_removed=0,stages_removed=0;};
+// Within a graph, fuse adjacent transforms on exactly the same logical
+// span. No observer, register dependency, allocation or assertion is crossed.
+// Preserve source stage order and all bounds/ownership checks. The first
+// command's stage can safely retire the combined transform because there
+// was no intervening command; subsequent stage numbers may have gaps.
+inline size_t graph_stages(const plan& p){
+    size_t n=0,chain=0,stage=0;
+    for(const auto& c:p.commands){
+        if(c.chain&&(c.chain!=chain||c.stage!=stage))++n;
+        chain=c.chain;stage=c.stage;
+    }
+    return n;
+}
+inline fusion_stats fuse_graphs(plan& p){
+    fusion_stats stats;const auto old_stages=graph_stages(p);
+    std::vector<command> out;out.reserve(p.commands.size());
+    for(auto& c:p.commands){
+        if(!out.empty()&&c.chain&&c.code==op::exec){
+            auto& prev=out.back();
+            if(prev.chain==c.chain&&prev.x==c.x&&prev.offset==c.offset&&prev.size==c.size&&
+               prev.descriptor_count==c.descriptor_count&&(prev.code==op::exec||prev.code==op::fill)){
+                const auto f=affine_coefficients(c);
+                if(prev.code==op::fill)prev.value=f.apply(static_cast<uint32_t>(prev.value));
+                else {
+                    const auto g=affine_coefficients(prev);
+                    prev.aot_instruction_count=instruction_count(prev)+instruction_count(c);
+                    prev.aot_affine={uint32_t(g.mul*f.mul),uint32_t(g.add*f.mul+f.add)};
+                    prev.instructions.clear();
+                }
+                ++stats.commands_removed;continue;
+            }
+        }
+        out.push_back(std::move(c));
+    }
+    p.commands=std::move(out);stats.stages_removed=old_stages-graph_stages(p);return stats;
+}
+}
