@@ -1,0 +1,257 @@
+// Native generation executable for a locally qualified RWM1 hybrid.
+// No Python, teacher model, calibration or quantizer is needed at inference.
+#include "rct-whole-shared.h"
+#include "gguf.h"
+#include <bcrypt.h>
+#include <cstdlib>
+#include <sstream>
+#include <limits>
+namespace runnable {
+static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
+struct Sha256{
+    BCRYPT_ALG_HANDLE algorithm=nullptr;
+    BCRYPT_HASH_HANDLE hash=nullptr;
+    std::vector<unsigned char> object;
+    Sha256(){
+        try{
+            status(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0));
+            DWORD n=0,received=0;
+            status(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&n),sizeof(n),&received,0));
+            require(n>0&&n<=1024*1024&&received==sizeof(n),"SHA-256 state extent");
+            object.resize(n);
+            status(BCryptCreateHash(algorithm,&hash,object.data(),n,nullptr,0,0));
+        }catch(...){release();throw;}
+    }
+    void release()noexcept{if(hash)BCryptDestroyHash(hash);if(algorithm)BCryptCloseAlgorithmProvider(algorithm,0);}
+    ~Sha256(){release();}
+    Sha256(const Sha256&)=delete;Sha256& operator=(const Sha256&)=delete;
+};
+static std::string digest(const fs::path& path){
+    std::ifstream in(path,std::ios::binary);require(bool(in),"package file unavailable");
+    Sha256 h;std::vector<unsigned char> bytes(8*1024*1024);
+    while(in){
+        in.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(bytes.size()));
+        auto n=in.gcount();if(n)status(BCryptHashData(h.hash,bytes.data(),ULONG(n),0));
+    }
+    require(in.eof()&&!in.bad(),"package hash read");
+    unsigned char value[32];status(BCryptFinishHash(h.hash,value,sizeof(value),0));
+    constexpr char alphabet[]="0123456789abcdef";
+    std::string hex;hex.reserve(64);for(auto b:value){hex+=alphabet[b>>4];hex+=alphabet[b&15];}return hex;
+}
+static void check_digest(const fs::path& p,std::uint64_t n,const std::string& hash){
+    require(hash.size()==64&&fs::is_regular_file(p)&&fs::file_size(p)==n&&digest(p)==hash,"package file size/hash mismatch");
+}
+static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path){
+    gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
+    auto file=path.string();
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(file.c_str(),params),gguf_free);
+    require(bool(g),"package GGUF metadata");
+    auto file_bytes=fs::file_size(path);
+    for(auto& s:list){
+        auto i=gguf_find_tensor(g.get(),s.name.c_str());require(i>=0,"package tensor missing");
+        auto ne=gguf_get_tensor_ne(g.get(),i);
+        require(ne&&ne[0]==s.cols&&ne[1]==s.rows&&ne[2]==1&&ne[3]==1,"package tensor geometry");
+        s.type=unsigned(gguf_get_tensor_type(g.get(),i));s.bytes=gguf_get_tensor_size(g.get(),i);
+        s.offset=gguf_get_data_offset(g.get())+gguf_get_tensor_offset(g.get(),i);
+        require(s.bytes==std::uint64_t(s.rows)*ggml_row_size(ggml_type(s.type),s.cols)&&
+            s.offset<=file_bytes&&s.bytes<=file_bytes-s.offset,"package tensor extent");
+    }
+    return list;
+}
+struct Package{
+    fs::path dir,base,weights;
+    std::string mode;
+    std::vector<Spec> list;
+    std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
+    explicit Package(const fs::path& path):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
+        auto start=Clock::now();
+        std::ifstream f(dir/"package.rct",std::ios::binary);
+        std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
+        require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
+            magic=="RPK1"&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
+            count>0&&count<=217&&file_bytes>0&&file_bytes<=16ull*1024*1024*1024&&selection_bytes<=1024*1024,
+            "invalid RPK1 package manifest");
+        check_digest(base,file_bytes,base_hash);check_digest(dir/"selection.txt",selection_bytes,selection_hash);
+        list=specs(dir/"selection.txt");require(list.size()==count,"package selection extent");
+        for(unsigned j=0;j<count;++j){
+            unsigned id=0;std::uint64_t n=0;std::string hash;
+            require(bool(f>>id>>n>>hash)&&id==list[j].id&&n>0&&n<=256*1024*1024,"package image manifest");
+            check_digest(image_path(weights,id),n,hash);archive_bytes+=n;
+        }
+        require(!(f>>magic),"package trailing data");
+        list=adapt(std::move(list),base);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
+        require(omitted>archive_bytes,"package must save active weight bytes");
+        std::cerr<<"rct_exec_package_verified=yes matrices="<<list.size()<<" mode="<<mode
+            <<" base_file_bytes="<<file_bytes<<" archive_bytes="<<archive_bytes
+            <<" verification_ms="<<ms(start)<<"\n";
+    }
+};
+struct Options{
+    fs::path package;
+    std::string prompt;
+    unsigned limit=128,ctx=512,seed=42;
+    float temperature=0;
+    bool interactive=false,smoke=false,chat=false,help=false;
+};
+static unsigned number(const char* s,unsigned lo,unsigned hi){
+    std::size_t pos=0;auto v=std::stoull(s,&pos);
+    require(pos==std::strlen(s)&&v>=lo&&v<=hi,"invalid integer option");return unsigned(v);
+}
+static Options options(int argc,char** argv){
+    Options o;o.package=fs::absolute(argv[0]).parent_path();
+    for(int i=1;i<argc;++i){
+        std::string a=argv[i];
+        auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
+        if(a=="--package")o.package=val();
+        else if(a=="--prompt")o.prompt=val();
+        else if(a=="--tokens")o.limit=number(val(),1,2048);
+        else if(a=="--ctx")o.ctx=number(val(),512,8192);
+        else if(a=="--seed")o.seed=number(val(),0,UINT32_MAX);
+        else if(a=="--temperature"){
+            std::string v=val();std::size_t n=0;o.temperature=std::stof(v,&n);
+            require(n==v.size()&&std::isfinite(o.temperature)&&o.temperature>=0&&o.temperature<=2,"invalid temperature");
+        }
+        else if(a=="--chat")o.chat=true;
+        else if(a=="--interactive")o.interactive=true;
+        else if(a=="--self-test")o.smoke=true;
+        else if(a=="--help"||a=="-h")o.help=true;
+        else throw std::invalid_argument("unknown executable option: "+a);
+    }
+    require(!(o.smoke&&(!o.prompt.empty()||o.interactive||o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
+    if(o.smoke){o.prompt="Explain why trees need sunlight in two simple sentences.";o.limit=32;o.temperature=0;o.ctx=512;}
+    if(o.prompt.empty()&&!o.smoke)o.interactive=true;
+    return o;
+}
+static void help(){
+    std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
+        <<"              [--ctx N] [--temperature T] [--seed N] [--chat]\n"
+        <<"              [--self-test] [--help]\n"
+        <<"Defaults: package next to executable, greedy sampling, 512-token context, 128 generated tokens.\n"
+        <<"Interactive prompts are independent. --chat applies the model's supported chat template.\n";
+}
+static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
+    require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
+    std::string text=prompt;
+    if(chat){
+        const char* tmpl=llama_model_chat_template(model,nullptr);
+        require(tmpl&&*tmpl,"model has no supported chat template");
+        llama_chat_message msg{"user",prompt.c_str()};
+        std::vector<char> buffer(prompt.size()*2+1024);
+        int n=llama_chat_apply_template(tmpl,&msg,1,true,buffer.data(),int(buffer.size()));
+        require(n>0&&n<=262144,"unsupported chat template");
+        if(std::size_t(n)>buffer.size()){
+            buffer.resize(std::size_t(n)+1);
+            require(llama_chat_apply_template(tmpl,&msg,1,true,buffer.data(),int(buffer.size()))==n,"chat template extent");
+        }
+        text.assign(buffer.data(),n);
+    }
+    auto* v=llama_model_get_vocab(model);std::vector<Token> out(text.size()+64);
+    int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),true,chat);
+    if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),true,chat);}
+    require(n>0,"prompt tokenization");out.resize(n);return out;
+}
+struct Generator{
+    Package& p;
+    roots_rct_omit_state state;
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
+    std::unique_ptr<Whole> native;
+    std::uint64_t logical_bytes=0;
+    explicit Generator(Package& pkg):p(pkg){
+        require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
+        for(auto& s:p.list)state.weights.emplace(s.name,roots_rct_weight_spec{s.rows,s.cols,s.bytes,int(s.type),s.ops});
+        auto start=Clock::now();auto before=free_gpu();
+        {
+            auto prev=roots_rct_omit_set(&state);
+            struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
+            auto path=p.base.string();model=open_model(path.c_str());
+        }
+        require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
+            "package original allocation omission");
+        native=std::make_unique<Whole>(p.list,p.weights);
+        auto after=free_gpu();
+        auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
+        logical_bytes=base_bytes-p.omitted+p.archive_bytes;
+        std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
+            <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
+            <<" load_ms="<<ms(start)<<" original_q8_required=no\n";
+    }
+    unsigned generate(const Options& opt,const std::string& prompt){
+        require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
+        auto input=prompt_tokens(model.get(),prompt,opt.chat);
+        require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
+        auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
+        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
+        require(bool(ctx),"generation context");
+        auto* v=llama_model_get_vocab(model.get());unsigned nv=llama_vocab_n_tokens(v);
+        require(nv>0&&nv<1000000,"generation vocabulary");
+        std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
+        require(bool(sampler),"sampler init");
+        if(opt.temperature==0)llama_sampler_chain_add(sampler.get(),llama_sampler_init_greedy());
+        else{
+            llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_k(40));
+            llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(.95f,1));
+            llama_sampler_chain_add(sampler.get(),llama_sampler_init_temp(opt.temperature));
+            llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(opt.seed));
+        }
+        const auto begin_requests=native->requests;
+        unsigned batches=0;
+        auto decode=[&](std::vector<Token>& batch){
+            auto before=native->requests;native->decode(ctx.get(),batch);++batches;
+            require(native->requests-before==p.list.size(),"generation compressed projection coverage");
+            if(native->audit){
+                for(auto& e:native->entries)require(e.seen==e.s.ops,"generation native audit coverage");
+                native->audit=false;
+                std::cerr<<"rct_exec_native_audit=yes relative_l2="<<native->max_rel<<" audit_host_bytes="<<native->audit_bytes<<"\n";
+            }
+        };
+        auto start=Clock::now();
+        for(std::size_t i=0;i<input.size();i+=128){
+            auto n=std::min<std::size_t>(128,input.size()-i);
+            std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
+        }
+        double prefill=ms(start),decode_ms=0;
+        unsigned generated=0,decoded=0;
+        bool eog=false;
+        std::size_t text_bytes=0;
+        for(unsigned j=0;j<opt.limit;++j){
+            auto* logits=llama_get_logits_ith(ctx.get(),-1);require(logits,"generation logits");
+            for(unsigned k=0;k<nv;++k)require(std::isfinite(logits[k]),"generation nonfinite logits");
+            Token id=llama_sampler_sample(sampler.get(),ctx.get(),-1);
+            require(id>=0&&unsigned(id)<nv,"generation token ID");
+            if(llama_vocab_is_eog(v,id)){eog=true;break;}
+            std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
+            if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
+            require(n>=0&&std::size_t(n)<=b.size(),"token piece conversion");
+            if(n){std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;}
+            ++generated;
+            if(j+1<opt.limit){std::vector<Token> one{id};start=Clock::now();decode(one);decode_ms+=ms(start);++decoded;}
+        }
+        std::cout<<'\n';std::cout.flush();
+        require(native->requests-begin_requests==std::uint64_t(batches)*p.list.size(),"generation final coverage");
+        std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
+            <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
+            <<" decode_tps="<<(decode_ms>0?decoded*1000/decode_ms:0)
+            <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0\n";
+        if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
+        return generated;
+    }
+};
+}
+int main(int argc,char** argv)try{
+    SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
+    auto o=runnable::options(argc,argv);
+    if(o.help){runnable::help();return 0;}
+    llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
+    llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    runnable::Package p(o.package);runnable::Generator run(p);
+    if(o.interactive){
+        std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
+        std::string prompt;
+        while(std::cerr<<"> "&&std::getline(std::cin,prompt)){
+            if(prompt=="/quit")break;
+            if(!prompt.empty())run.generate(o,prompt);
+        }
+    }else run.generate(o,o.prompt);
+    if(o.smoke)std::cerr<<"rct_exec_self_test=yes original_q8_required=no reencoding=no\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"roots-rct: "<<e.what()<<'\n';return 1;}

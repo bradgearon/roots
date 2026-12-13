@@ -577,3 +577,36 @@ paired benchmark, not a production latency guarantee. If no optimized
 mode qualifies, retain legacy. Publish only a local hash-bound runtime
 selection; the executable still defaults to legacy without explicit
 mode selection. No historical benchmark sweeps or automatic retries.
+
+## Running the qualified model as a native executable
+
+The focused worker now builds roots-rct.exe and publishes a versioned
+package in the original model directory under
+roots-rct/Spark-X2.6-4B-hybrid. Its stable run-current.cmd launcher is
+updated only after actual free-running text generation succeeds. The
+manual runtime suite remains available to qualify faster modes. If a
+hash-bound runtime selection is available, package that mode; otherwise
+use the already qualified legacy implementation. No re-encoding, Q8
+teacher model or calibration is used by the executable.
+
+Run run-current.cmd --prompt "Explain why the sky is blue." --tokens 96
+or run-current.cmd for independent interactive prompts (/quit exits).
+The executable supports greedy sampling (default), --temperature,
+--seed, --ctx, --chat (when the pinned model chat template is supported),
+and --package for another verified package directory. Default context
+is 512. Only the previous small teacher-forced quality test is qualified;
+the larger context and sampling options are not separately benchmarked.
+
+The package contains the native executable, Q4/Q6 base GGUF, twelve
+checksum-bound RWM1 archives, original selection metadata, and a
+manifest with SHA-256 of all model inputs. The loader checks hashes,
+adapts shapes/types to the Q4 source, reserves unbacked original tensor
+addresses, and executes the native packed matrices through the existing
+ordered CUDA hook. Warmup audits each native projection and actual
+generation checks per-decode substitution coverage. Normal generation
+streams token text and reports actual tokens, throughput, and VRAM.
+The original Q8 file and Python are not required at inference. The
+base GGUF retains original Q4 payloads on disk even when those
+matrices are omitted from VRAM; this is a runnable model directory, not
+a single self-contained PE with all weights embedded. Existing CUDA
+and MSVC runtime libraries are required. All files remain local.
