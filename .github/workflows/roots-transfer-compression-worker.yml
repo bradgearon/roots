@@ -32,12 +32,7 @@ jobs:
       - name: Build and execute CPU and RTX 5080 CUDA qualification
         run: |
           set "CUDA_VISIBLE_DEVICES="
-          for /f "tokens=1 delims=," %%G in ('nvidia-smi --query-gpu=uuid,name --format=csv^,noheader ^| findstr /C:"RTX 5080"') do set "CUDA_VISIBLE_DEVICES=%%G"
-          if not defined CUDA_VISIBLE_DEVICES (
-            echo RTX 5080 not found
-            exit /b 1
-          )
-          echo Selected RTX 5080
+          set "ROOTS_RCP_REQUIRE_5080=1"
           set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "RCP_CMAKE=cmake"
           if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCP_CMAKE=C:\Program Files\CMake\bin\cmake.exe"

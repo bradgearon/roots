@@ -7,6 +7,18 @@ int main()try{
     int devices=0;const auto status=cudaGetDeviceCount(&devices);
     if(status==cudaErrorNoDevice||status==cudaErrorInsufficientDriver||(!devices&&status==cudaSuccess))return 77;
     gpu::check(status,"device discovery");
+    if(std::getenv("ROOTS_RCP_REQUIRE_5080")){
+        int selected=-1;
+        for(int i=0;i<devices;++i){
+            cudaDeviceProp p{};gpu::check(cudaGetDeviceProperties(&p,i),"RCP1 device properties");
+            if(std::string(p.name).find("RTX 5080")!=std::string::npos&&p.major==12&&p.minor==0){selected=i;break;}
+        }
+        require(selected>=0,"RTX 5080 SM120 not found by CUDA");
+        gpu::check(cudaSetDevice(selected),"RCP1 select RTX 5080");
+    }
+    int selected_device=0;gpu::check(cudaGetDevice(&selected_device),"RCP1 selected device");
+    cudaDeviceProp device_prop{};gpu::check(cudaGetDeviceProperties(&device_prop,selected_device),"RCP1 selected device properties");
+    std::cout<<"device="<<device_prop.name<<" sm="<<device_prop.major<<device_prop.minor<<"\n";
     cudaStream_t stream=nullptr;
     gpu::check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"stream");
     struct guard{cudaStream_t s;~guard(){(void)cudaStreamDestroy(s);}} lifetime{stream};
