@@ -364,4 +364,64 @@ ret;
 }
 )PTX";
 
+inline constexpr const char* audio_layout_ptx=R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry transpose_f32(.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 cols){
+.reg .pred %p<2>;
+.reg .b32 %r<12>;
+.reg .b64 %d<8>;
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[src];
+ld.param.u32 %r0,[rows];
+ld.param.u32 %r1,[cols];
+mov.u32 %r2,%ctaid.x;
+mov.u32 %r3,%tid.x;
+mad.lo.u32 %r4,%r2,256,%r3;
+mul.lo.u32 %r5,%r0,%r1;
+setp.ge.u32 %p0,%r4,%r5;
+@%p0 bra DONE;
+div.u32 %r6,%r4,%r1;
+rem.u32 %r7,%r4,%r1;
+mad.lo.u32 %r8,%r7,%r0,%r6;
+mul.wide.u32 %d2,%r4,4;
+add.u64 %d2,%d1,%d2;
+mul.wide.u32 %d3,%r8,4;
+add.u64 %d3,%d0,%d3;
+ld.global.b32 %r9,[%d2];
+st.global.b32 [%d3],%r9;
+DONE:
+ret;
+}
+.visible .entry channel_store(.param .u64 dst,.param .u64 src,.param .u32 count,.param .u32 cols,.param .u32 stride,.param .u32 offset){
+.reg .pred %p<2>;
+.reg .b32 %r<14>;
+.reg .b64 %d<8>;
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[src];
+ld.param.u32 %r0,[count];
+ld.param.u32 %r1,[cols];
+ld.param.u32 %r2,[stride];
+ld.param.u32 %r3,[offset];
+mov.u32 %r4,%ctaid.x;
+mov.u32 %r5,%tid.x;
+mad.lo.u32 %r6,%r4,256,%r5;
+setp.ge.u32 %p0,%r6,%r0;
+@%p0 bra DONE;
+div.u32 %r7,%r6,%r1;
+rem.u32 %r8,%r6,%r1;
+mad.lo.u32 %r9,%r7,%r2,%r8;
+add.u32 %r9,%r9,%r3;
+mul.wide.u32 %d2,%r6,4;
+add.u64 %d2,%d1,%d2;
+mul.wide.u32 %d3,%r9,4;
+add.u64 %d3,%d0,%d3;
+ld.global.b32 %r10,[%d2];
+st.global.b32 [%d3],%r10;
+DONE:
+ret;
+}
+)PTX";
+
 }
