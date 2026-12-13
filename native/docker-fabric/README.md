@@ -522,3 +522,75 @@ v0.8 hardware baseline: all eight jobs behaved as expected, 1024-region
 fill took 0.265873 ms elapsed, full 64 MiB GPU check 0.208924 ms elapsed
 with eight-byte readback, failed mutation reported exactly two mismatches
 and rollback preserved the original. v0.9 GPU measurements are pending.
+
+## Completion-gated stream graphs (v0.10)
+
+Explicit graph scopes admit consecutive fill, affine/repeat, reduction
+to register, register addition and register-driven memory operations.
+For example, after allocating and initializing x, y and z:
+
+    graph.begin
+    reduce.range x 0 8 r0
+    reduce.range y 0 8 r1
+    reg.add r2 r0 r1
+    exec.reg z mul r2
+    reduce z r3
+    graph.submit
+    return r3
+
+The compiler partitions source-ordered commands into stages on overlapping
+memory read/write dependencies, SSA register dependencies and the 1024
+descriptor limit per stage. A graph is limited to 8192 descriptors in
+total. Disjoint commands can share a stage, including independent
+reductions to different slots and register-only arithmetic. The compiler
+does not globally reorder source commands. Lifetime changes, GEMM,
+publication and assertions/returns remain outside the graph. The
+existing initialization, budget and immutable range validation apply.
+No nested or empty scopes.
+
+CUDA validates every binding and all stage aliases before submission.
+A private register bank is created only when needed, with the same
+512-byte payload budget accounting as v0.9. The graph's trusted
+32-byte descriptors are uploaded together from reusable pinned host
+staging to a reusable device table. The runtime queues initialization
+of newly defined reduction slots and heterogeneous stage kernels in
+one nonblocking CUDA stream. Stage kernels consume the resident
+register bank directly; the stream orders producer/consumer stages.
+One terminal event is recorded and synchronized before the Fabric
+lock and backing lifetimes are released. There is no intermediate
+host synchronization or scalar readback within a successful graph.
+Explicit return/reg.check and outside-scope assertions retire afterward.
+On an enqueue/completion error the stream must drain before cleanup;
+if completion cannot be established the process fails closed.
+
+Graph scratch is bounded to 256 KiB device descriptor storage plus
+256 KiB pinned host storage, outside the payload budget. The module,
+stream, event and scratch are context-resident. Descriptors are rebuilt
+and uploaded for each graph; no raw pointer is exposed to clients.
+The runtime still executes jobs serially and waits at the graph boundary.
+This is a stream-ordered execution graph, not a cached CUgraph/CUgraphExec
+instance, multi-stream scheduling, or asynchronous multi-job service.
+Existing mixed batches and standalone register operations are unchanged.
+RAM and ROOTS_FABRIC_SERIAL_SEGMENTS=1 execute graph instructions serially.
+
+Build roots-fabric:v10 and start a dedicated owner with at least 65 MiB
+payload budget. Run:
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-graphs.sh roots-fabric:v10 "$sock10"
+
+The first smoke program executes nine commands over six stages with
+25 descriptors, one completion wait and zero intermediate scalar readback.
+A second register-only graph uses the first graph's live slots.
+The qualification checks 1024-region independent reductions, a graph
+with 8192 descriptors on CUDA, register width semantics, sparse commits,
+failed assertion rollback and reclamation. RAM CI covers the numerical
+reference and compiler capacity checks. For an A/B comparison run a
+fresh owner with ROOTS_FABRIC_SERIAL_SEGMENTS=1 and invoke the script with
+ROOTS_GRAPH_SERIAL=1 (the maximum-capacity CUDA-specific case is skipped).
+Compare owner elapsed_ms and separate first-use setup from warm execution.
+enqueue_ms and wait_ms are host wall durations, not isolated GPU kernel time.
+
+v0.9 RTX 5080 baseline: nine jobs passed, a 64 MiB/1024-region reduction
+into a register reported 0.072041 ms, all intermediate register readbacks
+were zero, and a sparse transaction committed while preserving untouched
+segments. v0.10 hardware results remain pending.
