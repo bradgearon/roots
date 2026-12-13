@@ -20,6 +20,9 @@ int main(){
         if(fmt.values==32&&src.find("and.b32 %r8,%r7,31;")==std::string::npos)return 1;
         auto tiled=t::cuda_detail::tiled_projection_ptx(type,4);
         auto wmma=t::cuda_detail::packed_wmma_ptx(type);
+        auto wide=t::cuda_detail::tiled_projection_ptx(type,16);
+        auto shared=t::cuda_detail::shared_wmma_ptx(type);
+        if(wide.find("SKIP_15:")==std::string::npos||wide.find("shfl.sync.bfly.b32")==std::string::npos||shared.find("tile_a[1024]")==std::string::npos)return 1;
         if(tiled.find("SKIP_3:")==std::string::npos||wmma.find("wmma.mma.sync.aligned.row.col")==std::string::npos)return 1;
     }
     std::cout<<"CUDA tensor PTX generation contract passed (not driver JIT)\n";

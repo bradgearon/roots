@@ -3,7 +3,7 @@
 #include <algorithm>
 namespace roots::memory::compute::tensor {
 // The full program is bounded independently from individual kernel launches.
-enum class projection_policy { automatic, generic, tiled, tensor_fp16 };
+enum class projection_policy { automatic, generic, tiled, tensor_fp16, tiled8, tiled16, tensor_shared, specialized_gemv };
 enum class projection_route { generic, specialized_gemv, tiled, tensor_fp16 };
 struct execution_options {
     projection_policy projection=projection_policy::automatic;
@@ -11,6 +11,7 @@ struct execution_options {
     bool parallel_rows=true;
     bool graph=false;
     bool fuse_projection_activation=true;
+    bool tune_gemv=false;
 };
 struct projection_chunk {uint32_t first,blocks;};
 struct projection_plan {
@@ -25,12 +26,17 @@ inline projection_plan plan_projection(q4_geometry s,dtype type,execution_option
         uint64_t(s.n)*s.k>max_work||!opts.launch_mac_budget||opts.launch_mac_budget>max_work)
         throw std::invalid_argument("packed projection geometry or launch budget");
     projection_plan p{projection_route::generic,1,1,128,{}};
-    if(opts.projection==projection_policy::tensor_fp16){
+    if(opts.projection==projection_policy::tensor_fp16||opts.projection==projection_policy::tensor_shared){
         if(!tensor_capable||s.m%16||s.n%16||s.k%16)
             throw std::invalid_argument("explicit FP16 Tensor Core projection requires 16-aligned dimensions and WMMA");
-        p={projection_route::tensor_fp16,16,16,32,{}};
-    }else if(opts.projection==projection_policy::automatic&&s.m==1&&(type==dtype::q4_k||type==dtype::q6_k)){
+        const bool shared=opts.projection==projection_policy::tensor_shared;
+        if(shared&&s.m%32)throw std::invalid_argument("shared WMMA requires M divisible by 32");
+        p={projection_route::tensor_fp16,shared?32u:16u,16,shared?64u:32u,{}};
+    }else if(opts.projection==projection_policy::specialized_gemv||(opts.projection==projection_policy::automatic&&s.m==1&&(type==dtype::q4_k||type==dtype::q6_k))){
+        if(s.m!=1||(type!=dtype::q4_k&&type!=dtype::q6_k))throw std::invalid_argument("specialized GEMV geometry/format");
         p={projection_route::specialized_gemv,1,1,256,{}};
+    }else if(opts.projection==projection_policy::tiled8||opts.projection==projection_policy::tiled16){
+        p={projection_route::tiled,opts.projection==projection_policy::tiled8?8u:16u,1,128,{}};
     }else if(opts.projection==projection_policy::tiled||(opts.projection==projection_policy::automatic&&s.m>=4&&uint64_t(s.k)*4<=opts.launch_mac_budget)){
         p={projection_route::tiled,4,1,128,{}};
     }else if(opts.projection!=projection_policy::automatic&&opts.projection!=projection_policy::generic)

@@ -486,6 +486,10 @@ int main(int argc,char** argv){
             tile.p.code={{op::matmul_quantized,y,a,w}};
             t::execution_options opts;opts.projection=t::projection_policy::tiled;opts.launch_mac_budget=4096;
             (void)run(tile,"tiled_tail",opts);
+            opts.launch_mac_budget=8192;opts.projection=t::projection_policy::tiled8;
+            (void)run(tile,"tiled8_tail",opts);
+            opts.projection=t::projection_policy::tiled16;
+            (void)run(tile,"tiled16_tail",opts);
         }
         // Explicit WMMA: inputs and decoded weights exactly representable in FP16.
         fixture wm;
@@ -500,6 +504,18 @@ int main(int argc,char** argv){
         if(major>=7)(void)run(wm,"packed_wmma",tc);
 #else
         (void)run(wm,"packed_wmma",tc);
+#endif
+        // Shared decoded weight tile, two independent WMMA warps.
+        fixture sw;
+        auto ww2=sw.add(t::dtype::q6_k,32,256,false),wa2=sw.add(t::dtype::f32,32,256,false),wy2=sw.add(t::dtype::f32,32,32,true);
+        for(unsigned k=0;k<32;++k)sw.packed_block(ww2,k,k+1,0x1c00);
+        for(unsigned k=0;k<32*256;++k)sw.f32(wa2,k,float(int(k%13)-6)/64);
+        sw.p.code={{op::matmul_quantized,wy2,wa2,ww2}};
+        tc.projection=t::projection_policy::tensor_shared;tc.launch_mac_budget=131072;
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        if(major>=7)(void)run(sw,"shared_wmma",tc);
+#else
+        (void)run(sw,"shared_wmma",tc);
 #endif
         std::vector<t::ggml_tensor_metadata> md{
             {12,{256,3,1,1},{144,144,432,432},{1,0,432}},

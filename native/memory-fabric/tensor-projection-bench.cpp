@@ -48,12 +48,14 @@ int main(int argc,char** argv){
         CUdevice dev=0;int major=0;native_cuda_check(cuDeviceGet(&dev,0),"benchmark device");
         native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,dev),"benchmark capability");
         std::cout<<std::fixed<<std::setprecision(5);
-        for(auto policy:{t::projection_policy::generic,t::projection_policy::automatic,t::projection_policy::tiled,t::projection_policy::tensor_fp16}){
-            if(policy==t::projection_policy::tiled&&m<2)continue;
+        for(auto policy:{t::projection_policy::generic,t::projection_policy::automatic,t::projection_policy::tiled,t::projection_policy::tiled8,t::projection_policy::tiled16,t::projection_policy::tensor_fp16,t::projection_policy::tensor_shared}){
+            if((policy==t::projection_policy::tiled||policy==t::projection_policy::tiled8||policy==t::projection_policy::tiled16)&&m<2)continue;
+            if((policy==t::projection_policy::tiled8||policy==t::projection_policy::tiled16)&&major<7)continue;
+            if(policy==t::projection_policy::tensor_shared&&(major<7||m%32||n%16||k%16))continue;
             if(policy==t::projection_policy::tensor_fp16&&(major<7||m%16||n%16||k%16))continue;
-            const char* route=policy==t::projection_policy::automatic?"auto":policy==t::projection_policy::generic?"generic":policy==t::projection_policy::tiled?"tiled":"tensor_fp16";
+            const char* route=policy==t::projection_policy::automatic?"auto":policy==t::projection_policy::generic?"generic":policy==t::projection_policy::tiled?"tiled4":policy==t::projection_policy::tiled8?"tiled8":policy==t::projection_policy::tiled16?"tiled16":policy==t::projection_policy::tensor_shared?"tensor_shared":"tensor_fp16";
             for(bool graph:{false,true}){
-                t::execution_options opts;opts.projection=policy;opts.graph=graph;
+                t::execution_options opts;opts.projection=policy;opts.graph=graph;opts.tune_gemv=policy==t::projection_policy::automatic&&m==1;
                 for(int trial=0;trial<4;++trial){
                     auto stats=exec.execute(f,p,bindings,t::cuda_route::interpreter,true,opts);
                     double error=0;
@@ -67,6 +69,7 @@ int main(int argc,char** argv){
                     std::cout<<"format="<<name<<" m="<<m<<" n="<<n<<" k="<<k<<" route="<<route
                         <<" graph="<<graph<<" trial="<<trial<<" launches="<<stats.launches<<" graph_hits="<<stats.graph_hits
                         <<" gemv="<<stats.specialized_gemv<<" tiled="<<stats.tiled_gemm<<" tensor="<<stats.packed_tensor
+                        <<" tune_hits="<<stats.tune_hits<<" tune_misses="<<stats.tune_misses<<" tune_ms="<<stats.tune_ms
                         <<" chunks="<<stats.projection_chunks<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                         <<" packed_GBps="<<(stats.kernel_ms?double(wb)/stats.kernel_ms/1e6:0)
                         <<" effective_TFLOPS="<<(stats.kernel_ms?2.0*m*n*k/stats.kernel_ms/1e9:0)

@@ -8,6 +8,7 @@
 #include "quantized-cuda-gemv.h"
 #include "tensor-cuda-graph.h"
 #include <map>
+#include <tuple>
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
 // Only a trusted owner can bind symbolic IDs to Fabric allocations.
@@ -17,6 +18,8 @@ struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
     size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0;
+    size_t tune_hits=0,tune_misses=0;
+    double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
     size_t graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
@@ -30,7 +33,8 @@ class cuda_executor {
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
     kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,rms_parallel_,soft_parallel_;
-    std::map<std::pair<dtype,projection_route>,kernel> projection_kernels_;
+    std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
+    std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
@@ -156,17 +160,59 @@ class cuda_executor {
         catch(...){(void)cuModuleUnload(next.module);throw;}
         k=next;return k.function;
     }
-    CUfunction projection_kernel(dtype type,projection_route route){
+    CUfunction projection_kernel(dtype type,projection_route route,uint32_t tile){
         if(route==projection_route::specialized_gemv){
             if(type==dtype::q4_k)return load_matrix(gemv_q4_,quantized::q4_ptx,"q4_gemv");
             if(type==dtype::q6_k)return load_matrix(gemv_q6_,quantized::q6_ptx,"q6_gemv");
             throw std::invalid_argument("specialized GEMV format");
         }
-        auto& k=projection_kernels_[{type,route}];
+        auto& k=projection_kernels_[{type,route,tile}];
         if(k.function)return k.function;
-        auto source=route==projection_route::tensor_fp16?cuda_detail::packed_wmma_ptx(type):
-            cuda_detail::tiled_projection_ptx(type,route==projection_route::tiled?4:1);
-        return load_matrix(k,source.c_str(),route==projection_route::tensor_fp16?"project_wmma":"project_tiled");
+        auto source=route==projection_route::tensor_fp16?(tile==32?cuda_detail::shared_wmma_ptx(type):cuda_detail::packed_wmma_ptx(type)):
+            cuda_detail::tiled_projection_ptx(type,tile);
+        return load_matrix(k,source.c_str(),route==projection_route::tensor_fp16?(tile==32?"project_wmma_shared":"project_wmma"):"project_tiled");
+    }
+    // Tune only standalone GEMV with ready inputs, using private device
+    // output. No mutation of caller destinations or host payload transfers.
+    projection_policy tune_gemv(q4_geometry s,dtype type,CUdeviceptr a,CUdeviceptr b,
+                                execution_options opts,cuda_stats& out){
+        auto key=std::make_tuple(type,s.n,s.k,opts.launch_mac_budget);
+        auto hit=gemv_tuning_.find(key);
+        if(hit!=gemv_tuning_.end()){++out.tune_hits;return hit->second;}
+        if(uint64_t(s.n)*s.k>max_work||s.n>65536)return projection_policy::automatic;
+        auto begin=clock::now();++out.tune_misses;
+        CUdeviceptr scratch=0;
+        native_cuda_check(cuMemAlloc(&scratch,uint64_t(s.n)*4),"GEMV tuning scratch");
+        auto best=projection_policy::generic;float best_ms=std::numeric_limits<float>::infinity();
+        try{
+            for(auto policy:{projection_policy::generic,projection_policy::specialized_gemv}){
+                opts.projection=policy;auto plan=plan_projection(s,type,opts);
+                auto fn=projection_kernel(type,plan.route,plan.token_tile);
+                std::vector<float> times;
+                for(unsigned trial=0;trial<4;++trial){
+                    native_cuda_check(cuEventRecord(start_,stream_),"GEMV tune start");
+                    for(auto chunk:plan.chunks){
+                        if(plan.route==projection_route::specialized_gemv){
+                            auto w=b+uint64_t(chunk.first)*storage_bytes(type,s.k),d=scratch+uint64_t(chunk.first)*4;
+                            void* args[]={&w,&a,&d,&s.k};
+                            native_cuda_check(cuLaunchKernel(fn,chunk.blocks,1,1,plan.threads,1,1,0,stream_,args,nullptr),"tune specialized GEMV");
+                        }else{
+                            void* args[]={&scratch,&a,&b,&s.m,&s.n,&s.k,&chunk.first};
+                            native_cuda_check(cuLaunchKernel(fn,chunk.blocks,1,1,plan.threads,1,1,0,stream_,args,nullptr),"tune generic GEMV");
+                        }
+                    }
+                    native_cuda_check(cuEventRecord(stop_,stream_),"GEMV tune stop");
+                    native_cuda_check(cuEventSynchronize(stop_),"GEMV tune retire");
+                    float elapsed=0;native_cuda_check(cuEventElapsedTime(&elapsed,start_,stop_),"GEMV tune time");
+                    if(trial)times.push_back(elapsed);
+                }
+                std::sort(times.begin(),times.end());
+                if(times[1]<best_ms){best_ms=times[1];best=policy;}
+            }
+        }catch(...){if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();(void)cuMemFree(scratch);throw;}
+        native_cuda_check(cuMemFree(scratch),"free GEMV tuning scratch");
+        if(gemv_tuning_.size()>=128)gemv_tuning_.clear();
+        gemv_tuning_.emplace(key,best);out.tune_ms+=ms(begin);return best;
     }
     CUfunction parallel_row_kernel(op code){
         auto& k=code==op::rmsnorm?rms_parallel_:soft_parallel_;
@@ -319,10 +365,21 @@ public:
                 }
                 if(quantized_matmul(i.code)){
                     auto type=reg(p,i.b).type;
-                    auto q=plan_projection(quant_geometry(p,i),type,options,major>=7&&ptr[i.dst]%32==0);
+                    auto geometry=quant_geometry(p,i);
+                    auto selected=options;
+                    if(options.projection==projection_policy::automatic&&geometry.m==1&&(type==dtype::q4_k||type==dtype::q6_k)){
+                        auto key=std::make_tuple(type,geometry.n,geometry.k,options.launch_mac_budget);
+                        auto hit=gemv_tuning_.find(key);
+                        if(hit!=gemv_tuning_.end()){selected.projection=hit->second;++out.tune_hits;}
+                        else if(options.tune_gemv&&p.code.size()==1)
+                            selected.projection=tune_gemv(geometry,type,ptr[i.a],ptr[i.b],options,out);
+                    }
+                    if(major<7&&(selected.projection==projection_policy::tiled8||selected.projection==projection_policy::tiled16))
+                        throw std::invalid_argument("wide tiled projection requires SM70");
+                    auto q=plan_projection(geometry,type,selected,major>=7&&ptr[i.dst]%32==0);
                     total_projection_chunks+=q.chunks.size();
                     if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
-                    auto fn=projection_kernel(type,q.route);
+                    auto fn=projection_kernel(type,q.route,q.token_tile);
                     projections[index]=std::move(q);kernels.push_back(fn);continue;
                 }
                 if(options.parallel_rows&&(i.code==op::rmsnorm||i.code==op::softmax)){
