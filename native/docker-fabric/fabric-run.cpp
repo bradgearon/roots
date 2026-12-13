@@ -232,7 +232,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
         }
         try{
             auto start=clock_type::now();std::ostringstream metrics;
-            if(ram&&cpu.fusion&&c.aot_reduce_pair){
+            if(ram&&cpu.fusion&&c.aot_reduce_pair&&((cpu.avx2&&c.cpu_fused)||!cpu.scalar||!c.cpu_affine)){
                 const auto& reduction=p.commands.at(index+1);
                 if(!bank)bank.emplace(memory.allocate(hw,ca::register_bytes));
                 std::vector<fabric::native_binding> bindings;
