@@ -88,7 +88,11 @@ def main():
     p.add_argument("--spec",action="store_true")
     p.add_argument("--draft",type=Path,help="Compatible draft GGUF, runs on CPU")
     p.add_argument("--draft-max",type=int,default=8)
-    p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU allocation control")
+    p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
+    p.add_argument("--host-visible-vram",choices=("default","allow","disable"),default="default",
+                   help="Independently control Vulkan host-visible VRAM; default preserves legacy behavior")
+    p.add_argument("--batch",type=int,default=256,help="Logical prompt batch")
+    p.add_argument("--ubatch",type=int,default=128,help="Physical prompt microbatch")
     p.add_argument("--original-host",action="store_true",help="Load pinned weights from original instead of stripes")
     p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
@@ -128,6 +132,12 @@ def main():
     elif a.chat_max_tokens is not None or a.chat_seed is not None or a.request_index:
         p.error("chat options require a saved request")
     native=a.placement=="native"
+    if not 1<=a.ubatch<=a.batch<=a.context:
+        p.error("require 1 <= ubatch <= batch <= context")
+    if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
+        p.error("host-visible VRAM policy requires Vulkan")
+    disable_visible=(a.host_visible_vram=="disable" or
+                     (a.host_visible_vram=="default" and not a.mapped_gpu and not a.normal_engine))
     if a.shared_storage and (not native or a.normal_engine or not a.striped_cpu or a.original_host or a.mapped_gpu or a.gpu_layers=="0"):
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.shared_storage: a.parallel_host=True
@@ -250,7 +260,7 @@ def main():
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
                WDS_NVME_LOAD_LAYER_ORDER="1" if a.load_order=="layer" else "0")
-    if not a.mapped_gpu and not a.normal_engine: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
+    if disable_visible: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     if a.normal_engine:
         # The control engine may itself be a Roots build. Disable every
         # custom path, including striped host loading and sector allocation.
@@ -263,7 +273,7 @@ def main():
     cmd=[str(a.engine),"-m",str(a.model),"--device",a.device,"-ngl",gpu_layers,
          "--split-mode","none","--main-gpu","0","--fit",fit,"--load-mode","mmap",
          "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
-         "-b","256","-ub","128","--cache-ram","0","--spec-type","draft-simple" if a.draft else "ngram-mod" if a.spec else "none",
+         "-b",str(a.batch),"-ub",str(a.ubatch),"--cache-ram","0","--spec-type","draft-simple" if a.draft else "ngram-mod" if a.spec else "none",
          "--sleep-idle-seconds","-1","--host","127.0.0.1","--port",str(port),
          "--api-key",secret,"--no-webui"]
     if a.spec: cmd += ["--spec-ngram-mod-n-max",str(a.draft_max)]
@@ -302,7 +312,10 @@ def main():
                   host_storage_inflight_mib_per_lane_requested=a.host_storage_inflight_mib)
     report.update(storage_depth_requested=a.storage_depth,storage_chunk_kib_requested=a.storage_chunk_kib,
                   storage_inflight_mib_requested=a.storage_inflight_mib,striped_schedule_requested=a.striped_schedule,
-                  gpu_timestamps_requested=a.gpu_timestamps)
+                  gpu_timestamps_requested=a.gpu_timestamps,
+                  batch_requested=a.batch,ubatch_requested=a.ubatch,
+                  host_visible_vram_requested=a.host_visible_vram,
+                  host_visible_vram_disabled=disable_visible)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
