@@ -34,6 +34,8 @@ static void prepared_fixture(){
         require(n&&rfc_context_log(raw,log.data(),n)==n,"prepared log");
         const std::string_view detail(log.data());
         if(enabled("ROOTS_RFC_REQUIRE_PREPARED"))require(detail.find("prepared_plan=yes")!=std::string_view::npos,"prepared fixture route");
+        if(enabled("ROOTS_RFC_REQUIRE_INTERPRETED"))require(detail.find("prepared_plan=yes")==std::string_view::npos,"legacy fixture route");
+        if(enabled("ROOTS_RFC_REQUIRE_SYNC_READBACK"))require(detail.find("async_scalar_readback=yes")==std::string_view::npos,"legacy scalar retrieval");
         if(enabled("ROOTS_RFC_REQUIRE_ASYNC_READBACK")){
             require(detail.find("async_scalar_readback=yes")!=std::string_view::npos,"async scalar route");
             require(detail.find("scalar_readback_bytes=16")!=std::string_view::npos,"two noncontiguous scalar slots");
