@@ -14,4 +14,5 @@ check.range x 0 4 4126639793
 check.range x 4 4 4126639794
 check.range x 8 1048568 4126639792
 free x
+reg.check r0 8253279587
 return r0
