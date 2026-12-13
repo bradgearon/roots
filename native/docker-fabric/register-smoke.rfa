@@ -1,0 +1,24 @@
+# Intermediate scalar values stay in the device register bank.
+alloc.segmented x 1 64
+alloc y 1
+alloc z 1
+batch.begin
+fill x 7
+fill y 3
+fill z 2
+batch.submit
+reduce.range x 65532 8 r0
+reduce.range y 0 8 r1
+reg.add r2 r0 r1
+exec.reg z mul r2
+exec.reg.range z 4 4 add r0
+reduce z r3
+batch.begin
+check.range z 0 4 40
+check.range z 4 4 54
+check.range z 8 1048568 40
+batch.submit
+free x
+free y
+free z
+return r3
