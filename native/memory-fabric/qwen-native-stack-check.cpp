@@ -1,0 +1,175 @@
+#include "tensor-audio.h"
+#include "tensor-cuda-executor.h"
+#include "tensor-ggml-lowering.h"
+#include "gguf-cuda-range-loader.h"
+#include <fstream>
+#include <iostream>
+#include <chrono>
+#include <iomanip>
+using namespace roots::memory;
+namespace t=compute::tensor;
+namespace a=t::audio;
+static void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
+struct reader{
+    std::ifstream f;uint64_t remaining;
+    explicit reader(const std::filesystem::path& p):f(p,std::ios::binary),remaining(std::filesystem::file_size(p)){require(bool(f),"open Qwen fixture");}
+    void read(void* p,uint64_t n){require(n<=remaining&&n<=uint64_t(INT64_MAX)&&bool(f.read(static_cast<char*>(p),std::streamsize(n))),"truncated Qwen fixture");remaining-=n;}
+    uint32_t u32(){unsigned char b[4];read(b,4);return uint32_t(b[0])|uint32_t(b[1])<<8|uint32_t(b[2])<<16|uint32_t(b[3])<<24;}
+    uint64_t u64(){uint64_t lo=u32();return lo|(uint64_t(u32())<<32);}
+    float scalar(){uint32_t bits=u32();float x;std::memcpy(&x,&bits,4);return x;}
+    std::vector<float> floats(uint64_t n){std::vector<float> v(host_size(n));read(v.data(),n*4);for(float x:v)require(std::isfinite(x),"nonfinite Qwen fixture");return v;}
+};
+struct object{
+    uint64_t bytes,offset=0;bool source=false,writable=false;
+    std::vector<float> initial;
+    address allocation{};
+};
+int main(int argc,char** argv){
+    int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
+    try{
+        require(argc==4,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT");
+        const auto model=std::filesystem::u8path(argv[1]);auto size=std::filesystem::file_size(model);
+        reader r(std::filesystem::u8path(argv[2]));char magic[8];r.read(magic,8);require(!std::memcmp(magic,"RFQST01",8),"Qwen fixture magic");
+        const uint64_t rows=r.u32(),d=r.u32(),ff=r.u32(),nq=r.u32(),nk=r.u32(),hd=r.u32(),layers=r.u32(),vocab=r.u32();
+        const float eps=r.scalar(),theta=r.scalar();const auto repeat=std::stoul(argv[3]);
+        require(rows&&rows<=8&&d&&d<=4096&&ff&&ff<=32768&&nq&&nq<=64&&nk&&nk<=nq&&nq%nk==0&&hd&&hd<=256&&hd%2==0&&layers&&layers<=48&&vocab&&vocab<=65536&&repeat&&repeat<=100&&std::isfinite(eps)&&eps>0&&std::isfinite(theta)&&theta>0,"Qwen geometry");
+        const uint64_t qw=nq*hd,kw=nk*hd;
+        t::program p;p.register_budget=t::max_batch_registers;p.work_budget=t::max_program_work;
+        std::vector<object> objects;
+        struct oracle{uint16_t reg;std::vector<float> expected;};
+        std::vector<oracle> checks;
+        auto allocate=[&](t::dtype type,uint64_t nr,uint64_t nc,std::vector<float> data={},bool rank1=false,bool source=false,uint64_t offset=0){
+            require(p.registers.size()<p.register_budget&&nr&&nc&&nr<=t::max_work/nc,"Qwen allocation geometry");
+            auto bytes=t::storage_bytes(type,nr*nc);
+            auto id=uint16_t(p.registers.size());
+            bool writable=!source&&data.empty();
+            require(source||writable||data.size()==nr*nc,"Qwen input geometry");
+            p.registers.push_back({{objects.size()+1,0,bytes},type,uint8_t(rank1?1:2),
+                rank1?std::array<uint64_t,4>{nc,0,0,0}:std::array<uint64_t,4>{nr,nc,0,0}});
+            objects.push_back({bytes,offset,source,writable,std::move(data)});
+            return id;
+        };
+        auto out=[&](uint64_t nr,uint64_t nc){return allocate(t::dtype::f32,nr,nc);};
+        auto norm=[&](uint16_t input,uint64_t nr,uint64_t nc){
+            auto weight=allocate(t::dtype::f32,1,nc,r.floats(nc),true),dest=out(nr,nc);
+            a::emit(p,t::op::rmsnorm,dest,input,weight,eps);return dest;
+        };
+        auto projection=[&](uint16_t input,uint64_t n){
+            auto iv=t::reg(p,input);auto k=iv.shape[1],m=iv.shape[0];
+            auto type=t::ggml_dtype(r.u32());auto offset=r.u64(),bytes=r.u64();
+            require((type==t::dtype::f32||type==t::dtype::f16||type==t::dtype::q8_0)&&bytes==t::storage_bytes(type,n*k)&&(!t::is_quantized(type)||k%32==0),"Qwen projection format");
+            check_range(size,offset,bytes);
+            auto w=allocate(type,n,k,{},false,true,offset),dest=out(m,n);
+            auto op=type==t::dtype::f16?t::op::matmul_f16_weight:type==t::dtype::f32?t::op::matmul_f32_t:t::op::matmul_quantized;
+            a::emit(p,op,dest,input,w);return dest;
+        };
+        auto rope_table=[&](uint64_t heads){
+            std::vector<float> table(rows*heads*hd);
+            for(uint64_t pos=0;pos<rows;++pos)for(uint64_t h=0;h<heads;++h)for(uint64_t j=0;j<hd/2;++j){
+                double angle=double(pos)*std::pow(double(theta),-2.0*double(j)/double(hd));
+                auto index=(pos*heads+h)*hd+2*j;table[index]=float(std::cos(angle));table[index+1]=float(std::sin(angle));
+            }
+            return allocate(t::dtype::f32,rows*heads,hd,std::move(table));
+        };
+        auto qtable=rope_table(nq),ktable=rope_table(nk);
+        auto qk=[&](uint16_t input,uint64_t heads,uint16_t table){
+            auto heads_view=a::slice(p,input,0,rows*heads*hd,rows*heads,hd);
+            auto normalized=norm(heads_view,rows*heads,hd);
+            auto rotated=out(rows*heads,hd);
+            a::emit(p,t::op::rope_split,rotated,normalized,table);
+            return a::slice(p,rotated,0,rows*heads*hd,rows,heads*hd);
+        };
+        auto expand_kv=[&](uint16_t input){
+            if(nq==nk)return input;
+            auto result=out(rows,qw);
+            for(uint64_t i=0;i<rows;++i)for(uint64_t h=0;h<nq;++h){
+                auto src=a::slice(p,input,i*kw+(h/(nq/nk))*hd,hd);
+                auto dst=a::slice(p,result,i*qw+h*hd,hd);
+                a::emit(p,t::op::copy,dst,src);
+            }
+            return result;
+        };
+        auto attention=[&](uint16_t q,uint16_t k,uint16_t v){
+            auto dest=out(rows,qw);
+            for(uint64_t pos=0;pos<rows;++pos){
+                auto packed=out(1+2*(pos+1),qw);
+                auto qsrc=a::slice(p,q,pos*qw,qw,1,qw);
+                auto ksrc=a::slice(p,k,0,(pos+1)*qw,pos+1,qw);
+                auto vsrc=a::slice(p,v,0,(pos+1)*qw,pos+1,qw);
+                auto qdst=a::slice(p,packed,0,qw,1,qw);
+                auto kdst=a::slice(p,packed,qw,(pos+1)*qw,pos+1,qw);
+                auto vdst=a::slice(p,packed,(pos+2)*qw,(pos+1)*qw,pos+1,qw);
+                auto dst=a::slice(p,dest,pos*qw,qw,1,qw);
+                a::emit(p,t::op::copy,qdst,qsrc);a::emit(p,t::op::copy,kdst,ksrc);a::emit(p,t::op::copy,vdst,vsrc);
+                a::emit(p,t::op::attention_window,dst,packed,t::none,float(nq));
+            }
+            return dest;
+        };
+        auto residual=[&](uint16_t input,uint16_t delta){auto dest=out(rows,d);a::emit(p,t::op::add,dest,input,delta);return dest;};
+        auto x=allocate(t::dtype::f32,rows,d,r.floats(rows*d));
+        for(uint64_t layer=0;layer<layers;++layer){
+            auto h=norm(x,rows,d);
+            auto q=projection(h,qw),k=projection(h,kw),v=projection(h,kw);
+            q=qk(q,nq,qtable);k=qk(k,nk,ktable);
+            k=expand_kv(k);v=expand_kv(v);
+            x=residual(x,projection(attention(q,k,v),d));
+            h=norm(x,rows,d);
+            auto gate=projection(h,ff),up=projection(h,ff);
+            a::emit(p,t::op::silu,gate,gate);
+            a::emit(p,t::op::mul,gate,gate,up);
+            x=residual(x,projection(gate,d));
+            checks.push_back({x,r.floats(rows*d)});
+        }
+        auto hidden=norm(x,rows,d);
+        auto last=a::slice(p,hidden,(rows-1)*d,d,1,d);
+        auto logits=projection(last,vocab);
+        checks.push_back({hidden,r.floats(rows*d)});checks.push_back({logits,r.floats(vocab)});
+        auto token=out(1,1);a::emit(p,t::op::argmax_token,token,logits);
+        require(!r.remaining,"Qwen fixture trailing bytes");
+        auto work=t::validate(p);auto scheduled=t::schedule_subgraph(p);
+        auto ctx=std::make_shared<native_cuda_context>();fabric mem;
+        uint64_t total=0;for(const auto& o:objects)total+=o.bytes;
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
+        striped::file file(model,false);gguf_cuda_range_loader loader(ctx);
+        std::vector<t::cuda_binding> bindings;
+        const auto start=std::chrono::steady_clock::now();
+        for(size_t i=0;i<objects.size();++i){
+            auto& o=objects[i];o.allocation=mem.allocate("gpu",o.bytes);
+            if(o.source)loader.load(mem,o.allocation,o.bytes,file,o.offset,size);
+            else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
+            bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
+        }
+        std::cout<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
+            <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
+        t::cuda_executor::prepared_graph prepared;
+        for(unsigned i=0;i<repeat;++i){
+            t::cuda_stats stats{};
+            if(!prepared.ready()||!exec.replay(mem,prepared,stats))
+                stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts,nullptr,&prepared);
+            require(!stats.payload_h2d&&!stats.payload_d2h,"Qwen execution payload transfer");
+            if(i==0||i+1==repeat){
+                for(size_t j=0;j<checks.size();++j){
+                    const auto& c=checks[j];auto view=t::reg(p,c.reg);
+                    std::vector<float> actual(c.expected.size());
+                    mem.download(fabric::offset(objects.at(view.address.object-1).allocation,view.address.offset),actual.data(),view.address.bytes);
+                    double sse=0,denom=0,max_error=0;size_t bad=0;
+                    for(size_t k=0;k<actual.size();++k){
+                        require(std::isfinite(actual[k]),"Qwen nonfinite output");
+                        double diff=double(actual[k])-c.expected[k];sse+=diff*diff;denom+=double(c.expected[k])*c.expected[k];
+                        max_error=std::max(max_error,std::abs(diff));
+                        if(std::abs(diff)>.03*(1+std::abs(c.expected[k])))++bad;
+                    }
+                    auto rel=std::sqrt(sse/std::max(denom,1e-30));
+                    std::cout<<"qwen_stack_check stage="<<j<<" relative_l2="<<rel<<" max_abs="<<max_error<<" mismatches="<<bad<<"\n";
+                    require(rel<=.015&&bad==0,"Qwen stack parity");
+                }
+                float id=-1;mem.download(objects.at(t::reg(p,token).address.object-1).allocation,&id,4);
+                const auto& expected=checks.back().expected;
+                require(id==float(std::distance(expected.begin(),std::max_element(expected.begin(),expected.end()))),"Qwen raw argmax mismatch");
+            }
+            std::cout<<"qwen_stack_iteration="<<i+1<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms<<" prepared_hit="<<stats.prepared_hits<<" payload_h2d=0 payload_d2h=0\n";
+        }
+        std::cout<<"qwen_native_stack_validated=yes layers="<<layers<<" rows="<<rows<<" heads="<<nq<<"/"<<nk<<" head_dim="<<hd<<" vocab="<<vocab<<"\n";return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}
