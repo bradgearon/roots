@@ -34,5 +34,14 @@ def main():
     run(cmake,"--build",build,"--config","Release","--target","rct-moe-selective-probe","--parallel","4")
     if size>max(0,int(route["free_ram"]()*.60)-2*2**30):
         raise RuntimeError("physical RAM fell below model admission")
-    run(build/"Release"/"rct-moe-selective-probe.exe",path,timeout=900)
+    exe=build/"Release"/"rct-moe-selective-probe.exe"
+    print(f"moe_selective_worker_target=yes executable={exe.name}",flush=True)
+    result=subprocess.run([str(exe),str(path)],cwd=root,env=env,stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,text=True,errors="replace",timeout=900)
+    print(result.stdout,end="",flush=True)
+    result.check_returncode()
+    for marker in ("moe_selective_entrypoint=yes","selective_mask_audit=yes",
+                   "selective_rix_gpu_real_activation=yes","moe_selective_validated=yes"):
+        if marker not in result.stdout:
+            raise RuntimeError("selective qualification missing required marker: "+marker)
 if __name__=="__main__":main()

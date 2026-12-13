@@ -103,3 +103,27 @@ not production quality certification. This is first-layer-only with
 CPU-owned model graph and original allocations; actual speedup is not
 guaranteed. The private CPU mask output graph has bounded temporary
 allocation; it does not copy original expert weights.
+
+## Resident packed FP32 CUDA path
+
+The previous run named selective actually executed moe-live-worker.py.
+Its green conclusion only qualified the guarded path. Correct the
+workflow to invoke moe-selective-worker.py and enforce its distinct
+entrypoint, mask, GPU RIX1 and held-out quality markers.
+
+The selective probe now additionally prepares one complete Q8_0 down
+expert as an immutable packed CUDA allocation. Rebase tile descriptor
+offsets and store per-row exponents once. One warp computes each row
+directly from register-decoded variable-width weight codes and the
+original FP32 activation, accumulating FP32 rather than slow GPU
+FP64. No dense weight buffer, activation quantization, or repeat
+weight uploads. Budget 8 MiB in addition to 64 MiB native cache.
+The CPU model owns the graph, so input/output transfers still occur.
+The calibration compares GPU against the FP64-accumulated packed
+CPU reference (NRMSE <=2e-5) and reports error against stock, wall
+time and actual uploaded bytes. RIX results remain diagnostic; the
+held-out optimized route still uses only calibrated native GPU down
+experts. Verify full and partial masked stock CPU output against the
+original MUL_MAT_ID before taking any no-audit route. The GPU path
+is local, not mesh or physical peer DMA. No model allocation
+elimination or speedup asserted before qualification.

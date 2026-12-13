@@ -1,6 +1,7 @@
 // Qualification-only calibrated placement. No global model rewrite.
 #define ROOTS_MOE_LIVE_NO_MAIN
 #include "moe-live-probe.cpp"
+#include "../compressed-interleave/packed-float-gpu.h"
 
 namespace selective {
 using namespace moe_live;
@@ -39,6 +40,10 @@ class dispatch {
     std::map<int,unsigned> audited_;
     std::set<int> banned_;
     std::unique_ptr<roots::live_rix::expert> rix_;
+    std::unique_ptr<roots::packed_float_gpu::session> rix_gpu_;
+    bool mask_audited_=false;
+    u64 rix_gpu_calls_=0;
+    static constexpr u64 rix_gpu_limit=8u*1024u*1024u;
     const void* source_=nullptr;
     size_t budget_=64u*1024u*1024u,used_=0,peak_=0;
     u64 tick_=0;
@@ -117,11 +122,36 @@ class dispatch {
         // Full reference only during separate warm/calibration prompts.
         if(calibrate_){
             stock(b,t,selected,reference);
+            if(!mask_audited_){
+                // Compare the mask path with the exact original node.
+                ggml_init_params p{};p.no_alloc=true;p.mem_size=ggml_graph_overhead_custom(8,false)+4096;
+                std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(p),ggml_free);
+                require(bool(ctx),"selective audit graph context");
+                auto* graph=ggml_new_graph_custom(ctx.get(),8,false);ggml_graph_add_node(graph,t);
+                require(ggml_backend_graph_compute(b,graph)==GGML_STATUS_SUCCESS,"selective original audit");
+                ggml_backend_synchronize(b);
+                std::vector<float> original(rows*n),masked(rows*n);
+                ggml_backend_tensor_get(t,original.data(),0,original.size()*4);
+                require(original==reference,"selective full mask vs original parity");
+                auto mask=selected;
+                for(size_t j=0;j<n;j+=2)mask[j]=-1;
+                stock(b,t,mask,masked);
+                for(size_t j=0;j<n;++j)for(size_t i=0;i<rows;++i)
+                    require(masked[j*rows+i]==(mask[j]<0?0.0f:reference[j*rows+i]),"selective partial mask vs original parity");
+                mask_audited_=true;
+                std::cout<<"selective_mask_audit=yes full_and_partial_parity=yes\n";
+            }
             if(!prepared_){
                 prepared_=true;const auto start=clock_type::now();
                 try{
                     rix_=std::make_unique<roots::live_rix::expert>(w,selected.front(),
                         static_cast<const unsigned char*>(w->data)+size_t(selected.front())*w->nb[2]);
+                    std::vector<roots::packed_float_gpu::tile_view> tiles;
+                    rix_->visit_tiles([&](auto first,auto rows,const auto& w){tiles.push_back({first,rows,&w});});
+                    rix_gpu_=std::make_unique<roots::packed_float_gpu::session>(tiles,rix_->rows(),rix_->padded_cols(),rix_gpu_limit);
+                    std::cout<<"selective_rix_gpu_resident=yes reserved_bytes="<<rix_gpu_->reserved_bytes()
+                        <<" weight_upload_bytes="<<rix_gpu_->weight_upload_bytes()<<" native_cache_budget_bytes="<<budget_
+                        <<" separate_rix_budget_bytes="<<rix_gpu_limit<<"\n";
                     std::cout<<"selective_rix_prepared=yes expert="<<rix_->id()<<" native_bytes="<<rix_->native_bytes
                         <<" archive_bytes="<<rix_->wire_bytes<<" resident_packed_bytes="<<rix_->inner_bytes
                         <<" build_ms="<<elapsed(start)<<" savings="<<(rix_->savings()?"yes":"no")<<'\n';
@@ -130,12 +160,37 @@ class dispatch {
             for(size_t j=0;j<n;++j){
                 const int id=selected[j];
                 if(rix_&&id==rix_->id()){
+                    const std::vector<float> activation(inputs.begin()+j*k,inputs.begin()+(j+1)*k);
                     const auto start=clock_type::now();
-                    const auto result=rix_->compute(std::vector<float>(inputs.begin()+j*k,inputs.begin()+(j+1)*k));
+                    const auto result=rix_->compute(activation);
+                    const double cpu_ms=elapsed(start);
+                    if(rix_gpu_){
+                        std::vector<float> padded(rix_->padded_cols(),0);
+                        std::copy(activation.begin(),activation.end(),padded.begin());
+                        const auto uploaded=rix_gpu_->weight_upload_bytes();
+                        std::vector<double> times;double gpu_err=0,stock_err=0;
+                        const unsigned repeats=rix_gpu_calls_?1:6;
+                        for(unsigned i=0;i<repeats;++i){
+                            const auto begin=clock_type::now();
+                            const auto got=rix_gpu_->compute(padded);
+                            const double ms=elapsed(begin);
+                            gpu_err=std::max(gpu_err,nrmse(got.data(),result.data(),rows));
+                            stock_err=std::max(stock_err,nrmse(got.data(),reference.data()+j*rows,rows));
+                            if(repeats==1||i>0)times.push_back(ms);
+                        }
+                        std::sort(times.begin(),times.end());
+                        require(gpu_err<=2e-5&&rix_gpu_->weight_upload_bytes()==uploaded,"RIX1 FP32 GPU/CPU encoded parity");
+                        ++rix_gpu_calls_;
+                        std::cout<<"selective_rix_gpu_real_activation=yes expert="<<id
+                            <<" nrmse_vs_packed_cpu="<<gpu_err<<" nrmse_vs_stock="<<stock_err
+                            <<" packed_cpu_ms="<<cpu_ms<<" resident_gpu_median_ms="<<times[times.size()/2]
+                            <<" repeat_weight_upload_bytes=0 activation_h2d_total="<<rix_gpu_->activation_upload_bytes()
+                            <<" output_d2h_total="<<rix_gpu_->output_download_bytes()<<" publication=no validated=yes\n";
+                    }
                     const double err=nrmse(result.data(),reference.data()+j*rows,rows);
                     ++rix_calls;
                     std::cout<<"selective_rix_real_activation=yes expert="<<id<<" nrmse_vs_stock="<<err
-                        <<" packed_cpu_ms="<<elapsed(start)<<" request_bytes_total="<<rix_->request_bytes
+                        <<" packed_cpu_ms="<<cpu_ms<<" request_bytes_total="<<rix_->request_bytes
                         <<" response_bytes_total="<<rix_->response_bytes<<" publication=no\n";
                 }
                 if(banned_.count(id))continue;
@@ -196,7 +251,7 @@ public:
     double fill_ms=0,dispatch_ms=0,max_calibration_error=0;
     explicit dispatch():hook{this,check,window,prepare,run,false}{
         size_t free=0,total=0;ggml_backend_dev_memory(ggml_backend_get_device(gpu_.value),&free,&total);
-        require(free>budget_+512u*1024u*1024u,"selective GPU headroom");
+        require(free>budget_+rix_gpu_limit+512u*1024u*1024u,"selective GPU headroom");
     }
     void freeze(){
         calibrate_=false;
@@ -206,7 +261,7 @@ public:
             <<" peak_cache_bytes="<<peak_<<" weight_upload_bytes="<<weight_bytes<<" fills="<<fills
             <<" fill_ms="<<fill_ms<<" max_calibration_nrmse="<<max_calibration_error<<" rix_real_calls="<<rix_calls<<"\n"<<std::flush;
         require(allowed>0,"no calibrated resident expert");
-        require(rix_calls>0,"no real RIX1 activation completed");
+        require(rix_calls>0&&rix_gpu_calls_>0&&mask_audited_,"no qualified real RIX1 FP32 GPU activation or mask audit");
     }
     static bool check(void* u,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{return !static_cast<dispatch*>(u)->failure;}
     static int window(void*,ggml_backend_t,ggml_tensor* const* n,int count)noexcept{
@@ -248,6 +303,7 @@ static moe_live::result trial(llama_model* model,const char* prompt,dispatch* li
 }
 int main(int argc,char** argv)try{
     require(argc==2,"usage: rct-moe-selective-probe gemma.gguf");
+    std::cout<<"moe_selective_entrypoint=yes\n"<<std::flush;
     selective::float_self_test();roots::expert_wire::self_test();
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct guard{~guard(){llama_backend_free();}} lifetime;

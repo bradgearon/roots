@@ -43,6 +43,11 @@ public:
         }
     }
     int id()const{return int(binding_.expert);}
+    a::word padded_cols()const{return padded_;}
+    a::word rows()const{return binding_.rows;}
+    template<class F>void visit_tiles(F f)const{
+        for(const auto& t:resident_)f(t.first,t.rows,t.weights);
+    }
     bool savings()const{return wire_bytes*100<=native_bytes*95&&inner_bytes*100<=native_bytes*95;}
     std::vector<float> compute(const std::vector<float>& activation){
         if(activation.size()!=binding_.cols)throw std::invalid_argument("live RIX1 activation");
