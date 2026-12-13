@@ -4233,3 +4233,21 @@ foreach($relative in @('src/llama-model.cpp','src/llama-model-loader.cpp','src/l
         [IO.File]::WriteAllText($path,($earlyAbiStamp+[char]10+$updated),$utf8)
     }
 }
+
+# Overlap ring allocation/device preparation with hparams and vocabulary
+# parsing, after the stock device selection and before any weight allocation.
+Edit-Source 'src/llama.cpp' 'roots_startup_ingress_prepare_v1' {
+    param($s)
+    $s=Replace-One $s '        wds_init_scope.phase("model_devices");' @'
+        wds_init_scope.phase("model_devices");
+        // roots_startup_ingress_prepare_v1
+        auto roots_ingress_prepare=(!params.no_alloc&&!params.vocab_only&&model->devices.size()==1)?
+            wds_startup_prepare_ingress(model->devices.front().dev):std::future<int>{};
+'@
+    Replace-One $s '        if (!model->load_tensors(ml)) {' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        wds_startup_join_ingress(roots_ingress_prepare);
+#endif
+        if (!model->load_tensors(ml)) {
+'@
+}

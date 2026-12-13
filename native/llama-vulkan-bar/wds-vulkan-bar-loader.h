@@ -29,6 +29,8 @@ void wds_vulkan_trace(const char * stage);
 void wds_roots_startup_stage(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
 bool wds_vulkan_bar_enabled();
+std::future<int> wds_startup_prepare_ingress(ggml_backend_dev_t);
+void wds_startup_join_ingress(std::future<int>&);
 struct wds_rootsmap_host_range { size_t offset; ggml_tensor * tensor; };
 // Only plain CPU storage is eligible, not packed/reordered CPU backends.
 bool wds_rootsmap_cpu_allocate(ggml_backend_buffer_type_t);

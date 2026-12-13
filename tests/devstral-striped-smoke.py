@@ -109,6 +109,9 @@ def main():
     p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
+    p.add_argument("--startup-prewarm",action="store_true",help="Prepare Vulkan staging resources during metadata processing")
+    p.add_argument("--startup-plan-cache",action="store_true",help="Use exact geometry cache and sweep planner")
+    p.add_argument("--startup-ingress-logits",action="store_true",help="Attempt final logits on fully published GPU dependencies")
     p.add_argument("--ordinary-host-staging",action="store_true",help="Use a bounded additional VirtualAlloc CPU staging pool, not Vulkan-mapped backing")
     p.add_argument("--reserve-rank-lookahead",type=int,default=0,help="Bound reservation GPU bypass by earliest unsubmitted CPU layer rank")
     p.add_argument("--gpu-reserved-slots",type=int,default=0,help="Reserve logical GPU staging capacity when CPU reads/copies accumulate")
@@ -295,6 +298,8 @@ def main():
         p.error("storage rank window must be 0..64")
     if a.ordinary_host_staging and (not a.gpu_reserved_slots or not a.host_copy_workers or a.direct_host_ingress):
         p.error("ordinary CPU staging requires reservation and copy workers; disable direct host ingress")
+    if (a.startup_prewarm or a.startup_plan_cache or a.startup_ingress_logits) and (a.normal_engine or not a.shared_storage or a.load_order!="layer-fine"):
+        p.error("startup experiments require native shared layer-fine loading")
     if not 0<=a.reserve_rank_lookahead<=64 or (a.reserve_rank_lookahead and (not a.gpu_reserved_slots or a.load_order!="layer-fine")):
         p.error("reservation rank lookahead requires GPU reservation and layer-fine order")
     if not 0<=a.gpu_reserved_slots<a.storage_depth or (a.gpu_reserved_slots and not a.host_copy_workers):
@@ -355,6 +360,9 @@ def main():
     env.update(WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
                WDS_LLAMA_VULKAN_BAR="1",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
                WDS_NVME_GPU_PUBLICATION="1",WDS_NVME_GPU_PUBLICATION_FAST="1",
+               WDS_NVME_STARTUP_PREPARE_INGRESS="1" if a.startup_prewarm else "0",
+               WDS_NVME_STARTUP_PLAN_CACHE="1" if a.startup_plan_cache else "0",
+               WDS_NVME_STARTUP_INGRESS_LOGITS="1" if a.startup_ingress_logits else "0",
                WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
@@ -813,6 +821,24 @@ def main():
     if a.mistral3_reserve_fast and not report["mistral3_reserve_fast_observed"]:
         report["fast_observed"]=False
         report["mistral3_reserve_warning"]="No Mistral3 fast reserve with Flash Attention observed."
+    report["startup_ingress_prepare_rows"]=[dict(status=int(s),chunk=int(c),depth=int(d),budget=int(b),ms=float(m))
+        for s,c,d,b,m in re.findall(r"roots startup ingress prepare: status=(\d+) chunk=(\d+) depth=(\d+) budget=(\d+) ms=([\d.]+)",text)]
+    report["startup_ingress_join_rows"]=[dict(status=int(s),wait_ms=float(m))
+        for s,m in re.findall(r"roots startup ingress join: status=(\d+) wait_ms=([\d.]+)",text)]
+    report["startup_prewarm_observed"]=bool(a.startup_prewarm and
+        any(r["status"] in (1,2) for r in report["startup_ingress_prepare_rows"]) and
+        any(r["status"] in (1,2) for r in report["startup_ingress_join_rows"]) and
+        re.search(r"WDS Vulkan GPU ingress detail: [^\r\n]*cache_hit=1",text))
+    report["startup_plan_cache_rows"]=[dict(queries=int(q),hits=int(h),ms=float(m))
+        for q,h,m in re.findall(r"roots startup plan cache: queries=(\d+) hits=(\d+) ms=([\d.]+)",text)]
+    report["startup_plan_cache_observed"]=bool(a.startup_plan_cache and
+        any(r["queries"]>0 and 0<=r["hits"]<=r["queries"] for r in report["startup_plan_cache_rows"]))
+    report["startup_ingress_logits_rows"]=[dict(dispatch_ms=float(d),finish_ms=float(f),ingress_end_ms=float(e))
+        for d,f,e in re.findall(r"roots ingress logits completed: dispatch_ms=([\d.]+) finish_ms=([\d.]+) ingress_end_ms=([\d.]+)",text)]
+    report["startup_ingress_logits_fallbacks"]=re.findall(r"roots ingress logits fallback: ([^\r\n]+)",text)
+    report["startup_ingress_logits_observed"]=bool(a.startup_ingress_logits and report["startup_ingress_logits_rows"])
+    if (a.startup_prewarm and not report["startup_prewarm_observed"]) or (a.startup_plan_cache and not report["startup_plan_cache_observed"]):
+        report["fast_observed"]=False
     report["startup_model_phase_rows"]=[{"phase":phase,"ms":float(ms)} for phase,ms in
         re.findall(r"WDS Vulkan model phase: phase=(\S+) ms=([\d.]+)",text)]
     # Each gguf phase begins a separate model-load attempt. Do not

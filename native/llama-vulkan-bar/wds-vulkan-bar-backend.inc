@@ -124,6 +124,38 @@ struct wds_vk_ingress_cache {
     size_t chunk,depth,budget;
     std::unique_ptr<roots::memory::vulkan_host_ingress> ring;
 };
+// Prepare only staging resources, not model allocations or contents.
+static int wds_vk_gpu_prepare_ingress(ggml_backend_dev_t device,size_t chunk,size_t depth,size_t budget) {
+    if(!device)return 0;
+    try{
+        auto* ctx=static_cast<ggml_backend_vk_device_context*>(device->context);
+        if(!ctx)return 0;
+        auto dev=ggml_vk_get_device(ctx->device);
+        std::lock_guard<std::recursive_mutex> lock(dev->mutex);
+        if(dev->uma||!dev->transfer_queue||!dev->compute_queue)return 0;
+        if(dev->wds_gpu_ingress_cache){
+            auto old=std::static_pointer_cast<wds_vk_ingress_cache>(dev->wds_gpu_ingress_cache);
+            // Do not evict an existing context: ordinary ingress owns that decision.
+            return old->chunk==chunk&&old->depth==depth&&old->budget==budget?2:0;
+        }
+        auto& transfer=*dev->transfer_queue;
+        auto submit=[handle=transfer.handle,device=vk_device_ref(dev)](VkCommandBuffer cmd,VkFence fence){
+            auto owner=device.lock();
+            if(!owner)throw std::runtime_error("ingress device expired");
+            std::lock_guard<std::recursive_mutex> guard(owner->mutex);
+            vk::CommandBuffer command(cmd);vk::SubmitInfo info{};
+            info.commandBufferCount=1;info.pCommandBuffers=&command;
+            handle->submit(info,vk::Fence(fence));
+        };
+        auto context=std::make_shared<wds_vk_ingress_cache>();
+        context->chunk=chunk;context->depth=depth;context->budget=budget;
+        context->ring=std::make_unique<roots::memory::vulkan_host_ingress>(static_cast<VkPhysicalDevice>(dev->physical_device),
+            static_cast<VkDevice>(dev->device),static_cast<VkQueue>(transfer.handle->queue),
+            transfer.queue_family_index,chunk,depth,budget,false,true,submit);
+        dev->wds_gpu_ingress_cache=std::move(context);
+        return 1;
+    }catch(...){return 0;}
+}
 static int wds_vk_gpu_cache_trim(ggml_backend_dev_t device) {
     if(!device)return 0;
     auto* ctx=static_cast<ggml_backend_vk_device_context*>(device->context);
@@ -710,6 +742,7 @@ static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     if (name && strcmp(name,"wds_vk_gpu_local_info_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_local_info);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
+    if (name && strcmp(name,"wds_vk_gpu_prepare_ingress_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prepare_ingress);
     if (name && strcmp(name,"wds_vk_gpu_prewarm_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prewarm);
     if (name && strcmp(name,"wds_vk_gpu_publish_mixed_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish_mixed_observed);
     if (name && strcmp(name,"wds_vk_gpu_publish_mixed_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish_mixed);

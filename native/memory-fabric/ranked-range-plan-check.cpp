@@ -18,5 +18,16 @@ int main(){
     try{partition_ranked_extent(0,8192,4096,{{0,4096,0}});}
     catch(const std::logic_error&){rejected=true;}
     require(rejected);
+    {
+        using namespace roots::memory;
+        std::vector<ranked_extent> input={{0,64,3},{32,64,1},{96,32,2}};
+        bool hit=false;
+        auto reference=partition_ranked_extent(0,128,16,input);
+        if(partition_ranked_extent_cached(0,128,16,input,hit)!=reference||hit)return 21;
+        if(partition_ranked_extent_cached(0,128,16,input,hit)!=reference||!hit)return 22;
+        input[1].rank=5;
+        if(partition_ranked_extent_cached(0,128,16,input,hit)!=partition_ranked_extent(0,128,16,input)||hit)return 23;
+        try{partition_ranked_extent_cached(0,144,16,input,hit);return 24;}catch(const std::logic_error&){}
+    }
     std::cout<<"ranked range partition: coverage, shared sector and rank boundaries passed\n";
 }

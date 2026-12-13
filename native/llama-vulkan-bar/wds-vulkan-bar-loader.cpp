@@ -639,6 +639,11 @@ struct raw_tensor_observer {
         double dispatch_ms=0,finish_ms=0;
     };
     std::vector<gpu_stage_state> gpu_chain;
+    wds_early_logits_result final_spec;
+    std::vector<size_t> final_pending;
+    early_embedding_result final_result;
+    bool final_admitted=false,final_queued=false;
+    double final_dispatch_ms=0,final_finish_ms=0;
     roots_resident_boundary gpu_boundary;
     std::mutex gpu_mutex;
     std::condition_variable gpu_cv;
@@ -688,6 +693,22 @@ struct raw_tensor_observer {
         }
         return true;
     }
+    void run_final_logits(){
+        try{
+            auto& prior=gpu_chain.back().result;
+            auto* input=prior.resident_kv?prior.resident_kv->activation:nullptr;
+            auto* backend=gpu_boundary.backend.get();
+            if(!input||!backend)throw std::runtime_error("final ingress activation not resident");
+            const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();};
+            final_dispatch_ms=now();
+            final_result=roots_compute_layer(final_spec.spec.layer,prior.values,{},embedding_tokens.size(),
+                started,false,gpu_chain.back().device,&final_spec.spec.qkv,nullptr,&final_spec,input,backend);
+            final_finish_ms=now();
+        }catch(const std::exception& ex){
+            final_result={};
+            std::fprintf(stderr,"roots ingress logits fallback: reason=%s\n",ex.what());
+        }catch(...){final_result={};}
+    }
     void queue_gpu(const std::shared_future<early_embedding_result>& previous){
         // The last CPU stage must have been admitted, not just an earlier
         // ready stage under adaptive out-of-order storage publication.
@@ -699,15 +720,17 @@ struct raw_tensor_observer {
             stage.attempted=true;
             stage.pending_at_submit=pending;
         }
+        if(final_admitted&&gpu_queued==gpu_chain.size()&&final_pending.empty())final_queued=true;
         if(gpu_queued&&!gpu_worker.valid()){
             gpu_worker=std::async(std::launch::async,[this,previous]{
                 previous.wait(); // never block the storage publication callback
                 for(size_t i=0;;++i){
                     {
                         std::unique_lock<std::mutex> lock(gpu_mutex);
-                        gpu_cv.wait(lock,[&]{return gpu_closed||i<gpu_queued;});
-                        if(i>=gpu_queued)return;
+                        gpu_cv.wait(lock,[&]{return gpu_closed||i<gpu_queued||(i==gpu_chain.size()&&final_queued);});
+                        if(i>=gpu_queued&&!(i==gpu_chain.size()&&final_queued))return;
                     }
+                    if(i==gpu_chain.size()){run_final_logits();return;}
                     if(!run_gpu_stage(i,previous))return;
                     ++gpu_finished;
                 }
@@ -800,6 +823,7 @@ struct raw_tensor_observer {
             // A stage may use only its fully acquired weights and the
             // immediately preceding completed activation. Do not wait for
             // CPU work, and never jump a failed or unready stage.
+            self.final_pending.erase(std::remove(self.final_pending.begin(),self.final_pending.end(),id),self.final_pending.end());
             if(enabled("WDS_NVME_EARLY_GPU_WORKER"))self.queue_gpu(previous);
             else if(!self.gpu_chain.empty()&&previous.valid()&&
                (self.chain.empty()||self.chain.back().task.valid())&&
@@ -915,6 +939,35 @@ struct tensor_read {
 // A prior slice test failed byte equality; fast mode is not qualification.
 bool wds_vulkan_bar_enabled() {
     return enabled("WDS_LLAMA_VULKAN_BAR");
+}
+std::future<int> wds_startup_prepare_ingress(ggml_backend_dev_t dev){
+    if(!dev||!wds_vulkan_bar_enabled()||!gpu_publication_requested()||
+       !enabled("WDS_NVME_GPU_PUBLICATION_CACHE")||!enabled("WDS_NVME_STARTUP_PREPARE_INGRESS"))return {};
+    try{
+        auto reg=pool_registry(ggml_backend_dev_buffer_type(dev));
+        using prepare_fn=int(*)(ggml_backend_dev_t,size_t,size_t,size_t);
+        auto prepare=reg?reinterpret_cast<prepare_fn>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_prepare_ingress_v1")):nullptr;
+        if(!prepare)return {};
+        const auto chunk=wds_nvme::env_uint("WDS_NVME_CHUNK_KIB",65536,4,65536)*1024;
+        const auto depth=wds_nvme::env_uint("WDS_NVME_QUEUE_DEPTH",4,1,wds_nvme::max_depth);
+        const auto budget=wds_nvme::env_uint("WDS_NVME_INFLIGHT_MIB",256,64,wds_nvme::max_experimental_inflight/MiB)*MiB;
+        return std::async(std::launch::async,[=]{
+            const auto begin=std::chrono::steady_clock::now();
+            const auto status=prepare(dev,chunk,depth,budget);
+            std::fprintf(stderr,"roots startup ingress prepare: status=%d chunk=%zu depth=%zu budget=%zu ms=%.3f\n",
+                status,size_t(chunk),size_t(depth),size_t(budget),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
+            return status;
+        });
+    }catch(...){return {};}
+}
+void wds_startup_join_ingress(std::future<int>& task){
+    if(!task.valid())return;
+    const auto begin=std::chrono::steady_clock::now();
+    int status=0;
+    try{status=task.get();}catch(...){}
+    std::fprintf(stderr,"roots startup ingress join: status=%d wait_ms=%.3f\n",status,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
 }
 extern "C" LLAMA_API int llama_wds_vulkan_pool_begin(uint64_t max_retained_bytes) {
     if (active_pool || !wds_vulkan_bar_enabled() || !max_retained_bytes ||
@@ -1551,6 +1604,9 @@ struct wds_vulkan_bar_loader::impl {
         }
         const bool fine_order=enabled("WDS_NVME_LOAD_LAYER_FINE")&&enabled("WDS_NVME_LOAD_LAYER_ORDER");
         if(fine_order&&compatible){
+            const auto plan_begin=std::chrono::steady_clock::now();
+            size_t plan_hits=0;
+            const bool plan_cache=enabled("WDS_NVME_STARTUP_PLAN_CACHE");
             const size_t before=merged.size();
             std::vector<wds_vk_gpu_range> split;
             for(const auto& m:merged){
@@ -1572,7 +1628,10 @@ struct wds_vulkan_bar_loader::impl {
                         throw std::runtime_error("ranked destination mapping mismatch");
                     members.push_back({e.gpu_start,bulk,roots_layer_rank(r.tensor)});
                 }
-                auto parts=roots::memory::partition_ranked_extent(m.buffer_offset,m.bytes,alignment,members);
+                bool hit=false;
+                auto parts=plan_cache?roots::memory::partition_ranked_extent_cached(m.buffer_offset,m.bytes,alignment,members,hit):
+                    roots::memory::partition_ranked_extent(m.buffer_offset,m.bytes,alignment,members);
+                plan_hits+=hit;
                 for(const auto& part:parts){
                     const auto delta=part.offset-m.buffer_offset;
                     split.push_back({m.owner,m.file_offset+delta,size_t(part.offset),size_t(part.bytes)});
@@ -1581,6 +1640,8 @@ struct wds_vulkan_bar_loader::impl {
             if(split.empty()||split.size()>8192)throw std::runtime_error("ranked range count outside ingress ABI");
             merged.swap(split);
             std::fprintf(stderr,"roots fine range plan: original=%zu split=%zu\n",before,merged.size());
+            if(plan_cache)std::fprintf(stderr,"roots startup plan cache: queries=%zu hits=%zu ms=%.3f\n",
+                before,plan_hits,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-plan_begin).count());
         }
         std::vector<uint64_t> priorities(merged.size(),0);
         if(enabled("WDS_NVME_LOAD_LAYER_ORDER")){
@@ -1778,6 +1839,34 @@ struct wds_vulkan_bar_loader::impl {
                             std::fprintf(stderr,"roots early GPU chain admitted: first=%zu layers=%zu\n",
                                 first+1,observer.gpu_chain.size());
                         }
+                        // The final graph is eligible only when all of its actual
+                        // tensor bytes have range dependencies (no late tails).
+                        // The original postprocessing-boundary path is the fallback.
+                        if(enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&enabled("WDS_NVME_EARLY_GPU_WORKER")&&
+                           enabled("WDS_NVME_EARLY_DEFER_ACTIVATION")&&enabled("WDS_NVME_EARLY_FIRST_LOGITS_REUSE")&&
+                           !observer.gpu_chain.empty()&&observer.chain.size()+observer.gpu_chain.size()+1==scope->early_first_logits.layer){
+                            const auto& final=scope->early_first_logits;
+                            auto weights=final.spec.qkv;
+                            weights.insert(weights.end(),final.spec.layer.weights.begin(),final.spec.layer.weights.end());
+                            weights.push_back(final.norm_weight);weights.push_back(final.output_weight);
+                            bool eligible=!final.spec.layer.qwen2_biases&&final.spec.qkv.size()==4;
+                            for(auto* w:weights){
+                                const auto it=gpu_dependencies.find(w);
+                                if(!w||!w->buffer||w->view_src||it==gpu_dependencies.end()||
+                                   ggml_backend_buffer_is_host(w->buffer)||
+                                   ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer))!=observer.gpu_chain.back().device){
+                                    std::fprintf(stderr,"roots ingress logits fallback: reason=late_or_nonlocal_weight tensor=%s\n",w?ggml_get_name(w):"null");
+                                    eligible=false;break;
+                                }
+                                observer.final_pending.insert(observer.final_pending.end(),it->second.begin(),it->second.end());
+                            }
+                            if(eligible){
+                                std::sort(observer.final_pending.begin(),observer.final_pending.end());
+                                observer.final_pending.erase(std::unique(observer.final_pending.begin(),observer.final_pending.end()),observer.final_pending.end());
+                                observer.final_spec=final;observer.final_admitted=true;
+                                std::fprintf(stderr,"roots ingress logits admitted: ranges=%zu\n",observer.final_pending.size());
+                            }
+                        }
                         observer.started=std::chrono::steady_clock::now();
                         status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
                             hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
@@ -1915,6 +2004,24 @@ struct wds_vulkan_bar_loader::impl {
                                     scope->early_chain_rows.push_back(std::move(stage.result.values));
                                     ++retained;
                                 }
+                            }
+                            if(retained==observer.gpu_chain.size()&&observer.final_queued&&
+                               !observer.final_result.logits.empty()&&!observer.final_result.values.empty()&&
+                               wds_early_kv_elements(observer.final_result.prefix_kv,observer.final_result.resident_kv)&&
+                               scope->early_prefix_kv.size()==scope->early_first_logits.layer){
+                                auto& f=scope->early_first_logits;
+                                auto& result=observer.final_result;
+                                const auto prior=scope->early_resident_kv.find(f.layer-1);
+                                if(prior!=scope->early_resident_kv.end()&&prior->second->activation)
+                                    std::fprintf(stderr,"roots early final activation alias: bytes=%zu backend_reused=1\n",ggml_nbytes(prior->second->activation));
+                                f.embedding=std::move(result.values);f.kv=std::move(result.prefix_kv);
+                                f.resident_kv=std::move(result.resident_kv);f.logits=std::move(result.logits);
+                                std::fprintf(stderr,"roots ingress logits completed: dispatch_ms=%.3f finish_ms=%.3f ingress_end_ms=%.3f\n",
+                                    observer.final_dispatch_ms,observer.final_finish_ms,ingress_end);
+                                std::fprintf(stderr,"roots early first logits prepared: layer=%zu tokens=%zu vocab=%zu kv_elements=%zu graph_ms=%.3f stage_ms=%.3f ready_ms=%.3f\n",
+                                    f.layer,observer.embedding_tokens.size(),f.logits.size(),wds_early_kv_elements(f.kv,f.resident_kv),
+                                    result.end_ms-result.start_ms,observer.final_finish_ms-observer.final_dispatch_ms,
+                                    std::chrono::duration<double,std::milli>(observer.started-scope->started).count()+observer.final_finish_ms);
                             }
                             if(retained==observer.gpu_chain.size()&&enabled("WDS_NVME_EARLY_DEFER_ACTIVATION")){
                                 // The compact snapshots have separate allocation owners.
@@ -2448,6 +2555,7 @@ void wds_rootsmap_host_scope::prepare_first_logits(){
         std::fprintf(stderr,"roots early first logits rejected: reason=incomplete_prefix_or_head\n");
         return;
     }
+    if(!f.logits.empty())return; // fully visible ingress result; ordinary publication barrier reached
     try{
         auto* weight=f.output_weight;
         if(!weight->buffer||ggml_backend_buffer_is_host(weight->buffer))
