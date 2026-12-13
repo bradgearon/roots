@@ -29,7 +29,13 @@ Run the tiny C++ test with RAM or an actual mapped discrete Vulkan device:
 The fixture intentionally splits the 16-byte greeting across two directories,
 deletes the original, reads it through the fabric, tests a cross-stripe range
 and rejects a truncated shard. Tiny reads use buffered IO. The GPU test
-does a mapped allocation round trip, not a shader or independent readback.
+also submits a real GPU-to-GPU Vulkan copy before printing the greeting;
+this is not a shader computation or proof of NVMe-to-VRAM peer DMA.
+For aligned I/O and actual unbuffered-byte counters, run:
+    .\build\memory-fabric\Release\roots-striped-hello.exe hello-io . R:\roots-cache U:\roots-cache
+This writes and loads an 8 MiB temporary fixture through two real paths.
+If both directories are on the same disk it still tests addressing but
+not independent channel throughput. CTest runs it using local directories.
 
 Prepare a real model, using existing directories on distinct physical disks:
     .\build\memory-fabric\Release\roots-striped-hello.exe prepare R:\models\devstral.gguf R:\models\devstral.rootsmap R:\roots-cache 7 U:\roots-cache 5

@@ -10,6 +10,7 @@
 #include <future>
 #include <iomanip>
 #include <random>
+#include <numeric>
 #include <string>
 #include <system_error>
 namespace roots::memory::striped {
@@ -26,7 +27,7 @@ inline std::string generation(){
     return "roots-stripe-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(r());
 }
 inline std::vector<bytes> validate(const layout& m){
-    if(!m.size||!m.stripe||m.stripe>64*mib||m.files.empty()||m.files.size()>16||
+    if(!m.size||m.size>INT64_MAX||!m.stripe||m.stripe>64*mib||m.files.empty()||m.files.size()>16||
        m.regions.empty()||m.regions.size()>max_regions)throw std::runtime_error("invalid stripe map");
     std::vector<bytes> next(m.files.size(),0);
     for(size_t i=0;i<m.files.size();++i){
@@ -66,7 +67,7 @@ inline void write_map(const fs::path& path,const layout& m){
     validate(m);
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     out<<"ROOTS_STRIPE_1 "<<m.size<<" "<<m.stripe<<" "<<m.files.size()<<" "<<m.regions.size()<<std::endl;
-    for(auto& p:m.files)out<<std::quoted(p.u8string())<<std::endl;
+    for(auto& p:m.files){auto u8=p.u8string();out<<std::quoted(std::string(u8.begin(),u8.end()))<<std::endl;}
     for(auto r:m.regions)out<<r.logical<<" "<<r.physical<<" "<<r.length<<" "<<r.lane<<std::endl;
     out.close();if(!out)throw std::runtime_error("manifest write failed");
 }
@@ -238,7 +239,7 @@ inline io_stats prepare(const fs::path& source,const fs::path& manifest,const st
         }
         auto lengths=validate(m);auto groups=by_lane(m);const auto block=lane_block(m,budget);
         auto stats=parallel(m,[&](size_t lane){
-            io_stats st;file in(source,false);file out(m.files[lane],true,lengths[lane],block);
+            io_stats st;file in(source,false);file out(m.files[lane],true,lengths[lane],std::gcd(block,m.stripe));
             scratch buffer(block);
             for(auto r:groups[lane])for(bytes done=0;done<r.length;){
                 const auto n=host_size(std::min(block,r.length-done));

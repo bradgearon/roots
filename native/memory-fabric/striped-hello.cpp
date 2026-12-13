@@ -17,7 +17,8 @@ struct fixture{
     explicit fixture(const fs::path& root):path(root/ss::generation()){if(!fs::create_directory(path))throw std::runtime_error("fixture creation");}
     ~fixture(){std::error_code ec;fs::remove_all(path,ec);}
 };
-static void hello(fabric& f,const std::string& hw,const fs::path& root){
+using native_copy=std::function<void(fabric&,const address&,const address&,bytes)>;
+static void hello(fabric& f,const std::string& hw,const fs::path& root,const native_copy& copy={}){
     fixture temp(root);auto p=temp.path;
     fs::create_directory(p/"lane0");fs::create_directory(p/"lane1");
     const std::string message="Hello, world!   "; // 16 bytes, split into four regions
@@ -29,7 +30,14 @@ static void hello(fabric& f,const std::string& hw,const fs::path& root){
     // Prove the map is sufficient; original is not required for reload.
     fs::remove(p/"hello.bin");
     auto a=ss::load(f,hw,map,0,map.size,8);report(a.io);
-    std::string result(message.size(),' ');f.download(a.location,result.data(),result.size());
+    std::string result(message.size(),' ');
+    if(copy){
+        auto target=f.allocate(hw,map.size);
+        try{copy(f,a.location,target,map.size);f.download(target,result.data(),result.size());}
+        catch(...){f.release(target);throw;}
+        f.release(target);
+        std::cout<<"native_gpu_copy_bytes="<<map.size<<std::endl;
+    }else f.download(a.location,result.data(),result.size());
     if(result!=message)throw std::runtime_error("hello mismatch");
     f.release(a.location);
     auto partial=ss::load(f,hw,map,2,11,8);
@@ -40,6 +48,30 @@ static void hello(fabric& f,const std::string& hw,const fs::path& root){
     bool failed=false;try{ss::load(f,hw,map,0,map.size,8);}catch(const std::exception&){failed=true;}
     if(!failed||f.stats(hw).allocated)throw std::runtime_error("invalid shard admitted or allocation leaked");
     std::cout<<result<<std::endl<<"PASS: destination offsets, both lanes, partial reads, missing bytes, release"<<std::endl;
+}
+// Larger aligned hello fixture: useful for seeing real unbuffered bytes.
+// Optional roots may live on different physical disks. Only temporary
+// directories created by this test are removed.
+static void hello_io(const fs::path& root,const fs::path& a,const fs::path& b){
+    fixture temp(root),lane0(a),lane1(b);
+    const std::string text="Hello, world!   ";
+    std::vector<char> data(ss::mib);
+    for(size_t i=0;i<data.size();++i)data[i]=text[i%text.size()];
+    auto source=temp.path/"hello-aligned.bin",manifest=temp.path/"hello-aligned.rootsmap";
+    {std::ofstream out(source,std::ios::binary);for(int i=0;i<8;++i)out.write(data.data(),data.size());out.close();if(!out)throw std::runtime_error("aligned fixture write");}
+    auto prepared=ss::prepare(source,manifest,{{lane0.path,1},{lane1.path,1}},ss::mib,2*ss::mib);
+    report(prepared);
+    auto m=ss::read_map(manifest);
+    if(ss::validate(m)!=std::vector<bytes>{4*ss::mib,4*ss::mib})throw std::runtime_error("aligned stripe distribution");
+    fabric f;f.add_device("ram",std::make_shared<ram_provider>(),8*ss::mib);
+    auto r=ss::load(f,"ram",m,0,m.size,2*ss::mib);report(r.io);
+    std::vector<char> sample(data.size());
+    for(bytes at=0;at<m.size;at+=ss::mib){
+        f.download(fabric::offset(r.location,at),sample.data(),sample.size());
+        if(sample!=data)throw std::runtime_error("aligned hello mismatch");
+    }
+    f.release(r.location);
+    std::cout<<text<<std::endl<<"PASS: 8 MiB aligned striped round trip"<<std::endl;
 }
 #ifdef ROOTS_STRIPED_VULKAN
 static void gpu_hello(const fs::path& root){
@@ -62,13 +94,23 @@ static void gpu_hello(const fs::path& root){
         if(!selected)throw std::runtime_error("no suitable discrete Vulkan device");
         float priority=1;VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;vk_check(vkCreateDevice(selected,&di,nullptr,&device));
-        {fabric f;f.add_device("gpu",std::make_shared<vulkan_provider>(selected,device),16*ss::mib);hello(f,"gpu",root);}
+        {
+            VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
+            vulkan_copy_context copies(device,queue,family);
+            fabric f;f.add_device("gpu",std::make_shared<vulkan_provider>(selected,device),16*ss::mib);
+            hello(f,"gpu",root,[&](fabric& mem,const address& src,const address& dst,bytes n){
+                if(!copies.copy(mem,src,dst,n))throw std::runtime_error("native Vulkan copy not supported");
+            });
+        }
         vkDestroyDevice(device,nullptr);device=VK_NULL_HANDLE;vkDestroyInstance(instance,nullptr);instance=VK_NULL_HANDLE;
     }catch(...){if(device)vkDestroyDevice(device,nullptr);if(instance)vkDestroyInstance(instance,nullptr);throw;}
 }
 #endif
 int main(int argc,char** argv){
     try{
+        if((argc==3||argc==5)&&std::string(argv[1])=="hello-io"){
+            hello_io(argv[2],argc==5?argv[3]:argv[2],argc==5?argv[4]:argv[2]);return 0;
+        }
         if(argc==3&&std::string(argv[1])=="hello"){
             fabric f;f.add_device("ram",std::make_shared<ram_provider>(),16*ss::mib);hello(f,"ram",argv[2]);return 0;
         }
@@ -87,6 +129,7 @@ int main(int argc,char** argv){
             auto r=ss::load(f,"ram",m,offset,length);report(r.io);f.release(r.location);return 0;
         }
         std::cerr<<"usage: roots-striped-hello hello <existing-directory>"<<std::endl
+                 <<"       roots-striped-hello hello-io <workspace> [channel0 channel1]"<<std::endl
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl
                  <<"       roots-striped-hello load <manifest> <offset-bytes> <length-bytes>"<<std::endl;
