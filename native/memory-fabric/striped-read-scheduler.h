@@ -71,6 +71,30 @@ public:
         l.peak=std::max(l.peak,l.pending);l.peak_bytes=std::max(l.peak_bytes,l.inflight);
         return x.index;
     }
+    // Select the first eligible item in each lane, preserving the order
+    // of all deferred items. A failed selection consumes nothing.
+    template<class Predicate>
+    size_t take_if(uint64_t chunk,Predicate eligible) {
+        size_t best=lanes_.size(),selected=0;
+        long double score=0;
+        for(size_t i=0;i<lanes_.size();++i){
+            auto& l=lanes_[i];
+            auto it=std::find_if(l.queue.begin()+l.next,l.queue.end(),
+                [&](const item& x){return eligible(x.index);});
+            if(it==l.queue.end())continue;
+            const auto cost=(static_cast<long double>(l.pending)+1)*chunk/l.planned;
+            if(best==lanes_.size()||cost<score){
+                best=i;score=cost;selected=size_t(it-l.queue.begin());
+            }
+        }
+        if(best==lanes_.size())return SIZE_MAX;
+        auto& l=lanes_[best];
+        std::rotate(l.queue.begin()+l.next,l.queue.begin()+selected,l.queue.begin()+selected+1);
+        const auto x=l.queue[l.next++];
+        ++l.pending;l.inflight+=x.bytes;--remaining_;
+        l.peak=std::max(l.peak,l.pending);l.peak_bytes=std::max(l.peak_bytes,l.inflight);
+        return x.index;
+    }
     void complete(size_t lane_id,uint64_t bytes) {
         auto& l=lanes_.at(lane_id);
         if(!l.pending||bytes>l.inflight)throw std::logic_error("striped scheduler completion");

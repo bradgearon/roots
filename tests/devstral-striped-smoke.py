@@ -109,6 +109,7 @@ def main():
     p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
+    p.add_argument("--gpu-reserved-slots",type=int,default=0,help="Reserve logical GPU staging capacity when CPU reads/copies accumulate")
     p.add_argument("--host-copy-workers",type=int,default=0,help="Bounded asynchronous staging-to-CPU copy workers (0 synchronous)")
     p.add_argument("--early-cpu-threads",type=int,choices=range(0,65),default=0,metavar="0..64",help="Independent early CPU graph thread count (0 retains backend default)")
     p.add_argument("--direct-host-ingress",action="store_true",help="Read CPU weights directly into final RAM when storage alignment allows")
@@ -290,6 +291,8 @@ def main():
         p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..2048 MiB; depth times chunk must fit budget")
     if not 0<=a.storage_rank_window<=64:
         p.error("storage rank window must be 0..64")
+    if not 0<=a.gpu_reserved_slots<a.storage_depth or (a.gpu_reserved_slots and not a.host_copy_workers):
+        p.error("GPU reserved slots must be less than depth and require CPU copy workers")
     if not 0<=a.host_copy_workers<=8 or a.host_copy_workers>a.storage_depth:
         p.error("host copy workers must be 0..8 and no greater than ring depth")
     if (a.direct_host_ingress or a.storage_rank_window or a.host_copy_workers) and (not a.shared_storage or a.normal_engine or a.striped_schedule!="adaptive"):
@@ -349,6 +352,7 @@ def main():
                WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
+               WDS_NVME_GPU_RESERVED_SLOTS=str(a.gpu_reserved_slots),
                WDS_NVME_HOST_COPY_WORKERS=str(a.host_copy_workers),
                WDS_NVME_DIRECT_HOST_INGRESS="1" if a.direct_host_ingress else "0",
                WDS_NVME_STORAGE_RANK_WINDOW=str(a.storage_rank_window),
@@ -1220,6 +1224,20 @@ def main():
     if a.host_copy_workers and not report["async_host_copy_observed"]:
         report["fast_observed"]=False
         report["async_host_copy_warning"]="Async host copy did not account for every staged CPU byte."
+    report["gpu_reserved_slots_requested"]=a.gpu_reserved_slots
+    report["staging_reservation_rows"]=[dict(depth=int(d),reserved=int(r),host_limit=int(l),host_peak=int(p),gpu_admissions=int(g),host_loans=int(h))
+        for d,r,l,p,g,h in re.findall(r"roots staging reservation: depth=(\d+) gpu_reserved=(\d+) host_limit=(\d+) host_peak=(\d+) gpu_admissions=(\d+) host_loans=(\d+)",text)]
+    report["staging_reserved_gpu_admissions"]=sum(r["gpu_admissions"] for r in report["staging_reservation_rows"])
+    report["staging_host_loans"]=sum(r["host_loans"] for r in report["staging_reservation_rows"])
+    report["staging_host_peak"]=max((r["host_peak"] for r in report["staging_reservation_rows"]),default=0)
+    report["staging_reservation_observed"]=bool(a.gpu_reserved_slots and report["staging_reservation_rows"] and
+        report["staging_reserved_gpu_admissions"]>0 and
+        all(r["reserved"]==a.gpu_reserved_slots and r["host_limit"]==r["depth"]-r["reserved"] and
+            r["host_peak"]<=r["depth"] and (r["host_peak"]<=r["host_limit"] or r["host_loans"]>0)
+            for r in report["staging_reservation_rows"]))
+    if a.gpu_reserved_slots and not report["staging_reservation_observed"]:
+        report["fast_observed"]=False
+        report["staging_reservation_warning"]="GPU reservation was not exercised or slot accounting did not qualify."
     report["storage_rank_window_requested"]=a.storage_rank_window
     report["storage_locality_rows"]=[dict(window=int(w),requests=int(n),moved=int(m)) for w,n,m in
         re.findall(r"roots storage locality: window=(\d+) requests=(\d+) moved=(\d+)",text)]

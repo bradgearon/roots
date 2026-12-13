@@ -31,5 +31,22 @@ int main(){
     for(size_t i=0;i<items.size();++i)if(items[i].id!=expected[i])return 7;
     if(roots::memory::striped_locality_bucket(UINT64_MAX,4)!=UINT64_MAX||
        roots::memory::striped_locality_bucket(5,4)!=2)return 8;
+    striped_read_scheduler partition(2);
+    partition.add(0,0,32);partition.add(0,1,64);partition.add(0,2,32);
+    partition.add(1,3,32);partition.add(1,4,64);
+    auto gpu=[](size_t x){return x==1||x==4;};
+    auto a=partition.take_if(64,gpu);
+    auto b=partition.take_if(64,gpu);
+    if(a!=1||b!=4||partition.remaining()!=3)return 9;
+    if(partition.take_if(64,gpu)!=SIZE_MAX||partition.remaining()!=3)return 10;
+    partition.complete(0,64);partition.complete(1,64);
+    // Skipping CPU heads must preserve their order and accounting.
+    std::vector<size_t> host;
+    while(partition.remaining()){
+        auto x=partition.take(64);host.push_back(x);
+        partition.complete(x==3?1:0,32);
+    }
+    if(host!=std::vector<size_t>{0,2,3})return 11;
+    for(size_t i=0;i<2;++i)if(partition.completed(i)!=partition.planned(i))return 12;
     std::cout<<"striped scheduler PASS\n";
 }

@@ -247,6 +247,23 @@ class vulkan_host_ingress {
             scheduler=std::make_unique<striped_read_scheduler>(lane_count);
             for(size_t i=0;i<pieces.size();++i)scheduler->add(pieces[i].lane,i,pieces[i].length);
         }
+        // Logical reservation inside the existing allocation. Once CPU
+        // reads/copies reach the cap, admit GPU pieces even if a lane's
+        // next physical read is CPU-bound. Loan unused slots only when
+        // no GPU pieces remain unsubmitted.
+        size_t gpu_reserved=0,host_active=0,host_active_peak=0;
+        size_t reserved_gpu_admissions=0,loaned_host_admissions=0;
+        const char* reserve_env=std::getenv("WDS_NVME_GPU_RESERVED_SLOTS");
+        if(mode==pass::combined&&reserve_env&&*reserve_env){
+            char* end=nullptr;
+            auto n=std::strtoul(reserve_env,&end,10);
+            if(*end||n>=depth)throw std::invalid_argument("GPU reserved slots must be less than ring depth");
+            if(n){
+                if(!scheduler||!worker_count)throw std::invalid_argument("GPU reservation requires adaptive shared storage and host workers");
+                gpu_reserved=size_t(n);
+            }
+        }
+        const size_t host_limit=depth-gpu_reserved;
         // Track destination publication, not merely completion of ReadFile.
         // A range can span several shards and several independently retiring slots.
         const auto publication_start=clock::now();
@@ -326,6 +343,10 @@ class vulkan_host_ingress {
             r.gpu_submit_ms+=ms(t);occupancy();
         };
         auto publish_host=[&](const piece& p){
+            if(mode==pass::combined){
+                if(!host_active)throw std::logic_error("host slot accounting");
+                --host_active;
+            }
             r.host_bytes+=p.length;++r.host_requests;
             (p.unbuffered?r.host_unbuffered:r.host_buffered)+=p.length;
             published(p);
@@ -430,7 +451,13 @@ class vulkan_host_ingress {
                 // Refill all free slots before consuming other completions.
                 for(std::size_t j=0;j<depth&&next<pieces.size();++j){
                     auto& s=rolling_slots_[j];if(s.state!=slot_state::free)continue;
-                    const size_t index=scheduler?scheduler->take(chunk_):next;
+                    size_t index=SIZE_MAX;
+                    if(gpu_reserved&&host_active>=host_limit){
+                        index=scheduler->take_if(chunk_,[&](size_t i){return !pieces[i].host_dest;});
+                        if(index!=SIZE_MAX)++reserved_gpu_admissions;
+                        else ++loaned_host_admissions;
+                    }
+                    if(index==SIZE_MAX)index=scheduler?scheduler->take(chunk_):next;
                     const auto& p=pieces[index];
                     if(mode==pass::gpu_only||mode==pass::gpu_fill){s.piece_index=next++;submit_copy(j);progress=true;continue;}
                     if(!ResetEvent(s.event))throw std::runtime_error("reset rolling read event");
@@ -444,7 +471,11 @@ class vulkan_host_ingress {
                     const BOOL ok=ReadFile(s.file,read_dest,DWORD(p.length),nullptr,&s.ov);
                     const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
                     if(!ok&&error!=ERROR_IO_PENDING)throw std::runtime_error("rolling ReadFile rejected: "+std::to_string(error));
-                    s.state=slot_state::reading;++reading;++next;++r.requests;progress=true;occupancy();
+                    s.state=slot_state::reading;++reading;++next;++r.requests;progress=true;
+                    if(mode==pass::combined&&p.host_dest){
+                        ++host_active;host_active_peak=std::max(host_active_peak,host_active);
+                    }
+                    occupancy();
                     if(ok){++r.synchronous_requests;complete_read(j,true);}
                     else ++r.pending_requests;
                 }
@@ -486,6 +517,11 @@ class vulkan_host_ingress {
             std::fprintf(stderr,"roots host ingress route: direct=%llu raw_direct=%llu staged=%llu copy_ms=%.3f\n",
                 (unsigned long long)direct_host_bytes,(unsigned long long)direct_host_raw_bytes,
                 (unsigned long long)staged_host_bytes,host_copy_ms);
+        }
+        if(mode==pass::combined&&host_active)throw std::runtime_error("unretired host slots");
+        if(gpu_reserved){
+            std::fprintf(stderr,"roots staging reservation: depth=%zu gpu_reserved=%zu host_limit=%zu host_peak=%zu gpu_admissions=%zu host_loans=%zu\n",
+                depth,gpu_reserved,host_limit,host_active_peak,reserved_gpu_admissions,loaned_host_admissions);
         }
         if(worker_count){
             if(host_async_bytes!=staged_host_bytes||host_copying)
