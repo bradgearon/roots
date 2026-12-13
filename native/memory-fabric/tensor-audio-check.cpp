@@ -22,7 +22,7 @@ struct fixture{
         p.registers.push_back({{object,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
-    void run(unsigned repeat=1){
+    void run(unsigned repeat=1,bool transformer=false){
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
         auto ref=data;std::vector<t::host_binding> b;
@@ -35,7 +35,7 @@ struct fixture{
 #ifdef ROOTS_AUDIO_CUDA
         using namespace roots::memory;
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
-        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),64ull*1024*1024);
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),(transformer?256ull:64ull)*1024*1024);
         std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
         for(size_t i=0;i<data.size();++i){
             auto n=data[i].size()*4;auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
@@ -48,7 +48,7 @@ struct fixture{
         auto validate_device=[&](){
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
-            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=.002f+2e-5f*std::abs(ref[i][j])){
+            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=(transformer?.008f:.002f)+(transformer?2e-4f:2e-5f)*std::abs(ref[i][j])){
                 std::cerr<<"cuda route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
                          <<" object="<<i+1<<" index="<<j<<" expected="<<ref[i][j]<<" actual="<<v[j]<<"\n";
                 throw std::runtime_error("audio CUDA parity");
@@ -104,11 +104,14 @@ static void real_fixture(const char* path,unsigned repeat){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool encoder=std::memcmp(magic,"RFAUD2\0\0",8)==0;
+    const bool transformer=std::memcmp(magic,"RFAUD3\0\0",8)==0;
+    const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
     check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=64&&
           (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
     uint32_t width=0;
     if(encoder){file.read(reinterpret_cast<char*>(&width),4);check(bool(file)&&width>=1&&width<=1280,"invalid encoder width");}
+    uint32_t heads=0;
+    if(transformer){file.read(reinterpret_cast<char*>(&heads),4);check(bool(file)&&heads>=1&&heads<=32&&width%heads==0,"invalid encoder heads");}
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -121,7 +124,7 @@ static void real_fixture(const char* path,unsigned repeat){
     std::vector<float> w1,b1,y1,w2,b2,y2;
     if(encoder){w1=read(size_t(3)*mels*width);b1=read(width);y1=read(size_t(frames)*width);
         w2=read(size_t(3)*width*width);b2=read(width);y2=read(size_t((frames+1)/2)*width);}
-    check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
+
     fixture f;
     auto input=f.add(1,samples,std::move(pcm)),fr=f.add(frames,400);
     auto w=a::hann_dft(400);
@@ -153,7 +156,83 @@ static void real_fixture(const char* path,unsigned repeat){
         enc1=layer(output,frames,mels,1,std::move(w1),std::move(b1));
         enc2=layer(enc1,frames,width,2,std::move(w2),std::move(b2));
     }
-    f.run(repeat);
+    uint16_t block_result=t::none;
+    std::vector<float> block_expected;
+    if(transformer){
+        const uint64_t rows=(frames+1)/2, d=width, dh=d/heads, hidden=4*d;
+        const auto position=f.add(rows,d,read(rows*d));
+        auto x=f.add(rows,d);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,x,enc2,position);});
+        const auto ones_time=f.add(rows,1,std::vector<float>(rows,1));
+        const auto ones_channel=f.add(1,d,std::vector<float>(d,1));
+        auto norm=[&](uint16_t input){
+            auto gamma=f.add(1,d,read(d)),beta=f.add(1,d,read(d));
+            auto out=f.add(rows,d),sq=f.add(rows,d),expanded=f.add(rows,d);
+            auto mean=f.add(rows,1),tmp=f.add(rows,1);
+            a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,ones_channel,ones_time,gamma,beta});
+            return out;
+        };
+        auto linear=[&](uint16_t input,uint64_t out_channels,bool has_bias=true){
+            const auto in_channels=t::reg(f.p,input).shape[1];
+            auto weights=f.add(out_channels,in_channels,read(out_channels*in_channels));
+            auto out=f.add(rows,out_channels);
+            uint16_t bias=t::none,tmp=t::none;
+            if(has_bias){bias=f.add(1,out_channels,read(out_channels));tmp=f.add(rows,out_channels);}
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::matmul_f32_t,out,input,weights);
+                if(has_bias){
+                    a::emit(c,t::op::matmul_f32,tmp,ones_time,bias);
+                    a::emit(c,t::op::add,out,out,tmp);
+                }
+            });
+            return out;
+        };
+        auto z=norm(x);
+        auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
+        // Pack strided time-major head slices into contiguous resident buffers.
+        // All heads execute in the same program; no CPU materialization.
+        auto attended=f.add(rows,d);
+        auto qh=f.add(rows,dh),kh=f.add(rows,dh),vh=f.add(rows,dh);
+        auto scores=f.add(rows,rows),oh=f.add(rows,dh);
+        a::append(f.p,[&](t::program& c){
+            for(uint64_t h=0;h<heads;++h){
+                for(uint64_t row=0;row<rows;++row){
+                    auto pack=[&](uint16_t source,uint16_t target){
+                        auto src=a::slice(c,source,row*d+h*dh,dh);
+                        auto dst=a::slice(c,target,row*dh,dh);
+                        a::emit(c,t::op::copy,dst,src);
+                    };
+                    pack(q,qh);pack(k,kh);pack(v,vh);
+                }
+                a::emit(c,t::op::matmul_f32_t,scores,qh,kh);
+                a::emit(c,t::op::scale,scores,scores,t::none,1.f/std::sqrt(float(dh)));
+                a::emit(c,t::op::softmax,scores,scores);
+                a::emit(c,t::op::matmul_f32,oh,scores,vh);
+                for(uint64_t row=0;row<rows;++row){
+                    auto src=a::slice(c,oh,row*dh,dh);
+                    auto dst=a::slice(c,attended,row*d+h*dh,dh);
+                    a::emit(c,t::op::copy,dst,src);
+                }
+            }
+        });
+        auto projection=linear(attended,d);
+        auto residual=f.add(rows,d);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,residual,x,projection);});
+        z=norm(residual);
+        auto ff=linear(z,hidden);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
+        auto ffout=linear(ff,d);
+        block_result=f.add(rows,d);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,block_result,residual,ffout);});
+        block_expected=read(rows*d);
+    }
+    check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
+    f.run(repeat,transformer);
+    if(transformer){
+        f.expect(block_result,block_expected,.025f,.002f);
+        std::cout<<"whisper_encoder_block_validated=yes block=0 heads="<<heads
+                 <<" attention=unmasked_window\n";
+    }
     if(encoder){
         f.expect(enc1,y1,.003f,.0005f);f.expect(enc2,y2,.008f,.001f);
         std::cout<<"whisper_encoder_convolutions_validated=yes width="<<width
