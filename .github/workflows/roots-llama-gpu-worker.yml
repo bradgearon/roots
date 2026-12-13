@@ -43,6 +43,7 @@ jobs:
           ROOTS_LLAMA_GEMMA: ${{ vars.ROOTS_LLAMA_GEMMA }}
           ROOTS_LLAMA_DEEPSEEK: ${{ vars.ROOTS_LLAMA_DEEPSEEK }}
           ROOTS_LLAMA_GEMMA_MAP: ${{ vars.ROOTS_LLAMA_GEMMA_MAP }}
+          ROOTS_LLAMA_DEEPSEEK_MAP: ${{ vars.ROOTS_LLAMA_DEEPSEEK_MAP }}
           ROOTS_LLAMA_SUITE: ${{ inputs.suite || 'quick' }}
           PYTHONUNBUFFERED: '1'
         run: |

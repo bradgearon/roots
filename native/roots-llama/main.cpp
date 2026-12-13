@@ -23,7 +23,7 @@ using clock_type=std::chrono::steady_clock;
 double ms(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
 struct options {
     std::string command,map,model,device="CUDA0",prompt,map_b,model_b,trace;
-    bool quiet=false,map_parallel=false;
+    bool quiet=false,map_parallel=false,map_pipeline=false;
     int map_read_mib=8;
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
@@ -59,7 +59,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) [--model-b ORIGINAL.gguf --map-read-mib N --map-parallel 0|1] --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-resident-only-b 0|1 --page-resident-lean-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) [--model-b ORIGINAL.gguf --map-read-mib N --map-parallel 0|1 --map-pipeline 0|1] --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-resident-only-b 0|1 --page-resident-lean-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -71,6 +71,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--map-read-mib")o.map_read_mib=number(v,1,256);
+        else if(k=="--map-pipeline")o.map_pipeline=number(v,0,1)!=0;
         else if(k=="--map-parallel")o.map_parallel=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
         else if(k=="--native-ffn-profile-b")o.native_ffn_profile_b=number(v,0,1)!=0;
@@ -131,6 +132,8 @@ options parse(int argc,char** argv){
             throw std::invalid_argument("supply source(s) and nonempty raw prompt");
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
+    if(o.map_pipeline&&(!o.map_parallel||o.map_read_mib>128||(o.map.empty()&&o.map_b.empty())))
+        throw std::invalid_argument("map pipeline requires a map, parallel reads and <=128 MiB chunks");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
     if((o.page_resident_only_b||o.page_resident_lean_b)&&!o.page_auto_b)
         throw std::invalid_argument("resident-only and lean routes require automatic local residency");
@@ -242,7 +245,7 @@ std::vector<sequence> run(const options& o,bool mapped){
     }
     std::unique_ptr<mapped_model_source> source;
     auto start=clock_type::now();
-    if(mapped)source=std::make_unique<mapped_model_source>(std::filesystem::u8path(o.map),o.map_read_mib,o.map_parallel);
+    if(mapped)source=std::make_unique<mapped_model_source>(std::filesystem::u8path(o.map),o.map_read_mib,o.map_parallel,o.map_pipeline);
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model(
         mapped?source->load(mp):llama_model_load_from_file(o.model.c_str(),mp),llama_model_free);
     if(!model)throw std::runtime_error("model loading failed");
@@ -265,7 +268,8 @@ std::vector<sequence> run(const options& o,bool mapped){
     if(!mem)throw std::runtime_error("model context has no decoder memory");
     std::cout<<std::fixed<<std::setprecision(3)<<"source="<<label<<" model_load_ms="<<load_ms<<" context_ms="<<ctx_ms;
     if(source)std::cout<<" metadata_read_bytes="<<source->metadata_bytes()<<" weight_read_bytes="<<source->weight_bytes()
-                       <<" tensor_callbacks="<<source->tensors()<<" parallel_reads="<<source->parallel_reads()<<" raw_read_bytes="<<source->raw_bytes();
+                       <<" tensor_callbacks="<<source->tensors()<<" parallel_reads="<<source->parallel_reads()<<" raw_read_bytes="<<source->raw_bytes()<<" read_ahead_bytes="<<source->ahead_bytes()
+                       <<" staging_peak_bytes="<<source->staging_peak()<<" read_publish_overlap_ms="<<source->overlap_ms();
     std::cout<<"\n";
     const auto baseline=source?source->source_bytes():0;
     std::vector<sequence> outputs;
@@ -345,7 +349,7 @@ public:
             paging_->configure(mp,devices[0]);
         }
 #endif
-        if(!opt_.map.empty())source_=std::make_unique<mapped_model_source>(std::filesystem::u8path(opt_.map),opt_.map_read_mib,opt_.map_parallel);
+        if(!opt_.map.empty())source_=std::make_unique<mapped_model_source>(std::filesystem::u8path(opt_.map),opt_.map_read_mib,opt_.map_parallel,opt_.map_pipeline);
         model_.reset(source_?source_->load(mp):llama_model_load_from_file(opt_.model.c_str(),mp));
         if(!model_)throw std::runtime_error("session model load failed: "+label_);
         const auto load=ms(begin);
@@ -382,7 +386,8 @@ public:
             <<" gpu_layers="<<mp.n_gpu_layers<<" load_ms="<<load<<" context_ms="<<context
             <<" prompt_tokens="<<prompt_.size();
         if(source_)std::cout<<" metadata_read_bytes="<<source_->metadata_bytes()<<" weight_read_bytes="<<source_->weight_bytes()
-            <<" parallel_reads="<<source_->parallel_reads()<<" raw_read_bytes="<<source_->raw_bytes();
+            <<" parallel_reads="<<source_->parallel_reads()<<" raw_read_bytes="<<source_->raw_bytes()<<" read_ahead_bytes="<<source_->ahead_bytes()
+            <<" staging_peak_bytes="<<source_->staging_peak()<<" read_publish_overlap_ms="<<source_->overlap_ms();
         std::cout<<std::endl;
     }
     ~live_session(){if(ctx_)llama_synchronize(ctx_.get());}

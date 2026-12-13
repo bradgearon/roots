@@ -18,6 +18,10 @@ class mapped_model_source {
     size_t chunk_size_;
     std::vector<unsigned char> page_;
     std::unique_ptr<memory::striped::scratch> staging_;
+    std::unique_ptr<memory::rootsmap_pipeline> pipeline_;
+    bool pipelined_=false;
+    bytes ahead_bytes_=0,staging_peak_=0;
+    double overlap_ms_=0;
     bytes page_offset_=0;
     size_t page_length_=0;
     std::exception_ptr failure_;
@@ -75,7 +79,17 @@ class mapped_model_source {
         const auto base=bytes(data_offset_)+offset,n=bytes(ggml_nbytes(t));
         memory::check_range(reader_.size(),base,n);
         if(!n)throw std::runtime_error("empty tensor");
+        if(pipelined_){
+            if(!pipeline_)pipeline_=std::make_unique<memory::rootsmap_pipeline>(chunk_size_);
+            pipeline_->read(reader_,base,n,[&](bytes at,const void* data,size_t k){
+                ggml_backend_tensor_set(t,data,memory::host_size(at),k);
+            });
+            ahead_bytes_=pipeline_->read_ahead_bytes();
+            overlap_ms_=pipeline_->overlap_ms();
+            staging_peak_=std::max(staging_peak_,pipeline_->staging_bytes());
+        }else{
         if(!staging_)staging_=std::make_unique<memory::striped::scratch>(chunk_size_);
+        staging_peak_=std::max(staging_peak_,bytes(chunk_size_));
         for(bytes at=0;at<n;){
             const auto k=memory::host_size(std::min<bytes>(chunk_size_,n-at));
             reader_.read_at(base+at,staging_->data(),k);
@@ -84,12 +98,13 @@ class mapped_model_source {
             ggml_backend_tensor_set(t,staging_->data(),memory::host_size(at),k);
             at+=k;
         }
+        }
         if(n>UINT64_MAX-weight_bytes_)throw std::overflow_error("tensor byte accounting");
         weight_bytes_+=n;++tensors_;
     }
 public:
-    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false):reader_(path,parallel),chunk_size_(chunk_mib*1024*1024),page_(page_size){
-        if(!chunk_mib||chunk_mib>256)throw std::invalid_argument("RootsMap staging cap");
+    explicit mapped_model_source(const std::filesystem::path& path,size_t chunk_mib=8,bool parallel=false,bool pipelined=false):reader_(path,parallel),chunk_size_(chunk_mib*1024*1024),page_(page_size),pipelined_(pipelined){
+        if(!chunk_mib||chunk_mib>256||(pipelined_&&chunk_mib>128))throw std::invalid_argument("RootsMap staging cap");
         gguf_init_params params{true,nullptr};
         meta_.reset(gguf_init_from_callback(read_metadata,this,page_size,reader_.size(),params));
         if(failure_)std::rethrow_exception(failure_);
@@ -118,7 +133,7 @@ public:
         if(failure_){if(model)llama_model_free(model);std::rethrow_exception(failure_);}
         if(!model)throw std::runtime_error("stock llama callback model load failed");
         if(!tensors_){llama_model_free(model);throw std::runtime_error("no tensors supplied");}
-        staging_.reset();
+        staging_.reset();pipeline_.reset();
         return model;
     }
     bytes size()const noexcept{return reader_.size();}
@@ -127,6 +142,9 @@ public:
     bytes source_bytes()const{return reader_.read_bytes();}
     bytes parallel_reads()const{return reader_.parallel_reads();}
     bytes raw_bytes()const{return reader_.raw_bytes();}
+    bytes ahead_bytes()const noexcept{return ahead_bytes_;}
+    bytes staging_peak()const noexcept{return staging_peak_;}
+    double overlap_ms()const noexcept{return overlap_ms_;}
     bytes tensors()const noexcept{return tensors_;}
     int64_t directory_tensors()const{return gguf_get_n_tensors(meta_.get());}
 };

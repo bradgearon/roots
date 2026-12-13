@@ -230,10 +230,16 @@ def main():
     tune_args=[sys.executable,str(ROOT/"scripts/roots-optimize.py"),"tune","--engine",str(exe),
                "--model-a",str(SPARK),"--model-b",str(GEMMA),"--architecture","gemma4",
                "--layers-b","256","--budget-mib","5120","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-optimizer.json")),"--logs",str(local)]
+    deepseek_map=pathlib.Path(os.environ.get("ROOTS_LLAMA_DEEPSEEK_MAP") or DEEPSEEK.with_suffix(".rootsmap"))
+    if not map_path.is_file() and deepseek_map.is_file():
+        map_path=deepseek_map
+        for key,value in (("--model-b",str(DEEPSEEK)),("--architecture","qwen2"),("--layers-b","26"),("--budget-mib","8192")):
+            tune_args[tune_args.index(key)+1]=value
     if map_path.is_file():
-        tune_args+=["--map-b",str(map_path),"--require-map"]
+        tune_args+=["--map-b",str(map_path),"--require-map","--require-pipeline",
+                    "--striped-routes","striped-128","striped-pipe-64"]
     else:
-        print("optimizer_striped_qualification=skipped reason=no_existing_gemma_rootsmap",flush=True)
+        print("optimizer_striped_qualification=skipped reason=no_existing_gemma_or_deepseek_rootsmap",flush=True)
     subprocess.run(tune_args,cwd=ROOT,check=True)
     print("grasshoppah_live_llama_validated=yes", flush=True)
 

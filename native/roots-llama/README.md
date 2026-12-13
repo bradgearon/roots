@@ -690,3 +690,26 @@ then the two resident regression cases and a short Gemma optimizer
 calibration. It uses ROOTS_LLAMA_GEMMA_MAP or the adjacent .rootsmap
 if present; absent maps are explicitly skipped. Real mapped-paging
 compatibility remains to be established.
+
+### Bounded read/publish overlap
+
+`--map-parallel 1 --map-pipeline 1 --map-read-mib 64` enables a
+second bounded staging buffer. The next chunk's striped read runs
+while the caller publishes the current chunk via synchronous GGML
+buffer set. Two 64 MiB or 128 MiB buffers are supported (256 MiB
+maximum total staging). All pending reads retire before the callback
+returns, including on failure. No background GGML calls or device
+pointer access. Counters distinguish actual read-ahead bytes, staging
+capacity and intersection of CPU read/publication call intervals;
+that intersection is not a GPU event or guaranteed PCIe overlap.
+
+The optimizer can compare striped-pipe-64 and striped-pipe-128 against
+serial and parallel nonpipelined reads. Restrict a development run with
+`--striped-routes striped-128 striped-pipe-64`. Timeouts get at most
+one retry, and required mapped/pipeline coverage is checked before
+publishing the profile. Worker fixtures verify exact bytes and failure
+retirement without requiring a real model cache. The worker uses an
+existing Gemma map or, if absent, DeepSeek at the qualified 26-layer
+8 GiB resident configuration; override with ROOTS_LLAMA_GEMMA_MAP
+or ROOTS_LLAMA_DEEPSEEK_MAP. No automatic cache generation or rewriting.
+If neither exists, real mapped inference remains explicitly skipped.

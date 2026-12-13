@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Write a short C++ hello world."
-ROUTES = ("stock", "resident", "striped-serial", "striped-128", "striped-256")
+ROUTES = ("stock", "resident", "striped-serial", "striped-128", "striped-256", "striped-pipe-64", "striped-pipe-128")
 
 def identity(path, digest=False):
     p = Path(path).resolve(strict=True)
@@ -97,7 +97,9 @@ def command(c,route):
         if not c["map_b"]:
             raise ValueError("Striped route needs a matching map")
         args+=["--map-b",c["map_b"]["path"],"--map-parallel","0" if route=="striped-serial" else "1",
-               "--map-read-mib",{"striped-serial":"8","striped-128":"128","striped-256":"256"}[route]]
+               "--map-read-mib",{"striped-serial":"8","striped-128":"128","striped-256":"256","striped-pipe-64":"64","striped-pipe-128":"128"}[route]]
+        if route.startswith("striped-pipe-"):
+            args+=["--map-pipeline","1"]
     return args
 
 def fields(line):
@@ -122,6 +124,9 @@ def evaluate(lines,route,code):
             raise ValueError("Striped source not actually exercised")
         if route!="striped-serial" and int(session.get("parallel_reads","0"))<=0:
             raise ValueError("No cross-shard parallel read")
+    if route.startswith("striped-pipe-"):
+        if int(session.get("read_ahead_bytes","0"))<=0 or not 0<int(session.get("staging_peak_bytes","0"))<=256*1024*1024:
+            raise ValueError("Pipelined read-ahead not exercised or cap exceeded")
     if not b.get("tokens"):
         raise ValueError("Missing token sequence")
     result={k:float(v) for k,v in {
@@ -133,6 +138,9 @@ def evaluate(lines,route,code):
     result.update(route=route, startup_ms=result["load_ms"]+result["context_ms"]+result["prefill_ms"],
                   parallel_reads=int(session.get("parallel_reads","0")),
                   raw_read_bytes=int(session.get("raw_read_bytes","0")),
+                  read_ahead_bytes=int(session.get("read_ahead_bytes","0")),
+                  staging_peak_bytes=int(session.get("staging_peak_bytes","0")),
+                  read_publish_overlap_ms=float(session.get("read_publish_overlap_ms","0")),
                   token_digest=hashlib.sha256(b["tokens"].encode()).hexdigest())
     result["total_ms"]=result["startup_ms"]+result["decode_ms"]
     return result
@@ -140,8 +148,12 @@ def evaluate(lines,route,code):
 def attempt(c,route,logdir):
     for n in (1,2):
         with (logdir/f"{route}-attempt{n}.log").open("w",encoding="utf-8") as log:
-            p=subprocess.run(command(c,route),stdout=log,stderr=subprocess.STDOUT,
-                             env=dict(os.environ,GGML_OP_OFFLOAD_MIN_BATCH="1"),timeout=600)
+            try:
+                p=subprocess.run(command(c,route),stdout=log,stderr=subprocess.STDOUT,
+                                 env=dict(os.environ,GGML_OP_OFFLOAD_MIN_BATCH="1"),timeout=600)
+            except subprocess.TimeoutExpired:
+                print(f"optimizer_candidate={route} qualified=no attempt={n} reason=timeout",flush=True)
+                continue
         try:
             row=evaluate((logdir/f"{route}-attempt{n}.log").read_text(encoding="utf-8",errors="replace").splitlines(),route,p.returncode)
             row["attempts"]=n
@@ -168,7 +180,7 @@ def tune(a):
     c=config(a)
     routes=["stock","resident"]
     if c["map_b"]:
-        routes+=list(ROUTES[2:])
+        routes+=list(a.striped_routes or ROUTES[2:])
     logdir=Path(tempfile.mkdtemp(prefix="roots-optimize-",dir=a.logs))
     rows=[];failed=[]
     for route in routes:
@@ -182,6 +194,10 @@ def tune(a):
             failed.append(route)
         if route=="stock" and not rows:
             raise ValueError("Stock reference failed; no optimization profile")
+    if a.require_map and not any(r["route"].startswith("striped-") for r in rows):
+        raise ValueError("No integrated striped route qualified")
+    if a.require_pipeline and not any(r["route"].startswith("striped-pipe-") for r in rows):
+        raise ValueError("No pipelined striped route qualified")
     best=choose(rows,a.goal,a.minimum_win_pct)
     # Check file identity again before publishing. Model files must be
     # immutable during calibration; metadata is not a full content hash.
@@ -195,8 +211,6 @@ def tune(a):
     with out.open("x",encoding="utf-8") as f:
         json.dump(profile,f,indent=2);f.write("\n")
     print(f"optimizer_validated=yes selected={best['route']} candidates={len(rows)} failed={len(failed)}",flush=True)
-    if a.require_map and not any(r["route"].startswith("striped-") for r in rows):
-        raise ValueError("No integrated striped route qualified")
     return 0
 
 def replay(a):
@@ -258,6 +272,8 @@ def main():
     t.add_argument("--minimum-win-pct",type=float,default=5)
     t.add_argument("--logs",type=Path)
     t.add_argument("--require-map",action="store_true")
+    t.add_argument("--require-pipeline",action="store_true")
+    t.add_argument("--striped-routes",nargs="+",choices=ROUTES[2:])
     r=sub.add_parser("replay")
     r.add_argument("--profile",required=True,type=Path)
     r.add_argument("--print-command",action="store_true")
@@ -270,7 +286,7 @@ def main():
         args=a.args[1:] if a.args and a.args[0]=="--" else a.args
         return subprocess.run([sys.executable,str(ROOT/"tests/tune-roots-startup-profile.py"),*args]).returncode
     if a.action=="tune":
-        if not 0<=a.minimum_win_pct<100 or (a.require_map and not a.map_b):
+        if not 0<=a.minimum_win_pct<100 or ((a.require_map or a.require_pipeline or a.striped_routes) and not a.map_b):
             raise ValueError("Invalid tuning options")
         return tune(a)
     return replay(a)

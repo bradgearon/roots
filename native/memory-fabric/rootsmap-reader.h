@@ -86,4 +86,62 @@ public:
         }
     }
 };
+
+// Bounded double buffering above the validated logical reader. Only
+// the caller thread publishes into the backend; the read worker never
+// touches a model allocation or invokes GGML. Future destruction joins
+// an in-flight read even when publication throws.
+class rootsmap_pipeline {
+    using clock=std::chrono::steady_clock;
+    struct interval {clock::time_point start,end;};
+    size_t chunk_;
+    std::unique_ptr<striped::scratch> buffers_[2];
+    bytes scheduled_=0,completed_=0,read_ahead_=0;
+    double overlap_ms_=0;
+public:
+    explicit rootsmap_pipeline(size_t chunk):chunk_(chunk){
+        if(!chunk||chunk>128*striped::mib)throw std::invalid_argument("RootsMap pipeline chunk cap");
+    }
+    bytes read_ahead_bytes()const noexcept{return read_ahead_;}
+    bytes completed_bytes()const noexcept{return completed_;}
+    double overlap_ms()const noexcept{return overlap_ms_;}
+    bytes staging_bytes()const noexcept{return chunk_*(unsigned(bool(buffers_[0]))+unsigned(bool(buffers_[1])));}
+    template<class Publish>
+    void read(rootsmap_reader& reader,bytes offset,bytes count,Publish publish){
+        check_range(reader.size(),offset,count);
+        if(!count)return;
+        if(!buffers_[0])buffers_[0]=std::make_unique<striped::scratch>(chunk_);
+        if(count>chunk_&&!buffers_[1])buffers_[1]=std::make_unique<striped::scratch>(chunk_);
+        size_t current=0;
+        bytes at=0;
+        size_t n=host_size(std::min<bytes>(chunk_,count));
+        reader.read_at(offset,buffers_[0]->data(),n);
+        while(at<count){
+            const bytes next=at+n;
+            const size_t next_n=host_size(std::min<bytes>(chunk_,count-next));
+            std::future<interval> pending;
+            if(next_n){
+                auto* dest=buffers_[1-current]->data();
+                pending=std::async(std::launch::async,[&reader,offset,next,next_n,dest]{
+                    const auto begin=clock::now();
+                    reader.read_at(offset+next,dest,next_n);
+                    return interval{begin,clock::now()};
+                });
+                scheduled_+=next_n;
+            }
+            const auto begin=clock::now();
+            publish(at,buffers_[current]->data(),n);
+            const auto end=clock::now();
+            completed_+=n;
+            if(pending.valid()){
+                const auto read=pending.get();
+                read_ahead_+=next_n;
+                const auto lo=std::max(begin,read.start),hi=std::min(end,read.end);
+                if(hi>lo)overlap_ms_+=std::chrono::duration<double,std::milli>(hi-lo).count();
+            }
+            at=next;n=next_n;current=1-current;
+        }
+        if(scheduled_!=read_ahead_)throw std::logic_error("RootsMap pipeline retirement");
+    }
+};
 }
