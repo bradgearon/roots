@@ -1,13 +1,13 @@
 #pragma once
 namespace roots::memory::register_graph {
 // 32-byte descriptor: pointer, words, op, mul, add/expected, slot, reserved.
-// op 0 affine, 1 fill, 2 reduce, 4 add-reg, 5 mul-reg, 6 add-u64.
+// op 0 affine, 1 fill, 2 reduce, 3 affine+reduce, 4 add-reg, 5 mul-reg, 6 add-u64.
 inline constexpr const char* ptx=R"PTX(
 .version 7.0
 .target sm_52
 .address_size 64
 .visible .entry graph_stage(.param .u64 table,.param .u64 results){
-    .reg .pred %p<12>;
+    .reg .pred %p<13>;
     .reg .b32 %r<20>;
     .reg .b64 %d<20>;
     .shared .align 8 .b8 scratch[2048];
@@ -32,6 +32,7 @@ inline constexpr const char* ptx=R"PTX(
     @%p8 bra REG_ADD;
     setp.eq.u32 %p0,%r2,1;
     setp.ne.u32 %p1,%r2,2;
+    setp.eq.u32 %p12,%r2,3;
     setp.eq.u32 %p9,%r2,4;
     setp.eq.u32 %p10,%r2,5;
     or.pred %p11,%p9,%p10;
@@ -51,6 +52,7 @@ ITEM:
     @!%p1 bra ACCUMULATE;
     mad.lo.u32 %r11,%r11,%r3,%r4;
     st.global.u32 [%d7],%r11;
+    @%p12 bra ACCUMULATE;
     bra NEXT;
 FILL:
     st.global.u32 [%d7],%r4;
@@ -62,6 +64,7 @@ NEXT:
     add.u32 %r9,%r9,%r10;
     bra ITEM;
 ITEMS_DONE:
+    and.pred %p1,%p1,!%p12;
     @%p1 bra FINISH;
     mov.u64 %d9,scratch;
     mul.wide.u32 %d10,%r7,8;
