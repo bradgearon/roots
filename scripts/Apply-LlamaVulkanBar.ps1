@@ -1688,197 +1688,30 @@ Edit-Source 'src/llama-model.cpp' 'roots_early_qkv_v1' {
 '@
 }
 
-# The shared QKV consumer supersedes the architecture-local consumer.
-# Fresh sources need no architecture patch. Restore only exact old patches
-# when present; never reset other edits or require obsolete anchors.
-Edit-Source 'src/models/mistral3.cpp' 'roots_qkv_migration_v4' {
-    param($s)
-    if($s.Contains('class roots_early_qkv_input_v1 final')){
-        $classV1=@'
-#include "models.h"
-#ifdef WDS_LLAMA_VULKAN_BAR
-#include "../wds-vulkan-bar-loader.h"
-#include <cstdio>
-#include <stdexcept>
-namespace {
-class roots_early_qkv_input_v1 final : public llm_graph_input_i {
-public:
-    const ggml_tensor* weight=nullptr;
-    const ggml_tensor* norm=nullptr;
-    const ggml_tensor* wq=nullptr;
-    const ggml_tensor* wk=nullptr;
-    const ggml_tensor* wv=nullptr;
-    ggml_tensor* q=nullptr;
-    ggml_tensor* k=nullptr;
-    ggml_tensor* v=nullptr;
-    void set_input(const llama_ubatch* ubatch) override {
-        std::vector<float> rows;
-        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
-            !wds_early_qkv_lookup(weight,ubatch->token,ubatch->n_tokens,norm,wq,wk,wv,&rows) ||
-            rows.size()*sizeof(float)!=ggml_nbytes(q)+ggml_nbytes(k)+ggml_nbytes(v))
-            throw std::runtime_error("early QKV graph input mismatch");
-        size_t offset=0;
-        for (auto* t:{q,k,v}) {
-            ggml_backend_tensor_set(t,rows.data()+offset,0,ggml_nbytes(t));
-            offset+=ggml_nbytes(t)/sizeof(float);
-        }
-        std::fprintf(stderr,"roots early QKV reused: tokens=%u elements=%zu\n",ubatch->n_tokens,rows.size());
+# Restore the architecture-local source from the already verified pinned
+# git commit. Older migration attempts can leave mixed/duplicated blocks.
+# Keep a byte-for-byte backup before replacing the obsolete consumer.
+$mistralRelative='src/models/mistral3.cpp'
+$mistralPath=Join-Path $source $mistralRelative
+$mistralText=[IO.File]::ReadAllText($mistralPath)
+if($mistralText -match 'roots_early_qkv_input_v1|roots_qkv_cached|roots_qkv_admission_v2|roots_qkv_consumer_moved_v3|roots_qkv_migration_v4'){
+    $pinnedLines=git -C $source show "HEAD:$mistralRelative"
+    if($LASTEXITCODE -ne 0 -or !$pinnedLines){throw 'Cannot read pinned Mistral3 source; no file changed.'}
+    $pinnedText=($pinnedLines -join [char]10)+[char]10
+    if(!$pinnedText.Contains('llama_model_mistral3::graph::graph(') -or !$pinnedText.Contains('build_qkv(model.layers[il], cur,') -or $pinnedText.Contains('roots_early_qkv_input_v1')){
+        throw 'Unexpected pinned Mistral3 source; no file changed.'
     }
-    bool can_reuse(const llm_graph_params&) override { return false; }
-};
+    $backupDir=Join-Path $source '.roots-qkv-migration-backups'
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $hash=(Get-FileHash -LiteralPath $mistralPath -Algorithm SHA256).Hash
+    $backup=Join-Path $backupDir ("mistral3-"+$hash+".cpp.bak")
+    if(!(Test-Path -LiteralPath $backup)){Copy-Item -LiteralPath $mistralPath -Destination $backup -ErrorAction Stop}
+    if((Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash -ne $hash){throw 'Mistral3 backup verification failed; no file changed.'}
+    [IO.File]::WriteAllText($mistralPath,$pinnedText,$utf8)
+    Write-Host "Restored pinned Mistral3 architecture source; previous source saved to $backup"
 }
-#endif
-'@
-        $classV2=@'
-#include "models.h"
-#ifdef WDS_LLAMA_VULKAN_BAR
-#include "../wds-vulkan-bar-loader.h"
-#include <cstdio>
-#include <cstdlib> // roots_qkv_stdlib_v2
-#include <stdexcept>
-namespace {
-class roots_early_qkv_input_v1 final : public llm_graph_input_i {
-public:
-    const ggml_tensor* weight=nullptr;
-    const ggml_tensor* norm=nullptr;
-    const ggml_tensor* wq=nullptr;
-    const ggml_tensor* wk=nullptr;
-    const ggml_tensor* wv=nullptr;
-    ggml_tensor* q=nullptr;
-    ggml_tensor* k=nullptr;
-    ggml_tensor* v=nullptr;
-    void set_input(const llama_ubatch* ubatch) override {
-        std::vector<float> rows;
-        if (!ubatch->token || ubatch->embd || ubatch->is_mixed() ||
-            !wds_early_qkv_lookup(weight,ubatch->token,ubatch->n_tokens,norm,wq,wk,wv,&rows) ||
-            rows.size()*sizeof(float)!=ggml_nbytes(q)+ggml_nbytes(k)+ggml_nbytes(v))
-            throw std::runtime_error("early QKV graph input mismatch");
-        size_t offset=0;
-        for (auto* t:{q,k,v}) {
-            ggml_backend_tensor_set(t,rows.data()+offset,0,ggml_nbytes(t));
-            offset+=ggml_nbytes(t)/sizeof(float);
-        }
-        std::fprintf(stderr,"roots early QKV reused: tokens=%u elements=%zu\n",ubatch->n_tokens,rows.size());
-    }
-    bool can_reuse(const llm_graph_params&) override { return false; }
-};
-}
-#endif
-'@
-        $normV1=@'
-#ifdef WDS_LLAMA_VULKAN_BAR
-        const auto& l=model.layers[il];
-        const bool roots_qkv_cached=il==0 && ubatch.token && !ubatch.embd && !ubatch.is_mixed() &&
-            hparams.n_embd_inp()==n_embd && hparams.f_embedding_scale==0.0f &&
-            hparams.f_clamp_kqv==0.0f && loras && loras->empty() && !hdmd &&
-            model.hdmd.rot.empty() && model.hdmd.inv.empty() &&
-            (!prec_policy || (prec_policy->prec_src1.empty() && prec_policy->prec_acc.empty())) &&
-            l.wq && l.wk && l.wv && !l.wqkv && !l.wq_b && !l.wk_b && !l.wv_b &&
-            !l.wq_s && !l.wk_s && !l.wv_s &&
-            l.wq->type!=GGML_TYPE_NVFP4 && l.wk->type!=GGML_TYPE_NVFP4 && l.wv->type!=GGML_TYPE_NVFP4 &&
-            l.wq->ne[1]==n_embd_head*n_head &&
-            l.wk->ne[1]==n_embd_head*n_head_kv && l.wv->ne[1]==n_embd_head*n_head_kv &&
-            wds_early_qkv_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,
-                l.attn_norm,l.wq,l.wk,l.wv,nullptr);
-        if (!roots_qkv_cached)
-#endif
-        {
-            // norm
-            cur = build_norm(inpL,
-                    model.layers[il].attn_norm, NULL,
-                    LLM_NORM_RMS, il);
-            cb(cur, "attn_norm", il);
-        }
-'@
-        $normV2=@'
-#ifdef WDS_LLAMA_VULKAN_BAR
-        const auto& l=model.layers[il];
-        bool roots_qkv_cached=false;
-        if (il==0 && std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
-            const char* reason="accepted"; // roots_qkv_admission_v2
-            auto precision_override=[&](const ggml_tensor* w) {
-                return prec_policy && (prec_policy->prec_src1.count(w) || prec_policy->prec_acc.count(w));
-            };
-            auto transformed=[&](const ggml_tensor* w) {
-                return model.hdmd.rot.count(w) || (hdmd && hdmd->rot.count(w));
-            };
-            if (!ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
-            else if (hparams.n_embd_inp()!=n_embd || hparams.f_embedding_scale!=0.0f) reason="embedding_shape_or_scale";
-            else if (hparams.f_clamp_kqv!=0.0f) reason="clamp";
-            else if (!loras || !loras->empty()) reason="lora";
-            else if (!l.attn_norm || !l.wq || !l.wk || !l.wv || l.wqkv) reason="weight_layout";
-            else if (l.wq_b || l.wk_b || l.wv_b || l.wq_s || l.wk_s || l.wv_s) reason="bias_or_scale";
-            else if (model.hdmd.inv.count(model.tok_embd) || (hdmd && hdmd->inv.count(model.tok_embd)) ||
-                     transformed(l.wq) || transformed(l.wk) || transformed(l.wv)) reason="hadamard";
-            else if (precision_override(l.wq) || precision_override(l.wk) || precision_override(l.wv) ||
-                     l.wq->type==GGML_TYPE_NVFP4 || l.wk->type==GGML_TYPE_NVFP4 || l.wv->type==GGML_TYPE_NVFP4) reason="precision";
-            else if (l.wq->ne[1]!=n_embd_head*n_head ||
-                     l.wk->ne[1]!=n_embd_head*n_head_kv || l.wv->ne[1]!=n_embd_head*n_head_kv) reason="projection_shape";
-            else if (!wds_early_qkv_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,
-                         l.attn_norm,l.wq,l.wk,l.wv,nullptr)) reason="cache_miss";
-            else roots_qkv_cached=true;
-            if (ubatch.n_tokens>1)
-                std::fprintf(stderr,"roots early QKV graph admission: tokens=%u selected=%d reason=%s q=%lld k=%lld v=%lld expected_q=%lld expected_kv=%lld\n",
-                    ubatch.n_tokens,int(roots_qkv_cached),reason,
-                    (long long)(l.wq?l.wq->ne[1]:0),(long long)(l.wk?l.wk->ne[1]:0),(long long)(l.wv?l.wv->ne[1]:0),
-                    (long long)(n_embd_head*n_head),(long long)(n_embd_head*n_head_kv));
-        }
-        if (!roots_qkv_cached)
-#endif
-        {
-            // norm
-            cur = build_norm(inpL,
-                    model.layers[il].attn_norm, NULL,
-                    LLM_NORM_RMS, il);
-            cb(cur, "attn_norm", il);
-        }
-'@
-        $normOriginal=@'
-        // norm
-        cur = build_norm(inpL,
-                model.layers[il].attn_norm, NULL,
-                LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
-'@
-        $qkvOld=@'
-            auto [Qcur, Kcur, Vcur] = [&]() -> llm_graph_qkv {
-#ifdef WDS_LLAMA_VULKAN_BAR
-                if (roots_qkv_cached) {
-                    auto inp=std::make_unique<roots_early_qkv_input_v1>();
-                    inp->weight=model.tok_embd;
-                    inp->norm=l.attn_norm; inp->wq=l.wq; inp->wk=l.wk; inp->wv=l.wv;
-                    inp->q=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head,n_tokens);
-                    inp->k=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
-                    inp->v=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
-                    cb(inp->q,"roots_early_q",il); ggml_set_input(inp->q);
-                    cb(inp->k,"roots_early_k",il); ggml_set_input(inp->k);
-                    cb(inp->v,"roots_early_v",il); ggml_set_input(inp->v);
-                    llm_graph_qkv result={inp->q,inp->k,inp->v};
-                    res->add_input(std::move(inp));
-                    return result;
-                }
-#endif
-                return build_qkv(model.layers[il], cur,n_embd_head,n_head,n_head_kv,il);
-            }();
-'@
-        $qkvOriginal=@'
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-                    n_embd_head, n_head, n_head_kv, il);
-'@
-        if($s.Contains($classV2)){$s=Replace-One $s $classV2 '#include "models.h"'}
-        elseif($s.Contains($classV1)){$s=Replace-One $s $classV1 '#include "models.h"'}
-        else{throw 'Unknown legacy QKV class; inspect mistral3.cpp before migrating.'}
-        if($s.Contains($normV2)){$s=Replace-One $s $normV2 $normOriginal}
-        elseif($s.Contains($normV1)){$s=Replace-One $s $normV1 $normOriginal}
-        else{throw 'Unknown legacy QKV norm; inspect mistral3.cpp before migrating.'}
-        $s=Replace-One $s $qkvOld $qkvOriginal
-    }
-    # Also accepts a pristine source or one already restored by v3.
-    if($s.Contains('roots_qkv_cached') -or $s.Contains('class roots_early_qkv_input_v1 final')){
-        throw 'Legacy architecture QKV consumer remains; refusing duplicate consumers.'
-    }
-    return ($s.TrimEnd()+[char]10+'// roots_qkv_migration_v4: shared graph consumer only'+[char]10)
-}
+# Subsequent builds leave the architecture file untouched. The only QKV
+# consumer is the shared graph patch below.
 
 Edit-Source 'src/llama-graph.h' 'roots_qkv_embedding_weight_v3' {
     param($s)
