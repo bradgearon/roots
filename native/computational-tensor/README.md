@@ -317,3 +317,27 @@ This is actual router data feeding a simulated cache, not a live
 compressed MoE execution or a physical I/O measurement. The complete FFN
 diagnostic may expose poor quality at the 120 GB projection budget; the
 higher-precision run is a control, not a promise of acceptable quality.
+
+## Same-byte row-wide activation error feedback
+
+row-feedback.h adds an encoder-only refinement of the existing budget RVQ1
+files. For each projection tile it maintains the output-error vector over
+32 sampled calibration activations for an entire row. Coordinate descent
+changes base and existing residual code IDs using the exact regularized
+quadratic change to this error vector. The residual positions, dictionary
+sizes, quantization widths and file byte count remain fixed. It also fits
+each block's existing scale against the row-wide error objective. Two
+opposite-order sweeps are tested with ridge coefficients 0.5 and 2.0.
+Every row is reconstructed and its objective checked for non-regression.
+No FP32 correction tensor, extra runtime FLOPs or extra file bytes are
+introduced; any standard RVQ1/RCP1 executor can consume the result.
+
+The last quarter of captured activation rows is reserved for choosing
+between feedback candidates and the unchanged starting tile. The starting
+encoder had seen all calibration rows, so this is not a fully independent
+validation set for the baseline. The independent decoder comparison uses
+the same separate prompts and 36 teacher-forced tokens as the prior
+budget and quality tiers. The optimizer covers cross-group and cross-block
+correlations within each tile's columns, not correlations across tiles
+or sequentially compressed layers. It may overfit; unchanged tiles remain
+valid candidates. This is a quality experiment, not a quality guarantee.

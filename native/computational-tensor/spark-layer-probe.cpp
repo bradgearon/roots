@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <cstring>
+#include "row-feedback.h"
 namespace fs=std::filesystem;
 struct Tile {
     unsigned r,c,rows,cols;
@@ -96,6 +97,65 @@ static void encode_layer(const fs::path& dir){
         <<" weighted_tile_calibration_l2_budget="<<small_err/total
         <<" weighted_tile_calibration_l2_quality="<<quality_err/total<<std::endl;
 }
+
+static void feedback_layer(const fs::path& dir){
+    auto matrices=catalog(dir);
+    std::uint64_t weights=0,stored=0,changed=0,scale_changed=0;
+    unsigned selected=0,tiles=0;
+    double base_val=0,final_val=0;
+    for(unsigned m=0;m<matrices.size();++m){
+        auto& mat=matrices[m];
+        for(unsigned c=0;c<mat.cols;c+=4096){
+            unsigned cols=std::min(4096u,mat.cols-c);
+            auto path=file(dir,"a",m,0,c).string();auto samples=read_activations(path.c_str(),cols);
+            require(samples.size()>=32,"feedback requires more calibration rows");
+            const std::size_t split=samples.size()*3/4;
+            const std::size_t n=std::min<std::size_t>(32,split);
+            std::vector<std::vector<float>> train,validation(samples.begin()+split,samples.end());
+            for(std::size_t i=0;i<n;++i)train.push_back(samples[i*split/n]);
+            for(const auto& t:mat.tiles)if(t.c==c){
+                auto w=source_tile(dir,m,t);
+                auto bp=file(dir,"budget",m,t.r,t.c).string();auto initial=load(bp.c_str());
+                double before=calibrated_error(initial,w,validation),best=before;
+                Packed chosen=initial;double picked_lambda=0,obj_ratio=1;
+                std::uint64_t picked_changes=0,picked_scales=0;
+                // Select conservatively using rows not used in the feedback
+                // optimizer. The original budget encoder did see all rows.
+                for(double lambda:{0.5,2.0}){
+                    auto start=Clock::now();auto trial=feedback::refine(initial,w,train,lambda,2);
+                    double val=calibrated_error(trial.p,w,validation);
+                    double ratio=trial.after/std::max(trial.before,1e-30);
+                    std::cout<<"spark_row_feedback_candidate=yes tensor="<<mat.name<<" row="<<t.r<<" col="<<t.c
+                        <<" lambda="<<lambda<<" objective_ratio="<<ratio<<" validation_l2="<<val
+                        <<" baseline_validation_l2="<<before<<" code_updates="<<trial.changed
+                        <<" scale_updates="<<trial.scale_changed<<" encode_ms="<<ms(start)<<std::endl;
+                    if(val<best){
+                        best=val;chosen=std::move(trial.p);picked_lambda=lambda;obj_ratio=ratio;
+                        picked_changes=trial.changed;picked_scales=trial.scale_changed;
+                    }
+                }
+                auto dst=file(dir,"feedback",m,t.r,t.c).string();save(chosen,dst.c_str());
+                require(chosen.bytes()==initial.bytes(),"feedback tile budget");
+                weights+=w.size();stored+=chosen.bytes();++tiles;selected+=picked_lambda>0;
+                changed+=picked_changes;scale_changed+=picked_scales;
+                base_val+=before*w.size();final_val+=best*w.size();
+                std::cout<<"spark_row_feedback_tile=yes tensor="<<mat.name<<" row="<<t.r<<" col="<<t.c
+                    <<" train_rows="<<train.size()<<" validation_rows="<<validation.size()
+                    <<" chosen_lambda="<<picked_lambda<<" objective_ratio="<<obj_ratio
+                    <<" baseline_validation_l2="<<before<<" selected_validation_l2="<<best
+                    <<" same_bytes=yes"<<std::endl;
+            }
+        }
+    }
+    require(weights&&tiles,"empty feedback layer");
+    std::cout<<"spark_row_feedback_encoded=yes weights="<<weights<<" stored_bytes="<<stored
+        <<" bpw="<<8.0*stored/weights<<" tiles="<<tiles<<" selected_tiles="<<selected
+        <<" code_updates="<<changed<<" scale_updates="<<scale_changed
+        <<" weighted_baseline_validation_l2="<<base_val/weights
+        <<" weighted_selected_validation_l2="<<final_val/weights
+        <<" same_rvq_format=yes additional_weight_bytes=0"<<std::endl;
+}
+
 struct RouteRow {unsigned prompt,step,layer,row,rows,experts;std::vector<int> ids;};
 struct LayerProbe {
     std::vector<Matrix> matrices;
@@ -236,9 +296,10 @@ static unsigned expert_count(llama_model* model){
     auto x=std::stoul(value);require(x<=4096,"expert count limit");return unsigned(x);
 }
 int main(int argc,char** argv)try{
-    require(argc>=3,"usage: rct-layer-probe encode dir | capture model dir | compare model dir budget|quality | routes model trace");
+    require(argc>=3,"usage: rct-layer-probe encode|feedback dir | capture model dir | compare model dir budget|quality|feedback | routes model trace");
     std::string mode=argv[1];
     if(mode=="encode"){require(argc==3,"encode args");encode_layer(argv[2]);return 0;}
+    if(mode=="feedback"){require(argc==3,"feedback args");feedback_layer(argv[2]);return 0;}
     require((argc==4&&(mode=="capture"||mode=="routes"))||(argc==5&&mode=="compare"),"layer probe args");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
@@ -278,7 +339,7 @@ int main(int argc,char** argv)try{
             (void)run_layer(model.get(),prompt,&p,nullptr,i++);
         write_capture(dir,p);return 0;
     }
-    std::string label=argv[4];require(label=="budget"||label=="quality","invalid FFN tier");
+    std::string label=argv[4];require(label=="budget"||label=="quality"||label=="feedback","invalid FFN tier");
     p.inject=true;std::uint64_t count_weights=0,stored=0;
     for(unsigned i=0;i<p.matrices.size();++i)for(auto& t:p.matrices[i].tiles){
         t.original=source_tile(dir,i,t);auto path=file(dir,label.c_str(),i,t.r,t.c).string();

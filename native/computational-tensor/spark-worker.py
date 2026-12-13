@@ -42,6 +42,8 @@ def main():
             run(layer_exe,"encode",layer)
             run(layer_exe,"compare",spark,layer,"budget")
             run(layer_exe,"compare",spark,layer,"quality")
+            run(layer_exe,"feedback",layer)
+            run(layer_exe,"compare",spark,layer,"feedback")
             # Optional explicit model or bounded discovery in the known local
             # model directory. Never download weights or load a huge model.
             import importlib.util
