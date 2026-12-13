@@ -11,7 +11,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
-    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0;
+    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -25,7 +25,7 @@ class cuda_executor {
     kernel matrix_tensor_,matrix_scalar_;
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
-    std::map<std::pair<dtype,dtype>,kernel> grouped_modules_;
+    std::map<std::pair<dtype,dtype>,kernel> grouped_modules_,gated_modules_;
     std::map<dtype,kernel> residual_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
@@ -40,6 +40,7 @@ class cuda_executor {
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
         for(auto& item:residual_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
+        for(auto& item:gated_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:grouped_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:transformer_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
@@ -80,16 +81,17 @@ class cuda_executor {
         }
         return found->second.functions.at(code);
     }
-    CUfunction grouped_kernel(dtype a,dtype b){
+    CUfunction grouped_kernel(dtype a,dtype b,bool gated=false){
+        auto& modules=gated?gated_modules_:grouped_modules_;
         auto key=std::make_pair(a,b);
-        auto found=grouped_modules_.find(key);
-        if(found!=grouped_modules_.end())return found->second.function;
+        auto found=modules.find(key);
+        if(found!=modules.end())return found->second.function;
         kernel next;
-        auto source=cuda_detail::grouped_projection_ptx(a,b);
+        auto source=cuda_detail::grouped_projection_ptx(a,b,gated);
         native_cuda_check(cuModuleLoadData(&next.module,source.c_str()),"load grouped projection PTX");
         try{
             native_cuda_check(cuModuleGetFunction(&next.function,next.module,"grouped_project"),"resolve grouped projection");
-            grouped_modules_.emplace(key,next);
+            modules.emplace(key,next);
         }catch(...){(void)cuModuleUnload(next.module);throw;}
         return next.function;
     }
@@ -127,6 +129,12 @@ class cuda_executor {
         return a.code==op::silu&&b.code==op::mul&&a.dst==b.dst&&b.a==a.dst&&
             !overlaps(reg(p,b.b).address,reg(p,a.dst).address)&&
             !overlaps(reg(p,b.b).address,reg(p,a.a).address);
+    }
+    static bool gated_group(const program& p,const instruction& gate,const instruction& up,
+                            const instruction& activation,const instruction& product){
+        // Require the exact in-place pattern and disjoint projection ranges.
+        return groupable(p,gate,up)&&swiglu_pair(p,activation,product)&&
+            activation.dst==gate.dst&&activation.a==gate.dst&&product.b==up.dst;
     }
     CUfunction load_matrix(kernel& k,const char* source,const char* name){
         if(k.function)return k.function;
@@ -176,7 +184,7 @@ public:
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
     cuda_executor(const cuda_executor&)=delete;cuda_executor& operator=(const cuda_executor&)=delete;
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
-                       cuda_route route=cuda_route::automatic,bool fuse=true){
+                       cuda_route route=cuda_route::automatic,bool fuse=true,bool fuse_projection_activation=true){
         const auto begin=clock::now();
         const auto plan=compile(p,fuse);
         if(route!=cuda_route::interpreter&&route!=cuda_route::compiled&&route!=cuda_route::automatic)
@@ -229,7 +237,7 @@ public:
             init();
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
             std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
-            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed, 4 projection residual
+            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed, 4 projection residual, 5 gated group
             bool need_metadata=false;
             // All JIT and selection completes before any destination write.
             for(size_t j=0;j<plan.passes.size();++j){
@@ -240,8 +248,15 @@ public:
                 if(fuse&&pass.count==1&&j+1<plan.passes.size()&&plan.passes[j+1].count==1){
                     const auto& next=p.code[plan.passes[j+1].first];
                     if(groupable(p,i,next)){
-                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type);
-                        paired[j]=1;paired[j+1]=3;kernels.push_back(fn);continue;
+                        bool gated=false;
+                        if(fuse_projection_activation&&j+3<plan.passes.size()&&
+                           plan.passes[j+2].count==1&&plan.passes[j+3].count==1){
+                            gated=gated_group(p,i,next,p.code[plan.passes[j+2].first],p.code[plan.passes[j+3].first]);
+                        }
+                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated);
+                        paired[j]=gated?5:1;paired[j+1]=3;
+                        if(gated){paired[j+2]=3;paired[j+3]=3;}
+                        kernels.push_back(fn);continue;
                     }
                     if(residual_pair(p,i,next)){
                         fn=residual_kernel(reg(p,i.b).type);
@@ -291,13 +306,14 @@ public:
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
-                    if(paired[j]==1){
+                    if(paired[j]==1||paired[j]==5){
                         const auto& next=p.code[plan.passes[j+1].first];
                         auto d2=ptr[next.dst],b2=ptr[next.b];
                         auto shape=quant_geometry(p,i);
                         void* args[]={&d,&a,&b,&d2,&b2,&shape.n,&shape.k};
                         native_cuda_check(cuLaunchKernel(kernels[j],shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"grouped resident projection");
                         ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
+                        if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
                             reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+reg(p,next.b).address.bytes;
                         continue;

@@ -219,7 +219,7 @@ inline std::string packed_decoder(dtype type){
  // Two equal-geometry packed projections share one activation load per lane.
  // Each output retains the original 128-thread reduction order; weights may
  // use different trusted block formats. No intermediate or host payload copy.
-inline std::string grouped_projection_ptx(dtype left,dtype right){
+inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false){
     auto a=format_of(left),b=format_of(right);
     auto decoder=[](dtype type,const std::string& suffix){
         auto d=packed_decoder(type);
@@ -324,7 +324,19 @@ GDONE:
     ret;
 }
 )PTX";
-    return s.str();
+    auto source=s.str();
+    if(swiglu){
+        // Preserve the up output and the final in-place gate value.
+        replace_quant_template(source,"    st.global.f32 [%rd14],%f0;",R"PTX(
+    neg.f32 %f3,%f0;
+    mul.rn.f32 %f3,%f3,0f3fb8aa3b;
+    ex2.approx.f32 %f3,%f3;
+    add.rn.f32 %f3,%f3,0f3f800000;
+    div.rn.f32 %f0,%f0,%f3;
+    mul.rn.f32 %f0,%f0,%f7;
+    st.global.f32 [%rd14],%f0;)PTX");
+    }
+    return source;
 }
 
 inline std::string transformer_ptx(dtype type=dtype::q4_k){
