@@ -1,0 +1,2 @@
+# Explicit owner reclamation, standalone command.
+destroy shared_data
