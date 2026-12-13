@@ -13,6 +13,7 @@ static void check(bool x,const char* why){if(!x)throw std::runtime_error(why);}
 struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
     std::vector<size_t> phase_ends;
+    unsigned repeat_decode=0;
     void seal_phase(){check(phase_ends.empty()||phase_ends.back()<p.code.size(),"empty audio phase");phase_ends.push_back(p.code.size());}
     uint16_t add(uint64_t rows,uint64_t cols,std::vector<float> values={}){
         // Macro lowering appends slice registers without allocating new objects.
@@ -41,7 +42,10 @@ struct fixture{
             phase.code.assign(p.code.begin()+begin,p.code.begin()+end);
             scheduled.push_back(t::schedule_subgraph(phase));begin=end;
         }
+        check(!repeat_decode||scheduled.size()==2,"dynamic decode phase geometry");
+        if(repeat_decode)for(unsigned i=1;i<repeat_decode;++i)scheduled.push_back(scheduled[1]);
         std::cout<<"resident_execution_phases="<<scheduled.size()<<"\n";
+        if(repeat_decode)std::cout<<"dynamic_decode_programs=1 replay_steps="<<repeat_decode<<"\n";
         std::vector<bool> exact(data.size(),false);
         for(const auto& instruction:p.code)if(instruction.code==t::op::argmax_token)
             exact.at(size_t(t::reg(p,instruction.dst).address.object-1))=true;
@@ -107,8 +111,9 @@ struct fixture{
             for(size_t phase=0;phase<scheduled.size();++phase){
                 const auto phase_start=std::chrono::steady_clock::now();
                 t::cuda_stats result{};
-                bool replayed=opts.graph&&i>0&&prepared[phase].ready()&&exec.replay(mem,prepared[phase],result);
-                if(!replayed)result=exec.execute(mem,scheduled[phase],bindings,route,true,opts,nullptr,opts.graph?&prepared[phase]:nullptr);
+                const auto ticket=repeat_decode&&phase?1:phase;
+                bool replayed=opts.graph&&prepared[ticket].ready()&&exec.replay(mem,prepared[ticket],result);
+                if(!replayed)result=exec.execute(mem,scheduled[phase],bindings,route,true,opts,nullptr,opts.graph?&prepared[ticket]:nullptr);
                 const auto phase_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-phase_start).count();
                 gpu.payload_h2d+=result.payload_h2d;gpu.payload_d2h+=result.payload_d2h;
                 gpu.kernel_ms+=result.kernel_ms;gpu.prepared_hits+=result.prepared_hits;
@@ -327,6 +332,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         std::vector<cached_weights> params;
         std::vector<cache> caches(decoder_layers);
         bool decoding=false;size_t cursor=0;
+        uint16_t dynamic_pos=t::none;
         auto parameters=[&](uint64_t wr,uint64_t wc,bool bias,uint64_t bias_size){
             if(decoding){check(cursor<params.size(),"decoder parameter cursor");return params[cursor++];}
             auto w=f.add(wr,wc,read(wr*wc));
@@ -359,7 +365,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
             });
             return out;
         };
-        auto attention=[&](uint16_t q,uint16_t k,uint16_t v){
+        auto attention=[&](uint16_t q,uint16_t k,uint16_t v,uint16_t active=t::none){
             const uint64_t qr=t::reg(f.p,q).shape[0],kr=t::reg(f.p,k).shape[0];
             auto out=f.add(qr,d),packed=f.add(qr+2*kr,d);
             a::append(f.p,[&](t::program& c){
@@ -369,7 +375,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                     auto dst=a::slice(c,packed,offset,count,count/d,d);
                     a::emit(c,t::op::copy,dst,source);offset+=count;
                 }
-                a::emit(c,t::op::attention_window,out,packed,t::none,float(decoder_heads));
+                a::emit(c,t::op::attention_window,out,packed,active,float(decoder_heads));
             });
             return out;
         };
@@ -420,14 +426,11 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                 }
                 attended=nr==1?attention(q,k,v):causal_attention(q,k,v);
             }else{
-                uint16_t kp=t::none,vp=t::none;
                 a::append(f.p,[&](t::program& c){
-                    auto sk=a::slice(c,cache.self_k,position*d,d,1,d),sv=a::slice(c,cache.self_v,position*d,d,1,d);
-                    a::emit(c,t::op::copy,sk,k);a::emit(c,t::op::copy,sv,v);
-                    kp=a::slice(c,cache.self_k,0,(position+1)*d,position+1,d);
-                    vp=a::slice(c,cache.self_v,0,(position+1)*d,position+1,d);
+                    a::emit(c,t::op::kv_store,cache.self_k,k,dynamic_pos);
+                    a::emit(c,t::op::kv_store,cache.self_v,v,dynamic_pos);
                 });
-                attended=attention(q,kp,vp);
+                attended=attention(q,cache.self_k,cache.self_v,dynamic_pos);
             }
             x=residual(x,linear(attended,d));
             z=norm(x);
@@ -459,26 +462,43 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         });
         logits_expected=read(vocab);
         if(steps){
-            f.seal_phase();
-            nr=1;ones=f.add(1,1,{1});decoding=true;
-            auto previous=selected_token;
+            std::vector<float> positions(uint64_t(prompt_rows+steps)*d,0.f);
             for(uint32_t step=0;step<steps;++step){
-                cursor=0;
-                auto emb=f.add(1,d),position=f.add(1,d,read(d)),input=f.add(1,d);
-                a::append(f.p,[&](t::program& c){
-                    a::emit(c,t::op::token_gather,emb,table,previous);
-                    a::emit(c,t::op::add,input,emb,position);
-                });
-                auto state=run_decoder(input,uint64_t(prompt_rows)+step);
-                check(cursor==params.size(),"decoder parameter reuse mismatch");
-                auto scores=f.add(1,vocab),next=f.add(1,1);
-                a::append(f.p,[&](t::program& c){
-                    a::emit(c,t::op::matmul_f32_t,scores,state,table);
-                    a::emit(c,t::op::argmax_token,next,scores);
-                });
-                step_logits.push_back(scores);step_tokens.push_back(next);step_expected.push_back(read(vocab));previous=next;
-                f.seal_phase();
+                auto pos=read(d);
+                std::copy(pos.begin(),pos.end(),positions.begin()+uint64_t(prompt_rows+step)*d);
+                step_expected.push_back(read(vocab));
             }
+            auto pos_table=f.add(prompt_rows+steps,d,std::move(positions));
+            dynamic_pos=f.add(1,1);auto current=f.add(1,1),one=f.add(1,1,{1});
+            auto history=f.add(prompt_rows+steps,vocab),ids=f.add(prompt_rows+steps,1);
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::fill,dynamic_pos,t::none,t::none,float(prompt_rows));
+                a::emit(c,t::op::copy,current,selected_token);
+                a::emit(c,t::op::fill,history);a::emit(c,t::op::fill,ids);
+            });
+            f.seal_phase();
+            nr=1;ones=f.add(1,1,{1});decoding=true;cursor=0;
+            auto emb=f.add(1,d),position=f.add(1,d),input=f.add(1,d);
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::token_gather,emb,table,current);
+                a::emit(c,t::op::token_gather,position,pos_table,dynamic_pos);
+                a::emit(c,t::op::add,input,emb,position);
+            });
+            auto state=run_decoder(input,0);
+            check(cursor==params.size(),"decoder parameter reuse mismatch");
+            auto scores=f.add(1,vocab);
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::matmul_f32_t,scores,state,table);
+                a::emit(c,t::op::argmax_token,current,scores);
+                a::emit(c,t::op::kv_store,history,scores,dynamic_pos);
+                a::emit(c,t::op::kv_store,ids,current,dynamic_pos);
+                a::emit(c,t::op::add,dynamic_pos,dynamic_pos,one);
+                for(uint32_t step=0;step<steps;++step){
+                    step_logits.push_back(a::slice(c,history,uint64_t(prompt_rows+step)*vocab,vocab,1,vocab));
+                    step_tokens.push_back(a::slice(c,ids,prompt_rows+step,1,1,1));
+                }
+            });
+            f.seal_phase();f.repeat_decode=steps;
         }
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
