@@ -639,3 +639,60 @@ affine instructions. It does not support shared-owner publication or
 remote execution in packaged programs; Linux shared-owner behavior remains
 in fabric-run. Vulkan packaging, binary CUBIN generation, and Windows CUDA
 hardware acceptance remain separate milestones.
+
+## RFC 0.2: optimized plans and native CUDA images
+
+All standalone plans preserve the source command and expanded instruction
+counts. -O0 retains the original affine lists (the runtime still fuses
+them). -O1 folds each validated list into exact modulo-u32 coefficients
+at build time. -O2 also emits symbolic graph operation/descriptor templates
+while preserving the already validated stage boundaries. -O3 adds up
+to eight distinct constant-affine CUDA entry points to the packaged
+affine module when --embed-cubin is enabled. Only the single-span affine
+route uses these specialized entry points; mixed and multi-span routes
+use their existing parameterized kernels. The actual native addresses,
+registration identities, bounds checks, descriptor uploads and resource
+lifetimes remain runtime responsibilities. No cross-stage elimination or
+native CPU machine-code lowering is implied. -O0..-O3 also selects ptxas's
+optimization level when assembling CUBINs.
+
+Windows example from repo root:
+
+    python native/docker-fabric/rfc.py native/docker-fabric/smoke.rfa -O3 --gpu cuda --budget-mib 1024 --embed-cubin --arch sm_120,sm_86 --portable --emit-plan build/fusion-plan.h --emit-ptx build/fusion-ptx -o build/roots-fusion-aot.exe
+    .\build\roots-fusion-aot.exe --info
+    .\build\roots-fusion-aot.exe
+
+CUBIN creation requires an NVIDIA CUDA Toolkit ptxas that supports every
+requested architecture, but running the result needs only a compatible
+driver, not the toolkit. Use --ptxas PATH if the toolkit bin directory is
+not found in PATH or CUDA_PATH. Each of the seven modules is assembled
+for every requested architecture. Exact device architecture selects an
+embedded image; by default unsupported or unloadable images may fall
+back to the corresponding PTX module before any computation. --no-portable
+requires native images at runtime and does not promise removal of all PTX
+strings from the host binary. Logs explicitly identify the image route.
+No automatic fallback to RAM. --emit-plan writes the C++ plan initializer;
+--emit-ptx writes the actual module sources, including specializations if
+enabled. No GPU needed for source or CUBIN compilation.
+
+Compare like-for-like fresh process execution (persistent driver disk cache
+is not cleared, so this is not a cold disk-cache experiment):
+
+    python native/docker-fabric/rfc.py native/docker-fabric/smoke.rfa -O3 --gpu cuda --budget-mib 1024 -o build/roots-fusion-ptx.exe
+    python native/docker-fabric/benchmark-rfc.py --ptx build/roots-fusion-ptx.exe --cubin build/roots-fusion-aot.exe --repeat 5
+
+The benchmark alternates ordering, requires successful assertions, zero
+remaining allocations, equal reported scalar results and actual CUBIN
+module loads, and reports process/setup/warm-dispatch medians separately.
+For subgraph testing build both variants from graph-smoke.rfa with budget 4.
+
+GPU-free regression (also exercises fused commands in all three dispatch
+scopes through the reference backend):
+
+    cmake -S native/docker-fabric -B build/rfc-opt -DROOTS_BACKEND=ram -DROOTS_OPT=3 -DROOTS_PROGRAM=U:/roots-vulkan/native/docker-fabric/rfc-affine-smoke.rfa -DROOTS_BUDGET_MIB=4
+    cmake --build build/rfc-opt --config Release
+    ctest --test-dir build/rfc-opt -C Release --output-on-failure
+
+Adjust the absolute source path to your checkout. The O0/O3 compilation
+contract is included in the regular CTest suite. Windows and Linux
+hardware CUBIN qualification remains separate from GPU-free CI.
