@@ -518,6 +518,16 @@ public:
             <<" all_stock_gpu_weights="<<(mode_=="weights"?"yes":"no")<<std::endl;
     }
     void restore_bindings()noexcept{
+        // Guard runs after context destruction but BEFORE model host storage
+        // is freed, including failures during context construction/decoding.
+        if(dma_context_&&dma_pending_){
+            if(cuCtxPushCurrent(dma_context_)!=CUDA_SUCCESS)std::abort();
+            if(cuStreamSynchronize(dma_)!=CUDA_SUCCESS)std::abort();
+            dma_pending_=false;
+            CUcontext popped=nullptr;
+            if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
+        }
+        if(native_ordered_)native_pair_.retire_context();
         for(auto& p:entries_)if(p->bound){
             p->source->buffer=p->original_buffer;p->source->data=p->original_data;p->bound=false;
         }

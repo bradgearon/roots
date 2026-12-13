@@ -97,6 +97,13 @@ public:
         if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
         (void)cuDevicePrimaryCtxRelease(device_);
     }
+    void retire_context()noexcept{
+        if(!context_)return;
+        if(cuCtxPushCurrent(context_)!=CUDA_SUCCESS)std::abort();
+        if(cuCtxSynchronize()!=CUDA_SUCCESS)std::abort();
+        CUcontext popped=nullptr;
+        if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
+    }
     bool eligible(ggml_backend_t backend,ggml_backend_dev_t dev,
                   ggml_backend_buffer_type_t type,ggml_tensor* const* nodes,int count)const{
         if(count<2||ggml_backend_get_device(backend)!=dev)return false;
