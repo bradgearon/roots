@@ -1,0 +1,32 @@
+# Generate a replacement translation unit, leaving the pinned checkout clean.
+set(original "${ROOTS_LLAMA_SOURCE}/ggml/src/ggml-cuda/ggml-cuda.cu")
+file(READ "${original}" source)
+set(old [=[    ~ggml_backend_cuda_buffer_context() {
+        CUDA_CHECK(cudaFree(dev_ptr));
+    }]=])
+set(new [=[    size_t roots_reserved=0;
+    bool roots_mapped=false;
+
+    ~ggml_backend_cuda_buffer_context() {
+        if(roots_reserved){
+            ggml_cuda_set_device(device);
+            if(roots_mapped)CU_CHECK(cuMemUnmap(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
+            CU_CHECK(cuMemAddressFree(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
+        }else{
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
+    }]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA buffer destructor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n")
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
+file(WRITE "${generated}.tmp" "${source}")
+configure_file("${generated}.tmp" "${generated}" COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}")
+set_source_files_properties("${original}" TARGET_DIRECTORY ggml-cuda PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(ggml-cuda PRIVATE "${generated}")
+target_include_directories(ggml-cuda PRIVATE "${ROOTS_LLAMA_SOURCE}/ggml/src/ggml-cuda" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(roots-llama PRIVATE ROOTS_LLAMA_WEIGHT_VMM=1)
