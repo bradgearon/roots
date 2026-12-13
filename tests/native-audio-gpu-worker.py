@@ -16,6 +16,7 @@ FIXTURE = pathlib.Path(os.environ.get("ROOTS_AUDIO_FIXTURE") or r"U:\roots-vulka
 PATTERNS = tuple(map(re.compile, (
     r"registers=\d+ objects=\d+",
     r"resident_execution_phases=\d+",
+    r"dynamic_decode_programs=1 replay_steps=\d+",
     r"cpu_reference_skipped=yes independent_fixture_reference=yes",
     r"instructions=\d+ passes=\d+ work=\d+",
     r"resident_fixture_bytes=\d+ fabric_budget_bytes=\d+",
@@ -61,7 +62,7 @@ def main():
          "-G", "Visual Studio 17 2022", "-A", "x64",
          f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
     run([cmake, "--build", BUILD, "--config", "Release", "--target",
-         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "--parallel", "12"])
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "--parallel", "12"])
     result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
                              "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
                              "--no-tests=error", "--output-on-failure"],
@@ -99,6 +100,16 @@ def main():
     if not (full and decode):
         raise SystemExit("Full-context or resident decode completion marker missing")
     print("grasshoppah_full_context_validated=yes", flush=True)
+    models = pathlib.Path(os.environ.get("ROOTS_AUDIO_MODEL_DIR") or r"U:\six-stars-solution-2\models")
+    whisper = models / "asr" / "ggml-large-v3-turbo.bin"
+    talker = models / "tts" / "qwen-talker-0.6b-base-Q8_0.gguf"
+    codec = models / "tts" / "qwen-tokenizer-12hz-Q8_0.gguf"
+    if not all(p.is_file() for p in (whisper,talker,codec)):
+        raise SystemExit("Native checkpoint files not visible to worker; configure ROOTS_AUDIO_MODEL_DIR")
+    run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
+         "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
+         "--whisper",whisper,"--talker",talker,"--codec",codec])
+
 
 if __name__ == "__main__":
     main()
