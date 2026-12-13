@@ -3,6 +3,7 @@
 #include <fstream>
 #include <cstring>
 #include <chrono>
+#include <algorithm>
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
 #endif
@@ -21,7 +22,7 @@ struct fixture{
         p.registers.push_back({{object,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
-    void run(){
+    void run(unsigned repeat=1){
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
         auto ref=data;std::vector<t::host_binding> b;
@@ -43,11 +44,8 @@ struct fixture{
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
         for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
-        const auto gpu_start=std::chrono::steady_clock::now();
-        auto gpu=exec.execute(mem,scheduled,bindings,route,true,opts);
-        const auto gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count();
-        std::cout<<"cuda_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")<<" execute_ms="<<gpu_ms<<"\n";
-        check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
+        std::vector<double> timings;
+        auto validate_device=[&](){
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
             for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=.002f+2e-5f*std::abs(ref[i][j])){
@@ -55,6 +53,27 @@ struct fixture{
                          <<" object="<<i+1<<" index="<<j<<" expected="<<ref[i][j]<<" actual="<<v[j]<<"\n";
                 throw std::runtime_error("audio CUDA parity");
             }
+        }
+        };
+        for(unsigned i=0;i<repeat;++i){
+            const auto gpu_start=std::chrono::steady_clock::now();
+            auto gpu=exec.execute(mem,scheduled,bindings,route,true,opts);
+            const auto gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count();
+            check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
+            timings.push_back(gpu_ms);
+            std::cout<<"cuda_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                     <<" iteration="<<i+1<<" execute_ms="<<gpu_ms<<"\n";
+            if(i==0||i+1==repeat)validate_device();
+        }
+        if(repeat>1){
+            std::vector<double> warm(timings.begin()+1,timings.end());
+            std::sort(warm.begin(),warm.end());
+            auto mid=warm.size()/2;
+            auto median=warm.size()%2?warm[mid]:(warm[mid-1]+warm[mid])/2;
+            std::cout<<"cuda_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                     <<" first_ms="<<timings.front()<<" warm_median_ms="<<median
+                     <<" warm_min_ms="<<warm.front()<<" warm_max_ms="<<warm.back()
+                     <<" warm_runs="<<warm.size()<<" between_run_uploads=0\n";
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
         }
@@ -77,7 +96,7 @@ struct fixture{
     }
 };
 
-static void real_fixture(const char* path){
+static void real_fixture(const char* path,unsigned repeat){
     std::ifstream file(path,std::ios::binary);
     check(bool(file),"cannot open real audio fixture");
     char magic[8]{};uint32_t frames=0,mels=0,samples=0;
@@ -134,7 +153,7 @@ static void real_fixture(const char* path){
         enc1=layer(output,frames,mels,1,std::move(w1),std::move(b1));
         enc2=layer(enc1,frames,width,2,std::move(w2),std::move(b2));
     }
-    f.run();
+    f.run(repeat);
     if(encoder){
         f.expect(enc1,y1,.003f,.0005f);f.expect(enc2,y2,.008f,.001f);
         std::cout<<"whisper_encoder_convolutions_validated=yes width="<<width
@@ -151,8 +170,18 @@ int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
-        if(argc==3&&std::string(argv[1])=="--fixture"){real_fixture(argv[2]);return 0;}
-        check(argc==1,"usage: roots-tensor-audio-check [--fixture file]");
+        if((argc==3||argc==5)&&std::string(argv[1])=="--fixture"){
+            unsigned repeat=1;
+            if(argc==5){
+                check(std::string(argv[3])=="--repeat","expected --repeat");
+                std::string value=argv[4];size_t consumed=0;
+                auto count=std::stoul(value,&consumed);
+                check(consumed==value.size()&&count>=1&&count<=100,"repeat must be 1..100");
+                repeat=static_cast<unsigned>(count);
+            }
+            real_fixture(argv[2],repeat);return 0;
+        }
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N]]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
