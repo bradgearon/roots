@@ -9,6 +9,16 @@ exec x add:1
 check x 4126639793
 free x
 
+# Exact slice execution; preserve both neighboring ranges.
+alloc slice 1
+fill slice 7
+exec.range slice 4 8 add:5
+sum.range slice 4 8 24
+check.range slice 0 4 7
+check.range slice 4 8 12
+check.range slice 12 1048564 7
+free slice
+
 # FP16 packed words: A=1, B=2, FP32 result=128.
 alloc a 1
 alloc b 1
