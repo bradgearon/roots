@@ -35,7 +35,11 @@ struct fixture{
 #ifdef ROOTS_AUDIO_CUDA
         using namespace roots::memory;
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
-        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),(transformer?256ull:64ull)*1024*1024);
+        uint64_t bytes=0;
+        for(const auto& object:data)bytes+=uint64_t(object.size())*4;
+        const uint64_t budget=std::max<uint64_t>((transformer?256ull:64ull)*1024*1024,bytes+uint64_t(data.size())*65536+64ull*1024*1024);
+        std::cout<<"resident_fixture_bytes="<<bytes<<" fabric_budget_bytes="<<budget<<"\n";
+        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
         for(size_t i=0;i<data.size();++i){
             auto n=data[i].size()*4;auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
@@ -104,7 +108,8 @@ static void real_fixture(const char* path,unsigned repeat){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool transformer=std::memcmp(magic,"RFAUD3\0\0",8)==0;
+    const bool chain=std::memcmp(magic,"RFAUD4\0\0",8)==0;
+    const bool transformer=chain||std::memcmp(magic,"RFAUD3\0\0",8)==0;
     const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
     check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=64&&
           (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
@@ -112,6 +117,9 @@ static void real_fixture(const char* path,unsigned repeat){
     if(encoder){file.read(reinterpret_cast<char*>(&width),4);check(bool(file)&&width>=1&&width<=1280,"invalid encoder width");}
     uint32_t heads=0;
     if(transformer){file.read(reinterpret_cast<char*>(&heads),4);check(bool(file)&&heads>=1&&heads<=32&&width%heads==0,"invalid encoder heads");}
+    uint32_t blocks=transformer?1:0,final_norm=0;
+    if(chain){file.read(reinterpret_cast<char*>(&blocks),4);file.read(reinterpret_cast<char*>(&final_norm),4);
+        check(bool(file)&&blocks>=1&&blocks<=32&&final_norm<=1,"invalid encoder chain geometry");}
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -156,8 +164,10 @@ static void real_fixture(const char* path,unsigned repeat){
         enc1=layer(output,frames,mels,1,std::move(w1),std::move(b1));
         enc2=layer(enc1,frames,width,2,std::move(w2),std::move(b2));
     }
-    uint16_t block_result=t::none;
-    std::vector<float> block_expected;
+    std::vector<uint16_t> block_results;
+    std::vector<std::vector<float>> block_expected;
+    uint16_t normalized=t::none;
+    std::vector<float> normalized_expected;
     if(transformer){
         const uint64_t rows=(frames+1)/2, d=width, dh=d/heads, hidden=4*d;
         const auto position=f.add(rows,d,read(rows*d));
@@ -187,35 +197,45 @@ static void real_fixture(const char* path,unsigned repeat){
             });
             return out;
         };
-        auto z=norm(x);
-        auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
-        // Three whole-plane copies, then one window-attention instruction.
-        auto attended=f.add(rows,d),packed=f.add(3*rows,d);
-        a::append(f.p,[&](t::program& c){
-            uint64_t plane=0;
-            for(auto source:{q,k,v}){
-                auto dst=a::slice(c,packed,plane++*rows*d,rows*d,rows,d);
-                a::emit(c,t::op::copy,dst,source);
-            }
-            a::emit(c,t::op::attention_window,attended,packed,t::none,float(heads));
-        });
-        auto projection=linear(attended,d);
-        auto residual=f.add(rows,d);
-        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,residual,x,projection);});
-        z=norm(residual);
-        auto ff=linear(z,hidden);
-        a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
-        auto ffout=linear(ff,d);
-        block_result=f.add(rows,d);
-        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,block_result,residual,ffout);});
-        block_expected=read(rows*d);
+        for(uint32_t layer_index=0;layer_index<blocks;++layer_index){
+            auto z=norm(x);
+            auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
+            // Three whole-plane copies, then one window-attention instruction.
+            auto attended=f.add(rows,d),packed=f.add(3*rows,d);
+            a::append(f.p,[&](t::program& c){
+                uint64_t plane=0;
+                for(auto source:{q,k,v}){
+                    auto dst=a::slice(c,packed,plane++*rows*d,rows*d,rows,d);
+                    a::emit(c,t::op::copy,dst,source);
+                }
+                a::emit(c,t::op::attention_window,attended,packed,t::none,float(heads));
+            });
+            auto projection=linear(attended,d);
+            auto residual=f.add(rows,d);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,residual,x,projection);});
+            z=norm(residual);
+            auto ff=linear(z,hidden);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
+            auto ffout=linear(ff,d);
+            auto block_result=f.add(rows,d);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,block_result,residual,ffout);});
+            block_results.push_back(block_result);
+            block_expected.push_back(read(rows*d));
+            x=block_result;
+        }
+        if(final_norm){normalized=norm(x);normalized_expected=read(rows*d);}
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
     f.run(repeat,transformer);
     if(transformer){
-        f.expect(block_result,block_expected,.025f,.002f);
-        std::cout<<"whisper_encoder_block_validated=yes block=0 heads="<<heads
-                 <<" attention=unmasked_window\n";
+        for(size_t i=0;i<block_results.size();++i){
+            f.expect(block_results[i],block_expected[i],.025f,.002f);
+            std::cout<<"whisper_encoder_block_validated=yes block="<<i<<" heads="<<heads
+                     <<" attention=unmasked_window\n";
+        }
+        if(final_norm){f.expect(normalized,normalized_expected,.025f,.002f);
+            std::cout<<"whisper_encoder_final_norm_validated=yes\n";}
+        std::cout<<"whisper_encoder_chain_validated=yes blocks="<<blocks<<" final_norm="<<final_norm<<"\n";
     }
     if(encoder){
         f.expect(enc1,y1,.003f,.0005f);f.expect(enc2,y2,.008f,.001f);
