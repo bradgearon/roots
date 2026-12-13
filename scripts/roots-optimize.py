@@ -520,6 +520,35 @@ def single_result(lines,route,code):
     row["total_ms"]=row["startup_ms"]+row["decode_ms"]
     return row
 
+def single_native_diagnostic(lines, code):
+    """Report bounded loader diagnostics, never prompt or generated text."""
+    if not code:
+        return "exit_code=0"
+    for line in reversed(lines):
+        if not line.startswith("roots-llama: "):
+            continue
+        message=line[len("roots-llama: "):].strip()
+        match=re.fullmatch(r"(stock user loader requested absent tensor|tensor type/size mismatch|tensor shape mismatch): ([A-Za-z0-9_.-]{1,160})",message)
+        if match:
+            kind={"stock user loader requested absent tensor":"absent_tensor",
+                  "tensor type/size mismatch":"tensor_type_size",
+                  "tensor shape mismatch":"tensor_shape"}[match[1]]
+            return f"exit_code={code} native_error={kind} tensor={match[2]}"
+        if re.fullmatch(r"RootsMap queued read failed: [0-9]+",message):
+            return f"exit_code={code} native_error=queued_read io_code={message.rsplit(' ',1)[-1]}"
+        known={"stock llama callback model load failed":"callback_model_load",
+               "RootsMap is not a readable GGUF":"gguf_metadata",
+               "split GGUF is not supported by this adapter":"split_gguf",
+               "unsupported tensor destination":"tensor_destination",
+               "RootsMap shard length mismatch":"shard_length",
+               "RootsMap opened shard length mismatch":"opened_shard_length",
+               "context initialization failed":"context_init",
+               "model loading failed":"model_load",
+               "prompt decode failed":"prompt_decode",
+               "generation decode failed":"generation_decode"}
+        return f"exit_code={code} native_error={known.get(message,'unclassified')}"
+    return f"exit_code={code} native_error=no_marker"
+
 def single_attempt(c,route,logdir):
     for n in (1,2):
         path=logdir/f"{route}-attempt{n}.log"
@@ -531,12 +560,14 @@ def single_attempt(c,route,logdir):
                 print(f"single_candidate={route} qualified=no attempt={n} reason=timeout",flush=True)
                 continue
         try:
-            row=single_result(path.read_text(encoding="utf-8",errors="replace").splitlines(),route,proc.returncode)
+            lines=path.read_text(encoding="utf-8",errors="replace").splitlines()
+            row=single_result(lines,route,proc.returncode)
             row["attempts"]=n
             print(f"single_candidate={route} qualified=yes attempts={n} tps={row['tps']:.3f} startup_ms={row['startup_ms']:.3f} source_read_GBps={row['source_read_GBps']:.3f} raw_read_bytes={row['raw_read_bytes']}",flush=True)
             return row
         except (ValueError,KeyError) as e:
-            print(f"single_candidate={route} qualified=no attempt={n} reason={e}",flush=True)
+            diagnostic=single_native_diagnostic(lines,proc.returncode)
+            print(f"single_candidate={route} qualified=no attempt={n} reason={e} {diagnostic} local_log={path.parent.name}/{path.name}",flush=True)
     return None
 
 def check_single_profile(profile):
@@ -706,6 +737,9 @@ def self_test():
         assert discover_map(model,[root])==mp.resolve()
         shard.write_bytes(b"x"*len(data))
         assert not matching_map(model,mp)
+    assert single_native_diagnostic(["roots-llama: stock user loader requested absent tensor: output.weight"],1) == "exit_code=1 native_error=absent_tensor tensor=output.weight"
+    assert single_native_diagnostic(["roots-llama: private text /path"],1) == "exit_code=1 native_error=unclassified"
+    assert single_native_diagnostic(["roots-llama: RootsMap queued read failed: 87"],1) == "exit_code=1 native_error=queued_read io_code=87"
     print(f"optimizer_self_test validated=yes routes={len(ROUTES)} single_routes={1+len(STRIPED_ROUTES)}")
     return 0
 

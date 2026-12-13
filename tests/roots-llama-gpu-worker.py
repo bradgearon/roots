@@ -7,6 +7,7 @@ import sys
 import re
 import tempfile
 import importlib.util
+import json
 
 ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
 BUILD = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-build"
@@ -269,10 +270,16 @@ def main():
               "--model",str(model),"--layers",str(layers),"--tokens","32","--goal","total",
               "--output",str(profile),"--logs",str(local)]
         if found:
-            args+=["--map",str(found),"--require-map","--routes","striped-pipe-q4","striped-pipe-q8"]
+            args+=["--map",str(found)]
         else:
-            args+=["--search-root",str(model.parent),"--require-map","--routes","striped-pipe-q4","striped-pipe-q8"]
+            args+=["--search-root",str(model.parent)]
+        # Serial control distinguishes callback/metadata failures from IO
+        # concurrency failures. A control alone must not qualify the queue.
+        args+=["--require-map","--routes","striped-serial","striped-pipe-q4","striped-pipe-q8"]
         subprocess.run(args,cwd=ROOT,check=True)
+        qualified={row["route"] for row in json.loads(profile.read_text(encoding="utf-8"))["candidates"]}
+        if not qualified.intersection({"striped-pipe-q4","striped-pipe-q8"}):
+            raise SystemExit(f"No queued RootsMap route passed parity for {name}; qualified={sorted(qualified)}")
         # Prove that the same optimization invocation reuses its profile.
         subprocess.run(args,cwd=ROOT,check=True)
     print("grasshoppah_live_llama_validated=yes", flush=True)
