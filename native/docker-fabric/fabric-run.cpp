@@ -1,8 +1,12 @@
 #include "execution-graph.h"
 #include "resident-version.h"
 #include "cpu-dispatch.h"
-#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
+#ifndef ROOTS_EMBEDDED_PLAN
+#ifdef _WIN32
+#include "windows-job-wire.h"
+#else
 #include "local-job-wire.h"
+#endif
 #include "memory-watch.h"
 #endif
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
@@ -30,7 +34,7 @@ static std::string source(const char* path){
     return s;
 }
 #endif
-#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
+#ifndef ROOTS_EMBEDDED_PLAN
 namespace job=roots::memory::local_job;
 #endif
 static void add_backend(fabric& memory,bool ram,uint64_t budget){
@@ -535,11 +539,17 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     if(persistent_bank)log<<" persistent_register_bytes="<<ca::register_bytes;
     log<<'\n';
 }
-#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
+#ifndef ROOTS_EMBEDDED_PLAN
 static int serve(const std::string& path,uint64_t budget,bool ram){
+    #ifndef _WIN32
     job::endpoint ep(path);job::private_directory(path);
+    #endif
     fabric memory;add_backend(memory,ram,budget);
     const std::string hw=ram?"ram":"cuda0";
+    #ifdef _WIN32
+    job::listener listener(path);
+    const auto owner_pid=GetCurrentProcessId();
+    #else
     job::fd listener(socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0));
     // Never unlink an existing socket; use a new owner-only directory.
     mode_t old=umask(0077);
@@ -548,14 +558,21 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
     job::check(bound==0,"bind owner socket");
     struct remove_socket {const std::string& path;~remove_socket(){unlink(path.c_str());}} cleanup{path};
     job::check(listen(listener.value,8)==0,"listen");
+    const auto owner_pid=getpid();
+    #endif
     publications registry;
     uint64_t job_id=0;
-    std::cout<<"ready=yes backend="<<hw<<" pid="<<getpid()<<std::endl;
+    std::cout<<"ready=yes backend="<<hw<<" pid="<<owner_pid<<std::endl;
     for(;;){
+        #ifdef _WIN32
+        job::accept(listener.pipe.value);
+        struct disconnect {HANDLE value;~disconnect(){DisconnectNamedPipe(value);}} peer{listener.pipe.value};
+        #else
         int client=accept4(listener.value,nullptr,nullptr,SOCK_CLOEXEC);
         if(client<0&&errno==EINTR)continue;
         job::fd peer(client);
         if(!job::same_user(peer.value))continue;
+        #endif
         try{
             job::timeout(peer.value,5);
             auto packet=job::receive(peer.value);
@@ -574,7 +591,7 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
                 admit(p,ram,true);
                 auto g=ca::graph(p);std::ostringstream log;
                 execute(memory,p,ram,log,registry);
-                reply="OK job="+std::to_string(id)+" backend="+hw+" owner_pid="+std::to_string(getpid())+
+                reply="OK job="+std::to_string(id)+" backend="+hw+" owner_pid="+std::to_string(owner_pid)+
                       " waves="+std::to_string(g.waves)+" max_width="+std::to_string(g.max_width)+" allocated_bytes=0 validated=yes retained_bytes="+std::to_string(retained(registry))+"\n";
                 const auto& last=p.commands.back();
                 if(last.code==ca::op::publish||last.code==ca::op::commit){
@@ -632,13 +649,11 @@ int main(int argc,char** argv){
 #else
 int main(int argc,char** argv){
     try{
-#ifndef _WIN32
         if(argc>1&&std::string_view(argv[1])=="--serve"){
             if(argc<4||argc>5||(argc==5&&std::string_view(argv[4])!="--ram"))throw std::invalid_argument("usage: fabric-run --serve SOCKET BUDGET_MIB [--ram]");
             auto cap=ca::number(argv[3],4096);if(!cap)throw std::invalid_argument("zero budget");
             return serve(argv[2],cap*ca::mib,argc==5);
         }
-#endif
         const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
         bool validate=mode=="--validate"||mode=="--graph",ram=mode=="--ram";
         int at=validate||ram?2:1;

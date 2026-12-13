@@ -1,4 +1,8 @@
+#ifdef _WIN32
+#include "windows-job-wire.h"
+#else
 #include "local-job-wire.h"
+#endif
 #include <iostream>
 int main(int argc,char** argv){try{
     namespace job=roots::memory::local_job;

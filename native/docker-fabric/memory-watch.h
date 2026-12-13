@@ -1,7 +1,11 @@
 #pragma once
 // Opt-in same-UID read-only publication snapshots. No raw native addresses,
 // working versions, uninitialized allocations, or arbitrary process memory.
+#ifdef _WIN32
+#include "windows-job-wire.h"
+#else
 #include "local-job-wire.h"
+#endif
 #include "resident-version.h"
 #include "container-assembly.h"
 #include <chrono>
@@ -12,8 +16,8 @@ namespace ca=container_assembly;
 namespace rv=resident_version;
 inline constexpr std::string_view magic="RFW1";
 inline constexpr size_t max_snapshot=8*1024*1024,packet_bytes=48*1024;
-template<class Registry>
-void serve(int peer,std::string_view packet,fabric& memory,const Registry& registry){
+template<class Registry,class Handle>
+void serve(Handle peer,std::string_view packet,fabric& memory,const Registry& registry){
     std::string header;
     std::vector<unsigned char> payload;
     try{
