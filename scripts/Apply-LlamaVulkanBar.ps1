@@ -1289,3 +1289,31 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' 'ROOTS_PROFILE_DESTROY_V1' {
     ctx->roots_inference_queries=VK_NULL_HANDLE; // ROOTS_PROFILE_DESTROY_V1
 '@
 }
+
+
+# Native CPU/GPU placement: use the same striped reader for ordinary
+# allocated CPU weights, without changing their execution backend.
+Edit-Source 'src/llama-model.cpp' 'roots_plain_cpu_stripes_v1' {
+    param($s)
+    Replace-One $s '        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {' @'
+        bool roots_plain_cpu_stripes_v1=false;
+#ifdef WDS_LLAMA_VULKAN_BAR
+        roots_plain_cpu_stripes_v1=ml.use_mmap && !is_lazy_mapped && !ml.no_alloc &&
+            !ml.check_tensors && !use_mlock && ml.files.size()==1 && wds_rootsmap_cpu_allocate(buft);
+#endif
+        // Do not import a read-only GGUF mapping for a CPU buffer that
+        // will receive real striped writes. All other buffer types retain
+        // the upstream allocation and import policy.
+        if (!roots_plain_cpu_stripes_v1 && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+'@
+}
+Edit-Source 'src/llama-model-loader.cpp' 'wds_rootsmap_host_tensor(t)' {
+    param($s)
+    Replace-One $s @'
+                t->data && t->buffer && !t->view_src && !t->view_offs && ggml_is_contiguous(t) &&
+                ggml_backend_buffer_is_host(t->buffer) &&
+                strcmp(ggml_backend_buffer_name(t->buffer), "Vulkan_Host") == 0) {
+'@ @'
+                wds_rootsmap_host_tensor(t)) {
+'@
+}

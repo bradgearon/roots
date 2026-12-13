@@ -41,8 +41,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--engine",type=Path,required=True)
     p.add_argument("--model",type=Path,required=True)
-    p.add_argument("--map",type=Path,required=True)
-    p.add_argument("--host-layers",type=int,default=16)
+    p.add_argument("--map",type=Path,help="Striped map (required unless --normal-engine)")
+    p.add_argument("--placement",choices=("stream","native"),default="stream",
+                   help="native: keep ordinary CPU/GPU layers resident; no FFN weight streaming")
+    p.add_argument("--normal-engine",action="store_true",help="Native placement with ordinary loader, for A/B control")
+    p.add_argument("--gpu-layers",default="auto",help="Native placement: auto, all, or exact layer count")
+    p.add_argument("--device",default="Vulkan0")
+    p.add_argument("--striped-cpu",action="store_true",help="Native placement: load ordinary allocated CPU weights from the striped map")
+    p.add_argument("--host-layers",type=int,default=None)
     p.add_argument("--lookahead-mib",type=int,default=512)
     p.add_argument("--lookahead-splits",type=int,default=1,help="Positive split horizon, limited by the actual graph")
     p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget in MiB (0 disables)")
@@ -76,6 +82,21 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    native=a.placement=="native"
+    if a.host_layers is None: a.host_layers=0 if native else 16
+    if a.normal_engine and not native: p.error("--normal-engine requires --placement native")
+    if a.normal_engine and (a.striped_cpu or a.parallel_host or a.gpu_timestamps or a.inference_timestamps):
+        p.error("normal-engine control cannot enable native loader or profiling extensions")
+    if not a.normal_engine and not a.map: p.error("--map required for striped loading")
+    if not re.fullmatch(r"(Vulkan|CUDA)[0-9]+",a.device): p.error("select a single Vulkan or CUDA device")
+    if not a.normal_engine and not a.device.startswith("Vulkan"): p.error("striped loader requires Vulkan")
+    if not native and (a.gpu_layers!="auto" or a.striped_cpu): p.error("GPU layer selection and striped CPU loading require native placement")
+    if a.gpu_layers not in ("auto","all") and not re.fullmatch(r"[0-9]+",a.gpu_layers):
+        p.error("gpu-layers must be auto, all, or a nonnegative integer")
+    if native:
+        if a.host_layers or a.execution_slots_mib or a.retained_weights_mib or a.independent_dma or a.gpu_retirement or a.auto_retained or a.fuse_retirement or a.cross_split_group or a.cpu_layers:
+            p.error("native placement cannot use host FFN overrides or execution slot options")
+        a.lookahead_mib=0
     if a.auto_retained and (not a.gpu_retirement or not a.execution_slots_mib):
         p.error("auto retained requires GPU retirement and execution slots")
     if a.fuse_retirement and not a.gpu_retirement:
@@ -114,8 +135,9 @@ def main():
     a.model=a.model.resolve(strict=True)
     if not a.engine.is_file() or not a.model.is_file() or a.model.suffix.lower()!=".gguf":
         p.error("use the original local Devstral GGUF, not a .rootsmap")
-    a.map=a.map.resolve(strict=True)
-    if not a.map.is_file(): p.error("missing RootsMap")
+    if a.map:
+        a.map=a.map.resolve(strict=True)
+        if not a.map.is_file(): p.error("missing RootsMap")
     folder=a.out.resolve() if a.out else Path(tempfile.mkdtemp(prefix="roots-devstral-striped-"))
     folder.mkdir(parents=True,exist_ok=True)
     log=folder/"server.log"
@@ -123,7 +145,9 @@ def main():
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     secret=secrets.token_hex(32)
-    env={k:v for k,v in os.environ.items() if not k.upper().startswith("LLAMA_ARG_")}
+    # Reproducible child environment; do not inherit stale Roots settings
+    # from manual experiments or another engine launch.
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith(("LLAMA_ARG_","WDS_NVME_","WDS_LLAMA_"))}
     for k in ("WDS_NVME_PREWARM_BUFFER_BYTES","WDS_NVME_SERVER_WARM_SECONDS",
               "ROOTS_KV_PAGE_MODE","ROOTS_KV_PAGE_DIR","ROOTS_QUEST_PAGES",
               "GGML_VK_ASYNC_USE_TRANSFER_QUEUE","GGML_OP_OFFLOAD_MIN_BATCH",
@@ -137,7 +161,7 @@ def main():
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
                WDS_NVME_STRIPED_SCHEDULE=a.striped_schedule,WDS_NVME_GPU_TIMESTAMPS="1" if a.gpu_timestamps else "0",
-               WDS_NVME_ROOTSMAP=str(a.map),WDS_NVME_ROOTSMAP_MODEL=str(a.model),
+               WDS_NVME_ROOTSMAP=str(a.map or ""),WDS_NVME_ROOTSMAP_MODEL=str(a.model),
                WDS_NVME_INFLIGHT_MIB=str(a.storage_inflight_mib),WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
                WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0",
                WDS_NVME_LOOKAHEAD_MIB=str(a.lookahead_mib), WDS_NVME_LOOKAHEAD_CPU="1" if cpu_layers else "0",
@@ -157,9 +181,19 @@ def main():
                WDS_NVME_AUTO_RETAINED="1" if a.auto_retained else "0",
                WDS_NVME_VRAM_RESERVE_MIB=str(a.vram_reserve_mib),
                WDS_NVME_AUTO_ROLLING_MIB=str(a.auto_rolling_mib))
-    if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
-    cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
-         "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
+    env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
+    if not a.mapped_gpu and not a.normal_engine: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
+    if a.normal_engine:
+        # The control engine may itself be a Roots build. Disable every
+        # custom path, including striped host loading and sector allocation.
+        env={k:v for k,v in env.items() if not k.upper().startswith(("WDS_NVME_","WDS_LLAMA_"))}
+        env.update(WDS_LLAMA_VULKAN_BAR="0",WDS_LLAMA_VULKAN_BAR_VERIFY="0",
+                   WDS_LLAMA_DIRECTSTORAGE="0",WDS_LLAMA_DIRECTSTORAGE_FINAL="0",
+                   WDS_NVME_ROOTSMAP_HOST="0",WDS_NVME_INFERENCE_STREAM="0")
+    gpu_layers=a.gpu_layers if native else "all"
+    fit="on" if native and gpu_layers=="auto" else "off"
+    cmd=[str(a.engine),"-m",str(a.model),"--device",a.device,"-ngl",gpu_layers,
+         "--split-mode","none","--main-gpu","0","--fit",fit,"--load-mode","mmap",
          "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
          "-b","256","-ub","128","--cache-ram","0","--spec-type","draft-simple" if a.draft else "ngram-mod" if a.spec else "none",
          "--sleep-idle-seconds","-1","--host","127.0.0.1","--port",str(port),
@@ -182,6 +216,11 @@ def main():
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"execution_slots_mib":a.execution_slots_mib,"independent_dma_requested":a.independent_dma,"cross_split_group_requested":a.cross_split_group,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
+    report.update(placement=a.placement,normal_engine=a.normal_engine,device=a.device,
+                  gpu_layers_requested=gpu_layers,fit_requested=fit,
+                  striped_cpu_requested=a.striped_cpu,
+                  source="ordinary_gguf" if a.normal_engine else "rootsmap_native" if native else report["source"],
+                  native_device_local_requested=not a.mapped_gpu and not a.normal_engine)
     report.update(storage_depth_requested=a.storage_depth,storage_chunk_kib_requested=a.storage_chunk_kib,
                   storage_inflight_mib_requested=a.storage_inflight_mib,striped_schedule_requested=a.striped_schedule,
                   gpu_timestamps_requested=a.gpu_timestamps)
@@ -291,13 +330,19 @@ def main():
              report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers)
              and (a.mapped_gpu or report["device_local_observed"])
              and (not a.host_layers or a.original_host or report["striped_host_bytes"]>0))
+        if native:
+            report["native_no_stream_observed"]=(not report["lookahead_copies"] and
+                 not report["execution_pool_slots"] and not report["request_host_copy_bytes"]["calls"])
+            report["fast_observed"]=(bool(report.get("stream_completed")) and report["native_no_stream_observed"] and
+                 (a.normal_engine or (report["rootsmap_used"] and report["no_weight_reload"] and
+                   (a.mapped_gpu or report["device_local_observed"]))))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
     lane_rows=re.findall(r"striped scheduler=adaptive lane=(\d+) planned_bytes=(\d+) completed_bytes=(\d+) peak_pending=(\d+) peak_pending_bytes=(\d+)",text)
     report["adaptive_lane_rows"]=[dict(zip(("lane","planned_bytes","completed_bytes","peak_pending","peak_pending_bytes"),map(int,row))) for row in lane_rows]
     report["adaptive_schedule_observed"]=bool(lane_rows)
     report["adaptive_schedule_completed_bytes"]=sum(int(row[2]) for row in lane_rows)
-    if a.striped_schedule=="adaptive" and not lane_rows:
+    if not a.normal_engine and a.striped_schedule=="adaptive" and not lane_rows:
         report["adaptive_schedule_warning"]="Adaptive scheduler requested but no native lane records; rebuild or inspect startup route."
     report["parallel_host_rows"]=re.findall(r"roots parallel host: ([^\r\n]+)",text)
     report["auto_retained_rows"]=re.findall(r"roots inference auto budget: ([^\r\n]+)",text)
@@ -363,10 +408,20 @@ def main():
         report["execution_slots_warning"]="Engine did not reach readiness; startup slot telemetry is not a completed execution result."
     report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
-        if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
+        if "model buffer size" in line or "Failed to allocate pinned memory" in line or
+           "model buffer" in line.lower() or "offloaded" in line.lower() or
+           "offloading" in line.lower() or "compute buffer size" in line.lower() or
+           "KV buffer size" in line][:80]
+    report["offloaded_layer_rows"]=re.findall(r"offloaded\s+(\d+)/(\d+)\s+layers to GPU",text)
+    report["cpu_striped_rows"]=re.findall(r"WDS Vulkan RootsMap CPU: ([^\r\n]+)",text)
+    report["cpu_striped_bytes"]=sum(int(n) for n in re.findall(r"WDS Vulkan RootsMap CPU: bytes=(\d+)",text))
+    if a.striped_cpu and not report["cpu_striped_bytes"]:
+        report["cpu_striped_note"]="No plain allocated CPU tensors loaded from stripes; inspect buffer types (Vulkan_Host uses the existing host route)."
+    if native and a.gpu_layers!="0" and not a.normal_engine and not report.get("rootsmap_used"):
+        report["native_loader_warning"]="Native placement ran without observed striped GPU publication; inspect startup log."
     if a.host_layers and not report["host_stream_observed"]:
         report["diagnostic"]="No async host-weight copy observed. Inspect override, actual buffer and scheduling rows; this does not by itself prove CPU execution."
-    report["note"]="RootsMap GPU startup and optional striped pinned host startup; original GGUF required for metadata. Lookahead and CPU overlap counters count submissions, not measured hardware overlap. Compare tokens and throughput to same-placement baseline. No model readback."
+    report["note"]="Native placement uses llama.cpp ordinary layer execution; no custom repeated FFN weight streaming. CPU/GPU placement must be compared from actual allocation logs. No model readback." if native else "RootsMap GPU startup and optional striped pinned host startup; original GGUF required for metadata. Lookahead and CPU overlap counters count submissions, not measured hardware overlap. Compare tokens and throughput to same-placement baseline. No model readback."
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")

@@ -1151,6 +1151,19 @@ void wds_vulkan_bar_loader::rejected_by_hook() {
     if (p) ++p->hook_rejected;
 }
 
+bool wds_rootsmap_cpu_allocate(ggml_backend_buffer_type_t buft) {
+    return enabled("WDS_NVME_ROOTSMAP_HOST") && enabled("WDS_NVME_ROOTSMAP_CPU") &&
+        !enabled("WDS_LLAMA_VULKAN_BAR_VERIFY") &&
+        buft==ggml_backend_cpu_buffer_type();
+}
+bool wds_rootsmap_host_tensor(const ggml_tensor * t) {
+    if(!t || !t->data || !t->buffer || t->view_src || t->view_offs ||
+       !ggml_is_contiguous(t) || !ggml_backend_buffer_is_host(t->buffer)) return false;
+    auto buft=ggml_backend_buffer_get_type(t->buffer);
+    if(ggml_backend_buft_get_alloc_size(buft,t)!=ggml_nbytes(t)) return false;
+    return std::strcmp(ggml_backend_buffer_name(t->buffer),"Vulkan_Host")==0 ||
+           wds_rootsmap_cpu_allocate(buft);
+}
 bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_rootsmap_host_range> & ranges) {
     namespace ss=roots::memory::striped;
     if(ranges.empty()||!enabled("WDS_NVME_ROOTSMAP_HOST")||enabled("WDS_LLAMA_VULKAN_BAR_VERIFY"))return false;
@@ -1168,11 +1181,11 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
     struct span{uintptr_t begin,end;};
     std::vector<span> destinations;
     std::vector<std::vector<wds_nvme::range>> lanes(m.files.size());
-    uint64_t expected=0;
+    uint64_t expected=0,cpu_bytes=0;
+    size_t cpu_tensors=0;
     for(const auto& r:ranges){
         auto * t=r.tensor;const size_t n=ggml_nbytes(t);
-        if(!t->data||!t->buffer||t->view_src||t->view_offs||!ggml_is_contiguous(t)||
-           !ggml_backend_buffer_is_host(t->buffer)||strcmp(ggml_backend_buffer_name(t->buffer),"Vulkan_Host")||
+        if(!wds_rootsmap_host_tensor(t)||
            !n||r.offset>m.size||n>m.size-r.offset)throw std::runtime_error("RootsMap host tensor ineligible");
         const uintptr_t ptr=reinterpret_cast<uintptr_t>(t->data);
         const uintptr_t base=reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
@@ -1180,6 +1193,7 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
         if(!base||ptr<base||ptr-base>capacity||n>capacity-(ptr-base)||n>UINTPTR_MAX-ptr||n>UINT64_MAX-expected)
             throw std::runtime_error("RootsMap host tensor bounds");
         destinations.push_back({ptr,ptr+n});expected+=n;
+        if(ggml_backend_buffer_get_type(t->buffer)==ggml_backend_cpu_buffer_type()) {cpu_bytes+=n;++cpu_tensors;}
         auto it=std::lower_bound(m.regions.begin(),m.regions.end(),r.offset,
             [](const ss::region& x,uint64_t v){return x.logical+x.length<=v;});
         uint64_t at=r.offset,end=at+n;
@@ -1228,6 +1242,7 @@ bool wds_rootsmap_host_load(const llama_file & original,const std::vector<wds_ro
     std::fprintf(stderr,"WDS Vulkan RootsMap host: bytes=%llu unbuffered=%llu buffered=%llu requests=%llu elapsed_ms=%.3f\n",
         (unsigned long long)stats.read,(unsigned long long)stats.raw_read,(unsigned long long)(stats.read-stats.raw_read),
         (unsigned long long)stats.requests,stats.ms);
+    if(cpu_bytes)std::fprintf(stderr,"WDS Vulkan RootsMap CPU: bytes=%llu tensors=%zu\n",(unsigned long long)cpu_bytes,cpu_tensors);
     return true;
 }
 
@@ -1244,8 +1259,7 @@ wds_rootsmap_host_scope::wds_rootsmap_host_scope(llama_model_loader & ml,const s
             const auto * w=ml.get_weight(ggml_get_name(t));
             if(w && w->idx==0 && !ml.lazy.has(t) && w->tensor &&
                ggml_nbytes(w->tensor)==ggml_nbytes(t) && w->tensor->type==t->type &&
-               t->data && t->buffer && !t->view_src && !t->view_offs && ggml_is_contiguous(t) &&
-               ggml_backend_buffer_is_host(t->buffer) && strcmp(ggml_backend_buffer_name(t->buffer),"Vulkan_Host")==0)
+               wds_rootsmap_host_tensor(t))
                 plan.push_back({w->offs,t});
         }
         if(!plan.empty()){

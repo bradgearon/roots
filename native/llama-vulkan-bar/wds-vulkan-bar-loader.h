@@ -29,6 +29,9 @@ void wds_vulkan_trace(const char * stage);
 bool wds_vulkan_bar_allocate(llama_model_loader &,ggml_context *,ggml_backend_buffer_type_t,std::vector<ggml_backend_buffer_ptr> &);
 bool wds_vulkan_bar_enabled();
 struct wds_rootsmap_host_range { size_t offset; ggml_tensor * tensor; };
+// Only plain CPU storage is eligible, not packed/reordered CPU backends.
+bool wds_rootsmap_cpu_allocate(ggml_backend_buffer_type_t);
+bool wds_rootsmap_host_tensor(const ggml_tensor *);
 // Single-file explicitly selected original/map pair, all destinations
 // already allocated, synchronous completion before the caller publishes.
 bool wds_rootsmap_host_load(const llama_file &,const std::vector<wds_rootsmap_host_range> &);
