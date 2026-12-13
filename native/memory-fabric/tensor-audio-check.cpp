@@ -108,7 +108,8 @@ static void real_fixture(const char* path,unsigned repeat){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool chain=std::memcmp(magic,"RFAUD4\0\0",8)==0;
+    const bool decoder=std::memcmp(magic,"RFAUD5\0\0",8)==0;
+    const bool chain=decoder||std::memcmp(magic,"RFAUD4\0\0",8)==0;
     const bool transformer=chain||std::memcmp(magic,"RFAUD3\0\0",8)==0;
     const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
     check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=64&&
@@ -120,6 +121,16 @@ static void real_fixture(const char* path,unsigned repeat){
     uint32_t blocks=transformer?1:0,final_norm=0;
     if(chain){file.read(reinterpret_cast<char*>(&blocks),4);file.read(reinterpret_cast<char*>(&final_norm),4);
         check(bool(file)&&blocks>=1&&blocks<=32&&final_norm<=1,"invalid encoder chain geometry");}
+    uint32_t decoder_layers=0,decoder_heads=0,vocab=0,token=0;
+    if(decoder){
+        file.read(reinterpret_cast<char*>(&decoder_layers),4);
+        file.read(reinterpret_cast<char*>(&decoder_heads),4);
+        file.read(reinterpret_cast<char*>(&vocab),4);
+        file.read(reinterpret_cast<char*>(&token),4);
+        check(bool(file)&&final_norm&&decoder_layers>=1&&decoder_layers<=32&&
+              decoder_heads>=1&&decoder_heads<=32&&width%decoder_heads==0&&
+              vocab>=1&&vocab<=65536&&token<vocab,"invalid decoder geometry");
+    }
     auto read=[&](size_t n){
         std::vector<float> out(n);
         file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
@@ -225,6 +236,75 @@ static void real_fixture(const char* path,unsigned repeat){
         }
         if(final_norm){normalized=norm(x);normalized_expected=read(rows*d);}
     }
+    std::vector<uint16_t> decoder_results;
+    std::vector<std::vector<float>> decoder_expected;
+    uint16_t decoder_norm=t::none,logits=t::none;
+    std::vector<float> decoder_norm_expected,logits_expected;
+    if(decoder){
+        const uint64_t d=width, hidden=4*d;
+        auto tok=f.add(1,d,read(d)),pos=f.add(1,d,read(d)),x=f.add(1,d);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,x,tok,pos);});
+        auto ones=f.add(1,1,{1}),channels=f.add(1,d,std::vector<float>(d,1));
+        auto norm=[&](uint16_t input){
+            auto gamma=f.add(1,d,read(d)),beta=f.add(1,d,read(d));
+            auto out=f.add(1,d),sq=f.add(1,d),expanded=f.add(1,d);
+            auto mean=f.add(1,1),tmp=f.add(1,1);
+            a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,channels,ones,gamma,beta});
+            return out;
+        };
+        auto linear=[&](uint16_t input,uint64_t out_channels,bool has_bias=true){
+            auto iv=t::reg(f.p,input);const auto rows=iv.shape[0],in_channels=iv.shape[1];
+            auto weights=f.add(out_channels,in_channels,read(out_channels*in_channels));
+            auto out=f.add(rows,out_channels);
+            uint16_t bias=t::none,tmp=t::none,ones_rows=t::none;
+            if(has_bias){
+                bias=f.add(1,out_channels,read(out_channels));tmp=f.add(rows,out_channels);
+                ones_rows=rows==1?ones:f.add(rows,1,std::vector<float>(rows,1));
+            }
+            a::append(f.p,[&](t::program& c){
+                a::emit(c,t::op::matmul_f32_t,out,input,weights);
+                if(has_bias){a::emit(c,t::op::matmul_f32,tmp,ones_rows,bias);a::emit(c,t::op::add,out,out,tmp);}
+            });
+            return out;
+        };
+        auto attention=[&](uint16_t q,uint16_t k,uint16_t v){
+            const uint64_t qr=t::reg(f.p,q).shape[0],kr=t::reg(f.p,k).shape[0];
+            auto out=f.add(qr,d),packed=f.add(qr+2*kr,d);
+            a::append(f.p,[&](t::program& c){
+                uint64_t offset=0;
+                for(auto source:{q,k,v}){
+                    auto count=a::extent(c,source);
+                    auto dst=a::slice(c,packed,offset,count,count/d,d);
+                    a::emit(c,t::op::copy,dst,source);offset+=count;
+                }
+                a::emit(c,t::op::attention_window,out,packed,t::none,float(decoder_heads));
+            });
+            return out;
+        };
+        auto residual=[&](uint16_t input,uint16_t projection){
+            auto out=f.add(1,d);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,out,input,projection);});
+            return out;
+        };
+        for(uint32_t block=0;block<decoder_layers;++block){
+            auto z=norm(x);
+            auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
+            x=residual(x,linear(attention(q,k,v),d));
+            z=norm(x);
+            q=linear(z,d);k=linear(normalized,d,false);v=linear(normalized,d);
+            x=residual(x,linear(attention(q,k,v),d));
+            z=norm(x);
+            auto ff=linear(z,hidden);
+            a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
+            x=residual(x,linear(ff,d));
+            decoder_results.push_back(x);decoder_expected.push_back(read(d));
+        }
+        decoder_norm=norm(x);decoder_norm_expected=read(d);
+        auto table=f.add(vocab,d,read(uint64_t(vocab)*d));
+        logits=f.add(1,vocab);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::matmul_f32_t,logits,decoder_norm,table);});
+        logits_expected=read(vocab);
+    }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
     f.run(repeat,transformer);
     if(transformer){
@@ -236,6 +316,20 @@ static void real_fixture(const char* path,unsigned repeat){
         if(final_norm){f.expect(normalized,normalized_expected,.025f,.002f);
             std::cout<<"whisper_encoder_final_norm_validated=yes\n";}
         std::cout<<"whisper_encoder_chain_validated=yes blocks="<<blocks<<" final_norm="<<final_norm<<"\n";
+    }
+    if(decoder){
+        for(size_t i=0;i<decoder_results.size();++i){
+            f.expect(decoder_results[i],decoder_expected[i],.05f,.003f);
+            std::cout<<"whisper_decoder_block_validated=yes block="<<i<<" input_token="<<token<<"\n";
+        }
+        f.expect(decoder_norm,decoder_norm_expected,.04f,.003f);
+        f.expect(logits,logits_expected,.08f,.003f);
+        auto& values=f.data.at(size_t(t::reg(f.p,logits).address.object-1));
+        auto actual=std::distance(values.begin(),std::max_element(values.begin(),values.end()));
+        auto expected=std::distance(logits_expected.begin(),std::max_element(logits_expected.begin(),logits_expected.end()));
+        check(actual==expected,"decoder raw logit argmax mismatch");
+        std::cout<<"whisper_decoder_raw_logits_validated=yes layers="<<decoder_layers
+                 <<" vocab="<<vocab<<" input_token="<<token<<" raw_argmax="<<actual<<"\n";
     }
     if(encoder){
         f.expect(enc1,y1,.003f,.0005f);f.expect(enc2,y2,.008f,.001f);
@@ -291,6 +385,9 @@ int main(int argc,char** argv){
         // Two heads, two query/key rows; zero Q/K yields uniform probabilities.
         auto packed=f.add(6,2,{0,0,0,0, 0,0,0,0, 2,4,6,8}),window=f.add(2,2);
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::attention_window,window,packed,t::none,2);});
+        // Unequal query/KV lengths exercise the same kernel used by the decoder.
+        auto cross=f.add(5,2,{0,0, 0,0,0,0, 2,4,6,8}),crossout=f.add(1,2);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::attention_window,crossout,cross,t::none,2);});
         auto nx=f.add(2,2,{1,3,2,4}),ny=f.add(2,2),sq=f.add(2,2),expanded=f.add(2,2);
         auto rows=f.add(2,1),rowtemp=f.add(2,1),onesc=f.add(1,2,{1,1}),onest=f.add(2,1,{1,1});
         auto gamma=f.add(1,2,{2,3}),beta=f.add(1,2,{1,-1});
@@ -307,7 +404,7 @@ int main(int argc,char** argv){
             expected.push_back((std::max(std::log10(std::max(x,1e-10f)),-6.f)+4)/4);
         f.expect(out,expected,.0001f);
         f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
-        f.expect(window,{4,6,4,6});
+        f.expect(window,{4,6,4,6});f.expect(crossout,{4,6});
         f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
         auto inv=1.f/std::sqrt(1.f+1e-5f);
         f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
