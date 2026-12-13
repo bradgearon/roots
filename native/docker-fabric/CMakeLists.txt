@@ -48,6 +48,11 @@ if(BUILD_TESTING)
   if(ROOTS_BACKEND STREQUAL "ram")
     add_test(NAME compiled-run COMMAND rfc-program)
     set_tests_properties(compiled-run PROPERTIES PASS_REGULAR_EXPRESSION "validated=yes allocated_bytes=0 retained_bytes=0")
+    add_test(NAME standalone-parity COMMAND ${CMAKE_COMMAND}
+      "-DPROGRAM=$<TARGET_FILE:rfc-program>" "-DRUNNER=$<TARGET_FILE:fabric-run>"
+      "-DCOMPILER=$<TARGET_FILE:rfc-plan>" "-DSOURCE=${program_path}"
+      "-DBUDGET=${ROOTS_BUDGET_MIB}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/qualification"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/qualify-executable.cmake")
   endif()
   add_test(NAME reject-arguments COMMAND rfc-program --invalid)
   set_tests_properties(reject-arguments PROPERTIES WILL_FAIL TRUE)
