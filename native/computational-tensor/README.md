@@ -72,3 +72,40 @@ The reference supports prefix selection without reconstruction, not partial
 physical residency yet: all stored planes are embedded in the executable.
 The executable is a native program containing compressed constants, not a
 general CPU/GPU instruction stream or a JIT implementation.
+
+## RCT-DICT1 / full DeepSeek target
+
+Prototype shared 4-dimensional signed int8 vector dictionary, learned by
+deterministic k-means from bounded samples of actual Spark Q8_0 FFN weights.
+One fixed-width dictionary selector per four weights, signed power-of-two
+scale per 256 weights. CPU execution builds a codeword/activation dot-product
+lookup table once, then selects precomputed integer dot products and combines
+scaled block sums; never expands a dense execution weight matrix. CUDA uses
+the same dictionary format, a LUT kernel and a row reduction kernel.
+
+16, 32 and 64 codewords correspond to 1, 1.25 and 1.5 payload bits per weight.
+Scale overhead is 0.0625 bits/weight. Dictionary and header overhead is counted.
+The experiment measures storage, error against the Q8_0 source, direct
+integer parity, CPU/GPU matrix latency and GPU numerical parity. It does not
+yet include Hessian calibration, transforms, residuals, model-level quality,
+full Spark inference, CPU SIMD optimization or fused transformer graphs.
+Real model weights stay local. A bounded FP32 fixture is for offline encoding
+and reference testing only. Repeated resident matvec microbenchmarks are not
+equivalent to tokens/s and may hit cache.
+
+Archive-check tests independently compressed 256 KiB pages with LZMA2 and
+DEFLATE, accounting for a 4-byte length and 32-byte SHA-256 per page. Each
+decoded page must match its digest and source bytes. This is an archive
+experiment, not a production manifest, Merkle tree or trusted signature.
+Never run tensor operations on entropy-coded bytes directly: decode one
+page into its still-compressed executable dictionary format, not dense floats.
+
+DeepSeek-V3/R1 671B / 37B active: strict 120 decimal GB requires <=1.431
+effective bits/weight. A 32-entry dictionary has a theoretical 1.3125
+bits/weight with scales (110.09 GB for 671B before other overhead), leaving
+~9.9 GB for sensitive exceptions, but quality is unknown and may be poor.
+Keep routers, attention, shared experts and sensitive layers higher precision.
+Prioritize GPU resident hot experts and CPU-executed cold RAM experts;
+page from NVMe only when needed. Test matched-quality single-stream decode,
+expert cache hit rate, PCIe bytes/token and CPU DRAM throughput. Do not assume
+all 120 GB can fit host RAM without measuring available capacity.
