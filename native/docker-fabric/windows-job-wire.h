@@ -122,6 +122,6 @@ inline std::string read_source(const char* path,size_t limit){
 }
 inline std::string submit(std::string_view path,std::string_view source){
     if(source.empty()||source.size()>packet_limit-magic.size())throw std::length_error("job source size");
-    auto h=open(path);std::string p(magic);p.append(source);send(h.value,p);return receive(h.value,120000);
+    auto h=open(path);std::string p(magic);p.append(source);send(h.value,p);auto reply=receive(h.value,120000);send(h.value,"ACK");return reply;
 }
 }

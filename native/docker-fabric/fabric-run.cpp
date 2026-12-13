@@ -580,6 +580,9 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
                 const auto* enabled=std::getenv("ROOTS_FABRIC_WATCH");
                 if(!enabled||std::string_view(enabled)!="1")job::send(peer.value,"ERR WATCH disabled");
                 else roots::memory::memory_watch::serve(peer.value,packet,memory,registry);
+                #ifdef _WIN32
+                if(job::receive(peer.value,2000)!="ACK")throw std::runtime_error("watch reply not acknowledged");
+                #endif
                 continue;
             }
             if(!packet.starts_with(job::magic))throw std::invalid_argument("invalid RFJ1 header");
@@ -607,6 +610,9 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
             // Fail closed instead of serving a new job with leaked backing.
             if(memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("owner allocation leak");
             job::send(peer.value,reply);
+            #ifdef _WIN32
+            if(job::receive(peer.value,2000)!="ACK")throw std::runtime_error("job reply not acknowledged");
+            #endif
         }catch(const std::exception& e){
             std::cerr<<"job connection: "<<e.what()<<'\n';
             if(memory.stats(hw).allocated!=retained(registry))throw;

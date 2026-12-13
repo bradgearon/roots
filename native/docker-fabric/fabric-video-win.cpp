@@ -190,6 +190,7 @@ struct app{
             try{
                 int a=action.exchange(0);
                 if(a==5)rescan=true;
+                if(a)paused=false;
                 if(rescan||(channels.empty()&&std::chrono::steady_clock::now()>=next_scan)){
                     show({},"Scanning for video candidates...");
                     channels=scan(pipe,stop);index=0;last_gen.clear();rescan=false;
@@ -269,9 +270,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
 }
 int main(int argc,char** argv){
     try{
-        if(argc>2)throw std::invalid_argument("usage: fabric-video [PIPE_NAME]");
-        app a;a.pipe=argc==2?argv[1]:"video";(void)job::pipe_name(a.pipe);
-        WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RootsFabricVideo";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        if(argc>3||(argc==3&&std::string_view(argv[2])!="--scan-only"))throw std::invalid_argument("usage: fabric-video [PIPE_NAME] [--scan-only]");
+        app a;a.pipe=argc>=2?argv[1]:"video";(void)job::pipe_name(a.pipe);
+        if(argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
+        WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RootsFabricVideo";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
         job::check(RegisterClassW(&wc)!=0,"register window");
         a.hwnd=CreateWindowExW(0,wc.lpszClassName,L"Roots Video Tuner",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,1000,650,nullptr,nullptr,wc.hInstance,&a);
         job::check(a.hwnd!=nullptr,"create window");
