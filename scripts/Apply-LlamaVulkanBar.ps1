@@ -710,42 +710,46 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(
 '@
     $s
 }
-# Isolate paired specialization from ordinary Q6_K matvecs. This lets
-# the driver eliminate paired branches on down/attention/vocabulary projections.
-Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h' 'roots_q6_pair_pipeline' {
-    param($s)
-    Replace-One $s '    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];' @'
-    vk_pipeline roots_q6_pair_pipeline[DMMV_WG_SIZE_COUNT];
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-'@
+# Restore the previously qualified shared Q6_K pipeline layout.
+# The isolated-pipeline experiment caused a startup regression on Windows.
+# Migrate existing patched sources as well as clean pinned checkouts.
+$pairTypesPath=Join-Path $source 'ggml/src/ggml-vulkan/ggml-vulkan-types.h'
+$pairTypes=[IO.File]::ReadAllText($pairTypesPath).Replace([string][char]13,'')
+if($pairTypes.Contains('    vk_pipeline roots_q6_pair_pipeline[DMMV_WG_SIZE_COUNT];')){
+    $pairTypes=Replace-One $pairTypes ("    vk_pipeline roots_q6_pair_pipeline[DMMV_WG_SIZE_COUNT];"+[char]10) ''
+    [IO.File]::WriteAllText($pairTypesPath,$pairTypes,$utf8)
 }
-Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_ISOLATED_PAIR_V1' {
-    param($s)
-    $s=Replace-One $s @'
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
-'@ @'
+$pairCppPath=Join-Path $source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp'
+$pairCpp=[IO.File]::ReadAllText($pairCppPath).Replace([string][char]13,'')
+if($pairCpp.Contains('// ROOTS_Q6_ISOLATED_PAIR_V1')){
+    $pairCpp=Replace-One $pairCpp @'
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, 0u}, 1, true, use_subgroups16, force_subgroup_size16);
             // ROOTS_Q6_ISOLATED_PAIR_V1
             if (i == 0 && roots_q6_pair != 0) {
                 ggml_vk_create_pipeline(device, device->roots_q6_pair_pipeline[w], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
             }
-'@
-    $s=Replace-One $s @'
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
 '@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $pairCpp=Replace-One $pairCpp @'
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, 0u}, 1, true, use_subgroups16, force_subgroup_size16);
-'@
-    $s=Replace-One $s @'
-            auto pipe = ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_Q6_K, GGML_TYPE_F32, 1, 10240, 2560);
-            GGML_ASSERT(pipe);
 '@ @'
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {i == 0 ? roots_q6_rows : rm_kq, 1, 1}, {wg_size_subgroup16, i == 0 ? roots_q6_rows : rm_kq, i+1, i == 0 ? roots_q6_direct_scales : 0u, i == 0 ? roots_q6_pair : 0u}, 1, true, use_subgroups16, force_subgroup_size16);
+'@
+    $pairCpp=Replace-One $pairCpp @'
             const auto ordinary = ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_Q6_K, GGML_TYPE_F32, 1, 10240, 2560);
             const uint32_t wg = ordinary == ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q6_K][0] ?
                 DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             auto pipe = ctx->device->roots_q6_pair_pipeline[wg];
             GGML_ASSERT(pipe);
+'@ @'
+            auto pipe = ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_Q6_K, GGML_TYPE_F32, 1, 10240, 2560);
+            GGML_ASSERT(pipe);
 '@
-    $s
+    [IO.File]::WriteAllText($pairCppPath,$pairCpp,$utf8)
+}
+if($pairCpp.Contains('roots_q6_pair_pipeline') -or $pairTypes.Contains('roots_q6_pair_pipeline')){
+    throw 'Isolated Q6 pipeline rollback incomplete; inspect the pinned source before building.'
 }
 # Opt-in node-budget scheduling for the measured single-token dense Q6 graph.
 # Keep the normal prefill and other-model policies unchanged.
