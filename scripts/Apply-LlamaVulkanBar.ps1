@@ -4171,3 +4171,24 @@ if(WIN32 AND GGML_VULKAN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 '@
 }
+
+# Permit the existing mixed-plan observer to run the first fully
+# device-local Qwen2 layer, using the qualified CPU predecessor.
+# Do not admit GPU prefix reuse, fused/resident execution or logits.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_gpu_layer_compare_v1' {
+    param($s)
+    Replace-One $s @'
+          !std::getenv("WDS_NVME_EARLY_CHAIN_TRACE") &&
+          !std::getenv("WDS_NVME_EARLY_GPU_LAYER") &&
+          !std::getenv("WDS_NVME_EARLY_GPU_CHAIN_REUSE"))) && // roots_qwen2_raw_qkv_reuse_v1
+'@ @'
+          !std::getenv("WDS_NVME_EARLY_CHAIN_TRACE") &&
+          (!std::getenv("WDS_NVME_EARLY_GPU_LAYER") ||
+           (std::getenv("WDS_NVME_EARLY_LAYER_COMPARE") &&
+            !std::getenv("WDS_NVME_EARLY_PREFIX_REUSE") &&
+            !std::getenv("WDS_NVME_EARLY_GPU_FUSED") &&
+            !std::getenv("WDS_NVME_EARLY_GPU_RESIDENT") &&
+            !std::getenv("WDS_NVME_EARLY_GPU_CHAIN"))) &&
+          !std::getenv("WDS_NVME_EARLY_GPU_CHAIN_REUSE"))) && // roots_qwen2_gpu_layer_compare_v1
+'@
+}
