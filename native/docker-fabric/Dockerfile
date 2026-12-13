@@ -8,9 +8,13 @@ COPY native/docker-fabric/ native/docker-fabric/
 RUN g++ -std=c++20 -O2 -Wall -Wextra -Werror native/docker-fabric/assembly-check.cpp -o /tmp/assembly-check && /tmp/assembly-check
 RUN g++ -std=c++20 -O3 -pthread -Wall -Wextra -Werror native/docker-fabric/fabric-run.cpp -ldl -o /tmp/fabric-run && /tmp/fabric-run --validate native/docker-fabric/smoke.rfa && /tmp/fabric-run --validate native/docker-fabric/tensor.rfa
 
+RUN g++ -std=c++20 -O2 -Wall -Wextra -Werror native/docker-fabric/fabric-submit.cpp -o /tmp/fabric-submit
+RUN /tmp/fabric-run --ram native/docker-fabric/shared-smoke.rfa 16
+
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /tmp/fabric-run /usr/local/bin/fabric-run
+COPY --from=build /tmp/fabric-submit /usr/local/bin/fabric-submit
 COPY native/docker-fabric/*.rfa /programs/
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 USER 65532:65532
