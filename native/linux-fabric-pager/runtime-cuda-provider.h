@@ -23,6 +23,7 @@ struct cuda_api {
     struct table_entry {deviceptr pointer;uint32_t words,reserved;bool operator==(const table_entry&)const=default;};
     static_assert(sizeof(table_entry)==16);
     void* address_module=nullptr;void* address_affine=nullptr;void* address_sum=nullptr;
+    void* address_reg_affine=nullptr;void* address_reg_add=nullptr;
     deviceptr address_table=0,address_scalar=0;
     void* mixed_module=nullptr;void* mixed_kernel=nullptr;
     deviceptr mixed_table=0,mixed_results=0;
@@ -309,7 +310,8 @@ DONE:
     // Only called under Fabric's validated multi-allocation lock.
     // Never accept a raw pointer from the application or retain allocation refs.
     static table_execution fused_table(const std::vector<fabric::native_span>& spans,
-            const std::vector<fabric::native_binding>& bindings,const linux_execution_router::request& req){
+            const std::vector<fabric::native_binding>& bindings,const linux_execution_router::request& req,
+            cuda_allocation* bank=nullptr,bytes slot_offset=0,unsigned reg_mode=0){
         using router=linux_execution_router;
         if(spans.empty()||spans.size()>1024||spans.size()!=bindings.size()||!req.rounds||
            (req.op!=router::operation::affine_u32&&req.op!=router::operation::sum_u32)||
@@ -317,6 +319,11 @@ DONE:
             throw std::invalid_argument("address table geometry");
         const bool write=req.op==router::operation::affine_u32;
         auto& api=*dynamic_cast<cuda_allocation&>(*spans.front().data).api_;
+        if(bank){
+            check_range(bank->n_,slot_offset,8);
+            if(bank->api_.get()!=&api||slot_offset%8||(write?(reg_mode<1||reg_mode>2):reg_mode!=0))
+                throw std::invalid_argument("register table binding");
+        }else if(reg_mode)throw std::invalid_argument("missing register bank");
         std::vector<cuda_api::table_entry> descriptors;descriptors.reserve(spans.size());
         std::vector<std::array<uint64_t,2>> identities;identities.reserve(spans.size());
         uint64_t max_words=0,total=0;
@@ -324,7 +331,7 @@ DONE:
             const auto& s=spans[i];const auto& b=bindings[i];
             auto& a=dynamic_cast<cuda_allocation&>(*s.data);
             check_range(a.n_,s.offset,s.length);
-            if(a.api_.get()!=&api||!s.length||s.offset%4||s.length%4||s.length/4>UINT32_MAX-262144ull||
+            if(&a==bank||a.api_.get()!=&api||!s.length||s.offset%4||s.length%4||s.length/4>UINT32_MAX-262144ull||
                b.length!=s.length||b.base.offset!=s.offset||(write&&!b.writable)||
                s.length>8ull*1024*1024*1024-total)throw std::invalid_argument("address table span");
             total+=s.length;
@@ -352,11 +359,13 @@ DONE:
         table_execution out;auto begin=clock::now();
         out.result.cache_hit=api.address_module!=nullptr;
         if(!api.address_module){
-            void* mod=nullptr;void* affine=nullptr;void* sum=nullptr;deviceptr table=0,scalar=0;
+            void* mod=nullptr;void* affine=nullptr;void* sum=nullptr;void* reg_affine=nullptr;void* reg_add=nullptr;deviceptr table=0,scalar=0;
             cuda_check(load(&mod,roots::memory::address_batch::ptx));
             try{
                 cuda_check(get(&affine,mod,"affine_table"));
                 cuda_check(get(&sum,mod,"sum_table"));
+                cuda_check(get(&reg_affine,mod,"affine_register"));
+                cuda_check(get(&reg_add,mod,"add_register"));
                 cuda_check(api.alloc(&table,1024*sizeof(cuda_api::table_entry)));
                 cuda_check(api.alloc(&scalar,sizeof(uint64_t)));
             }catch(...){
@@ -367,6 +376,7 @@ DONE:
             }
             api.address_module=mod;api.address_affine=affine;api.address_sum=sum;
             api.address_table=table;api.address_scalar=scalar;
+            api.address_reg_affine=reg_affine;api.address_reg_add=reg_add;
         }
         try{
             out.descriptor_hit=api.address_cached==descriptors&&api.address_identities==identities;
@@ -383,9 +393,13 @@ DONE:
             const auto blocks=static_cast<unsigned>(std::min<uint64_t>((max_words+255)/256,
                 std::max<uint64_t>(1,std::min<uint64_t>(128,2048/spans.size()))));
             out.blocks=blocks*static_cast<unsigned>(spans.size());
-            auto table=api.address_table;auto scalar=api.address_scalar;
+            auto table=api.address_table;auto scalar=bank?bank->ptr_+slot_offset:api.address_scalar;
             begin=clock::now();
-            if(write){
+            if(write&&bank){
+                void* args[]={&table,&scalar,&reg_mode};
+                cuda_check(launch(api.address_reg_affine,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
+                cuda_check(sync());
+            }else if(write){
                 auto c=router::fused_coefficients(req);
                 void* args[]={&table,&c.mul,&c.add};
                 cuda_check(launch(api.address_affine,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
@@ -396,8 +410,8 @@ DONE:
                 void* args[]={&table,&scalar};
                 cuda_check(launch(api.address_sum,blocks,static_cast<unsigned>(spans.size()),1,256,1,1,0,nullptr,args,nullptr));
                 cuda_check(sync());
-                cuda_check(api.download(&out.result.scalar,scalar,sizeof(out.result.scalar)));
-                out.scalar_readback_bytes=sizeof(out.result.scalar);
+                if(!bank){cuda_check(api.download(&out.result.scalar,scalar,sizeof(out.result.scalar)));
+                    out.scalar_readback_bytes=sizeof(out.result.scalar);}
             }
             out.result.execution_ms=ms(begin);out.result.launches=1;return out;
         }catch(...){
@@ -405,6 +419,21 @@ DONE:
             if(sync()!=0)std::abort();
             throw;
         }
+    }
+    double add_register(bytes dst,bytes lhs,bytes rhs){
+        check_range(n_,dst,8);check_range(n_,lhs,8);check_range(n_,rhs,8);
+        if(dst%8||lhs%8||rhs%8||dst==lhs||dst==rhs||!api_->address_reg_add)
+            throw std::invalid_argument("register addition binding");
+        cuda_api::scope scope(*api_);
+        auto launch=api_->symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
+        auto sync=api_->symbol<result(*)()>("cuCtxSynchronize");
+        auto d=ptr_+dst,a=ptr_+lhs,b=ptr_+rhs;void* args[]={&d,&a,&b};
+        auto begin=std::chrono::steady_clock::now();
+        try{
+            cuda_check(launch(api_->address_reg_add,1,1,1,1,1,1,0,nullptr,args,nullptr));
+            cuda_check(sync());
+            return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        }catch(...){if(sync()!=0)std::abort();throw;}
     }
     linux_execution_router::native_result fused(bytes off,bytes n,const linux_execution_router::request& req){
         using router=linux_execution_router;
