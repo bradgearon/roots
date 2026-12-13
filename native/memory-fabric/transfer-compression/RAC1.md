@@ -291,3 +291,33 @@ The GPU graph executor owns retired intermediate images through move-only
 handles. The explicit move constructor transfers allocations and invalidates
 the moved-from tensor; copy construction and assignment remain disabled.
 The CUDA graph test covers moved-from rejection and exact parity after moving.
+
+## RAX1 prepared execution package
+
+A trace-specialized RAG1 plan freezes each successful exponent and
+measured backend. Runtime still validates the new activation and its
+error envelope; a failed specialized execution rejects rather than
+silently widening the budget. Adaptive execution remains available.
+RAX1 v1 combines a checksummed RAG1 schedule and one sequential packed
+weight record per stage. Each record contains count, exponent, trusted
+encoder absolute error, descriptor/payload lengths and a checksum.
+All extents, widths, offsets, padding and integer envelopes are checked
+before a packed image is published, without allocating dense weights.
+FNV-1a is an accidental-corruption check, not cryptographic integrity
+or authentication. Numerical error metadata is trusted producer
+provenance, not independently proven against the original model.
+
+The file-streamed GPU executor reads and uploads one compressed weight
+at a time, then retires that weight after its stage. Its logical
+budget includes the input, previous packed intermediate, current
+weight and upper bound for the next packed output. It excludes
+CUDA allocator overhead, transient accumulator/scan/provisional
+scratch, other live allocations and the host OS cache. File read
+uses host staging; direct NVMe-to-VRAM DMA and prefetch are not yet
+implemented. The current RAG1 32-stage, per-image 2^28-value limit
+still applies. This is a bounded chain package, not a whole model.
+Qualification compares adaptive, prepared resident and file-streamed
+execution on the same Spark slices, checks identical outputs, tests
+invalid metadata/corruption/truncation/budget rejection, and reports
+actual compressed bytes uploaded. File timings can include OS cache
+hits; they are not cold-storage benchmarks.

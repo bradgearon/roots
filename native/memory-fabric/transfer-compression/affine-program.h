@@ -68,6 +68,23 @@ struct trace {
     int exponent=0;route backend=route::split;word attempts=0;u64 bytes=0;
     double absolute_error=0,split_ms=0,fused_ms=0;
 };
+// Explicitly specialize the selected exponents and backend routes for
+// repeated execution. This is a calibrated policy, not a guarantee that
+// a new activation fits. All runtime error/range checks remain active.
+inline plan specialize(const plan& p,const std::vector<trace>& measured){
+    if(measured.size()!=p.stages().size())throw std::invalid_argument("RAG1 specialization extent");
+    auto stages=p.stages();
+    for(size_t i=0;i<stages.size();++i){
+        auto& s=stages[i];const auto t=measured[i];
+        if(t.exponent<s.min_exponent||t.exponent>s.max_exponent||
+           (t.backend!=route::split&&t.backend!=route::fused)||
+           (s.backend!=route::automatic&&s.backend!=t.backend)||
+           !std::isfinite(t.absolute_error)||t.absolute_error<0||t.absolute_error>s.budget)
+            throw std::invalid_argument("RAG1 specialization policy");
+        s.min_exponent=s.max_exponent=t.exponent;s.backend=t.backend;
+    }
+    return plan(p.input(),std::move(stages));
+}
 struct cpu_execution {image output;std::vector<trace> stages;};
 inline cpu_execution execute_cpu(const plan& p,const std::vector<const image*>& weights,const image& input){
     if(input.count()!=p.input()||weights.size()!=p.stages().size())throw std::invalid_argument("RAG1 binding extent");

@@ -164,6 +164,40 @@ public:
         }
         out.state_=state(bound,e,error);return out;
     }
+    // Validated packed import, without a dense intermediate. The error
+    // certificate is provenance supplied by a trusted encoder; validation
+    // establishes structural/numeric safety, not original-source accuracy.
+    static image from_packed(word count,int exponent,double error,
+                             std::vector<descriptor> descriptors,std::vector<word> payload){
+        exponent_check(exponent);
+        if(descriptors.size()!=blocks(count)||payload.size()>(u64(count)+3)/4)
+            throw std::invalid_argument("RAC1 imported extent");
+        u64 offset=0,bound=0;
+        for(word b=0;b<descriptors.size();++b){
+            const auto d=descriptors[b];const word n=block_length(count,b);
+            if(d.bits>8||d.offset!=offset||(!d.bits&&d.stride)||(d.bits&&!d.stride))
+                throw std::invalid_argument("RAC1 imported descriptor");
+            const word words=(n*d.bits+31)/32;
+            if(offset+words>payload.size())throw std::invalid_argument("RAC1 imported payload extent");
+            if(words&&(n*d.bits)%32&&payload[size_t(offset+words-1)]>>((n*d.bits)%32))
+                throw std::invalid_argument("RAC1 imported padding");
+            word low=255,high=0;
+            for(word j=0;j<(n+3)/4;++j){
+                word v=lanes(payload.data(),d,j,n);
+                for(word l=0;l<4&&j*4+l<n;++l){
+                    const word q=(v>>(8*l))&255u;
+                    low=std::min(low,q);high=std::max(high,q);
+                }
+            }
+            if(low!=0||(d.bits&&high==0))throw std::invalid_argument("RAC1 imported noncanonical range");
+            const u64 envelope=magnitude(d.base)+u64(d.stride)*high;
+            if(envelope>u64(grid_limit))throw std::invalid_argument("RAC1 imported grid envelope");
+            bound=std::max(bound,envelope);offset+=words;
+        }
+        if(offset!=payload.size())throw std::invalid_argument("RAC1 imported trailing payload");
+        image out;out.count_=count;out.state_=state(bound,exponent,error);
+        out.desc_=std::move(descriptors);out.packed_=std::move(payload);return out;
+    }
     static image floats(const std::vector<float>& input,int e,bool exact=true){
         if(input.empty()||input.size()>max_words)throw std::invalid_argument("RAC1 float extent");
         std::vector<std::int32_t> grid;grid.reserve(input.size());

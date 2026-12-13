@@ -1,4 +1,5 @@
 #include "affine-program-cuda.cuh"
+#include "affine-archive-cuda.cuh"
 #include "affine-rate-distortion.h"
 #include <fstream>
 #include <iomanip>
@@ -116,17 +117,56 @@ int main(int argc,char** argv)try{
         auto initial=session.execute({&da,&db},dx,stream,true);
         require(initial.output->matches_encoding(cpu.output,stream),"Spark graph calibration parity");
         std::vector<double> times;
+        std::vector<p::trace> chosen;
         for(int i=0;i<9;++i){
             const auto start=std::chrono::steady_clock::now();
             auto run=session.execute({&da,&db},dx,stream);
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             if(i>=2)times.push_back(ms);
             require(run.output->matches_encoding(cpu.output,stream),"Spark graph GPU packed parity");
+            chosen=run.stages;
             for(size_t j=0;j<run.stages.size();++j){
                 require(run.stages[j].exponent==cpu.stages[j].exponent&&run.stages[j].absolute_error==cpu.stages[j].absolute_error,"Spark graph stage policy parity");
             }
         }
         std::sort(times.begin(),times.end());
+        // Freeze the calibrated grid and route. Re-check on each call.
+        namespace ax=a::archive;
+        auto fixed=p::specialize(plan,chosen);
+        p::session prepared(fixed);
+        std::vector<double> fixed_times;
+        for(int i=0;i<9;++i){
+            auto start=std::chrono::steady_clock::now();
+            auto run=prepared.execute({&da,&db},dx,stream);
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            if(i>=2)fixed_times.push_back(ms);
+            require(run.output->matches_encoding(cpu.output,stream),"RAX1 prepared graph parity");
+            for(auto t:run.stages)require(t.attempts==1,"RAX1 prepared one attempt");
+        }
+        std::sort(fixed_times.begin(),fixed_times.end());
+        // Reuse the temporary schedule filename for the complete package.
+        {
+            std::ofstream file(argv[3],std::ios::binary|std::ios::trunc);
+            ax::writer writer(file,fixed);writer.append(a0);writer.append(b0);writer.finish();
+        }
+        const u64 budget=std::max(dx.resident_bytes()+a0.resident_bytes()+ax::output_upper(n),
+            dx.resident_bytes()+cpu.stages[0].bytes+b0.resident_bytes()+ax::output_upper(n));
+        std::vector<double> stream_times;u64 uploaded=0,peak=0;
+        for(int i=0;i<5;++i){
+            auto start=std::chrono::steady_clock::now();
+            std::ifstream file(argv[3],std::ios::binary);
+            ax::reader reader(file);auto run=ax::execute_streamed(reader,dx,budget,stream);
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            if(i)stream_times.push_back(ms);
+            require(run.result.output->matches_encoding(cpu.output,stream),"RAX1 streamed Spark parity");
+            require(run.weight_upload_bytes==da.resident_bytes()+db.resident_bytes()&&run.logical_peak_bytes<=budget,"RAX1 streamed Spark accounting");
+            uploaded=run.weight_upload_bytes;peak=run.logical_peak_bytes;
+        }
+        std::sort(stream_times.begin(),stream_times.end());
+        std::cout<<"rax_spark_target="<<target<<" adaptive_ms="<<times[times.size()/2]
+                 <<" prepared_ms="<<fixed_times[fixed_times.size()/2]<<" file_stream_ms="<<stream_times[stream_times.size()/2]
+                 <<" weight_upload_bytes="<<uploaded<<" logical_peak_bytes="<<peak<<" budget_bytes="<<budget
+                 <<" one_attempt_per_stage=yes validated=yes\n";
         double e2=0,cross=0,ynorm=0,max_err=0,hidden_e2=0,hidden_norm=0;
         const double bound=cpu.output.transform().error_bound();
         for(word i=0;i<n;++i){

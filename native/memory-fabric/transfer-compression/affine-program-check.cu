@@ -1,4 +1,5 @@
 #include "affine-program-cuda.cuh"
+#include "affine-archive-cuda.cuh"
 #include "affine-program-fixture.h"
 #include <iostream>
 namespace p=roots::memory::affine::program;
@@ -55,6 +56,25 @@ int main()try{
         p::session forced(p::plan(plan.input(),spec));
         auto result=forced.execute({&da,&db},dx,stream);
         require(result.output->matches_encoding(ref.output,stream),"RAG1 forced backend parity");
+    }
+    {
+        namespace ax=a::archive;
+        auto fixed=p::specialize(plan,next.stages);
+        std::ostringstream file(std::ios::binary|std::ios::out);
+        ax::writer writer(file,fixed);writer.append(a0);writer.append(b);writer.finish();
+        const auto package=file.str();
+        const a::u64 budget=std::max(dx.resident_bytes()+a0.resident_bytes()+ax::output_upper(plan.stages()[0].rows),
+            dx.resident_bytes()+a::u64(next.stages[0].bytes)+b.resident_bytes()+ax::output_upper(plan.output()));
+        std::istringstream in(package,std::ios::binary|std::ios::in);
+        ax::reader reader(in);auto run=ax::execute_streamed(reader,dx,budget,stream);
+        require(run.result.output->matches_encoding(ref.output,stream),"RAX1 streamed output parity");
+        require(run.weight_upload_bytes==a0.resident_bytes()+b.resident_bytes()&&run.logical_peak_bytes<=budget,"RAX1 streamed budget/accounting");
+        bool rejected=false;
+        try{std::istringstream bad(package);ax::reader r(bad);(void)ax::execute_streamed(r,dx,0,stream);}
+        catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"RAX1 insufficient budget");
+        std::cout<<"rax_gpu_streamed=yes weight_upload_bytes="<<run.weight_upload_bytes<<" peak_weight_bytes="<<run.peak_weight_bytes
+                 <<" logical_peak_bytes="<<run.logical_peak_bytes<<" budget_bytes="<<budget<<" validated=yes\n";
     }
     std::cout<<"rag_cuda_compiled_graph=yes stages="<<next.stages.size()<<" intermediate_payload_d2h_bytes=0 validated=yes\n";
     return 0;
