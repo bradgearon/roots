@@ -177,4 +177,39 @@ st.global.u32 [%d1+12],%r6;
 ret;
 }
 )PTX";
+// One resident F32 logits row -> exact F32 token index (<=65536).
+// Reject nonfinite input with -1; stable ties select lowest token ID.
+inline std::string argmax_token_ptx(){
+    std::string s=greedy_ptx;
+    auto end=s.find(".visible .entry greedy_finish");
+    if(end==std::string::npos)throw std::logic_error("greedy template");
+    s.resize(end);
+    auto replace=[&](const std::string& a,const std::string& b){
+        auto i=s.find(a);if(i==std::string::npos)throw std::logic_error("argmax template");
+        s.replace(i,a.size(),b);
+    };
+    replace(".visible .entry greedy_parts(.param .u64 desc,.param .u64 results)",".visible .entry argmax_token(.param .u64 dst,.param .u64 src,.param .u32 count)");
+    replace(R"PTX(ld.param.u64 %d0,[desc];
+ld.param.u64 %d1,[results];
+mov.u32 %r0,%ctaid.x;
+mov.u32 %r1,%tid.x;
+mul.wide.u32 %d2,%r0,16;
+add.u64 %d0,%d0,%d2;
+add.u64 %d1,%d1,%d2;
+ld.global.u64 %d3,[%d0];
+ld.global.u32 %r2,[%d0+8];
+ld.global.u32 %r3,[%d0+12];)PTX",R"PTX(ld.param.u64 %d1,[dst];
+ld.param.u64 %d3,[src];
+ld.param.u32 %r2,[count];
+mov.u32 %r1,%tid.x;
+mov.u32 %r3,0;)PTX");
+    replace(R"PTX(st.global.f32 [%d1],%f0;
+st.global.u32 [%d1+4],%r4;
+st.global.u32 [%d1+8],%r5;)PTX",R"PTX(cvt.rn.f32.u32 %f2,%r4;
+setp.ne.u32 %p6,%r5,0;
+@%p6 mov.f32 %f2,0fbf800000;
+st.global.f32 [%d1],%f2;)PTX");
+    return s;
+}
+
 }
