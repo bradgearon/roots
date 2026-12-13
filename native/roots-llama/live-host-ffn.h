@@ -41,6 +41,7 @@ class live_host_ffn {
         ggml_tensor* tensor=nullptr;
         const ggml_tensor* source=nullptr;
         bool attempted=false;
+        uint64_t physical_charge=0;
         ~entry(){if(buffer)ggml_backend_buffer_free(buffer);if(ctx)ggml_free(ctx);}
         entry()=default;
         entry(const entry&)=delete;
@@ -114,7 +115,8 @@ class live_host_ffn {
             throw std::runtime_error("VMM unavailable");
 #endif
         }
-        used_+=parking_?charge:allocated;
+        e.physical_charge=parking_?charge:allocated;
+        used_+=e.physical_charge;
         ggml_backend_buffer_set_usage(e.buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         if(ggml_backend_tensor_alloc(e.buffer,tensor,ggml_backend_buffer_get_base(e.buffer))!=GGML_STATUS_SUCCESS){
             cache_failed_=true;return false;
@@ -196,7 +198,8 @@ public:
     }
     void park(){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
-        if(!parking_||parked_)return;
+        if(!parking_)return;
+        if(parked_){if(backed())throw std::runtime_error("cannot park partially restored set");return;}
         const auto start=std::chrono::steady_clock::now();
         check_direct();
         for(auto& e:cache_)if(!roots_cuda_weight_vmm_resident(e.buffer,false)||
@@ -205,20 +208,66 @@ public:
         park_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
 #endif
     }
+    // Plan only unbacked tensors, with no CUDA calls or metadata writes.
+    // Caller reserves this capacity before a worker is launched.
+    uint64_t partial_plan(uint64_t available)const{
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(!parking_||!parked_||backed()!=0)return 0;
+        uint64_t planned=0;
+        for(const auto& e:cache_)if(e.physical_charge<=available-planned)
+            planned+=e.physical_charge;
+        return planned<used_?planned:0; // whole-set prefetch has its own path
+#else
+        (void)available;return 0;
+#endif
+    }
+    uint64_t resume_partial(uint64_t capacity){
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(!capacity||partial_plan(capacity)!=capacity)
+            throw std::runtime_error("partial VMM reservation changed");
+        const auto start=std::chrono::steady_clock::now();
+        check_direct();
+        uint64_t allocated=0,logical=0;
+        for(size_t i=0;i<cache_.size();++i){
+            auto& e=cache_[i];
+            if(e.physical_charge>capacity-allocated)continue;
+            restore_tensor(i);
+            allocated+=e.physical_charge;
+            logical+=ggml_nbytes(e.tensor);
+        }
+        if(allocated!=capacity||backed()!=capacity||!parked_)
+            throw std::runtime_error("partial VMM backing contract");
+        restore_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        return logical;
+#else
+        (void)capacity;throw std::runtime_error("VMM unavailable");
+#endif
+    }
+private:
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+    void restore_tensor(size_t i){
+        auto& e=cache_[i];auto* t=e.tensor;
+        if(roots_cuda_weight_vmm_backed(e.buffer))
+            throw std::runtime_error("attempt to restore an already backed tensor");
+        if(!roots_cuda_weight_vmm_resident(e.buffer,true)||
+           roots_cuda_weight_vmm_backed(e.buffer)!=e.physical_charge)
+            throw std::runtime_error("VMM restore failed");
+        // Reinitialize quantized padding when physical pages change.
+        // The immutable contents are published only after this blocking set.
+        ggml_backend_buffer_clear(e.buffer,0);
+        ggml_backend_tensor_set(t,original_[i].data,0,ggml_nbytes(t));
+        restore_bytes_+=ggml_nbytes(t);
+    }
+#endif
+public:
     void resume(){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
         if(!parking_||!parked_)return;
         const auto start=std::chrono::steady_clock::now();
         check_direct();
-        for(size_t i=0;i<cache_.size();++i){
-            auto& e=cache_[i];auto* t=e.tensor;
-            if(!roots_cuda_weight_vmm_resident(e.buffer,true)||!roots_cuda_weight_vmm_backed(e.buffer))
-                throw std::runtime_error("VMM restore failed");
-            // Reinitialize quantized padding when physical pages change.
-            ggml_backend_buffer_clear(e.buffer,0);
-            ggml_backend_tensor_set(t,original_[i].data,0,ggml_nbytes(t));
-            restore_bytes_+=ggml_nbytes(t);
-        }
+        for(size_t i=0;i<cache_.size();++i)
+            if(!roots_cuda_weight_vmm_backed(cache_[i].buffer))restore_tensor(i);
+        if(backed()!=used_)throw std::runtime_error("incomplete VMM restore");
         parked_=false;++restores_;check_direct();
         restore_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
 #endif

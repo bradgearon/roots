@@ -262,3 +262,26 @@ intersection of worker and prefill wall-clock intervals, not measured
 GPU DMA/kernel concurrency. Compare round wall times; prefill order
 and driver contention can influence them. No generated CUDA source
 changes are required.
+
+### Tensor-granular lookahead under pressure
+
+Add `--shared-partial 1` to a shared VMM run. For a generation slice,
+when the other unfinished session is entirely parked and its complete
+working set cannot coexist, reserve as many individual tensor mappings
+as fit in the unused capacity (strictly less than the full set). A worker
+restores those immutable tensors while the active session executes.
+After join, count the actual physical backing, mark the next session
+partially restored, then admit it on its next slice: retire the former
+active set and upload only the missing tensors. No consumer may execute
+against a partially mapped set. The worker is joined before inspection,
+eviction or consumption; each prefetched partial set must be consumed
+by round end. The existing full-set prefill lookahead is independent.
+A 96 MiB budget with two 66 MiB sets permits one 22 MiB mapping during
+each eligible slice, leaving 8 MiB unused. Prefill admissions are unchanged.
+For two 32-token sessions with four-token slices, expect 15 partial
+prefetches per round, each 21,504,000 logical upload bytes, and peak
+88 MiB selected physical backing. The total bytes restored do not change;
+the intent is to move some off the serial admission path. Use 80 MiB
+as a no-room control (14 MiB spare); 160 MiB is the both-fit control.
+Host overlap is not GPU-event overlap; no performance gain is assumed.
+No change to the generated CUDA source.

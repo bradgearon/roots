@@ -24,7 +24,7 @@ struct options {
     bool quiet=false;
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
-    bool adaptive_vmm=false,shared_prefetch=false;
+    bool adaptive_vmm=false,shared_prefetch=false,shared_partial=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -37,7 +37,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -49,6 +49,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--shared-partial")o.shared_partial=number(v,0,1)!=0;
         else if(k=="--shared-prefetch")o.shared_prefetch=number(v,0,1)!=0;
         else if(k=="--shared-vmm-mib")o.shared_vmm_mib=number(v,1,16384);
         else if(k=="--stream-layer-a")o.stream_layer_a=number(v,0,255);
@@ -77,6 +78,7 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.shared_partial&&!o.shared_vmm_mib)throw std::invalid_argument("partial prefetch requires shared VMM");
     if(o.shared_prefetch&&!o.shared_vmm_mib)throw std::invalid_argument("prefetch requires shared VMM");
     if(o.shared_vmm_mib){
 #ifndef ROOTS_LLAMA_WEIGHT_VMM
@@ -264,6 +266,8 @@ public:
     uint64_t selected_backed()const{return stream_.backed();}
     void park_selected(){llama_synchronize(ctx_.get());stream_.park();}
     void resume_selected(){stream_.resume();}
+    uint64_t partial_plan(uint64_t available)const{return stream_.partial_plan(available);}
+    uint64_t resume_partial(uint64_t capacity){return stream_.resume_partial(capacity);}
     void begin_residency_round(){stream_.reset_counts();}
     void reset(){
         ++trace_round_;trace_decode_=0;
@@ -368,6 +372,10 @@ void interleave(const options& o){
         size_t prefetch_submitted=0,prefetch_blocked=0,prefetch_consumed=0;
         double prefetch_worker_ms=0,prefetch_wait_ms=0,prefetch_overlap_ms=0;
         live_session* prefetched=nullptr;
+        live_session* partial_pending=nullptr;
+        uint64_t partial_backing=0,partial_bytes=0;
+        size_t partial_submitted=0,partial_consumed=0,partial_blocked=0;
+        double partial_worker_ms=0,partial_wait_ms=0,partial_overlap_ms=0;
         uint64_t peak=0;
         double admission_ms=0;
         auto admit=[&](live_session* session){
@@ -378,7 +386,8 @@ void interleave(const options& o){
             auto current=session->selected_backed();
             auto occupied=victim->selected_backed();
             const auto wanted=session->selected_charge();
-            if(current!=0&&current!=wanted)throw std::runtime_error("partial selected backing");
+            if(current!=0&&current!=wanted&&(partial_pending!=session||current!=partial_backing))
+                throw std::runtime_error("unpublished partial selected backing");
             if(current==wanted){
                 if(prefetched==session){++restores;++prefetch_consumed;prefetched=nullptr;}
                 else ++hits;
@@ -390,6 +399,7 @@ void interleave(const options& o){
                     if(occupied)throw std::runtime_error("victim retained physical backing");
                 }
                 session->resume_selected();++restores;
+                if(partial_pending==session){++partial_consumed;partial_pending=nullptr;partial_backing=0;}
             }
             const auto total=session->selected_backed()+victim->selected_backed();
             if(session->selected_backed()!=wanted||total>shared_budget)
@@ -465,7 +475,56 @@ void interleave(const options& o){
             bool pending=false;
             for(auto* session:sessions)if(!session->done()){
                 pending=true;if(previous&&previous!=session)++switches;
-                previous=session;++slices;admit(session);session->advance(static_cast<size_t>(o.slice));
+                previous=session;++slices;admit(session);
+                bool advanced=false;
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+                if(o.shared_partial){
+                    auto* next=session==&a?&other:&a;
+                    if(!next->done()&&!next->selected_backed()&&
+                       next->selected_charge()>shared_budget-session->selected_backed()){
+                        const auto capacity=next->partial_plan(shared_budget-session->selected_backed());
+                        if(!capacity)++partial_blocked;
+                        else{
+                            if(partial_pending)throw std::runtime_error("unconsumed partial prefetch");
+                            CUcontext cuda_context=nullptr;
+                            if(cuCtxGetCurrent(&cuda_context)!=CUDA_SUCCESS||!cuda_context)
+                                throw std::runtime_error("partial prefetch CUDA context unavailable");
+                            struct partial_result{uint64_t bytes;clock_type::time_point start,end;};
+                            const auto submit=clock_type::now();
+                            auto future=std::async(std::launch::async,[next,capacity,cuda_context](){
+                                if(cuCtxPushCurrent(cuda_context)!=CUDA_SUCCESS)
+                                    throw std::runtime_error("partial worker CUDA context attach failed");
+                                struct guard{~guard(){CUcontext popped=nullptr;
+                                    if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::terminate();}} context_guard;
+                                const auto start=clock_type::now();
+                                const auto bytes=next->resume_partial(capacity);
+                                return partial_result{bytes,start,clock_type::now()};
+                            });
+                            ++partial_submitted;
+                            admission_ms+=ms(submit);
+                            const auto compute_start=clock_type::now();
+                            session->advance(static_cast<size_t>(o.slice));
+                            const auto compute_end=clock_type::now();
+                            const auto wait=clock_type::now();
+                            const auto result=future.get();
+                            const auto wait_ms=ms(wait);
+                            admission_ms+=wait_ms;partial_wait_ms+=wait_ms;
+                            partial_worker_ms+=std::chrono::duration<double,std::milli>(result.end-result.start).count();
+                            const auto overlap_start=std::max(result.start,compute_start);
+                            const auto overlap_end=std::min(result.end,compute_end);
+                            if(overlap_end>overlap_start)
+                                partial_overlap_ms+=std::chrono::duration<double,std::milli>(overlap_end-overlap_start).count();
+                            if(!result.bytes||next->selected_backed()!=capacity||
+                               session->selected_backed()+capacity>shared_budget)
+                                throw std::runtime_error("partial lookahead publication failed");
+                            peak=std::max(peak,session->selected_backed()+capacity);
+                            partial_pending=next;partial_backing=capacity;partial_bytes+=result.bytes;
+                            advanced=true;
+                        }
+                    }
+                }
+#endif
+                if(!advanced)session->advance(static_cast<size_t>(o.slice));
             }
             if(!pending)break;
         }
@@ -476,7 +535,7 @@ void interleave(const options& o){
         }
         if(shared_budget){
             const bool both_fit=a.selected_charge()<=shared_budget-other.selected_charge();
-            if(prefetched||prefetch_submitted!=prefetch_consumed||requests!=hits+restores||requests!=slices+2||peak>shared_budget||
+            if(partial_pending||partial_submitted!=partial_consumed||prefetched||prefetch_submitted!=prefetch_consumed||requests!=hits+restores||requests!=slices+2||peak>shared_budget||
                (both_fit&&(evictions||a.selected_backed()!=a.selected_charge()||
                 other.selected_backed()!=other.selected_charge()||(round>1&&restores)))||
                (!both_fit&&(!evictions||!restores)))
@@ -489,6 +548,11 @@ void interleave(const options& o){
                 <<" submitted="<<prefetch_submitted<<" consumed="<<prefetch_consumed
                 <<" blocked_by_budget="<<prefetch_blocked<<" worker_ms="<<prefetch_worker_ms
                 <<" wait_ms="<<prefetch_wait_ms<<" host_overlap_ms="<<prefetch_overlap_ms<<std::endl;
+            if(o.shared_partial)std::cout<<"live_shared_partial validated=yes round="<<round
+                <<" submitted="<<partial_submitted<<" consumed="<<partial_consumed
+                <<" blocked="<<partial_blocked<<" prefetched_h2d_bytes="<<partial_bytes
+                <<" worker_ms="<<partial_worker_ms<<" wait_ms="<<partial_wait_ms
+                <<" host_overlap_ms="<<partial_overlap_ms<<std::endl;
         }
         std::cout<<"live_interleave round="<<round<<" wall_ms="<<elapsed<<" slices="<<slices<<" switches="<<switches
             <<" generated="<<a.tokens().size()+other.tokens().size()
