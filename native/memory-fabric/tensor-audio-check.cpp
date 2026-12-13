@@ -22,19 +22,31 @@ struct fixture{
         p.registers.push_back({{object,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
-    void run(unsigned repeat=1,bool transformer=false,bool graph=false){
+    struct output_check {uint16_t reg;const std::vector<float>* values;float abs,rel;};
+    void run(unsigned repeat=1,bool transformer=false,bool graph=false,bool gpu_only=false,const std::vector<output_check>& checks={}){
+#ifndef ROOTS_AUDIO_CUDA
+        check(!gpu_only,"--gpu-only requires CUDA executable");
+#endif
+        check(!gpu_only||!checks.empty(),"GPU-only requires independent expected outputs");
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
         std::vector<bool> exact(data.size(),false);
         for(const auto& instruction:p.code)if(instruction.code==t::op::argmax_token)
             exact.at(size_t(t::reg(p,instruction.dst).address.object-1))=true;
-        auto ref=data;std::vector<t::host_binding> b;
+        std::vector<std::vector<float>> ref;
+        if(!gpu_only){
+        ref=data;std::vector<t::host_binding> b;
         for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
         const auto cpu_start=std::chrono::steady_clock::now();
         auto stats=t::execute_reference(scheduled,b);
         const auto cpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpu_start).count();
         std::cout<<"cpu_reference_ms="<<cpu_ms<<"\n";
         std::cout<<"instructions="<<stats.instructions<<" passes="<<stats.passes<<" work="<<stats.work<<"\n";
+        }else{
+            auto plan=t::compile(scheduled,true);
+            std::cout<<"cpu_reference_skipped=yes independent_fixture_reference=yes\n";
+            std::cout<<"instructions="<<scheduled.code.size()<<" passes="<<plan.passes.size()<<" work="<<plan.work<<"\n";
+        }
 #ifdef ROOTS_AUDIO_CUDA
         using namespace roots::memory;
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
@@ -55,6 +67,15 @@ struct fixture{
         for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
         std::vector<double> timings;
         auto validate_device=[&](){
+        if(gpu_only){
+            for(const auto& item:checks){
+                size_t i=size_t(t::reg(p,item.reg).address.object-1);
+                mem.download(addresses[i],data[i].data(),data[i].size()*4);
+                expect(item.reg,*item.values,item.abs,item.rel);
+            }
+            std::cout<<"cuda_independent_fixture_outputs_validated=yes outputs="<<checks.size()<<"\n";
+            return;
+        }
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
             for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||(exact[i]?v[j]!=ref[i][j]:std::abs(v[j]-ref[i][j])>=(transformer?.008f:.002f)+(transformer?2e-4f:2e-5f)*std::abs(ref[i][j]))){
@@ -90,7 +111,7 @@ struct fixture{
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
         }
 #endif
-        data=std::move(ref);
+        if(!gpu_only)data=std::move(ref);
     }
     void expect(uint16_t r,const std::vector<float>& expected,float eps=1e-5f,float relative=0){
         const auto& view=t::reg(p,r);
@@ -108,7 +129,7 @@ struct fixture{
     }
 };
 
-static void real_fixture(const char* path,unsigned repeat,bool graph=false){
+static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool gpu_only=false){
     std::ifstream file(path,std::ios::binary);
     check(bool(file),"cannot open real audio fixture");
     char magic[8]{};uint32_t frames=0,mels=0,samples=0;
@@ -122,7 +143,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
     const bool chain=decoder||std::memcmp(magic,"RFAUD4\0\0",8)==0;
     const bool transformer=chain||std::memcmp(magic,"RFAUD3\0\0",8)==0;
     const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
-    check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=512&&
+    check(bool(file)&&(encoder||std::memcmp(magic,"RFAUD1\0\0",8)==0)&&frames>=1&&frames<=3000&&
           (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
     uint32_t width=0;
     if(encoder){file.read(reinterpret_cast<char*>(&width),4);check(bool(file)&&width>=1&&width<=1280,"invalid encoder width");}
@@ -424,7 +445,29 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false){
         }
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
-    f.run(repeat,transformer,graph);
+    std::vector<fixture::output_check> checks;
+    checks.push_back({power,&expected_power,.001f,2e-5f});
+    checks.push_back({output,&expected_mel,.0005f,0});
+    if(encoder){checks.push_back({enc1,&y1,.003f,.0005f});checks.push_back({enc2,&y2,.008f,.001f});}
+    for(size_t i=0;i<block_results.size();++i)checks.push_back({block_results[i],&block_expected[i],.025f,.002f});
+    if(final_norm)checks.push_back({normalized,&normalized_expected,.025f,.002f});
+    std::vector<std::vector<float>> expected_ids;
+    expected_ids.reserve(1+steps);
+    if(decoder){
+        for(size_t i=0;i<decoder_results.size();++i)checks.push_back({decoder_results[i],&decoder_expected[i],.05f,.003f});
+        checks.push_back({decoder_norm,&decoder_norm_expected,.04f,.003f});
+        checks.push_back({logits,&logits_expected,.08f,.003f});
+        auto add_id=[&](uint16_t reg,const std::vector<float>& scores){
+            expected_ids.push_back({float(std::distance(scores.begin(),std::max_element(scores.begin(),scores.end())))});
+            checks.push_back({reg,&expected_ids.back(),0,0});
+        };
+        add_id(selected_token,logits_expected);
+        for(size_t i=0;i<step_logits.size();++i){
+            checks.push_back({step_logits[i],&step_expected[i],.08f,.003f});
+            add_id(step_tokens[i],step_expected[i]);
+        }
+    }
+    f.run(repeat,transformer,graph,gpu_only,checks);
     if(transformer){
         for(size_t i=0;i<block_results.size();++i){
             f.expect(block_results[i],block_expected[i],.025f,.002f);
@@ -476,19 +519,20 @@ int main(int argc,char** argv){
 #endif
     try{
         if(argc>=3&&std::string(argv[1])=="--fixture"){
-            unsigned repeat=1;bool graph=false;
+            unsigned repeat=1;bool graph=false,gpu_only=false;
             for(int arg=3;arg<argc;++arg){
                 const std::string flag=argv[arg];
                 if(flag=="--graph"){graph=true;continue;}
-                check(flag=="--repeat"&&arg+1<argc,"expected --repeat N or --graph");
+                if(flag=="--gpu-only"){gpu_only=true;continue;}
+                check(flag=="--repeat"&&arg+1<argc,"expected --repeat N, --graph or --gpu-only");
                 std::string value=argv[++arg];size_t consumed=0;
                 auto count=std::stoul(value,&consumed);
                 check(consumed==value.size()&&count>=1&&count<=100,"repeat must be 1..100");
                 repeat=static_cast<unsigned>(count);
             }
-            real_fixture(argv[2],repeat,graph);return 0;
+            real_fixture(argv[2],repeat,graph,gpu_only);return 0;
         }
-        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph]]");
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph] [--gpu-only]]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
