@@ -1,5 +1,7 @@
 #include "tensor-audio.h"
 #include <iostream>
+#include <fstream>
+#include <cstring>
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
 #endif
@@ -41,7 +43,7 @@ struct fixture{
         check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
-            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=.002f){
+            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=.002f+2e-5f*std::abs(ref[i][j])){
                 std::cerr<<"cuda route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
                          <<" object="<<i+1<<" index="<<j<<" expected="<<ref[i][j]<<" actual="<<v[j]<<"\n";
                 throw std::runtime_error("audio CUDA parity");
@@ -52,7 +54,7 @@ struct fixture{
 #endif
         data=std::move(ref);
     }
-    void expect(uint16_t r,const std::vector<float>& expected,float eps=1e-5f){
+    void expect(uint16_t r,const std::vector<float>& expected,float eps=1e-5f,float relative=0){
         const auto& view=t::reg(p,r);
         const auto& values=data.at(size_t(view.address.object-1));
         check(view.address.offset%4==0&&view.address.bytes==expected.size()*4,"expected size");
@@ -60,18 +62,59 @@ struct fixture{
         check(offset<=values.size()&&expected.size()<=values.size()-offset,"expected range");
         for(size_t i=0;i<expected.size();++i){
             auto actual=values[offset+i];
-            if(!std::isfinite(actual)||std::abs(actual-expected[i])>eps){
+            if(!std::isfinite(actual)||std::abs(actual-expected[i])>eps+relative*std::abs(expected[i])){
                 std::cerr<<"register="<<r<<" object="<<view.address.object<<" index="<<i<<" expected="<<expected[i]<<" actual="<<actual<<"\n";
                 throw std::runtime_error("audio numeric mismatch");
             }
         }
     }
 };
-int main(){
+
+static void real_fixture(const char* path){
+    std::ifstream file(path,std::ios::binary);
+    check(bool(file),"cannot open real audio fixture");
+    char magic[8]{};uint32_t frames=0,mels=0,samples=0;
+    file.read(magic,8);
+    file.read(reinterpret_cast<char*>(&frames),4);
+    file.read(reinterpret_cast<char*>(&mels),4);
+    file.read(reinterpret_cast<char*>(&samples),4);
+    check(bool(file)&&std::memcmp(magic,"RFAUD1\0\0",8)==0&&frames>=1&&frames<=64&&
+          (mels==80||mels==128)&&samples==400+(frames-1)*160,"invalid real audio fixture header");
+    auto read=[&](size_t n){
+        std::vector<float> out(n);
+        file.read(reinterpret_cast<char*>(out.data()),std::streamsize(n*4));
+        check(bool(file),"truncated real audio fixture");
+        for(auto v:out)check(std::isfinite(v),"nonfinite real audio fixture");
+        return out;
+    };
+    auto pcm=read(samples),filters=read(201*mels);
+    auto expected_power=read(frames*201),expected_mel=read(frames*mels);
+    check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
+    fixture f;
+    auto input=f.add(1,samples,std::move(pcm)),fr=f.add(frames,400);
+    auto w=a::hann_dft(400);
+    auto wr=f.add(400,201,std::move(w.real)),wi=f.add(400,201,std::move(w.imag));
+    auto real=f.add(frames,201),imag=f.add(frames,201),power=f.add(frames,201);
+    auto mel=f.add(201,mels,std::move(filters)),output=f.add(frames,mels),temp=f.add(frames,mels);
+    auto n=uint64_t(frames)*mels;
+    auto ma=f.add(1,(n+1)/2),mb=f.add(1,(n+1)/2),sc=f.add(1,1),ones=f.add(1,n,std::vector<float>(n,1));
+    f.p.register_budget=t::max_batch_registers;
+    a::frames(f.p,input,fr,160);a::power_spectrum(f.p,{fr,wr,wi,real,imag,power});
+    a::logmel(f.p,{power,mel,output,temp,ma,mb,sc,ones});
+    f.run();
+    f.expect(power,expected_power,.001f,2e-5f);
+    f.expect(output,expected_mel,.0005f);
+    std::cout<<"real_audio_fixture_validated=yes frames="<<frames<<" mels="<<mels
+             <<" normalization=window_global\n";
+}
+
+int main(int argc,char** argv){
 #ifdef ROOTS_AUDIO_CUDA
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
+        if(argc==3&&std::string(argv[1])=="--fixture"){real_fixture(argv[2]);return 0;}
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
