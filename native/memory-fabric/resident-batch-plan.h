@@ -1,6 +1,7 @@
 #pragma once
 #include "memory-fabric.h"
 #include <array>
+#include <optional>
 #include <cmath>
 
 namespace roots::memory {
@@ -50,6 +51,43 @@ inline std::vector<resident_batch_step> plan_resident_batch(
         previous[slot]=i;
     }
     return plan;
+}
+
+// Warm slot identities refer only to completed, immutable copies owned
+// by a session. Previous-consumer indices remain local to this batch.
+// A first-use hit has no prior event: the previous batch already drained.
+struct warm_resident_batch {
+    std::vector<resident_batch_step> steps;
+    std::vector<std::optional<address>> final_slots;
+};
+inline warm_resident_batch plan_warm_resident_batch(
+        const std::vector<address>& sources,const std::vector<std::optional<address>>& initial){
+    if(sources.empty()||sources.size()>128||initial.empty()||initial.size()>8)
+        throw std::invalid_argument("warm resident batch geometry");
+    warm_resident_batch out;out.final_slots=initial;out.steps.reserve(sources.size());
+    std::vector<size_t> previous(initial.size(),resident_batch_none);
+    for(size_t i=0;i<sources.size();++i){
+        size_t slot=resident_batch_none;bool copy=true;
+        for(size_t j=0;j<initial.size();++j)
+            if(out.final_slots[j]&&same_resident_source(*out.final_slots[j],sources[i])){
+                slot=j;copy=false;break;
+            }
+        if(copy){
+            for(size_t j=0;j<initial.size();++j)
+                if(!out.final_slots[j]){slot=j;break;}
+            if(slot==resident_batch_none){
+                size_t farthest=0;
+                for(size_t j=0;j<initial.size();++j){
+                    size_t next=i+1;
+                    while(next<sources.size()&&!same_resident_source(*out.final_slots[j],sources[next]))++next;
+                    if(slot==resident_batch_none||next>farthest){slot=j;farthest=next;}
+                }
+            }
+        }
+        out.steps.push_back({slot,previous[slot],copy});
+        previous[slot]=i;out.final_slots[slot]=sources[i];
+    }
+    return out;
 }
 
 // Model two ordered engines and the actual last consumer of each slot.

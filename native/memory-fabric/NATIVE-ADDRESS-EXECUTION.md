@@ -113,3 +113,33 @@ three modes use the same slot budget in each invocation.
 
 Three slots can hold all three synthetic regions; this is still scoped
 batch residency, not a claim of persistent model caching across calls.
+
+## Exclusive cross-request residency session
+
+native-cuda-resident-session.h owns a private fabric, pinned immutable
+RAM regions, fixed-size GPU slots, streams and execution module. Slot
+identities survive across completed requests; the first hit of a new
+batch needs no earlier batch event because both streams have drained.
+Only the exclusive session can seed the warm planner. Errors clear
+all GPU tags, and source version invalidation clears matching tags
+before releasing RAM. trim_device frees GPU slots without reloading
+the RAM backing. The caller supplies trusted immutable source versions
+and an initializing loader (a RootsMap region loader is compatible with
+the nonqueued path); pinned allocations do not opt in to direct disk IO.
+RAM budget is fixed with explicit invalidation, not automatic eviction.
+No arbitrary external writes or borrowed addresses are permitted.
+
+    cmake --build build/memory-fabric-native --config Release --target roots-native-cuda-session-check roots-resident-batch-plan-check
+    ctest --test-dir build/memory-fabric-native -C Release -R "memory-fabric-(native-cuda-session|resident-batch-plan)" --output-on-failure
+    .\build\memory-fabric-native\Release\roots-native-cuda-session-check.exe 256
+
+The synthetic test uses three RAM regions and three GPU slots. After
+device trim, three promotions populate the working set; the next
+request has eight hits and no promotion. It checks changed version
+contents and stale key rejection. Cold/hot timing is batch wall time
+excluding setup, allocation and readback; not end-to-end model latency.
+The first version uses the inexpensive warm retention planner, not the
+timing-aware search for oversubscribed working sets. It is a single
+process, synchronous request owner, not a cross-process daemon or
+general execution graph/KV implementation. Existing cold benchmark
+policies remain unchanged.

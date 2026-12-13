@@ -92,6 +92,7 @@ public:
 // execution module. Every public operation drains before returning to the
 // current synchronous fabric owner. Separate streams are a prerequisite
 // for overlap, not evidence of overlap with this owner queue.
+class native_cuda_resident_session;
 class native_cuda_engine {
 public:
     struct metrics {bytes promoted=0,transfers=0,kernels=0;double transfer_ms=0,compute_ms=0;};
@@ -239,6 +240,16 @@ public:
     pipeline_result pipeline_sum_u32(fabric& f,const std::vector<address>& sources,
             const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap,bool retain=false,
             std::optional<resident_batch_cost> cost=std::nullopt){
+        return pipeline_sum_impl(f,sources,slots,n,rounds,overlap,retain,cost,nullptr);
+    }
+private:
+    friend class native_cuda_resident_session;
+    // Only the exclusive session can supply prior slot identities. Public
+    // callers cannot assert that an arbitrary GPU allocation is a cache hit.
+    pipeline_result pipeline_sum_impl(fabric& f,const std::vector<address>& sources,
+            const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap,bool retain,
+            std::optional<resident_batch_cost> cost,
+            std::vector<std::optional<address>>* warm_slots){
         if(sources.empty()||sources.size()>128||slots.empty()||slots.size()>8||
            !n||n%4||n/4>UINT32_MAX-262144ull||!rounds||rounds>64)
             throw std::invalid_argument("native pipeline geometry");
@@ -256,7 +267,11 @@ public:
         }
         if(cost&&!overlap)throw std::invalid_argument("timed scheduling requires overlap");
         const auto plan_start=clock::now();
-        const auto plan=cost?plan_resident_batch_timed(sources,slots.size(),*cost):
+        if(warm_slots&&(warm_slots->size()!=slots.size()||!overlap||!retain||cost))
+            throw std::invalid_argument("warm session policy");
+        std::optional<warm_resident_batch> warm;
+        if(warm_slots)warm=plan_warm_resident_batch(sources,*warm_slots);
+        const auto plan=warm?warm->steps:cost?plan_resident_batch_timed(sources,slots.size(),*cost):
             plan_resident_batch(sources,slots.size(),retain);
         pipeline_result out;out.plan_ms=ms(plan_start);
         if(cost)out.predicted_ms=estimate_resident_batch(sources,slots.size(),plan,*cost).wall_ms;
@@ -371,8 +386,10 @@ public:
             }
             cleanup();
         });
+        if(warm_slots)*warm_slots=std::move(warm->final_slots);
         return out;
     }
+public:
     // Example of address-based execution: read-only reduction directly
     // on VRAM. Only an eight-byte result comes back, not the weight region.
     uint64_t sum_u32(fabric& f,const address& src,bytes n){

@@ -42,6 +42,17 @@ int main(){
             (void)estimate_resident_batch(sequence,2,bad,{2,1});}
         catch(const std::invalid_argument&){invalid_plan=true;}
         CHECK(invalid_plan);
+        auto warm=plan_warm_resident_batch({a,b,a,b},{a,b});
+        for(auto x:warm.steps)CHECK(!x.copy);
+        CHECK(warm.steps[0].previous_consumer==resident_batch_none);
+        CHECK(warm.steps[2].previous_consumer==0);
+        auto warm_miss=plan_warm_resident_batch({a,c,a},{a,b});
+        CHECK(!warm_miss.steps[0].copy&&warm_miss.steps[1].copy&&!warm_miss.steps[2].copy);
+        CHECK(warm_miss.steps[1].slot==1&&warm_miss.steps[1].previous_consumer==resident_batch_none);
+        auto one_warm=plan_warm_resident_batch({a,a,c},{a});
+        CHECK(one_warm.steps[2].copy&&one_warm.steps[2].previous_consumer==1);
+        auto changed=plan_warm_resident_batch({newer},{a});
+        CHECK(changed.steps[0].copy);
         bool rejected=false;try{(void)plan_resident_batch(sequence,0,true);}catch(const std::invalid_argument&){rejected=true;}
         CHECK(rejected);
         std::cout<<"resident batch plan contract passed\n";return 0;
