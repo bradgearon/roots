@@ -340,3 +340,51 @@ Hardware baseline from v0.5 (RTX 5080 WSL Docker): all 14 qualification
 jobs behaved as expected; 64 MiB native copy 1.10343 ms, no staged bytes,
 commit 0.273202 ms, final retained and temporary allocation bytes zero.
 v0.6 performance is not yet measured.
+
+## Native address-table execution (v0.7)
+
+Multi-segment CUDA affine and u32 sum now use a single kernel dispatch
+over a descriptor table. A descriptor is 16 bytes (native address, word
+count, reserved zero). Up to 1024 validated spans are supported per
+submission. Threads stride within a region; blocks are indexed by region
+and tile. Sum combines block partials into a single u64 device scalar
+before one 8-byte readback. All backing registrations stay under the
+Fabric lock until synchronization and readback complete. Writable aliases
+are rejected before dispatch. The RAM reference and single-span native
+paths remain available, as do the contiguous matrix routes.
+
+The context retains one bounded descriptor table (16 KiB), scalar scratch
+(8 bytes), module and last descriptor/registration-generation key. This
+is runtime scratch outside the Fabric payload budget. Every call
+revalidates live bindings and rebuilds the host key before deciding to
+reuse device metadata; changed registrations, generations, native
+addresses, offsets, counts or ordering require upload. Stale entries
+are never dereferenced without live validation. The table is internal,
+not a remotely supplied pointer list or an authentication capability.
+Cache-hit and descriptor-upload metrics are distinct from kernel-module
+cache hits. No asynchronous graph or multi-context launch is implied.
+
+Build a fresh image and start a dedicated owner with at least 65 MiB
+payload budget, then:
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-address-table.sh roots-fabric:v07 "$sock7"
+
+This verifies whole-object affine and sums, exact modulo-u32 wraparound,
+64-bit sum, 256/1024 regions, cross-segment ranges, unchanged neighbors,
+descriptor cache reuse and invalidation after version commit, and
+reclamation. RAM CI covers correctness; CUDA verifies actual launch,
+descriptor and readback metrics. Run the previous qualify-segments.sh
+as a regression test.
+
+For a controlled serial comparison start a separate fresh owner from the
+same image with Docker option -e ROOTS_FABRIC_SERIAL_SEGMENTS=1 before
+the image name. Use qualify-segments.sh on both owners, not the
+address-table qualification (which explicitly requires batching on CUDA).
+Compare elapsed_ms, kernel_ms, launches, scalar_readback_bytes and
+descriptor upload; separate first-use JIT from warm repetitions.
+The v0.6 hardware baseline was 256 launches and 2048 scalar readback
+bytes for a 64 MiB sum, with 16.8865 ms reported kernel time in the
+last read. The v0.7 target is one launch, 8 scalar readback bytes and
+4096 descriptor bytes on a cold 256-region table, zero on a table hit.
+These are structural targets, not a measured speedup. Full checks still
+download their payload; fill still dispatches per span.
