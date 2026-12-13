@@ -53,7 +53,7 @@ def main():
         if codec: out.write(struct.pack("<II",input_width,window))
         def emit(v): out.write(np.asarray(v,dtype="<f4").tobytes())
         if not a.codes: emit(x)
-        def tensor(name,shape,projection=False):
+        def tensor(name,shape,projection=False,conv=False):
             t=index[name]
             if np.prod(t["shape"])!=np.prod(shape) or (projection and tuple(t["shape"]) not in (tuple(shape),(*shape,1))):
                 raise ValueError("tensor geometry: "+name)
@@ -66,6 +66,7 @@ def main():
             elif fmt in ("F16","F32"):
                 w=np.frombuffer(raw,dtype="<f2" if fmt=="F16" else "<f4").astype(np.float32).reshape(shape)
             else: raise ValueError("unsupported "+fmt+" "+name)
+            if conv: w=w.astype(np.float16).astype(np.float32)
             if projection:
                 out.write(struct.pack("<IQQ",{"F32":0,"F16":1,"Q8_0":8}[fmt],t["offset"],t["bytes"]))
             else: emit(w)
@@ -93,10 +94,8 @@ def main():
                     acc+=table[codes[:,start+j]]
                 groups.append(proj(acc,prefix+".output_proj.weight",512))
             x=groups[0]+groups[1];emit(x)
-            w=tensor("tok_dec.pre_conv.weight",(input_width,512,3))
-            # tensor() above emits original [OC,IC,K] layout, pre-conv
-            # uses the checkpoint's FP16-rounded values as in qwentts.cpp.
-            w=w.astype(np.float16).astype(np.float32)
+            w=tensor("tok_dec.pre_conv.weight",(input_width,512,3),conv=True)
+            # FP16-rounded convolution in original [OC,IC,K] layout.
             b=tensor("tok_dec.pre_conv.bias",(input_width,))
             pad=np.pad(x,((2,0),(0,0)))
             x=sum(pad[j:j+a.rows]@w[:,:,j].T for j in range(3))+b
