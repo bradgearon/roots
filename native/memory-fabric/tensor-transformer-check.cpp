@@ -169,11 +169,121 @@ static std::vector<object> run(fixture& f,const char* label){
 #endif
     return ref;
 }
-int main(){
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+// Opt-in benchmark: real projection dimensions, independently generated
+// packed weights. Repeated row patterns bound the CPU oracle cost without
+// reducing the physical GPU allocation or the bytes read by the kernels.
+static void model_projection(t::dtype type,const char* label,uint32_t rows,uint32_t cols,bool grouped){
+    using namespace roots::memory;
+    fixture f;
+    auto x=f.add(t::dtype::f32,1,cols,false);
+    for(uint32_t i=0;i<cols;++i)f.f32(x,i,float(int((i*13+i/17)%37)-18)/64);
+    auto fmt=t::format_of(type);
+    const uint32_t patterns=std::min(rows,257u);
+    const uint64_t row_bytes=t::storage_bytes(type,cols);
+    std::vector<uint16_t> outputs;
+    std::vector<std::vector<float>> expected;
+    uint64_t packed_bytes=0;
+    for(unsigned projection=0;projection<(grouped?2u:1u);++projection){
+        auto w=f.add(type,rows,cols,false);
+        auto y=f.add(t::dtype::f32,1,rows,true);
+        outputs.push_back(y);
+        expected.emplace_back(patterns);
+        for(uint32_t row=0;row<patterns;++row){
+            double dot=0;
+            for(uint32_t block=0;block<cols/fmt.values;++block){
+                auto values=f.packed_block(w,uint64_t(row)*(cols/fmt.values)+block,
+                    row*17+block*7+projection*29+1,0x1c00);
+                for(unsigned j=0;j<fmt.values;++j)
+                    dot+=double(values[j])*t::read_f32(f.objects[x].data.data(),uint64_t(block)*fmt.values+j);
+            }
+            expected.back()[row]=float(dot);
+        }
+        auto* dst=f.objects[w].data.data();
+        for(uint32_t row=patterns;row<rows;++row)
+            std::memcpy(dst+uint64_t(row)*row_bytes,dst+uint64_t(row%patterns)*row_bytes,size_t(row_bytes));
+        f.p.code.push_back({op::matmul_quantized,y,x,w});
+        packed_bytes+=f.objects[w].data.size();
+    }
+    auto work=t::validate(f.p); // retain the normal execution work limit
+    auto ctx=std::make_shared<native_cuda_context>();
+    uint64_t budget=0;
+    for(const auto& o:f.objects)budget+=o.data.size();
+    fabric mem;
+    mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
+    std::vector<address> addresses;
+    std::vector<t::cuda_binding> bindings;
+    for(size_t i=0;i<f.objects.size();++i){
+        const auto& o=f.objects[i];
+        auto a=mem.allocate("gpu",o.data.size());
+        addresses.push_back(a);
+        mem.upload(a,o.data.data(),o.data.size());
+        bindings.push_back({uint64_t(i)+1,a,o.data.size(),o.writable});
+    }
+    t::cuda_executor exec(ctx);
+    std::vector<float> actual(rows);
+    std::cout<<std::fixed<<std::setprecision(6);
+    for(unsigned mode=0;mode<(grouped?2u:1u);++mode){
+        const bool fuse=mode==1;
+        std::vector<double> kernel,wall;
+        for(unsigned trial=0;trial<9;++trial){
+            auto stats=exec.execute(mem,f.p,bindings,t::cuda_route::compiled,fuse);
+            check(stats.quantized_projections==outputs.size(),"model projection count");
+            check(stats.launches==(grouped&&!fuse?2u:1u),"model projection launches");
+            check(stats.grouped_projections==(fuse?1u:0u),"model projection grouping");
+            check(stats.payload_h2d==0&&stats.payload_d2h==0,"model resident payload transfers");
+            double max_error=0;
+            for(size_t p=0;p<outputs.size();++p){
+                mem.download(addresses[outputs[p]],actual.data(),uint64_t(rows)*sizeof(float));
+                for(uint32_t row=0;row<rows;++row){
+                    float want=expected[p][row%patterns];
+                    near(actual[row],want,"model projection oracle");
+                    max_error=std::max(max_error,std::abs(double(actual[row])-want));
+                }
+            }
+            if(trial){kernel.push_back(stats.kernel_ms);wall.push_back(stats.wall_ms);}
+            std::cout<<"model_projection name="<<label<<" format="<<fmt.name
+                <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
+                <<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches
+                <<" packed_bytes="<<packed_bytes<<" work="<<work
+                <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
+                <<" packed_GBps="<<(stats.kernel_ms?packed_bytes/stats.kernel_ms/1e6:0)
+                <<" max_abs_error="<<max_error<<" payload_h2d=0 payload_d2h=0 validated=yes"<<std::endl;
+        }
+        std::sort(kernel.begin(),kernel.end());std::sort(wall.begin(),wall.end());
+        double km=(kernel[3]+kernel[4])*0.5,wm=(wall[3]+wall[4])*0.5;
+        std::cout<<"model_summary name="<<label<<" format="<<fmt.name
+            <<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
+            <<" fuse="<<fuse<<" warm_trials=8 packed_bytes="<<packed_bytes
+            <<" median_kernel_ms="<<km<<" median_wall_ms="<<wm
+            <<" median_packed_GBps="<<(km?packed_bytes/km/1e6:0)
+            <<" min_kernel_ms="<<kernel.front()<<" max_kernel_ms="<<kernel.back()<<std::endl;
+    }
+    for(auto a:addresses)mem.release(a);
+}
+static void model_benchmark(){
+    for(auto type:{t::dtype::q4_k,t::dtype::q6_k}){
+        model_projection(type,"query",4096,5120,false);
+        model_projection(type,"key_value_each",1024,5120,false);
+        model_projection(type,"attention_output",5120,4096,false);
+        model_projection(type,"ffn_gate_or_up",32768,5120,false);
+        model_projection(type,"ffn_down",5120,32768,false);
+        // Two 32768-row projections exceed the existing 2^28 work cap.
+        // A half-row tile allows apples-to-apples grouped vs separate dispatch.
+        model_projection(type,"ffn_gate_up_half_tile",16384,5120,true);
+    }
+    std::cout<<"model-sized resident projection benchmark validated=yes\n";
+}
+#endif
+int main(int argc,char** argv){
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        if(argc==2&&std::string(argv[1])=="--model-sized"){model_benchmark();return 0;}
+#endif
+        if(argc!=1)throw std::invalid_argument("usage: transformer-check [--model-sized on CUDA build]");
         // Independent fixture covers high scale/min bits, all 8 groups,
         // both nibble halves, block and row boundaries, multi-token projection.
         fixture q;
