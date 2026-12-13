@@ -153,3 +153,22 @@ destinations, NOT a shared native Fabric allocation, permanent pin-plan
 application, asynchronous prefetch across splits, or GPU pointer rebinding.
 The experiment may be slower than permanent residency. It establishes a
 safe consumer boundary before attempting the latter changes.
+
+### Bounded persistent GPU weight-copy cache
+
+Add `--stream-cache-b-mib 64` to the dense Gemma FFN experiment.
+Each of the three immutable host tensors may receive a separate persistent
+GPU copy, admitted on first use subject to the actual GGML allocation size
+and the explicit cache budget. The first fill is synchronous; subsequent
+scheduler requests copy device-to-device into the scheduler-owned temporary
+destination, using the same backend stream and existing destination reuse
+wait. An oversized tensor bypasses the cache. There is no replacement or
+aliasing of scheduler scratch, and no claim that D2D traffic is eliminated.
+The cache remains across decode calls, model slices and prompt rounds.
+The context synchronizes and is destroyed before cached buffers are freed.
+Admission failure or a changed immutable source identity fails qualification.
+The per-round counters separate H2D, D2D, first fills, hits and bypasses;
+all callbacks and token parity must still pass. Use 0 (default) for the
+original direct H2D control, 32 for partial admission, and 64 for the tested
+layer's approximately 61.52 MiB logical bytes plus any allocation padding.
+These are GGML-owned persistent allocations, not shared native Fabric slots.
