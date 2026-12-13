@@ -4,6 +4,7 @@ on:
     branches: [feature/gpu-transfer-compression]
     paths:
       - 'native/memory-fabric/transfer-compression/**'
+      - 'native/computational-tensor/spark-fixture.py'
       - '.github/workflows/roots-transfer-compression-worker.yml'
   workflow_dispatch:
 permissions:
@@ -47,3 +48,21 @@ jobs:
           "%RCP_BUILD%\Release\roots-affine-graph-cuda-check.exe" || exit /b 1
           "%RCP_BUILD%\Release\roots-affine-adaptive-check.exe" || exit /b 1
           echo rcp_gpu_worker_validated=yes
+      - name: Measure actual local Spark Q8_0 weight slice
+        env:
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-fixture.py "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
+          "%RCP_BUILD%\Release\roots-affine-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
+      - name: Remove temporary local weight fixtures
+        if: always()
+        run: |
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          if exist "%RCP_BUILD%\spark-float.bin" del "%RCP_BUILD%\spark-float.bin"
+          if exist "%RCP_BUILD%\spark-q8.bin" del "%RCP_BUILD%\spark-q8.bin"

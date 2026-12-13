@@ -1,11 +1,15 @@
 """Bounded Q8_0 FFN import; no model download, no remote upload."""
 import array
+import contextlib
 import os
 import pathlib
 import struct
 import sys
 
-def extract(path, out):
+def extract(path, out, raw_out=None):
+    destinations = [out.resolve()] + ([raw_out.resolve()] if raw_out is not None else [])
+    if path.resolve() in destinations or len(set(destinations)) != len(destinations):
+        raise ValueError("fixture destinations must be distinct from model")
     size = path.stat().st_size
     with path.open("rb") as f:
         def read(n):
@@ -64,11 +68,13 @@ def extract(path, out):
         rows=min(dims[1],2048)
         stride=dims[0]//32*34
         if base+offset+stride*dims[1]>size: raise ValueError("truncated tensor")
-        with out.open("wb") as dst:
+        with out.open("wb") as dst, (raw_out.open("wb") if raw_out is not None else contextlib.nullcontext()) as raw_dst:
             dst.write(struct.pack("<II",rows,cols))
+            if raw_dst is not None: raw_dst.write(struct.pack("<II",rows,cols))
             for r in range(rows):
                 f.seek(base+offset+r*stride)
                 raw=read(cols//32*34)
+                if raw_dst is not None: raw_dst.write(raw)
                 vals=array.array("f")
                 for k in range(0,len(raw),34):
                     scale=struct.unpack_from("<e",raw,k)[0]
@@ -81,4 +87,5 @@ def extract(path, out):
 if __name__=="__main__":
     path=pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
     if not path.is_file(): raise SystemExit("local Spark GGUF not visible to worker")
-    extract(path,pathlib.Path(sys.argv[1]))
+    if len(sys.argv) not in (2,3): raise SystemExit("usage: spark-fixture.py float-output [q8-output]")
+    extract(path,pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]) if len(sys.argv)==3 else None)

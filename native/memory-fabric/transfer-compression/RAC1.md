@@ -111,3 +111,31 @@ graph output repacking rejects them. Adaptive approximate graph output,
 per-block binary exponents, GPU numerical input encoding, and model-level
 quality evaluation are separate later milestones. No actual Spark tensor
 or inference benchmark is claimed by these synthetic tests.
+
+## Spark real-weight slice qualification
+
+The owner-only GRASSHOPPAH job reuses the existing bounded local Q8_0
+GGUF importer and its configured model path. It exports the same matrix
+slice (up to 2048 x 4096) as FP32 values and original 34-byte Q8_0 blocks,
+retains them only in runner temporary storage, and removes both fixtures
+after testing. No model download or artifact upload is added.
+
+The standalone CUDA harness sweeps exact and bounded approximate modes
+at several fractions of the actual peak weight, including a 4-bit cap.
+It reports rejected profiles without inventing results, and requires at
+least one accepted profile. For each accepted profile it verifies every
+weight against its certified error, every GPU row against the exact
+integer CPU result, and the row error against the independent FP64
+reference and a weight-error bound. It reports normalized RMSE, output
+cosine, packed bytes including descriptors and ratios against both FP32
+and the actual source Q8_0 byte count. Activation is a reproducible
+synthetic exact dyadic vector, not a recorded model activation.
+
+Separate simple GPU FP32 and native Q8_0 reference kernels are checked
+against the same reference. All timing includes output allocation and
+synchronous completion, excludes upload/readback, and uses the median
+of nine post-warmup calls. These are reference microkernels, not tuned
+llama.cpp or cuBLAS comparisons. The source is already Q8_0 quantized;
+error is relative to those decoded weights, not the original training
+checkpoint. One matrix and one input vector do not establish inference
+quality or whole-model compression. Tensor cores remain a later step.
