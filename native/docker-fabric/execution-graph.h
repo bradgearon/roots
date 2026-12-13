@@ -10,6 +10,10 @@ inline std::vector<access_span> accesses(const command& c){
     case op::acquire_write:case op::commit:case op::alloc:case op::free:case op::acquire:case op::release:case op::publish:case op::destroy:return {{c.x,0,UINT64_MAX,true}};
     case op::fill:case op::exec:return {{c.x,c.offset,c.size,true}};
     case op::check:case op::sum:return {{c.x,c.offset,c.size,false}};
+    case op::reduce_reg:return {{c.x,c.offset,c.size,false},{"$reg"+std::to_string(c.rd),0,8,true}};
+    case op::reg_add:return {{"$reg"+std::to_string(c.ra),0,8,false},{"$reg"+std::to_string(c.rb),0,8,false},{"$reg"+std::to_string(c.rd),0,8,true}};
+    case op::exec_reg:return {{c.x,c.offset,c.size,true},{"$reg"+std::to_string(c.ra),0,8,false}};
+    case op::return_reg:case op::check_reg:return {{"$reg"+std::to_string(c.ra),0,8,false}};
     case op::gemm:return {{c.x,0,c.shape.a_bytes(),false},{c.y,0,c.shape.b_bytes(),false},{c.z,0,c.shape.c_bytes(),true}};
     }
     throw std::invalid_argument("invalid command");
