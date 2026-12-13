@@ -3814,6 +3814,15 @@ Edit-Source 'src/llama-model.cpp' 'roots_qwen2_raw_qkv_probe_v1' {
 # Qwen2 can consume the exact pre-bias cache. Apply the architecture's
 # ordinary 2D bias additions before reshaping to heads; do not admit the
 # complete early layer/chain until its attention and FFN are qualified.
+# The GPU comparison upgrade superseded the original inline reuse marker.
+# Recover the marker on already-upgraded sources before replaying older edits.
+$qwen2ModelPath=Join-Path $source 'src/llama-model.cpp'
+$qwen2ModelBody=[IO.File]::ReadAllText($qwen2ModelPath).Replace([string][char]13,'')
+if($qwen2ModelBody.Contains('roots_qwen2_gpu_layer_compare_v1') -and
+   !$qwen2ModelBody.Contains('roots_qwen2_raw_qkv_reuse_v1')){
+    $qwen2ModelBody=Replace-One $qwen2ModelBody '// roots_qwen2_gpu_layer_compare_v1' '// roots_qwen2_gpu_layer_compare_v1 roots_qwen2_raw_qkv_reuse_v1'
+    [IO.File]::WriteAllText($qwen2ModelPath,$qwen2ModelBody,$utf8)
+}
 Edit-Source 'src/llama-model.cpp' 'roots_qwen2_raw_qkv_reuse_v1' {
     param($s)
     Replace-One $s '        !std::getenv("WDS_NVME_EARLY_QKV_REUSE") && !std::getenv("WDS_NVME_EARLY_LAYER") &&' @'
@@ -4189,7 +4198,7 @@ Edit-Source 'src/llama-model.cpp' 'roots_qwen2_gpu_layer_compare_v1' {
             !std::getenv("WDS_NVME_EARLY_GPU_FUSED") &&
             !std::getenv("WDS_NVME_EARLY_GPU_RESIDENT") &&
             !std::getenv("WDS_NVME_EARLY_GPU_CHAIN"))) &&
-          !std::getenv("WDS_NVME_EARLY_GPU_CHAIN_REUSE"))) && // roots_qwen2_gpu_layer_compare_v1
+          !std::getenv("WDS_NVME_EARLY_GPU_CHAIN_REUSE"))) && // roots_qwen2_gpu_layer_compare_v1 roots_qwen2_raw_qkv_reuse_v1
 '@
 }
 
