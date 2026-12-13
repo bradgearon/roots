@@ -40,7 +40,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_,transpose_f32_,channel_store_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -61,7 +61,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_,&transpose_f32_,&channel_store_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -598,6 +598,8 @@ public:
                     kernels.push_back(parallel_row_kernel(i.code));continue;
                 }
                 if(i.code==op::matmul_f16_weight){kernels.push_back(load_matrix(f16_weight_,cuda_detail::f16_weight_ptx,"f16_weight"));continue;}
+                if(i.code==op::transpose_f32){kernels.push_back(load_matrix(transpose_f32_,cuda_detail::audio_layout_ptx,"transpose_f32"));continue;}
+                if(i.code==op::channel_store){kernels.push_back(load_matrix(channel_store_,cuda_detail::audio_layout_ptx,"channel_store"));continue;}
                 if(i.code==op::window_pack){kernels.push_back(load_matrix(window_pack_,cuda_detail::window_pack_ptx,"window_pack"));continue;}
                 if(i.code==op::token_gather){kernels.push_back(load_matrix(token_gather_,cuda_detail::token_gather_ptx,"token_gather"));continue;}
                 if(i.code==op::argmax_token){auto source=cuda_detail::argmax_token_ptx();kernels.push_back(load_matrix(argmax_token_,source.c_str(),"argmax_token"));continue;}
@@ -778,7 +780,15 @@ public:
                     }
                     if(transformer(i.code)){
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
-                        if(i.code==op::window_pack){
+                        if(i.code==op::transpose_f32){
+                            auto src=reg(p,i.a);
+                            uint32_t rows=uint32_t(src.shape[0]),cols=uint32_t(src.shape[1]);
+                            void* args[]={&d,&a,&rows,&cols};enqueue(fn,(rows*cols+255)/256,256,args);
+                        }else if(i.code==op::channel_store){
+                            auto src=reg(p,i.a);
+                            uint32_t count=uint32_t(src.elements()),cols=uint32_t(src.shape[1]),stride=uint32_t(v.shape[1]),offset=uint32_t(i.imm);
+                            void* args[]={&d,&a,&count,&cols,&stride,&offset};enqueue(fn,(count+255)/256,256,args);
+                        }else if(i.code==op::window_pack){
                             uint32_t count=uint32_t(v.elements()),width=uint32_t(v.shape[1]),stride=uint32_t(i.imm);
                             void* args[]={&d,&a,&count,&width,&stride};enqueue(fn,(count+255)/256,256,args);
                         }else if(i.code==op::token_gather){
