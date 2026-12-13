@@ -999,3 +999,69 @@ graph-produced scalar observations, zero warm descriptor uploads and
 no repeated source lifecycle interpretation on eligible plans. This is
 not general asynchronous invocation, automatic device placement, a
 persistent worker pool or batching; those remain separate future work.
+
+
+## Fabric video tuner
+
+The Linux Docker owner can opt into a same-UID, read-only RFW1 snapshot
+protocol by setting ROOTS_FABRIC_WATCH=1. Without this switch the owner
+rejects watch requests. It enumerates only named, initialized, published
+Fabric allocations. Snapshot reads are coherent at serial job boundaries
+and bounded to 8 MiB; multipart packets carry a single generation.
+A stable publication instance prevents accidental reuse after destroy and
+republish. Recent committed lease ranges and commit counts provide write
+hints, not a guarantee that those bytes changed. No arbitrary native
+pointer access, other-process VRAM access, or graphics resource import.
+
+Run the viewer outside the container, e.g. in WSL with WSLg:
+
+    sudo apt install python3-opencv python3-numpy ffmpeg
+    python3 native/docker-fabric/fabric-video.py "$sock/owner.sock"
+
+The initial bounded scan probes up to 64 chunks (64 KiB each) across up to
+16 publications, prioritizing recent commit hints and several offsets.
+It resamples up to 16 leading chunks to reward observed byte differences.
+It recognizes candidate JPEG, PNG, Annex-B H.264/HEVC, MPEG-TS and MP4
+signatures, and scores common linear raw pixel layouts (BGRA, RGBA,
+BGR24, RGB24, NV12, YUV420P and grayscale). Raw geometry is a heuristic,
+not a reliable format identification. Candidate compressed data must
+contain usable decoder headers and frame data. FFmpeg produces a bounded
+preview from up to 12 decoded frames per snapshot, not an uninterrupted
+bitstream decoder. No audio or complete stream reconstruction is implied.
+
+Left/Right (A/D) tunes to another candidate region/offset; Up/Down (W/S)
+changes the interpretation of that chunk; R rescans, Space pauses, Q
+or Escape quits. The viewer displays decoded pixels, never a hex dump.
+The default is five snapshots per second, skipping unchanged publication
+generations. --fps accepts 1..15. --name NAME prioritizes a publication,
+--offset BYTE_OFFSET prioritizes a particular chunk of that publication,
+--layout WIDTHxHEIGHT:FORMAT overrides the raw pixel geometry, and
+--scan-only lists candidate channels without a window.
+
+    python3 native/docker-fabric/fabric-video.py "$sock/owner.sock" \
+      --name video_demo --offset 0 --layout 256x256:bgra
+
+The optional snapshot path copies selected pixels to host memory for the
+viewer. A 1920x1080 BGRA frame fits the 8 MiB cap; larger frames, padded
+rows, tiled or compressed GPU textures and external application resources
+need producer metadata or an explicit supported export/import route.
+Intermediate uncommitted states are intentionally invisible. Sampling
+can miss rapid changes or video located outside the probed offsets.
+The viewer never reads unrelated applications or scans physical VRAM.
+
+Qualification with a fresh owner enabled for watch:
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/qualify-video-watch.sh \
+      roots-fabric:video "$sock"
+
+The headless test verifies same-generation snapshots, cross-segment and
+multi-packet reads, stale-generation rejection, committed write hints,
+and basic video signatures. A separate synthetic moving test card is
+available (it remains published after Ctrl-C):
+
+    ROOTS_DOCKER_SUDO=1 bash native/docker-fabric/video-demo.sh \
+      roots-fabric:video "$sock"
+
+Actual external video requires a producer publishing a decoded frame or
+a coherent compressed video buffer. GUI and decoder hardware qualification
+remain separate from the headless protocol test.
