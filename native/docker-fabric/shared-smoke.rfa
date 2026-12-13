@@ -1,0 +1,13 @@
+# Same source works on the RAM reference or CUDA owner.
+alloc x 1
+fill x 7
+exec.range x 4 8 add:5
+exec.range x 16 8 mul:3
+sum.range x 4 8 24
+sum.range x 16 8 42
+check.range x 0 4 7
+check.range x 4 8 12
+check.range x 12 4 7
+check.range x 16 8 21
+check.range x 24 1048552 7
+free x
