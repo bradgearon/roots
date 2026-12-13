@@ -1495,3 +1495,88 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-ticket-report-v1' @'
         // roots-slot-ticket-report-v1
         fprintf(stderr,"roots inference slot DMA: batches=%zu copies=%zu consumer_waits=%zu\n",roots_ticket_batches,roots_ticket_copies,roots_ticket_waits);
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-budget-v1' @'
+static size_t roots_lookahead_budget() {
+    const char * value = getenv("WDS_NVME_LOOKAHEAD_MIB");
+    if (!value || !*value) return 0;
+    char * end = nullptr;
+    unsigned long n = strtoul(value, &end, 10);
+    return end && !*end && n <= 1024 ? size_t(n)*1024*1024 : 0;
+}
+'@ @'
+// roots-configurable-budget-v1: parse arbitrary nonnegative decimal
+// quantities, rejecting invalid input and overflow instead of silently
+// disabling lookahead. Do not impose an artificial hardware budget.
+static size_t roots_numeric_env(const char * name,size_t fallback) {
+    const char * value=getenv(name);
+    if (!value || !*value) return fallback;
+    size_t n=0;
+    for (const char * p=value;*p;++p) {
+        if (*p<'0' || *p>'9' || n>(size_t(-1)-size_t(*p-'0'))/10)
+            GGML_ABORT("invalid or overflowing %s: %s",name,value);
+        n=n*10+size_t(*p-'0');
+    }
+    return n;
+}
+static size_t roots_mib_env(const char * name) {
+    constexpr size_t mib=1024*1024;
+    const size_t n=roots_numeric_env(name,0);
+    if (n>size_t(-1)/mib) GGML_ABORT("MiB budget overflows size_t: %s",name);
+    return n*mib;
+}
+static size_t roots_lookahead_budget() {
+    return roots_mib_env("WDS_NVME_LOOKAHEAD_MIB");
+}
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-execution-v1' @'
+static size_t roots_execution_budget() {
+    const char * value=getenv("WDS_NVME_EXECUTION_SLOTS_MIB");
+    char * end=nullptr;
+    const long n=value?strtol(value,&end,10):0;
+    return end && !*end && n>0 && n<=1024 ? size_t(n)*1024*1024 : 0;
+}
+'@ @'
+static size_t roots_execution_budget() {
+    // roots-configurable-execution-v1
+    return roots_mib_env("WDS_NVME_EXECUTION_SLOTS_MIB");
+}
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-horizon-v1' @'
+    const char * horizon_value=getenv("WDS_NVME_LOOKAHEAD_SPLITS");
+    char * horizon_end=nullptr;
+    const long requested=horizon_value?strtol(horizon_value,&horizon_end,10):1;
+    const int horizon=horizon_end&&!*horizon_end&&requested>=1&&requested<=4?int(requested):1;
+'@ @'
+    // roots-configurable-horizon-v1: any positive requested horizon,
+    // naturally bounded by the graph, not a fixed list of values.
+    const size_t requested=roots_numeric_env("WDS_NVME_LOOKAHEAD_SPLITS",1);
+    if (!requested) GGML_ABORT("WDS_NVME_LOOKAHEAD_SPLITS must be positive");
+    const int horizon=int(std::min(requested,size_t(std::max(0,sched->n_splits-1))));
+    if (roots_budget)
+        fprintf(stderr,"roots inference tuning: lookahead_mib=%zu execution_mib=%zu requested_splits=%zu effective_splits=%d graph_splits=%d\n",
+            roots_budget/(1024*1024),roots_execution_budget()/(1024*1024),requested,horizon,sched->n_splits);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-early-loop-v1' @'
+        for (int target_id=i+1;target_id<sched->n_splits && target_id<=i+4;++target_id) {
+'@ @'
+        // roots-configurable-early-loop-v1
+        for (int target_id=i+1;target_id<sched->n_splits && target_id-i<=horizon;++target_id) {
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-slot-loop-v1' @'
+            for (int consumer=producer+1;consumer<sched->n_splits && consumer<=producer+4;++consumer) {
+'@ @'
+            // roots-configurable-slot-loop-v1
+            for (int consumer=producer+1;consumer<sched->n_splits && consumer-producer<=horizon;++consumer) {
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-slot-count-v1' @'
+        if (pool.slots.size()>=16 || needed>pool.budget-pool.bytes) return false;
+'@ @'
+        // roots-configurable-slot-count-v1: byte budget and allocator decide.
+        if (needed>pool.budget-pool.bytes) return false;
+'@

@@ -282,3 +282,23 @@ containing graph-owned destinations retains the old path; unsupported
 slot DMA falls back to normal predictive copies. The separate path is
 disabled with Vulkan GPU performance logging. See slot_dma_batches,
 slot_dma_copies, slot_dma_consumer_waits. No model content verification.
+
+### User-selected tuning values
+
+The smoke test and native scheduler no longer impose 1024 MiB, four-split,
+sixteen-slot or forty-host-layer policy caps. Budgets accept nonnegative
+integer MiB values representable in native size_t; zero disables the
+corresponding feature. The split count accepts any positive integer
+representable in size_t and is bounded by the actual graph split count.
+The actual allocation is still constrained by the byte budget, backend
+allocation success, supported tensor layouts and live intervals. Host
+layer count selects the first N existing layers via a compact decimal
+regex, including zero for a fully resident control; the report records
+observed layer overrides separately. Requesting more layers than exist
+does not manufacture tensors. The original device-local policy remains.
+Large budgets may cause VRAM pressure or out-of-memory failure; they
+are not guaranteed to fit. No verification or warmup is introduced.
+
+    python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 18 --lookahead-mib 1536 --lookahead-splits 12 --execution-slots-mib 2048 --cross-split-group --independent-dma --threads 8
+
+The request above is illustrative, not a hardware-qualified setting.

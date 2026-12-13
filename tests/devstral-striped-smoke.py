@@ -11,9 +11,31 @@ import re
 import secrets
 import socket
 import subprocess
+import struct
 import tempfile
 import time
 import urllib.request
+
+def layer_regex(count):
+    """Compact ECMAScript-compatible decimal range [0,count), no huge list."""
+    if count <= 0:
+        raise ValueError("positive layer count required")
+    top = str(count - 1)
+    parts = ["0"]
+    def digit_range(lo, hi):
+        return str(lo) if lo == hi else "[" + str(lo) + "-" + str(hi) + "]"
+    def suffix(n):
+        return "[0-9]" + ("{" + str(n) + "}" if n > 1 else "") if n else ""
+    for length in range(1, len(top)):
+        parts.append("[1-9]" + suffix(length - 1))
+    if count > 1:
+        for i, char in enumerate(top):
+            low = 1 if i == 0 else 0
+            high = int(char) - 1
+            if high >= low:
+                parts.append(top[:i] + digit_range(low, high) + suffix(len(top) - i - 1))
+        parts.append(top)
+    return "(" + "|".join(parts) + ")"
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -22,8 +44,8 @@ def main():
     p.add_argument("--map",type=Path,required=True)
     p.add_argument("--host-layers",type=int,default=16)
     p.add_argument("--lookahead-mib",type=int,default=512)
-    p.add_argument("--lookahead-splits",type=int,choices=range(1,5),default=1)
-    p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget (0..1024)")
+    p.add_argument("--lookahead-splits",type=int,default=1,help="Positive split horizon, limited by the actual graph")
+    p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget in MiB (0 disables)")
     p.add_argument("--independent-dma",action="store_true",help="Use slot retirement events and transfer timeline instead of broad prefetch fences")
     p.add_argument("--cross-split-group",action="store_true",help="Group eligible copies across consumer splits")
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
@@ -41,8 +63,12 @@ def main():
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
-    if not 0<=a.execution_slots_mib<=1024 or (a.independent_dma and not a.execution_slots_mib):
-        p.error("execution slots must be 0..1024 MiB; independent DMA requires slots")
+    size_max=(1 << (8*struct.calcsize("P")))-1
+    mib_max=size_max//(1024*1024)
+    if not 0<=a.execution_slots_mib<=mib_max or (a.independent_dma and not a.execution_slots_mib):
+        p.error("execution slots must be nonnegative and fit native size_t; independent DMA requires slots")
+    if not 1<=a.lookahead_splits<=size_max:
+        p.error("lookahead splits must be positive and fit native size_t")
     if a.execution_slots_mib and a.mapped_gpu: p.error("execution slots require device-local GPU policy")
     if not 1<=a.draft_max<=32 or (a.draft and a.spec): p.error("choose CPU draft or ngram speculation; draft-max 1..32")
     if a.draft:
@@ -50,9 +76,9 @@ def main():
         if not a.draft.is_file() or a.draft.suffix.lower()!=".gguf": p.error("draft must be a compatible GGUF")
     try: cpu_layers=sorted(set(int(x) for x in a.cpu_layers.split(",") if x.strip()))
     except ValueError: p.error("invalid CPU layer list")
-    if not 0<=a.lookahead_mib<=1024 or a.threads<0 or any(x<0 or x>=a.host_layers for x in cpu_layers):
+    if not 0<=a.lookahead_mib<=mib_max or a.threads<0 or any(x<0 or x>=a.host_layers for x in cpu_layers):
         p.error("invalid lookahead, CPU layer or thread setting")
-    if not 1<=a.host_layers<=40 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
+    if not 0<=a.host_layers<=size_max or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
         p.error("invalid host layer, context, token or timeout limit")
     a.engine=a.engine.resolve(strict=True)
     a.model=a.model.resolve(strict=True)
@@ -105,7 +131,7 @@ def main():
     if a.threads: cmd += ["--threads",str(a.threads),"--threads-batch",str(a.threads)]
     if a.host_layers:
         matrices={"all":"gate|up|down","gate-up":"gate|up","down":"down"}[a.host_matrices]
-        pattern=r"^blk\.("+"|".join(map(str,range(a.host_layers)))+r")\.ffn_("+matrices+r")\.weight$=Vulkan_Host"
+        pattern=r"^blk\."+layer_regex(a.host_layers)+r"\.ffn_("+matrices+r")\.weight$=Vulkan_Host"
         cmd+=["--override-tensor",pattern,"--op-offload"]
         env.update(GGML_VK_ASYNC_USE_TRANSFER_QUEUE="1",GGML_OP_OFFLOAD_MIN_BATCH="1")
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -219,12 +245,20 @@ def main():
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and
              report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers)
              and (a.mapped_gpu or report["device_local_observed"])
-             and (a.original_host or report["striped_host_bytes"]>0))
+             and (not a.host_layers or a.original_host or report["striped_host_bytes"]>0))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
     report["route_rows"]=list(dict.fromkeys(re.findall(r"roots inference route: ([^\r\n]+)",text)))[:100]
     report["offload_rows"]=list(dict.fromkeys(re.findall(r"roots inference offload: ([^\r\n]+)",text)))[:100]
+    matched_layers=sorted({int(n) for n in re.findall(r"roots inference override: tensor=blk\.(\d+)\.ffn_(?:gate|up|down)\.weight buft=Vulkan_Host\b",text)})
+    report["host_layers_matched"]=len(matched_layers)
+    report["host_layer_indices_matched"]=matched_layers
+    if len(matched_layers)!=a.host_layers:
+        report["host_layers_note"]="Requested layer count differs from observed overrides; only existing eligible model tensors can match."
+    tuning=re.findall(r"roots inference tuning: lookahead_mib=(\d+) execution_mib=(\d+) requested_splits=(\d+) effective_splits=(\d+) graph_splits=(\d+)",text)
+    report["lookahead_effective_splits_max"]=max((int(row[3]) for row in tuning),default=0)
+    report["graph_splits_max"]=max((int(row[4]) for row in tuning),default=0)
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:
