@@ -1,5 +1,6 @@
 #include "execution-graph.h"
 #include "resident-version.h"
+#include "cpu-dispatch.h"
 #if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 #include "local-job-wire.h"
 #endif
@@ -99,6 +100,12 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
         return borrowed.at(name);
     };
     using router=linux_execution_router;
+    const auto cpu=ram?ca::cpu_policy::read():ca::cpu_policy{};
+    const bool fuse_reduce=!ca::env_one("ROOTS_RFC_DISABLE_AFFINE_REDUCE");
+    auto cpu_log=[](std::ostream& log,const ca::cpu_metrics& m){
+        log<<" cpu_direct_bytes="<<m.direct_bytes<<" cpu_staged_bytes="<<m.staged_bytes;
+        if(m.native)log<<" cpu_lowering=x64_aot cpu_isa="<<(m.avx2?"avx2":"scalar");
+    };
     for(size_t index=0;index<p.commands.size();++index){
         const auto& c=p.commands[index];
         const auto* serial_mode=std::getenv("ROOTS_FABRIC_SERIAL_SEGMENTS");
@@ -107,7 +114,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             size_t end=index;
             std::vector<fabric::native_binding> bindings;
             std::vector<std::vector<cuda_allocation::graph_op>> stages;
-            size_t stage_id=0,descriptors=0;
+            size_t stage_id=0,descriptors=0,fused_reductions=0;
             bool uses_bank=false,defines_bank=false,stable_bindings=replay;
             for(;end<p.commands.size()&&p.commands[end].chain==c.chain;++end){
                 const auto& item=p.commands[end];
@@ -136,6 +143,12 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 }else if(item.code==ca::op::exec_reg){
                     uses_bank=true;opcode=item.value==1?4:5;slot=static_cast<uint32_t>(item.ra);
                 }else throw std::logic_error("invalid graph command");
+                const bool pair=fuse_reduce&&item.aot_reduce_pair;
+                if(pair){
+                    const auto& reduction=p.commands.at(end+1);
+                    opcode=3;auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;slot=static_cast<uint32_t>(reduction.rd);
+                    uses_bank=defines_bank=true;++fused_reductions;
+                }
                 const auto before=descriptors;
                 rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
                     stage.push_back({bindings.size(),opcode,mul,add,slot});
@@ -143,6 +156,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 });
                 if(item.descriptor_count&&descriptors-before!=item.descriptor_count)
                     throw std::logic_error("graph descriptor template mismatch");
+                if(pair)++end;
             }
             if(uses_bank&&!bank){
                 if(!defines_bank)throw std::logic_error("missing graph register bank");
@@ -158,7 +172,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 throw std::runtime_error("graph starting line "+std::to_string(c.line)+": "+e.what());
             }
             log<<"graph="<<c.chain<<" dispatch=stream_graph commands="<<end-index
-               <<" stages="<<stages.size()<<" descriptors="<<descriptors
+               <<" stages="<<stages.size()<<" descriptors="<<descriptors<<" affine_reduce_fused="<<fused_reductions
                <<" kernel_launches="<<result.launches<<" completion_waits="<<result.completion_waits
                <<" zero_operations="<<result.zero_operations<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
                <<" scalar_readback_bytes=0 cache_hit="<<(result.cache_hit?"yes":"no")
@@ -218,6 +232,33 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
         }
         try{
             auto start=clock_type::now();std::ostringstream metrics;
+            if(ram&&cpu.fusion&&c.aot_reduce_pair){
+                const auto& reduction=p.commands.at(index+1);
+                if(!bank)bank.emplace(memory.allocate(hw,ca::register_bytes));
+                std::vector<fabric::native_binding> bindings;
+                rv::visit(get(c.x),c.offset,c.size,true,[&](const address& h,bytes n){bindings.push_back({h,n,true});});
+                const auto payload=bindings.size();
+                bindings.push_back({fabric::offset(*bank,reduction.rd*8),8,true});
+                ca::cpu_metrics report;uint64_t sum=0;
+                memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+                    const auto f=ca::affine_coefficients(c);
+                    for(size_t i=0;i<payload;++i){
+                        const auto& s=spans[i];
+                        sum+=ca::cpu_span(*s.data,s.offset,s.length,f,true,true,c,cpu,report);
+                    }
+                    const auto& reg=spans.back();reg.data->write(reg.offset,&sum,8);
+                });
+                metrics<<" route=ram dispatch=ram_affine_reduce affine_reduce_fused=1 instructions="<<ca::instruction_count(c)
+                       <<" register="<<reduction.y<<" register_slot="<<reduction.rd
+                       <<" reduction_line="<<reduction.line<<" segments_dispatched="<<payload
+                       <<" kernel_launches=0 scalar_readback_bytes=0";
+                cpu_log(metrics,report);
+                log<<"line="<<c.line<<" object="<<c.x<<metrics.str()
+                   <<" offset_bytes="<<c.offset<<" range_bytes="<<c.size
+                   <<" elapsed_ms="<<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
+                   <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
+                ++index;continue;
+            }
             switch(c.code){
             case ca::op::alloc: {
                 if(c.parameter){
@@ -237,6 +278,9 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 rv::visit(get(c.x),0,c.size,true,[&](const address& h,bytes length){
                 memory.with_allocation(h,length,[&](allocation& a,bytes off,bytes n){
                     if(ram){
+                        if(cpu.direct)if(auto* direct=dynamic_cast<ram_allocation*>(&a)){
+                            std::fill_n(direct->words(off,n),host_size(n/4),static_cast<uint32_t>(c.value));return;
+                        }
                         std::vector<uint32_t> chunk(16*1024,static_cast<uint32_t>(c.value));
                         for(bytes at=0;at<n;){auto k=std::min<bytes>(chunk.size()*4,n-at);a.write(off+at,chunk.data(),host_size(k));at+=k;}
                     }else dynamic_cast<cuda_allocation&>(a).fill_u32(off,n,static_cast<uint32_t>(c.value));
@@ -247,7 +291,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                     auto fused=ca::affine_coefficients(c);req.op=router::operation::affine_u32;
                     req.multiplier=fused.mul;req.addend=fused.add;
                 }else req.op=router::operation::sum_u32;
-                router::native_result r{};bool first=true;
+                router::native_result r{};bool first=true;ca::cpu_metrics cpu_report;
                 std::vector<fabric::native_binding> bindings;
                 rv::visit(get(c.x),c.offset,c.size,c.code==ca::op::exec,[&](const address& h,bytes length){
                     bindings.push_back({h,length,c.code==ca::op::exec});
@@ -266,18 +310,9 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 memory.with_allocations({binding},[&](const std::vector<fabric::native_span>& spans){
                     const auto& s=spans.front();
                     if(ram){
-                        auto begin=clock_type::now();std::vector<uint32_t> chunk(16*1024);
-                        for(bytes at=0;at<s.length;){
-                            auto n=std::min<bytes>(chunk.size()*4,s.length-at);
-                            s.data->read(s.offset+at,chunk.data(),host_size(n));
-                            if(c.code==ca::op::sum){for(size_t i=0;i<n/4;++i)r.scalar+=chunk[i];}
-                            else{
-                                if(c.cpu_affine)c.cpu_affine(chunk.data(),host_size(n/4));
-                                else for(size_t i=0;i<n/4;++i)chunk[i]=chunk[i]*req.multiplier+req.addend;
-                                s.data->write(s.offset+at,chunk.data(),host_size(n));
-                            }
-                            at+=n;
-                        }
+                        auto begin=clock_type::now();
+                        r.scalar+=ca::cpu_span(*s.data,s.offset,s.length,{req.multiplier,req.addend},
+                            c.code==ca::op::exec,c.code==ca::op::sum,c,cpu,cpu_report);
                         r.execution_ms+=std::chrono::duration<double,std::milli>(clock_type::now()-begin).count();
                     }else {
                         auto q=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
@@ -290,7 +325,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<ca::instruction_count(c)<<" kernel_launches="<<r.launches
                        <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
                 metrics<<" dispatch="<<(batched?"address_table":"per_span");
-                if(ram&&c.cpu_affine)metrics<<" cpu_lowering=x64_aot";
+                if(ram)cpu_log(metrics,cpu_report);
                 if(batched)metrics<<" descriptor_cache_hit="<<(table.descriptor_hit?"yes":"no")
                                   <<" descriptor_upload_bytes="<<table.descriptor_upload_bytes
                                   <<" grid_blocks="<<table.blocks;
@@ -308,25 +343,18 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 auto all=data;
                 const auto slot=(write?c.ra:c.rd)*8;
                 all.push_back({fabric::offset(*bank,slot),8,!write});
-                cuda_allocation::table_execution result{};
+                cuda_allocation::table_execution result{};ca::cpu_metrics cpu_report;
                 memory.with_allocations(all,[&](const std::vector<fabric::native_span>& spans){
                     const auto& scalar=spans.back();
                     if(ram){
                         uint64_t value=0;
                         if(write)scalar.data->read(scalar.offset,&value,8);
-                        std::vector<uint32_t> scratch(16*1024);
+                        const auto operand=static_cast<uint32_t>(value);
+                        const ca::a::affine f=write?(c.value==1?ca::a::affine{1,operand}:ca::a::affine{operand,0}):ca::a::affine{1,0};
                         for(size_t i=0;i<data.size();++i){
                             const auto& span=spans[i];
-                            for(bytes at=0;at<span.length;){
-                                auto n=std::min<bytes>(scratch.size()*4,span.length-at);
-                                span.data->read(span.offset+at,scratch.data(),host_size(n));
-                                if(write){
-                                    const auto operand=static_cast<uint32_t>(value);
-                                    for(size_t j=0;j<n/4;++j)scratch[j]=c.value==1?scratch[j]+operand:scratch[j]*operand;
-                                    span.data->write(span.offset+at,scratch.data(),host_size(n));
-                                }else for(size_t j=0;j<n/4;++j)value+=scratch[j];
-                                at+=n;
-                            }
+                            const auto sum=ca::cpu_span(*span.data,span.offset,span.length,f,write,!write,c,cpu,cpu_report);
+                            if(!write)value+=sum;
                         }
                         if(!write)scalar.data->write(scalar.offset,&value,8);
                     }else{
@@ -341,6 +369,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                        <<" kernel_launches="<<result.result.launches<<" segments_dispatched="<<data.size()
                        <<" scalar_readback_bytes="<<result.scalar_readback_bytes<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
                        <<" kernel_ms="<<result.result.execution_ms;
+                if(ram)cpu_log(metrics,cpu_report);
                 break;
             }
             case ca::op::reg_add:{
@@ -532,6 +561,7 @@ int main(int argc,char** argv){
                  <<" source_commands="<<roots_embedded_source_commands<<" graph_commands_removed="<<roots_embedded_graph_removed
                  <<" graph_stages_removed="<<roots_embedded_stages_removed<<" parameters="<<roots_embedded_parameters
                  <<" dead_commands_removed="<<roots_embedded_dead_removed<<" cpu_native_kernels="<<roots_embedded_cpu_kernels
+                 <<" affine_reduce_pairs="<<roots_embedded_reduce_pairs
 #ifdef ROOTS_EMBEDDED_CUBIN
                  <<" gpu_architectures="<<roots::rfc_images::architectures<<" gpu_images="<<roots::rfc_images::count
                  <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" specialized_kernels="<<roots::rfc_images::specialization_count<<" portable="<<ROOTS_CUBIN_PORTABLE
