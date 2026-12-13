@@ -164,10 +164,15 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
         return a.elements();
     }
     if(i.code==op::attention_window){
-        if(i.b!=none||a.type!=dtype::f32||a.rank!=2||a.shape[0]<=d.shape[0]||(a.shape[0]-d.shape[0])%2!=0||
+        if(a.type!=dtype::f32||a.rank!=2||a.shape[0]<=d.shape[0]||(a.shape[0]-d.shape[0])%2!=0||
            a.shape[1]!=d.shape[1]||d.shape[0]>2048||(a.shape[0]-d.shape[0])/2>2048||!std::isfinite(i.imm)||i.imm<1||
            i.imm>64||std::floor(i.imm)!=i.imm||d.shape[1]%uint64_t(i.imm)!=0||
            overlaps(d.address,a.address))throw std::invalid_argument("window attention geometry");
+        if(i.b!=none){
+            const auto& pos=reg(p,i.b);
+            if(d.shape[0]!=1||pos.type!=dtype::f32||pos.elements()!=1||overlaps(d.address,pos.address))
+                throw std::invalid_argument("dynamic attention position");
+        }
         return d.shape[0]*(a.shape[0]-d.shape[0])*d.shape[1];
     }
     if(i.code==op::kv_store){
@@ -428,12 +433,19 @@ inline void transformer_reference(const program& p,const instruction& i,const st
     if(i.code==op::attention_window){
         const uint64_t rows=v.shape[0],width=v.shape[1],heads=uint64_t(i.imm),dh=width/heads,plane=rows*width,
             kvrows=(reg(p,i.a).shape[0]-rows)/2,kvplane=kvrows*width;
-        std::vector<float> prob(kvrows);
+        uint64_t active=kvrows;
+        if(i.b!=none){
+            const float pos=read_f32(ptr[i.b],0);
+            if(!std::isfinite(pos)||pos<0||pos>=kvrows||std::floor(pos)!=pos)
+                throw std::invalid_argument("dynamic attention position out of range");
+            active=uint64_t(pos)+1;
+        }
+        std::vector<float> prob(active);
         const float scale=1.f/std::sqrt(float(dh));
         for(uint64_t r=0;r<rows;++r)for(uint64_t h=0;h<heads;++h){
             const auto off=h*dh;
             float mx=-std::numeric_limits<float>::infinity();
-            for(uint64_t k=0;k<kvrows;++k){
+            for(uint64_t k=0;k<active;++k){
                 float dot=0;
                 for(uint64_t c=0;c<dh;++c)dot=std::fma(read_f32(a,r*width+off+c),read_f32(a,plane+k*width+off+c),dot);
                 prob[k]=dot*scale;mx=std::max(mx,prob[k]);
@@ -442,7 +454,7 @@ inline void transformer_reference(const program& p,const instruction& i,const st
             for(auto& x:prob)x/=sum;
             for(uint64_t c=0;c<dh;++c){
                 float value=0;
-                for(uint64_t k=0;k<kvrows;++k)value=std::fma(prob[k],read_f32(a,plane+kvplane+k*width+off+c),value);
+                for(uint64_t k=0;k<active;++k)value=std::fma(prob[k],read_f32(a,plane+kvplane+k*width+off+c),value);
                 write_f32(d,r*width+off+c,value);
             }
         }
