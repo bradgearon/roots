@@ -73,7 +73,12 @@ using publications=std::unordered_map<std::string,publication>;
 static bytes retained(const publications& registry){
     bytes total=0;for(const auto& e:registry)total+=e.second.data.length;return total;
 }
-static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry){
+using parameter_map=std::unordered_map<std::string,rv::view>;
+static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry,
+                    const parameter_map* parameters=nullptr,std::vector<uint64_t>* returns=nullptr){
+    bytes parameter_bytes=0;
+    if(parameters)for(const auto& e:*parameters)parameter_bytes+=e.second.length;
+    std::unordered_map<std::string,const rv::view*> active_parameters;
     const std::string hw=ram?"ram":"cuda0";
     admit(p,ram,false);
     std::unordered_map<std::string,rv::view> objects,borrowed;
@@ -86,7 +91,11 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             if(bank)try{mem.release(*bank);}catch(const std::exception& e){std::cerr<<"register cleanup: "<<e.what()<<'\n';}
         }
     } guard{memory,objects,bank};
-    auto get=[&](const std::string& name)->const rv::view&{auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
+    auto get=[&](const std::string& name)->const rv::view&{
+        if(auto i=objects.find(name);i!=objects.end())return i->second;
+        if(auto i=active_parameters.find(name);i!=active_parameters.end())return *i->second;
+        return borrowed.at(name);
+    };
     using router=linux_execution_router;
     for(size_t index=0;index<p.commands.size();++index){
         const auto& c=p.commands[index];
@@ -206,6 +215,13 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             auto start=clock_type::now();std::ostringstream metrics;
             switch(c.code){
             case ca::op::alloc: {
+                if(c.parameter){
+                    if(!parameters)throw std::invalid_argument("resident parameter requires a library context");
+                    const auto& v=parameters->at(c.x);
+                    if(v.length!=c.size||v.segment!=c.segment||!active_parameters.emplace(c.x,&v).second)
+                        throw std::logic_error("parameter geometry or lifetime");
+                    metrics<<" parameter=resident segments="<<v.parts.size();break;
+                }
                 auto [i,inserted]=objects.try_emplace(c.x);
                 if(!inserted)throw std::logic_error("duplicate runtime object");
                 i->second=rv::allocate(memory,hw,c.size,c.segment);
@@ -338,6 +354,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 if(!bank)throw std::logic_error("missing register bank");
                 uint64_t value=0;memory.download(fabric::offset(*bank,c.ra*8),&value,8);
                 if(c.code==ca::op::check_reg&&value!=c.value)throw std::runtime_error("register mismatch");
+                if(returns&&c.code==ca::op::return_reg)returns->push_back(value);
                 metrics<<" register="<<c.x<<" result="<<value<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:8)
                        <<" validated=yes";break;
             }
@@ -420,6 +437,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 metrics<<" destroyed=yes logical_released="<<n;break;
             }
             case ca::op::free:{
+                if(c.parameter){if(active_parameters.erase(c.x)!=1)throw std::logic_error("inactive parameter");metrics<<" parameter=retained";break;}
                 auto& v=objects.at(c.x);bytes released=0;for(const auto& p:v.parts)if(p.owned)released+=p.length;
                 rv::release(memory,v);objects.erase(c.x);
                 metrics<<" logical_released="<<released;break;
@@ -431,8 +449,8 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
     if(bank){memory.release(*bank);bank.reset();}
-    if(!objects.empty()||!borrowed.empty()||memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("allocation leak");
-    log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)<<'\n';
+    if(!objects.empty()||!borrowed.empty()||!active_parameters.empty()||memory.stats(hw).allocated!=retained(registry)+parameter_bytes)throw std::runtime_error("allocation leak");
+    log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)+parameter_bytes<<'\n';
 }
 #if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 static int serve(const std::string& path,uint64_t budget,bool ram){
@@ -492,6 +510,9 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
 #endif
 #ifdef ROOTS_EMBEDDED_PLAN
 #include "rfc-embedded-plan.h"
+#ifdef ROOTS_RFC_LIBRARY
+#include "rfc-library-impl.h"
+#else
 int main(int argc,char** argv){
     try{
         if(argc>2||(argc==2&&std::string_view(argv[1])!="--info"))throw std::invalid_argument("usage: program [--info]");
@@ -499,6 +520,8 @@ int main(int argc,char** argv){
         std::cout<<"format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<" backend="<<(roots_embedded_ram?"ram":"cuda0")
                  <<" optimization="<<roots_embedded_opt<<" fused_commands="<<roots_embedded_fused
                  <<" stored_instructions="<<roots_embedded_stored<<" dependency_waves="<<roots_embedded_waves
+                 <<" source_commands="<<roots_embedded_source_commands<<" graph_commands_removed="<<roots_embedded_graph_removed
+                 <<" graph_stages_removed="<<roots_embedded_stages_removed<<" parameters="<<roots_embedded_parameters
 #ifdef ROOTS_EMBEDDED_CUBIN
                  <<" gpu_architectures="<<roots::rfc_images::architectures<<" gpu_images="<<roots::rfc_images::count
                  <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" specialized_kernels="<<roots::rfc_images::specialization_count<<" portable="<<ROOTS_CUBIN_PORTABLE
@@ -507,12 +530,14 @@ int main(int argc,char** argv){
 #endif
                  <<'\n';
         if(argc==2)return 0;
+        if(roots_embedded_parameters)throw std::invalid_argument("program declares resident parameters; build a library");
         admit(p,roots_embedded_ram,false);
         fabric memory;add_backend(memory,roots_embedded_ram,roots_embedded_budget);
         publications registry;execute(memory,p,roots_embedded_ram,std::cout,registry);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
+#endif // ROOTS_RFC_LIBRARY
 #else
 int main(int argc,char** argv){
     try{
