@@ -1,0 +1,26 @@
+name: Roots knowledge fabric contract
+on:
+  push:
+    branches: [feature/knowledge-fabric-runtime]
+    paths:
+      - 'native/knowledge-fabric/**'
+      - 'native/memory-fabric/transfer-compression/compression-assembly.h'
+      - 'native/memory-fabric/transfer-compression/affine-assembly.h'
+      - '.github/workflows/roots-knowledge-fabric.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/knowledge-fabric-runtime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and test CPU contract
+        run: |
+          cmake -S native/knowledge-fabric -B build/knowledge-fabric -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/knowledge-fabric --config Release --parallel 4
+          ctest --test-dir build/knowledge-fabric -C Release --output-on-failure -V
