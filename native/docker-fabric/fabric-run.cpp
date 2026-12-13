@@ -75,7 +75,8 @@ static bytes retained(const publications& registry){
 }
 using parameter_map=std::unordered_map<std::string,rv::view>;
 static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry,
-                    const parameter_map* parameters=nullptr,std::vector<uint64_t>* returns=nullptr){
+                    const parameter_map* parameters=nullptr,std::vector<uint64_t>* returns=nullptr,
+                    const address* persistent_bank=nullptr,bool replay=false){
     bytes parameter_bytes=0;
     if(parameters)for(const auto& e:*parameters)parameter_bytes+=e.second.length;
     std::unordered_map<std::string,const rv::view*> active_parameters;
@@ -83,14 +84,15 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     admit(p,ram,false);
     std::unordered_map<std::string,rv::view> objects,borrowed;
     std::optional<address> bank;
+    if(persistent_bank)bank=*persistent_bank;
     // A job owns every address it creates; no names survive a failed job.
     struct cleanup {
-        fabric& mem;std::unordered_map<std::string,rv::view>& owned;std::optional<address>& bank;
+        fabric& mem;std::unordered_map<std::string,rv::view>& owned;std::optional<address>& bank;bool owns_bank;
         ~cleanup(){for(auto& entry:owned)try{rv::release(mem,entry.second);}
             catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}
-            if(bank)try{mem.release(*bank);}catch(const std::exception& e){std::cerr<<"register cleanup: "<<e.what()<<'\n';}
+            if(owns_bank&&bank)try{mem.release(*bank);}catch(const std::exception& e){std::cerr<<"register cleanup: "<<e.what()<<'\n';}
         }
-    } guard{memory,objects,bank};
+    } guard{memory,objects,bank,!persistent_bank};
     auto get=[&](const std::string& name)->const rv::view&{
         if(auto i=objects.find(name);i!=objects.end())return i->second;
         if(auto i=active_parameters.find(name);i!=active_parameters.end())return *i->second;
@@ -106,7 +108,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             std::vector<fabric::native_binding> bindings;
             std::vector<std::vector<cuda_allocation::graph_op>> stages;
             size_t stage_id=0,descriptors=0;
-            bool uses_bank=false,defines_bank=false;
+            bool uses_bank=false,defines_bank=false,stable_bindings=replay;
             for(;end<p.commands.size()&&p.commands[end].chain==c.chain;++end){
                 const auto& item=p.commands[end];
                 if(item.stage!=stage_id){
@@ -118,6 +120,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                     stage.push_back({SIZE_MAX,6,item.aot_graph?item.graph_mul:static_cast<uint32_t>(item.ra),item.aot_graph?item.graph_add:static_cast<uint32_t>(item.rb),item.aot_graph?item.graph_slot:static_cast<uint32_t>(item.rd)});
                     ++descriptors;continue;
                 }
+                stable_bindings=stable_bindings&&active_parameters.contains(item.x);
                 const bool write=item.code!=ca::op::reduce_reg;
                 uint32_t opcode=0,mul=0,add=0,slot=0;
                 if(item.aot_graph){
@@ -149,7 +152,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             cuda_allocation::graph_execution result;
             try{
                 memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
-                    result=cuda_allocation::execute_graph(spans,bindings,stages,uses_bank);
+                    result=cuda_allocation::execute_graph(spans,bindings,stages,uses_bank,stable_bindings&&(!uses_bank||persistent_bank));
                 });
             }catch(const std::exception& e){
                 throw std::runtime_error("graph starting line "+std::to_string(c.line)+": "+e.what());
@@ -159,6 +162,8 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                <<" kernel_launches="<<result.launches<<" completion_waits="<<result.completion_waits
                <<" zero_operations="<<result.zero_operations<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
                <<" scalar_readback_bytes=0 cache_hit="<<(result.cache_hit?"yes":"no")
+               <<" descriptor_cache_hit="<<(result.descriptor_hit?"yes":"no")<<" graph_replay="<<(result.replayed?"yes":"no")
+               <<" graph_captured="<<(result.captured?"yes":"no")<<" graph_launches="<<result.graph_launches
                <<" setup_ms="<<result.setup_ms<<" enqueue_ms="<<result.enqueue_ms
                <<" wait_ms="<<result.wait_ms<<" elapsed_ms="
                <<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
@@ -448,9 +453,11 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                      <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
-    if(bank){memory.release(*bank);bank.reset();}
-    if(!objects.empty()||!borrowed.empty()||!active_parameters.empty()||memory.stats(hw).allocated!=retained(registry)+parameter_bytes)throw std::runtime_error("allocation leak");
-    log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)+parameter_bytes<<'\n';
+    if(bank){if(!persistent_bank)memory.release(*bank);bank.reset();}
+    if(!objects.empty()||!borrowed.empty()||!active_parameters.empty()||memory.stats(hw).allocated!=retained(registry)+parameter_bytes+(persistent_bank?ca::register_bytes:0))throw std::runtime_error("allocation leak");
+    log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)+parameter_bytes;
+    if(persistent_bank)log<<" persistent_register_bytes="<<ca::register_bytes;
+    log<<'\n';
 }
 #if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 static int serve(const std::string& path,uint64_t budget,bool ram){
