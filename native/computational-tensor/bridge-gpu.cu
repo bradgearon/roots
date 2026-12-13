@@ -1,6 +1,8 @@
 #include <cuda_runtime.h>
 #include "rcp-rvq-assembly.h"
 #include "resident-graph.h"
+#include "fabric-paged.h"
+#include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
 namespace roots::rct::assembly {
@@ -290,4 +292,174 @@ GraphRun ResidentGraph::run(const std::vector<float>& input,unsigned repeat,bool
     return result;
 }
 GraphMetrics ResidentGraph::metrics()const{return impl_->m;}
+}
+
+namespace roots::rct::assembly {
+namespace mem=roots::memory;
+namespace {
+template<class T>const T* image_ptr(CUdeviceptr base,ImageRange r,std::size_t n){
+    if(!r.bytes)return nullptr;
+    if(r.offset>n||r.bytes>n-r.offset||r.offset%alignof(T)||r.bytes%sizeof(T))
+        throw std::invalid_argument("RCT image span");
+    return reinterpret_cast<const T*>(base+r.offset);
+}
+PageView image_view(CUdeviceptr base,const ImageStream& s,std::size_t n){
+    return {image_ptr<word>(base,s.data,n),image_ptr<rcp::page_desc>(base,s.desc,n),image_ptr<word>(base,s.offsets,n)};
+}
+struct BorrowedWeights{
+    Shape s;bool wide;PageView c,e,sc;const I8* d;const I8* rd;
+};
+BorrowedWeights borrow(const ImageLayout& l,CUdeviceptr ptr,std::size_t n){
+    if(n!=l.bytes)throw std::invalid_argument("RCT image lease extent");
+    return {l.shape,l.wide,image_view(ptr,l.codes,n),image_view(ptr,l.extra,n),image_view(ptr,l.scales,n),
+        image_ptr<I8>(ptr,l.dict,n),image_ptr<I8>(ptr,l.residual,n)};
+}
+template<unsigned B,bool D>
+void borrowed_launch(const BorrowedWeights& o,const float* lut,const float* rlut,float* y,bool relu,cudaStream_t stream){
+    auto s=o.s;
+    float_project<B,D><<<s.rows,128,0,stream>>>(o.c,o.e,o.sc,o.wide,lut,rlut,y,
+        s.tiles(),s.corrections,s.extra_bytes(),relu);
+}
+void borrowed_submit(const std::vector<BorrowedWeights>& w,const std::vector<Stage>& stages,
+    const std::vector<std::unique_ptr<Device<float>>>& activation,Device<float>& lut,Device<float>& rlut,cudaStream_t stream){
+    for(unsigned i=0;i<stages.size();++i){
+        const auto st=stages[i];const auto& o=w[i];auto s=o.s;
+        auto* x=activation[i]->p;auto* y=activation[i+1]->p;
+        float_lut<<<(s.groups()*s.entries()+255)/256,256,0,stream>>>(o.d,x,lut.p,s.groups(),s.entries());
+        if(s.corrections)float_lut<<<(s.groups()*16+255)/256,256,0,stream>>>(o.rd,x,rlut.p,s.groups(),16);
+        if(s.bits==4){
+            if(s.corrections==64)borrowed_launch<4,true>(o,lut.p,rlut.p,y,st.relu,stream);
+            else borrowed_launch<4,false>(o,lut.p,rlut.p,y,st.relu,stream);
+        }else{
+            if(s.corrections==64)borrowed_launch<5,true>(o,lut.p,rlut.p,y,st.relu,stream);
+            else borrowed_launch<5,false>(o,lut.p,rlut.p,y,st.relu,stream);
+        }
+    }
+}
+}
+struct FabricPagedGraph::Impl {
+    // The queue drains and releases allocations before the native engine or
+    // primary context are destroyed.
+    std::vector<ImageSource> sources;
+    std::shared_ptr<mem::native_cuda_context> ctx;
+    std::shared_ptr<mem::native_cuda_engine> engine;
+    std::unique_ptr<mem::tiered_residency> cache;
+    std::size_t scratch_budget,device_budget;
+    PagerMetrics own;
+    Impl(std::vector<ImageSource> src,std::size_t rb,std::size_t db,std::size_t sb):sources(std::move(src)),scratch_budget(sb),device_budget(db){
+        if(sources.empty()||sources.size()>4096||!rb||!db||!sb)throw std::invalid_argument("RCT paged catalog");
+        int dev=choose_5080();ck(cudaSetDevice(dev));
+        std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
+        if(db>free||sb>free-db)throw std::length_error("RCT paged VRAM budget");
+        ctx=std::make_shared<mem::native_cuda_context>(dev);
+        engine=std::make_shared<mem::native_cuda_engine>(ctx);
+        cache=std::make_unique<mem::tiered_residency>("ram",std::make_shared<mem::native_cuda_provider>(ctx,true),rb,
+            "gpu",std::make_shared<mem::native_cuda_provider>(ctx,false),db,4096,
+            [engine=engine](mem::fabric& f,const mem::address& src,const mem::address& dst,mem::bytes n){return engine->promote(f,src,dst,n);});
+        for(const auto& s:sources){
+            auto layout=s.layout;auto path=s.path;
+            if(!layout.bytes||layout.bytes>rb||s.version.empty()||path.empty())throw std::invalid_argument("RCT paged source");
+            (void)compile({layout.shape,{Op::matvec_rvq}});
+            cache->register_source(s.version,layout.bytes,[layout,path](mem::fabric& f,const std::string& hw,mem::bytes offset,mem::bytes length){
+                if(offset||length!=layout.bytes)throw std::invalid_argument("RCT immutable image range");
+                // Fail before allocating on size mismatch. The source is trusted
+                // local immutable data; check the exact bytes before publication.
+                if(std::filesystem::file_size(path)!=length)throw std::runtime_error("RCT image file extent");
+                auto a=f.load_file(hw,path);
+                try{
+                    if(f.remaining(a)!=length)throw std::runtime_error("RCT image load extent");
+                    f.with_allocation(a,length,[&](mem::allocation& raw,mem::bytes off,mem::bytes n){
+                        auto* host=dynamic_cast<mem::native_cuda_ram*>(&raw);
+                        if(!host||fingerprint(host->mapped_write(off,n),mem::host_size(n))!=layout.fingerprint)
+                            throw std::runtime_error("RCT image integrity mismatch");
+                    });
+                }catch(...){f.release(a);throw;}
+                return a;
+            }).get();
+            cache->register_region(s.version,s.version,0,layout.bytes).get();
+        }
+    }
+};
+FabricPagedGraph::FabricPagedGraph(std::vector<ImageSource> sources,std::size_t ram_budget,std::size_t device_budget,std::size_t scratch_budget)
+    :p_(std::make_unique<Impl>(std::move(sources),ram_budget,device_budget,scratch_budget)){}
+FabricPagedGraph::~FabricPagedGraph()=default;
+PagedResult FabricPagedGraph::run(const std::vector<Stage>& stages,const std::vector<float>& input,unsigned repeats){
+    auto& g=*p_;
+    if(stages.empty()||stages.size()>32||!repeats||repeats>10000)throw std::invalid_argument("RCT paged graph extent");
+    for(float v:input)if(!std::isfinite(v))throw std::invalid_argument("RCT paged nonfinite input");
+    std::vector<std::string> keys;
+    std::vector<unsigned> unique,indices;
+    unsigned dim=unsigned(input.size()),nl=0,nr=0;
+    std::size_t weights=0,scratch=input.size()*sizeof(float);
+    for(auto st:stages){
+        if(st.object>=g.sources.size())throw std::invalid_argument("RCT paged graph object");
+        const auto& o=g.sources[st.object];auto s=o.layout.shape;
+        if(dim!=s.cols)throw std::invalid_argument("RCT paged graph shape");
+        dim=s.rows;scratch+=dim*sizeof(float);
+        nl=std::max(nl,s.groups()*s.entries());if(s.corrections)nr=std::max(nr,s.groups()*16);
+        auto it=std::find(unique.begin(),unique.end(),st.object);
+        if(it==unique.end()){
+            indices.push_back(unsigned(unique.size()));unique.push_back(st.object);keys.push_back(o.version);
+            if(o.layout.bytes>g.device_budget-weights)throw std::length_error("RCT paged weights exceed budget");
+            weights+=o.layout.bytes;
+        }else indices.push_back(unsigned(it-unique.begin()));
+    }
+    scratch+=(nl+nr)*sizeof(float);
+    if(scratch>g.scratch_budget)throw std::length_error("RCT paged scratch budget");
+    PagedResult result;result.output.resize(dim);
+    // use_many protects all requested cache entries; with_allocations resolves
+    // them atomically. No pointers or CUDA Graph survive the synchronous callback.
+    g.cache->use_many(keys,mem::tiered_residency::tier::device,[&](mem::fabric& f,const std::vector<mem::tiered_residency::region_view>& regions){
+        std::vector<mem::fabric::native_binding> bindings;
+        for(const auto& r:regions)bindings.push_back({r.location,r.length,false});
+        f.with_allocations(bindings,[&](const std::vector<mem::fabric::native_span>& spans){
+            mem::native_cuda_context::scope scope(*g.ctx);
+            std::vector<BorrowedWeights> w;w.reserve(stages.size());
+            for(unsigned i=0;i<stages.size();++i){
+                const auto& sp=spans.at(indices[i]);auto* a=dynamic_cast<mem::native_cuda_buffer*>(sp.data);
+                if(!a||a->context()!=g.ctx.get())throw std::invalid_argument("RCT paged native provider");
+                w.push_back(borrow(g.sources[stages[i].object].layout,a->native_range(sp.offset,sp.length),mem::host_size(sp.length)));
+            }
+            StreamOwner stream;
+            std::vector<std::unique_ptr<Device<float>>> activation;
+            auto alloc=[&](unsigned n){auto a=std::make_unique<Device<float>>();a->alloc(n);activation.push_back(std::move(a));};
+            alloc(unsigned(input.size()));for(auto& o:w)alloc(o.s.rows);
+            Device<float> lut,rlut;lut.alloc(nl);rlut.alloc(nr);
+            GraphOwner graph;Event begin,end;
+            auto submit=[&]{borrowed_submit(w,stages,activation,lut,rlut,stream.p);};
+            bool capturing=false;
+            try{
+                ck(cudaMemcpyAsync(activation.front()->p,input.data(),input.size()*sizeof(float),cudaMemcpyHostToDevice,stream.p));
+                // Prime kernel modules before capture.
+                submit();ck(cudaGetLastError());ck(cudaStreamSynchronize(stream.p));
+                ck(cudaStreamBeginCapture(stream.p,cudaStreamCaptureModeThreadLocal));capturing=true;
+                submit();ck(cudaGetLastError());
+                auto status=cudaStreamEndCapture(stream.p,&graph.graph);capturing=false;ck(status);
+                ck(cudaGraphInstantiate(&graph.exec,graph.graph,0));
+                ck(cudaEventRecord(begin.e,stream.p));
+                for(unsigned i=0;i<repeats;++i)ck(cudaGraphLaunch(graph.exec,stream.p));
+                ck(cudaEventRecord(end.e,stream.p));result.device_ms=elapsed(begin,end)/repeats;
+                ck(cudaMemcpyAsync(result.output.data(),activation.back()->p,result.output.size()*sizeof(float),cudaMemcpyDeviceToHost,stream.p));
+                ck(cudaStreamSynchronize(stream.p));
+            }catch(...){
+                if(capturing){cudaGraph_t abandoned=nullptr;(void)cudaStreamEndCapture(stream.p,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);}
+                if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();
+                throw;
+            }
+            // GraphOwner is destroyed before borrowed weights can be evicted.
+        });
+    }).get();
+    for(float v:result.output)if(!std::isfinite(v))throw std::runtime_error("RCT paged nonfinite output");
+    g.own.input_bytes+=input.size()*sizeof(float);g.own.output_bytes+=result.output.size()*sizeof(float);
+    ++g.own.requests;g.own.replays+=repeats;
+    return result;
+}
+PagerMetrics FabricPagedGraph::metrics()const{
+    auto m=p_->cache->stats().get();auto r=p_->own;
+    r.source_bytes=m.source_bytes;r.promoted_bytes=m.promoted_bytes;r.provider_copy_bytes=m.provider_copy_bytes;
+    r.ram_bytes=m.ram_bytes;r.device_bytes=m.device_bytes;r.device_hits=m.device_hits;
+    r.device_evictions=m.device_evictions;r.ram_evictions=m.ram_evictions;return r;
+}
+void FabricPagedGraph::trim_device(){p_->cache->trim(mem::tiered_residency::tier::device).get();}
+void FabricPagedGraph::trim_ram(){p_->cache->trim(mem::tiered_residency::tier::ram).get();}
 }

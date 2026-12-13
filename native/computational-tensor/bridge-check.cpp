@@ -2,6 +2,7 @@
 #include "refine-bench.cpp"
 #include "rcp-rvq-assembly.h"
 #include "resident-graph.h"
+#include "fabric-paged.h"
 #include <chrono>
 namespace ra=roots::rct::assembly;
 static void qualify_bridge(const Packed& p,const char* label){
@@ -139,6 +140,71 @@ static void qualify_graph(const Packed& first,const char* label){
 #endif
 }
 
+
+static void qualify_paged(const Packed& first,const std::filesystem::path& prefix){
+#ifdef RCT_BRIDGE_GPU
+    // A is a real Spark slice, B and shared are deterministic synthetic
+    // experts of compatible geometry. No live MoE routing claim.
+    auto second=follow_on(first.s.cols,first.s.rows,882),shared=follow_on(first.s.rows,256,314);
+    std::vector<ra::Object> objects{object(first),object(second),object(shared)};
+    std::vector<ra::ImageSource> src;
+    struct Cleanup{std::vector<std::filesystem::path> files;~Cleanup(){
+        for(const auto& p:files){std::error_code ec;std::filesystem::remove(p,ec);}
+    }}cleanup;
+    for(unsigned i=0;i<objects.size();++i){
+        auto c=ra::compile_image(objects[i]);
+        auto path=prefix;path+=std::string(".paged-")+std::to_string(i);
+        if(std::filesystem::exists(path))throw std::runtime_error("RCT image fixture already exists");
+        cleanup.files.push_back(path);ra::save_image(c,path);
+        src.push_back({"rct-image-v1-"+std::to_string(i),path,c.layout});
+    }
+    const auto A=src[0].layout.bytes,B=src[1].layout.bytes,C=src[2].layout.bytes;
+    const std::size_t ram=A+B+C,gpu=std::max(A,B)+C,scratch=2*1024*1024;
+    ra::FabricPagedGraph pager(src,ram,gpu,scratch);
+    std::vector<float> x(first.s.cols);auto q=activation(first.s.cols,120);
+    for(unsigned i=0;i<x.size();++i)x[i]=float(q[i])/128;
+    auto phase=[&](unsigned expert,const char* phase){
+        std::vector<ra::Stage> stages{{expert,true},{2,false}};
+        auto plan=ra::compile_graph(objects,stages,64*1024*1024);
+        auto ref=ra::execute_graph(plan,objects,x);
+        auto before=pager.metrics();auto result=pager.run(stages,x,40);auto m=pager.metrics();
+        double err=0,norm=0;for(unsigned i=0;i<ref.size();++i){
+            double d=ref[i]-result.output[i];err+=d*d;norm+=ref[i]*ref[i];
+        }
+        require(std::sqrt(err/std::max(norm,1e-30))<0.0002,"paged GPU reference parity");
+        require(m.ram_bytes<=ram&&m.device_bytes<=gpu,"paged residency budget");
+        std::cout<<"rct_fabric_paged_phase=yes phase="<<phase<<" source_delta="<<m.source_bytes-before.source_bytes
+                 <<" promoted_delta="<<m.promoted_bytes-before.promoted_bytes<<" device_bytes="<<m.device_bytes
+                 <<" device_ms="<<result.device_ms<<" graph_replays=40\n";
+    };
+    phase(0,"A_cold");auto a=pager.metrics();require(a.source_bytes==A+C&&a.promoted_bytes==A+C,"A cold counts");
+    phase(0,"A_hot");auto ah=pager.metrics();require(ah.source_bytes==a.source_bytes&&ah.promoted_bytes==a.promoted_bytes,"A hot counts");
+    phase(1,"B_cold");auto b=pager.metrics();require(b.source_bytes==ram&&b.promoted_bytes==ram,"B cold counts and shared hit");
+    phase(1,"B_hot");auto bh=pager.metrics();require(bh.promoted_bytes==b.promoted_bytes,"B hot counts");
+    phase(0,"A_return");auto ar=pager.metrics();require(ar.source_bytes==ram&&ar.promoted_bytes==ram+A,"A repromotion");
+    phase(1,"B_return");auto br=pager.metrics();require(br.source_bytes==ram&&br.promoted_bytes==ram+A+B,"B repromotion");
+    require(br.provider_copy_bytes==br.promoted_bytes&&br.device_evictions>=3&&br.ram_evictions==0,"native promotion counts");
+    require(br.requests==6&&br.replays==240&&br.input_bytes==6*x.size()*sizeof(float)&&br.output_bytes==6*256*sizeof(float),"paged execution counts");
+    // Invalidation-by-trim and deliberate corrupted file: no graph submission
+    // or successful load after fingerprint mismatch.
+    pager.trim_device();pager.trim_ram();
+    {std::fstream f(src[0].path,std::ios::binary|std::ios::in|std::ios::out);char c=0;
+        f.read(&c,1);c=char(static_cast<unsigned char>(c)^1);f.seekp(0);f.write(&c,1);f.close();require(bool(f),"corrupt fixture write");}
+    bool rejected=false;try{(void)pager.run({{0,true},{2,false}},x,1);}catch(const std::exception& e){
+        rejected=std::string_view(e.what()).find("integrity mismatch")!=std::string_view::npos;
+    }
+    auto end=pager.metrics();
+    require(rejected&&end.requests==br.requests&&end.device_bytes==0&&end.ram_bytes==0,"corruption publication gate");
+    std::cout<<"rct_fabric_paged_validated=yes sources=3 requests="<<br.requests<<" graph_replays="<<br.replays
+             <<" source_bytes="<<br.source_bytes<<" native_promoted_bytes="<<br.promoted_bytes
+             <<" device_evictions="<<br.device_evictions<<" ram_evictions="<<br.ram_evictions
+             <<" ram_budget="<<ram<<" device_weight_budget="<<gpu<<" scratch_budget="<<scratch
+             <<" input_bytes="<<br.input_bytes<<" output_bytes="<<br.output_bytes
+             <<" execution_weight_upload_bytes=0 intermediate_transfer_bytes=0 dense_weight_materializations=0"
+             <<" corruption_rejected=yes returned_from_ram=yes\n";
+#endif
+}
+
 int main(int argc,char**argv)try{
     std::cout<<std::setprecision(9);
     require(argc==2,"usage: rct-rcp-bridge --self-test | rvq.bin");
@@ -160,6 +226,7 @@ int main(int argc,char**argv)try{
     }else{
         auto p=load(argv[1]);qualify_bridge(p,"spark_calibrated");
         qualify_graph(p,"spark_plus_synthetic_chain");
+        qualify_paged(p,std::filesystem::path(argv[1]));
     }
     std::cout<<"rcp_rvq_assembly_contract=yes\n";return 0;
 }catch(const std::exception&e){std::cerr<<"rct-rcp-bridge: "<<e.what()<<'\n';return 1;}

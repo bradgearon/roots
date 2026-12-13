@@ -229,3 +229,27 @@ copies, allocation and capture. The budget excludes CUDA allocator overhead,
 graph metadata, driver reservations and other processes. The public owner
 is synchronous, single-threaded and local to the process; no global Fabric
 handle integration, authenticated disk archive or actual expert paging yet.
+
+## Fabric-managed immutable compressed images
+
+fabric-paged.h compiles an already validated RCP-RVQ object into a contiguous,
+8-byte-aligned local image with a trusted host layout catalog and noncryptographic
+FNV-1a fingerprint. The existing tiered_residency controller owns file loads
+into pinned RAM and native_cuda_engine promotions into Fabric device
+allocations. Each scoped use_many/with_allocations lease binds GPU page views
+directly to these allocations. It captures and replays a short FP32 activation
+graph under the lease and destroys graph instances before releasing the lease.
+No duplicate weight upload or decoded stream allocation occurs in execution.
+The scratch budget is separate from the resident weight budget; allocator,
+driver and graph overhead are excluded. All accesses are synchronous, no
+copy/compute overlap or stable-address graph persistence across eviction yet.
+
+Real Spark first projection plus synthetic compatible alternative and shared
+projection test A cold/hot, B cold/hot, A return, B return. The device budget
+fits one expert plus shared weights, pinned RAM retains all three. The test
+requires clean eviction and repromotion without disk reads, native copy
+accounting, CPU/GPU parity, and corruption rejection before publication.
+These are file reads and pinned RAM-to-VRAM native copies, not proof of
+NVMe-direct DMA. The image format needs a versioned serialized catalog and
+cryptographic verification before untrusted or cross-process use. No actual
+DeepSeek expert routing or full model integration.
