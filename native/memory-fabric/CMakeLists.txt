@@ -85,3 +85,13 @@ add_test(NAME memory-fabric-striped-scheduler COMMAND roots-striped-scheduler-ch
 add_executable(roots-publication-gate-check publication-gate-check.cpp)
 target_link_libraries(roots-publication-gate-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-publication-gate COMMAND roots-publication-gate-check)
+
+# CUDA is opt-in. Do not add a CUDA runtime dependency to Vulkan builds.
+option(ROOTS_MEMORY_FABRIC_CUDA "Compile CUDA destination contract" OFF)
+if(ROOTS_MEMORY_FABRIC_CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  add_executable(roots-cuda-destination-check cuda-destination-check.cpp)
+  target_link_libraries(roots-cuda-destination-check PRIVATE roots-memory-fabric CUDA::cudart)
+  add_test(NAME memory-fabric-cuda-destination COMMAND roots-cuda-destination-check)
+  set_tests_properties(memory-fabric-cuda-destination PROPERTIES SKIP_RETURN_CODE 77)
+endif()

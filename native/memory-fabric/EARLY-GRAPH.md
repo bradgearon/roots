@@ -1,0 +1,47 @@
+# Early graph publication contract
+
+This is a staged change, not a claim that llama.cpp runs a prompt before
+initial loading finishes.
+
+* The striped range observer fires after the final piece of the logical
+  destination retires, not when a storage read is issued. Host copies become
+  visible then; Vulkan transfer retirement is distinct from compute acquire.
+* A per-load publication gate validates those transitions and can admit a
+  dependency set without waiting for unrelated ranges. Its CPU contract
+  exercises execution of a first segment while a later range is pending.
+* The existing mixed Vulkan route uses this gate to validate actual range
+  retirements and final compute acquire. The device mutex and final handoff
+  still surround the synchronous loader. No early llama graph is dispatched.
+* The optional CUDA destination contract supports ordered pieces into an
+  existing CUDA allocation and a stream event dependency. It is not yet
+  connected to the Windows striped reader or ggml CUDA backend. No GPUDirect
+  Storage or NVMe-to-VRAM peer DMA is claimed.
+
+Remaining integration:
+1. Plan persistent tensor dependencies from the actual GGML graph, mapping
+   every alias/view to its owner, including sector tails and transformed
+   weights. Keep source, destination and graph context alive until abort or
+   completion. Unknown dependencies must block rather than pass.
+2. Refactor synchronous model construction and device lock scope so the
+   storage producer can coexist with compute. Use per-range or batched GPU
+   acquire tickets and a request-scoped graph dependency consumer.
+3. Admit the first real prefill segment before weight_io_complete, recording
+   graph submit/start/retire and weight publication timestamps on the same
+   clock. Check outputs against the normal full-load path, and test failures.
+4. Share the bounded storage plan with the CUDA backend. Each pinned slot
+   remains owned until the corresponding copy event retires; a consumer
+   stream waits on the recorded event, not a CPU-side completion flag.
+
+Portable contract:
+```powershell
+cmake -S native/memory-fabric -B build/memory-fabric
+cmake --build build/memory-fabric --config Release --target roots-publication-gate-check
+ctest --test-dir build/memory-fabric -C Release -R memory-fabric-publication-gate --output-on-failure
+```
+
+Optional CUDA destination contract (CMake 3.17+ and installed CUDA toolkit):
+```powershell
+cmake -S native/memory-fabric -B build/memory-fabric-cuda -DROOTS_MEMORY_FABRIC_CUDA=ON
+cmake --build build/memory-fabric-cuda --config Release --target roots-cuda-destination-check
+ctest --test-dir build/memory-fabric-cuda -C Release -R memory-fabric-cuda-destination --output-on-failure
+```

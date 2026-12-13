@@ -4,6 +4,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace roots::memory {
 // Per-load range IDs; never reuse a gate across model allocations. Consumers
