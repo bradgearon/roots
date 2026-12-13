@@ -63,7 +63,7 @@ def main():
     p.add_argument("--until", default="2026-12-14T00:00:00-06:00")
     p.add_argument("--commits", type=int, default=24)
     p.add_argument("--out", type=Path)
-    p.add_argument("--early-stage", choices=("none", "embedding", "qkv-diagnostic", "qkv-reuse", "layer-compare", "cpu-chain-compare", "logits", "complete"), default="none",
+    p.add_argument("--early-stage", choices=("none", "embedding", "qkv-diagnostic", "qkv-reuse", "layer-compare", "cpu-chain-compare", "cpu-chain-reuse", "logits", "complete"), default="none",
                    help="Separate greedy short-prompt qualification; not the long JSON chat story. Qwen2 only has an experimental embedding port.")
     p.add_argument("--short-prompt", default="Write a four-sentence story about Roots, a developer, and a GPU learning to compute while model weights arrive from three SSDs.")
     p.add_argument("--probe-tokens", type=int, default=34)
@@ -82,8 +82,8 @@ def main():
         p.error("require 1 <= ubatch <= batch <= context")
     if a.gpu_layers != "auto" and not (a.gpu_layers.isdigit() and int(a.gpu_layers) > 0):
         p.error("choose auto or a positive fixed layer count")
-    if a.early_stage == "cpu-chain-compare" and (a.expected_cpu_layers is None or not 2 <= a.expected_cpu_layers <= 64):
-        p.error("cpu-chain-compare requires --expected-cpu-layers 2..64")
+    if a.early_stage in ("cpu-chain-compare", "cpu-chain-reuse") and (a.expected_cpu_layers is None or not 2 <= a.expected_cpu_layers <= 64):
+        p.error("CPU chain stages require --expected-cpu-layers 2..64")
     if not (2 <= a.storage_depth <= 32 and a.storage_depth % 2 == 0
             and 64 <= a.storage_chunk_kib <= 65536 and a.storage_chunk_kib % 64 == 0
             and 64 <= a.storage_inflight_mib <= 2048
@@ -91,7 +91,7 @@ def main():
         p.error("invalid storage depth/chunk/inflight budget")
     if not 0 <= a.host_copy_workers <= min(8, a.storage_depth):
         p.error("host copy workers must be 0..8 and no greater than ring depth")
-    if a.early_cpu_threads and a.early_stage not in ("qkv-diagnostic", "qkv-reuse", "layer-compare", "cpu-chain-compare"):
+    if a.early_cpu_threads and a.early_stage not in ("qkv-diagnostic", "qkv-reuse", "layer-compare", "cpu-chain-compare", "cpu-chain-reuse"):
         p.error("early CPU threads require a CPU graph qualification stage")
     if not 1 <= a.probe_tokens <= 512:
         p.error("probe-tokens must be 1..512")
@@ -165,6 +165,7 @@ def main():
             "qkv-reuse": ["--early-qkv-reuse"],
             "layer-compare": ["--early-layer-compare"],
             "cpu-chain-compare": ["--early-layer-chain"],
+            "cpu-chain-reuse": ["--early-layer-chain-reuse"],
             "logits": ["--early-first-logits"],
             "complete": ["--early-first-logits-reuse", "--early-kv-resident", "--early-gpu-worker", "--early-token-delivery"],
         }[a.early_stage]
@@ -193,7 +194,7 @@ def main():
         reports[name] = report
         timings = report.get("timings") or {}
         summaries[name] = {"exit_code": proc.returncode, "request_completed": report.get("request_completed"), "fast_observed": report.get("fast_observed"), "ready_ms": report.get("ready_ms"), "request_ms": report.get("request_ms"), "prompt_tps": timings.get("prompt_per_second"), "generation_tps": timings.get("predicted_per_second"), "offloaded_layer_rows": report.get("offloaded_layer_rows"), "device_local_gpu_bytes": report.get("device_local_gpu_bytes"), "striped_host_bytes": report.get("striped_host_bytes"), "shared_storage_observed": report.get("shared_storage_observed"), "fine_range_plan_observed": report.get("fine_range_plan_observed"), "raw_tensor_visibility_observed": report.get("raw_tensor_visibility_observed"), "early_range_acquire_observed": report.get("early_range_acquire_observed"), "early_range_pending_observed": report.get("early_range_pending_observed"), "no_weight_reload": report.get("no_weight_reload")}
-        for key in ("ttft_ms", "launch_to_first_token_ms", "early_prompt_admission_rows", "early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_admission_rows", "early_qkv_rows", "early_qkv_graph_admission_rows", "early_qkv_prepared_rows", "early_qkv_published_rows", "early_qkv_reused_rows", "early_qkv_reuse_observed", "early_layer_admission_rows", "early_layer_unsupported_rows", "early_layer_failure_rows", "early_layer_rows", "early_layer_observed", "early_layer_compare_rows", "early_layer_compare_unavailable", "early_layer_compare_observed", "early_layer_reuse_observed", "early_chain_admitted", "early_chain_stop_rows", "early_chain_failures", "early_chain_rows", "early_chain_retained", "early_chain_compare_rows", "early_chain_exact_layers", "early_chain_observed", "early_prefix_reuse_observed", "early_first_logits_compare_observed", "early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed", "early_token_delivery", "early_token_delivery_ms", "early_gpu_worker_rows", "early_first_logits_rejections"):
+        for key in ("ttft_ms", "launch_to_first_token_ms", "early_prompt_admission_rows", "early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_admission_rows", "early_qkv_rows", "early_qkv_graph_admission_rows", "early_qkv_prepared_rows", "early_qkv_published_rows", "early_qkv_reused_rows", "early_qkv_reuse_observed", "early_layer_admission_rows", "early_layer_unsupported_rows", "early_layer_failure_rows", "early_layer_rows", "early_layer_observed", "early_layer_compare_rows", "early_layer_compare_unavailable", "early_layer_compare_observed", "early_layer_reuse_observed", "early_chain_admitted", "early_chain_stop_rows", "early_chain_failures", "early_chain_rows", "early_chain_retained", "early_chain_compare_rows", "early_chain_exact_layers", "early_chain_observed", "early_prefix_reuse_observed", "early_prefix_reused_rows", "early_prefix_reused_layers", "early_prefix_layer_zero_kv_rows", "early_prefix_admission_rows", "early_prefix_lookup_rows", "early_prefix_parameter_rows", "early_prefix_fresh_rejections", "early_first_logits_compare_observed", "early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed", "early_token_delivery", "early_token_delivery_ms", "early_gpu_worker_rows", "early_first_logits_rejections"):
             summaries[name][key] = report.get(key)
         for key in ("striped_host_ms", "adaptive_schedule_completed_bytes", "host_copy_workers_requested", "async_host_copy_observed", "async_host_copy_bytes", "async_host_copy_peak", "async_host_copy_wait_ms", "host_ingress_staged_bytes", "host_ingress_copy_ms", "early_async_acquire_observed"):
             summaries[name][key] = report.get(key)
@@ -220,7 +221,7 @@ def main():
     if a.early_stage != "none":
         baseline, early = reports.get("dma_control", {}), reports.get("dma_early", {})
         ids = baseline.get("tokens") or []
-        required = {"embedding": ["early_prompt_reuse_observed"], "qkv-diagnostic": ["early_prompt_reuse_observed", "early_qkv_observed"], "qkv-reuse": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed"], "layer-compare": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed", "early_layer_observed", "early_layer_compare_observed"], "cpu-chain-compare": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed", "early_layer_observed", "early_layer_compare_observed", "early_chain_observed"], "logits": ["early_first_logits_compare_observed"], "complete": ["early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed"]}[a.early_stage]
+        required = {"embedding": ["early_prompt_reuse_observed"], "qkv-diagnostic": ["early_prompt_reuse_observed", "early_qkv_observed"], "qkv-reuse": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed"], "layer-compare": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed", "early_layer_observed", "early_layer_compare_observed"], "cpu-chain-compare": ["early_prompt_reuse_observed", "early_qkv_observed", "early_qkv_reuse_observed", "early_layer_observed", "early_layer_compare_observed", "early_chain_observed"], "cpu-chain-reuse": ["early_prompt_reuse_observed", "early_qkv_observed", "early_layer_observed", "early_prefix_reuse_observed"], "logits": ["early_first_logits_compare_observed"], "complete": ["early_first_logits_reuse_observed", "early_kv_resident_observed", "early_gpu_worker_observed", "early_token_delivery_observed"]}[a.early_stage]
         same_tokens = bool(ids and ids == early.get("tokens"))
         placement_keys = ("offloaded_layer_rows", "device_local_gpu_bytes", "striped_host_bytes")
         same_placement = all(baseline.get(k) == early.get(k) for k in placement_keys) and bool(baseline.get("device_local_gpu_bytes") and baseline.get("striped_host_bytes"))
@@ -248,6 +249,27 @@ def main():
                         and not early.get("early_chain_failures")
                         and not early.get("early_prefix_reuse_observed"))
             summaries["cpu_chain_qualification"] = {"expected_layers": count, "exact_layers": early.get("early_chain_exact_layers"), "admitted": admitted, "retained": retained, "all_retired_during_ingress": finished == expected, "passed": full}
+            qualified &= full
+        if a.early_stage == "cpu-chain-reuse":
+            count = a.expected_cpu_layers
+            prefix = early.get("early_prefix_reused_rows") or []
+            retired = early.get("early_chain_rows") or []
+            first = early.get("early_layer_rows") or []
+            admitted = early.get("early_chain_admitted") or []
+            n = (early.get("timings") or {}).get("prompt_n")
+            expected_kv = 2 * 1024 * n if n else 0  # DeepSeek Qwen2-32B geometry
+            expected_activation = 5120 * n if n else 0
+            full = bool(n and admitted and all(r["layers"] == count and r["tokens"] == n for r in admitted)
+                        and early.get("early_chain_retained") == [count]
+                        and len(first) == 1 and first[0].get("retired_before_end") and first[0].get("match")
+                        and [r["layer"] for r in retired] == list(range(1, count))
+                        and all(r.get("retired") and r["end_ms"] <= r["ingress_end_ms"] and r["tokens"] == n for r in retired)
+                        and [r["layer"] for r in prefix] == list(range(count))
+                        and all(r["tokens"] == n and r["elements"] == expected_activation and r["kv_elements"] == expected_kv for r in prefix)
+                        and not early.get("early_chain_failures")
+                        and not early.get("early_gpu_layer_requested")
+                        and len(ids) == a.probe_tokens)
+            summaries["cpu_prefix_reuse_qualification"] = {"expected_layers": count, "reused_layers": len(prefix), "expected_kv_elements_per_layer": expected_kv, "passed": full}
             qualified &= full
         summaries["qualification"] = {"stage": a.early_stage, "passed": qualified, "exact_token_ids": same_tokens, "token_count": len(ids), "same_placement": same_placement, "required": {k: bool(early.get(k)) for k in required}, "note": "Single prompt only; no fallback counts as a pass."}
         failed |= not qualified
