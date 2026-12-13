@@ -285,6 +285,12 @@ def main():
             rows.append(row)
             (root/"runs.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
             print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","weight_local_only","host_read_ms","error")}),flush=True)
+            if a.stage == "submit" and rep == 0 and name == "adaptive-256" and not complete:
+                print("STOP: adaptive baseline failed; remaining scheduling variants cannot be compared.",flush=True)
+                print("Baseline engine log:",folder/"server.log",flush=True)
+                print("Baseline report:",report_path,flush=True)
+                print("Partial runs:",root/"runs.json",flush=True)
+                return 1
             time.sleep(a.pause)
     summary = []
     for name, *_ in configs:
