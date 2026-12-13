@@ -1,5 +1,9 @@
 #pragma once
+#ifdef _WIN32
+#include "../memory-fabric/memory-fabric.h"
+#else
 #include "linux-fabric-heap.h"
+#endif
 #include <chrono>
 #include <functional>
 #include <unordered_map>
@@ -35,6 +39,7 @@ public:
         uint64_t scalar=0;
         bytes result_bytes=0;
     };
+#ifndef _WIN32
 private:
     linux_fabric_heap& heap_;
     options opt_;
@@ -103,5 +108,6 @@ public:
         out.total_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();
         return out;
     }
+#endif // Linux CPU paging adapter
 };
 }
