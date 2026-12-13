@@ -37,7 +37,7 @@ def main():
     total=int(meta("num_hidden_layers" if codec else "block_count")); layers=a.layers or total
     eps=float(meta("rms_norm_eps" if codec else "attention.layer_norm_rms_epsilon")); theta=float(meta("rope_theta" if codec else "rope.freq_base"))
     window=int(meta("sliding_window")) if codec else a.rows
-    if not (1<=a.rows<=8 and 1<=layers<=total<=48 and nq%nk==0 and hd%2==0 and eps>0 and theta>0):
+    if not (1<=a.rows<=(32 if a.codes else 8) and 1<=layers<=total<=48 and nq%nk==0 and hd%2==0 and eps>0 and theta>0):
         raise ValueError("unsupported stack geometry")
     index={t["name"]:t for t in ranges.qwen(a.model)["tensors"]}
     prefix_base="tok_dec.pre_tfm" if codec else a.stack
