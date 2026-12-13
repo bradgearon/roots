@@ -25,6 +25,7 @@ struct options {
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
     int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
     bool adaptive_vmm=false,shared_prefetch=false,shared_partial=false,shared_retain=false;
+    int retain_limit_mib=-1;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -37,7 +38,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -49,6 +50,7 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--retain-limit-mib")o.retain_limit_mib=number(v,0,16384);
         else if(k=="--shared-retain")o.shared_retain=number(v,0,1)!=0;
         else if(k=="--shared-partial")o.shared_partial=number(v,0,1)!=0;
         else if(k=="--shared-prefetch")o.shared_prefetch=number(v,0,1)!=0;
@@ -79,8 +81,10 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
-    if(o.shared_retain&&(!o.shared_vmm_mib||o.shared_partial||o.shared_prefetch))
-        throw std::invalid_argument("retention requires shared VMM without prefetch flags");
+    if(o.shared_retain&&!o.shared_vmm_mib)
+        throw std::invalid_argument("retention requires shared VMM");
+    if(o.retain_limit_mib>=0&&!o.shared_retain)
+        throw std::invalid_argument("retain limit requires retention");
     if(o.shared_partial&&!o.shared_vmm_mib)throw std::invalid_argument("partial prefetch requires shared VMM");
     if(o.shared_prefetch&&!o.shared_vmm_mib)throw std::invalid_argument("prefetch requires shared VMM");
     if(o.shared_vmm_mib){
@@ -380,7 +384,7 @@ void interleave(const options& o){
         double prefetch_worker_ms=0,prefetch_wait_ms=0,prefetch_overlap_ms=0;
         live_session* prefetched=nullptr;
         live_session* partial_pending=nullptr;
-        uint64_t partial_backing=0,partial_bytes=0;
+        uint64_t partial_backing=0,partial_bytes=0,partial_pending_bytes=0;
         size_t partial_submitted=0,partial_consumed=0,partial_blocked=0;
         double partial_worker_ms=0,partial_wait_ms=0,partial_overlap_ms=0;
         uint64_t peak=0,retained_reuse=0,forced_restore_bytes=0,actual_restore_bytes=0;
@@ -397,19 +401,28 @@ void interleave(const options& o){
             if(!o.shared_retain&&current!=0&&current!=wanted&&(partial_pending!=session||current!=partial_backing))
                 throw std::runtime_error("unpublished partial selected backing");
             if(current==wanted){
-                if(prefetched==session){++restores;++prefetch_consumed;prefetched=nullptr;}
+                if(prefetched==session){
+                    ++restores;++prefetch_consumed;prefetched=nullptr;
+                    if(o.shared_retain){forced_restore_bytes+=session->logical_charge();actual_restore_bytes+=session->logical_charge();}
+                }
                 else ++hits;
             }
             else{
                 if(o.shared_retain){
-                    const auto logical=session->logical_backed();
+                    const auto prefetched_logical=partial_pending==session?partial_pending_bytes:0;
+                    if(prefetched_logical>session->logical_backed())throw std::runtime_error("prefetch logical extent");
+                    const auto logical=session->logical_backed()-prefetched_logical;
                     if(logical>session->logical_charge())throw std::runtime_error("retained logical extent");
                     if(logical)++retained_requests;
                     retained_reuse+=logical;
                     forced_restore_bytes+=session->logical_charge();
                 }
                 if(occupied>shared_budget-wanted){
-                    if(o.shared_retain)victim->retain_selected(shared_budget-wanted);
+                    if(o.shared_retain){
+                        auto keep=shared_budget-wanted;
+                        if(o.retain_limit_mib>=0)keep=std::min(keep,uint64_t(o.retain_limit_mib)*1048576);
+                        victim->retain_selected(keep);
+                    }
                     else victim->park_selected();
                     ++evictions;
                     occupied=victim->selected_backed();
@@ -418,8 +431,8 @@ void interleave(const options& o){
                 }
                 const auto before=session->restored_bytes();
                 session->resume_selected();++restores;
-                if(o.shared_retain)actual_restore_bytes+=session->restored_bytes()-before;
-                if(partial_pending==session){++partial_consumed;partial_pending=nullptr;partial_backing=0;}
+                if(o.shared_retain)actual_restore_bytes+=session->restored_bytes()-before+(partial_pending==session?partial_pending_bytes:0);
+                if(partial_pending==session){++partial_consumed;partial_pending=nullptr;partial_backing=partial_pending_bytes=0;}
             }
             const auto total=session->selected_backed()+victim->selected_backed();
             if(session->selected_backed()!=wanted||total>shared_budget)
@@ -500,9 +513,10 @@ void interleave(const options& o){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
                 if(o.shared_partial){
                     auto* next=session==&a?&other:&a;
-                    if(!next->done()&&!next->selected_backed()&&
+                    if(!next->done()&&next->selected_backed()<next->selected_charge()&&
                        next->selected_charge()>shared_budget-session->selected_backed()){
-                        const auto capacity=next->partial_plan(shared_budget-session->selected_backed());
+                        const auto previous_backing=next->selected_backed();
+                        const auto capacity=next->partial_plan(shared_budget-session->selected_backed()-previous_backing);
                         if(!capacity)++partial_blocked;
                         else{
                             if(partial_pending)throw std::runtime_error("unconsumed partial prefetch");
@@ -534,11 +548,11 @@ void interleave(const options& o){
                             const auto overlap_end=std::min(result.end,compute_end);
                             if(overlap_end>overlap_start)
                                 partial_overlap_ms+=std::chrono::duration<double,std::milli>(overlap_end-overlap_start).count();
-                            if(!result.bytes||next->selected_backed()!=capacity||
-                               session->selected_backed()+capacity>shared_budget)
+                            if(!result.bytes||next->selected_backed()!=previous_backing+capacity||
+                               session->selected_backed()+next->selected_backed()>shared_budget)
                                 throw std::runtime_error("partial lookahead publication failed");
-                            peak=std::max(peak,session->selected_backed()+capacity);
-                            partial_pending=next;partial_backing=capacity;partial_bytes+=result.bytes;
+                            peak=std::max(peak,session->selected_backed()+next->selected_backed());
+                            partial_pending=next;partial_backing=next->selected_backed();partial_pending_bytes=result.bytes;partial_bytes+=result.bytes;
                             advanced=true;
                         }
                     }

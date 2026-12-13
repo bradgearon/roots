@@ -302,3 +302,17 @@ misses. With two 66 MiB sets, warm rounds at 96 MiB retain one tensor
 (33.33% fewer restoration bytes); 128 MiB retains two (66.67% fewer).
 80 MiB is the no-retention control and 160 MiB is the all-resident control.
 No CUDA translation-unit changes.
+
+### Combined retention and lookahead
+
+The prior mutually exclusive controls can now be combined with
+`--shared-retain 1 --shared-partial 1 --shared-prefetch 1`. Retention
+has priority: prefetch is permitted only into the remaining physical
+capacity, and a retained tensor is never uploaded again. Restoration
+accounting separates actual retained reuse from prefetched uploads.
+For a controlled hybrid test at 128 MiB, use `--retain-limit-mib 22`
+to retain one tensor and leave room to prefetch another. Without the
+limit, the best retention subset is used and no partial prefetch may
+fit; that is expected. The explicit limit is a benchmark control, not
+an automatically optimal policy. Full-set prefetch remains available
+when both sets fit. All original modes remain supported.

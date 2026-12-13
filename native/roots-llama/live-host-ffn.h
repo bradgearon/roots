@@ -253,11 +253,12 @@ public:
     // Caller reserves this capacity before a worker is launched.
     uint64_t partial_plan(uint64_t available)const{
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
-        if(!parking_||!parked_||backed()!=0)return 0;
+        if(!parking_||!parked_)return 0;
+        const auto existing=backed();
         uint64_t planned=0;
-        for(const auto& e:cache_)if(e.physical_charge<=available-planned)
+        for(const auto& e:cache_)if(!roots_cuda_weight_vmm_backed(e.buffer)&&e.physical_charge<=available-planned)
             planned+=e.physical_charge;
-        return planned<used_?planned:0; // whole-set prefetch has its own path
+        return planned<used_-existing?planned:0; // whole-set prefetch has its own path
 #else
         (void)available;return 0;
 #endif
@@ -268,15 +269,16 @@ public:
             throw std::runtime_error("partial VMM reservation changed");
         const auto start=std::chrono::steady_clock::now();
         check_direct();
+        const auto existing=backed();
         uint64_t allocated=0,logical=0;
         for(size_t i=0;i<cache_.size();++i){
             auto& e=cache_[i];
-            if(e.physical_charge>capacity-allocated)continue;
+            if(roots_cuda_weight_vmm_backed(e.buffer)||e.physical_charge>capacity-allocated)continue;
             restore_tensor(i);
             allocated+=e.physical_charge;
             logical+=ggml_nbytes(e.tensor);
         }
-        if(allocated!=capacity||backed()!=capacity||!parked_)
+        if(allocated!=capacity||backed()!=existing+capacity||!parked_)
             throw std::runtime_error("partial VMM backing contract");
         restore_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         return logical;
