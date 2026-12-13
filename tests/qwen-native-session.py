@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Native Qwen recurrent session controller (speaker-embedding mode).
+No qwentts.cpp server, GGML inference, or external service. Python handles
+tokenization, small text/embedding projections and sampling in this first
+integration; native CUDA executes both transformers. Binary worker channels
+are private. Codec integration uses separately warmed native programs.
+"""
+import argparse
+import contextlib
+import importlib.util
+import os
+import pathlib
+import re
+import struct
+import subprocess
+import tempfile
+import time
+import numpy as np
+from gguf import GGUFReader
+import regex
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location("ranges",ROOT/"native/memory-fabric/audio-model-ranges.py")
+ranges=importlib.util.module_from_spec(spec);spec.loader.exec_module(ranges)
+
+class Model:
+    def __init__(self,path):
+        self.path=pathlib.Path(path)
+        self.gg=GGUFReader(str(self.path),"r")
+        self.index={t["name"]:t for t in ranges.qwen(self.path)["tensors"]}
+        self.file=self.path.open("rb")
+    def field(self,key):
+        f=self.gg.get_field(key)
+        if f is None: raise ValueError("missing GGUF field "+key)
+        return f
+    def scalar(self,key):
+        f=self.field(key);return f.parts[f.data[0]].item()
+    def strings(self,key):
+        f=self.field(key);return [bytes(f.parts[i]).decode("utf-8") for i in f.data]
+    def numbers(self,key):
+        f=self.field(key);return [int(f.parts[i].item()) for i in f.data]
+    def tensor(self,name,ids=None):
+        t=self.index[name];shape=tuple(t["shape"])
+        if ids is None:
+            self.file.seek(t["offset"]);raw=self.file.read(t["bytes"])
+            outshape=shape
+        else:
+            if len(shape)!=2 or any(not 0<=i<shape[0] for i in ids): raise ValueError("embedding range")
+            stride=t["bytes"]//shape[0]
+            if stride*shape[0]!=t["bytes"]: raise ValueError("embedding row stride")
+            pieces=[]
+            for i in ids:
+                self.file.seek(t["offset"]+int(i)*stride);pieces.append(self.file.read(stride))
+            raw=b"".join(pieces);outshape=(len(ids),shape[1])
+        fmt=t["dtype"]
+        if fmt=="Q8_0":
+            b=np.frombuffer(raw,dtype=np.dtype([("s","<f2"),("q","i1",(32,))]))
+            v=b["s"].astype(np.float32)[:,None]*b["q"].astype(np.float32)
+        elif fmt=="BF16": v=(np.frombuffer(raw,dtype="<u2").astype("<u4")<<16).view("<f4")
+        elif fmt in ("F32","F16"): v=np.frombuffer(raw,dtype="<f4" if fmt=="F32" else "<f2").astype(np.float32)
+        else: raise ValueError("unsupported tensor "+name+" "+fmt)
+        return v.reshape(outshape)
+    def plan(self,stack,path,capacity):
+        meta=lambda k:self.scalar("qwen3-tts."+stack+"."+k)
+        d=int(meta("embedding_length"));ff=int(meta("feed_forward_length"))
+        nq=int(meta("attention.head_count"));nk=int(meta("attention.head_count_kv"));hd=int(meta("attention.key_length"))
+        layers=int(meta("block_count"));vocab=int(meta("vocab_size"))
+        heads=1 if stack=="talker" else int(self.scalar("qwen3-tts.num_code_groups"))-1
+        with path.open("wb") as out:
+            out.write(struct.pack("<8s9I2f",b"RFQREC1\0",capacity,d,ff,nq,nk,hd,layers,vocab,heads,
+                      float(meta("attention.layer_norm_rms_epsilon")),float(meta("rope.freq_base"))))
+            def norm(name,n):
+                out.write(self.tensor(name).reshape(n).astype("<f4").tobytes())
+            def matrix(name,n,k):
+                t=self.index[name]
+                if tuple(t["shape"])!=(n,k): raise ValueError("matrix geometry "+name)
+                out.write(struct.pack("<IQQ",{"F32":0,"F16":1,"Q8_0":8}[t["dtype"]],t["offset"],t["bytes"]))
+            for i in range(layers):
+                p=f"{stack}.blk.{i}."
+                norm(p+"attn_norm.weight",d)
+                matrix(p+"attn_q.weight",nq*hd,d);matrix(p+"attn_k.weight",nk*hd,d);matrix(p+"attn_v.weight",nk*hd,d)
+                norm(p+"attn_q_norm.weight",hd);norm(p+"attn_k_norm.weight",hd)
+                matrix(p+"attn_output.weight",d,nq*hd)
+                norm(p+"ffn_norm.weight",d)
+                matrix(p+"ffn_gate.weight",ff,d);matrix(p+"ffn_up.weight",ff,d);matrix(p+"ffn_down.weight",d,ff)
+            norm(stack+".output_norm.weight",d)
+            for i in range(heads):
+                matrix("talker.codec_head.weight" if stack=="talker" else f"code_pred.lm_head.{i}.weight",vocab,d)
+        return d,vocab
+
+def read_exact(pipe,n):
+    b=bytearray()
+    while len(b)<n:
+        x=pipe.read(n-len(b))
+        if not x: raise RuntimeError("native worker closed its binary channel")
+        b.extend(x)
+    return bytes(b)
+
+class Recurrent:
+    def __init__(self,exe,model,stack,work,capacity):
+        plan=work/(stack+".plan");self.d,self.vocab=model.plan(stack,plan,capacity)
+        self.log=(work/(stack+".log")).open("wb")
+        self.proc=subprocess.Popen([str(exe),str(model.path),str(plan)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+        try:
+            if read_exact(self.proc.stdout,4)!=b"RQT1": raise RuntimeError("native stack readiness")
+        except BaseException:
+            self.close();raise
+    def reset(self):
+        self.proc.stdin.write(b"R");self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native reset")
+    def step(self,x,head=0):
+        x=np.asarray(x,dtype="<f4").reshape(self.d)
+        self.proc.stdin.write(b"S"+struct.pack("<I",head)+x.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native step")
+        h=np.frombuffer(read_exact(self.proc.stdout,self.d*4),dtype="<f4").copy()
+        scores=np.frombuffer(read_exact(self.proc.stdout,self.vocab*4),dtype="<f4").copy()
+        return h,scores
+    def close(self):
+        try:
+            if self.proc.poll() is None:
+                self.proc.stdin.write(b"Q");self.proc.stdin.flush();self.proc.wait(timeout=5)
+        except (OSError,subprocess.TimeoutExpired):
+            self.proc.kill();self.proc.wait()
+        finally:
+            self.proc.stdin.close();self.proc.stdout.close();self.log.close()
+    def __enter__(self): return self
+    def __exit__(self,*args): self.close()
+
+class BPE:
+    pattern=regex.compile(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|\s?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+    def __init__(self,model):
+        self.vocab={t:i for i,t in enumerate(model.strings("tokenizer.ggml.tokens"))}
+        self.merges={tuple(m.split(" ",1)):i for i,m in enumerate(model.strings("tokenizer.ggml.merges"))}
+        keep=list(range(33,127))+list(range(161,173))+list(range(174,256))
+        rem=[b for b in range(256) if b not in keep]
+        self.bytes={b:chr(b) for b in keep};self.bytes.update({b:chr(256+i) for i,b in enumerate(rem)})
+    def encode(self,text):
+        ids=[]
+        for chunk in self.pattern.findall(text):
+            parts=[self.bytes[b] for b in chunk.encode("utf-8")]
+            while len(parts)>1:
+                candidates=[(self.merges.get((parts[i],parts[i+1]),10**12),i) for i in range(len(parts)-1)]
+                rank,i=min(candidates)
+                if rank==10**12: break
+                parts[i:i+2]=[parts[i]+parts[i+1]]
+            ids.extend(self.vocab[p] for p in parts)
+        return ids
+
+class Acoustic:
+    def __init__(self,exe,model,voice,work,capacity=512):
+        self.model=model;self.voice=np.asarray(voice,dtype=np.float32).reshape(-1)
+        self.stack=contextlib.ExitStack()
+        try:
+            self.talker=self.stack.enter_context(Recurrent(exe,model,"talker",work,capacity))
+            self.pred=self.stack.enter_context(Recurrent(exe,model,"code_pred",work,16))
+            if self.voice.size!=self.talker.d or not np.isfinite(self.voice).all(): raise ValueError("voice embedding width")
+            self.bpe=BPE(model)
+            self.text1=model.tensor("talker.text_proj.fc1.weight");self.text1b=model.tensor("talker.text_proj.fc1.bias")
+            self.text2=model.tensor("talker.text_proj.fc2.weight");self.text2b=model.tensor("talker.text_proj.fc2.bias")
+            self.tables=[model.tensor("talker.codec_embd.weight")]+[model.tensor(f"code_pred.codec_embd.{g}.weight") for g in range(15)]
+            self.mtp=model.tensor("code_pred.mtp_proj.weight") if "code_pred.mtp_proj.weight" in model.index else None
+            self.mtpb=model.tensor("code_pred.mtp_proj.bias") if "code_pred.mtp_proj.bias" in model.index else 0
+            self.cs={k:int(model.scalar("qwen3-tts.codec."+k+"_id")) for k in ("pad","bos","eos","think","nothink","think_bos","think_eos")}
+            self.ts={k:int(model.scalar("qwen3-tts.text.tts_"+k+"_id")) for k in ("pad","bos","eos")}
+            self.special={k:self.project([v])[0] for k,v in self.ts.items()}
+            self.languages=dict(zip(model.strings("qwen3-tts.codec.language_names"),model.numbers("qwen3-tts.codec.language_ids")))
+            self.capacity=capacity
+        except BaseException:
+            self.stack.close();raise
+    def project(self,ids):
+        x=self.model.tensor("talker.text_embd.weight",ids)
+        h=x@self.text1.T+self.text1b
+        h=h/(1+np.exp(-np.clip(h,-80,80)))
+        return (h@self.text2.T+self.text2b).astype(np.float32)
+    def prompt(self,text,language):
+        role=[self.bpe.vocab["<|im_start|>"]]+self.bpe.encode("assistant\n")
+        if len(role)!=3: raise ValueError("unexpected Qwen role tokenization")
+        ids=self.bpe.encode(text)
+        if not ids: raise ValueError("empty text")
+        c=self.cs;t=self.special;table=self.tables[0]
+        prefix=[c["nothink"],c["think_bos"],c["think_eos"]] if language=="auto" else [c["think"],c["think_bos"],self.languages[language],c["think_eos"]]
+        rows=list(self.project(role))
+        rows.extend(t["pad"]+table[i] for i in prefix)
+        rows.extend((t["pad"]+self.voice,t["bos"]+table[c["pad"]]))
+        rows.extend(self.project(ids)+table[c["pad"]])
+        rows.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
+        return rows
+    def bridge(self,x):
+        return x if self.mtp is None else (x@self.mtp.T+self.mtpb).astype(np.float32)
+    @staticmethod
+    def sample(scores,rng,temp=.9,topk=50,repeat=None):
+        z=scores.astype(np.float64).copy()
+        if repeat:
+            for k in set(repeat):
+                z[k]=z[k]/1.05 if z[k]>0 else z[k]*1.05
+        if temp<=0: return int(z.argmax())
+        indices=np.argpartition(z,-min(topk,len(z)))[-min(topk,len(z)):]
+        p=np.exp((z[indices]-z[indices].max())/temp);p/=p.sum()
+        return int(rng.choice(indices,p=p))
+    def generate(self,text,language="english",max_frames=128,seed=42):
+        prompt=self.prompt(text,language)
+        if len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
+        self.talker.reset();rng=np.random.default_rng(seed);frames=[];seen=[]
+        for x in prompt: h,scores=self.talker.step(x)
+        start=time.perf_counter();first=None
+        for i in range(max_frames):
+            eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score
+            c0=self.sample(scores,rng,repeat=seen)
+            if c0==eos: break
+            if not 0<=c0<2048: raise RuntimeError("reserved acoustic code selected")
+            seen.append(c0);codes=[c0]
+            self.pred.reset()
+            self.pred.step(self.bridge(h),0)
+            _,p=self.pred.step(self.bridge(self.tables[0][c0]),0)
+            for g in range(15):
+                code=self.sample(p,rng);codes.append(code)
+                if g<14: _,p=self.pred.step(self.bridge(self.tables[g+1][code]),g+1)
+            frames.append(codes)
+            if first is None: first=(time.perf_counter()-start)*1000
+            next_x=self.special["pad"].copy()
+            for g,code in enumerate(codes): next_x+=self.tables[g][code]
+            h,scores=self.talker.step(next_x)
+        return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,acoustic_ms=(time.perf_counter()-start)*1000)
+    def close(self): self.stack.close()
+    def __enter__(self): return self
+    def __exit__(self,*args): self.close()
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--exe",type=pathlib.Path,required=True)
+    p.add_argument("--model",type=pathlib.Path,required=True)
+    p.add_argument("--voice",type=pathlib.Path,required=True,help="private native speaker embedding F32")
+    p.add_argument("--work",type=pathlib.Path,required=True)
+    p.add_argument("--text",default="Hello, welcome to the light.")
+    p.add_argument("--frames",type=int,default=64)
+    p.add_argument("--output",type=pathlib.Path,required=True,help="private generated frame-major int32 codes")
+    a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
+    model=Model(a.model);voice=np.fromfile(a.voice,dtype="<f4")
+    start=time.perf_counter()
+    with Acoustic(a.exe,model,voice,a.work) as engine:
+        # A real utterance exercises both recurrent stacks and every predictor
+        # head, then the next request resets only request-specific KV length.
+        warm,_=engine.generate("Hello.",max_frames=2,seed=3)
+        if not len(warm): raise RuntimeError("warmup produced no acoustic frames")
+        print(f"qwen_acoustic_ready=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
+        codes,stats=engine.generate(a.text,max_frames=a.frames)
+        if not len(codes): raise RuntimeError("no acoustic frames")
+        codes.astype("<i4").tofile(a.output)
+        print(f"qwen_acoustic_generated=yes frames={len(codes)} codebooks=16 first_code_ms={stats['first_code_ms']:.3f} acoustic_ms={stats['acoustic_ms']:.3f}",flush=True)
+
+if __name__=="__main__":
+    main()
