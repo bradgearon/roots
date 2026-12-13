@@ -31,6 +31,7 @@ struct command {
     size_t aot_instruction_count=0;
     a::affine aot_affine{};
     size_t descriptor_count=0;
+    bool parameter=false; // library-owned persistent buffer; never a native pointer
     bool aot_graph=false;
     uint32_t graph_opcode=0,graph_mul=0,graph_add=0,graph_slot=0;
     a::matrix_shape shape{};
@@ -58,7 +59,7 @@ inline bool valid_name(std::string_view s) {
     for(char c:s)if(!alpha(c)&&!(c>='0'&&c<='9'))return false;
     return true;
 }
-inline plan compile(std::string_view source,uint64_t budget,const catalog* published=nullptr) {
+inline plan compile(std::string_view source,uint64_t budget,const catalog* published=nullptr,bool allow_parameters=false) {
     if(source.size()>max_source||!budget||source.find('\0')!=std::string_view::npos)
         throw std::invalid_argument("invalid source or budget");
     struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;uint64_t segment=0,charge=0,write_offset=0,write_length=0;};
@@ -68,6 +69,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
     size_t chain_id=0,stage_id=0,stage_start=0,stage_descriptors=0,chain_descriptors=0,chain_start=0;
     size_t batch_id=0,batch_start=0,batch_descriptors=0,block_start=0;
     std::unordered_map<std::string,object> live;
+    std::unordered_map<std::string,uint64_t> parameters;
     plan out;uint64_t used=0;size_t line_no=0;
     std::unordered_map<std::string,size_t> registers;
     auto reg_get=[&](const std::string& name){auto i=registers.find(name);if(i==registers.end())throw std::invalid_argument("undefined register");return i->second;};
@@ -137,7 +139,11 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(o.write_length&&(offset<o.write_offset||offset-o.write_offset>o.write_length||n>o.write_length-(offset-o.write_offset)))
                     throw std::invalid_argument("outside declared writable range");
             };
-            if(t[0]=="alloc"||t[0]=="alloc.segmented"){
+            if(t[0]=="alloc"||t[0]=="alloc.segmented"||t[0]=="param"){
+                c.parameter=t[0]=="param";
+                if(c.parameter&&(!allow_parameters||published||out.commands.size()!=parameters.size()))
+                    throw std::invalid_argument("param requires library compilation and a declaration prefix");
+                if(parameters.contains(c.x))throw std::invalid_argument("parameter names cannot be reused");
                 const bool segmented=t[0]=="alloc.segmented";
                 exact(segmented?4:3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
                 if(segmented){
@@ -148,7 +154,9 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 }
                 if(!count||c.size>budget-reserved-used||live.size()==max_live||live.contains(c.x))
                     throw std::invalid_argument("allocation size, budget, count or duplicate name");
-                live.emplace(c.x,object{c.size,false,false,{},{},c.segment,c.size,0,0});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
+                live.emplace(c.x,object{c.size,c.parameter,false,{},{},c.segment,c.parameter?0:c.size,0,0});
+                if(c.parameter)parameters.emplace(c.x,c.size);
+                used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
             }else if(t[0]=="fill"){
                 exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=writable(c.x).bytes;check_write(get(c.x),0,c.size);get(c.x).initialized=true;
             }else if(t[0]=="exec"||t[0]=="repeat"||t[0]=="exec.range"){
@@ -203,7 +211,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(ranged)range(c.size);
                 c.value=number(t[ranged?4:2],c.code==op::check?UINT32_MAX:UINT64_MAX);
             }else if(t[0]=="free"){
-                exact(2);c.code=op::free;used-=writable(c.x).charge;live.erase(c.x);
+                exact(2);c.code=op::free;c.parameter=parameters.contains(c.x);used-=writable(c.x).charge;live.erase(c.x);
             }else if(t[0]=="publish"){
                 exact(3);c.code=op::publish;c.y=t[2];
                 if(!published||!valid_name(c.y)||published->contains(c.y)||published->size()>=max_live||live.size()!=1)
