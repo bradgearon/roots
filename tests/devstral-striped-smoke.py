@@ -48,6 +48,7 @@ def main():
     p.add_argument("--execution-slots-mib",type=int,default=0,help="Persistent device-local execution pool budget in MiB (0 disables)")
     p.add_argument("--independent-dma",action="store_true",help="Use slot retirement events and transfer timeline instead of broad prefetch fences")
     p.add_argument("--gpu-retirement",action="store_true",help="Enqueue GPU-side slot-reuse dependencies rather than blocking the scheduler CPU")
+    p.add_argument("--retained-weights-mib",type=int,default=0,help="Reserve this portion of the execution pool for immutable retained weights")
     p.add_argument("--cross-split-group",action="store_true",help="Group eligible copies across consumer splits")
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
     p.add_argument("--threads",type=int,default=0)
@@ -65,6 +66,10 @@ def main():
     p.add_argument("--out",type=Path)
     a=p.parse_args()
     if a.gpu_retirement and not a.independent_dma: p.error("GPU retirement requires --independent-dma")
+    if not 0<=a.retained_weights_mib<a.execution_slots_mib and a.retained_weights_mib:
+        p.error("retained weight budget must be nonnegative and smaller than the execution pool")
+    if a.retained_weights_mib and not a.gpu_retirement:
+        p.error("retained weights require --gpu-retirement")
     size_max=(1 << (8*struct.calcsize("P")))-1
     mib_max=size_max//(1024*1024)
     if not 0<=a.execution_slots_mib<=mib_max or (a.independent_dma and not a.execution_slots_mib):
@@ -120,6 +125,7 @@ def main():
                WDS_NVME_EXECUTION_SLOTS_MIB=str(a.execution_slots_mib),
                WDS_NVME_INDEPENDENT_DMA="1" if a.independent_dma else "0",
                WDS_NVME_GPU_RETIREMENT="1" if a.gpu_retirement else "0",
+               WDS_NVME_RETAINED_WEIGHTS_MIB=str(a.retained_weights_mib),
                WDS_NVME_CROSS_SPLIT_GROUP="1" if a.cross_split_group else "0")
     if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
@@ -274,6 +280,17 @@ def main():
     request_text=raw[offset:].decode("utf-8",errors="replace") if "ready_ms" in report else ""
     waits=re.findall(r"roots inference scheduler waits: retirement_us=(\d+) broad_us=(\d+) broad_calls=(\d+)",request_text)
     retire=re.findall(r"roots inference GPU retirement: signals=(\d+) dependencies=(\d+)",request_text)
+    report["retained_weights_mib"]=a.retained_weights_mib
+    retained_alloc=re.findall(r"roots inference retained allocation: bytes=(\d+) total_bytes=(\d+) tensor=([^\r\n]+)",text)
+    retained=re.findall(r"roots inference retained weights: hits=(\d+) saved_bytes=(\d+) fills=(\d+)",request_text)
+    report["retained_weight_capacity_bytes"]=max((int(row[1]) for row in retained_alloc),default=0)
+    report["retained_weight_tensors"]=sorted(set(row[2] for row in retained_alloc))
+    report["retained_weight_hits"]=sum(int(row[0]) for row in retained)
+    report["retained_weight_saved_bytes"]=sum(int(row[1]) for row in retained)
+    report["retained_weight_fills"]=sum(int(row[2]) for row in retained)
+    report["retained_weights_observed"]=bool(report["retained_weight_hits"])
+    if a.retained_weights_mib and not report["retained_weights_observed"]:
+        report["retained_weights_warning"]="Retained budget requested but no cache hits observed."
     report["gpu_retirement_requested"]=a.gpu_retirement
     report["gpu_retirement_signals"]=sum(int(row[0]) for row in retire)
     report["gpu_retirement_dependencies"]=sum(int(row[1]) for row in retire)

@@ -1865,3 +1865,183 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-retirement-report-v1' @'
         // roots-slot-retirement-report-v1
         fprintf(stderr,"roots inference GPU retirement: signals=%zu dependencies=%zu\n",roots_gpu_retire_signals,roots_gpu_retire_dependencies);
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-slot-fields-v1' @'
+    uint64_t retirement_ticket=0; // roots-slot-retirement-ticket-field-v1
+};
+'@ @'
+    uint64_t retirement_ticket=0; // roots-slot-retirement-ticket-field-v1
+    // roots-retained-slot-fields-v1: immutable model tensor identity.
+    // A reserved slot cannot be used as rolling scratch.
+    const ggml_tensor * retained_src=nullptr;
+    ggml_backend_buffer_t retained_buffer=nullptr;
+    const void * retained_data=nullptr;
+    size_t retained_bytes=0;
+    uint64_t retained_ticket=0;
+};
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-pool-budget-v1' @'
+    size_t bytes=0, budget=0;
+    size_t waits=0;
+'@ @'
+    size_t bytes=0, budget=0;
+    size_t retained_budget=0, retained_capacity=0; // roots-retained-pool-budget-v1
+    size_t waits=0;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-identity-v1' @'
+static roots_execution_slot * roots_find_slot
+'@ @'
+// roots-retained-identity-v1: opt-in for immutable model weights only.
+// The original model and its backing buffer must outlive this scheduler.
+static size_t roots_retained_budget() {
+    return roots_gpu_retirement()?roots_mib_env("WDS_NVME_RETAINED_WEIGHTS_MIB"):0;
+}
+static bool roots_retained_matches(const roots_execution_slot & slot,const ggml_tensor * src) {
+    return src && slot.retained_src==src && slot.retained_buffer==src->buffer &&
+        slot.retained_data==src->data && slot.retained_bytes==ggml_nbytes(src) &&
+        roots_lookahead_weight(src);
+}
+static roots_execution_slot * roots_find_slot
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-bind-signature-v1' @'
+static bool roots_slot_bind(ggml_backend_sched_t sched,ggml_tensor * dst,int backend_id,int producer,int consumer) {
+'@ @'
+static bool roots_slot_bind(ggml_backend_sched_t sched,ggml_tensor * dst,int backend_id,int producer,int consumer,const ggml_tensor * src) { // roots-retained-bind-signature-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-budget-init-v1' @'
+        sched->roots_slots->budget=budget;
+    }
+    auto & pool=*sched->roots_slots;
+    if (pool.budget!=budget) return false; // fixed for this scheduler's lifetime
+    roots_execution_slot * chosen=nullptr;
+    for (auto & slot:pool.slots)
+        if (slot.backend_id==backend_id && slot.last_consumer<producer && slot.capacity>=needed &&
+            (!chosen || slot.capacity<chosen->capacity)) chosen=&slot;
+    if (!chosen) {
+        // roots-configurable-slot-count-v1: byte budget and allocator decide.
+        if (needed>pool.budget-pool.bytes) return false;
+'@ @'
+        sched->roots_slots->budget=budget;
+        sched->roots_slots->retained_budget=std::min(roots_retained_budget(),budget);
+    }
+    auto & pool=*sched->roots_slots;
+    if (pool.budget!=budget || pool.retained_budget!=std::min(roots_retained_budget(),budget)) return false;
+    // roots-retained-budget-init-v1: reserve cache and rolling portions
+    // of the SAME pool. Never let an immutable slot alias rolling scratch.
+    roots_execution_slot * chosen=nullptr;
+    bool retain=false;
+    if (pool.retained_budget && roots_lookahead_weight(src) && ggml_is_contiguous(src)) {
+        for (auto & slot:pool.slots) {
+            if (slot.backend_id==backend_id && slot.last_consumer==-1 && slot.capacity>=needed &&
+                roots_retained_matches(slot,src)) { chosen=&slot;retain=true;break; }
+        }
+        if (!chosen && needed<=pool.retained_budget-pool.retained_capacity) retain=true;
+    }
+    if (!chosen && !retain) for (auto & slot:pool.slots)
+        if (!slot.retained_src && slot.backend_id==backend_id && slot.last_consumer<producer &&
+            slot.capacity>=needed && (!chosen || slot.capacity<chosen->capacity)) chosen=&slot;
+    if (!chosen) {
+        const size_t remaining=retain ? pool.retained_budget-pool.retained_capacity :
+            (pool.budget-pool.retained_budget)-(pool.bytes-pool.retained_capacity);
+        // roots-configurable-slot-count-v1: byte budget and allocator decide.
+        if (needed>remaining || needed>pool.budget-pool.bytes) return false;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-capacity-check-v1' @'
+        if (!buffer || !local(buffer,nullptr,&capacity) || capacity<needed || capacity>pool.budget-pool.bytes) {
+'@ @'
+        if (!buffer || !local(buffer,nullptr,&capacity) || capacity<needed || capacity>remaining || capacity>pool.budget-pool.bytes) { // roots-retained-capacity-check-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-reserve-v1' @'
+        chosen=&pool.slots.back();
+        fprintf(stderr,"roots inference execution pool: slots=%zu bytes=%zu\n",pool.slots.size(),pool.bytes);
+'@ @'
+        chosen=&pool.slots.back();
+        // roots-retained-reserve-v1: retain only the exact source; no LRU
+        // eviction, no reuse of a reserved buffer for other tensors.
+        if (retain) {
+            chosen->retained_src=src;
+            chosen->retained_buffer=src->buffer;
+            chosen->retained_data=src->data;
+            chosen->retained_bytes=ggml_nbytes(src);
+            pool.retained_capacity+=capacity;
+            fprintf(stderr,"roots inference retained allocation: bytes=%zu total_bytes=%zu tensor=%s\n",
+                capacity,pool.retained_capacity,src->name);
+        }
+        fprintf(stderr,"roots inference execution pool: slots=%zu bytes=%zu\n",pool.slots.size(),pool.bytes);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-bind-source-v1' @'
+                    else if (roots_slot_bind(sched,dst,target.backend_id,producer,consumer)) bound++;
+'@ @'
+                    else if (roots_slot_bind(sched,dst,target.backend_id,producer,consumer,src)) bound++; // roots-retained-bind-source-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-counters-v1' @'
+    size_t roots_gpu_retire_signals=0,roots_gpu_retire_dependencies=0; // roots-slot-retirement-counters-v1
+'@ @'
+    size_t roots_gpu_retire_signals=0,roots_gpu_retire_dependencies=0; // roots-slot-retirement-counters-v1
+    size_t roots_retained_hits=0,roots_retained_saved=0,roots_retained_fills=0; // roots-retained-counters-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-demand-v1' @'
+                    roots_wait_slot(sched,tensor_copy(split->inputs[input_id],split_backend_id,sched->cur_copy));
+                    ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+'@ @'
+                    auto * dst=tensor_copy(split->inputs[input_id],split_backend_id,sched->cur_copy);
+                    roots_wait_slot(sched,dst);
+                    // roots-retained-demand-v1: ordinary fallback is not
+                    // ticketed, so it must never publish cache validity.
+                    if (auto * slot=roots_find_slot(sched,dst)) slot->retained_ticket=0;
+                    ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-publish-v1' @'
+                    for (size_t k=0;k<accepted;++k)
+                        roots_tickets[consumers[k]]=std::max(roots_tickets[consumers[k]],ticket);
+'@ @'
+                    for (size_t k=0;k<accepted;++k) {
+                        roots_tickets[consumers[k]]=std::max(roots_tickets[consumers[k]],ticket);
+                        // roots-retained-publish-v1: a cache hit may depend
+                        // on an in-flight fill, so retain the DMA ticket.
+                        auto * slot=roots_find_slot(sched,dsts[k]);
+                        if (slot && roots_retained_matches(*slot,srcs[k])) {
+                            slot->retained_ticket=ticket;
+                            roots_retained_fills++;
+                        }
+                    }
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-hit-v1' @'
+                    if (alias) continue;
+                    // roots-slot-mixed-batch-v1:
+'@ @'
+                    if (alias) continue;
+                    // roots-retained-hit-v1: do not issue a second copy.
+                    // The consumer still waits on the original fill ticket.
+                    auto * retained=roots_find_slot(sched,dst);
+                    if (retained && retained->retained_ticket && roots_retained_matches(*retained,src)) {
+                        roots_ready_by_split[target_id].push_back(src);
+                        roots_tickets[target_id]=std::max(roots_tickets[target_id],retained->retained_ticket);
+                        roots_retained_hits++;
+                        roots_retained_saved+=ggml_nbytes(src);
+                        continue;
+                    }
+                    // roots-slot-mixed-batch-v1:
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-retained-report-v1' @'
+    if (roots_issued) {
+        fprintf(stderr, "roots inference lookahead: copies=%zu bytes=%zu\n", roots_issued, roots_bytes);
+'@ @'
+    if (roots_issued || roots_retained_hits) {
+        // roots-retained-report-v1: saved bytes are never counted as DMA.
+        fprintf(stderr,"roots inference retained weights: hits=%zu saved_bytes=%zu fills=%zu\n",
+            roots_retained_hits,roots_retained_saved,roots_retained_fills);
+        fprintf(stderr, "roots inference lookahead: copies=%zu bytes=%zu\n", roots_issued, roots_bytes);
+'@
