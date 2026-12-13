@@ -27,11 +27,18 @@ struct command {
     std::string x,y,z,generation;
     uint64_t value=0, size=0, offset=0, segment=0, copy_bytes=0, write_length=0;
     std::vector<a::instruction> instructions;
+    // Only trusted AOT initializers populate this; source validation is unchanged.
+    size_t aot_instruction_count=0;
+    a::affine aot_affine{};
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
     size_t line=0,batch=0,chain=0,stage=0;
     size_t rd=0,ra=0,rb=0;
 };
+inline a::affine affine_coefficients(const command& c){
+    return c.aot_instruction_count?c.aot_affine:a::compile(c.instructions);
+}
+inline size_t instruction_count(const command& c){return c.aot_instruction_count?c.aot_instruction_count:c.instructions.size();}
 struct plan {std::vector<command> commands;uint64_t peak_bytes=0;size_t expanded=0;};
 inline uint64_t number(std::string_view s,uint64_t limit=UINT64_MAX) {
     uint64_t n=0;int base=10;
