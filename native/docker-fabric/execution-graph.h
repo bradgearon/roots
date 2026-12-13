@@ -30,7 +30,7 @@ inline graph_plan graph(const plan& p){
         const auto code=p.commands[i].code;
         const bool life=code==op::alloc||code==op::free||code==op::acquire||code==op::release||code==op::publish||code==op::destroy;
         if((code==op::publish||code==op::destroy)&&!widths.empty())w=widths.size();
-        if(life&&has_lifecycle)w=lifecycle+1;
+        if(life&&has_lifecycle)w=std::max(w,lifecycle+1);
         for(std::size_t j=0;j<i;++j){
             bool hazard=false;
             for(const auto& a:current)for(const auto& b:spans[j])if(conflicts(a,b))hazard=true;
