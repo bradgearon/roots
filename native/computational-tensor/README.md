@@ -365,3 +365,38 @@ The worker compares feedback and closed-loop on the original 36-token
 decoder test and on a separate expanded 96-token teacher-forced test.
 These are still stock-matmul delta-injection diagnostics, not actual
 replacement, full-model inference, or a guarantee of generalization.
+
+## Four follow-on milestones: mixed rate, RFF1, resident GPU FFN, decoder replacement
+
+1. The existing encoder retains bounded RVQ candidates. A multiple-choice
+   Lagrange search reallocates bits among gate/up tiles within the original
+   closed-loop RVQ byte budget, preserving closed-loop down tiles. Candidate
+   scores are weight-count-weighted squared relative errors on reserved
+   calibration rows, not true end-to-end distortion. Unchanged closed tiles
+   remain candidates. Compare both tiers on the expanded decoder test;
+   a better proxy need not improve logits.
+2. RFF1 is a bounded, explicit little-endian executable program image for
+   separate gate/up/down projections. It persists RCP page directories,
+   dictionaries and payloads, verifies a file checksum, checks every stream
+   and validates exact canonical tiling coverage. Only supported, observed
+   GLU activation graphs with matching gate/up inputs are packaged. FNV
+   detects accidental corruption, not adversarial modifications. No original
+   GGUF or dense weight tensor is needed to load or run RFF1. The raw RVQ
+   allocation budget excludes archive overhead; actual RFF1 bytes/bpw are
+   reported separately. The file cap is 256 MiB for this bounded experiment.
+3. rct-ffn-executable runs all gate/up/down tiles, sums column tiles on
+   device, computes the observed GLU, and captures the whole FFN into one
+   CUDA Graph. FP32 intermediate activations remain device resident. Test
+   CPU packed-reference parity, exact ordinary/graph parity, corrupt image
+   rejection, and counters using captured real activations. No stock model
+   or llama dependency in this executable.
+4. compare-native uses the RFF1 CPU executor to replace the complete stock
+   down matmul output with the complete compressed FFN's output. The
+   candidate only receives the stock FFN input and compressed file; it does
+   not use dense/original projection weights or subtract stock results.
+   The pinned diagnostic callback still executes stock FFN operations and
+   retains stock allocations, so this is not a live backend replacement
+   or inference throughput benchmark. Expanded teacher-forced decoder
+   metrics remain small-sample tests. If the observed activation graph
+   is unsupported, RFF1 qualification explicitly skips rather than guessing.
+   Actual MoE route capture still requires an eligible local model.

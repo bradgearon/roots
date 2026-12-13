@@ -3,6 +3,7 @@
 #include "resident-graph.h"
 #include "fabric-paged.h"
 #include "expert-pipeline.h"
+#include "ffn-executable.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
@@ -653,4 +654,101 @@ ExpertPipelineResult run_expert_pipeline(const std::vector<ImageSource>& experts
     });
     return result;
 }
+}
+
+namespace roots::rct::assembly {
+namespace {
+__global__ void ffn_accumulate(float* dst,const float* src,unsigned n){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dst[i]+=src[i];
+}
+__global__ void ffn_glu(float* gate,const float* up,unsigned n,Gate kind){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
+    float v=gate[i],g=0;
+    switch(kind){
+        case Gate::silu:g=v/(1+expf(-v));break;
+        case Gate::gelu:g=.5f*v*(1+tanhf(.7978845608028654f*v*(1+.044715f*v*v)));break;
+        case Gate::gelu_erf:g=.5f*v*(1+erff(v*.7071067811865475f));break;
+        case Gate::relu:g=fmaxf(0,v);break;
+    }
+    gate[i]=g*up[i];
+}
+}
+struct ResidentFfn::Impl{
+    unsigned hidden,inner;Gate kind;int device;GraphMetrics m;
+    StreamOwner stream;
+    struct Entry{Projection role;unsigned row,col;std::unique_ptr<ResidentWeights> w;};
+    std::vector<Entry> tiles;
+    Device<float> input,gate,up,output,tmp,lut,rlut;
+    GraphOwner graph;
+    Impl(const FfnProgram& p,std::size_t budget,int dev):hidden(p.hidden),inner(p.inner),kind(p.activation),device(dev){
+        auto start=Clock::now();
+        auto weights=validate_ffn(p,budget);unsigned nl=0,nr=0,mr=0;
+        for(const auto& t:p.tiles){auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());if(s.corrections)nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);}
+        auto scratch=sizeof(float)*(std::size_t(2)*hidden+std::size_t(2)*inner+mr+nl+nr);
+        if(scratch>budget-weights)throw std::length_error("RFF1 GPU budget");
+        std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
+        if(weights>free||scratch>free-weights)throw std::length_error("RFF1 VRAM capacity");
+        for(const auto& t:p.tiles)tiles.push_back({t.role,t.row,t.col,std::make_unique<ResidentWeights>(t.object)});
+        input.alloc(hidden);output.alloc(hidden);gate.alloc(inner);up.alloc(inner);tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);
+        m.weight_resident_bytes=m.weight_upload_bytes=weights;m.scratch_bytes=scratch;m.bind_ms=host_ms(start);
+        start=Clock::now();bool capturing=false;
+        try{
+            ck(cudaMemsetAsync(input.p,0,hidden*sizeof(float),stream.p));
+            submit();ck(cudaGetLastError());ck(cudaStreamSynchronize(stream.p));
+            ck(cudaStreamBeginCapture(stream.p,cudaStreamCaptureModeThreadLocal));capturing=true;
+            submit();ck(cudaGetLastError());
+            auto status=cudaStreamEndCapture(stream.p,&graph.graph);capturing=false;ck(status);
+            ck(cudaGraphInstantiate(&graph.exec,graph.graph,0));m.capture_ms=host_ms(start);
+        }catch(...){
+            if(capturing){cudaGraph_t abandoned=nullptr;(void)cudaStreamEndCapture(stream.p,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);}
+            if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
+        }
+    }
+    void projection(Projection role,const float* x,float* y,unsigned n){
+        ck(cudaMemsetAsync(y,0,n*sizeof(float),stream.p));
+        for(const auto& t:tiles)if(t.role==role){
+            const auto& o=*t.w;auto s=o.s;const auto* v=x+t.col;
+            float_lut<<<(s.groups()*s.entries()+255)/256,256,0,stream.p>>>(o.d.p,v,lut.p,s.groups(),s.entries());
+            if(s.corrections)float_lut<<<(s.groups()*16+255)/256,256,0,stream.p>>>(o.rd.p,v,rlut.p,s.groups(),16);
+            if(s.bits==4){
+                if(s.corrections==64)project_launch<4,true>(o,lut.p,rlut.p,tmp.p,false,stream.p);
+                else project_launch<4,false>(o,lut.p,rlut.p,tmp.p,false,stream.p);
+            }else{
+                if(s.corrections==64)project_launch<5,true>(o,lut.p,rlut.p,tmp.p,false,stream.p);
+                else project_launch<5,false>(o,lut.p,rlut.p,tmp.p,false,stream.p);
+            }
+            ffn_accumulate<<<(s.rows+255)/256,256,0,stream.p>>>(y+t.row,tmp.p,s.rows);
+        }
+    }
+    void submit(){
+        projection(Projection::gate,input.p,gate.p,inner);projection(Projection::up,input.p,up.p,inner);
+        ffn_glu<<<(inner+255)/256,256,0,stream.p>>>(gate.p,up.p,inner,kind);
+        projection(Projection::down,gate.p,output.p,hidden);
+    }
+    ~Impl(){(void)cudaSetDevice(device);if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();}
+};
+ResidentFfn::ResidentFfn(const FfnProgram& p,std::size_t budget){
+    const int dev=choose_5080();ck(cudaSetDevice(dev));p_=std::make_unique<Impl>(p,budget,dev);
+}
+ResidentFfn::~ResidentFfn()=default;
+GraphRun ResidentFfn::run(const std::vector<float>& input,unsigned repeat,bool replay){
+    auto& g=*p_;ffn_require(input.size()==g.hidden&&repeat&&repeat<=10000,"RFF1 GPU request");
+    for(float x:input)ffn_require(std::isfinite(x),"RFF1 GPU input");
+    ck(cudaSetDevice(g.device));GraphRun result;result.output.resize(g.hidden);Event begin,end;
+    try{
+        ck(cudaMemcpyAsync(g.input.p,input.data(),input.size()*sizeof(float),cudaMemcpyHostToDevice,g.stream.p));
+        g.m.activation_upload_bytes+=input.size()*sizeof(float);
+        ck(cudaEventRecord(begin.e,g.stream.p));
+        for(unsigned i=0;i<repeat;++i){
+            if(replay){ck(cudaGraphLaunch(g.graph.exec,g.stream.p));++g.m.graph_launches;}
+            else{g.submit();ck(cudaGetLastError());++g.m.ordinary_launches;}
+            ++g.m.submissions;
+        }
+        ck(cudaEventRecord(end.e,g.stream.p));result.mean_device_ms=elapsed(begin,end)/repeat;
+        ck(cudaMemcpyAsync(result.output.data(),g.output.p,result.output.size()*sizeof(float),cudaMemcpyDeviceToHost,g.stream.p));
+        ck(cudaStreamSynchronize(g.stream.p));g.m.output_download_bytes+=result.output.size()*sizeof(float);
+    }catch(...){if(cudaStreamSynchronize(g.stream.p)!=cudaSuccess)std::abort();throw;}
+    for(float v:result.output)ffn_require(std::isfinite(v),"RFF1 GPU output");return result;
+}
+GraphMetrics ResidentFfn::metrics()const{return p_->m;}
 }

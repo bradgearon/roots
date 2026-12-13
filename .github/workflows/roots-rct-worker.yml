@@ -65,7 +65,7 @@ jobs:
           set "RCT_CMAKE=cmake"
           if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCT_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
           "%RCT_CMAKE%" -S native/computational-tensor -B "%RCT_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
-          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench rct-refine-bench rct-rcp-bridge --parallel 4 || exit /b 1
+          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --target rct-dictionary-bench rct-refine-bench rct-rcp-bridge rct-ffn-executable --parallel 4 || exit /b 1
           "%RCT_BUILD%\Release\rct-dictionary-bench.exe" "%RCT_BUILD%\spark-matrix.bin" "%RCT_BUILD%\rct-dict.bin" || exit /b 1
       - name: Qualify predictive expert residency policy
         run: |

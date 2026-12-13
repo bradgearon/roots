@@ -70,3 +70,13 @@ endif()
 if(BUILD_TESTING)
   add_test(NAME rct-rcp-assembly-contract COMMAND rct-rcp-bridge --self-test)
 endif()
+
+# Standalone complete compressed FFN program. Does not link llama or GGML.
+add_executable(rct-ffn-executable ffn-executable.cpp)
+target_compile_definitions(rct-ffn-executable PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(ROOTS_RCT_CUDA)
+  target_sources(rct-ffn-executable PRIVATE bridge-gpu.cu)
+  set_target_properties(rct-ffn-executable PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(rct-ffn-executable PRIVATE RCT_BRIDGE_GPU=1)
+  target_link_libraries(rct-ffn-executable PRIVATE CUDA::cuda_driver Threads::Threads)
+endif()

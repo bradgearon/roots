@@ -9,6 +9,8 @@
 #include <sstream>
 #include <cstring>
 #include "row-feedback.h"
+#include "ffn-executable.h"
+namespace ra=roots::rct::assembly;
 namespace fs=std::filesystem;
 struct Tile {
     unsigned r,c,rows,cols;
@@ -55,6 +57,7 @@ static std::vector<float> source_tile(const fs::path& dir,unsigned m,const Tile&
     require(f.peek()==std::char_traits<char>::eof(),"FFN source tile trailing data");
     return w;
 }
+#include "mixed-budget.h"
 static void encode_layer(const fs::path& dir){
     auto matrices=catalog(dir);std::uint64_t total=0,small_bytes=0,quality_bytes=0;
     double small_err=0,quality_err=0;
@@ -74,6 +77,7 @@ static void encode_layer(const fs::path& dir){
                     for(auto& v:variants){
                         double bpw=8.0*v.bytes()/w.size();
                         if(bpw>2.35)continue;
+                        if(v.s.corrections<=16||v.s.corrections==64){auto k=mixed_rate::key(v.s.bits,v.s.corrections);auto path=file(dir,k.c_str(),m,t.r,t.c).string();save(v,path.c_str());}
                         const double err=calibrated_error(v,w,samples);
                         if(bpw<=120.0*8/671&&err<se){se=err;small=v;}
                         if(err<qe){qe=err;quality=v;}
@@ -156,10 +160,47 @@ static void feedback_layer(const fs::path& dir){
         <<" same_rvq_format=yes additional_weight_bytes=0"<<std::endl;
 }
 
+
+static void pack_layer(const fs::path& dir,const std::string& label,const fs::path& out){
+    auto matrices=catalog(dir);ra::FfnProgram p;
+    std::ifstream gate_file(dir/"ffn-activation.txt");std::string activation;require(bool(gate_file>>activation),"missing observed FFN activation");
+    p.activation=ra::gate_from_name(activation);
+    for(auto role:{ra::Projection::gate,ra::Projection::up,ra::Projection::down}){
+        auto name=role==ra::Projection::gate?"blk.0.ffn_gate.weight":role==ra::Projection::up?"blk.0.ffn_up.weight":"blk.0.ffn_down.weight";
+        unsigned i=0;while(i<matrices.size()&&matrices[i].name!=name)++i;
+        require(i<matrices.size(),"RFF1 requires separate gate/up/down");
+        const auto& m=matrices[i];
+        if(role==ra::Projection::gate){p.hidden=m.cols;p.inner=m.rows;}
+        std::vector<float> input;
+        for(const auto& t:m.tiles){
+            auto path=file(dir,label.c_str(),i,t.r,t.c).string();auto q=load(path.c_str());
+            require(q.s.rows==t.rows&&q.s.cols==t.cols,"RFF1 packed tile shape");
+            auto o=ra::bind(q.s,q.dict,q.residual,q.scales,q.codes,q.extra);
+            auto act=file(dir,"a",i,0,t.c).string();auto rows=read_activations(act.c_str(),t.cols);
+            auto x=rows.front();std::vector<double> xd(x.begin(),x.end());
+            auto a=execute_float(q,x.data()),b=ra::project_float(o,xd,false);
+            double err=0,norm=0;for(unsigned r=0;r<a.size();++r){double d=a[r]-b[r];err+=d*d;norm+=a[r]*a[r];}
+            require(std::sqrt(err/std::max(norm,1e-30))<1e-12,"RFF1 RCP binding parity");
+            p.tiles.push_back({role,t.r,t.c,std::move(o)});
+        }
+    }
+    auto bytes=ra::save_ffn(p,out);
+    auto copy=ra::load_ffn(out);
+    std::vector<float> input(p.hidden,0.125f);
+    require(ra::execute_ffn(p,input)==ra::execute_ffn(copy,input),"RFF1 archive roundtrip");
+    std::cout<<"rff1_compiled=yes tier="<<label<<" tiles="<<p.tiles.size()<<" activation="<<activation
+        <<" archive_bytes="<<bytes<<" executable_bpw="<<8.0*bytes/(3.0*p.hidden*p.inner)
+        <<" direct_rcp_streams=yes original_weights_required=no\n";
+}
+
 struct RouteRow {unsigned prompt,step,layer,row,rows,experts;std::vector<int> ids;};
 struct LayerProbe {
     std::vector<Matrix> matrices;
-    bool inject=false,route=false,collect_down=false;
+    bool inject=false,route=false,collect_down=false,observe_gate=false;
+    std::string gate_kind;bool unsupported_gate=false;
+    const ra::FfnProgram* native_ffn=nullptr;
+    std::vector<float> native_input;
+    std::size_t native_calls=0;
     std::vector<std::array<unsigned,3>> paired_keys;
     unsigned prompt=0,step=0;
     std::set<unsigned> seen;
@@ -202,6 +243,25 @@ struct LayerProbe {
             require(routes.size()<20000,"router trace row budget");routes.push_back(std::move(row));
         }
     }
+
+    bool gate_node(const ggml_tensor* t)const{
+        if(!observe_gate||!t)return false;
+        std::string_view n=ggml_get_name(t);
+        return n=="ffn_swiglu-0"||n=="ffn_geglu-0"||n=="ffn_geglu_erf-0"||n=="ffn_reglu-0"||
+            n=="ffn_swiglu_limited-0"||n=="ffn_swiglu_oai-0"||n=="ffn_up_b-0"||n=="ffn_up_s-0"||
+            n=="ffn_gate_b-0"||n=="ffn_gate_s-0"||n=="ffn_down_s-0";
+    }
+    void observe(const ggml_tensor* t){
+        std::string n=ggml_get_name(t);
+        std::string kind;
+        for(const char* k:{"swiglu","geglu","geglu_erf","reglu"})if(n==std::string("ffn_")+k+"-0")kind=k;
+        if(kind.empty()||!t->src[0]||!t->src[1]||
+           std::string_view(ggml_get_name(t->src[0]))!="ffn_gate-0"||
+           std::string_view(ggml_get_name(t->src[1]))!="ffn_up-0"){unsupported_gate=true;return;}
+        if(!gate_kind.empty()&&gate_kind!=kind)unsupported_gate=true;
+        gate_kind=kind;
+    }
+
     void evaluate(Matrix& m,ggml_tensor* t){
         auto* x=t->src[1];auto* w=t->src[0];
         require(w->ne[0]==m.cols&&w->ne[1]==m.rows&&w->ne[2]==1&&w->ne[3]==1&&
@@ -211,6 +271,22 @@ struct LayerProbe {
         ++m.calls;const unsigned tokens=unsigned(x->ne[1]);
         std::vector<float> a(std::size_t(m.cols)*tokens);
         ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
+        if(native_ffn){
+            if(m.name!="blk.0.ffn_down.weight"){
+                if(native_input.empty())native_input=a;
+                else require(native_input==a,"native FFN gate/up input mismatch");
+                return;
+            }
+            require(native_input.size()==std::size_t(tokens)*native_ffn->hidden&&m.rows==native_ffn->hidden,"native FFN input alignment");
+            std::vector<float> y(std::size_t(m.rows)*tokens);
+            for(unsigned n=0;n<tokens;++n){
+                std::vector<float> input(native_input.begin()+std::size_t(n)*m.rows,native_input.begin()+std::size_t(n+1)*m.rows);
+                auto z=ra::execute_ffn(*native_ffn,input);
+                for(unsigned r=0;r<m.rows;++r){float v=float(z[r]);require(std::isfinite(v),"native FFN output");y[std::size_t(n)*m.rows+r]=v;}
+            }
+            ggml_backend_tensor_set(t,y.data(),0,y.size()*sizeof(float));
+            m.changed+=y.size();++native_calls;return;
+        }
         if(collect_down&&m.name=="blk.0.ffn_down.weight"){
             require(m.samples.size()+tokens<=768,"paired down activation limit");
             for(unsigned n=0;n<tokens;++n){
@@ -246,9 +322,10 @@ struct LayerProbe {
     }
     static bool callback(ggml_tensor* t,bool ask,void* user)noexcept{
         auto& p=*static_cast<LayerProbe*>(user);
-        if(ask)return !p.failure&&(p.match(t)||p.route_layer(t)>=0);
+        if(ask)return !p.failure&&(p.match(t)||p.route_layer(t)>=0||p.gate_node(t));
         try{
             if(!p.failure){
+                if(p.gate_node(t))p.observe(t);
                 if(auto* m=p.match(t))p.evaluate(*m,t);
                 int layer=p.route_layer(t);if(layer>=0)p.capture_route(t,unsigned(layer));
             }
@@ -264,7 +341,7 @@ static std::vector<Step> run_layer(llama_model* model,const std::string& prompt,
     require(bool(c),"full FFN context");
     auto* vocab=llama_model_get_vocab(model);auto input=tokens(vocab,prompt);
     auto decode=[&](std::vector<Token>& v){
-        if(p)p->seen.clear();
+        if(p){p->seen.clear();p->native_input.clear();}
         require(llama_decode(c.get(),llama_batch_get_one(v.data(),int(v.size())))==0,"full FFN decode");
         llama_synchronize(c.get());
         if(p){if(p->failure)std::rethrow_exception(p->failure);++p->step;}
@@ -504,7 +581,9 @@ int main(int argc,char** argv)try{
     std::string mode=argv[1];
     if(mode=="encode"){require(argc==3,"encode args");encode_layer(argv[2]);return 0;}
     if(mode=="feedback"){require(argc==3,"feedback args");feedback_layer(argv[2]);return 0;}
-    require((argc==4&&(mode=="capture"||mode=="routes"||mode=="closed-loop"))||(argc==5&&(mode=="compare"||mode=="compare-expanded")),"layer probe args");
+    if(mode=="mixed"){require(argc==3,"mixed args");mixed_rate::encode(argv[2]);return 0;}
+    if(mode=="pack"){require(argc==5,"pack args");pack_layer(argv[2],argv[3],argv[4]);return 0;}
+    require((argc==4&&(mode=="capture"||mode=="routes"||mode=="closed-loop"))||(argc==5&&(mode=="compare"||mode=="compare-expanded"||mode=="compare-native")),"layer probe args");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[2]={ggml_backend_dev_by_name("CUDA0"),nullptr};
@@ -537,23 +616,33 @@ int main(int argc,char** argv)try{
     if(mode=="closed-loop"){closed_loop::encode(model.get(),dir);return 0;}
     p.matrices=catalog(dir);
     if(mode=="capture"){
+        p.observe_gate=true;
         unsigned i=0;
         for(const char* prompt:{"Explain how a database index improves a lookup query. Give a short example.",
             "Translate this sentence to Japanese: The morning light falls over the quiet river.",
             "Write a C++ function that computes the sum of an integer vector.",
             "Explain the difference between weather and climate in simple language."})
             (void)run_layer(model.get(),prompt,&p,nullptr,i++);
-        write_capture(dir,p);return 0;
+        write_capture(dir,p);
+        const Matrix* gate=nullptr;const Matrix* up=nullptr;
+        for(const auto& m:p.matrices){if(m.name=="blk.0.ffn_gate.weight")gate=&m;if(m.name=="blk.0.ffn_up.weight")up=&m;}
+        bool supported=gate&&up&&!p.unsupported_gate&&!p.gate_kind.empty()&&gate->samples==up->samples;
+        std::ofstream f(dir/"ffn-activation.txt");f<<(supported?p.gate_kind:"unsupported")<<'\n';f.close();require(bool(f),"FFN activation file");
+        std::cout<<"rff1_gate_observed=yes supported="<<supported<<" activation="<<(supported?p.gate_kind:"unsupported")<<'\n';return 0;
     }
-    std::string label=argv[4];require(label=="budget"||label=="quality"||label=="feedback"||label=="closed","invalid FFN tier");
+    std::string label=argv[4];require(label=="budget"||label=="quality"||label=="feedback"||label=="closed"||label=="mixed","invalid FFN tier");
+    std::unique_ptr<ra::FfnProgram> native;
     p.inject=true;std::uint64_t count_weights=0,stored=0;
-    for(unsigned i=0;i<p.matrices.size();++i)for(auto& t:p.matrices[i].tiles){
+    if(mode=="compare-native"){
+        auto path=dir/(label+".rff1");native=std::make_unique<ra::FfnProgram>(ra::load_ffn(path));p.native_ffn=native.get();
+        count_weights=3ull*native->hidden*native->inner;stored=fs::file_size(path);
+    }else for(unsigned i=0;i<p.matrices.size();++i)for(auto& t:p.matrices[i].tiles){
         t.original=source_tile(dir,i,t);auto path=file(dir,label.c_str(),i,t.r,t.c).string();
         t.packed=load(path.c_str());require(t.packed.s.rows==t.rows&&t.packed.s.cols==t.cols,"full FFN packed shape");
         count_weights+=t.original.size();stored+=t.packed.bytes();
     }
     unsigned count=0,correct=0,i=0;double kl=0,nll=0,stock_ms=0,probe_ms=0;
-    const std::vector<const char*> prompts=mode=="compare-expanded"?std::vector<const char*>{
+    const std::vector<const char*> prompts=(mode=="compare-expanded"||mode=="compare-native")?std::vector<const char*>{
         "Explain why metal expands when heated.","Give a short example of how a hash table handles collisions.",
         "Describe how a violin produces sound.","Translate to French: The train arrived earlier than expected.",
         "Explain what a transaction rollback does.","How does a refrigerator remove heat?",
@@ -572,15 +661,17 @@ int main(int argc,char** argv)try{
     }
     std::uint64_t changed=0,calls=0;
     for(const auto& m:p.matrices){
-        require(m.calls&&m.changed,"full FFN projection not injected");
+        require(m.calls&&(native||m.changed),"full FFN projection not injected");
         changed+=m.changed;calls+=m.calls;
         std::cout<<"spark_full_ffn_injected=yes tensor="<<m.name<<" rows="<<m.rows<<" cols="<<m.cols
             <<" callbacks="<<m.calls<<" changed="<<m.changed<<" complete_weight_extent=yes\n";
     }
-    std::cout<<"spark_full_ffn_decoder=yes label="<<label<<" evaluation="<<(mode=="compare-expanded"?"expanded":"original")<<" projections="<<p.matrices.size()
+    if(native)require(p.native_calls&&changed,"native FFN did not execute");
+    std::cout<<"spark_full_ffn_decoder=yes label="<<label<<" evaluation="<<((mode=="compare-expanded"||mode=="compare-native")?"expanded":"original")<<" projections="<<p.matrices.size()
         <<" weights="<<count_weights<<" stored_bytes="<<stored<<" bpw="<<8.0*stored/count_weights
         <<" teacher_tokens="<<count<<" top1_agreement="<<double(correct)/count<<" mean_kl="<<kl/count
         <<" teacher_nll_delta="<<nll/count<<" callbacks="<<calls<<" changed_output_values="<<changed
         <<" stock_wall_ms="<<stock_ms<<" diagnostic_wall_ms="<<probe_ms
-        <<" stock_matmul_still_executed=yes attention_unchanged=yes\n";return 0;
+        <<" stock_matmul_still_executed=yes attention_unchanged=yes native_ffn_output_replacement="<<(native?"yes":"no")
+        <<" native_calls="<<p.native_calls<<" original_weights_used_by_candidate="<<(native?"no":"yes")<<"\n";return 0;
 }catch(const std::exception& e){std::cerr<<"rct-layer-probe: "<<e.what()<<'\n';return 1;}

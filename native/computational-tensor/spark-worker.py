@@ -48,6 +48,17 @@ def main():
             run(layer_exe,"compare",spark,layer,"closed")
             run(layer_exe,"compare-expanded",spark,layer,"feedback")
             run(layer_exe,"compare-expanded",spark,layer,"closed")
+            run(layer_exe,"mixed",layer)
+            run(layer_exe,"compare-expanded",spark,layer,"mixed")
+            gate=(layer/"ffn-activation.txt").read_text().strip()
+            if gate=="unsupported":
+                print("rff1_skipped=yes reason=unsupported_observed_gate_graph",flush=True)
+            else:
+                for tier in ("closed","mixed"):
+                    archive=layer/(tier+".rff1")
+                    run(layer_exe,"pack",layer,tier,archive)
+                    run(local/"Release"/"rct-ffn-executable.exe",archive,layer/"a-0-0-0.bin")
+                    run(layer_exe,"compare-native",spark,layer,tier)
             # Optional explicit model or bounded discovery in the known local
             # model directory. Never download weights or load a huge model.
             import importlib.util
