@@ -115,3 +115,40 @@ Invalidate prepared conditioning on reference/model/tokenizer changes or
 residency revocation. Do not claim zero host conditioning traffic for the
 reference server: its registry stores host latents and copies them into each
 request; GPU-resident voice conditioning must be independently qualified.
+
+
+## Persistent Whisper decode and full-context qualification
+
+`prepare-audio-native-fixture.py --decoder-prompt ... --decode-steps 1..8`
+generates RFAUD7 with prefill outputs and independent full-prefix NumPy
+recomputation of each raw greedy next-token distribution. Native execution
+runs prefill once per request, then separate resident phases for each
+additional token. The phases reuse decoder weights, append each layer's
+self-attention K/V and retain cross-attention K/V from prefill. A native
+token gather consumes the previous GPU argmax; no tensor payload leaves
+the executor between phases. The bounded decode uses fixed-position
+programs, not an unbounded reusable dynamic-position session.
+
+`--full-context --offset 0` creates a centered, fixed checkpoint-duration
+window with zero padding or cropping (3000 mel frames / 1500 encoder
+positions for Large v3 Turbo). `window_pack` removes per-frame copy
+instructions in long framing and contiguous convolution patches.
+The explicit maximum program-work ceiling is 2^41, while default and
+per-launch work budgets remain unchanged. Full-context F32 qualification
+requires substantial GPU and host RAM and is not the optimized FP16 or DMA
+loading route.
+
+`roots-tensor-audio-cuda-check --fixture FILE --repeat 3 --graph --gpu-only`
+skips the scalar CPU executor and checks the designated independent
+fixture outputs for both routes on the first and final repetitions.
+It still transfers input weights at setup and downloads selected
+qualification outputs after execution. Use normal CPU/CUDA parity on
+the small regression fixtures. Graph tickets and allocations are reused
+within the benchmark; all stages are rebuilt on a new process.
+
+`tests/decode-whisper-native-tokens.py --model MODEL --log LOG` renders
+validated raw greedy token IDs using the checkpoint vocabulary, truncating
+display at EOT. This is not a full transcription policy: runtime early
+termination, timestamp/suppression rules, long-audio segmentation, and a
+reusable dynamic-position decoder are still pending. No external inference
+server is needed.
