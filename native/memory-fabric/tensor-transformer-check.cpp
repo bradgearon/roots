@@ -1,4 +1,6 @@
 #include "tensor-subgraph.h"
+#include "tensor-matrix-plan.h"
+#include "tensor-ggml-lowering.h"
 #include <iostream>
 #include <iomanip>
 #include <algorithm>
@@ -95,6 +97,16 @@ struct fixture {
             half(0,scale);
             for(unsigned i=0;i<32;++i){int raw=int((i*11+seed)%256)-128;
                 b[2+i]=static_cast<unsigned char>(raw);out[i]=d*float(raw);}
+        }else if(type==t::dtype::q4_0||type==t::dtype::q4_1||type==t::dtype::q5_0||type==t::dtype::q5_1){
+            bool five=type==t::dtype::q5_0||type==t::dtype::q5_1,affine=type==t::dtype::q4_1||type==t::dtype::q5_1;
+            unsigned prefix=affine?4:2,qs=prefix+(five?4:0);
+            half(0,scale);if(affine)half(2,minscale);
+            for(unsigned i=0;i<32;++i){
+                unsigned raw=(i*7+seed)%(five?32:16);
+                b[qs+i%16]|=static_cast<unsigned char>((raw&15)<<((i/16)*4));
+                if(five&&raw>=16)b[prefix+i/8]|=static_cast<unsigned char>(1u<<(i%8));
+                out[i]=affine?d*float(raw)+dm:d*float(int(raw)-(five?16:8));
+            }
         }else throw std::invalid_argument("packed test format");
         return out;
     }
@@ -110,7 +122,7 @@ static void near(float a,float b,const char* message,float tol=0.0005f){
         std::cerr<<message<<" actual="<<a<<" expected="<<b<<std::endl;throw std::runtime_error(message);
     }
 }
-static std::vector<object> run(fixture& f,const char* label){
+static std::vector<object> run(fixture& f,const char* label,t::execution_options opts={}){
     auto graph=t::plan_subgraph(f.p);auto scheduled=t::schedule_subgraph(f.p);
     auto ref=f.objects,linear=f.objects;
     t::execute_reference(f.p,f.bindings(linear),false);
@@ -135,7 +147,15 @@ static std::vector<object> run(fixture& f,const char* label){
         for(unsigned trial=0;trial<(ff?9u:1u);++trial){
         for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
             mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
-        auto stats=exec.execute(mem,scheduled,bindings,route,fuse,epilogue);
+        auto selected=opts;selected.fuse_projection_activation=epilogue;
+        auto stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
+        if(opts.graph){
+            check(stats.graph_misses+stats.graph_hits==1&&stats.graph_launches==1,"graph initial execution");
+            for(size_t r=0;r<f.objects.size();++r)if(f.objects[r].writable)
+                mem.upload(addresses[r],f.objects[r].data.data(),f.objects[r].data.size());
+            stats=exec.execute(mem,scheduled,bindings,route,fuse,selected);
+            check(stats.graph_hits==1&&stats.graph_launches==1,"graph cached replay");
+        }
         if(std::string(label)=="feed_forward"){
             check(stats.quantized_projections==3,"feed-forward projection count");
             check(stats.grouped_projections==(fuse?1u:0u),"grouped mixed-format projection");
@@ -154,7 +174,10 @@ static std::vector<object> run(fixture& f,const char* label){
         std::cout<<label<<" route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
             <<" fuse="<<fuse<<" epilogue="<<epilogue<<" trial="<<trial<<" launches="<<stats.launches<<" quantized_projections="<<stats.quantized_projections
             <<" grouped_projections="<<stats.grouped_projections<<" fused_swiglu="<<stats.fused_swiglu
-            <<" fused_residual="<<stats.fused_residual<<" fused_projection_activation="<<stats.fused_projection_activation<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
+            <<" fused_residual="<<stats.fused_residual<<" fused_projection_activation="<<stats.fused_projection_activation
+            <<" gemv="<<stats.specialized_gemv<<" tiled="<<stats.tiled_gemm<<" tensor="<<stats.packed_tensor
+            <<" chunks="<<stats.projection_chunks<<" parallel_rows="<<stats.parallel_row_ops<<" graph_hits="<<stats.graph_hits
+            <<" graph_waves="<<stats.graph_waves<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
             <<" payload_h2d=0 payload_d2h=0 gpu_validated=yes"<<std::endl;
         if(trial){warm_kernel.push_back(stats.kernel_ms);warm_wall.push_back(stats.wall_ms);}
         }
@@ -307,7 +330,7 @@ int main(int argc,char** argv){
         }
         auto invalid=q.p;invalid.registers[w].address.bytes-=2;rejects([&]{t::validate(invalid);});
         invalid=q.p;invalid.registers[w].shape[1]=511;rejects([&]{t::validate(invalid);});
-        for(auto type:{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,t::dtype::q8_0}){
+        for(auto type:{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,t::dtype::q8_0,t::dtype::q4_0,t::dtype::q4_1,t::dtype::q5_0,t::dtype::q5_1}){
             auto fmt=t::format_of(type);const uint64_t width=2*fmt.values,rows=3;
             fixture packed;
             auto weights=packed.add(type,rows,width,false),act=packed.add(t::dtype::f32,2,width,false);
@@ -385,6 +408,64 @@ int main(int argc,char** argv){
             {{op::fill,0,t::none,t::none,1},{op::fill,1,t::none,t::none,2}}};
         auto hg=t::plan_subgraph(hazard);
         check(hg.nodes[1].wave==1&&hg.nodes[1].predecessors==std::vector<size_t>{0},"WAW overlapping views");
+        // Large prefill admission and complete, bounded dispatch coverage.
+        t::q4_geometry large{128,11008,4096};
+        auto large_plan=t::plan_projection(large,t::dtype::q4_k);
+        check(large_plan.route==t::projection_route::tiled&&large_plan.chunks.size()>1,"large prefill partition");
+        uint64_t blocks=0;
+        for(auto c:large_plan.chunks){check(c.first==blocks&&uint64_t(c.blocks)*4*large.k<=t::max_work,"partition coverage");blocks+=c.blocks;}
+        check(blocks==uint64_t(large.m/4)*large.n,"partition total");
+        t::program wide;
+        wide.registers={{{1,0,uint64_t(large.m)*large.k*4},t::dtype::f32,2,{large.m,large.k,0,0}},
+            {{2,0,t::storage_bytes(t::dtype::q4_k,uint64_t(large.n)*large.k)},t::dtype::q4_k,2,{large.n,large.k,0,0}},
+            {{3,0,uint64_t(large.m)*large.n*4},t::dtype::f32,2,{large.m,large.n,0,0}}};
+        wide.code={{op::matmul_quantized,2,0,1}};rejects([&]{t::validate(wide);});
+        wide.work_budget=t::max_program_work;
+        check(t::validate(wide)==uint64_t(large.m)*large.n*large.k,"trusted larger work budget");
+        check(t::schedule_subgraph(wide).work_budget==wide.work_budget,"scheduled work budget");
+        t::execution_options graph_opts;graph_opts.graph=true;graph_opts.launch_mac_budget=32768;
+        (void)run(f,"feed_forward_graph",graph_opts);
+        // Two independent reductions reuse persistent scratch safely.
+        fixture shared;
+        auto sa=shared.add(t::dtype::f32,1,257,false),sb=shared.add(t::dtype::f32,1,257,false);
+        auto sum_a=shared.add(t::dtype::f32,1,1,true),sum_b=shared.add(t::dtype::f32,1,1,true),copied=shared.add(t::dtype::f32,1,257,true);
+        for(auto id:{sum_a,sum_b}){shared.p.registers[id].rank=1;shared.p.registers[id].shape={1,0,0,0};}
+        for(unsigned i=0;i<257;++i){shared.f32(sa,i,0.25f);shared.f32(sb,i,-0.5f);}
+        shared.p.code={{op::sum_parallel,sum_a,sa},{op::sum_parallel,sum_b,sb},{op::copy,copied,sa}};
+        auto sr=run(shared,"graph_shared_scratch",graph_opts);
+        check(shared.value(sr,sum_a,0)==64.25f&&shared.value(sr,sum_b,0)==-128.5f,"graph reduction results");
+        // Odd token and output tails, multiple launch partitions.
+        for(auto type:{t::dtype::q4_k,t::dtype::q6_k,t::dtype::q5_1,t::dtype::q8_0}){
+            fixture tile;
+            auto w=tile.add(type,17,256,false),a=tile.add(t::dtype::f32,5,256,false),y=tile.add(t::dtype::f32,5,17,true);
+            auto fmt=t::format_of(type);
+            for(unsigned k=0;k<17*256/fmt.values;++k)tile.packed_block(w,k,k+1);
+            for(unsigned k=0;k<5*256;++k)tile.f32(a,k,float(int(k%13)-6)/64);
+            tile.p.code={{op::matmul_quantized,y,a,w}};
+            t::execution_options opts;opts.projection=t::projection_policy::tiled;opts.launch_mac_budget=4096;
+            (void)run(tile,"tiled_tail",opts);
+        }
+        // Explicit WMMA: inputs and decoded weights exactly representable in FP16.
+        fixture wm;
+        auto ww=wm.add(t::dtype::q4_k,16,256,false),wa=wm.add(t::dtype::f32,16,256,false),wy=wm.add(t::dtype::f32,16,16,true);
+        for(unsigned k=0;k<16;++k)wm.packed_block(ww,k,k+1,0x1c00);
+        for(unsigned k=0;k<16*256;++k)wm.f32(wa,k,float(int(k%13)-6)/64);
+        wm.p.code={{op::matmul_quantized,wy,wa,ww}};
+        t::execution_options tc;tc.projection=t::projection_policy::tensor_fp16;tc.launch_mac_budget=65536;
+#ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
+        CUdevice dev=0;int major=0;roots::memory::native_cuda_check(cuDeviceGet(&dev,0),"test WMMA device");
+        roots::memory::native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,dev),"test WMMA capability");
+        if(major>=7)(void)run(wm,"packed_wmma",tc);
+#else
+        (void)run(wm,"packed_wmma",tc);
+#endif
+        std::vector<t::ggml_tensor_metadata> md{
+            {12,{256,3,1,1},{144,144,432,432},{1,0,432}},
+            {0,{256,2,1,1},{4,1024,2048,2048},{2,0,2048}},
+            {0,{3,2,1,1},{4,12,24,24},{3,0,24}}};
+        auto lower=t::lower_ggml_subgraph(md,{{t::ggml_node_kind::mul_mat,2,0,1}});
+        check(lower.code[0].code==op::matmul_quantized&&lower.code[0].a==1&&lower.code[0].b==0,"GGML projection lowering");
+        md[0].nb[1]=146;rejects([&]{t::lower_ggml_subgraph(md,{{t::ggml_node_kind::mul_mat,2,0,1}});});
         std::cout<<"transformer ISA and subgraph validation passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

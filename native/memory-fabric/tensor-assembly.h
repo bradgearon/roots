@@ -9,10 +9,10 @@ namespace roots::memory::compute::tensor {
 inline constexpr size_t max_registers=256,max_instructions=8192;
 inline constexpr uint64_t max_work=uint64_t(1)<<28;
 inline constexpr uint16_t none=UINT16_MAX;
-enum class dtype { f32, u32, f16, q4_k, q2_k, q3_k, q5_k, q6_k, q8_0 };
+enum class dtype { f32, u32, f16, q4_k, q2_k, q3_k, q5_k, q6_k, q8_0, q4_0, q4_1, q5_0, q5_1 };
 struct quant_format { uint32_t bits,values,bytes;const char* name; };
 inline bool is_quantized(dtype t) noexcept {
-    return t==dtype::q2_k||t==dtype::q3_k||t==dtype::q4_k||t==dtype::q5_k||t==dtype::q6_k||t==dtype::q8_0;
+    return t==dtype::q2_k||t==dtype::q3_k||t==dtype::q4_k||t==dtype::q5_k||t==dtype::q6_k||t==dtype::q8_0||t==dtype::q4_0||t==dtype::q4_1||t==dtype::q5_0||t==dtype::q5_1;
 }
 inline quant_format format_of(dtype t){
     switch(t){
@@ -22,6 +22,10 @@ inline quant_format format_of(dtype t){
     case dtype::q5_k:return {5,256,176,"Q5_K"};
     case dtype::q6_k:return {6,256,210,"Q6_K"};
     case dtype::q8_0:return {8,32,34,"Q8_0"};
+    case dtype::q4_0:return {4,32,18,"Q4_0"};
+    case dtype::q4_1:return {4,32,20,"Q4_1"};
+    case dtype::q5_0:return {5,32,22,"Q5_0"};
+    case dtype::q5_1:return {5,32,24,"Q5_1"};
     default:throw std::invalid_argument("not a supported quantized format");
     }
 }
@@ -73,7 +77,10 @@ struct instruction {
     float imm=0;
     assembly::matrix_route matrix=assembly::matrix_route::automatic;
 };
-struct program { std::vector<view> registers;std::vector<instruction> code; };
+// The trusted owner may explicitly authorize a larger bounded work budget.
+// The original default remains unchanged, and tensor extents stay bounded.
+inline constexpr uint64_t max_program_work=uint64_t(1)<<38;
+struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work; };
 inline bool unary(op o) noexcept {
     return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu;
 }
@@ -171,18 +178,19 @@ inline uint64_t validate(const program& p) {
        p.code.empty()||p.code.size()>max_instructions)
         throw std::invalid_argument("tensor program size");
     for(const auto& v:p.registers)(void)v.elements();
+    if(!p.work_budget||p.work_budget>max_program_work)throw std::invalid_argument("tensor program budget");
     uint64_t work=0;
     for(const auto& i:p.code){
         const auto& d=reg(p,i.dst);
         if(transformer(i.code)){
             auto cost=transformer_work(p,i);
-            if(cost>max_work-work)throw std::length_error("tensor work budget");
+            if(cost>p.work_budget-work)throw std::length_error("tensor work budget");
             work+=cost;continue;
         }
         if(i.code==op::matmul){
             if(i.imm!=0)throw std::invalid_argument("matrix immediate");
             auto cost=matrix_geometry(p,i).macs();
-            if(cost>max_work-work)throw std::length_error("tensor work budget");
+            if(cost>p.work_budget-work)throw std::length_error("tensor work budget");
             work+=cost;continue;
         }
         if(i.matrix!=assembly::matrix_route::automatic)throw std::invalid_argument("unexpected matrix policy");
@@ -210,7 +218,7 @@ inline uint64_t validate(const program& p) {
             if(overlaps(d.address,b.address)&&!same_view(d,b))
                 throw std::invalid_argument("partial output alias");
         }
-        if(cost>max_work-work)throw std::length_error("tensor work budget");
+        if(cost>p.work_budget-work)throw std::length_error("tensor work budget");
         work+=cost;
     }
     return work;
@@ -319,6 +327,14 @@ inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
     unsigned i=unsigned(index%f.values);
     auto signed8=[](unsigned x){return int(x)-(x>=128?256:0);};
     if(type==dtype::q8_0)return rounded(read_f16(b,0)*float(signed8(b[2+i])));
+    if(type==dtype::q4_0||type==dtype::q4_1||type==dtype::q5_0||type==dtype::q5_1){
+        bool five=type==dtype::q5_0||type==dtype::q5_1,affine=type==dtype::q4_1||type==dtype::q5_1;
+        unsigned prefix=affine?4:2,qs=prefix+(five?4:0);
+        unsigned q=(b[qs+i%16]>>((i/16)*4))&15;
+        if(five)q|=((b[prefix+i/8]>>(i%8))&1)<<4;
+        if(affine)return rounded(rounded(read_f16(b,0)*float(q))+read_f16(b,1));
+        return rounded(read_f16(b,0)*float(int(q)-(five?16:8)));
+    }
     if(type==dtype::q6_k){
         unsigned h=i/128,g=(i%128)/32,l=i%32;
         unsigned lo=(b[h*64+(g%2)*32+l]>>((g/2)*4))&15;

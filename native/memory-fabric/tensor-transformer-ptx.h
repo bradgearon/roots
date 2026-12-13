@@ -191,6 +191,51 @@ inline void replace_quant_template(std::string& text,const std::string& from,con
     if(at==std::string::npos)throw std::logic_error("quantized PTX template marker missing");
     text.replace(at,from.size(),to);
 }
+inline std::string legacy_packed_decoder(dtype type){
+    bool five=type==dtype::q5_0||type==dtype::q5_1,affine=type==dtype::q4_1||type==dtype::q5_1;
+    unsigned prefix=affine?4:2,qs=prefix+(five?4:0);
+    std::ostringstream s;
+    s<<R"PTX(
+    and.b32 %r9,%r8,15;
+    cvt.u64.u32 %rd5,%r9;
+    add.u64 %rd5,%rd4,%rd5;
+)PTX";
+    s<<"    ld.global.u8 %r18,[%rd5+"<<qs<<"];\n";
+    s<<R"PTX(
+    shr.u32 %r10,%r8,4;
+    shl.b32 %r10,%r10,2;
+    shr.u32 %r18,%r18,%r10;
+    and.b32 %r18,%r18,15;
+)PTX";
+    if(five){
+        s<<R"PTX(
+    shr.u32 %r11,%r8,3;
+    cvt.u64.u32 %rd6,%r11;
+    add.u64 %rd6,%rd4,%rd6;
+)PTX";
+        s<<"    ld.global.u8 %r12,[%rd6+"<<prefix<<"];\n";
+        s<<R"PTX(
+    and.b32 %r13,%r8,7;
+    shr.u32 %r12,%r12,%r13;
+    and.b32 %r12,%r12,1;
+    shl.b32 %r12,%r12,4;
+    or.b32 %r18,%r18,%r12;
+)PTX";
+    }
+    if(!affine)s<<"    sub.s32 %r18,%r18,"<<(five?16:8)<<";\n";
+    s<<R"PTX(
+    ld.global.b16 %h0,[%rd4];
+    cvt.f32.f16 %f2,%h0;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX";
+    if(affine)s<<R"PTX(
+    ld.global.b16 %h1,[%rd4+2];
+    cvt.f32.f16 %f3,%h1;
+    add.rn.f32 %f2,%f2,%f3;
+)PTX";
+    return s.str();
+}
 inline std::string packed_decoder(dtype type){
     switch(type){
     case dtype::q2_k:return q2_decode;
@@ -213,6 +258,7 @@ inline std::string packed_decoder(dtype type){
     }
     case dtype::q6_k:return q6_decode;
     case dtype::q8_0:return q8_decode;
+    case dtype::q4_0:case dtype::q4_1:case dtype::q5_0:case dtype::q5_1:return legacy_packed_decoder(type);
     default:throw std::invalid_argument("unsupported packed PTX format");
     }
 }
@@ -479,7 +525,7 @@ RDONE:
 )PTX";
     s<<R"PTX(
 .visible .entry project_f32(.param .u64 dst,.param .u64 src,.param .u64 rhs,
-    .param .u32 m,.param .u32 n,.param .u32 k,.param .u32 transposed){
+    .param .u32 m,.param .u32 n,.param .u32 k,.param .u32 transposed,.param .u32 first){
     .reg .pred %p<4>;
     .reg .b32 %r<16>;
     .reg .b64 %d<12>;
@@ -491,7 +537,9 @@ RDONE:
     ld.param.u32 %r0,[n];
     ld.param.u32 %r1,[k];
     ld.param.u32 %r2,[transposed];
-    mov.u32 %r3,%ctaid.x;
+    ld.param.u32 %r3,[first];
+    mov.u32 %r12,%ctaid.x;
+    add.u32 %r3,%r3,%r12;
     mov.u32 %r4,%tid.x;
     div.u32 %r5,%r3,%r0;
     rem.u32 %r6,%r3,%r0;

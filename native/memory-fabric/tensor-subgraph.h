@@ -42,7 +42,7 @@ inline subgraph plan_subgraph(const program& p,bool fuse=true){
 // Waves are ready sets, not a claim of concurrent execution.
 inline program schedule_subgraph(const program& p,bool fuse=true){
     auto g=plan_subgraph(p,fuse);
-    program out;out.registers=p.registers;out.code.reserve(p.code.size());
+    program out;out.registers=p.registers;out.work_budget=p.work_budget;out.code.reserve(p.code.size());
     for(const auto& wave:g.waves)for(auto id:wave){
         const auto s=g.nodes[id].instructions;
         out.code.insert(out.code.end(),p.code.begin()+s.first,p.code.begin()+s.first+s.count);

@@ -2,6 +2,11 @@
 #include "native-cuda-provider.h"
 #include "tensor-cuda-ptx.h"
 #include "tensor-transformer-ptx.h"
+#include "tensor-matrix-plan.h"
+#include "tensor-optimized-ptx.h"
+#include "tensor-subgraph.h"
+#include "quantized-cuda-gemv.h"
+#include "tensor-cuda-graph.h"
 #include <map>
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
@@ -12,6 +17,8 @@ struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
     size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0;
+    size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
+    size_t graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
 };
@@ -22,7 +29,9 @@ class cuda_executor {
     std::shared_ptr<native_cuda_context> ctx_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,rms_parallel_,soft_parallel_;
+    std::map<std::pair<dtype,projection_route>,kernel> projection_kernels_;
+    std::map<std::string,CUgraphExec> graph_cache_;
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
     std::map<std::pair<dtype,dtype>,kernel> grouped_modules_,gated_modules_;
@@ -35,6 +44,9 @@ class cuda_executor {
     static constexpr uint64_t max_ordered_sum=65536;
     void cleanup() noexcept {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
+        for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
+        for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&rms_parallel_,&soft_parallel_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -144,6 +156,24 @@ class cuda_executor {
         catch(...){(void)cuModuleUnload(next.module);throw;}
         k=next;return k.function;
     }
+    CUfunction projection_kernel(dtype type,projection_route route){
+        if(route==projection_route::specialized_gemv){
+            if(type==dtype::q4_k)return load_matrix(gemv_q4_,quantized::q4_ptx,"q4_gemv");
+            if(type==dtype::q6_k)return load_matrix(gemv_q6_,quantized::q6_ptx,"q6_gemv");
+            throw std::invalid_argument("specialized GEMV format");
+        }
+        auto& k=projection_kernels_[{type,route}];
+        if(k.function)return k.function;
+        auto source=route==projection_route::tensor_fp16?cuda_detail::packed_wmma_ptx(type):
+            cuda_detail::tiled_projection_ptx(type,route==projection_route::tiled?4:1);
+        return load_matrix(k,source.c_str(),route==projection_route::tensor_fp16?"project_wmma":"project_tiled");
+    }
+    CUfunction parallel_row_kernel(op code){
+        auto& k=code==op::rmsnorm?rms_parallel_:soft_parallel_;
+        if(k.function)return k.function;
+        auto src=cuda_detail::parallel_rows_ptx();
+        return load_matrix(k,src.c_str(),code==op::rmsnorm?"rmsnorm_parallel":"softmax_parallel");
+    }
     CUfunction matrix_kernel(const program& p,const instruction& i,const std::vector<CUdeviceptr>& ptr,bool& tensor){
         auto s=matrix_geometry(p,i);
         CUdevice device;int major=0;
@@ -184,9 +214,11 @@ public:
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
     cuda_executor(const cuda_executor&)=delete;cuda_executor& operator=(const cuda_executor&)=delete;
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
-                       cuda_route route=cuda_route::automatic,bool fuse=true,bool fuse_projection_activation=true){
+                       cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={}){
         const auto begin=clock::now();
         const auto plan=compile(p,fuse);
+        if(!options.launch_mac_budget||options.launch_mac_budget>max_work)throw std::invalid_argument("launch MAC budget");
+        subgraph dependencies;if(options.graph)dependencies=plan_subgraph(p,fuse);
         if(route!=cuda_route::interpreter&&route!=cuda_route::compiled&&route!=cuda_route::automatic)
             throw std::invalid_argument("tensor CUDA route");
         if(bindings.empty()||bindings.size()>max_registers)throw std::invalid_argument("tensor CUDA binding count");
@@ -237,30 +269,36 @@ public:
             init();
             std::vector<CUfunction> kernels; kernels.reserve(plan.passes.size());
             std::vector<bool> tensor_paths; tensor_paths.reserve(plan.passes.size());
-            std::vector<unsigned char> paired(plan.passes.size(),0); // 1 grouped GEMV, 2 SwiGLU, 3 consumed, 4 projection residual, 5 gated group
+            std::vector<projection_plan> projections(plan.passes.size());
+            std::vector<unsigned char> paired(plan.passes.size(),0);
+            size_t pass_index=0;
+            uint64_t total_projection_chunks=0;
+            int major=0;CUdevice dev;
+            native_cuda_check(cuCtxGetDevice(&dev),"projection device");
+            native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,dev),"projection capability");
             bool need_metadata=false;
             // All JIT and selection completes before any destination write.
-            for(size_t j=0;j<plan.passes.size();++j){
-                auto pass=plan.passes[j];
+            for(auto pass:plan.passes){
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
                 tensor_paths.push_back(false);
-                if(paired[j]==3){kernels.push_back(nullptr);continue;}
-                if(fuse&&pass.count==1&&j+1<plan.passes.size()&&plan.passes[j+1].count==1){
-                    const auto& next=p.code[plan.passes[j+1].first];
-                    if(groupable(p,i,next)){
+                auto index=pass_index++;
+                if(paired[index]==3){kernels.push_back(nullptr);continue;}
+                if(fuse&&!options.graph&&options.projection==projection_policy::automatic&&pass.count==1&&index+1<plan.passes.size()&&plan.passes[index+1].count==1){
+                    const auto& next=p.code[plan.passes[index+1].first];
+                    if(groupable(p,i,next)&&transformer_work(p,i)+transformer_work(p,next)<=options.launch_mac_budget&&uint64_t(quant_geometry(p,i).m)*quant_geometry(p,i).n<=1u<<20){
                         bool gated=false;
-                        if(fuse_projection_activation&&j+3<plan.passes.size()&&
-                           plan.passes[j+2].count==1&&plan.passes[j+3].count==1){
-                            gated=gated_group(p,i,next,p.code[plan.passes[j+2].first],p.code[plan.passes[j+3].first]);
+                        if(options.fuse_projection_activation&&index+3<plan.passes.size()&&
+                           plan.passes[index+2].count==1&&plan.passes[index+3].count==1){
+                            gated=gated_group(p,i,next,p.code[plan.passes[index+2].first],p.code[plan.passes[index+3].first]);
                         }
                         fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated);
-                        paired[j]=gated?5:1;paired[j+1]=3;
-                        if(gated){paired[j+2]=3;paired[j+3]=3;}
+                        paired[index]=gated?5:1;paired[index+1]=3;
+                        if(gated){paired[index+2]=3;paired[index+3]=3;}
                         kernels.push_back(fn);continue;
                     }
-                    if(residual_pair(p,i,next)){
+                    if(residual_pair(p,i,next)&&transformer_work(p,i)<=options.launch_mac_budget&&uint64_t(quant_geometry(p,i).m)*quant_geometry(p,i).n<=1u<<20){
                         fn=residual_kernel(reg(p,i.b).type);
-                        paired[j]=4;paired[j+1]=3;kernels.push_back(fn);continue;
+                        paired[index]=4;paired[index+1]=3;kernels.push_back(fn);continue;
                     }
                     if(swiglu_pair(p,i,next)){
                         if(route!=cuda_route::interpreter){
@@ -269,8 +307,26 @@ public:
                         }
                         if(!fn){fn=pointwise_;need_metadata=true;++out.interpreted;}
                         else ++out.compiled;
-                        paired[j]=2;paired[j+1]=3;kernels.push_back(fn);continue;
+                        paired[index]=2;paired[index+1]=3;kernels.push_back(fn);continue;
                     }
+                }
+                if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
+                    auto s=f32_geometry(p,i);
+                    if(s.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
+                    auto per=std::min<uint64_t>(options.launch_mac_budget/s.k,1u<<20);
+                    total_projection_chunks+=(uint64_t(s.m)*s.n+per-1)/per;
+                    if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
+                }
+                if(quantized_matmul(i.code)){
+                    auto type=reg(p,i.b).type;
+                    auto q=plan_projection(quant_geometry(p,i),type,options,major>=7&&ptr[i.dst]%32==0);
+                    total_projection_chunks+=q.chunks.size();
+                    if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
+                    auto fn=projection_kernel(type,q.route);
+                    projections[index]=std::move(q);kernels.push_back(fn);continue;
+                }
+                if(options.parallel_rows&&(i.code==op::rmsnorm||i.code==op::softmax)){
+                    kernels.push_back(parallel_row_kernel(i.code));continue;
                 }
                 if(transformer(i.code)){
                     auto type=quantized_matmul(i.code)?reg(p,i.b).type:quantized_dequant(i.code)?reg(p,i.a).type:dtype::q4_k;
@@ -299,11 +355,45 @@ public:
                 out.metadata_bytes=encoded.size()*sizeof(encoded[0]);
                 native_cuda_upload_retired(code_,encoded.data(),host_size(out.metadata_bytes));
             }
+            // Exact program, actual bindings, selected kernels, and options
+            // identify cached graph parameters. Allocation ownership is
+            // revalidated above on EVERY launch, including cache hits.
+            std::string graph_key;
+            CUgraphExec cached=nullptr;
+            std::unique_ptr<cuda_graph_builder> builder;
+            if(options.graph){
+                auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_projection_activation);
+                key(p.work_budget);key(p.code.size());key(p.registers.size());
+                for(size_t r=0;r<ptr.size();++r){
+                    const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
+                    key(v.type);key(v.rank);for(auto n:v.shape)key(n);
+                }
+                for(auto& i:p.code){key(i.code);key(i.dst);key(i.a);key(i.b);key(i.imm);key(i.matrix);}
+                for(auto fn:kernels)key(fn);
+                for(auto pass:plan.passes){key(pass.first);key(pass.count);}
+                out.graph_waves=dependencies.waves.size();
+                for(auto& wave:dependencies.waves)out.graph_max_width=std::max(out.graph_max_width,wave.size());
+                auto hit=graph_cache_.find(graph_key);
+                if(hit!=graph_cache_.end()){cached=hit->second;++out.graph_hits;}
+                else{builder=std::make_unique<cuda_graph_builder>(dependencies);++out.graph_misses;}
+            }
+            auto enqueue=[&](CUfunction fn,unsigned blocks,unsigned threads,void** args){
+                if(cached)return;
+                if(builder)builder->kernel(fn,blocks,threads,args);
+                else native_cuda_check(cuLaunchKernel(fn,blocks,1,1,threads,1,1,0,stream_,args,nullptr),"tensor kernel");
+            };
+            auto copy=[&](CUdeviceptr dst,CUdeviceptr src,size_t size){
+                if(cached)return;
+                if(builder)builder->copy(dst,src,size);
+                else native_cuda_check(cuMemcpyDtoDAsync(dst,src,size,stream_),"resident tensor copy");
+            };
             try{
-                native_cuda_check(cuEventRecord(start_,stream_),"tensor start");
+                if(!options.graph)native_cuda_check(cuEventRecord(start_,stream_),"tensor start");
                 for(size_t j=0;j<plan.passes.size();++j){
                     if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
+                    if(builder)builder->begin(j,i.code==op::sum_parallel);
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
                     if(paired[j]==1||paired[j]==5){
@@ -311,7 +401,7 @@ public:
                         auto d2=ptr[next.dst],b2=ptr[next.b];
                         auto shape=quant_geometry(p,i);
                         void* args[]={&d,&a,&b,&d2,&b2,&shape.n,&shape.k};
-                        native_cuda_check(cuLaunchKernel(kernels[j],shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"grouped resident projection");
+                        enqueue(kernels[j],shape.m*shape.n,128,args);
                         ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
@@ -323,7 +413,7 @@ public:
                         auto residual=ptr[next.a],output=ptr[next.dst];
                         auto shape=quant_geometry(p,i);
                         void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&residual,&output};
-                        native_cuda_check(cuLaunchKernel(kernels[j],shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"resident projection residual");
+                        enqueue(kernels[j],shape.m*shape.n,128,args);
                         ++out.launches;++out.quantized_projections;++out.transformer_passes;++out.fused_residual;
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+
                             reg(p,next.a).address.bytes+reg(p,next.dst).address.bytes;
@@ -337,23 +427,44 @@ public:
                         auto fn=kernels[j];auto& v=reg(p,i.dst);
                         if(quantized_matmul(i.code)){
                             auto shape=quant_geometry(p,i);
-                            void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k};
-                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"packed resident projection");
+                            const auto& q=projections[j];
+                            if(q.route==projection_route::specialized_gemv)++out.specialized_gemv;
+                            else if(q.route==projection_route::tiled)++out.tiled_gemm;
+                            else if(q.route==projection_route::tensor_fp16)++out.packed_tensor;
+                            for(auto chunk:q.chunks){
+                                if(q.route==projection_route::specialized_gemv){
+                                    auto w=b+uint64_t(chunk.first)*storage_bytes(reg(p,i.b).type,shape.k);
+                                    auto dest=d+uint64_t(chunk.first)*4;
+                                    void* args[]={&w,&a,&dest,&shape.k};enqueue(fn,chunk.blocks,q.threads,args);
+                                }else{
+                                    void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&chunk.first};
+                                    enqueue(fn,chunk.blocks,q.threads,args);
+                                }
+                            }
+                            out.launches+=q.chunks.size()-1;out.projection_chunks+=q.chunks.size();
                             ++out.quantized_projections;
                         }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
                             auto shape=f32_geometry(p,i);uint32_t transposed=i.code==op::matmul_f32_t;
-                            void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&transposed};
-                            native_cuda_check(cuLaunchKernel(fn,shape.m*shape.n,1,1,128,1,1,0,stream_,args,nullptr),"F32 resident projection");
+                            uint64_t count=uint64_t(shape.m)*shape.n;
+                            if(shape.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
+                            uint64_t chunk_size=std::min<uint64_t>(options.launch_mac_budget/shape.k,1u<<20);
+                            for(uint64_t at=0;at<count;at+=chunk_size){
+                                uint32_t first=uint32_t(at),blocks=uint32_t(std::min(chunk_size,count-at));
+                                void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&transposed,&first};
+                                enqueue(fn,blocks,128,args);++out.projection_chunks;++out.launches;
+                            }
+                            --out.launches;
                         }else if(quantized_dequant(i.code)){
                             void* args[]={&d,&a,&n};
-                            native_cuda_check(cuLaunchKernel(fn,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"packed dequantization");
+                            enqueue(fn,(n+255)/256,256,args);
                         }else if(i.code==op::rope){
                             auto pairs=n/2;void* args[]={&d,&a,&b,&pairs};
-                            native_cuda_check(cuLaunchKernel(fn,(pairs+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"RoPE pairs");
+                            enqueue(fn,(pairs+255)/256,256,args);
                         }else{
                             auto rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);auto epsilon=i.imm;
                             void* args[]={&d,&a,&b,&rows,&width,&epsilon};
-                            native_cuda_check(cuLaunchKernel(fn,(rows+127)/128,1,1,128,1,1,0,stream_,args,nullptr),"transformer row operation");
+                            if(options.parallel_rows){enqueue(fn,rows,256,args);++out.parallel_row_ops;}
+                            else enqueue(fn,(rows+127)/128,128,args);
                         }
                         ++out.launches;++out.transformer_passes;
                         out.logical_bytes+=v.address.bytes+reg(p,i.a).address.bytes+(i.b==none?0:reg(p,i.b).address.bytes);
@@ -366,7 +477,7 @@ public:
                         uint64_t items=use_tensor?uint64_t(shape.m/16)*(shape.n/16):uint64_t(shape.m)*shape.n;
                         unsigned units=use_tensor?4:128;
                         auto blocks=static_cast<unsigned>((items+units-1)/units);
-                        native_cuda_check(cuLaunchKernel(kernels[j],blocks,1,1,128,1,1,0,stream_,args,nullptr),"resident matrix");
+                        enqueue(kernels[j],blocks,128,args);
                         ++out.launches;if(use_tensor)++out.matrix_tensor;else ++out.matrix_scalar;
                         out.logical_bytes+=shape.a_bytes()+shape.b_bytes()+shape.c_bytes();continue;
                     }
@@ -374,20 +485,20 @@ public:
                         n=static_cast<uint32_t>(reg(p,i.a).elements());auto blocks=reduction_blocks(n);
                         auto scratch=scratch_;
                         void* first[]={&scratch,&a,&n};
-                        native_cuda_check(cuLaunchKernel(tree_,blocks,1,1,256,1,1,0,stream_,first,nullptr),"parallel sum partials");
+                        enqueue(tree_,blocks,256,first);
                         void* second[]={&d,&scratch,&blocks};
-                        native_cuda_check(cuLaunchKernel(tree_,1,1,1,256,1,1,0,stream_,second,nullptr),"parallel sum finish");
+                        enqueue(tree_,1,256,second);
                         out.launches+=2;++out.parallel_reductions;out.logical_bytes+=uint64_t(n)*4+uint64_t(blocks)*8+4;continue;
                     }
                     if(i.code==op::sum){
                         n=static_cast<uint32_t>(reg(p,i.a).elements());
                         void* args[]={&d,&a,&n};
-                        native_cuda_check(cuLaunchKernel(sum_,1,1,1,1,1,1,0,stream_,args,nullptr),"ordered tensor sum");
+                        enqueue(sum_,1,1,args);
                         ++out.launches;out.logical_bytes+=uint64_t(n)*4+4;continue;
                     }
                     if(i.code==op::copy&&pass.count==1){
                         if(d!=a){
-                            native_cuda_check(cuMemcpyDtoDAsync(d,a,host_size(reg(p,i.dst).address.bytes),stream_),"resident tensor copy");
+                            copy(d,a,host_size(reg(p,i.dst).address.bytes));
                             out.logical_bytes+=reg(p,i.dst).address.bytes*2;
                         }
                         continue;
@@ -397,8 +508,23 @@ public:
                     void* args[]={&d,&a,&b,&n,&code,&count};
                     unsigned blocks=static_cast<unsigned>((uint64_t(n)+255)/256);
                     if(blocks>4096)blocks=4096;
-                    native_cuda_check(cuLaunchKernel(kernels[j],blocks,1,1,256,1,1,0,stream_,args,nullptr),"resident tensor pointwise");
+                    enqueue(kernels[j],blocks,256,args);
                     ++out.launches;out.logical_bytes+=uint64_t(n)*4*(1+(a!=0)+(b!=0));
+                }
+                if(options.graph){
+                    if(builder){
+                        cached=builder->instantiate();
+                        try{
+                            if(graph_cache_.size()>=16){
+                                for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
+                                graph_cache_.clear();
+                            }
+                            graph_cache_.emplace(graph_key,cached);
+                        }catch(...){(void)cuGraphExecDestroy(cached);throw;}
+                    }
+                    native_cuda_check(cuEventRecord(start_,stream_),"tensor graph start");
+                    native_cuda_check(cuGraphLaunch(cached,stream_),"tensor graph launch");
+                    ++out.graph_launches;
                 }
                 native_cuda_check(cuEventRecord(stop_,stream_),"tensor stop");
                 native_cuda_check(cuEventSynchronize(stop_),"tensor completion");
@@ -411,6 +537,11 @@ public:
             }
         });
         out.wall_ms=ms(begin);return out;
+    }
+    cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
+                       cuda_route route,bool fuse,bool fuse_projection_activation){
+        execution_options options;options.fuse_projection_activation=fuse_projection_activation;
+        return execute(f,p,bindings,route,fuse,options);
     }
 };
 }
