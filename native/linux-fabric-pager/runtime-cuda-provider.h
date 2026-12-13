@@ -22,6 +22,9 @@
 #include <string>
 #include <vector>
 #include <memory>
+#ifdef ROOTS_EMBEDDED_CUBIN
+#include "rfc-embedded-cubin.h"
+#endif
 using namespace roots::memory;
 namespace {
 using context=void*; using deviceptr=unsigned long long; using result=int;
@@ -47,7 +50,7 @@ struct cuda_api {
     void* matrix_tensor_module=nullptr;void* matrix_tensor_kernel=nullptr;
     void* matrix_scalar_module=nullptr;void* matrix_scalar_kernel=nullptr;
     int matrix_tensor_error=0;
-    int compute_major=0;
+    int compute_major=0,compute_minor=0;
     result(*set)(context)=nullptr;
     result(*alloc)(deviceptr*,size_t)=nullptr;
     result(*free_mem)(deviceptr)=nullptr;
@@ -62,6 +65,36 @@ struct cuda_api {
 #endif
         if(!p)throw std::runtime_error(name);
         return reinterpret_cast<T>(p);
+    }
+    result load_module(void** module,const char* ptx){
+        auto load=symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+#ifdef ROOTS_EMBEDDED_CUBIN
+        // Match the first entry name of the same PTX module used by this provider.
+        const std::string_view source(ptx);
+        constexpr std::string_view marker=".visible .entry ";
+        auto first=source.find(marker);
+        if(first==std::string_view::npos)throw std::logic_error("missing module entry");
+        first+=marker.size();
+        auto name=source.substr(first,source.find_first_of("( \t\r\n",first)-first);
+        const int sm=compute_major*10+compute_minor;
+        if(const auto* image=roots::rfc_images::find(name,sm)){
+            auto status=load(module,image->data);
+            if(!status){
+                std::cout<<"gpu_module="<<name<<" image=cubin arch=sm_"<<sm<<" image_bytes="<<image->size<<'\n';
+                return 0;
+            }
+            std::cerr<<"gpu_module="<<name<<" cubin_load_status="<<status<<'\n';
+#if !ROOTS_CUBIN_PORTABLE
+            return status;
+#endif
+        }
+#if !ROOTS_CUBIN_PORTABLE
+        throw std::runtime_error("no embedded GPU image for "+std::string(name)+" on sm_"+std::to_string(sm));
+#else
+        std::cout<<"gpu_module="<<name<<" image=ptx arch=sm_"<<sm<<'\n';
+#endif
+#endif
+        return load(module,ptx);
     }
     void close_library() noexcept {
         if(!lib)return;
@@ -92,6 +125,7 @@ struct cuda_api {
             int dev=0;cuda_check(symbol<result(*)(int*,int)>("cuDeviceGet")(&dev,0));
             // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75.
             cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_major,75,dev));
+            cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_minor,76,dev));
             cuda_check(symbol<result(*)(context*,unsigned,int)>("cuCtxCreate_v2")(&ctx,0,dev));
             cuda_check(set(nullptr));
         }catch(...){if(ctx)destroy(ctx);close_library();throw;}
@@ -156,7 +190,7 @@ public:
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         auto& api=*a.api_;cuda_api::scope scope(api);
-        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api.load_module(m,ptx);};
         auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
@@ -203,7 +237,7 @@ public:
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         cuda_api::scope s(*api_);
-        auto load=api_->symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api_->load_module(m,ptx);};
         auto get=api_->symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api_->symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api_->symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
@@ -353,7 +387,7 @@ DONE:
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         cuda_api::scope scope(api);
-        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api.load_module(m,ptx);};
         auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
@@ -466,7 +500,7 @@ DONE:
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         mixed_execution out;out.results.resize(result_count);
         cuda_api::scope scope(api);
-        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api.load_module(m,ptx);};
         auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
@@ -556,7 +590,7 @@ DONE:
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         cuda_api::scope scope(api);
-        auto load=api.symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api.load_module(m,ptx);};
         auto get=api.symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api.symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api.symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
@@ -650,7 +684,7 @@ DONE:
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         cuda_api::scope s(*api_);
-        auto load=api_->symbol<result(*)(void**,const void*)>("cuModuleLoadData");
+        auto load=[&](void** m,const char* ptx){return api_->load_module(m,ptx);};
         auto get=api_->symbol<result(*)(void**,void*,const char*)>("cuModuleGetFunction");
         auto unload=api_->symbol<result(*)(void*)>("cuModuleUnload");
         auto launch=api_->symbol<result(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>("cuLaunchKernel");
