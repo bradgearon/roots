@@ -14,7 +14,7 @@ inline uint32_t opcode(op o) {
     case op::rope:return 21;case op::dequant_q4_k:return 22;case op::matmul_q4_k:return 23;
     case op::matmul_f32:return 24;case op::matmul_f32_t:return 25;
     case op::matmul_quantized:return 26;case op::dequant_quantized:return 27;
-    case op::gelu:return 28;case op::tanh:return 29;case op::rope_split:return 30;
+    case op::gelu:return 28;case op::tanh:return 29;case op::rope_split:return 30;case op::sin:return 31;
     }
     throw std::invalid_argument("unsupported CUDA tensor opcode");
 }
@@ -95,6 +95,7 @@ inline const char* body(uint32_t o){
     case 18:return "    neg.f32 %f3,%f0;\n    mul.rn.f32 %f3,%f3,0f3fb8aa3b;\n    ex2.approx.f32 %f3,%f3;\n    add.rn.f32 %f3,%f3,0f3f800000;\n    div.rn.f32 %f0,%f0,%f3;\n";
     case 28:return "    mul.rn.f32 %f3,%f0,%f0;\n    mul.rn.f32 %f3,%f3,0f3d372713;\n    add.rn.f32 %f3,%f3,0f3f800000;\n    mul.rn.f32 %f3,%f3,%f0;\n    mul.rn.f32 %f3,%f3,0f3f4c422a;\n    abs.f32 %f4,%f3;\n    mul.rn.f32 %f4,%f4,0fc038aa3b;\n    ex2.approx.f32 %f4,%f4;\n    sub.rn.f32 %f5,0f3f800000,%f4;\n    add.rn.f32 %f4,0f3f800000,%f4;\n    div.rn.f32 %f5,%f5,%f4;\n    setp.lt.f32 %p3,%f3,0f00000000;\n    @%p3 neg.f32 %f5,%f5;\n    add.rn.f32 %f5,%f5,0f3f800000;\n    mul.rn.f32 %f0,%f0,0f3f000000;\n    mul.rn.f32 %f0,%f0,%f5;\n";
     case 29:return "    mov.f32 %f3,%f0;\n    abs.f32 %f4,%f3;\n    mul.rn.f32 %f4,%f4,0fc038aa3b;\n    ex2.approx.f32 %f4,%f4;\n    sub.rn.f32 %f5,0f3f800000,%f4;\n    add.rn.f32 %f4,0f3f800000,%f4;\n    div.rn.f32 %f5,%f5,%f4;\n    setp.lt.f32 %p3,%f3,0f00000000;\n    @%p3 neg.f32 %f5,%f5;\n    mov.f32 %f0,%f5;\n";
+    case 31:return "    sin.approx.f32 %f0,%f0;\n";
     default:throw std::invalid_argument("not CUDA pointwise");
     }
 }
@@ -109,9 +110,9 @@ NEXT:
     ld.global.u32 %r9,[%rd9];
     ld.global.b32 %f2,[%rd9+4];
 )PTX";
-    for(uint32_t o=0;o<30;++o)if(o<11||(o>=14&&o<=18)||o>=28)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
+    for(uint32_t o=0;o<32;++o)if(o<11||(o>=14&&o<=18)||o==28||o==29||o==31)s<<"    setp.eq.u32 %p5,%r9,"<<o<<";\n    @%p5 bra OP"<<o<<";\n";
     s<<"    trap;\n";
-    for(uint32_t o=0;o<30;++o)if(o<11||(o>=14&&o<=18)||o>=28)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
+    for(uint32_t o=0;o<32;++o)if(o<11||(o>=14&&o<=18)||o==28||o==29||o==31)s<<"OP"<<o<<":\n"<<body(o)<<"    bra ADVANCE;\n";
     s<<"ADVANCE:\n    add.u32 %r8,%r8,1;\n    bra NEXT;\nSTORE:\n"<<footer;
     s<<R"PTX(
 .visible .entry sum_ordered(.param .u64 dst,.param .u64 src,.param .u32 n){
