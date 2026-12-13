@@ -1,0 +1,48 @@
+name: RCP1 GPU transfer compression worker
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/memory-fabric/transfer-compression/**'
+      - '.github/workflows/roots-transfer-compression-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-transfer-compression-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    # Owner-only branch; never execute fork or pull-request code.
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Verify intended runner
+        run: |
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+          nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv || exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and execute CPU and RTX 5080 CUDA qualification
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          for /f "tokens=1 delims=," %%G in ('nvidia-smi --query-gpu=uuid,name --format=csv^,noheader ^| findstr /C:"RTX 5080"') do set "CUDA_VISIBLE_DEVICES=%%G"
+          if not defined CUDA_VISIBLE_DEVICES (
+            echo RTX 5080 not found
+            exit /b 1
+          )
+          echo Selected RTX 5080
+          set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "RCP_CMAKE=cmake"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCP_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          "%RCP_CMAKE%" -S native/memory-fabric/transfer-compression -B "%RCP_BUILD%" -G "Visual Studio 17 2022" -A x64 -DROOTS_MEMORY_FABRIC_TRANSFER_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%RCP_CMAKE%" --build "%RCP_BUILD%" --config Release --parallel 4 || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-compression-check.exe" || exit /b 1
+          "%RCP_BUILD%\Release\roots-transfer-compression-cuda-check.exe" || exit /b 1
+          echo rcp_gpu_worker_validated=yes
