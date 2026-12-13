@@ -1,0 +1,67 @@
+#include "tiered-residency.h"
+#include <iostream>
+using namespace roots::memory;
+#define CHECK(x) do{if(!(x))throw std::runtime_error(#x);}while(false)
+// Fake device address space backed by RAM: deterministic ownership and
+// failure qualification, not physical GPU or DMA performance.
+class fake_device final:public provider {
+public:
+    address_space space()const noexcept override{return address_space::device_memory;}
+    std::unique_ptr<allocation> allocate(bytes n)override{return std::make_unique<ram_allocation>(n);}
+};
+int main(){
+    try{
+        auto fail=std::make_shared<bool>(false);
+        tiered_residency cache("ram",std::make_shared<ram_provider>(),192,
+            "gpu",std::make_shared<fake_device>(),128,16,
+            [fail](fabric& f,const address& src,const address& dst,bytes n){
+                if(*fail){unsigned char wrong=0;f.upload(dst,&wrong,1);throw std::runtime_error("injected transfer failure");}
+                return f.transfer(src,dst,n);
+            });
+        auto loader=[](fabric& f,const std::string& hw,bytes off,bytes n){
+            auto a=f.allocate(hw,n);
+            try{
+                std::vector<unsigned char> b(host_size(n),static_cast<unsigned char>(off/64+1));
+                f.upload(a,b.data(),b.size());return a;
+            }catch(...){f.release(a);throw;}
+        };
+        cache.register_source("model:v1",192,loader).get();
+        cache.register_region("a","model:v1",0,64,0).get();
+        cache.register_region("b","model:v1",64,64,1).get();
+        cache.register_region("c","model:v1",128,64,2).get();
+        auto use=[&](const char* key,unsigned char value,tiered_residency::tier t=tiered_residency::tier::device){
+            cache.use(key,t,[value](fabric& f,const address& a,bytes n){
+                std::vector<unsigned char> b(host_size(n));f.download(a,b.data(),b.size());
+                CHECK(std::all_of(b.begin(),b.end(),[value](auto v){return v==value;}));
+            }).get();
+        };
+        using tier=tiered_residency::tier;
+        CHECK(cache.prefetch("a",tier::device).get());
+        use("a",1);use("a",1);use("b",2);
+        auto m=cache.stats().get();
+        CHECK(m.source_bytes==128&&m.promoted_bytes==128&&m.device_hits==2&&m.prefetch_hits==1);
+        CHECK(!cache.prefetch("c",tier::device).get()); // can't evict demanded GPU data
+        use("c",3);m=cache.stats().get();
+        CHECK(m.source_bytes==192&&m.device_bytes==128&&m.ram_bytes==192&&m.device_evictions==1);
+        use("a",1);m=cache.stats().get();
+        CHECK(m.source_bytes==192&&m.promoted_bytes==256); // RAM promotion, no storage
+        cache.trim(tier::device).get();
+        CHECK(cache.stats().get().device_bytes==0&&cache.stats().get().ram_bytes==192);
+        *fail=true;
+        bool failed=false;try{use("b",2);}catch(const std::runtime_error&){failed=true;}
+        CHECK(failed&&cache.stats().get().device_bytes==0);
+        *fail=false;use("b",2);
+        CHECK(cache.stats().get().source_bytes==192);
+        cache.trim(tier::ram).get();
+        use("b",2); // retained GPU hit works without RAM backing
+        CHECK(cache.stats().get().ram_bytes==0);
+        use("a",1,tier::ram);CHECK(cache.stats().get().source_bytes==256);
+        cache.invalidate("model:v1").get();
+        m=cache.stats().get();CHECK(m.ram_bytes==0&&m.device_bytes==0);
+        failed=false;try{use("a",1);}catch(const std::out_of_range&){failed=true;}
+        CHECK(failed);
+        cache.register_source("model:v2",64,loader).get();
+        cache.register_region("a","model:v2",0,64).get();use("a",1);
+        std::cout<<"tiered immutable residency contract passed\n";return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}

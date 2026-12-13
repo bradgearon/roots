@@ -1,0 +1,54 @@
+# Tiered immutable region residency
+
+This is the first reusable Roots Memory working-set component, independent
+of llama.cpp, GGML and any particular accelerator SDK. Existing qualified
+cold-loading profiles and native engine patches are unchanged.
+
+* Register an immutable source version and bounded byte regions.
+* Retain independent RAM and device copies under separate budgets.
+* On a device miss, promote the existing RAM bytes, or fetch the missing
+  RAM region from its source first. Do not reload storage on a RAM hit.
+* Demand hits refresh LRU order; speculative requests cannot evict demand
+  residents. Rank and demand count break eviction ties.
+* Discard clean device copies without GPU readback. Trim RAM and device
+  tiers independently. Explicit source invalidation removes both tiers.
+* A trusted source loader and optional native promoter operate through
+  fabric ownership. Native transfers must finish and establish visibility
+  before returning; failures must drain before memory can be released.
+  The generic default uses fabric::transfer, which may stage through CPU
+  memory. provider_copy is not a physical DMA qualification.
+
+The owner queue serializes transfer and scoped use; it prevents eviction
+during a consumer callback, but does NOT overlap compute and transfer yet.
+Region IDs are process-local catalog keys. Source versions must be
+immutable; the caller must invalidate before changing backing files.
+ROOTS_STRIPE_1 is a trusted local format with geometry and length checks,
+not an authenticated content hash. A persistent cache identity and file
+guard are still required for production reuse across model changes.
+
+RootsMap loaders are provided in tiered-rootsmap.h, including the Windows
+queued reader. Generic use needs only tiered-residency.h. The device
+provider may be Vulkan, CUDA, or another implementation of the fabric
+contract. Real non-host-visible Vulkan promotion requires a backend
+transfer-queue adapter: the current unmapped Vulkan allocation cannot use
+ordinary host writes. Do not use raw GPU pointers or reinterpret addresses.
+
+Build the independent deterministic contract:
+
+    cmake -S native/memory-fabric -B build/memory-fabric
+    cmake --build build/memory-fabric --config Release --target roots-tiered-residency-check
+    ctest --test-dir build/memory-fabric -C Release -R memory-fabric-tiered-residency --output-on-failure
+
+The test uses a simulated device allocation and an injected partial
+transfer failure. It covers hot hits, bounded RAM/device use, speculative
+admission, clean eviction, RAM repromotion, failed publication, trim and
+version invalidation. It does not benchmark physical VRAM, DMA or llama.
+
+Next: use a dedicated backend transfer queue with independent copy/compute
+submission, event-backed read leases and completion-gated eviction; connect
+the same policy to GGML's existing immutable retained-weight execution
+slots rather than migrating all dense weights per token. Measure RAM-to-GPU
+bytes, cache hit rates, exposed wait, actual decode throughput and token
+parity. Keep the fully resident model as the control. A small stock llama
+callback wrapper and high-performance generic batch loading extension are
+separate follow-on integrations.

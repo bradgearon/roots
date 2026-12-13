@@ -103,3 +103,7 @@ add_test(NAME memory-fabric-ranked-range-plan COMMAND roots-ranked-range-plan-ch
 add_executable(roots-tensor-range-dependencies-check tensor-range-dependencies-check.cpp)
 target_link_libraries(roots-tensor-range-dependencies-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-tensor-range-dependencies COMMAND roots-tensor-range-dependencies-check)
+
+add_executable(roots-tiered-residency-check tiered-residency-check.cpp)
+target_link_libraries(roots-tiered-residency-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tiered-residency COMMAND roots-tiered-residency-check)
