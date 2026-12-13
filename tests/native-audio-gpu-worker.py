@@ -1,0 +1,104 @@
+"""Owner-controlled Windows runner for native Whisper GPU qualification.
+
+Never upload fixture data, token text or raw fixture logs. The fixture is
+read in place, and the raw diagnostic log is retained on the worker only.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", pathlib.Path(__file__).resolve().parents[1]))
+BUILD = ROOT / "build" / "audio-worker"
+FIXTURE = pathlib.Path(os.environ.get("ROOTS_AUDIO_FIXTURE") or r"U:\roots-vulkan\build\elusiaa-full-context.bin")
+PATTERNS = tuple(map(re.compile, (
+    r"registers=\d+ objects=\d+",
+    r"resident_execution_phases=\d+",
+    r"cpu_reference_skipped=yes independent_fixture_reference=yes",
+    r"instructions=\d+ passes=\d+ work=\d+",
+    r"resident_fixture_bytes=\d+ fabric_budget_bytes=\d+",
+    r"resident_phase=\d+ route=(interpreter|compiled) iteration=\d+ execute_ms=[\d.eE+-]+ kernel_ms=[\d.eE+-]+ prepared_hit=\d+",
+    r"cuda_route=(interpreter|compiled) iteration=\d+ execute_ms=[\d.eE+-]+ kernel_ms=[\d.eE+-]+ graph=[01] prepared_hit=\d+",
+    r"cuda_route=(interpreter|compiled) first_ms=[\d.eE+-]+ warm_median_ms=[\d.eE+-]+ warm_min_ms=[\d.eE+-]+ warm_max_ms=[\d.eE+-]+ warm_runs=\d+ between_run_uploads=0",
+    r"resident_decode_route=(interpreter|compiled) warm_ms_per_token=[\d.eE+-]+ raw_tokens_per_second=[\d.eE+-]+ decode_steps=\d+",
+    r"cuda_independent_fixture_outputs_validated=yes outputs=\d+",
+    r"cuda_validated=yes payload_h2d=0 payload_d2h=0",
+    r"whisper_encoder_chain_validated=yes blocks=\d+ final_norm=[01]",
+    r"whisper_causal_prefill_validated=yes prompt_rows=\d+",
+    r"whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes",
+    r"real_audio_fixture_validated=yes frames=\d+ mels=\d+ normalization=window_global",
+    r"tensor work budget|tensor program budget|tensor extent limit|audio numeric mismatch|audio CUDA parity|cannot open real audio fixture",
+)))
+
+def executable(name, *fallbacks):
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in fallbacks:
+        if pathlib.Path(candidate).is_file():
+            return candidate
+    raise SystemExit(f"Required runner executable not found: {name}")
+
+def run(args):
+    subprocess.run([str(a) for a in args], cwd=ROOT, check=True)
+
+def main():
+    if os.environ.get("RUNNER_NAME", "").upper() != "GRASSHOPPAH":
+        raise SystemExit("This job is authorized only on GRASSHOPPAH")
+    if sys.platform != "win32":
+        raise SystemExit("Windows runner required")
+    print("worker_identity_validated=yes", flush=True)
+    smi = executable("nvidia-smi", r"C:\Windows\System32\nvidia-smi.exe",
+                     r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe")
+    run([smi, "--query-gpu=name,memory.total,memory.free", "--format=csv"])
+    import numpy
+    print("NumPy", numpy.__version__, flush=True)
+    cmake = executable("cmake", r"C:\Program Files\CMake\bin\cmake.exe")
+    ctest = executable("ctest", str(pathlib.Path(cmake).with_name("ctest.exe")))
+    run([cmake, "-S", ROOT / "native/memory-fabric", "-B", BUILD,
+         "-G", "Visual Studio 17 2022", "-A", "x64",
+         f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
+    run([cmake, "--build", BUILD, "--config", "Release", "--target",
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "--parallel", "12"])
+    result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
+                             "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
+                             "--no-tests=error", "--output-on-failure"],
+                            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    print(result.stdout, flush=True)
+    if (result.returncode or re.search(r"\b(skipped|not run)\b", result.stdout, re.I)
+            or not re.search(r"100% tests passed.*out of 5", result.stdout)):
+        raise SystemExit("Audio regression qualification incomplete")
+    if not FIXTURE.is_file():
+        raise SystemExit("Full-context fixture not visible; configure ROOTS_AUDIO_FIXTURE for runner account")
+    local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-audio-worker-logs"
+    local.mkdir(parents=True, exist_ok=True)
+    log = local / (os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"] + ".log")
+    exe = BUILD / "Release" / "roots-tensor-audio-cuda-check.exe"
+    print("full_context_qualification_started=yes", flush=True)
+    full = decode = False
+    with log.open("w", encoding="utf-8", newline="") as out:
+        with subprocess.Popen([str(exe), "--fixture", str(FIXTURE), "--repeat", "3",
+                               "--graph", "--gpu-only"], cwd=ROOT, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                out.write(line)
+                out.flush()
+                line = line.rstrip("\r\n")
+                if any(p.fullmatch(line) for p in PATTERNS):
+                    print(line, flush=True)
+                if re.fullmatch(r"real_audio_fixture_validated=yes frames=3000 mels=\d+ normalization=window_global", line):
+                    full = True
+                if re.fullmatch(r"whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes", line):
+                    decode = True
+            code = proc.wait()
+    if code:
+        raise SystemExit(f"Full-context qualification failed (exit {code}); raw log retained locally")
+    if not (full and decode):
+        raise SystemExit("Full-context or resident decode completion marker missing")
+    print("grasshoppah_full_context_validated=yes", flush=True)
+
+if __name__ == "__main__":
+    main()
