@@ -67,6 +67,7 @@ def main():
                    help="Separate greedy short-prompt qualification; not the long JSON chat story. Qwen2 only has an experimental embedding port.")
     p.add_argument("--short-prompt", default="Write a four-sentence story about Roots, a developer, and a GPU learning to compute while model weights arrive from three SSDs.")
     p.add_argument("--probe-tokens", type=int, default=34)
+    p.add_argument("--early-cpu-threads", type=int, choices=range(0,65), default=0, metavar="0..64", help="Thread count for independent early CPU graphs; 0 keeps default")
     p.add_argument("--storage-depth", type=int, default=8)
     p.add_argument("--storage-chunk-kib", type=int, default=65536)
     p.add_argument("--storage-inflight-mib", type=int, default=512)
@@ -90,6 +91,8 @@ def main():
         p.error("invalid storage depth/chunk/inflight budget")
     if not 0 <= a.host_copy_workers <= min(8, a.storage_depth):
         p.error("host copy workers must be 0..8 and no greater than ring depth")
+    if a.early_cpu_threads and a.early_stage not in ("qkv-diagnostic", "qkv-reuse", "layer-compare", "cpu-chain-compare"):
+        p.error("early CPU threads require a CPU graph qualification stage")
     if not 1 <= a.probe_tokens <= 512:
         p.error("probe-tokens must be 1..512")
     if a.early_stage != "none" and a.no_early_range_acquire:
@@ -118,6 +121,7 @@ def main():
         "caveat": "Reported by developer; not independently verified by this test. Logical transfers are not physical PCIe measurements. Do not claim the DeepSeek model achieved these results."
     }
     context["benchmark_settings"]["early_qualification_stage"] = a.early_stage
+    context["benchmark_settings"]["early_cpu_threads"] = a.early_cpu_threads
     write_json(out / "context.json", context)
     prompt = ("Write a short, vivid story of 180–250 words about this overnight Roots engineering session. "
               "Give it a title and use the perspective of a developer and a machine learning to work together. "
@@ -164,8 +168,10 @@ def main():
             "logits": ["--early-first-logits"],
             "complete": ["--early-first-logits-reuse", "--early-kv-resident", "--early-gpu-worker", "--early-token-delivery"],
         }[a.early_stage]
+        if a.early_cpu_threads:
+            stage_flags += ["--early-cpu-threads", str(a.early_cpu_threads)]
         help_text = subprocess.check_output([sys.executable, str(harness), "--help"], text=True, encoding="utf-8", errors="replace")
-        missing = [flag for flag in stage_flags if flag not in help_text]
+        missing = [flag for flag in stage_flags if flag.startswith("--") and flag not in help_text]
         if missing:
             p.error("local smoke harness is missing flags: " + ", ".join(missing))
         # Same striped loading and placement; only early graph flags differ.
@@ -198,6 +204,10 @@ def main():
                 worker_ok = bool(report.get("host_copy_workers_requested") == a.host_copy_workers and report.get("async_host_copy_observed") and report.get("async_host_copy_bytes") == report.get("host_ingress_staged_bytes") == report.get("striped_host_bytes") and (report.get("async_host_copy_bytes") or 0) > 0)
                 summaries[name]["worker_qualified"] = worker_ok
                 failed |= not worker_ok
+        for key in ("early_cpu_threads_requested", "early_cpu_threads_rows", "early_cpu_threads_observed"):
+            summaries[name][key] = report.get(key)
+        if name == "dma_early" and a.early_cpu_threads:
+            failed |= not bool(report.get("early_cpu_threads_observed") and report.get("early_cpu_threads_requested") == a.early_cpu_threads)
         # Keep all delivery-related fields even if the local harness has newer names.
         summaries[name]["delivery_metrics"] = {k:v for k,v in report.items() if "delivery" in k or "delivered" in k}
         story = report.get("text") or ""
