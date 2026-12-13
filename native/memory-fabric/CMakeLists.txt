@@ -264,3 +264,9 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   add_test(NAME memory-fabric-tensor-audio-cuda COMMAND roots-tensor-audio-cuda-check)
   set_tests_properties(memory-fabric-tensor-audio-cuda PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME memory-fabric-audio-model-ranges
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/audio-model-ranges.py" --self-test)
+endif()
