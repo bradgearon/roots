@@ -65,7 +65,7 @@ def main():
          "-G", "Visual Studio 17 2022", "-A", "x64",
          f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
     run([cmake, "--build", BUILD, "--config", "Release", "--target",
-         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "--parallel", "12"])
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "roots-qwen-native-recurrent", "--parallel", "12"])
     result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
                              "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
                              "--no-tests=error", "--output-on-failure"],
@@ -110,6 +110,7 @@ def main():
         if reference.is_file():
             speaker=pathlib.Path(temp)/"speaker.bin"
             speaker_log=log.with_suffix(".speaker.log")
+            voice_embedding=pathlib.Path(temp)/"speaker.f32"
             # Personal audio, embeddings and parity mismatch values remain on
             # GRASSHOPPAH. Never print the raw preparation or execution logs.
             with log.with_suffix(".speaker-prepare.log").open("w",encoding="utf-8") as prep:
@@ -119,7 +120,7 @@ def main():
             if result.returncode:
                 raise SystemExit("Speaker fixture preparation failed; private local log retained")
             with speaker_log.open("w",encoding="utf-8") as private:
-                result=subprocess.run([str(exe),"--speaker-fixture",str(speaker),"3"],
+                result=subprocess.run([str(exe),"--speaker-fixture",str(speaker),"3",str(voice_embedding)],
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
             qualified=False
             for line in speaker_log.read_text(encoding="utf-8",errors="replace").splitlines():
@@ -131,6 +132,28 @@ def main():
             if result.returncode or not qualified:
                 raise SystemExit("Native speaker conditioning failed; private local log retained")
             print("grasshoppah_qwen_speaker_validated=yes",flush=True)
+            # Keep WAV, voice state, runtime logs and generated tokens private.
+            # The native model processes warm all graphs before the first
+            # measured utterance and remain resident across both requests.
+            session=pathlib.Path(temp)/"session";session.mkdir()
+            tts_log=log.with_suffix(".tts.log")
+            with tts_log.open("w",encoding="utf-8") as private:
+                result=subprocess.run([sys.executable,str(ROOT/"tests/qwen-native-session.py"),
+                    "--build",str(BUILD/"Release"),"--model",str(talker),"--codec",str(codec),
+                    "--voice",str(voice_embedding),"--work",str(session),"--frames","16",
+                    "--text","Hello.","--repeat","2","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-elusiaa.wav"))],
+                    cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
+            ready=complete=False;requests=0
+            for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
+                if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 cold_ms=[\d.]+",line):
+                    ready=True;print(line,flush=True)
+                if re.fullmatch(r"qwen_native_tts_request=yes index=\d+ frames=\d+ samples=\d+ rate=24000 elapsed_ms=[\d.]+ first_code_ms=[\d.]+ codec_ms=[\d.]+ rtf=[\d.]+ stop=(eos|limit)",line):
+                    requests+=1;print(line,flush=True)
+                if line=="qwen_native_tts_session_complete=yes":
+                    complete=True;print(line,flush=True)
+            if result.returncode or not (ready and complete and requests==2):
+                raise SystemExit("Native TTS session qualification failed; private local diagnostic log retained")
+            print("grasshoppah_native_tts_validated=yes requests=2",flush=True)
         else:
             print("grasshoppah_qwen_speaker_skipped=reference_not_visible",flush=True)
 
