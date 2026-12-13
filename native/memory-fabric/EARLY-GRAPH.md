@@ -371,3 +371,19 @@ first-token time including the health-to-request interval, and the sum of
 recorded pre-final model phases. Explicit placement is machine/model/
 context-specific; do not persist or automatically apply it to a changed
 VRAM budget without requalification. No engine changes in this experiment.
+
+## Mistral3 reserve probe reduction
+
+Three alternating fixed-placement pairs qualified all 39 reused layers,
+identical output tokens and weight placement. Median cold launch TTFT was
+3332.715 ms fixed vs 4275.909 ms auto; median paired savings 984.786 ms.
+Model passes fell from six to one. At fixed 31 offload layers the next
+experiment skips architecture-unrelated fused-op capability probes for
+Mistral3 only (GDN, lightning indexer, DeepSeek HC, top-k mask). Preserve
+Flash Attention capability resolution and ordinary worst-case reserve
+allocation. No change for other architectures or training. Report reserve
+setup, probe and total times; use `devstral-startup-pair.py --stage reserve
+--fixed-gpu-layers 31 --repeat 3 -- ...` for alternating exact-output
+controls. This does not remove actual context allocation, model loading,
+or GPU activation readbacks. Do not treat probe savings as measured until
+the paired hardware run passes.

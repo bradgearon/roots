@@ -114,6 +114,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
     p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
     p.add_argument("--early-gpu-chain-reuse",action="store_true",help="Consume the contiguous retired CPU/GPU prefix and install its ordinary KV cache rows")
     p.add_argument("--early-gpu-chain",action="store_true",help="Probe the contiguous GPU suffix during storage ingress; compare against normal graph")
@@ -360,6 +361,8 @@ def main():
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_COMPACT",None)
     if a.early_prefix_compact: env["WDS_NVME_EARLY_PREFIX_COMPACT"]="1"
+    env.pop("WDS_NVME_MISTRAL3_RESERVE_FAST",None)
+    if a.mistral3_reserve_fast: env["WDS_NVME_MISTRAL3_RESERVE_FAST"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
     if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
@@ -672,6 +675,21 @@ def main():
     if a.execution_slots_mib and "ready_ms" not in report:
         report["execution_slots_warning"]="Engine did not reach readiness; startup slot telemetry is not a completed execution result."
     report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
+    report["mistral3_reserve_fast_requested"]=a.mistral3_reserve_fast
+    report["mistral3_reserve_fast_rows"]=[
+        dict(skipped=int(n),flash_attn=bool(int(f))) for n,f in
+        re.findall(r"roots mistral3 reserve fast: skipped=(\d+) flash_attn=([01])",text)]
+    report["startup_reserve_phases"]=[
+        dict(setup_ms=float(s),probe_ms=float(p)) for s,p in
+        re.findall(r"roots reserve phases: setup_ms=([\d.]+) probe_ms=([\d.]+)",text)]
+    report["startup_reserve_totals"]=[
+        dict(ms=float(ms),no_alloc=bool(int(n))) for ms,n in
+        re.findall(r"roots reserve total: ms=([\d.]+) no_alloc=([01])",text)]
+    report["mistral3_reserve_fast_observed"]=bool(report.get("request_completed") and
+        any(row["skipped"]>0 and row["flash_attn"] for row in report["mistral3_reserve_fast_rows"]))
+    if a.mistral3_reserve_fast and not report["mistral3_reserve_fast_observed"]:
+        report["fast_observed"]=False
+        report["mistral3_reserve_warning"]="No Mistral3 fast reserve with Flash Attention observed."
     report["startup_model_phase_rows"]=[{"phase":phase,"ms":float(ms)} for phase,ms in
         re.findall(r"WDS Vulkan model phase: phase=(\S+) ms=([\d.]+)",text)]
     # Each gguf phase begins a separate model-load attempt. Do not

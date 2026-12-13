@@ -3485,3 +3485,64 @@ Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_compact_v4' {
         ggml_tensor * inpSA = inpL;
 '@
 }
+
+# Mistral3 has no GDN, lightning indexer, DeepSeek HC or MoE top-k mask
+# operations. Preserve the real Flash Attention capability probe and
+# all ordinary worst-case graph allocation checks.
+Edit-Source 'src/llama-context.cpp' 'roots_mistral3_reserve_fast_v1' {
+    param($s)
+    $s=Replace-One $s @'
+    if (cparams.auto_fgdn) {
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    // roots_mistral3_reserve_fast_v1: only the dense Mistral3 graph,
+    // opt-in, inference-only, not a capability override for Flash Attention.
+    if (model.arch == LLM_ARCH_MISTRAL3 && !cparams.training &&
+        std::getenv("WDS_NVME_MISTRAL3_RESERVE_FAST")) {
+        const int skipped = (cparams.auto_fgdn && cparams.fused_gdn_ar ? 1 : 0) +
+                            (cparams.auto_fgdn && cparams.fused_gdn_ch ? 1 : 0) +
+                            (cparams.auto_flid && cparams.fused_lid ? 1 : 0) +
+                            (cparams.auto_fhc && cparams.fused_dsv4_hc_pre ? 1 : 0) +
+                            (cparams.auto_fhc && cparams.fused_dsv4_hc_comb ? 1 : 0) +
+                            (cparams.auto_fhc && cparams.fused_dsv4_hc_post ? 1 : 0) +
+                            (cparams.auto_ftkm && cparams.fused_top_k_mask ? 1 : 0);
+        cparams.auto_fgdn = false;
+        cparams.auto_flid = false;
+        cparams.auto_fhc = false;
+        cparams.auto_ftkm = false;
+        cparams.fused_gdn_ar = false;
+        cparams.fused_gdn_ch = false;
+        cparams.fused_lid = false;
+        cparams.fused_dsv4_hc_pre = false;
+        cparams.fused_dsv4_hc_comb = false;
+        cparams.fused_dsv4_hc_post = false;
+        cparams.fused_top_k_mask = false;
+        std::fprintf(stderr,"roots mistral3 reserve fast: skipped=%d flash_attn=%d\n",
+            skipped,int(cparams.flash_attn));
+    }
+#endif
+    if (cparams.auto_fgdn) {
+'@
+    $s=Replace-One $s '    resolve_fused_ops(mctx.get(), n_seqs);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    const int64_t roots_reserve_probe_start=ggml_time_us();
+#endif
+    resolve_fused_ops(mctx.get(), n_seqs);
+#ifdef WDS_LLAMA_VULKAN_BAR
+    std::fprintf(stderr,"roots reserve phases: setup_ms=%.3f probe_ms=%.3f\n",
+        (roots_reserve_probe_start-t_start_us)/1000.0,
+        (ggml_time_us()-roots_reserve_probe_start)/1000.0);
+#endif
+'@
+    Replace-One $s @'
+    LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
+            __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    std::fprintf(stderr,"roots reserve total: ms=%.3f no_alloc=%d\n",
+        (t_end_us-t_start_us)/1000.0,int(model.no_alloc()));
+#endif
+    LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
+            __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+'@
+}

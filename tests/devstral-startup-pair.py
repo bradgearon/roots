@@ -13,6 +13,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-gpu-layers",type=int,required=True,
                         help="Known-good explicit llama.cpp offload count, including output layer")
+    parser.add_argument("--stage",choices=("placement","reserve"),default="placement",
+                        help="Compare auto vs fixed placement, or ordinary vs fast reserve at fixed placement")
     parser.add_argument("--repeat",type=int,default=3)
     parser.add_argument("--out",type=Path)
     parser.add_argument("smoke_args",nargs=argparse.REMAINDER,
@@ -21,7 +23,7 @@ def main():
     args=a.smoke_args[1:] if a.smoke_args[:1]==["--"] else a.smoke_args
     if a.repeat<1 or a.fixed_gpu_layers<1:
         parser.error("positive repeat and fixed GPU layer count required")
-    if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine") for x in args):
+    if any(x.split("=",1)[0] in ("--gpu-layers","--placement","--out","--normal-engine","--mistral3-reserve-fast") for x in args):
         parser.error("the paired harness owns placement, GPU count and output")
     if "--early-prefix-compact" not in args:
         parser.error("pass --early-prefix-compact to qualify the same inference path")
@@ -29,16 +31,19 @@ def main():
     root.mkdir(parents=True,exist_ok=True)
     smoke=Path(__file__).with_name("devstral-striped-smoke.py")
     rows=[]
+    control,tuned=("auto","fixed") if a.stage=="placement" else ("ordinary","fast")
     reference=None
     for i in range(a.repeat):
         pair={}
-        for label in (("auto","fixed") if i%2==0 else ("fixed","auto")):
+        for label in ((control,tuned) if i%2==0 else (tuned,control)):
             print(f"Pair {i+1}/{a.repeat}: {label}",flush=True)
             dest=root/f"pair-{i+1:02d}-{label}"
             dest.mkdir(exist_ok=False)
             cmd=[sys.executable,str(smoke),*args,"--placement","native",
                  "--gpu-layers","auto" if label=="auto" else str(a.fixed_gpu_layers),
                  "--out",str(dest)]
+            if a.stage=="reserve" and label==tuned:
+                cmd.append("--mistral3-reserve-fast")
             with (dest/"console.log").open("w",encoding="utf-8") as log:
                 result=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT)
             report_path=dest/"report.json"
@@ -52,7 +57,10 @@ def main():
                      pre_final_model_phase_ms=report.get("startup_pre_final_model_phase_ms"),
                      gpu_bytes=report.get("device_local_gpu_bytes"),host_bytes=report.get("striped_host_bytes"),
                      prefix_layers=report.get("early_prefix_reused_layers"),
-                     gpu_prefix_layers=report.get("early_gpu_prefix_reused_layers"))
+                     gpu_prefix_layers=report.get("early_gpu_prefix_reused_layers"),
+                     reserve_ms=sum(x["ms"] for x in report.get("startup_reserve_totals",[]) if not x["no_alloc"]),
+                     reserve_probe_ms=sum(x["probe_ms"] for x in report.get("startup_reserve_phases",[])),
+                     skipped_probes=sum(x["skipped"] for x in report.get("mistral3_reserve_fast_rows",[])))
             row["completed"]=bool(result.returncode==0 and report.get("request_completed") and
                 report.get("fast_observed") and report.get("early_prefix_compact_observed") and
                 report.get("shared_storage_observed") and report.get("device_local_observed") and
@@ -67,7 +75,7 @@ def main():
                        report.get("early_prefix_activation_upload_bytes"),
                        report.get("early_prefix_kv_upload_bytes"))
             pair[label]=(row,signature)
-            if label=="auto" and row["completed"] and reference is None:
+            if label==control and row["completed"] and reference is None:
                 reference=signature
             rows.append(row)
             print(json.dumps(row),flush=True)
@@ -75,9 +83,9 @@ def main():
             row["completed"] and signature==reference for row,signature in pair.values()))
         for row,_ in pair.values(): row["pair_qualified"]=qualified
     metrics=("ready_ms","ttft_ms","launch_to_first_token_ms","prompt_tps","generation_tps",
-             "model_passes","pre_final_model_phase_ms")
+             "model_passes","pre_final_model_phase_ms","reserve_ms","reserve_probe_ms","skipped_probes")
     summary={}
-    for label in ("auto","fixed"):
+    for label in (control,tuned):
         good=[r for r in rows if r["config"]==label and r["pair_qualified"]]
         summary[label]={"qualified":len(good),**{k:statistics.median(r[k] for r in good if r[k] is not None)
             if any(r[k] is not None for r in good) else None for k in metrics}}
@@ -85,8 +93,8 @@ def main():
     for i in range(1,a.repeat+1):
         good={r["config"]:r for r in rows if r["pair"]==i and r["pair_qualified"]}
         if len(good)==2:
-            paired_savings.append(good["auto"]["launch_to_first_token_ms"]-good["fixed"]["launch_to_first_token_ms"])
-    output={"rows":rows,"summary":summary,"median_paired_launch_savings_ms":
+            paired_savings.append(good[control]["launch_to_first_token_ms"]-good[tuned]["launch_to_first_token_ms"])
+    output={"stage":a.stage,"rows":rows,"summary":summary,"median_paired_launch_savings_ms":
             statistics.median(paired_savings) if paired_savings else None}
     (root/"summary.json").write_text(json.dumps(output,indent=2),encoding="utf-8")
     print(json.dumps(output,indent=2))
