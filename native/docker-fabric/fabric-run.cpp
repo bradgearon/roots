@@ -501,7 +501,7 @@ int main(int argc,char** argv){
                  <<" stored_instructions="<<roots_embedded_stored<<" dependency_waves="<<roots_embedded_waves
 #ifdef ROOTS_EMBEDDED_CUBIN
                  <<" gpu_architectures="<<roots::rfc_images::architectures<<" gpu_images="<<roots::rfc_images::count
-                 <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" portable="<<ROOTS_CUBIN_PORTABLE
+                 <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" specialized_kernels="<<roots::rfc_images::specialization_count<<" portable="<<ROOTS_CUBIN_PORTABLE
 #else
                  <<" gpu_architectures=ptx gpu_images=0"
 #endif
