@@ -123,3 +123,16 @@ hardware, compare cold vs warm JIT/module setup and socket overhead.
 Next: add explicit persistent object leases and an SDK transport adapter
 for the authenticated Axon route, then schedule independent native work
 with completion-gated ownership rather than merely reporting waves.
+
+## Persistent publication milestone (v0.4)
+
+Initial immutable sharing uses a bounded local owner catalog and explicit
+publish/acquire/release/destroy instructions. Publication transfers the
+existing allocation after all prior assertions succeed, while acquisition
+borrows rather than copies the memory. Retained objects consume the same
+budget as temporary jobs. Destruction requires a standalone serial job.
+Add owner/session-scoped generation-stamped capabilities before exposing
+objects to independently authenticated peers. Then connect immutable
+leases to RX1/Axon and use completion events to manage exclusive mutation
+or copy-on-write versions. Do not treat local symbolic names as mesh
+authorization. GPU qualification for v0.4 remains pending.
