@@ -1,5 +1,5 @@
 // Compile bounded RFA source to a native C++ plan initializer. No GPU needed.
-#include "execution-graph.h"
+#include "aot-graph-fusion.h"
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -7,7 +7,7 @@ namespace ca=roots::memory::container_assembly;
 namespace a=roots::memory::assembly;
 int main(int argc,char** argv){
     try{
-        if(argc<5||argc>7)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram [0..3] [SPECIALIZATION_MANIFEST]");
+        if(argc<5||argc>8)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram [0..3] [SPECIALIZATION_MANIFEST] [library|executable]");
         const auto opt=argc>=6?ca::number(argv[5],3):3;
         auto budget=ca::number(argv[3],4096)*ca::mib;
         const std::string_view backend=argv[4];
@@ -17,13 +17,20 @@ int main(int argc,char** argv){
         if(n<=0||n>static_cast<std::streamoff>(ca::max_source))throw std::runtime_error("source unavailable or too large");
         std::string s(static_cast<size_t>(n),'\0');input.seekg(0);
         if(!input.read(s.data(),static_cast<std::streamsize>(s.size())))throw std::runtime_error("source read failed");
-        auto p=ca::compile(s,budget);
+        const bool library=argc==8&&std::string_view(argv[7])=="library";
+        if(argc==8&&!library&&std::string_view(argv[7])!="executable")throw std::invalid_argument("invalid output kind");
+        auto p=ca::compile(s,budget,nullptr,library);
+        const auto source_commands=p.commands.size();
+        size_t parameter_count=0;
+        for(const auto& c:p.commands)if(c.code==ca::op::alloc&&c.parameter)++parameter_count;
+        ca::fusion_stats fusion{};
+        if(opt==3)fusion=ca::fuse_graphs(p);
         auto g=ca::graph(p);
         if(backend=="ram")for(const auto& c:p.commands)if(c.code==ca::op::gemm)
             throw std::invalid_argument("RAM reference does not implement GEMM");
         size_t fused_commands=0,stored_instructions=0;
-        for(const auto& c:p.commands)if(!c.instructions.empty()){
-            if(opt)++fused_commands;else stored_instructions+=c.instructions.size();
+        for(const auto& c:p.commands)if(ca::instruction_count(c)){
+            if(opt)++fused_commands;else stored_instructions+=ca::instruction_count(c);
         }
         std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
         if(!out)throw std::runtime_error("cannot create generated plan");
@@ -34,6 +41,10 @@ int main(int argc,char** argv){
            <<"inline constexpr size_t roots_embedded_fused="<<fused_commands<<"ULL;\n"
            <<"inline constexpr size_t roots_embedded_stored="<<stored_instructions<<"ULL;\n"
            <<"inline constexpr size_t roots_embedded_waves="<<g.waves<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_source_commands="<<source_commands<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_graph_removed="<<fusion.commands_removed<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_stages_removed="<<fusion.stages_removed<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_parameters="<<parameter_count<<"ULL;\n"
            <<"inline ca::plan roots_embedded_plan(){\nca::plan p;\n"
            <<"p.peak_bytes="<<p.peak_bytes<<"ULL; p.expanded="<<p.expanded<<"ULL;\n"
            <<"p.commands.reserve("<<p.commands.size()<<");\n";
@@ -45,13 +56,14 @@ int main(int argc,char** argv){
 #define FIELD(name) out<<"c." #name "="<<c.name<<"ULL;\n"
             FIELD(value);FIELD(size);FIELD(offset);FIELD(segment);FIELD(copy_bytes);FIELD(write_length);
             FIELD(line);FIELD(batch);FIELD(chain);FIELD(stage);FIELD(rd);FIELD(ra);FIELD(rb);FIELD(descriptor_count);
+            if(c.parameter)out<<"c.parameter=true;\n";
 #undef FIELD
             out<<"c.shape={"<<c.shape.m<<"u,"<<c.shape.n<<"u,"<<c.shape.k<<"u};\n"
                <<"c.route=static_cast<roots::memory::assembly::matrix_route>("<<static_cast<unsigned>(c.route)<<");\n";
             if(opt>=2&&c.chain){
                 uint32_t op=0,mul=0,add=0,slot=0;
                 switch(c.code){
-                case ca::op::exec:{auto f=a::compile(c.instructions);mul=f.mul;add=f.add;break;}
+                case ca::op::exec:{auto f=ca::affine_coefficients(c);mul=f.mul;add=f.add;break;}
                 case ca::op::fill:op=1;add=static_cast<uint32_t>(c.value);break;
                 case ca::op::reduce_reg:op=2;slot=static_cast<uint32_t>(c.rd);break;
                 case ca::op::exec_reg:op=c.value==1?4:5;slot=static_cast<uint32_t>(c.ra);break;
@@ -61,9 +73,9 @@ int main(int argc,char** argv){
                 out<<"c.aot_graph=true; c.graph_opcode="<<op<<"u; c.graph_mul="<<mul
                    <<"u; c.graph_add="<<add<<"u; c.graph_slot="<<slot<<"u;\n";
             }
-            if(opt&&!c.instructions.empty()){
-                auto f=a::compile(c.instructions);
-                out<<"c.aot_instruction_count="<<c.instructions.size()<<"ULL; c.aot_affine={"<<f.mul<<"u,"<<f.add<<"u};\n";
+            if(opt&&ca::instruction_count(c)){
+                auto f=ca::affine_coefficients(c);
+                out<<"c.aot_instruction_count="<<ca::instruction_count(c)<<"ULL; c.aot_affine={"<<f.mul<<"u,"<<f.add<<"u};\n";
             }else if(!c.instructions.empty()){
                 out<<"c.instructions.reserve("<<c.instructions.size()<<");\n";
                 for(size_t i=0;i<c.instructions.size();){
@@ -77,13 +89,13 @@ int main(int argc,char** argv){
         }
         out<<"return p;\n}\n";out.close();
         if(!out)throw std::runtime_error("generated plan write failed");
-        if(argc==7){
+        if(argc>=7){
             std::ofstream manifest(argv[6],std::ios::trunc);
             if(!manifest)throw std::runtime_error("cannot create specialization manifest");
             std::vector<std::pair<uint32_t,uint32_t>> seen;
             if(opt==3)for(const auto& c:p.commands){
                 if(c.code!=ca::op::exec||c.chain||c.batch||seen.size()>=8)continue;
-                auto f=a::compile(c.instructions);
+                auto f=ca::affine_coefficients(c);
                 auto pair=std::make_pair(f.mul,f.add);
                 if(std::find(seen.begin(),seen.end(),pair)!=seen.end())continue;
                 seen.push_back(pair);manifest<<f.mul<<' '<<f.add<<'\n';
@@ -92,7 +104,9 @@ int main(int argc,char** argv){
         }
         std::cout<<"compiled=yes format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded
                  <<" peak_bytes="<<p.peak_bytes<<" dependency_waves="<<g.waves<<" backend="<<backend
-                 <<" optimization="<<opt<<" fused_commands="<<fused_commands<<" stored_instructions="<<stored_instructions<<'\n';
+                 <<" optimization="<<opt<<" fused_commands="<<fused_commands<<" stored_instructions="<<stored_instructions<<" source_commands="<<source_commands
+                 <<" graph_commands_removed="<<fusion.commands_removed<<" graph_stages_removed="<<fusion.stages_removed
+                 <<" parameters="<<parameter_count<<'\n';
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
