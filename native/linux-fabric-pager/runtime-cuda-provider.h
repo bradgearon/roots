@@ -54,7 +54,8 @@ struct cuda_api {
     void* matrix_scalar_module=nullptr;void* matrix_scalar_kernel=nullptr;
     int matrix_tensor_error=0;
     int compute_major=0,compute_minor=0;
-    result(*set)(context)=nullptr;
+    result(*push)(context)=nullptr;
+    result(*pop)(context*)=nullptr;
     result(*alloc)(deviceptr*,size_t)=nullptr;
     result(*free_mem)(deviceptr)=nullptr;
     result(*upload)(deviceptr,const void*,size_t)=nullptr;
@@ -118,7 +119,8 @@ struct cuda_api {
 #endif
         if(!lib)throw std::runtime_error("CUDA library unavailable");
         try{
-            set=symbol<decltype(set)>("cuCtxSetCurrent");
+            push=symbol<decltype(push)>("cuCtxPushCurrent_v2");
+            pop=symbol<decltype(pop)>("cuCtxPopCurrent_v2");
             alloc=symbol<decltype(alloc)>("cuMemAlloc_v2");
             free_mem=symbol<decltype(free_mem)>("cuMemFree_v2");
             upload=symbol<decltype(upload)>("cuMemcpyHtoD_v2");
@@ -130,12 +132,14 @@ struct cuda_api {
             cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_major,75,dev));
             cuda_check(symbol<result(*)(int*,int,int)>("cuDeviceGetAttribute")(&compute_minor,76,dev));
             cuda_check(symbol<result(*)(context*,unsigned,int)>("cuCtxCreate_v2")(&ctx,0,dev));
-            cuda_check(set(nullptr));
+            context created=nullptr;cuda_check(pop(&created));
+            if(created!=ctx)throw std::runtime_error("CUDA context stack mismatch");
         }catch(...){if(ctx)destroy(ctx);close_library();throw;}
     }
     ~cuda_api(){
         if(graph_host){
-            if(set(ctx)!=0||graph_free_host(graph_host)!=0||set(nullptr)!=0)std::abort();
+            context current=nullptr;
+            if(push(ctx)!=0||graph_free_host(graph_host)!=0||pop(&current)!=0||current!=ctx)std::abort();
         }
         if(ctx)destroy(ctx);
         close_library();
@@ -143,15 +147,15 @@ struct cuda_api {
     cuda_api(const cuda_api&)=delete;cuda_api& operator=(const cuda_api&)=delete;
     struct scope{
         cuda_api& a;
-        explicit scope(cuda_api& api):a(api){cuda_check(a.set(a.ctx));}
-        ~scope(){if(a.set(nullptr)!=0)std::abort();}
+        explicit scope(cuda_api& api):a(api){cuda_check(a.push(a.ctx));}
+        ~scope(){context current=nullptr;if(a.pop(&current)!=0||current!=a.ctx)std::abort();}
     };
 };
 class cuda_allocation final:public allocation{
     std::shared_ptr<cuda_api> api_;deviceptr ptr_=0;bytes n_;
 public:
     cuda_allocation(std::shared_ptr<cuda_api> api,bytes n):api_(std::move(api)),n_(n){cuda_api::scope s(*api_);cuda_check(api_->alloc(&ptr_,host_size(n)));}
-    ~cuda_allocation() override {if(api_->set(api_->ctx)!=0)std::abort();if(api_->free_mem(ptr_)!=0)std::abort();if(api_->set(nullptr)!=0)std::abort();}
+    ~cuda_allocation() override {context current=nullptr;if(api_->push(api_->ctx)!=0||api_->free_mem(ptr_)!=0||api_->pop(&current)!=0||current!=api_->ctx)std::abort();}
     void read(bytes o,void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->download(p,ptr_+o,n));}
     void write(bytes o,const void* p,size_t n) override {check_range(n_,o,n);cuda_api::scope s(*api_);cuda_check(api_->upload(ptr_+o,p,n));}
     // Distinct allocations in one context: synchronous device-to-device copy.
