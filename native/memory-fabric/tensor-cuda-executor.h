@@ -10,6 +10,7 @@
 #include "tensor-aot-loader.h"
 #include "tensor-attention-ptx.h"
 #include "tensor-token-ptx.h"
+#include "tensor-audio-matrix-ptx.h"
 #include "tensor-epilogue-ptx.h"
 #include "tensor-kv-ptx.h"
 #include <map>
@@ -28,6 +29,7 @@ struct cuda_stats {
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
     size_t prepared_hits=0,graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0,graph_fused_groups=0;
     size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0,vector_gemv_launches=0,multi_row_gemv_launches=0,dynamic_attention_heads=0,dynamic_attention_groups=0;
+    size_t audio_f32_tile_launches=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -40,7 +42,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_,transpose_f32_,channel_store_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_,transpose_f32_,channel_store_,audio_f32_tile_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -61,7 +63,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_,&transpose_f32_,&channel_store_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_,&transpose_f32_,&channel_store_,&audio_f32_tile_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -569,8 +571,11 @@ public:
                 if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
                     auto s=f32_geometry(p,i);
                     if(s.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
-                    auto per=std::min<uint64_t>(options.launch_mac_budget/s.k,1u<<20);
-                    total_projection_chunks+=(uint64_t(s.m)*s.n+per-1)/per;
+                    const bool tiled=options.audio_f32_tiles&&i.code!=op::matmul_f16_weight&&s.m>=8&&s.n>=16&&uint64_t(s.k)*256<=options.launch_mac_budget;
+                    auto per=std::min<uint64_t>(options.launch_mac_budget/(uint64_t(s.k)*(tiled?256:1)),1u<<20);
+                    auto blocks=tiled?((uint64_t(s.m)+15)/16)*((uint64_t(s.n)+15)/16):uint64_t(s.m)*s.n;
+                    total_projection_chunks+=(blocks+per-1)/per;
+                    if(tiled){kernels.push_back(load_matrix(audio_f32_tile_,cuda_detail::audio_f32_tile_ptx,"audio_f32_tile"));continue;}
                     if(total_projection_chunks>65536)throw std::length_error("projection submission chunk limit");
                 }
                 if(quantized_matmul(i.code)){
@@ -640,7 +645,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);key(options.audio_f32_tiles);
                 key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -831,13 +836,15 @@ public:
                             ++out.quantized_projections;
                         }else if(i.code==op::matmul_f32||i.code==op::matmul_f32_t||i.code==op::matmul_f16_weight){
                             auto shape=f32_geometry(p,i);uint32_t transposed=i.code==op::matmul_f32_t;
-                            uint64_t count=uint64_t(shape.m)*shape.n;
+                            const bool tiled=options.audio_f32_tiles&&i.code!=op::matmul_f16_weight&&shape.m>=8&&shape.n>=16&&uint64_t(shape.k)*256<=options.launch_mac_budget;
+                            uint64_t count=tiled?((uint64_t(shape.m)+15)/16)*((uint64_t(shape.n)+15)/16):uint64_t(shape.m)*shape.n;
                             if(shape.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
-                            uint64_t chunk_size=std::min<uint64_t>(options.launch_mac_budget/shape.k,1u<<20);
+                            uint64_t chunk_size=std::min<uint64_t>(options.launch_mac_budget/(uint64_t(shape.k)*(tiled?256:1)),1u<<20);
                             for(uint64_t at=0;at<count;at+=chunk_size){
                                 uint32_t first=uint32_t(at),blocks=uint32_t(std::min(chunk_size,count-at));
                                 void* args[]={&d,&a,&b,&shape.m,&shape.n,&shape.k,&transposed,&first};
-                                enqueue(fn,blocks,128,args);++out.projection_chunks;++out.launches;
+                                enqueue(fn,blocks,tiled?256:128,args);++out.projection_chunks;++out.launches;
+                                if(tiled)++out.audio_f32_tile_launches;
                             }
                             --out.launches;
                         }else if(quantized_dequant(i.code)){
