@@ -33,6 +33,7 @@ def main():
     p.add_argument("--token-id", type=int, default=50258, help="initial decoder token ID")
     p.add_argument("--decoder-prompt", help="comma-separated decoder token IDs (1..32); implies decoder-step")
     p.add_argument("--decode-steps", type=int, default=0, help="additional greedy tokens after prompt (0..8)")
+    p.add_argument("--full-context", action="store_true", help="centered fixed-context mel input; zero-pad or crop the recording to checkpoint duration")
     a = p.parse_args()
     if not 0 <= a.decode_steps <= 8 or (a.decode_steps and not a.decoder_prompt):
         p.error("decode-steps must be 0..8 and requires --decoder-prompt")
@@ -54,8 +55,8 @@ def main():
         a.encoder_block = True
     if a.encoder_block:
         a.encoder_convs = True
-    if not (1 <= a.frames <= 512 and 0 <= a.offset):
-        p.error("frames must be 1..512 and offset nonnegative")
+    if not (1 <= a.frames <= 3000 and 0 <= a.offset):
+        p.error("frames must be 1..3000 and offset nonnegative")
     root = Path(__file__).resolve().parents[1]
     bench = load_module("audio_bench",root/"tests/audio-reference-bench.py")
     importer = load_module("audio_ranges",root/"native/memory-fabric/audio-model-ranges.py")
@@ -63,14 +64,30 @@ def main():
     import wave
     with wave.open(io.BytesIO(bench.asr_wav(a.reference.read_bytes())), "rb") as w:
         pcm = np.frombuffer(w.readframes(w.getnframes()),dtype="<i2").astype(np.float32)/32768
-    sample = round(a.offset*16000)
-    n = 400 + (a.frames-1)*160
-    if sample+n > len(pcm):
-        p.error("fixture window exceeds reference recording")
-    pcm = pcm[sample:sample+n].copy()
-    # Read only the filter range, not full model payload. This is the original
-    # checkpoint layout [mel,bins], transposed to the native [bins,mel].
+    # Metadata only; checkpoint weights are read as needed below.
     manifest = importer.whisper(a.whisper_model)
+    sample = round(a.offset*16000)
+    if sample >= len(pcm):
+        p.error("offset exceeds reference recording")
+    if a.full_context:
+        a.frames = 2*manifest["hparams"]["n_audio_ctx"]
+        if not 1 <= a.frames <= 3000:
+            p.error("unsupported full-context frame count")
+        length = a.frames*160
+        clip = pcm[sample:sample+length]
+        input_samples = len(clip)
+        clip = np.pad(clip,(0,length-len(clip)))
+        pcm = np.pad(clip,(200,200),mode="reflect")[:400+(a.frames-1)*160].copy()
+        print(f"full_context=yes frames={a.frames} input_samples={input_samples} context_seconds={length/16000}")
+    else:
+        n = 400 + (a.frames-1)*160
+        if sample+n > len(pcm):
+            p.error("fixture window exceeds reference recording")
+        pcm = pcm[sample:sample+n].copy()
+    n = len(pcm)
+    # Original checkpoint layout [mel,bins], transposed to native [bins,mel].
+    # Use BLAS FP32 for long dense references to avoid repeated FP64 weight expansion.
+    acc_dtype = np.float32 if a.frames>512 else np.float64
     mel = manifest["tensors"][0]
     assert mel["name"] == "@mel_filters"
     mels, bins = mel["shape"]
@@ -108,7 +125,7 @@ def main():
             b = weight(name+".bias", (width,))
             padded = np.pad(x, ((1,1),(0,0)))
             patches = np.stack([padded[i:i+3].reshape(-1) for i in range(0,len(x),stride)])
-            z = patches.astype(np.float64) @ w.astype(np.float64) + b
+            z = patches.astype(acc_dtype) @ w.astype(acc_dtype) + b
             y = (0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))).astype(np.float32)
             return w,b,y
         w1,b1,y1 = layer(logmel.astype(np.float32),"encoder.conv1",mels,1)
@@ -142,7 +159,7 @@ def main():
             def linear(x, name, nout, bias=True):
                 matrix = w(name+".weight", (nout,x.shape[1]))
                 b = w(name+".bias", (nout,)) if bias else 0
-                return (x.astype(np.float64) @ matrix.astype(np.float64).T+b).astype(np.float32)
+                return (x.astype(acc_dtype) @ matrix.astype(acc_dtype).T+b).astype(np.float32)
             def gelu(z):
                 z = z.astype(np.float64)
                 return (0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))).astype(np.float32)
@@ -155,7 +172,7 @@ def main():
                 k = linear(z,"attn.key",width,False)
                 v = linear(z,"attn.value",width)
                 dh = width//heads
-                qh,kh,vh = [p.reshape(rows,heads,dh).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
+                qh,kh,vh = [p.reshape(rows,heads,dh).transpose(1,0,2).astype(acc_dtype) for p in (q,k,v)]
                 scores = (qh @ kh.transpose(0,2,1))/np.sqrt(dh)
                 scores -= scores.max(axis=-1,keepdims=True)
                 scores = np.exp(scores)
@@ -197,7 +214,7 @@ def main():
                 x = token + position
                 def attention(q,k,v,causal=False):
                     dim = width//decoder_heads
-                    qh,kh,vh = [p.reshape(len(p),decoder_heads,dim).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
+                    qh,kh,vh = [p.reshape(len(p),decoder_heads,dim).transpose(1,0,2).astype(acc_dtype) for p in (q,k,v)]
                     score = (qh @ kh.transpose(0,2,1))/np.sqrt(dim)
                     if causal:
                         score = np.where(np.arange(len(k))[None,None,:] <= np.arange(len(q))[None,:,None],score,-np.inf)
@@ -228,7 +245,7 @@ def main():
                             print(f"actual_decoder_block={block} prompt={ids}")
                     prefix = "decoder."
                     x = norm(x,"ln")
-                    logits = (x[-1:].astype(np.float64) @ token_table.astype(np.float64).T).astype(np.float32)
+                    logits = (x[-1:].astype(acc_dtype) @ token_table.astype(acc_dtype).T).astype(np.float32)
                     return x,logits
                 x,logits = evaluate_decoder(prompt,True)
                 extra.extend((x,token_table,logits))
