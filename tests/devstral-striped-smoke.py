@@ -110,6 +110,7 @@ def main():
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
     p.add_argument("--host-copy-workers",type=int,default=0,help="Bounded asynchronous staging-to-CPU copy workers (0 synchronous)")
+    p.add_argument("--early-cpu-threads",type=int,choices=range(0,65),default=0,metavar="0..64",help="Independent early CPU graph thread count (0 retains backend default)")
     p.add_argument("--direct-host-ingress",action="store_true",help="Read CPU weights directly into final RAM when storage alignment allows")
     p.add_argument("--storage-rank-window",type=int,default=0,help="Physical offset order within bounded layer-rank windows on each shard (0 disables)")
     p.add_argument("--striped-schedule",choices=("round-robin","adaptive"),default=os.environ.get("WDS_NVME_STRIPED_SCHEDULE","round-robin"))
@@ -421,6 +422,8 @@ def main():
     if a.mistral3_reserve_fast: env["WDS_NVME_MISTRAL3_RESERVE_FAST"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
     if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
+    if a.early_cpu_threads:
+        env["WDS_NVME_EARLY_CPU_THREADS"]=str(a.early_cpu_threads)
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
     if a.early_layer_chain_trace: env["WDS_NVME_EARLY_CHAIN_TRACE"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
@@ -1197,6 +1200,14 @@ def main():
     report["host_ingress_copy_ms"]=sum(r["copy_ms"] for r in report["host_ingress_route_rows"])
     report["direct_host_ingress_observed"]=bool(report["host_ingress_direct_bytes"]>0 and
         report["host_ingress_direct_bytes"]+report["host_ingress_staged_bytes"]==report.get("striped_host_bytes"))
+    report["early_cpu_threads_requested"]=a.early_cpu_threads
+    report["early_cpu_threads_rows"]=[dict(graph=g,threads=int(n)) for g,n in
+        re.findall(r"roots early CPU threads: graph=(qkv|layer) threads=(\d+)",text)]
+    report["early_cpu_threads_observed"]=bool(a.early_cpu_threads and report["early_cpu_threads_rows"] and
+        all(r["threads"]==a.early_cpu_threads for r in report["early_cpu_threads_rows"]))
+    if a.early_cpu_threads and not report["early_cpu_threads_observed"]:
+        report["fast_observed"]=False
+        report["early_cpu_threads_warning"]="Requested early CPU thread configuration not observed."
     report["host_copy_workers_requested"]=a.host_copy_workers
     report["async_host_copy_rows"]=[dict(workers=int(w),jobs=int(j),bytes=int(b),peak=int(p),copy_sum_ms=float(c),wait_ms=float(t))
         for w,j,b,p,c,t in re.findall(r"roots async host copy: workers=(\d+) jobs=(\d+) bytes=(\d+) peak=(\d+) copy_sum_ms=([\d.]+) wait_ms=([\d.]+)",text)]
