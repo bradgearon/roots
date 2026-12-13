@@ -47,6 +47,10 @@ struct wds_early_layer_spec {
     uint32_t temp_length=0;
     bool temp_pow=false;
 };
+struct wds_early_chain_spec {
+    std::vector<ggml_tensor*> qkv;
+    wds_early_layer_spec layer;
+};
 struct wds_rootsmap_host_scope {
     wds_rootsmap_host_scope * previous=nullptr;
     const llama_file * original=nullptr;
@@ -58,6 +62,8 @@ struct wds_rootsmap_host_scope {
     std::vector<ggml_tensor*> early_qkv_weights;
     float early_qkv_eps=0;
     wds_early_layer_spec early_layer;
+    std::vector<wds_early_chain_spec> early_chain;
+    std::vector<std::vector<float>> early_chain_rows;
     std::vector<float> early_qkv_rows;
     std::vector<float> early_layer_rows;
     std::vector<float> early_prompt_rows;
@@ -76,6 +82,7 @@ struct wds_rootsmap_host_scope {
 const ggml_tensor* wds_early_qkv_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*);
 bool wds_early_qkv_lookup(const ggml_tensor*,const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,std::vector<float>*);
 const ggml_tensor* wds_early_layer_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const wds_early_layer_spec&);
+bool wds_early_chain_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,std::vector<float>*);
 bool wds_early_layer_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 void wds_early_prompt_forget(const ggml_tensor*) noexcept;

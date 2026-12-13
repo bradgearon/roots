@@ -2418,3 +2418,90 @@ ggml_tensor * llm_graph_context::build_cvec(
 }
 '@
 }
+
+# Admit a contiguous prefix of dense Mistral3 layers with identical geometry
+# and semantics. The loader independently checks every actual host destination.
+Edit-Source 'src/llama-model.cpp' 'roots_early_chain_v1' {
+    param($s)
+    Replace-One $s '                    spec.temp_pow=hparams.attn_temp_pow;' @'
+                    spec.temp_pow=hparams.attn_temp_pow;
+                    // roots_early_chain_v1: no gaps across GPU or unsupported layers.
+                    if(std::getenv("WDS_NVME_EARLY_CHAIN")){
+                        for(uint32_t i=1;i+1<hparams.n_layer();++i){
+                            const auto& next=layers[i];
+                            const bool supported=next.attn_norm&&next.wq&&next.wk&&next.wv&&!next.wqkv&&
+                                !next.wq_b&&!next.wk_b&&!next.wv_b&&!next.wq_s&&!next.wk_s&&!next.wv_s&&
+                                next.wo&&next.ffn_norm&&next.ffn_up&&next.ffn_gate&&next.ffn_down&&
+                                !next.wo_b&&!next.wo_s&&!next.ffn_gate_inp&&!next.ffn_norm_ada_down&&
+                                !next.ffn_up_b&&!next.ffn_gate_b&&!next.ffn_down_b&&
+                                !next.ffn_up_s&&!next.ffn_gate_s&&!next.ffn_down_s&&
+                                !next.rope_long&&!next.rope_short&&hparams.swiglu_clamp_shexp[i]<=1e-6f&&
+                                hparams.n_head(i)==hparams.n_head()&&hparams.n_head_kv(i)==hparams.n_head_kv()&&
+                                hparams.n_embd_head_k(i)==hparams.n_embd_head_k()&&
+                                hparams.n_embd_head_v(i)==hparams.n_embd_head_v()&&hparams.n_rot(i)==hparams.n_rot();
+                            if(!supported){
+                                std::fprintf(stderr,"roots early chain stop: layer=%u reason=configuration\n",i);
+                                break;
+                            }
+                            wds_early_chain_spec stage;
+                            stage.qkv={next.attn_norm,next.wq,next.wk,next.wv};
+                            stage.layer=spec;
+                            stage.layer.weights={next.wo,next.ffn_norm,next.ffn_up,next.ffn_gate,next.ffn_down};
+                            if(next.rope_freqs)stage.layer.weights.push_back(next.rope_freqs);
+                            roots_parallel_host_scope_v1.early_chain.push_back(std::move(stage));
+                        }
+                    }
+'@
+}
+
+# Pin and compare each retained boundary against the live graph. This is
+# deliberately diagnostic only: later-layer reuse requires exact qualification.
+Edit-Source 'src/llama-context.cpp' 'roots_early_chain_compare_v1' {
+    param($s)
+    $s=Replace-One $s @'
+        if(il==0 && std::strcmp(name,"l_out")==0 && roots_early_layer_compare_v1(model,ubatch,nullptr))
+            ggml_set_output(cur);
+'@ @'
+        if(std::strcmp(name,"l_out")==0 && roots_early_layer_compare_v1(model,ubatch,nullptr)){
+            if(il==0 || (il>0 && std::getenv("WDS_NVME_EARLY_CHAIN") &&
+               wds_early_chain_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,size_t(il),nullptr)))
+                ggml_set_output(cur);
+        }
+'@
+    Replace-One $s @'
+            std::fprintf(stderr,"roots early layer live compare: tokens=%u elements=%zu exact=%zu nonfinite=%zu max_abs=%.9g rel_l2=%.9g\n",
+                ubatch.n_tokens,live.size(),exact,nonfinite,max_abs,rel_l2);
+'@ @'
+            std::fprintf(stderr,"roots early layer live compare: tokens=%u elements=%zu exact=%zu nonfinite=%zu max_abs=%.9g rel_l2=%.9g\n",
+                ubatch.n_tokens,live.size(),exact,nonfinite,max_abs,rel_l2);
+            // roots_early_chain_compare_v1: synchronization above covers all
+            // retained outputs. Never read an unpinned graph allocation.
+            if(std::getenv("WDS_NVME_EARLY_CHAIN")){
+                for(size_t il=1;il<model.hparams.n_layer();++il){
+                    std::vector<float> expected;
+                    if(!wds_early_chain_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,il,&expected))break;
+                    const auto name=std::string("l_out-")+std::to_string(il);
+                    auto* t=ggml_graph_get_tensor(res->get_gf(),name.c_str());
+                    if(!t||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||
+                       !(t->flags&GGML_TENSOR_FLAG_OUTPUT)||!t->buffer||
+                       ggml_nbytes(t)!=expected.size()*sizeof(float)){
+                        std::fprintf(stderr,"roots early chain compare unavailable: layer=%zu\n",il);
+                        break;
+                    }
+                    std::vector<float> values(expected.size());
+                    ggml_backend_tensor_get(t,values.data(),0,ggml_nbytes(t));
+                    size_t equal=0,bad=0;
+                    double e2=0,r2=0,maxerr=0;
+                    for(size_t k=0;k<values.size();++k){
+                        if(!std::isfinite(values[k])||!std::isfinite(expected[k])){++bad;continue;}
+                        const double d=double(values[k])-expected[k];
+                        equal+=values[k]==expected[k];
+                        e2+=d*d;r2+=double(values[k])*values[k];
+                        maxerr=std::max(maxerr,std::abs(d));
+                    }
+                    std::fprintf(stderr,"roots early chain live compare: layer=%zu tokens=%u elements=%zu exact=%zu nonfinite=%zu max_abs=%.9g rel_l2=%.9g\n",
+                        il,ubatch.n_tokens,values.size(),equal,bad,maxerr,std::sqrt(e2/std::max(r2,1e-30)));
+                }
+            }
+'@
+}

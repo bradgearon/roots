@@ -193,3 +193,18 @@ be pruned, not the live cache updates. No conditional context layout change.
 Compare generated tokens with the non-reuse control; timing and pruning
 remain to be measured on hardware. This is not yet a general prefix-cache
 or arbitrary context reuse mechanism.
+
+## Host prefix chain
+
+`--early-layer-chain` implies live comparison, not layer reuse. Admit a
+contiguous dense host-resident prefix (exclude the last layer with output
+row selection); stop at the first incompatible layer or missing host
+weight. Each additional layer joins its predecessor's immutable activation
+future and waits for all of its own weights to retire. Storage callbacks
+submit without waiting; no GPU weights are copied or read back. Join all
+submitted work even on error; publish only the prefix retired before
+storage completion. Compare each pinned boundary against the live request;
+report the contiguous bitwise-equal-value prefix, with finite values and
+zero absolute error required. No later-layer substitution or KV changes.
+The probe may add startup overhead when work finishes after ingress and
+comparison synchronizes normal inference; it is not a speed benchmark.

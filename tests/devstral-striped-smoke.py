@@ -112,6 +112,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-layer-chain",action="store_true",help="Execute the contiguous host layer prefix during ingress and compare every retired layer to live outputs")
     p.add_argument("--early-layer-reuse",action="store_true",help="Reuse validated layer boundary while retaining normal attention and KV writes")
     p.add_argument("--early-layer-compare",action="store_true",help="Compare early dense layer output with ordinary request output; diagnostic synchronization")
     p.add_argument("--early-layer",action="store_true",help="Probe a full dense layer-zero causal prefill during ingress; do not replace live KV cache")
@@ -172,6 +173,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_layer_chain: a.early_layer_compare=True
     if a.early_layer_reuse and a.early_layer_compare: p.error("layer reuse and live comparison are separate experiments")
     if a.early_layer_reuse or a.early_layer_compare: a.early_layer=True
     if a.early_layer: a.early_qkv_reuse=True
@@ -320,6 +322,8 @@ def main():
     if a.early_layer_compare: env["WDS_NVME_EARLY_LAYER_COMPARE"]="1"
     env.pop("WDS_NVME_EARLY_LAYER_REUSE",None)
     if a.early_layer_reuse: env["WDS_NVME_EARLY_LAYER_REUSE"]="1"
+    env.pop("WDS_NVME_EARLY_CHAIN",None)
+    if a.early_layer_chain: env["WDS_NVME_EARLY_CHAIN"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -751,6 +755,30 @@ def main():
     if a.early_layer_reuse and not report["early_layer_reuse_observed"]:
         report["fast_observed"]=False
         report["early_layer_reuse_warning"]="Validated layer boundary was not consumed by the live graph."
+    report["early_chain_requested"]=a.early_layer_chain
+    report["early_chain_admitted"]=[dict(layers=int(l),tokens=int(n)) for l,n in
+        re.findall(r"roots early chain admission: layers=(\d+) tokens=(\d+)",text)]
+    report["early_chain_stop_rows"]=re.findall(r"roots early chain stop: ([^\r\n]+)",text)
+    report["early_chain_failures"]=re.findall(r"roots early chain failure: ([^\r\n]+)",text)
+    report["early_chain_retained"]=[int(x) for x in re.findall(r"roots early chain retained: layers=(\d+)",text)]
+    report["early_chain_rows"]=[
+        dict(layer=int(l),tokens=int(n),elements=int(e),pending_at_submit=int(p),start_ms=float(s),end_ms=float(t),
+             ingress_end_ms=float(i),retired=bool(int(r)))
+        for l,n,e,p,s,t,i,r in re.findall(r"roots early chain graph: layer=(\d+) tokens=(\d+) elements=(\d+) pending_at_submit=(\d+) start_ms=([\d.]+) end_ms=([\d.]+) ingress_end_ms=([\d.]+) retired=([01])",text)]
+    report["early_chain_compare_rows"]=[
+        dict(layer=int(l),tokens=int(n),elements=int(e),exact=int(x),nonfinite=int(f),max_abs=float(m),rel_l2=float(r))
+        for l,n,e,x,f,m,r in re.findall(r"roots early chain live compare: layer=(\d+) tokens=(\d+) elements=(\d+) exact=(\d+) nonfinite=(\d+) max_abs=([\d.eE+-]+) rel_l2=([\d.eE+-]+)",text)]
+    report["early_chain_exact_layers"]=0
+    if report.get("request_completed") and any(x["elements"]>0 and x["exact"]==x["elements"] and x["nonfinite"]==0 for x in report["early_layer_compare_rows"]):
+        report["early_chain_exact_layers"]=1
+        for row in sorted(report["early_chain_compare_rows"],key=lambda x:x["layer"]):
+            if row["layer"]!=report["early_chain_exact_layers"] or row["nonfinite"] or row["exact"]!=row["elements"] or not row["elements"]: break
+            if not any(x["layer"]==row["layer"] and x["retired"] for x in report["early_chain_rows"]): break
+            report["early_chain_exact_layers"]+=1
+    report["early_chain_observed"]=report["early_chain_exact_layers"]>1
+    if a.early_layer_chain and not report["early_chain_observed"]:
+        report["fast_observed"]=False
+        report["early_chain_warning"]="No additional contiguous exact live-equivalent layer retired during ingress."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]
