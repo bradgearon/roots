@@ -18,8 +18,20 @@ extern "C" roots_weight_pool* roots_cuda_weight_pool_create(ggml_backend_buffer_
 extern "C" void roots_cuda_weight_pool_destroy(roots_weight_pool*);
 extern "C" bool roots_cuda_weight_pool_attach(ggml_backend_buffer_t,roots_weight_pool*);
 extern "C" bool roots_cuda_weight_pool_stats(roots_weight_pool*,uint64_t*);
+extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc_pooled(ggml_backend_buffer_type_t,size_t,roots_weight_pool*);
 
 namespace roots::llama_adapter {
+struct live_global_pool {
+    explicit live_global_pool(uint64_t cap):budget(cap){}
+    uint64_t budget;
+    std::shared_ptr<roots_weight_pool> pool;
+    std::array<uint64_t,5> stats()const{
+        std::array<uint64_t,5> out{};
+        if(!pool||!roots_cuda_weight_pool_stats(pool.get(),out.data())||out[0]>budget)
+            throw std::runtime_error("global physical budget invariant");
+        return out;
+    }
+};
 // A deliberately restricted model-wide catalog of dense block projections.
 // GGML owns the model metadata and original immutable host storage; this
 // owner owns distinct stable CUDA VMM reservations and mapped pages.
@@ -62,7 +74,9 @@ class live_paged_weights {
     // The pool must outlive all catalog buffers. DMA is drained in the
     // owner destructor before entry destruction (also on exceptions).
     struct pool_deleter{void operator()(roots_weight_pool* p)const{roots_cuda_weight_pool_destroy(p);}};
-    std::unique_ptr<roots_weight_pool,pool_deleter> pool_;
+    std::shared_ptr<roots_weight_pool> pool_;
+    std::shared_ptr<live_global_pool> global_;
+    uint64_t external_evictions_=0;
     CUstream dma_=nullptr;
     CUcontext dma_context_=nullptr;
     CUdevice dma_device_{};
@@ -303,7 +317,7 @@ class live_paged_weights {
             physical+=n;if(n)logical+=e.logical;
         }
         require(physical==backed_&&logical==logical_&&physical<=budget_,"paged capacity invariant");
-        if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data())&&stats[1]==backed_&&stats[0]<=budget_,"pooled physical capacity invariant");}
+        if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data())&&(global_?stats[1]>=backed_:stats[1]==backed_)&&stats[0]<=(global_?global_->budget:budget_),"pooled physical capacity invariant");}
     }
     void evict(entry& e){
         require(!dma_pending_,"cannot evict while DMA in flight");
@@ -510,10 +524,10 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={})
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
-         pack_enabled_(pack),native_ffn_enabled_(ffn),window_limit_(window),pin_limit_(pin),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
+         pack_enabled_(pack),native_ffn_enabled_(ffn),window_limit_(window),pin_limit_(pin),global_(std::move(global)),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -568,7 +582,14 @@ public:
         require(mode_=="weights"?gpu_layers>0:gpu_layers>llama_model_n_layer(model),
             "projection paging requires full offload; catalog paging requires GPU layers");
         if(mode_=="native")return;
-        if(pool_enabled_){pool_.reset(roots_cuda_weight_pool_create(device_buffer_,budget_));require(bool(pool_),"weight pool creation failed");}
+        if(global_){
+            if(!global_->pool)global_->pool=std::shared_ptr<roots_weight_pool>(
+                roots_cuda_weight_pool_create(device_buffer_,global_->budget),pool_deleter{});
+            pool_=global_->pool;require(bool(pool_),"global weight pool creation failed");
+        }else if(pool_enabled_){
+            pool_=std::shared_ptr<roots_weight_pool>(roots_cuda_weight_pool_create(device_buffer_,budget_),pool_deleter{});
+            require(bool(pool_),"weight pool creation failed");
+        }
         if(mode_=="ffn")require(first_+count_<=llama_model_n_layer(model),"paged layer range");
         // Reserve each VA one at a time. The initialization mapping is
         // immediately retired, so even total reservations larger than the
@@ -644,7 +665,7 @@ public:
         for(auto& e:groups){
             e->charge=roots_cuda_weight_vmm_size(device_buffer_,e->extent);
             require(e->charge&&e->charge<=budget_,"packed page exceeds budget");
-            e->buffer=roots_cuda_weight_vmm_alloc(device_buffer_,e->extent);
+            e->buffer=global_?roots_cuda_weight_vmm_alloc_pooled(device_buffer_,e->extent,pool_.get()):roots_cuda_weight_vmm_alloc(device_buffer_,e->extent);
             require(e->buffer&&roots_cuda_weight_vmm_backed(e->buffer)==e->charge,"paged VA allocation failed");
             ggml_backend_buffer_set_usage(e->buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             for(auto& m:e->pieces){
@@ -657,7 +678,7 @@ public:
                     require(m->gpu->ne[j]==m->source->ne[j]&&m->gpu->nb[j]==m->source->nb[j],"paged stride mismatch");
             }
             require(roots_cuda_weight_vmm_resident(e->buffer,false),"initial page retirement failed");
-            if(pool_)require(roots_cuda_weight_pool_attach(e->buffer,pool_.get()),"weight pool attach failed");
+            if(pool_&&!global_)require(roots_cuda_weight_pool_attach(e->buffer,pool_.get()),"weight pool attach failed");
             require(e->charge<=UINT64_MAX-reserved_,"paged virtual size overflow");
             reserved_+=e->charge;index_.emplace(e->buffer,entries_.size());entries_.push_back(std::move(e));
         }
@@ -716,18 +737,32 @@ public:
     };
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
     void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");require(!dma_pending_,"DMA publication incomplete at graph end");}
+    uint64_t backing()const noexcept{return backed_;}
+    uint64_t allowance()const noexcept{return std::min(budget_,reserved_);}
+    uint64_t restore_count()const noexcept{return restores_;}
+    uint64_t cross_evictions()const noexcept{return external_evictions_;}
+    void trim_inactive(uint64_t cap){
+        require(bool(global_)&&!pin_limit_,"global trim requires unpinned catalog");
+        wait_dma();
+        while(backed_>cap){
+            entry* victim=nullptr;
+            for(auto& p:entries_)if(roots_cuda_weight_vmm_backed(p->buffer)&&(!victim||p->last<victim->last))victim=p.get();
+            require(victim!=nullptr,"global victim unavailable");evict(*victim);++external_evictions_;
+        }
+        verify();
+    }
     void reset_counts(){
         wait_dma();verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
         dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
         pin_hits_=pin_restores_=pin_demotions_=prefetch_evictions_=0;
         if(pool_)require(roots_cuda_weight_pool_stats(pool_.get(),pool_start_.data()),"weight pool initial stats");
-        planned_graphs_=next_use_evictions_=unobserved_evictions_=0;
+        planned_graphs_=next_use_evictions_=unobserved_evictions_=external_evictions_=0;
         observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
     }
     void report(const std::string& label,int round)const{
         verify();check_plan_complete();
         if(policy_=="next-use"){
-            require(planned_graphs_&&next_use_evictions_==evictions_,"next-use eviction accounting");
+            require(planned_graphs_&&next_use_evictions_+external_evictions_==evictions_,"next-use eviction accounting");
             std::cout<<"live_page_policy validated=yes model="<<label<<" round="<<round
                 <<" policy=next-use planned_graphs="<<planned_graphs_
                 <<" next_use_evictions="<<next_use_evictions_
@@ -738,7 +773,7 @@ public:
             std::cout<<"live_page_pin validated=yes model="<<label<<" round="<<round<<" pin_bytes="<<pin_charge_<<" logical_pin_bytes="<<pin_logical_
                 <<" pinned_tensors="<<pin_order_.size()<<" pin_hits="<<pin_hits_<<" pin_restores="<<pin_restores_<<" demotions="<<pin_demotions_<<std::endl;
         }
-        if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data()),"weight pool final stats");
+        if(pool_&&!global_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data()),"weight pool final stats");
             require(stats[2]-pool_start_[2]+stats[3]-pool_start_[3]==restores_,"weight pool reuse accounting");
             std::cout<<"live_page_pool validated=yes model="<<label<<" round="<<round<<" physical_bytes="<<stats[0]<<" mapped_bytes="<<stats[1]
                 <<" idle_bytes="<<stats[0]-stats[1]<<" creates="<<stats[2]-pool_start_[2]<<" reuses="<<stats[3]-pool_start_[3]<<" releases="<<stats[4]-pool_start_[4]<<std::endl;

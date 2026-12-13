@@ -487,3 +487,17 @@ least one complete FFN per round is required for qualification. Gemma's
 post-FFN RMS normalization and residual remain stock, since the residual
 is not adjacent to the down-projection. AOT is used when matching kernels
 exist; otherwise new epilogue PTX is JIT compiled. Greedy parity is mandatory.
+
+### Shared multi-model physical memory
+
+Use two dense Gemma models (the same file is valid, independent contexts)
+with `--page-b weights --page-budget-b-mib 1024 --global-page-mib 1536`.
+Both actual stock GPU catalogs use one physical handle pool, including
+setup allocations. Before each prefill or slice the inactive session is
+trimmed to leave room for the incoming session's local maximum allowance.
+Both session counters start before any admission. The pool caps mapped
+plus idle physical bytes, and the round reconciles restores against global
+handle creates/reuses. This is a conservative two-session, single-device
+scheduler with equal local caps, not yet a global per-window optimizer.
+No fixed pins or native overrides in this control. KV/scratch and CPU
+weights remain outside the cap. Requires rebuilding the generated CUDA TU.

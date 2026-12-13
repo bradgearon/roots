@@ -112,7 +112,7 @@ static bool roots_weight_map(ggml_backend_cuda_buffer_context* ctx){
     ctx->roots_mapped=true;
     return true;
 }
-extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc(ggml_backend_buffer_type_t buft,size_t bytes){
+static ggml_backend_buffer_t roots_weight_alloc_impl(ggml_backend_buffer_type_t buft,size_t bytes,roots_weight_pool* pool){
     const size_t reserved=roots_cuda_weight_vmm_size(buft,bytes);
     if(!reserved)return nullptr;
     auto* b=static_cast<ggml_backend_cuda_buffer_type_context*>(buft->context);
@@ -120,9 +120,16 @@ extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc(ggml_backend_buffer
     if(cuMemAddressReserve(&address,reserved,0,0,0)!=CUDA_SUCCESS)return nullptr;
     auto* ctx=new(std::nothrow) ggml_backend_cuda_buffer_context(b->device,reinterpret_cast<void*>(address));
     if(!ctx){CU_CHECK(cuMemAddressFree(address,reserved));return nullptr;}
-    ctx->roots_reserved=reserved;
+    ctx->roots_reserved=reserved;ctx->roots_pool=pool;
     if(!roots_weight_map(ctx)){delete ctx;return nullptr;}
     return ggml_backend_buffer_init(buft,ggml_backend_cuda_buffer_interface,ctx,bytes);
+}
+extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc(ggml_backend_buffer_type_t buft,size_t bytes){
+    return roots_weight_alloc_impl(buft,bytes,nullptr);
+}
+extern "C" ggml_backend_buffer_t roots_cuda_weight_vmm_alloc_pooled(ggml_backend_buffer_type_t buft,size_t bytes,roots_weight_pool* pool){
+    if(!pool)return nullptr;
+    return roots_weight_alloc_impl(buft,bytes,pool);
 }
 extern "C" bool roots_cuda_weight_vmm_resident(ggml_backend_buffer_t buffer,bool resident){
     if(!buffer||!ggml_backend_buffer_is_cuda(buffer))return false;

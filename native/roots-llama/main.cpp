@@ -30,6 +30,10 @@ struct options {
     std::string page_mode_b,page_mode;
     std::string page_policy_b="lru";
     bool page_pack_b=false;
+    int global_page_mib=0;
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    std::shared_ptr<live_global_pool> global_page;
+#endif
     bool page_pool_b=false,page_dma_b=false,page_prefetch_b=false,native_stream_b=false;
     int page_window_b_mib=0,page_pin_b_mib=0;
     std::vector<std::string> page_catalog;
@@ -47,7 +51,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --page-pack-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-stream-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --page-pack-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-stream-b 0|1]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -61,6 +65,7 @@ options parse(int argc,char** argv){
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
         else if(k=="--native-ffn-b")o.native_ffn_b=number(v,0,1)!=0;
         else if(k=="--native-pair-b")o.native_pair_b=number(v,0,1)!=0;
+        else if(k=="--global-page-mib")o.global_page_mib=number(v,1,32768);
         else if(k=="--page-pack-b")o.page_pack_b=number(v,0,1)!=0;
         else if(k=="--page-pool-b")o.page_pool_b=number(v,0,1)!=0;
         else if(k=="--page-dma-b")o.page_dma_b=number(v,0,1)!=0;
@@ -104,6 +109,11 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.global_page_mib){
+        if(o.page_mode_b!="weights"||o.global_page_mib<o.page_budget_b_mib||o.page_pin_b_mib||o.layers<=0||!o.map.empty()||o.native_pair_b||o.native_ffn_b||o.native_stream_b)
+            throw std::invalid_argument("global paging requires two stock dense Gemma catalogs, weights mode, no fixed pins/native overrides, global cap >= local cap");
+        o.page_pool_b=true;
+    }
     if(o.native_ffn_b){o.native_pair_b=true;o.native_stream_b=true;}
     if(o.native_stream_b&&!o.native_pair_b)throw std::invalid_argument("native stream requires native pair");
     if((o.page_pack_b||o.page_pool_b||o.page_dma_b||o.page_prefetch_b||o.page_window_b_mib||o.page_pin_b_mib)&&
@@ -286,7 +296,7 @@ public:
         if(stream_.enabled())stream_.configure(mp,devices[0]);
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
         if(!opt_.page_mode.empty()){
-            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b);
+            paging_=std::make_unique<live_paged_weights>(opt_.page_mode,opt_.page_first_b,opt_.page_count_b,uint64_t(opt_.page_budget_b_mib)*1048576,opt_.native_pair,opt_.page_catalog,opt_.page_policy_b,opt_.page_pool_b,opt_.page_dma_b,opt_.page_prefetch_b,uint64_t(opt_.page_window_b_mib)*1048576,opt_.native_stream_b,uint64_t(opt_.page_pin_b_mib)*1048576,opt_.page_pack_b,opt_.native_ffn_b,opt_.global_page);
             paging_->configure(mp,devices[0]);
         }
 #endif
@@ -358,12 +368,20 @@ public:
     uint64_t partial_plan(uint64_t available)const{return stream_.partial_plan(available);}
     uint64_t resume_partial(uint64_t capacity){return stream_.resume_partial(capacity);}
     void begin_residency_round(){stream_.reset_counts();}
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    void begin_global_round(){paging_->reset_counts();}
+    uint64_t global_backed()const{return paging_->backing();}
+    uint64_t global_allowance()const{return paging_->allowance();}
+    uint64_t global_restores()const{return paging_->restore_count();}
+    uint64_t global_evictions()const{return paging_->cross_evictions();}
+    void global_trim(uint64_t cap){llama_synchronize(ctx_.get());paging_->trim_inactive(cap);}
+#endif
     void reset(){
         ++trace_round_;trace_decode_=0;
         if(!opt_.adaptive_vmm)stream_.reset_counts();
         llama_synchronize(ctx_.get());
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
-        if(paging_)paging_->reset_counts();
+        if(paging_&&!opt_.global_page)paging_->reset_counts();
 #endif
         llama_memory_clear(llama_get_memory(ctx_.get()),false);
         sampler_.reset(llama_sampler_init_greedy());
@@ -434,11 +452,15 @@ void interleave(const options& o){
     // Reference runs each own exactly one model; release before admitting
     // both sessions. Placement, prompts and greedy policy remain identical.
     std::array<sequence,2> reference;
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    std::vector<std::string> a_catalog;
+#endif
     for(size_t i=0;i<2;++i){
         live_session baseline(i?"b":"a",i?b:o);
         baseline.reset();baseline.advance(static_cast<size_t>(o.tokens));
         baseline.report("isolated",0);reference[i]=baseline.tokens();
 #ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(i==0&&o.global_page_mib)a_catalog=baseline.stock_gpu_catalog();
         if(i==1&&o.page_mode_b=="weights"){
             b.page_catalog=baseline.stock_gpu_catalog();
             std::cout<<"live_stock_gpu_catalog names="<<b.page_catalog.size()<<std::endl;
@@ -466,6 +488,14 @@ void interleave(const options& o){
     b.page_mode=o.page_mode_b;
     b.native_pair=o.native_pair_b;
     auto aopt=o;
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    std::shared_ptr<live_global_pool> global;
+    if(o.global_page_mib){
+        global=std::make_shared<live_global_pool>(uint64_t(o.global_page_mib)*1048576);
+        aopt.global_page=b.global_page=global;
+        aopt.page_mode="weights";aopt.page_catalog=std::move(a_catalog);
+    }
+#endif
     const uint64_t shared_budget=uint64_t(o.shared_vmm_mib)*1048576;
     if(shared_budget){
         aopt.stream_layer=o.stream_layer_a;
@@ -478,6 +508,9 @@ void interleave(const options& o){
     // Keep the cap even during initialization, when B's aligned charge
     // is not yet known. One conservative setup park, outside timed rounds.
     if(shared_budget)a.park_selected();
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+    if(global)a.global_trim(global->budget-uint64_t(o.page_budget_b_mib)*1048576);
+#endif
     live_session other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
     if(shared_budget){
@@ -491,6 +524,15 @@ void interleave(const options& o){
     }
     for(int round=1;round<=o.repeat;++round){
         auto start=clock_type::now();
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        std::array<uint64_t,5> global_start{};
+        uint64_t global_requests=0;
+        if(global){for(auto* session:sessions)session->begin_global_round();global_start=global->stats();}
+        auto global_verify=[&](){
+            if(global&&global->stats()[1]!=a.global_backed()+other.global_backed())
+                throw std::runtime_error("global mapped byte mismatch");
+        };
+#endif
         size_t requests=0,hits=0,evictions=0,restores=0;
         size_t prefetch_submitted=0,prefetch_blocked=0,prefetch_consumed=0;
         double prefetch_worker_ms=0,prefetch_wait_ms=0,prefetch_overlap_ms=0;
@@ -503,6 +545,14 @@ void interleave(const options& o){
         size_t retained_requests=0;
         double admission_ms=0;
         auto admit=[&](live_session* session){
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+            if(global){
+                global_verify();
+                auto* victim=session==&a?&other:&a;
+                victim->global_trim(global->budget-session->global_allowance());
+                global_verify();++global_requests;return;
+            }
+#endif
             if(!shared_budget)return;
             const auto begin=clock_type::now();
             ++requests;
@@ -679,6 +729,18 @@ void interleave(const options& o){
             if(sessions[i]->tokens()!=reference[i])throw std::runtime_error("interleaved/isolated greedy token parity failed");
             sessions[i]->report("interleaved",round);
         }
+#ifdef ROOTS_LLAMA_LIVE_GRAPH
+        if(global){
+            global_verify();auto stats=global->stats();
+            if(global_requests!=slices+2||stats[2]-global_start[2]+stats[3]-global_start[3]!=a.global_restores()+other.global_restores())
+                throw std::runtime_error("global residency accounting");
+            std::cout<<"live_global_page validated=yes round="<<round<<" budget_bytes="<<global->budget
+                <<" physical_bytes="<<stats[0]<<" mapped_bytes="<<stats[1]<<" idle_bytes="<<stats[0]-stats[1]
+                <<" requests="<<global_requests<<" cross_evictions="<<a.global_evictions()+other.global_evictions()
+                <<" creates="<<stats[2]-global_start[2]<<" reuses="<<stats[3]-global_start[3]
+                <<" releases="<<stats[4]-global_start[4]<<std::endl;
+        }
+#endif
         if(shared_budget){
             const bool both_fit=a.selected_charge()<=shared_budget-other.selected_charge();
             if(partial_pending||partial_submitted!=partial_consumed||prefetched||prefetch_submitted!=prefetch_consumed||requests!=hits+restores||requests!=slices+2||peak>shared_budget||
