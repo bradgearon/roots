@@ -30,17 +30,22 @@ static void admit(const ca::plan& p,bool ram,bool shared){
     if(shared&&(work>8ull*1024*1024*1024||macs>(1ull<<34)||(ram&&work>512*ca::mib)))
         throw std::length_error("shared job work limit");
 }
-static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log){
+struct publication {address base;bytes length;};
+using publications=std::unordered_map<std::string,publication>;
+static bytes retained(const publications& registry){
+    bytes total=0;for(const auto& e:registry)total+=e.second.length;return total;
+}
+static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry){
     const std::string hw=ram?"ram":"cuda0";
     admit(p,ram,false);
-    std::unordered_map<std::string,address> objects;
+    std::unordered_map<std::string,address> objects,borrowed;
     // A job owns every address it creates; no names survive a failed job.
     struct cleanup {
         fabric& mem;std::unordered_map<std::string,address>& owned;
         ~cleanup(){for(const auto& entry:owned)try{mem.release_and_trim(entry.second);}
             catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}}
     } guard{memory,objects};
-    auto get=[&](const std::string& name){return objects.at(name);};
+    auto get=[&](const std::string& name){auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
     using router=linux_execution_router;
     for(const auto& c:p.commands){
         try{
@@ -113,6 +118,27 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log)
                 }
                 metrics<<" validated=yes readback_bytes="<<c.size;break;
             }
+            case ca::op::publish:{
+                auto h=objects.at(c.x);
+                if(!registry.emplace(c.y,publication{h,c.size}).second)throw std::runtime_error("publication exists");
+                objects.erase(c.x);
+                metrics<<" published="<<c.y<<" retained_bytes="<<c.size;break;
+            }
+            case ca::op::acquire:{
+                const auto& item=registry.at(c.y);
+                if(item.length!=c.size||!borrowed.emplace(c.x,item.base).second)throw std::runtime_error("acquire mismatch");
+                metrics<<" acquired="<<c.y<<" borrowed_bytes="<<c.size;break;
+            }
+            case ca::op::release:{
+                if(borrowed.erase(c.x)!=1)throw std::runtime_error("unknown borrow");
+                metrics<<" borrow_released=yes";break;
+            }
+            case ca::op::destroy:{
+                auto i=registry.find(c.x);
+                if(i==registry.end()||!borrowed.empty()||!objects.empty())throw std::runtime_error("destroy requires quiescent publication");
+                auto r=memory.release_and_trim(i->second.base);registry.erase(i);
+                metrics<<" destroyed=yes logical_released="<<r.logical_released;break;
+            }
             case ca::op::free:{
                 auto r=memory.release_and_trim(get(c.x));objects.erase(c.x);
                 metrics<<" logical_released="<<r.logical_released<<" cached_capacity_trimmed="<<r.cached_capacity_trimmed;break;
@@ -123,8 +149,8 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log)
                      <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
-    if(!objects.empty()||memory.stats(hw).allocated)throw std::runtime_error("allocation leak");
-    log<<"validated=yes allocated_bytes=0\n";
+    if(!objects.empty()||!borrowed.empty()||memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("allocation leak");
+    log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)<<'\n';
 }
 static int serve(const std::string& path,uint64_t budget,bool ram){
     job::endpoint ep(path);job::private_directory(path);
@@ -138,6 +164,7 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
     job::check(bound==0,"bind owner socket");
     struct remove_socket {const std::string& path;~remove_socket(){unlink(path.c_str());}} cleanup{path};
     job::check(listen(listener.value,8)==0,"listen");
+    publications registry;
     uint64_t job_id=0;
     std::cout<<"ready=yes backend="<<hw<<" pid="<<getpid()<<std::endl;
     for(;;){
@@ -151,25 +178,27 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
             if(!packet.starts_with(job::magic))throw std::invalid_argument("invalid RFJ1 header");
             std::string reply;auto id=++job_id;
             try{
-                auto p=ca::compile(std::string_view(packet).substr(job::magic.size()),budget);
+                ca::catalog catalog;
+                for(const auto& e:registry)catalog.emplace(e.first,e.second.length);
+                auto p=ca::compile(std::string_view(packet).substr(job::magic.size()),budget,&catalog);
                 admit(p,ram,true);
                 auto g=ca::graph(p);std::ostringstream log;
-                execute(memory,p,ram,log);
+                execute(memory,p,ram,log,registry);
                 reply="OK job="+std::to_string(id)+" backend="+hw+" owner_pid="+std::to_string(getpid())+
-                      " waves="+std::to_string(g.waves)+" max_width="+std::to_string(g.max_width)+" allocated_bytes=0 validated=yes\n";
+                      " waves="+std::to_string(g.waves)+" max_width="+std::to_string(g.max_width)+" allocated_bytes=0 validated=yes retained_bytes="+std::to_string(retained(registry))+"\n";
                 auto detail=log.str();
                 if(detail.size()<=job::packet_limit-reply.size())reply+=detail;
                 else reply+="detail_omitted=yes\n";
             }catch(const std::exception& e){
                 reply="ERR job="+std::to_string(id)+" "+std::string(e.what()).substr(0,1024)+
-                      " allocated_bytes="+std::to_string(memory.stats(hw).allocated);
+                      " allocated_bytes="+std::to_string(memory.stats(hw).allocated>=retained(registry)?memory.stats(hw).allocated-retained(registry):memory.stats(hw).allocated)+" retained_bytes="+std::to_string(retained(registry));
             }
             // Fail closed instead of serving a new job with leaked backing.
-            if(memory.stats(hw).allocated)throw std::runtime_error("owner allocation leak");
+            if(memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("owner allocation leak");
             job::send(peer.value,reply);
         }catch(const std::exception& e){
             std::cerr<<"job connection: "<<e.what()<<'\n';
-            if(memory.stats(hw).allocated)throw;
+            if(memory.stats(hw).allocated!=retained(registry))throw;
         }
     }
 }
@@ -189,7 +218,7 @@ int main(int argc,char** argv){
         std::cout<<"commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<'\n';
         auto g=ca::graph(p);
         std::cout<<"dependency_waves="<<g.waves<<" max_width="<<g.max_width<<'\n';
-        if(!validate){admit(p,ram,false);fabric memory;add_backend(memory,ram,budget*ca::mib);execute(memory,p,ram,std::cout);}
+        if(!validate){admit(p,ram,false);fabric memory;add_backend(memory,ram,budget*ca::mib);publications registry;execute(memory,p,ram,std::cout,registry);}
         else{
             if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<'\n';
             std::cout<<"validated=source-only\n";
