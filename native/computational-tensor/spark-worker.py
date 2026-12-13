@@ -24,7 +24,7 @@ def main():
     run(cmake,"-S",root/"native/roots-llama","-B",build,"-G","Visual Studio 17 2022","-A","x64",
         f"-DROOTS_LLAMA_SOURCE={upstream}","-DROOTS_LLAMA_CUDA=ON","-DROOTS_LLAMA_VMM=ON",
         "-DROOTS_LLAMA_LIVE_GRAPH=ON","-DCMAKE_CUDA_ARCHITECTURES=120","-DROOTS_LLAMA_RCT_PROBE=ON")
-    run(cmake,"--build",build,"--config","Release","--target","rct-spark-probe","--parallel","6")
+    run(cmake,"--build",build,"--config","Release","--target","rct-spark-probe","rct-layer-probe","--parallel","6")
     exe=build/"Release"/"rct-spark-probe.exe"
     fixture=local/"spark-matrix.bin";acts=local/"rct-activations.bin";packed=local/"rct-refined.bin"
     base=local/"rct-uncalibrated.bin"
@@ -34,6 +34,39 @@ def main():
         run(local/"Release"/"rct-refine-bench.exe",fixture,packed,"--calibration",acts)
         run(exe,"compare",spark,fixture,base,"uncalibrated")
         run(exe,"compare",spark,fixture,packed,"hessian")
+        layer=local/"rct-layer0"
+        layer_exe=build/"Release"/"rct-layer-probe.exe"
+        try:
+            run(sys.executable,root/"native/computational-tensor/spark-fixture.py","--layer",spark,layer)
+            run(layer_exe,"capture",spark,layer)
+            run(layer_exe,"encode",layer)
+            run(layer_exe,"compare",spark,layer,"budget")
+            run(layer_exe,"compare",spark,layer,"quality")
+            # Optional explicit model or bounded discovery in the known local
+            # model directory. Never download weights or load a huge model.
+            import importlib.util
+            spec=importlib.util.spec_from_file_location("rct_fixture",root/"native/computational-tensor/spark-fixture.py")
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+            explicit=os.environ.get("ROOTS_LLAMA_MOE")
+            paths=[pathlib.Path(explicit)] if explicit else [spark]+sorted(spark.parent.glob("*.gguf"))[:64]
+            selected=None
+            for p in paths:
+                try:
+                    if not p.is_file() or p.stat().st_size>10*1024**3:continue
+                    _,_,_,meta=module.catalog(p)
+                    arch=meta.get("general.architecture","")
+                    if meta.get(arch+".expert_count",0)>1 and meta.get("split.count",1)==1:
+                        selected=p;break
+                except (OSError,ValueError,UnicodeError):continue
+            if selected:
+                trace=layer/"routes.txt"
+                run(layer_exe,"routes",selected,trace)
+                if trace.is_file():run(sys.executable,root/"native/computational-tensor/route-policy.py",trace)
+                else:raise RuntimeError("selected MoE did not produce an actual trace")
+            else:
+                print("rct_router_capture_skipped=yes reason=no_eligible_local_single_file_moe_under_10GiB",flush=True)
+        finally:
+            if layer.is_dir():shutil.rmtree(layer)
     finally:
         base.unlink(missing_ok=True)
         acts.unlink(missing_ok=True)

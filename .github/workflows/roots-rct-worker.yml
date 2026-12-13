@@ -74,6 +74,7 @@ jobs:
           "%ROOTS_PYTHON%" -u native/computational-tensor/expert-residency.py || exit /b 1
       - name: Qualify real Spark activation calibration and decoder injection
         env:
+          ROOTS_LLAMA_MOE: ${{ vars.ROOTS_LLAMA_MOE }}
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
         run: |
@@ -95,5 +96,6 @@ jobs:
         run: |
           set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           for %%F in (spark-matrix.bin rct-dict.bin rct-refined.bin rct-activations.bin rct-uncalibrated.bin) do if exist "%RCT_BUILD%\%%F" del "%RCT_BUILD%\%%F"
+          if exist "%RCT_BUILD%\rct-layer0" rmdir /s /q "%RCT_BUILD%\rct-layer0"
           exit /b 0
 

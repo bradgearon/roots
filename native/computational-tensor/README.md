@@ -284,3 +284,36 @@ actual MoE router. This bounded batch retains all source images in RAM,
 not a full NVMe-to-GPU scheduler. The preceding demand pager remains
 available for larger source catalogs. The original Fabric and transfer
 compression branches are unchanged.
+
+## Complete first FFN calibration and real router capture
+
+The local Spark worker enumerates the first FFN gate/up (or fused gate-up)
+and down weight matrices, splits every row and column into RVQ1-compatible
+tiles, and extracts all weights (Q8_0, F16, F32). It fails on an unsupported
+layout rather than silently treating one slice as a complete layer. The
+experiment is bounded to 128M source weights and 64 tiles with 256-aligned
+input dimensions. The first pass captures FP32 activations at each named
+matrix multiplication, sharing column calibration samples across row
+tiles. The encoder chooses independent Hessian-calibrated candidates under
+1.431 bpw or a higher-quality 2.35 bpw limit, including RVQ file headers.
+The decoder compares both complete FFN projection sets on held-out
+teacher-forced tokens. All changed projection values and total weight
+coverage are reported. Attention, normalization, embeddings, other
+layers, and the original stock matmuls remain unchanged. Delta injection
+still uses the stock matrix result and original source weights; it is
+a diagnostic, not an inference speed or storage-capacity claim.
+
+The same pinned probe can capture actual GGML MUL_MAT_ID expert IDs
+from stock, nonpaged local MoE execution, deduplicated per layer/decode.
+The worker optionally uses ROOTS_LLAMA_MOE; otherwise it examines the
+known Spark model directory (up to 64 GGUF candidates, single-file models
+at most 10 GiB) for an eligible local model. No model is downloaded. If
+there is none, it prints an explicit skip rather than inventing routes.
+Route IDs, activations, weights and logits stay local and are removed.
+The route-policy replay uses only autoregressive single-token rows,
+compares LRU with prior-token and historical-frequency hints, reports
+useful/wasted prefetch and demand loads across equal-sized slot budgets.
+This is actual router data feeding a simulated cache, not a live
+compressed MoE execution or a physical I/O measurement. The complete FFN
+diagnostic may expose poor quality at the 120 GB projection budget; the
+higher-precision run is a control, not a promise of acceptable quality.
