@@ -174,3 +174,28 @@ No new native patch. Mapped controls have separate success accounting;
 not fast GPU-publication qualification. No byte readback. These are
 experimental controls, not changes to production defaults. Hardware
 results pending.
+
+### Device-local publication experiment
+
+The mapped control yielded 8.364 t/s; disabling host-visible VRAM in
+that control yielded 113.163 t/s and identical tokens. All other
+resident diagnostics were 8.24–8.45 t/s. This isolates the memory
+allocation policy, not the exact driver residency/heap mechanism.
+
+--native-device-local enables WDS_NVME_DEVICE_LOCAL=1 and
+GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1, with native publication enabled.
+The loader validates actual non-host-visible device-local buffers and
+uses owner + offset sector ranges, not CPU-mapped destinations. The
+existing dedicated transfer queue handles GPU publication (including
+its existing RootsMap source hook); ordinary backend tensor_set is
+used for uncovered EOF edges or a rejected pre-submit batch. Fatal
+publication errors abort. Existing mapped paths remain unchanged;
+legacy mapped pool checkout is disabled for this mode. No synthetic
+prewarm or verification readback; pool support is not extended.
+
+    python tests/spark-stream-smoke.py --engine <server> --model <GGUF> --host-layers 0 --native-device-local --tokens 32
+
+A separate device_local_gpu_bytes counter requires actual native local
+publication rather than reporting a mapped fallback as a pass.
+Native compilation, inference performance and striped source testing
+remain to be established. Test resident first, then host FFN streaming.

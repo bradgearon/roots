@@ -108,9 +108,12 @@ size_t open_direct(HANDLE original,const BY_HANDLE_FILE_INFORMATION & before,han
     return alignment;
 }
 using buffer_map = bool (*)(ggml_backend_buffer_t,void **,size_t *);
+using gpu_local_info = bool (*)(ggml_backend_buffer_t,const ggml_tensor *,size_t *);
 using gpu_allocate=ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t,size_t);
 using gpu_publish=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *);
 bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&(enabled("WDS_LLAMA_VULKAN_BAR_VERIFY")||enabled("WDS_NVME_GPU_PUBLICATION_FAST"));}
+bool gpu_local_requested(){return enabled("WDS_NVME_DEVICE_LOCAL")&&gpu_publication_requested()&&
+    !enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");}
 using reader = bool (*)(void *,void *,size_t,bool);
 using bar_read = bool (*)(ggml_tensor *,size_t,reader,void *);
 using pool_status=const char * (*)(ggml_backend_buffer_t,size_t *);
@@ -183,7 +186,7 @@ struct tensor_read {
     size_t offset=0, bytes=0, direct_bytes=0;
     const unsigned char * reference=nullptr;
     unsigned char * dst=nullptr;
-    bool uma=false, loaded=false, direct_span=false;
+    bool uma=false, loaded=false, direct_span=false, local=false;
     wds_nvme_extent extent{};
     static bool capture(void * opaque,void * mapped,size_t count,bool shared_memory) {
         auto & r=*static_cast<tensor_read *>(opaque);
@@ -488,7 +491,7 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             std::fprintf(stderr,"WDS Vulkan trace: sector buffer allocate group=%zu bytes=%zu\n",i,sizes[i]);
             std::fflush(stderr);
         }
-        auto buf=pool_take(buft,sizes[i],group_align[i]);
+        auto buf=gpu_local_requested()?ggml_backend_buffer_ptr{}:pool_take(buft,sizes[i],group_align[i]);
         if (buf) ++reused_buffers;
         else {
             buf.reset(allocate_weight(sizes[i]));
@@ -501,10 +504,12 @@ bool wds_vulkan_bar_allocate(llama_model_loader & ml,ggml_context * ctx,ggml_bac
             if (buf && active_pool) active_pool->stats.fresh_bytes+=ggml_backend_buffer_get_size(buf.get());
         }
         void * ptr=nullptr;size_t bytes=0;
-        if (!buf || !map(buf.get(),&ptr,&bytes) || !ptr || bytes<sizes[i] ||
-            reinterpret_cast<uintptr_t>(ptr)%group_align[i] ||
-            reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf.get()))%backend_align ||
-            sizes[i]>UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr)) {
+        auto local_info=reinterpret_cast<gpu_local_info>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_local_info_v1"));
+        const bool local=buf&&gpu_local_requested()&&local_info&&local_info(buf.get(),nullptr,&bytes)&&bytes>=sizes[i];
+        const bool mapped=buf&&!gpu_local_requested()&&map(buf.get(),&ptr,&bytes)&&ptr&&bytes>=sizes[i]&&
+            reinterpret_cast<uintptr_t>(ptr)%group_align[i]==0&&sizes[i]<=UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr);
+        if (!buf || (!local&&!mapped) ||
+            reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf.get()))%backend_align) {
             return reject(!buf?"backend_allocation_failed":"mapped_buffer_alignment_or_flags");
         }
         if (!wds_sector::add(actual_total,ggml_backend_buffer_get_size(buf.get()),actual_total))
@@ -801,8 +806,84 @@ struct wds_vulkan_bar_loader::impl {
         edge_elapsed+=std::chrono::steady_clock::now()-start;
         planned_spans+=full.size()+tail.size();
     }
+    // Separate handle/offset-only path for non-mappable GPU memory. Never
+    // pass these destinations through ReadFile, memcpy or mapped fallback.
+    size_t flush_local() {
+        const auto start=std::chrono::steady_clock::now();
+        ++batch_count;peak_batch=std::max(peak_batch,pending.size());
+        std::vector<wds_vk_gpu_range> plan;
+        for(const auto &r:pending) {
+            const auto &e=r.extent;
+            const size_t bulk=e.valid&~(alignment-1);
+            if(bulk)plan.push_back({e.owner,e.file_start,e.gpu_start,bulk});
+        }
+        std::sort(plan.begin(),plan.end(),[](const auto&a,const auto&b){
+            return a.owner==b.owner?a.buffer_offset<b.buffer_offset:std::less<void*>{}(a.owner,b.owner);
+        });
+        std::vector<wds_vk_gpu_range> merged;
+        bool compatible=true;
+        for(const auto&r:plan){
+            if(!merged.empty()&&merged.back().owner==r.owner){
+                auto &last=merged.back();
+                const auto delta=r.buffer_offset-last.buffer_offset;
+                if(delta<=last.bytes){
+                    if(r.file_offset<last.file_offset||r.file_offset-last.file_offset!=delta){
+                        if(delta<last.bytes){compatible=false;break;}
+                    }else{last.bytes=std::max(last.bytes,delta+r.bytes);++merged_tensors;continue;}
+                }
+            }
+            merged.push_back(r);
+        }
+        std::sort(merged.begin(),merged.end(),[](const auto&a,const auto&b){return a.file_offset<b.file_offset;});
+        auto reg=pool_registry(ggml_backend_buffer_get_type(pending.front().tensor->buffer));
+        auto publish=reg?reinterpret_cast<gpu_publish>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_publish_v2")):nullptr;
+        wds_vk_gpu_stats got{};
+        int status=0;
+        const auto io_start=std::chrono::steady_clock::now();
+        if(compatible&&publish&&!merged.empty()&&source.valid()&&!direct_failed&&
+            config.depth>=2&&config.depth%2==0&&config.chunk%65536==0)
+            status=publish(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got);
+        if(status<0)throw std::runtime_error("Device-local GPU publication failed after admission");
+        const auto duration=std::chrono::steady_clock::now()-io_start;
+        if(status==1){
+            uint64_t expected=0;for(auto&r:merged)expected+=r.bytes;
+            if(got.completed!=expected||!got.requests||!got.submissions)throw std::runtime_error("Device-local publication accounting mismatch");
+            elapsed+=duration;direct_elapsed+=duration;
+            requests+=got.requests;++transfer_calls;peak_submitted_spans=std::max(peak_submitted_spans,merged.size());
+            peak_pending=std::max(peak_pending,size_t(got.peak_pending));
+            peak_pending_bytes=std::max(peak_pending_bytes,size_t(got.peak_pending_bytes));
+            staging_capacity=std::max(staging_capacity,size_t(got.capacity));
+            effective_depth=std::max(effective_depth,config.depth);effective_chunk=std::max(effective_chunk,config.chunk);
+            inflight_limit_bytes=std::max(inflight_limit_bytes,config.depth*config.chunk);
+            physical_io_bytes+=got.completed;gpu_publication_bytes+=got.completed;
+            gpu_publication_submissions+=got.submissions;++gpu_publication_batches;gpu_publication_ms+=got.ingress_ms;
+            envelope_io_bytes+=got.completed;
+        }else{++gpu_publication_unsupported;}
+        for(auto&r:pending){
+            const auto&e=r.extent;
+            const size_t bulk=e.valid&~(alignment-1);
+            const size_t n=status==1&&bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
+            // Only a CPU source pointer is used here, never a GPU pointer.
+            if(n<r.bytes){
+                const auto edge_start=std::chrono::steady_clock::now();
+                ggml_backend_tensor_set(r.tensor,r.reference+n,n,r.bytes-n);
+                if(status==1)edge_elapsed+=std::chrono::steady_clock::now()-edge_start;
+                else fallback_elapsed+=std::chrono::steady_clock::now()-edge_start;
+            }
+            if(status==1){accepted+=n;edges+=r.bytes-n;aligned_eligible+=n;unaligned_bytes+=r.bytes-n;
+                fast_bytes+=r.bytes;++tensors;++envelope_tensors;envelope_weight_bytes+=n;}
+            else{fallback+=r.bytes;++skipped;}
+        }
+        planned_tensors+=pending.size();planned_spans+=merged.size();
+        std::fprintf(stderr,"WDS Vulkan device-local publication: status=%d tensors=%zu gpu_bytes=%llu\n",
+            status,pending.size(),(unsigned long long)got.completed);std::fflush(stderr);
+        const size_t done=pending_bytes;pending.clear();pending_bytes=0;
+        batch_elapsed+=std::chrono::steady_clock::now()-start;
+        return done;
+    }
     size_t flush() {
         if (pending.empty()) return 0;
+        if(pending.front().local)return flush_local();
         const auto batch_start=std::chrono::steady_clock::now();
         ++batch_count;
         peak_batch=std::max(peak_batch,pending.size());
@@ -971,6 +1052,32 @@ struct wds_vulkan_bar_loader::impl {
         r.tensor=t; r.offset=offset; r.bytes=bytes;
         r.reference=static_cast<const unsigned char *>(reference);
         candidates+=bytes;
+        if(gpu_local_requested()){
+            auto info=reinterpret_cast<gpu_local_info>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_local_info_v1"));
+            size_t position=0,capacity=0;
+            if(!info||!info(t->buffer,t,&position)||!info(t->buffer,nullptr,&capacity)){
+                ++mapping_rejected;++skipped;fallback+=bytes;return false;
+            }
+            if(file.file_id()!=source_fd)completed+=flush();
+            if(!open(file)||!source.valid()||!alignment||direct_failed){
+                ++source_rejected;++skipped;fallback+=bytes;return false;
+            }
+            if(!extent||extent->owner!=t->buffer||extent->sector!=alignment||
+                extent->file_start%alignment||extent->gpu_start%alignment||
+                !extent->reserved||extent->reserved%alignment||extent->prefix>=alignment||
+                extent->prefix>extent->valid||extent->file_start>offset||offset-extent->file_start!=extent->prefix||
+                extent->file_start>file.size()||extent->valid!=std::min(extent->reserved,file.size()-extent->file_start)||
+                bytes>extent->valid-extent->prefix||extent->gpu_start>capacity||
+                extent->reserved>capacity-extent->gpu_start||position!=extent->gpu_start+extent->prefix){
+                ++mapping_rejected;++skipped;fallback+=bytes;return false;
+            }
+            r.local=true;r.extent=*extent;
+            if(!pending.empty()&&(!pending.front().local||pending.size()>=batch_limit||
+                pending_bytes>=batch_byte_limit||bytes>batch_byte_limit-pending_bytes))completed+=flush();
+            pending.push_back(r);pending_bytes+=bytes;
+            if(pending.size()>=batch_limit||pending_bytes>=batch_byte_limit)completed+=flush();
+            return true;
+        }
         if (!call(t,bytes,tensor_read::capture,&r)) { ++mapping_rejected; ++skipped; fallback+=bytes; return false; }
         if (file.file_id()!=source_fd) completed+=flush();
         if (!open(file) || (direct_failed && buffered_failed)) { ++source_rejected; ++skipped; fallback+=bytes; return false; }

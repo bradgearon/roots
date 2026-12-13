@@ -26,11 +26,13 @@ def main():
     p.add_argument("--resident-profile",choices=("default","transfer","offload","matched"),default="default",help="For --host-layers 0, isolate streaming queue and offload settings without moving weights to host.")
     p.add_argument("--resident-diagnostic",choices=("none","mapped","device-local","no-fusion","no-graph-optimize","submit16","submit1","concurrent"),default="none",
                    help="Isolate loader, memory placement, graph optimization and submission behavior in a fully resident run.")
+    p.add_argument("--native-device-local",action="store_true",help="Experimental DMA publication into non-host-visible VRAM.")
     p.add_argument("--tokens",type=int,default=16)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if a.native_device_local and a.resident_diagnostic!="none": p.error("native device-local requires no resident diagnostic override")
     if a.host_layers and (a.resident_profile!="default" or a.resident_diagnostic!="none"): p.error("resident controls are for --host-layers 0 only")
     if not 0<=a.lookahead_mib<=1024 or (a.lookahead_mib and not a.host_layers): p.error("lookahead requires host layers and 0..1024 MiB")
     if not 0<=a.host_layers<=28 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
@@ -78,6 +80,8 @@ def main():
     if use_offload:
         cmd.append("--op-offload")
         env["GGML_OP_OFFLOAD_MIN_BATCH"]="1"
+    env["WDS_NVME_DEVICE_LOCAL"]="1" if a.native_device_local else "0"
+    if a.native_device_local: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     diagnostic=a.resident_diagnostic
     mapped_control=diagnostic in ("mapped","device-local")
     if mapped_control:
@@ -100,6 +104,7 @@ def main():
     report={"model":str(a.model),"engine":str(a.engine),"source":"original_gguf",
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"log":str(log),
             "resident_profile":a.resident_profile,"resident_diagnostic":diagnostic,
+            "native_device_local_requested":a.native_device_local,
             "mapped_control_requested":mapped_control,"async_transfer_queue_requested":use_transfer,
             "explicit_op_offload_requested":use_offload,"offload_min_batch":env.get("GGML_OP_OFFLOAD_MIN_BATCH"),
             "fast_observed":False,"host_stream_observed":False}
@@ -186,6 +191,10 @@ def main():
     report["offload_rows"]=list(dict.fromkeys(re.findall(r"roots inference offload: ([^\r\n]+)",text)))[:100]
     report["backend_memory_rows"]=[line.strip() for line in text.splitlines()
         if re.search(r"(model|compute|KV|output).*buffer size|offload(ed|ing).*layers|Vulkan.*memory|Vulkan device limits",line,re.I)][:100]
+    local_rows=re.findall(r"WDS Vulkan device-local publication: status=(\d+) tensors=(\d+) gpu_bytes=(\d+)",text)
+    report["device_local_gpu_bytes"]=sum(int(n) for status,tensors,n in local_rows if status=="1")
+    if a.native_device_local:
+        report["fast_observed"]=report["fast_observed"] and report["device_local_gpu_bytes"]>0
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:

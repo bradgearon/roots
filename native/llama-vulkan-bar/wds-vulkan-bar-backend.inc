@@ -45,6 +45,23 @@ static bool wds_vk_bar_buffer(ggml_backend_buffer_t buffer,void ** base,size_t *
     *bytes=ggml_backend_buffer_get_size(buffer);
     return *bytes<=buf->size;
 }
+// GPU-only range identity. No CPU mapping or fake host pointer is returned.
+static bool wds_vk_gpu_local_info(ggml_backend_buffer_t owner,const ggml_tensor * t,size_t * value) {
+    if(!owner||!value||!ggml_backend_buffer_is_vk(owner))return false;
+    auto *ctx=static_cast<ggml_backend_vk_buffer_context *>(owner->context);
+    if(!ctx||!ctx->wds_owned_allocation||!ctx->dev_buffer)return false;
+    const auto &buf=ctx->dev_buffer;
+    if(!buf->device||buf->device->uma||!buf->buffer||!buf->device_memory||buf->ptr||
+        !(buf->memory_property_flags&vk::MemoryPropertyFlagBits::eDeviceLocal)||
+        (buf->memory_property_flags&vk::MemoryPropertyFlagBits::eHostVisible))return false;
+    const size_t capacity=ggml_backend_buffer_get_size(owner);
+    if(capacity>buf->size)return false;
+    if(!t){*value=capacity;return true;}
+    if(t->buffer!=owner||!t->data||t->view_src||t->view_offs||!ggml_is_contiguous(t))return false;
+    const size_t offset=vk_tensor_offset(t);
+    if(offset>capacity||ggml_nbytes(t)>capacity-offset)return false;
+    *value=offset;return true;
+}
 // Versioned retirement/checkout handshake. Only the model's exclusive
 // lifecycle owner can transfer its buffer into the pool. Shared backing
 // references are NOT permission to overwrite: a retired buffer with
@@ -135,7 +152,10 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             auto *ctx=static_cast<ggml_backend_vk_buffer_context *>(owner->context);
             if(!ctx||!ctx->wds_owned_allocation||!ctx->dev_buffer)return 0;
             auto buf=ctx->dev_buffer;
-            if(!buf->device||!buf->buffer||!buf->ptr||r.buffer_offset>buf->size||r.bytes>buf->size-r.buffer_offset)return 0;
+            size_t local_capacity=0;
+            const char *local_mode=std::getenv("WDS_NVME_DEVICE_LOCAL");
+            const bool local=!prewarm&&local_mode&&std::strcmp(local_mode,"1")==0&&wds_vk_gpu_local_info(owner,nullptr,&local_capacity);
+            if(!buf->device||!buf->buffer||(!buf->ptr&&!local)||r.buffer_offset>buf->size||r.bytes>buf->size-r.buffer_offset)return 0;
             if(!dev)dev=buf->device;
             if(dev!=buf->device||dev->uma||!dev->transfer_queue||!dev->compute_queue)return 0;
             if(dev->transfer_queue->queue_family_index!=dev->compute_queue->queue_family_index&&!buf->wds_concurrent_weight)return 0;
@@ -289,6 +309,7 @@ static bool wds_vk_inference_prefetch(ggml_backend_t backend, ggml_backend_t sou
 static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     UNUSED(reg);
     if (name && strcmp(name,"wds_vk_inference_prefetch_v1")==0) return reinterpret_cast<void *>(wds_vk_inference_prefetch);
+    if (name && strcmp(name,"wds_vk_gpu_local_info_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_local_info);
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
     if (name && strcmp(name,"wds_vk_gpu_prewarm_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prewarm);
