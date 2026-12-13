@@ -77,3 +77,21 @@ memory metrics, GPU utilization and energy. Separate cold startup from
 warm execution. Run same hardware and workload for each baseline. No
 claimed performance until measurements; single-container runner is not
 yet a shared service, a general-purpose OS or a persistent memory store.
+
+## Addressable execution follow-up
+
+Implemented: precise local byte-span instructions, RX1 owner-side
+execution-only leases with peer, expiry, call count, range and registration
+checks; portable reference and optional native CUDA reduction test. RX1 is
+separate from the existing RM read and RFA1 affine wire contracts. A grant
+is immutable by owner contract; there is no implicit pin or snapshot.
+Next: bind RX1 to authenticated Axon capability negotiation, keep grant
+creation owner-controlled, enforce frame caps and per-peer admission on the
+transport, and revoke grants on disconnect. Add a Docker SDK client with
+no GPU dependencies; do not expose the raw service directly over TCP.
+Use one fresh service per authenticated connection or scope lease IDs to
+the service instance; never replay a lease after restart. Add cross-host
+latency and resident-byte counters. Do not mark the live mesh route complete
+until a real two-peer execution test passes. Only read-only u32 sum is
+remotely exposed at this stage; mutation and graph execution require
+separate grants, dependency validation and completion-gated ownership.
