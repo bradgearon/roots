@@ -521,6 +521,19 @@ int main(int argc,char** argv){
                 for(unsigned j=0;j<y.size();++j)near(y[j],a[1+j]*-.5f,"packed embedding slice 2");
                 mem.release(row);mem.release(out);mem.release(out2);
             }
+            for(int type:{0,1,30}){
+                std::array<float,4> source{-2.f,1.f,.5f,4.f};
+                std::array<uint16_t,4> half{0xc000,0x3c00,0x3800,0x4400};
+                std::array<uint16_t,4> bf16{0xc000,0x3f80,0x3f00,0x4080};
+                auto size=type==0?sizeof(source):sizeof(half);
+                auto row=mem.allocate("gpu",size),dest=mem.allocate("gpu",12);
+                const void* data=type==0?static_cast<const void*>(source.data()):type==1?static_cast<const void*>(half.data()):static_cast<const void*>(bf16.data());
+                mem.upload(row,data,size);
+                tokens.gather(mem,row,size,4,type,type==1?t::dtype::f16:t::dtype::f32,{{dest,1,3,2}});
+                std::array<float,3> result{};mem.download(dest,result.data(),sizeof(result));
+                for(unsigned j=0;j<3;++j)near(result[j],source[j+1]*2,"float embedding gather");
+                mem.release(row);mem.release(dest);
+            }
             auto a=mem.allocate("gpu",16),b=mem.allocate("gpu",16);
             std::array<float,4> x{-2,7,7,3},y{7,2,0,-1};
             mem.upload(a,x.data(),sizeof(x));mem.upload(b,y.data(),sizeof(y));

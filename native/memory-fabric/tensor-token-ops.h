@@ -14,7 +14,7 @@ class resident_token_ops {
     static_assert(sizeof(gather_desc)==24&&sizeof(logit_desc)==16&&sizeof(greedy_result)==16);
     std::shared_ptr<native_cuda_context> ctx_;
     tensor_module_loader loader_;
-    std::map<int,module> gathers_;
+    std::map<std::pair<int,dtype>,module> gathers_;
     module greedy_;
     CUstream stream_=nullptr;
     CUdeviceptr descriptors_=0,parts_=0,result_=0;
@@ -61,7 +61,7 @@ public:
         }
         f.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
             native_cuda_context::scope scope(*ctx_);
-            auto& m=gathers_[type];if(!m.handle)m=load(cuda_detail::embedding_gather_ptx(type,dt),"gather_rows");
+            auto& m=gathers_[{type,dt}];if(!m.handle)m=load(cuda_detail::embedding_gather_ptx(type,dt),"gather_rows");
             auto src=pointer(spans[0]);std::vector<gather_desc> desc;
             for(size_t i=0;i<slices.size();++i){
                 auto s=slices[i];auto dest=pointer(spans[i+1]);uint64_t n=uint64_t(s.count)*4;
