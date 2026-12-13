@@ -39,8 +39,10 @@ get_filename_component(program_path "${ROOTS_PROGRAM}" ABSOLUTE BASE_DIR "${CMAK
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/rfc-embedded-plan.h")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt"
   CONTENT "${program_path}\n${ROOTS_BUDGET_MIB}\n${ROOTS_BACKEND}\n${ROOTS_OPT}\n")
-add_custom_command(OUTPUT "${generated}"
-  COMMAND $<TARGET_FILE:rfc-plan> "${program_path}" "${generated}.tmp" "${ROOTS_BUDGET_MIB}" "${ROOTS_BACKEND}" "${ROOTS_OPT}"
+set(specializations "${CMAKE_CURRENT_BINARY_DIR}/rfc-specializations.txt")
+add_custom_command(OUTPUT "${generated}" "${specializations}"
+  COMMAND $<TARGET_FILE:rfc-plan> "${program_path}" "${generated}.tmp" "${ROOTS_BUDGET_MIB}" "${ROOTS_BACKEND}" "${ROOTS_OPT}" "${specializations}.tmp"
+  COMMAND ${CMAKE_COMMAND} -E rename "${specializations}.tmp" "${specializations}"
   COMMAND ${CMAKE_COMMAND} -E rename "${generated}.tmp" "${generated}"
   DEPENDS rfc-plan "${program_path}" "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt"
   VERBATIM)
@@ -61,8 +63,8 @@ if(ROOTS_CUBIN_ARCH)
   add_custom_command(OUTPUT "${cubin_header}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/embed-cubin.py"
       --provider-dir "${provider_dir}" --ptxas "${ROOTS_PTXAS}"
-      --arch "${ROOTS_CUBIN_ARCH}" --opt "${ROOTS_OPT}" --output "${cubin_header}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/embed-cubin.py" "${CMAKE_CURRENT_BINARY_DIR}/rfc-cubin-options.txt"
+      --arch "${ROOTS_CUBIN_ARCH}" --opt "${ROOTS_OPT}" --output "${cubin_header}" --manifest "${specializations}"
+    DEPENDS "${specializations}" "${CMAKE_CURRENT_SOURCE_DIR}/embed-cubin.py" "${CMAKE_CURRENT_BINARY_DIR}/rfc-cubin-options.txt"
       "${ROOTS_PTXAS}" "${provider_dir}/runtime-cuda-provider.h"
       "${provider_dir}/runtime-matrix-ptx.h" "${provider_dir}/runtime-address-ptx.h"
       "${provider_dir}/runtime-mixed-ptx.h" "${provider_dir}/runtime-register-graph-ptx.h"
