@@ -79,3 +79,33 @@ The new trace records requested override, actual scheduler source
 buffer, backend support/offload decision and direct stderr copy events.
 This is a diagnostic change only; it does not force unsupported ops
 or change allocation lifetime. Compare against --host-layers 0.
+
+### One-split graph-aware lookahead (experimental)
+
+Spark sweep: 4/8/16/28 host FFN layers achieved 48.44/32.24/19.39/11.64
+ t/s, respectively; 204/408/816/1428 async copies, no sync fallback or
+readback, identical output. At 28 layers the payload was 39.774 GB for
+17 passes, 2.340 GB per pass. The earlier 8.33 t/s resident control is
+not comparable to this newer sweep; remeasure it.
+
+WDS_NVME_LOOKAHEAD_MIB=256 (default 0) advances the next adjacent same-
+Vulkan split's dense pinned FFN copy allocation into the previous split.
+The GGML allocator retains its actual graph live interval and can recycle
+the slot after last use; this is not a full VRAM copy of all host weights.
+The one-split logical allocation budget is capped at 1024 MiB; actual
+workspace usage is allocator-dependent. A conservative synchronization
+retires older work before the producer split. A backend hook enqueues
+and submits a copy after the current graph submission, with next split
+synchronization before consuming it. Actual current-graph range checks,
+queue sharing, pinned allocation and callback availability gate it;
+unsupported targets use the normal scheduler. No unsupported op is
+forced. This is only single-copy, adjacent same-backend dense FFN;
+no MoE, eval callbacks or cross-device lookahead. No readback.
+
+    python tests/spark-stream-smoke.py --engine <server> --model <Spark.gguf> --host-layers 28 --lookahead-mib 256
+
+Compare against --lookahead-mib 0 with identical placement and fresh
+resident control. Counters require observed early submissions. They do
+not prove measured overlap or improved speed; hardware test pending.
+RootsMap still supplies a separate storage layer; no map-aware llama
+loader in this change.

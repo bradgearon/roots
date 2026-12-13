@@ -22,11 +22,13 @@ def main():
     p.add_argument("--model",type=Path,required=True)
     p.add_argument("--host-layers",type=int,default=1,help="First N FFN layers in Vulkan_Host; 0 keeps all weights GPU-resident.")
     p.add_argument("--prompt",default="Question: What is 2 + 3?\nAnswer:")
+    p.add_argument("--lookahead-mib",type=int,default=0,help="One-split graph lookahead budget (0 disables).")
     p.add_argument("--tokens",type=int,default=16)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if not 0<=a.lookahead_mib<=1024 or (a.lookahead_mib and not a.host_layers): p.error("lookahead requires host layers and 0..1024 MiB")
     if not 0<=a.host_layers<=28 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
         p.error("invalid host layer, context, token or timeout limit")
     a.engine=a.engine.resolve(strict=True)
@@ -52,7 +54,8 @@ def main():
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB="65536",WDS_NVME_QUEUE_DEPTH="4",
                WDS_NVME_INFLIGHT_MIB="256",WDS_NVME_INFERENCE_STREAM="1" if a.host_layers else "0",
-               WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0")
+               WDS_NVME_INFERENCE_TRACE="1" if a.host_layers else "0",
+               WDS_NVME_LOOKAHEAD_MIB=str(a.lookahead_mib))
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
          "--no-warmup","--ctx-size",str(a.context),"--parallel","1",
@@ -70,7 +73,7 @@ def main():
             headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"original_gguf",
-            "rootsmap_used":False,"host_layers":a.host_layers,"log":str(log),
+            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
     print("Spark native log:",log,flush=True)
     with log.open("wb") as output:
@@ -138,11 +141,16 @@ def main():
         report["request_host_copy_bytes"]={"async":sum(int(n) for n,x in copies if x=="1"),
                                           "sync":sum(int(n) for n,x in copies if x=="0"),
                                           "calls":len(copies)}
+        ahead=re.findall(r"roots inference lookahead: copies=(\d+) bytes=(\d+)",later)
+        report["lookahead_copies"]=sum(int(n) for n,b in ahead)
+        report["lookahead_bytes"]=sum(int(b) for n,b in ahead)
+        report["lookahead_observed"]=bool(report["lookahead_copies"])
         report["host_stream_observed"]=bool(report["request_host_copy_bytes"]["async"])
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and
              mod.good_storage(initial,False,budget=256*2**20) and initial["gpu_publication_bytes"]>0 and
-             report["no_weight_reload"] and (not a.host_layers or report["host_stream_observed"]))
+             report["no_weight_reload"] and (not a.host_layers or report["host_stream_observed"])
+             and (not a.lookahead_mib or report["lookahead_observed"]))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]

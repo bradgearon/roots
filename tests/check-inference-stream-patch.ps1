@@ -3,8 +3,8 @@ $ErrorActionPreference='Stop'
 $source=(Resolve-Path $SourceDir).Path
 $work=Join-Path ([IO.Path]::GetTempPath()) ('roots-stream-patch-'+[guid]::NewGuid())
 $utf8=[Text.UTF8Encoding]::new($false)
-$paths=@('common/arg.cpp','src/llama-model-loader.cpp','ggml/src/ggml-backend.cpp')
-$markers=@('roots-inference-host-override-v1','roots-inference-pinned-mmap-v1','roots-inference-copy-trace-v1')
+$paths=@('common/arg.cpp','src/llama-model-loader.cpp','ggml/src/ggml-backend.cpp','ggml/src/ggml-vulkan/ggml-vulkan-types.h','ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp')
+$markers=@('roots-inference-host-override-v1','roots-inference-pinned-mmap-v1','roots-lookahead-submit-v1','roots-lookahead-concurrent-field-v1','roots-lookahead-sharing-v1')
 try{
     New-Item -ItemType Directory -Force $work|Out-Null
     $script=Join-Path $work 'Apply-LlamaInferenceStream.ps1'
