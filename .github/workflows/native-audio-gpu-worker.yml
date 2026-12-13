@@ -12,6 +12,9 @@ on:
       - 'tests/prepare-audio-native-fixture.py'
       - 'tests/audio-native-chain-smoke.py'
       - 'tests/native-audio-gpu-worker.py'
+      - 'tests/native-audio-range-projections.py'
+      - 'native/memory-fabric/audio-range-projection-check.cpp'
+      - 'native/memory-fabric/CMakeLists.txt'
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,6 +41,7 @@ jobs:
       - name: Build and qualify native audio
         env:
           ROOTS_AUDIO_FIXTURE: ${{ vars.ROOTS_AUDIO_FIXTURE }}
+          ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
           PYTHONUNBUFFERED: '1'
         run: |
           if exist "C:\Python312\python.exe" (
@@ -46,6 +50,6 @@ jobs:
             set "ROOTS_PYTHON=python"
           )
           "%ROOTS_PYTHON%" -m venv "%RUNNER_TEMP%\roots-audio-venv" || exit /b 1
-          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 gguf==0.17.1 || exit /b 1
           "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/native-audio-gpu-worker.py
           exit /b %errorlevel%
