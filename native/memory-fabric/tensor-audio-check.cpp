@@ -12,6 +12,8 @@ namespace a=t::audio;
 static void check(bool x,const char* why){if(!x)throw std::runtime_error(why);}
 struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
+    std::vector<size_t> phase_ends;
+    void seal_phase(){check(phase_ends.empty()||phase_ends.back()<p.code.size(),"empty audio phase");phase_ends.push_back(p.code.size());}
     uint16_t add(uint64_t rows,uint64_t cols,std::vector<float> values={}){
         // Macro lowering appends slice registers without allocating new objects.
         // Register indices and backing object IDs are independent namespaces.
@@ -29,7 +31,17 @@ struct fixture{
 #endif
         check(!gpu_only||!checks.empty(),"GPU-only requires independent expected outputs");
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
-        auto scheduled=t::schedule_subgraph(p);
+        auto ends=phase_ends;
+        if(ends.empty()||ends.back()!=p.code.size())ends.push_back(p.code.size());
+        std::vector<t::program> scheduled;
+        size_t begin=0;
+        for(auto end:ends){
+            check(end>begin&&end<=p.code.size(),"invalid audio phase");
+            t::program phase;phase.registers=p.registers;phase.register_budget=p.register_budget;phase.work_budget=p.work_budget;
+            phase.code.assign(p.code.begin()+begin,p.code.begin()+end);
+            scheduled.push_back(t::schedule_subgraph(phase));begin=end;
+        }
+        std::cout<<"resident_execution_phases="<<scheduled.size()<<"\n";
         std::vector<bool> exact(data.size(),false);
         for(const auto& instruction:p.code)if(instruction.code==t::op::argmax_token)
             exact.at(size_t(t::reg(p,instruction.dst).address.object-1))=true;
@@ -38,14 +50,16 @@ struct fixture{
         ref=data;std::vector<t::host_binding> b;
         for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
         const auto cpu_start=std::chrono::steady_clock::now();
-        auto stats=t::execute_reference(scheduled,b);
+        uint64_t instructions=0,passes=0,work=0;
+        for(const auto& phase:scheduled){auto stats=t::execute_reference(phase,b);instructions+=stats.instructions;passes+=stats.passes;work+=stats.work;}
         const auto cpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpu_start).count();
         std::cout<<"cpu_reference_ms="<<cpu_ms<<"\n";
-        std::cout<<"instructions="<<stats.instructions<<" passes="<<stats.passes<<" work="<<stats.work<<"\n";
+        std::cout<<"instructions="<<instructions<<" passes="<<passes<<" work="<<work<<"\n";
         }else{
-            auto plan=t::compile(scheduled,true);
+            uint64_t passes=0,work=0;
+            for(const auto& phase:scheduled){auto plan=t::compile(phase,true);passes+=plan.passes.size();work+=plan.work;}
             std::cout<<"cpu_reference_skipped=yes independent_fixture_reference=yes\n";
-            std::cout<<"instructions="<<scheduled.code.size()<<" passes="<<plan.passes.size()<<" work="<<plan.work<<"\n";
+            std::cout<<"instructions="<<p.code.size()<<" passes="<<passes<<" work="<<work<<"\n";
         }
 #ifdef ROOTS_AUDIO_CUDA
         using namespace roots::memory;
@@ -63,7 +77,8 @@ struct fixture{
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
         opts.graph=graph&&route==t::cuda_route::compiled;
-        t::cuda_executor::prepared_graph prepared;
+        std::vector<t::cuda_executor::prepared_graph> prepared(scheduled.size());
+        std::vector<double> decode_timings;
         for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
         std::vector<double> timings;
         auto validate_device=[&](){
@@ -88,8 +103,20 @@ struct fixture{
         for(unsigned i=0;i<repeat;++i){
             const auto gpu_start=std::chrono::steady_clock::now();
             t::cuda_stats gpu{};
-            bool replayed=opts.graph&&i>0&&prepared.ready()&&exec.replay(mem,prepared,gpu);
-            if(!replayed)gpu=exec.execute(mem,scheduled,bindings,route,true,opts,nullptr,opts.graph?&prepared:nullptr);
+            double decode_ms=0;
+            for(size_t phase=0;phase<scheduled.size();++phase){
+                const auto phase_start=std::chrono::steady_clock::now();
+                t::cuda_stats result{};
+                bool replayed=opts.graph&&i>0&&prepared[phase].ready()&&exec.replay(mem,prepared[phase],result);
+                if(!replayed)result=exec.execute(mem,scheduled[phase],bindings,route,true,opts,nullptr,opts.graph?&prepared[phase]:nullptr);
+                const auto phase_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-phase_start).count();
+                gpu.payload_h2d+=result.payload_h2d;gpu.payload_d2h+=result.payload_d2h;
+                gpu.kernel_ms+=result.kernel_ms;gpu.prepared_hits+=result.prepared_hits;
+                if(phase)decode_ms+=phase_ms;
+                if(scheduled.size()>1)std::cout<<"resident_phase="<<phase<<" route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                    <<" iteration="<<i+1<<" execute_ms="<<phase_ms<<" kernel_ms="<<result.kernel_ms<<" prepared_hit="<<result.prepared_hits<<"\n";
+            }
+            if(scheduled.size()>1&&i>0)decode_timings.push_back(decode_ms/double(scheduled.size()-1));
             const auto gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count();
             check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
             timings.push_back(gpu_ms);
@@ -107,6 +134,12 @@ struct fixture{
                      <<" first_ms="<<timings.front()<<" warm_median_ms="<<median
                      <<" warm_min_ms="<<warm.front()<<" warm_max_ms="<<warm.back()
                      <<" warm_runs="<<warm.size()<<" between_run_uploads=0\n";
+        }
+        if(!decode_timings.empty()){
+            std::sort(decode_timings.begin(),decode_timings.end());
+            auto m=decode_timings.size()/2;double median=decode_timings.size()%2?decode_timings[m]:(decode_timings[m-1]+decode_timings[m])/2;
+            std::cout<<"resident_decode_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                <<" warm_ms_per_token="<<median<<" raw_tokens_per_second="<<1000.0/median<<" decode_steps="<<scheduled.size()-1<<"\n";
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
         }
@@ -424,6 +457,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
         });
         logits_expected=read(vocab);
         if(steps){
+            f.seal_phase();
             nr=1;ones=f.add(1,1,{1});decoding=true;
             auto previous=selected_token;
             for(uint32_t step=0;step<steps;++step){
@@ -441,6 +475,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
                     a::emit(c,t::op::argmax_token,next,scores);
                 });
                 step_logits.push_back(scores);step_tokens.push_back(next);step_expected.push_back(read(vocab));previous=next;
+                f.seal_phase();
             }
         }
     }
