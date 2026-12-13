@@ -17,6 +17,7 @@ param(
     [string]$Python='python',
     [string]$Out,
     [switch]$Sweep,
+    [switch]$GpuRetirement,
     [switch]$NoBuild
 )
 $ErrorActionPreference='Stop'
@@ -47,6 +48,9 @@ $profiles=@(
     [pscustomobject]@{Name='slots'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$false; Cross=$true},
     [pscustomobject]@{Name='independent'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$true; Cross=$true}
 )
+if ($GpuRetirement) {
+    $profiles+= [pscustomobject]@{Name='gpu-retirement'; Look=$LookaheadMiB; Splits=$LookaheadSplits; Slots=$ExecutionSlotsMiB; Independent=$true; Cross=$true}
+}
 if ($Sweep) {
     foreach ($p in @(
         [pscustomobject]@{Name='independent-768-4'; Look=768; Splits=4; Slots=768; Independent=$true; Cross=$true},
@@ -69,6 +73,7 @@ for ($i=1; $i -le $Repeats; $i++) {
             '--tokens',"$Tokens",'--timeout',"$Timeout",'--out',$folder)
         if ($p.Cross) { $arguments+='--cross-split-group' }
         if ($p.Independent) { $arguments+='--independent-dma' }
+        if ($p.Name -eq 'gpu-retirement') { $arguments+='--gpu-retirement' }
         Write-Host "=== $($p.Name) trial $i : lookahead=$($p.Look) MiB splits=$($p.Splits) slots=$($p.Slots) MiB ==="
         & $Python @arguments
         $code=$LASTEXITCODE
@@ -89,6 +94,10 @@ for ($i=1; $i -le $Repeats; $i++) {
             elseif ($tokensKey -ne $reference) { $status='token-mismatch' }
             elseif ($p.Slots -gt 0 -and (!$r.execution_pool_slots -or !$r.execution_slot_copies)) { $status='slot-fallback' }
             elseif ($p.Independent -and (!$r.independent_dma_observed -or !$r.slot_dma_copies -or !$r.slot_dma_consumer_waits)) { $status='dma-fallback' }
+            elseif ($p.Name -eq 'gpu-retirement') {
+                if ($r.gpu_retirement_observed -and $r.gpu_retirement_dependencies -gt 0) { $status='gpu-retirement-confirmed' }
+                else { $status='gpu-retirement-fallback' }
+            }
             elseif ($p.Independent) { $status='independent-confirmed' }
             elseif ($p.Slots -gt 0) { $status='slots-confirmed' }
             else { $status='control' }
@@ -99,6 +108,7 @@ for ($i=1; $i -le $Repeats; $i++) {
             ActualSplits=$r.lookahead_max_splits; Slots=$r.execution_pool_slots
             SlotCopies=$r.execution_slot_copies; DmaCopies=$r.slot_dma_copies
             DmaWaits=$r.slot_dma_consumer_waits; CrossGroups=$r.cross_split_groups
+            GpuRetirementDependencies=$r.gpu_retirement_dependencies; RetirementMs=$r.slot_retirement_wait_ms; BroadWaitMs=$r.broad_prefetch_wait_ms
             TokensPerSecond=$r.timings.predicted_per_second; ReadyMs=$r.ready_ms
             FirstTokenMs=$r.ttft_ms; Report=$reportPath
         }
@@ -111,6 +121,9 @@ for ($i=1; $i -le $Repeats; $i++) {
 }
 $rows | Format-Table Profile,Trial,Status,ActualSplits,Slots,DmaCopies,DmaWaits,TokensPerSecond -AutoSize
 Write-Host "Results: $Out"
+if ($GpuRetirement -and !($rows | Where-Object Status -eq 'gpu-retirement-confirmed')) {
+    throw 'No GPU retirement run qualified. Inspect saved native reports.'
+}
 if (!($rows | Where-Object Status -eq 'independent-confirmed')) {
     throw 'No independent DMA run qualified. Inspect slot gate, admission and allocation diagnostics in the saved reports.'
 }
