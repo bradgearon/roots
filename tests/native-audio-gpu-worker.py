@@ -17,6 +17,8 @@ PATTERNS = tuple(map(re.compile, (
     r"registers=\d+ objects=\d+",
     r"resident_execution_phases=\d+",
     r"dynamic_decode_programs=1 replay_steps=\d+",
+    r"whisper_checkpoint_ranges_loaded=yes tensors=\d+ fp16_bytes=\d+ staged_dma_bytes=\d+ physical_read=\d+ unbuffered=\d+ setup_ms=[\d.eE+-]+",
+    r"whisper_token_suppression_validated=yes eot=\d+",
     r"cpu_reference_skipped=yes independent_fixture_reference=yes",
     r"instructions=\d+ passes=\d+ work=\d+",
     r"resident_fixture_bytes=\d+ fabric_budget_bytes=\d+",
@@ -79,26 +81,7 @@ def main():
     log = local / (os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"] + ".log")
     exe = BUILD / "Release" / "roots-tensor-audio-cuda-check.exe"
     print("full_context_qualification_started=yes", flush=True)
-    full = decode = False
-    with log.open("w", encoding="utf-8", newline="") as out:
-        with subprocess.Popen([str(exe), "--fixture", str(FIXTURE), "--repeat", "3",
-                               "--graph", "--gpu-only"], cwd=ROOT, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
-            for line in proc.stdout:
-                out.write(line)
-                out.flush()
-                line = line.rstrip("\r\n")
-                if any(p.fullmatch(line) for p in PATTERNS):
-                    print(line, flush=True)
-                if re.fullmatch(r"real_audio_fixture_validated=yes frames=3000 mels=\d+ normalization=window_global", line):
-                    full = True
-                if re.fullmatch(r"whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes", line):
-                    decode = True
-            code = proc.wait()
-    if code:
-        raise SystemExit(f"Full-context qualification failed (exit {code}); raw log retained locally")
-    if not (full and decode):
-        raise SystemExit("Full-context or resident decode completion marker missing")
+    qualify_fixture(exe,FIXTURE,log)
     print("grasshoppah_full_context_validated=yes", flush=True)
     models = pathlib.Path(os.environ.get("ROOTS_AUDIO_MODEL_DIR") or r"U:\six-stars-solution-2\models")
     whisper = models / "asr" / "ggml-large-v3-turbo.bin"
@@ -109,6 +92,38 @@ def main():
     run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
          "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
          "--whisper",whisper,"--talker",talker,"--codec",codec])
+    print("full_context_checkpoint_qualification_started=yes",flush=True)
+    qualify_fixture(exe,FIXTURE,log.with_suffix(".checkpoint.log"),whisper)
+    print("grasshoppah_checkpoint_context_validated=yes",flush=True)
+
+
+def qualify_fixture(exe,fixture,log,checkpoint=None):
+    full = decode = loaded = False
+    command=[str(exe),"--fixture",str(fixture),"--repeat","3","--graph","--gpu-only"]
+    if checkpoint:
+        command += ["--checkpoint",str(checkpoint)]
+    with log.open("w", encoding="utf-8", newline="") as out:
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                out.write(line)
+                out.flush()
+                line = line.rstrip("\r\n")
+                if any(p.fullmatch(line) for p in PATTERNS):
+                    print(line, flush=True)
+                if re.fullmatch(r"whisper_checkpoint_ranges_loaded=yes tensors=\d+ fp16_bytes=[1-9]\d* staged_dma_bytes=\d+ physical_read=\d+ unbuffered=\d+ setup_ms=[\d.eE+-]+",line):
+                    loaded=True
+                if re.fullmatch(r"real_audio_fixture_validated=yes frames=3000 mels=\d+ normalization=window_global", line):
+                    full = True
+                if re.fullmatch(r"whisper_resident_decode_validated=yes steps=\d+ encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes", line):
+                    decode = True
+            code = proc.wait()
+    if code:
+        raise SystemExit(f"Full-context qualification failed (exit {code}); raw log retained locally")
+    if not (full and decode):
+        raise SystemExit("Full-context or resident decode completion marker missing")
+    if checkpoint and not loaded:
+        raise SystemExit("Original FP16 checkpoint range marker missing")
 
 
 if __name__ == "__main__":
