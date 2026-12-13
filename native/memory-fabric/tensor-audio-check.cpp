@@ -25,6 +25,9 @@ struct fixture{
     void run(unsigned repeat=1,bool transformer=false){
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
+        std::vector<bool> exact(data.size(),false);
+        for(const auto& instruction:p.code)if(instruction.code==t::op::argmax_token)
+            exact.at(size_t(t::reg(p,instruction.dst).address.object-1))=true;
         auto ref=data;std::vector<t::host_binding> b;
         for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
         const auto cpu_start=std::chrono::steady_clock::now();
@@ -52,7 +55,7 @@ struct fixture{
         auto validate_device=[&](){
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
-            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=(transformer?.008f:.002f)+(transformer?2e-4f:2e-5f)*std::abs(ref[i][j])){
+            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||(exact[i]?v[j]!=ref[i][j]:std::abs(v[j]-ref[i][j])>=(transformer?.008f:.002f)+(transformer?2e-4f:2e-5f)*std::abs(ref[i][j]))){
                 std::cerr<<"cuda route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
                          <<" object="<<i+1<<" index="<<j<<" expected="<<ref[i][j]<<" actual="<<v[j]<<"\n";
                 throw std::runtime_error("audio CUDA parity");
