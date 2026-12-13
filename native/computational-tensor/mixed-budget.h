@@ -27,7 +27,7 @@ inline void encode(const fs::path& dir){
             // activation proxy does not capture upstream error compensation.
             if(mat.name!="blk.0.ffn_down.weight"){
                 for(unsigned bits:{4u,5u})for(unsigned q:bits==4?std::vector<unsigned>{0,4,8,16,64}:std::vector<unsigned>{0,2,8,16,64}){
-                    auto k=key(bits,q),path=file(dir,k.c_str(),m,t.r,t.c);
+                    auto k=key(bits,q);auto path=file(dir,k.c_str(),m,t.r,t.c);
                     if(fs::is_regular_file(path))add(path.string());
                 }
             }
