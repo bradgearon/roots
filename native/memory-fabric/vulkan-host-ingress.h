@@ -301,7 +301,10 @@ class vulkan_host_ingress {
             for(auto& s:rolling_slots_)if(s.state==slot_state::reading)(void)CancelIoEx(s.file,&s.ov);
             for(auto& s:rolling_slots_)if(s.state==slot_state::reading){DWORD n=0;(void)GetOverlappedResult(s.file,&s.ov,&n,TRUE);}
             // Must complete all GPU access before releasing destination or host slots.
-            if(copying)(void)vkDeviceWaitIdle(device_);
+            // The rolling ring owns these fences, not the compute queue.
+            // Waiting for the device globally would race independent graph submissions.
+            if(copying)for(auto& s:rolling_slots_)if(s.state==slot_state::copying)
+                (void)vkWaitForFences(device_,1,&s.gpu.fence,VK_TRUE,UINT64_MAX);
             for(auto& s:rolling_slots_)s.state=slot_state::free;
         };
         try{

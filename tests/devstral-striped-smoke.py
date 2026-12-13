@@ -13,6 +13,7 @@ import socket
 import subprocess
 import struct
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -116,6 +117,9 @@ def main():
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
     p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
+    p.add_argument("--early-kv-resident",action="store_true",help="Retain device-local F32 K/V and install through native device copies")
+    p.add_argument("--early-gpu-worker",action="store_true",help="Independent GPU worker consumes acquired tensor stages during storage IO")
+    p.add_argument("--early-token-delivery",action="store_true",help="Dedicated greedy startup client receives first token before health readiness; verifies HTTP replay")
     p.add_argument("--early-first-logits",action="store_true",help="Prepare final row and vocabulary logits at storage completion, compare to live output")
     p.add_argument("--early-first-logits-reuse",action="store_true",help="Consume storage-produced logits and install final KV using normal request cache")
     p.add_argument("--early-gpu-resident",action="store_true",help="Alias consecutive fused GPU activation buffers; retain diagnostic readbacks")
@@ -190,6 +194,12 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_token_delivery:
+        if a.spec or a.draft or a.tokens<1:
+            p.error("early token delivery requires ordinary greedy completion")
+        a.early_first_logits_reuse=True
+    if a.early_kv_resident: a.early_first_logits=True
+    if a.early_gpu_worker: a.early_gpu_resident=True
     if a.early_first_logits_reuse: a.early_first_logits=True
     if a.early_first_logits:
         a.early_prefix_compact=True
@@ -373,6 +383,13 @@ def main():
     if a.early_gpu_resident: env["WDS_NVME_EARLY_GPU_RESIDENT"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
+    env.pop("WDS_NVME_EARLY_KV_RESIDENT",None)
+    env.pop("WDS_NVME_EARLY_GPU_WORKER",None)
+    env.pop("WDS_NVME_EARLY_GREEDY_NONCE",None)
+    nonce=secrets.token_hex(16)
+    if a.early_kv_resident: env["WDS_NVME_EARLY_KV_RESIDENT"]="1"
+    if a.early_gpu_worker: env["WDS_NVME_EARLY_GPU_WORKER"]="1"
+    if a.early_token_delivery: env["WDS_NVME_EARLY_GREEDY_NONCE"]=nonce
     env.pop("WDS_NVME_EARLY_FIRST_LOGITS",None)
     env.pop("WDS_NVME_EARLY_FIRST_LOGITS_REUSE",None)
     if a.early_first_logits: env["WDS_NVME_EARLY_FIRST_LOGITS"]="1"
@@ -480,6 +497,33 @@ def main():
     with log.open("wb") as output:
         started=time.perf_counter()
         proc=subprocess.Popen(cmd,cwd=a.engine.parent,env=env,stdout=output,stderr=subprocess.STDOUT)
+        delivery={}
+        delivery_stop=threading.Event()
+        def receive_early():
+            pattern=re.compile(rb"roots early token event: request="+nonce.encode()+rb" id=(\d+) hex=([0-9a-f]+)\r?\n")
+            offset=0
+            tail=b""
+            while True:
+                with log.open("rb") as source:
+                    source.seek(offset)
+                    data=source.read()
+                    offset+=len(data)
+                tail+=data
+                match=pattern.search(tail)
+                if match:
+                    try:
+                        piece=bytes.fromhex(match[2].decode()).decode("utf-8",errors="strict")
+                        if not piece or any(ord(ch)<32 and ch not in "\r\n\t" for ch in piece):
+                            return
+                    except (UnicodeError,ValueError):
+                        return
+                    delivery.update(token=int(match[1]),piece=piece,launch_ms=(time.perf_counter()-started)*1000)
+                    print("Devstral: "+piece,end="",flush=True)
+                    return
+                tail=tail[-4096:]
+                if delivery_stop.wait(.005):return
+        delivery_thread=threading.Thread(target=receive_early,daemon=True) if a.early_token_delivery else None
+        if delivery_thread:delivery_thread.start()
         try:
             while True:
                 if proc.poll() is not None: raise RuntimeError(f"engine exited {proc.returncode}")
@@ -490,6 +534,9 @@ def main():
                 except (OSError,ValueError): pass
                 time.sleep(.05)
             report["ready_ms"]=(time.perf_counter()-started)*1000
+            if delivery_thread:
+                delivery_stop.set()
+                delivery_thread.join()
             stage="request"
             before=log.read_bytes()
             offset=len(before)
@@ -520,7 +567,8 @@ def main():
                 (folder/"chat-response.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
             else:
                 parts=[];tokens=[];final=None;ttft=None
-                print("Devstral: ",end="",flush=True)
+                if not delivery: print("Devstral: ",end="",flush=True)
+                replay_remaining=delivery.get("piece","")
                 with request("/completion",{"prompt":a.prompt,"n_predict":a.tokens,
                              "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
                              "return_tokens":True},a.timeout) as response:
@@ -538,6 +586,12 @@ def main():
                         if ttft is None and (part or ids):
                             ttft=(time.perf_counter()-start)*1000
                         parts.append(part);tokens.extend(ids)
+                        if replay_remaining and part:
+                            n=min(len(part),len(replay_remaining))
+                            if part[:n]!=replay_remaining[:n]:
+                                raise RuntimeError("early token text mismatch")
+                            replay_remaining=replay_remaining[n:]
+                            part=part[n:]
                         print(part,end="",flush=True)
                 print(flush=True)
                 report["request_end_epoch_s"]=time.time()
@@ -547,6 +601,12 @@ def main():
                     raise RuntimeError("missing streamed generation or final timings")
                 report["timings"]=final.get("timings",{})
                 report["launch_to_first_token_ms"]=report["request_start_from_launch_ms"]+ttft
+                if a.early_token_delivery:
+                    report["early_token_delivery"]=delivery
+                    report["early_token_delivery_observed"]=bool(delivery and tokens and tokens[0]==delivery["token"] and
+                        not replay_remaining and delivery["launch_ms"]<report["ready_ms"])
+                    if not report["early_token_delivery_observed"]:
+                        raise RuntimeError("early delivery not observed before readiness or token replay mismatch")
                 # Allow the native logger to flush through process shutdown.
                 report["stream_completed"]=True
                 report["request_completed"]=True
@@ -556,6 +616,9 @@ def main():
             report["error_type"]=type(e).__name__
             print(f'Native smoke failure ({stage}): {report["error"]}',flush=True)
         finally:
+            if delivery_thread:
+                delivery_stop.set()
+                delivery_thread.join()
             if proc.poll() is None:
                 proc.terminate()
                 try: proc.wait(timeout=10)
@@ -1001,13 +1064,34 @@ def main():
     if a.early_first_logits and not (report["early_first_logits_reuse_observed"] if a.early_first_logits_reuse else report["early_first_logits_compare_observed"]):
         report["fast_observed"]=False
         report["early_first_logits_warning"]="Storage-completion logits were not exactly qualified or consumed."
+    report["early_gpu_worker_requested"]=a.early_gpu_worker
+    report["early_gpu_worker_rows"]=[dict(queued=int(q),finished=int(f)) for q,f in
+        re.findall(r"roots early GPU worker: queued=(\d+) finished=(\d+)",text)]
+    report["early_gpu_worker_observed"]=bool("roots early GPU worker ingress: independent=1" in text and
+        report["early_gpu_worker_rows"] and all(r["queued"]==r["finished"]>0 for r in report["early_gpu_worker_rows"]) and
+        any(r["retired"] for r in report["early_gpu_layer_rows"]))
+    report["early_kv_resident_requested"]=a.early_kv_resident
+    report["early_kv_resident_prepared_bytes"]=sum(map(int,re.findall(r"roots early KV resident prepared: bytes=(\d+)",text)))
+    report["early_kv_resident_installed_rows"]=[dict(layer=int(l),bytes=int(b),device=bool(int(d))) for l,b,d in
+        re.findall(r"roots early KV resident installed: layer=(\d+) bytes=(\d+) device=([01])",text)]
+    kr=report["early_kv_resident_installed_rows"]
+    report["early_kv_resident_device_bytes"]=sum(r["bytes"] for r in kr if r["device"])
+    expected_gpu=report["early_gpu_prefix_reused_layers"]+int(report["early_first_logits_reuse_observed"])
+    report["early_kv_resident_observed"]=bool(kr and len(kr)==expected_gpu and all(r["device"] for r in kr) and
+        report["early_kv_resident_prepared_bytes"]>=report["early_kv_resident_device_bytes"]>0)
+    for requested,observed in ((a.early_gpu_worker,report["early_gpu_worker_observed"]),
+        (a.early_kv_resident,report["early_kv_resident_observed"]),
+        (a.early_token_delivery,report.get("early_token_delivery_observed",False))):
+        if requested and not observed:report["fast_observed"]=False
     report["early_prefix_compact_requested"]=a.early_prefix_compact
     report["early_prefix_compact_rows"]=[
         dict(layer=int(l),activation_bytes=int(a),kv_bytes=int(k),boundary=bool(int(b)))
         for l,a,k,b in re.findall(r"roots early prefix compact: layer=(\d+) activation_bytes=(\d+) kv_bytes=(\d+) boundary=([01])",text)]
     compact=report["early_prefix_compact_rows"]
     report["early_prefix_activation_upload_bytes"]=sum(row["activation_bytes"] for row in compact) if compact else None
-    report["early_prefix_kv_upload_bytes"]=sum(row["kv_bytes"] for row in compact) if compact else None
+    report["early_prefix_kv_logical_bytes"]=sum(row["kv_bytes"] for row in compact) if compact else None
+    device_prefix=sum(r["bytes"] for r in kr if r["device"] and r["layer"] in {p["layer"] for p in compact})
+    report["early_prefix_kv_upload_bytes"]=report["early_prefix_kv_logical_bytes"]-device_prefix if compact else None
     report["early_prefix_compact_observed"]=bool(report["early_gpu_prefix_reuse_observed"] and compact and
         [r["layer"] for r in compact]==[r["layer"] for r in prefix] and
         all(r["kv_bytes"]==p["kv_elements"]*4 and

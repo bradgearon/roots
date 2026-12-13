@@ -3679,3 +3679,68 @@ class roots_early_prefix_reuse_v1 final : public llm_graph_input_i {
         // First ordinary layer, including the last layer when every earlier
 '@
 }
+
+# Device-resident K/V: same-device graph inputs and normal cache writes.
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_resident_kv_v1' {
+    param($s)
+    $s=Replace-One $s '    std::vector<float> rows,kv;' @'
+    std::vector<float> rows,kv;
+    wds_early_kv_ptr resident_kv; // roots_early_resident_kv_v1
+'@
+    $s=Replace-One $s '           kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))' '           wds_early_kv_elements(kv,resident_kv)*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))'
+    $s=Replace-One $s @'
+        ggml_backend_tensor_set(k,kv.data(),0,ggml_nbytes(k));
+        ggml_backend_tensor_set(v,kv.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
+'@ '        wds_early_kv_install(size_t(layer),kv,resident_kv,k,v);'
+    $s=Replace-One $s 'layer,b->n_tokens,activation_elements,kv.size());' 'layer,b->n_tokens,activation_elements,wds_early_kv_elements(kv,resident_kv));'
+    $s=Replace-One $s 'layer,out?ggml_nbytes(out):size_t(0),kv.size()*sizeof(float),int(out!=nullptr));' 'layer,out?ggml_nbytes(out):size_t(0),wds_early_kv_elements(kv,resident_kv)*sizeof(float),int(out!=nullptr));'
+    $s=Replace-One $s 'actual,&input->rows,&input->kv)){' 'actual,&input->rows,&input->kv,&input->resident_kv)){'
+    $s=Replace-One $s @'
+                ggml_set_input(input->k);
+                ggml_set_input(input->v);
+'@ @'
+                ggml_set_input(input->k);
+                ggml_set_input(input->v);
+                wds_early_kv_place(sched,input->resident_kv,input->k,input->v);
+'@
+    $s=Replace-One $s 'data.kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))' 'wds_early_kv_elements(data.kv,data.resident_kv)*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))'
+    $s=Replace-One $s @'
+        ggml_backend_tensor_set(k,data.kv.data(),0,ggml_nbytes(k));
+        ggml_backend_tensor_set(v,data.kv.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
+'@ '        wds_early_kv_install(data.layer,data.kv,data.resident_kv,k,v);'
+    $s=Replace-One $s 'data.layer,b->n_tokens,data.logits.size(),data.kv.size());' 'data.layer,b->n_tokens,data.logits.size(),wds_early_kv_elements(data.kv,data.resident_kv));'
+    Replace-One $s '                for(auto* t:{input->k,input->v,input->embd,input->logits})ggml_set_input(t);' @'
+                for(auto* t:{input->k,input->v,input->embd,input->logits})ggml_set_input(t);
+                wds_early_kv_place(sched,input->data.resident_kv,input->k,input->v);
+'@
+}
+
+# A dedicated startup client can explicitly opt into greedy first-token
+# delivery over the private child-process pipe/log. Normal HTTP sampling
+# still confirms the exact token and installs the complete cache.
+Edit-Source 'src/llama-model.cpp' 'roots_early_delivery_v1' {
+    param($s)
+    Replace-One $s '    roots_parallel_host_scope_v1.prepare_first_logits();' @'
+    roots_parallel_host_scope_v1.prepare_first_logits();
+    // roots_early_delivery_v1: request nonce is scoped to the startup client.
+    if(const char* nonce=std::getenv("WDS_NVME_EARLY_GREEDY_NONCE")){
+        const auto& logits=roots_parallel_host_scope_v1.early_first_logits.logits;
+        if(std::strlen(nonce)==32&&std::all_of(nonce,nonce+32,[](char ch){
+                return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='f');})&&
+           std::getenv("WDS_NVME_EARLY_FIRST_LOGITS_REUSE")&&!logits.empty()){
+            const auto it=std::max_element(logits.begin(),logits.end());
+            const auto id=llama_token(it-logits.begin());
+            if(std::count(logits.begin(),logits.end(),*it)==1&&!vocab.is_eog(id)&&!vocab.is_control(id)){
+                const auto& piece=vocab.token_to_piece(id);
+                if(!piece.empty()&&piece.size()<=128){
+                    const char* digits="0123456789abcdef";
+                    std::string hex;
+                    for(unsigned char ch:piece){hex+=digits[ch>>4];hex+=digits[ch&15];}
+                    std::fprintf(stderr,"roots early token event: request=%s id=%d hex=%s\n",nonce,int(id),hex.c_str());
+                    std::fflush(stderr);
+                }
+            }
+        }
+    }
+'@
+}

@@ -192,9 +192,10 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             });
         }
     }catch(...){return 0;}
-    std::lock_guard<std::recursive_mutex> lock(dev->mutex);
+    std::unique_lock<std::recursive_mutex> lock(dev->mutex);
     auto& transfer=*dev->transfer_queue;auto& compute=*dev->compute_queue;
-    auto submit=[handle=transfer.handle](VkCommandBuffer cmd,VkFence fence){
+    auto submit=[handle=transfer.handle,dev](VkCommandBuffer cmd,VkFence fence){
+        std::lock_guard<std::recursive_mutex> submit_lock(dev->mutex);
         vk::CommandBuffer command(cmd);vk::SubmitInfo info{};
         info.commandBufferCount=1;info.pCommandBuffers=&command;
         handle->submit(info,vk::Fence(fence));
@@ -245,6 +246,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         const char* early_env=std::getenv("WDS_NVME_EARLY_RANGE_ACQUIRE");
         const bool early_acquire=host_count&&early_env&&std::strcmp(early_env,"1")==0;
         auto handoff=[&](){
+            std::lock_guard<std::recursive_mutex> handoff_lock(dev->mutex);
             const VkFence native_fence=static_cast<VkFence>(fence);
             if(vkResetFences(static_cast<VkDevice>(dev->device),1,&native_fence)!=VK_SUCCESS)
                 throw std::runtime_error("compute queue handoff reset failed");
@@ -301,7 +303,22 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 identity.value=CreateFileW(original,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
                 if(identity.value==INVALID_HANDLE_VALUE)throw std::runtime_error("RootsMap original unavailable");
                 if(striped::same_windows_file(identity.value,static_cast<HANDLE>(file))){
-                    result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,on_retired);
+                    const char* worker_env=std::getenv("WDS_NVME_EARLY_GPU_WORKER");
+                    const bool parallel=early_acquire&&visible&&worker_env&&std::strcmp(worker_env,"1")==0;
+                    // Ring state is private to this startup; its queue submits
+                    // and acquire fences still use the device lock. Release
+                    // the outer lock only while the rolling ring owns IO.
+                    if(parallel){
+                        std::fprintf(stderr,"roots early GPU worker ingress: independent=1\n");
+                        lock.unlock();
+                    }
+                    try{
+                        result=striped::publish_map(*context->ring,std::filesystem::path(manifest),static_cast<HANDLE>(file),plan,chunk,on_retired);
+                    }catch(...){
+                        if(parallel)lock.lock();
+                        throw;
+                    }
+                    if(parallel)lock.lock();
                     std::fprintf(stderr,"WDS Vulkan RootsMap ingress: bytes=%llu unbuffered=%llu buffered=%llu submissions=%llu rolling_ms=%.3f%c",
                         (unsigned long long)result.gpu_bytes,(unsigned long long)(result.unbuffered-result.host_unbuffered),
                         (unsigned long long)(result.buffered-result.host_buffered),(unsigned long long)result.gpu_submissions,result.ingress_ms,10);

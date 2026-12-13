@@ -51,6 +51,18 @@ struct wds_early_chain_spec {
     std::vector<ggml_tensor*> qkv;
     wds_early_layer_spec layer;
 };
+// Shared ownership keeps the small device-local K/V allocation alive through
+// graph construction and request execution, independently of model ingress.
+struct wds_early_resident_kv {
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor* k=nullptr;
+    ggml_tensor* v=nullptr;
+};
+using wds_early_kv_ptr=std::shared_ptr<wds_early_resident_kv>;
+size_t wds_early_kv_elements(const std::vector<float>&,const wds_early_kv_ptr&);
+void wds_early_kv_place(ggml_backend_sched_t,const wds_early_kv_ptr&,ggml_tensor*,ggml_tensor*);
+void wds_early_kv_install(size_t,const std::vector<float>&,const wds_early_kv_ptr&,ggml_tensor*,ggml_tensor*);
 // Exact, selected final prompt row. KV stays in the ordinary F32 publication format.
 struct wds_early_logits_result {
     size_t layer=0;
@@ -58,6 +70,7 @@ struct wds_early_logits_result {
     ggml_tensor* norm_weight=nullptr;
     ggml_tensor* output_weight=nullptr;
     std::vector<float> embedding,kv,logits;
+    wds_early_kv_ptr resident_kv;
 };
 struct wds_rootsmap_host_scope {
     wds_rootsmap_host_scope * previous=nullptr;
@@ -73,6 +86,7 @@ struct wds_rootsmap_host_scope {
     std::vector<wds_early_chain_spec> early_chain;
     std::vector<std::vector<float>> early_chain_rows;
     std::vector<std::vector<float>> early_prefix_kv;
+    std::unordered_map<size_t,wds_early_kv_ptr> early_resident_kv;
     std::vector<float> early_chain_trace_qkv,early_chain_trace_attention,early_chain_trace_rope;
     std::vector<float> early_qkv_rows;
     std::vector<float> early_layer_rows;
@@ -97,7 +111,7 @@ const ggml_tensor* wds_early_layer_find_weight(const int32_t*,size_t,const ggml_
 bool wds_early_chain_trace_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*,std::vector<float>*,std::vector<float>* rope=nullptr);
 // Only true while constructing an actual applied request graph, never reserve graphs.
 inline thread_local bool wds_early_prefix_request_graph=false;
-bool wds_early_prefix_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,const wds_early_chain_spec&,std::vector<float>*,std::vector<float>*);
+bool wds_early_prefix_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,const wds_early_chain_spec&,std::vector<float>*,std::vector<float>*,wds_early_kv_ptr* resident=nullptr);
 bool wds_early_first_logits_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,
     const wds_early_chain_spec&,const ggml_tensor*,const ggml_tensor*,wds_early_logits_result*);
 void wds_early_first_logits_compare(const ggml_tensor*,const int32_t*,size_t,ggml_tensor*);

@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <mutex>
+#include <condition_variable>
 #include <cmath>
 #include <cerrno>
 #include <cstdint>
@@ -148,6 +149,7 @@ struct early_embedding_result {
     // Only populated by the opt-in first-divergent-layer trace.
     std::vector<float> trace_qkv,trace_attention,trace_rope;
     std::vector<float> prefix_kv,logits;
+    wds_early_kv_ptr resident_kv;
 };
 early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::vector<int32_t>& tokens,
         std::chrono::steady_clock::time_point epoch) {
@@ -471,11 +473,31 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         // Preserve F32 post-RoPE K and raw V; ordinary set_rows will round
         // to F16 at the actual request's destination indices.
         const size_t count=size_t(d*hk)*n;
-        result.prefix_kv.resize(2*count);
-        ggml_backend_tensor_get(k_rot,result.prefix_kv.data(),0,count*sizeof(float));
-        ggml_backend_tensor_get(v0,result.prefix_kv.data()+count,0,count*sizeof(float));
-        for(float value:result.prefix_kv)if(!std::isfinite(value))
-            throw std::runtime_error("early prefix nonfinite KV");
+        // Allocate just the two persistent projections, not the entire
+        // temporary layer graph. No GPU-to-host transfer on the resident path.
+        if(destination&&enabled("WDS_NVME_EARLY_KV_RESIDENT")){
+            auto payload=std::make_shared<wds_early_resident_kv>();
+            payload->ctx.reset(ggml_init({4*ggml_tensor_overhead()+1024,nullptr,true}));
+            if(payload->ctx){
+                payload->k=ggml_new_tensor_3d(payload->ctx.get(),GGML_TYPE_F32,d,hk,n);
+                payload->v=ggml_new_tensor_3d(payload->ctx.get(),GGML_TYPE_F32,d,hk,n);
+                payload->buffer.reset(ggml_backend_alloc_ctx_tensors(payload->ctx.get(),backend));
+                if(payload->buffer&&!ggml_backend_buffer_is_host(payload->buffer.get())&&
+                   roots_same_activation_layout(k_rot,payload->k)&&roots_same_activation_layout(v0,payload->v)){
+                    ggml_backend_tensor_copy(k_rot,payload->k);
+                    ggml_backend_tensor_copy(v0,payload->v);
+                    result.resident_kv=std::move(payload);
+                    std::fprintf(stderr,"roots early KV resident prepared: bytes=%zu\n",2*count*sizeof(float));
+                }
+            }
+        }
+        if(!result.resident_kv){
+            result.prefix_kv.resize(2*count);
+            ggml_backend_tensor_get(k_rot,result.prefix_kv.data(),0,count*sizeof(float));
+            ggml_backend_tensor_get(v0,result.prefix_kv.data()+count,0,count*sizeof(float));
+            for(float value:result.prefix_kv)if(!std::isfinite(value))
+                throw std::runtime_error("early prefix nonfinite KV");
+        }
     }
     if(trace){
         std::fprintf(stderr,"roots early attention geometry: backend=%s tokens=%zu kv=%zu kv_max=0 q_stride=%zu k_stride=%zu v_stride=%zu scale=%.9g\n",
@@ -543,8 +565,8 @@ struct raw_tensor_observer {
     size_t layer_pending_at_submit=0;
     std::shared_future<early_embedding_result> layer_task;
     std::vector<roots_chain_stage> chain;
-    // Run GPU stages on the ingress owner thread while the recursive
-    // device mutex is held. Never dispatch a worker that waits on that lock.
+    // The default owner-thread path is unchanged. The opt-in worker owns
+    // GPU execution and receives only fully published contiguous stages.
     struct gpu_stage_state {
         wds_early_chain_spec spec;
         ggml_backend_dev_t device=nullptr;
@@ -556,7 +578,85 @@ struct raw_tensor_observer {
     };
     std::vector<gpu_stage_state> gpu_chain;
     roots_resident_boundary gpu_boundary;
+    std::mutex gpu_mutex;
+    std::condition_variable gpu_cv;
+    size_t gpu_queued=0,gpu_finished=0;
+    bool gpu_closed=false;
+    std::future<void> gpu_worker;
     explicit raw_tensor_observer(size_t n):dependencies(n){}
+    ~raw_tensor_observer(){finish_gpu_worker();}
+    bool run_gpu_stage(size_t i,const std::shared_future<early_embedding_result>& previous){
+        auto& stage=gpu_chain[i];
+        const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();};
+        stage.dispatch_ms=now();
+        try{
+            const auto& x=i?gpu_chain[i-1].result.values:previous.get().values;
+            const auto n=embedding_tokens.size();
+            if(enabled("WDS_NVME_EARLY_GPU_FUSED")){
+                const bool resident=enabled("WDS_NVME_EARLY_GPU_RESIDENT");
+                const bool aliased=resident&&gpu_boundary.out;
+                stage.result=roots_compute_layer(stage.spec.layer,x,{},n,started,false,stage.device,&stage.spec.qkv,
+                    resident?&gpu_boundary:nullptr);
+                if(resident)
+                    std::fprintf(stderr,"roots early GPU resident: layer=%zu aliased=%d upload_elided=%zu diagnostic_readback=%zu\n",
+                        chain.size()+1+i,int(aliased),aliased?x.size()*sizeof(float):size_t(0),
+                        stage.result.values.size()*sizeof(float));
+                const size_t bytes=size_t(stage.spec.layer.head_dim)*
+                    size_t(stage.spec.layer.heads+2*stage.spec.layer.kv_heads)*n*sizeof(float);
+                std::fprintf(stderr,"roots early GPU fused: layer=%zu qkv_readback_elided=%zu qkv_upload_elided=%zu input_upload_elided=%zu\n",
+                    chain.size()+1+i,bytes,bytes,x.size()*sizeof(float));
+            }else{
+                const auto q=roots_compute_qkv(stage.spec.qkv,stage.spec.layer.eps,x,n,started,stage.device);
+                stage.result=roots_compute_layer(stage.spec.layer,x,q.values,n,started,false,stage.device);
+                stage.result.start_ms=q.start_ms;
+            }
+            stage.finish_ms=now();
+        }catch(const std::exception& ex){
+            stage.result={};
+            std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=%s\n",chain.size()+1+i,ex.what());
+            return false;
+        }catch(...){
+            stage.result={};
+            std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=unknown\n",chain.size()+1+i);
+            return false;
+        }
+        return true;
+    }
+    void queue_gpu(const std::shared_future<early_embedding_result>& previous){
+        if(!previous.valid()||gpu_chain.empty())return;
+        std::lock_guard<std::mutex> lock(gpu_mutex);
+        const auto pending=dependencies.ranges_pending();
+        while(gpu_queued<gpu_chain.size()&&gpu_chain[gpu_queued].pending.empty()&&pending){
+            auto& stage=gpu_chain[gpu_queued++];
+            stage.attempted=true;
+            stage.pending_at_submit=pending;
+        }
+        if(gpu_queued&&!gpu_worker.valid()){
+            gpu_worker=std::async(std::launch::async,[this,previous]{
+                for(size_t i=0;;++i){
+                    {
+                        std::unique_lock<std::mutex> lock(gpu_mutex);
+                        gpu_cv.wait(lock,[&]{return gpu_closed||i<gpu_queued;});
+                        if(i>=gpu_queued)return;
+                    }
+                    if(!run_gpu_stage(i,previous))return;
+                    ++gpu_finished;
+                }
+            });
+        }
+        gpu_cv.notify_one();
+    }
+    void finish_gpu_worker() noexcept{
+        {
+            std::lock_guard<std::mutex> lock(gpu_mutex);
+            gpu_closed=true;
+        }
+        gpu_cv.notify_one();
+        if(gpu_worker.valid()){
+            try{gpu_worker.get();}catch(...){}
+            std::fprintf(stderr,"roots early GPU worker: queued=%zu finished=%zu\n",gpu_queued,gpu_finished);
+        }
+    }
     static bool publish(void* opaque,size_t id) noexcept {
         try {
             auto& self=*static_cast<raw_tensor_observer*>(opaque);
@@ -628,10 +728,10 @@ struct raw_tensor_observer {
             // A stage may use only its fully acquired weights and the
             // immediately preceding completed activation. Do not wait for
             // CPU work, and never jump a failed or unready stage.
-            if(!self.gpu_chain.empty()&&previous.valid()&&
+            if(enabled("WDS_NVME_EARLY_GPU_WORKER"))self.queue_gpu(previous);
+            else if(!self.gpu_chain.empty()&&previous.valid()&&
                previous.wait_for(std::chrono::seconds(0))==std::future_status::ready&&
                self.dependencies.ranges_pending()>0){
-                const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-self.started).count();};
                 for(size_t i=0;i<self.gpu_chain.size();++i){
                     auto& stage=self.gpu_chain[i];
                     if(stage.attempted){
@@ -641,38 +741,7 @@ struct raw_tensor_observer {
                     if(!stage.pending.empty()||!self.dependencies.ranges_pending())break;
                     stage.attempted=true;
                     stage.pending_at_submit=self.dependencies.ranges_pending();
-                    stage.dispatch_ms=now();
-                    try{
-                        const auto& x=i?self.gpu_chain[i-1].result.values:previous.get().values;
-                        const auto n=self.embedding_tokens.size();
-                        if(enabled("WDS_NVME_EARLY_GPU_FUSED")){
-                            const bool resident=enabled("WDS_NVME_EARLY_GPU_RESIDENT");
-                            const bool aliased=resident&&self.gpu_boundary.out;
-                            stage.result=roots_compute_layer(stage.spec.layer,x,{},n,self.started,false,stage.device,&stage.spec.qkv,
-                                resident?&self.gpu_boundary:nullptr);
-                            if(resident)
-                                std::fprintf(stderr,"roots early GPU resident: layer=%zu aliased=%d upload_elided=%zu diagnostic_readback=%zu\n",
-                                    self.chain.size()+1+i,int(aliased),aliased?x.size()*sizeof(float):size_t(0),
-                                    stage.result.values.size()*sizeof(float));
-                            const size_t bytes=size_t(stage.spec.layer.head_dim)*
-                                size_t(stage.spec.layer.heads+2*stage.spec.layer.kv_heads)*n*sizeof(float);
-                            std::fprintf(stderr,"roots early GPU fused: layer=%zu qkv_readback_elided=%zu qkv_upload_elided=%zu input_upload_elided=%zu\n",
-                                self.chain.size()+1+i,bytes,bytes,x.size()*sizeof(float));
-                        }else{
-                            const auto q=roots_compute_qkv(stage.spec.qkv,stage.spec.layer.eps,x,n,self.started,stage.device);
-                            stage.result=roots_compute_layer(stage.spec.layer,x,q.values,n,self.started,false,stage.device);
-                            stage.result.start_ms=q.start_ms;
-                        }
-                        stage.finish_ms=now();
-                    }catch(const std::exception& ex){
-                        stage.result={};
-                        std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=%s\n",self.chain.size()+1+i,ex.what());
-                        break;
-                    }catch(...){
-                        stage.result={};
-                        std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=unknown\n",self.chain.size()+1+i);
-                        break;
-                    }
+                    if(!self.run_gpu_stage(i,previous))break;
                 }
             }
             return true;
@@ -1641,6 +1710,8 @@ struct wds_vulkan_bar_loader::impl {
                             hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
                         const auto ingress_end=std::chrono::duration<double,std::milli>(
                             std::chrono::steady_clock::now()-observer.started).count();
+                        // Never join while the Vulkan ingress device lock is held.
+                        observer.finish_gpu_worker();
                         if(observer.embedding_task.valid()){
                             const auto early=observer.embedding_task.get();
                             if(status==1){
@@ -1762,8 +1833,9 @@ struct wds_vulkan_bar_loader::impl {
                                     if(enabled("WDS_NVME_EARLY_GPU_CHAIN_REUSE")&&
                                        enabled("WDS_NVME_EARLY_PREFIX_REUSE")&&
                                        scope->early_prefix_kv.size()==il&&
-                                       stage.result.prefix_kv.size()==2*observer.embedding_tokens.size()*
+                                       wds_early_kv_elements(stage.result.prefix_kv,stage.result.resident_kv)==2*observer.embedding_tokens.size()*
                                            size_t(stage.spec.layer.head_dim)*size_t(stage.spec.layer.kv_heads)){
+                                        if(stage.result.resident_kv)scope->early_resident_kv.emplace(il,std::move(stage.result.resident_kv));
                                         scope->early_prefix_kv.push_back(std::move(stage.result.prefix_kv));
                                     }
                                     scope->early_chain_rows.push_back(std::move(stage.result.values));
@@ -2274,7 +2346,7 @@ wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     roots_host_scope=previous;
 }
 namespace {
-struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; std::vector<float> trace_qkv,trace_attention,trace_rope; std::vector<wds_early_chain_spec> chain_specs; std::vector<std::vector<float>> prefix_kv; wds_early_logits_result first_logits; };
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; std::vector<float> trace_qkv,trace_attention,trace_rope; std::vector<wds_early_chain_spec> chain_specs; std::vector<std::vector<float>> prefix_kv; wds_early_logits_result first_logits; std::unordered_map<size_t,wds_early_kv_ptr> resident_kv; };
 struct roots_prompt_registry {
     std::mutex mutex;
     std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
@@ -2304,18 +2376,19 @@ void wds_rootsmap_host_scope::prepare_first_logits(){
         const auto begin=std::chrono::steady_clock::now();
         auto result=roots_compute_layer(f.spec.layer,early_chain_rows.back(),{},early_prompt_tokens.size(),
             started,false,dev,&f.spec.qkv,nullptr,&f);
-        if(result.logits.empty()||result.prefix_kv.empty()||result.values.empty())
+        if(result.logits.empty()||!wds_early_kv_elements(result.prefix_kv,result.resident_kv)||result.values.empty())
             throw std::runtime_error("incomplete first logits result");
         f.embedding=std::move(result.values);
         f.kv=std::move(result.prefix_kv);
+        f.resident_kv=std::move(result.resident_kv);
         f.logits=std::move(result.logits);
         const auto finish=std::chrono::steady_clock::now();
         std::fprintf(stderr,"roots early first logits prepared: layer=%zu tokens=%zu vocab=%zu kv_elements=%zu graph_ms=%.3f stage_ms=%.3f ready_ms=%.3f\n",
-            f.layer,early_prompt_tokens.size(),f.logits.size(),f.kv.size(),result.end_ms-result.start_ms,
+            f.layer,early_prompt_tokens.size(),f.logits.size(),wds_early_kv_elements(f.kv,f.resident_kv),result.end_ms-result.start_ms,
             std::chrono::duration<double,std::milli>(finish-begin).count(),
             std::chrono::duration<double,std::milli>(finish-started).count());
     }catch(const std::exception& ex){
-        f.embedding.clear();f.kv.clear();f.logits.clear();
+        f.embedding.clear();f.kv.clear();f.logits.clear();f.resident_kv.reset();
         std::fprintf(stderr,"roots early first logits rejected: reason=%s\n",ex.what());
     }
 }
@@ -2330,7 +2403,7 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
         std::fprintf(stderr,"roots early prefix published: tokens=%zu layers=%zu kv_layers=%zu chain_specs=%zu\n",
             early_prompt_tokens.size(),early_layer_rows.empty()?size_t(0):early_chain_rows.size()+1,
             early_prefix_kv.size(),early_chain.size());
-    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention),std::move(early_chain_trace_rope),std::move(early_chain),std::move(early_prefix_kv),std::move(early_first_logits)};
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention),std::move(early_chain_trace_rope),std::move(early_chain),std::move(early_prefix_kv),std::move(early_first_logits),std::move(early_resident_kv)};
 }
 const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
         const ggml_tensor* down,const ggml_tensor* wo,const wds_early_layer_spec& actual){
@@ -2366,7 +2439,7 @@ bool wds_early_chain_trace_lookup(const ggml_tensor* weight,const int32_t* token
     return true;
 }
 bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t il,
-        const wds_early_chain_spec& actual,std::vector<float>* rows,std::vector<float>* kv){
+        const wds_early_chain_spec& actual,std::vector<float>* rows,std::vector<float>* kv,wds_early_kv_ptr* resident){
     const auto reject=[&](const char* why){
         std::fprintf(stderr,"roots early prefix lookup: layer=%zu selected=0 reason=%s\n",il,why);
         return false;
@@ -2384,6 +2457,8 @@ bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     const auto& b=actual.layer;
     const auto& x=il?e.chain_rows[il-1]:e.layer_rows;
     const auto& k=e.prefix_kv[il];
+    const auto ri=e.resident_kv.find(il);
+    const wds_early_kv_ptr device=ri==e.resident_kv.end()?nullptr:ri->second;
     if(q!=actual.qkv)return reject("qkv_identity");
     if(a.weights!=b.weights)return reject("layer_weight_identity");
     if(a.head_dim!=b.head_dim){
@@ -2451,9 +2526,17 @@ bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
         return reject("temp_pow");
     }
     if(x.size()!=n*size_t(weight->ne[0]))return reject("activation_shape");
-    if(k.size()!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return reject("kv_shape");
+    if(wds_early_kv_elements(k,device)!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return reject("kv_shape");
     if(rows)*rows=x;
-    if(kv)*kv=k;
+    if(resident)*resident=device;
+    if(kv){
+        *kv=k;
+        if(device&&!resident){
+            kv->resize(wds_early_kv_elements(k,device));
+            ggml_backend_tensor_get(device->k,kv->data(),0,ggml_nbytes(device->k));
+            ggml_backend_tensor_get(device->v,kv->data()+ggml_nbytes(device->k)/sizeof(float),0,ggml_nbytes(device->v));
+        }
+    }
     std::fprintf(stderr,"roots early prefix lookup: layer=%zu selected=1 reason=accepted\n",il);
     return true;
 }
@@ -2476,7 +2559,7 @@ bool wds_early_first_logits_lookup(const ggml_tensor* weight,const int32_t* toke
        a.kq_scale!=b.kq_scale||a.temp_scale!=b.temp_scale||a.temp_offset!=b.temp_offset||
        a.temp_length!=b.temp_length||a.temp_pow!=b.temp_pow||
        f.embedding.size()!=size_t(weight->ne[0])||f.logits.size()!=size_t(output->ne[1])||
-       f.kv.size()!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return false;
+       wds_early_kv_elements(f.kv,f.resident_kv)!=2*n*size_t(b.head_dim)*size_t(b.kv_heads))return false;
     *result=f;
     return true;
 }
@@ -2578,4 +2661,42 @@ bool wds_rootsmap_host_load_or_join(const llama_file & original,const std::vecto
         }))return true;
     }
     return wds_rootsmap_host_load(original,ranges);
+}
+
+// Scheduler input placement is explicit so F32 K/V never pass through
+// CPU merely because they are graph inputs. Ordinary cache set_rows
+// still performs the same F16 conversion and slot installation.
+size_t wds_early_kv_elements(const std::vector<float>& host,const wds_early_kv_ptr& device){
+    return device?size_t(ggml_nelements(device->k)+ggml_nelements(device->v)):host.size();
+}
+void wds_early_kv_place(ggml_backend_sched_t sched,const wds_early_kv_ptr& device,ggml_tensor* k,ggml_tensor* v){
+    if(!device||!sched)return;
+    const auto buft=ggml_backend_buffer_get_type(device->buffer.get());
+    for(int i=0;i<ggml_backend_sched_get_n_backends(sched);++i){
+        auto* be=ggml_backend_sched_get_backend(sched,i);
+        if(ggml_backend_get_default_buffer_type(be)==buft){
+            ggml_backend_sched_set_tensor_backend(sched,k,be);
+            ggml_backend_sched_set_tensor_backend(sched,v,be);
+            return;
+        }
+    }
+}
+void wds_early_kv_install(size_t layer,const std::vector<float>& host,const wds_early_kv_ptr& device,ggml_tensor* k,ggml_tensor* v){
+    const size_t bytes=ggml_nbytes(k)+ggml_nbytes(v);
+    if(!device){
+        if(host.size()*sizeof(float)!=bytes)throw std::runtime_error("early host KV size");
+        ggml_backend_tensor_set(k,host.data(),0,ggml_nbytes(k));
+        ggml_backend_tensor_set(v,host.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
+        return;
+    }
+    if(!k->buffer||!v->buffer||!roots_same_activation_layout(device->k,k)||!roots_same_activation_layout(device->v,v))
+        throw std::runtime_error("early resident KV layout");
+    const auto bt=ggml_backend_buffer_get_type(device->buffer.get());
+    const bool local=!ggml_backend_buffer_is_host(k->buffer)&&!ggml_backend_buffer_is_host(v->buffer)&&
+        ggml_backend_buffer_get_type(k->buffer)==bt&&ggml_backend_buffer_get_type(v->buffer)==bt;
+    // Same Vulkan buffer type invokes the native device copy. A different
+    // destination is legal but is measured as a nonqualified fallback.
+    ggml_backend_tensor_copy(device->k,k);
+    ggml_backend_tensor_copy(device->v,v);
+    std::fprintf(stderr,"roots early KV resident installed: layer=%zu bytes=%zu device=%d\n",layer,bytes,int(local));
 }
