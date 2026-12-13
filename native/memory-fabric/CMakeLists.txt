@@ -148,3 +148,7 @@ if(WIN32)
   target_compile_definitions(rootsmap-reader-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
 endif()
 add_test(NAME memory-fabric-rootsmap-reader COMMAND rootsmap-reader-check "${CMAKE_CURRENT_BINARY_DIR}/rootsmap-reader-fixture")
+
+add_executable(roots-tensor-assembly-check tensor-assembly-check.cpp)
+target_link_libraries(roots-tensor-assembly-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tensor-assembly COMMAND roots-tensor-assembly-check)
