@@ -615,3 +615,18 @@ GPU layer count. CPU weights, KV, activations and Spark are outside that
 budget. No claim of full GPU offload or compressed model execution.
 Set ROOTS_LLAMA_DEEPSEEK to override the worker's local GGUF path.
 The quick suite keeps six configurations, one round and one retry.
+
+### Fit-to-budget dense Qwen2 placement
+
+With `--page-b weights --page-auto-b 1 --page-qwen2-b 1 --page-fit-b 1`,
+`--gpu-layers-b` is an upper bound. Read GGUF metadata without loading
+weight payloads, sum CUDA allocation sizes rounded to VMM granularity
+for each block, and choose the largest contiguous suffix fitting both
+the requested cap and observed free VRAM with A's stock context resident,
+less `--page-fit-headroom-mib` (default 2048). The output layer stays
+CPU-side. Single-file dense Qwen2 only. Verify the actual stock GPU
+catalog charge before admitting B; both references use the selected
+layer count. This is a conservative estimate, not a total device
+memory guarantee under external load. CPU weights, KV, scratch and
+allocator overhead are outside the weight cap. Five quick cases compare
+24-layer/4 GiB paging, fit-to-4 GiB, and 24-layer/8 GiB residency.

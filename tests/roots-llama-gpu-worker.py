@@ -116,15 +116,17 @@ def main():
         ("auto-pressure", SPARK, auto + ["--page-budget-b-mib","1024"], ["live_page_auto","live_page","live_page_evict_batch"]),
         ("auto-resident", SPARK, auto + ["--page-budget-b-mib","5120"], ["live_page_auto","live_page","live_page_resident"]),
         ("deepseek32-auto", SPARK, auto + ["--page-budget-b-mib","4096","--page-qwen2-b","1"], ["live_page_auto","live_page","live_page_evict_batch"]),
+        ("deepseek32-fit", SPARK, auto + ["--page-budget-b-mib","4096","--page-qwen2-b","1","--page-fit-b","1"], ["live_placement_fit","live_page_auto","live_page","live_page_resident"]),
+        ("deepseek32-resident", SPARK, auto + ["--page-budget-b-mib","8192","--page-qwen2-b","1"], ["live_page_auto","live_page","live_page_resident"]),
     ])
     if suite == "quick":
         # One focused regression set; do not repeat the entire history
         # of kernel/budget combinations on each development push.
-        selected = {"stock", "gate-auto", "packed", "auto-pressure", "auto-resident", "deepseek32-auto"}
+        selected = {"stock", "auto-resident", "deepseek32-auto", "deepseek32-fit", "deepseek32-resident"}
         cases = [case for case in cases if case[0] in selected]
         if {case[0] for case in cases} != selected:
             raise SystemExit("Quick suite configuration missing")
-    if any(case[0] == "deepseek32-auto" for case in cases) and not DEEPSEEK.is_file():
+    if any(case[0].startswith("deepseek32-") for case in cases) and not DEEPSEEK.is_file():
         raise SystemExit("DeepSeek 32B GGUF not visible; set ROOTS_LLAMA_DEEPSEEK repository variable")
     print(f"qualification_suite={suite} cases={len(cases)} rounds={rounds} max_retries=1", flush=True)
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
@@ -133,9 +135,9 @@ def main():
     recovered = []
     for label, model_a, args, required in cases:
         print(f"qualification_started={label}", flush=True)
-        model_b = DEEPSEEK if label == "deepseek32-auto" else GEMMA
+        model_b = DEEPSEEK if label.startswith("deepseek32-") else GEMMA
         case_common = list(common)
-        if label == "deepseek32-auto":
+        if label.startswith("deepseek32-"):
             # The 32B model exceeds VRAM. Keep identical partial GPU
             # placement in the isolated reference and paged session.
             case_common[case_common.index("--gpu-layers-b")+1] = "24"
@@ -156,7 +158,7 @@ def main():
                         # Preserve aggregate diagnostics; never publish raw token output.
                         if line.startswith("live_generation "):
                             print(line.split(" tokens=", 1)[0], flush=True)
-                        elif re.match(r"^live_(page|native|global|interleave)", line):
+                        elif re.match(r"^live_(page|native|global|interleave|placement)", line):
                             print(line, flush=True)
                         if line.startswith("live_page_resident validated=yes") and f"round={rounds} " in line:
                             fast_coverage |= bool(re.search(r"fast_graphs=[1-9]\d*", line))
@@ -165,8 +167,8 @@ def main():
                         if line.startswith("live_page_evict_batch validated=yes"):
                             eviction_coverage |= bool(re.search(r"victims=[1-9]\d*", line))
                         if line.startswith("live_page_auto validated=yes"):
-                            expected = "resident-fit" if label == "auto-resident" else "bounded-paging"
-                            arch = "qwen2" if label == "deepseek32-auto" else "gemma4"
+                            expected = "resident-fit" if label in ("auto-resident", "deepseek32-fit", "deepseek32-resident") else "bounded-paging"
+                            arch = "qwen2" if label.startswith("deepseek32-") else "gemma4"
                             auto_coverage |= f"strategy={expected} " in line and f"architecture={arch} " in line
                         for marker in required:
                             if line.startswith(marker+" validated=yes"):
@@ -177,7 +179,7 @@ def main():
                                 parity_rounds.add(int(match[1]))
                     code = proc.wait()
             ok = (code == 0 and parity_rounds == set(range(1, rounds+1))
-                  and all(markers.get(m,0) >= (1 if m=="live_page_pack" else rounds) for m in required))
+                  and all(markers.get(m,0) >= (1 if m in ("live_page_pack", "live_placement_fit") else rounds) for m in required))
             if "live_page_resident" in required:
                 ok = ok and fast_coverage
             if "live_page_batch" in required:
