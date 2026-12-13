@@ -63,21 +63,44 @@ struct fixture{
         }
         auto addr=[&](uint16_t id){auto v=t::reg(p,id);return fabric::offset(addresses.at(size_t(v.address.object-1)),v.address.offset);};
         auto scheduled=t::schedule_subgraph(p);t::cuda_executor exec(ctx);
-        t::execution_options opts;opts.graph=true;t::cuda_executor::prepared_graph graph;
-        auto launch=[&](){t::cuda_stats stats{};
+        t::execution_options opts;opts.graph=true;
+        t::cuda_executor::prepared_graph graphs[2];
+        auto launch=[&](unsigned route){t::cuda_stats stats{};
+            opts.audio_f32_tiles=route==1;
+            auto& graph=graphs[route];
             if(!graph.ready()||!exec.replay(mem,graph,stats))
                 stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts,nullptr,&graph);
             check(!stats.payload_h2d&&!stats.payload_d2h,"DAC intermediate transfer");
+            return stats;
+        };
+        auto parity=[&](){
+            for(const auto& item:checks){
+                auto v=t::reg(p,item.reg);std::vector<float> actual(v.elements());
+                mem.download(addr(item.reg),actual.data(),v.address.bytes);
+                if(actual.size()!=item.values->size())return false;
+                for(size_t i=0;i<actual.size();++i)
+                    if(!std::isfinite(actual[i])||std::abs(actual[i]-item.values->at(i))>item.abs+item.rel*std::abs(item.values->at(i)))return false;
+            }
+            return true;
         };
         const auto start=std::chrono::steady_clock::now();
-        launch();launch();check(graph.ready(),"DAC graph warmup failed");
-        for(const auto& item:checks){
-            auto v=t::reg(p,item.reg);std::vector<float> actual(v.elements());
-            mem.download(addr(item.reg),actual.data(),v.address.bytes);
-            check(actual.size()==item.values->size(),"DAC oracle extent");
-            for(size_t i=0;i<actual.size();++i)
-                check(std::isfinite(actual[i])&&std::abs(actual[i]-item.values->at(i))<=item.abs+item.rel*std::abs(item.values->at(i)),"DAC warmup numerical mismatch");
-        }
+        launch(0);launch(0);check(graphs[0].ready()&&parity(),"DAC baseline warmup numerical mismatch");
+        unsigned selected=0;
+        // Independently qualify both resident graphs and benchmark the same
+        // fixed waveform workload. No extra attempts or request-time tuning.
+        auto median=[&](unsigned route){
+            std::array<double,3> ms{};
+            for(auto& v:ms){const auto begin=std::chrono::steady_clock::now();launch(route);v=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();}
+            std::sort(ms.begin(),ms.end());return ms[1];
+        };
+        const double baseline=median(0);
+        const auto tiled_stats=launch(1);launch(1);
+        const bool tiled_ok=graphs[1].ready()&&tiled_stats.audio_f32_tile_launches&&parity();
+        const double tiled=tiled_ok?median(1):0.;
+        if(tiled_ok&&tiled<baseline*.98)selected=1;
+        std::cerr<<"qwen_dac_route_calibrated=yes baseline_ms="<<baseline<<" tiled_ms="<<tiled
+            <<" tiled_parity="<<(tiled_ok?"yes":"no")<<" tiled_launches="<<tiled_stats.audio_f32_tile_launches
+            <<" selected="<<(selected?"tiled":"baseline")<<"\n";
         std::cerr<<"qwen_dac_ready=yes resident_bytes="<<total<<" warm_ms="
             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         std::cout.write("RQD1",4).flush();
@@ -85,7 +108,7 @@ struct fixture{
         for(char command;std::cin.get(command)&&command!='Q';){
             check(command=='S'&&bool(std::cin.read(reinterpret_cast<char*>(latent.data()),latent.size()*4)),"DAC session input");
             for(float x:latent)check(std::isfinite(x),"DAC session nonfinite input");
-            mem.upload(addr(input),latent.data(),latent.size()*4);launch();
+            mem.upload(addr(input),latent.data(),latent.size()*4);launch(selected);
             mem.download(addr(output),pcm.data(),pcm.size()*4);
             for(float x:pcm)check(std::isfinite(x),"DAC session nonfinite output");
             std::cout.put('K');std::cout.write(reinterpret_cast<char*>(pcm.data()),pcm.size()*4).flush();
