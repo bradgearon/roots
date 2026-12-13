@@ -1925,3 +1925,66 @@ Edit-Source 'src/llama-model.cpp' 'roots_early_layer_v1' {
             }
 '@
 }
+
+# Match the default context's YaRN and attention-temperature initialization
+# for Mistral3; still reject unsupported geometry, transforms and soft caps.
+Edit-Source 'src/llama-model.cpp' 'roots_early_layer_yarn_v2' {
+    param($s)
+    $s=Replace-One $s @'
+                const bool rope_ok=hparams.rope_type==LLAMA_ROPE_TYPE_NORM &&
+                    (hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_NONE ||
+                     hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_LINEAR) &&
+                    hparams.yarn_ext_factor<=0 && !l.rope_long && !l.rope_short;
+'@ @'
+                const bool rope_ok=hparams.rope_type==LLAMA_ROPE_TYPE_NORM &&
+                    (hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_NONE ||
+                     hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_LINEAR ||
+                     hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_YARN) &&
+                    !l.rope_long && !l.rope_short &&
+                    std::isfinite(hparams.rope_freq_base_train) && hparams.rope_freq_base_train>0 &&
+                    std::isfinite(hparams.rope_freq_scale_train) && hparams.rope_freq_scale_train>0;
+'@
+    $s=Replace-One $s @'
+                    hparams.f_attn_temp_scale==0.0f && hparams.f_max_alibi_bias==0.0f &&
+'@ @'
+                    (hparams.f_attn_temp_scale==0.0f || hparams.n_attn_temp_floor_scale>0) &&
+                    hparams.f_max_alibi_bias==0.0f &&
+'@
+    $s=Replace-One $s @'
+                    spec.attn_factor=hparams.yarn_attn_factor*hparams.rope_attn_factor;
+'@ @'
+                    // roots_early_layer_yarn_v2: defaults from llama-context.cpp.
+                    spec.ext_factor=hparams.yarn_ext_factor<0.0f?
+                        (hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_YARN?1.0f:0.0f):
+                        hparams.yarn_ext_factor;
+                    spec.attn_factor=hparams.yarn_attn_factor;
+                    if(spec.ext_factor!=0.0f){
+                        const float factor=1.0f/spec.scale;
+                        const auto mscale=[](float f,float m){return f<=1.0f?1.0f:0.1f*m*std::log(f)+1.0f;};
+                        spec.attn_factor=mscale(factor,1.0f);
+                        if(hparams.rope_yarn_log_mul!=0.0f)
+                            spec.attn_factor/=mscale(factor,hparams.rope_yarn_log_mul);
+                        spec.attn_factor*=1.0f/(1.0f+0.1f*std::log(factor));
+                    }
+                    spec.attn_factor*=hparams.rope_attn_factor;
+                    spec.temp_scale=hparams.f_attn_temp_scale;
+                    spec.temp_offset=hparams.f_attn_temp_offset;
+                    spec.temp_length=hparams.n_attn_temp_floor_scale;
+                    spec.temp_pow=hparams.attn_temp_pow;
+'@
+    Replace-One $s @'
+                    std::fprintf(stderr,"roots early layer unsupported: rope=%d dense=%d attention=%d\n",
+                        int(rope_ok),int(dense_ok),int(attention_ok));
+'@ @'
+                    std::fprintf(stderr,"roots early layer unsupported: rope=%d dense=%d attention=%d\n",
+                        int(rope_ok),int(dense_ok),int(attention_ok));
+                    std::fprintf(stderr,"roots early layer config: rope_type=%d rope_scaling=%d ext=%.6g base=%.6g scale=%.6g rope_long=%d rope_short=%d causal=%d swa=%u temp=%.6g temp_length=%u alibi=%.6g softcap=%d head_k=%u head_v=%u rot=%u hdmd_weights=%zu hdmd_inverse=%zu precision=%zu\n",
+                        int(hparams.rope_type),int(hparams.rope_scaling_type_train),double(hparams.yarn_ext_factor),
+                        double(hparams.rope_freq_base_train),double(hparams.rope_freq_scale_train),
+                        int(l.rope_long!=nullptr),int(l.rope_short!=nullptr),int(hparams.causal_attn),unsigned(hparams.n_swa),
+                        double(hparams.f_attn_temp_scale),unsigned(hparams.n_attn_temp_floor_scale),
+                        double(hparams.f_max_alibi_bias),int(hparams.attn_soft_cap),
+                        unsigned(hparams.n_embd_head_k()),unsigned(hparams.n_embd_head_v()),unsigned(hparams.n_rot()),
+                        hdmd.weight_blocks.size(),hdmd.inverse_blocks.size(),prec_policy.prec_src1.size()+prec_policy.prec_acc.size());
+'@
+}

@@ -698,6 +698,8 @@ def main():
     report["early_layer_admission_rows"]=[dict(host_weights=int(w),tokens=int(n)) for w,n in
         re.findall(r"roots early layer admission: host_weights=(\d+) tokens=(\d+)",text)]
     report["early_layer_unsupported_rows"]=re.findall(r"roots early layer unsupported: ([^\r\n]+)",text)
+    report["early_layer_config_rows"]=re.findall(r"roots early layer config: ([^\r\n]+)",text)
+    report["early_layer_missing_host_weights"]=re.findall(r"roots early layer missing host weight: ([^\r\n]+)",text)
     report["early_layer_failure_rows"]=re.findall(r"roots early layer probe failed: ([^\r\n]+)",text)
     report["early_layer_rows"]=[
         dict(tokens=int(n),elements=int(e),pending_at_submit=int(p),start_ms=float(start),end_ms=float(end),

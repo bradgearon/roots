@@ -42,7 +42,10 @@ struct wds_early_layer_spec {
     // wo, ffn_norm, ffn_up, ffn_gate, ffn_down, optional rope_freqs
     std::vector<ggml_tensor*> weights;
     int head_dim=0,heads=0,kv_heads=0,ctx_orig=0;
-    float eps=0,base=0,scale=1,attn_factor=1,beta_fast=32,beta_slow=1,kq_scale=0;
+    float eps=0,base=0,scale=1,ext_factor=0,attn_factor=1,beta_fast=32,beta_slow=1,kq_scale=0;
+    float temp_scale=0,temp_offset=0;
+    uint32_t temp_length=0;
+    bool temp_pow=false;
 };
 struct wds_rootsmap_host_scope {
     wds_rootsmap_host_scope * previous=nullptr;

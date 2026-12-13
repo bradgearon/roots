@@ -167,3 +167,10 @@ It is an experimental prefill probe, not an equivalence test against the
 ordinary request graph, and does not install live KV or reuse layer output.
 Unsupported operations are logged and do not invalidate the normal model
 load. GPU-resident weights are not admitted. No graph-context layout changes.
+
+The v2 probe handles default-context YaRN extrapolation and both Mistral3
+attention-temperature formulas, including the position-dependent query
+scale after RoPE. It reports actual rejected configuration fields and any
+missing host weight. This still assumes fresh positions 0..n-1 and model
+default context parameters, not arbitrary runtime overrides; it is not a
+live layer-output equivalence or KV installation test.

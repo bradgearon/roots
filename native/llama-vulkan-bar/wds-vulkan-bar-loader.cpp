@@ -278,9 +278,16 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     auto* factors=w.size()==6?w[5]:nullptr;
     auto rotate=[&](ggml_tensor* t){
         return ggml_rope_ext(c,t,pos,factors,int(d),GGML_ROPE_TYPE_NORMAL,spec.ctx_orig,
-            spec.base,spec.scale,0.0f,spec.attn_factor,spec.beta_fast,spec.beta_slow);
+            spec.base,spec.scale,spec.ext_factor,spec.attn_factor,spec.beta_fast,spec.beta_slow);
     };
-    auto* q=ggml_permute(c,rotate(q0),0,2,1,3);
+    auto* q_rot=rotate(q0);
+    ggml_tensor* temp=nullptr;
+    if(spec.temp_scale!=0.0f){
+        if(!spec.temp_length)throw std::runtime_error("early layer attention temperature length");
+        temp=ggml_new_tensor_3d(c,GGML_TYPE_F32,1,1,n);
+        q_rot=ggml_mul(c,q_rot,temp);
+    }
+    auto* q=ggml_permute(c,q_rot,0,2,1,3);
     auto* k=ggml_permute(c,ggml_cast(c,rotate(k0),GGML_TYPE_F16),0,2,1,3);
     auto* v=ggml_permute(c,ggml_cast(c,v0,GGML_TYPE_F16),0,2,1,3);
     auto* mask=ggml_cast(c,mask32,GGML_TYPE_F16);
@@ -314,6 +321,17 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     }
     ggml_backend_tensor_set(pos,positions.data(),0,ggml_nbytes(pos));
     ggml_backend_tensor_set(mask32,masks.data(),0,ggml_nbytes(mask32));
+    if(temp){
+        std::vector<float> factors(n);
+        for(size_t i=0;i<n;++i){
+            if(spec.temp_pow)
+                factors[i]=float(std::exp(double(spec.temp_scale)*std::log1p((double(i)+spec.temp_offset)/double(spec.temp_length))));
+            else
+                factors[i]=float(std::log(std::floor((float(i)+spec.temp_offset)/spec.temp_length)+1.0)*spec.temp_scale+1.0);
+            if(!std::isfinite(factors[i]))throw std::runtime_error("early layer attention temperature nonfinite");
+        }
+        ggml_backend_tensor_set(temp,factors.data(),0,ggml_nbytes(temp));
+    }
     const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-epoch).count();};
     early_embedding_result result;
     result.start_ms=now();
@@ -1276,6 +1294,7 @@ struct wds_vulkan_bar_loader::impl {
                                 const auto it=std::find_if(scope->plan.begin(),scope->plan.end(),
                                     [w](const auto& h){return h.tensor==w;});
                                 if(it==scope->plan.end()){
+                                    std::fprintf(stderr,"roots early layer missing host weight: %s\n",ggml_get_name(w));
                                     observer.layer.weights.clear();observer.layer_pending_ranges.clear();break;
                                 }
                                 observer.layer_pending_ranges.push_back(merged.size()+size_t(it-scope->plan.begin()));
