@@ -36,8 +36,8 @@ static void execute(const ca::plan& p,uint64_t budget){
                     req.multiplier=fused.mul;req.addend=fused.add;
                 }else req.op=router::operation::sum_u32;
                 router::native_result r;
-                memory.with_allocation(get(c.x),c.size,[&](allocation& a,bytes off,bytes n){
-                    r=dynamic_cast<cuda_allocation&>(a).fused(off,n,req);
+                memory.with_allocations({{fabric::offset(get(c.x),c.offset),c.size,c.code==ca::op::exec}},[&](const std::vector<fabric::native_span>& spans){
+                    const auto& s=spans.front();r=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
                 });
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
                 metrics<<" route=native instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
@@ -60,7 +60,7 @@ static void execute(const ca::plan& p,uint64_t budget){
             }
             case ca::op::check:{
                 std::vector<uint32_t> scratch(256*1024);
-                auto h=get(c.x);
+                auto h=fabric::offset(get(c.x),c.offset);
                 for(bytes at=0;at<c.size;){
                     auto n=std::min<bytes>(scratch.size()*sizeof(uint32_t),c.size-at);
                     memory.download(fabric::offset(h,at),scratch.data(),host_size(n));
@@ -75,7 +75,7 @@ static void execute(const ca::plan& p,uint64_t budget){
             }
             }
             std::cout<<"line="<<c.line<<" object="<<c.x<<metrics.str()
-                     <<" elapsed_ms="<<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
+                     <<" offset_bytes="<<c.offset<<" range_bytes="<<c.size<<" elapsed_ms="<<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
                      <<" allocated_bytes="<<memory.stats("cuda0").allocated<<'\n';
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
