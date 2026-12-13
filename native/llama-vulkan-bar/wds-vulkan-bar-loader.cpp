@@ -24,6 +24,7 @@
 #include "wds-vulkan-metadata-cache.h"
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/striped-storage.h"
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/ranked-range-plan.h"
+#include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/tensor-range-dependencies.h"
 #include "wds-vulkan-gpu-abi.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -133,6 +134,27 @@ using gpu_allocate=ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t,size_t);
 using gpu_publish=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *);
 using gpu_publish_mixed=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *,
     const wds_vk_host_range *,size_t,const uint64_t *,wds_vk_mixed_stats *);
+using gpu_publish_mixed_v2=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t,size_t,size_t,size_t,wds_vk_gpu_stats *,
+    const wds_vk_host_range *,size_t,const uint64_t *,wds_vk_mixed_stats *,wds_vk_range_visible,void *);
+struct raw_tensor_observer {
+    roots::memory::tensor_range_dependencies dependencies;
+    std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
+    double first_ms=0,last_ms=0;
+    size_t pending_at_first=0;
+    explicit raw_tensor_observer(size_t n):dependencies(n){}
+    static bool publish(void* opaque,size_t id) noexcept {
+        try {
+            auto& self=*static_cast<raw_tensor_observer*>(opaque);
+            const auto before=self.dependencies.ready();
+            self.dependencies.publish(id);
+            if(self.dependencies.ready()!=before){
+                self.last_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-self.started).count();
+                if(!before){self.first_ms=self.last_ms;self.pending_at_first=self.dependencies.ranges_pending();}
+            }
+            return true;
+        }catch(...){return false;}
+    }
+};
 bool gpu_publication_requested(){return enabled("WDS_NVME_GPU_PUBLICATION")&&(enabled("WDS_LLAMA_VULKAN_BAR_VERIFY")||enabled("WDS_NVME_GPU_PUBLICATION_FAST"));}
 bool gpu_local_requested(){return enabled("WDS_NVME_DEVICE_LOCAL")&&gpu_publication_requested()&&
     !enabled("WDS_LLAMA_VULKAN_BAR_VERIFY");}
@@ -949,7 +971,41 @@ struct wds_vulkan_bar_loader::impl {
                         hosts.push_back({t->data,h.offset,n,enabled("WDS_NVME_LOAD_LAYER_ORDER")?roots_layer_rank(t):0});
                     }
                     wds_vk_mixed_stats result{};
-                    status=mixed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
+                    auto observed=reg?reinterpret_cast<gpu_publish_mixed_v2>(ggml_backend_reg_get_proc_address(reg,"wds_vk_gpu_publish_mixed_v2")):nullptr;
+                    if(observed&&enabled("WDS_NVME_EARLY_RANGE_ACQUIRE")){
+                        raw_tensor_observer observer(merged.size()+hosts.size());
+                        // Map actual tensor bytes to every intersecting range,
+                        // not just the earliest rank or a shared sector owner.
+                        for(const auto& r:pending){
+                            const auto& e=r.extent;
+                            const size_t bulk=e.valid&~(alignment-1);
+                            const size_t n=bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
+                            const uint64_t lo=e.gpu_start+e.prefix,hi=lo+n;
+                            std::vector<size_t> ids;
+                            uint64_t covered=0;
+                            for(size_t i=0;n&&i<merged.size();++i){
+                                const auto& m=merged[i];
+                                if(m.owner!=e.owner)continue;
+                                const uint64_t a=std::max<uint64_t>(lo,m.buffer_offset);
+                                const uint64_t b=std::min<uint64_t>(hi,m.buffer_offset+m.bytes);
+                                if(a<b){ids.push_back(i);covered+=b-a;}
+                            }
+                            if(covered!=n)throw std::runtime_error("tensor range coverage mismatch");
+                            observer.dependencies.add(std::move(ids),n!=r.bytes);
+                        }
+                        for(size_t i=0;i<hosts.size();++i)
+                            observer.dependencies.add({merged.size()+i},false);
+                        observer.started=std::chrono::steady_clock::now();
+                        status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
+                            hosts.data(),hosts.size(),priorities.data(),&result,raw_tensor_observer::publish,&observer);
+                        if(status==1){
+                            const auto& d=observer.dependencies;
+                            if(d.ranges_pending()||d.ready()+d.tail_blocked()!=d.tensors())
+                                throw std::runtime_error("tensor range publication incomplete");
+                            std::fprintf(stderr,"roots raw tensor visibility: tracked=%zu visible=%zu tail_blocked=%zu pending_at_first=%zu first_ms=%.3f last_ms=%.3f graph_ready=0\n",
+                                d.tensors(),d.ready(),d.tail_blocked(),observer.pending_at_first,observer.first_ms,observer.last_ms);
+                        }
+                    }else status=mixed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
                         hosts.data(),hosts.size(),priorities.data(),&result);
                     if(status==1){
                         if(result.host_bytes!=expected||result.ranges_published!=hosts.size()+merged.size())

@@ -62,3 +62,9 @@ may also be needed by a later rank, and uncovered tails still publish after
 the ingress call. The ordinary `layer` route remains the throughput control.
 Compare request count, first acquire, rank bucket visibility, and total
 ingress time. Do not infer first-token overlap from these measurements.
+
+The v2 mixed-ingress observer returns the original range ID after actual
+visibility, preserving identity across sorting and shard splitting. The
+loader maps each raw tensor to all intersecting destination ranges and
+keeps uncovered tails blocked. This is producer-side raw tensor telemetry;
+it intentionally does not bypass model postprocessing or admit a GGML graph.

@@ -99,3 +99,7 @@ endif()
 add_executable(roots-ranked-range-plan-check ranked-range-plan-check.cpp)
 target_link_libraries(roots-ranked-range-plan-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-ranked-range-plan COMMAND roots-ranked-range-plan-check)
+
+add_executable(roots-tensor-range-dependencies-check tensor-range-dependencies-check.cpp)
+target_link_libraries(roots-tensor-range-dependencies-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tensor-range-dependencies COMMAND roots-tensor-range-dependencies-check)

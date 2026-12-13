@@ -138,7 +138,8 @@ static int wds_vk_gpu_cache_trim(ggml_backend_dev_t device) {
 static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,bool prewarm,
                               const wds_vk_host_range * hosts=nullptr,size_t host_count=0,
-                              const uint64_t * gpu_priorities=nullptr,wds_vk_mixed_stats * mixed=nullptr) {
+                              const uint64_t * gpu_priorities=nullptr,wds_vk_mixed_stats * mixed=nullptr,
+                              wds_vk_range_visible visible=nullptr,void* visible_context=nullptr) {
     using namespace roots::memory;
     if(!stats||!ranges||!count||count>8192||!alignment||!chunk||chunk%alignment||(!prewarm&&!file))return 0;
     *stats={};
@@ -165,7 +166,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             if(!dev)dev=buf->device;
             if(dev!=buf->device||dev->uma||!dev->transfer_queue||!dev->compute_queue)return 0;
             if(dev->transfer_queue->queue_family_index!=dev->compute_queue->queue_family_index&&!buf->wds_concurrent_weight)return 0;
-            retained.push_back(buf);plan.push_back({r.file_offset,static_cast<VkBuffer>(buf->buffer),r.buffer_offset,r.bytes,nullptr,gpu_priorities?gpu_priorities[j]:0});
+            retained.push_back(buf);plan.push_back({r.file_offset,static_cast<VkBuffer>(buf->buffer),r.buffer_offset,r.bytes,nullptr,gpu_priorities?gpu_priorities[j]:0,j});
         }
         // No concurrent writes to overlapping physical ranges. The planner
         // normally unions shared sector envelopes before reaching this hook.
@@ -182,7 +183,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 const auto& h=hosts[j];const auto ptr=reinterpret_cast<uintptr_t>(h.destination);
                 if(!ptr||!h.bytes||h.bytes>UINTPTR_MAX-ptr||h.bytes>UINT64_MAX-h.file_offset)return 0;
                 spans.emplace_back(ptr,ptr+h.bytes);
-                plan.push_back({h.file_offset,VK_NULL_HANDLE,0,h.bytes,static_cast<unsigned char*>(h.destination),h.priority});
+                plan.push_back({h.file_offset,VK_NULL_HANDLE,0,h.bytes,static_cast<unsigned char*>(h.destination),h.priority,count+j});
             }
             std::sort(spans.begin(),spans.end());
             for(size_t j=1;j<spans.size();++j)if(spans[j].first<spans[j-1].second)return 0;
@@ -277,6 +278,8 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 if(!early_count){first_compute_ms=last_compute_ms;pending_at_first=dependencies.snapshot().pending;}
                 ++early_count;
             }
+            if(visible&&(host||early_acquire)&&!visible(visible_context,plan.at(id).publication_id))
+                throw std::runtime_error("range visible observer failed");
             if(early_acquire){
                 auto& progress=rank_progress_rows.at(plan.at(id).priority);
                 if(!progress.remaining)throw std::logic_error("rank publication duplicate");
@@ -329,7 +332,11 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 early_count>count || before.retired!=count-early_count ||
                 (early_acquire&&early_count!=count))
                 throw std::runtime_error("mixed publication dependency retirement mismatch");
-            if(!early_acquire)for(size_t i=0;i<plan.size();++i)if(!plan[i].host_dest)dependencies.acquire(i);
+            if(!early_acquire)for(size_t i=0;i<plan.size();++i)if(!plan[i].host_dest){
+                dependencies.acquire(i);
+                if(visible&&!visible(visible_context,plan[i].publication_id))
+                    throw std::runtime_error("range visible observer failed");
+            }
             const auto after=dependencies.snapshot();
             if(after.visible!=plan.size() || after.pending || after.retired)
                 throw std::runtime_error("mixed publication dependency acquire mismatch");
@@ -382,6 +389,13 @@ static int wds_vk_gpu_publish_mixed(void * file,size_t alignment,const wds_vk_gp
                               const wds_vk_host_range * hosts,size_t host_count,const uint64_t * gpu_priorities,wds_vk_mixed_stats * mixed) {
     if(!host_count)return 0;
     return wds_vk_gpu_publish_impl(file,alignment,ranges,count,chunk,depth,budget,stats,false,hosts,host_count,gpu_priorities,mixed);
+}
+static int wds_vk_gpu_publish_mixed_observed(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
+                              size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats,
+                              const wds_vk_host_range * hosts,size_t host_count,const uint64_t * gpu_priorities,wds_vk_mixed_stats * mixed,
+                              wds_vk_range_visible visible,void* visible_context) {
+    if(!host_count||!visible)return 0;
+    return wds_vk_gpu_publish_impl(file,alignment,ranges,count,chunk,depth,budget,stats,false,hosts,host_count,gpu_priorities,mixed,visible,visible_context);
 }
 static int wds_vk_gpu_prewarm(void *,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {
@@ -571,6 +585,7 @@ static void * wds_vk_reg_proc(ggml_backend_reg_t reg,const char * name) {
     if (name && strcmp(name,"wds_vk_gpu_allocate_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_allocate);
     if (name && strcmp(name,"wds_vk_gpu_cache_trim_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_cache_trim);
     if (name && strcmp(name,"wds_vk_gpu_prewarm_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_prewarm);
+    if (name && strcmp(name,"wds_vk_gpu_publish_mixed_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish_mixed_observed);
     if (name && strcmp(name,"wds_vk_gpu_publish_mixed_v1")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish_mixed);
     if (name && strcmp(name,"wds_vk_gpu_publish_v2")==0) return reinterpret_cast<void *>(wds_vk_gpu_publish);
     if (name && strcmp(name,"wds_vk_bar_map_v3")==0) return reinterpret_cast<void *>(wds_vk_bar_read);

@@ -552,6 +552,16 @@ def main():
         report["fast_observed"]=False
         report["fine_range_plan_warning"]="Requested fine range plan not qualified."
     report["shared_storage_requested"]=a.shared_storage
+    report["raw_tensor_visibility_rows"]=[
+        dict(tracked=int(n),visible=int(v),tail_blocked=int(t),pending_at_first=int(pending),
+             first_ms=float(first),last_ms=float(last),graph_ready=int(graph))
+        for n,v,t,pending,first,last,graph in re.findall(
+            r"roots raw tensor visibility: tracked=(\d+) visible=(\d+) tail_blocked=(\d+) pending_at_first=(\d+) first_ms=([\d.]+) last_ms=([\d.]+) graph_ready=([01])",text)]
+    report["raw_tensor_visibility_observed"]=bool(report["raw_tensor_visibility_rows"]) and all(
+        r["tracked"]==r["visible"]+r["tail_blocked"] for r in report["raw_tensor_visibility_rows"])
+    if a.early_range_acquire and a.load_order=="layer-fine" and not report["raw_tensor_visibility_observed"]:
+        report["fast_observed"]=False
+        report["raw_tensor_visibility_warning"]="Fine plan did not qualify raw tensor range coverage."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]

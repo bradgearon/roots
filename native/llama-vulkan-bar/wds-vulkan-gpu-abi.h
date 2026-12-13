@@ -17,3 +17,8 @@ struct wds_vk_mixed_stats {
     std::uint64_t host_bytes=0,host_unbuffered=0,host_buffered=0,host_requests=0;
     std::uint64_t ranges_published=0;
 };
+
+// v2 observer receives original input ID (GPU first, then host), only after
+// compute visibility for GPU or completion of the host copy. Synchronous,
+// caller-owned lifetime; false aborts load. No exceptions across the ABI.
+using wds_vk_range_visible = bool (*)(void *,std::size_t) noexcept;
