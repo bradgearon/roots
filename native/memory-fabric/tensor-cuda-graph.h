@@ -9,7 +9,7 @@ class cuda_graph_builder {
     CUgraph graph_=nullptr;
     const subgraph& plan_;
     std::vector<CUgraphNode> done_,edges_;
-    size_t active_=size_t(-1),nodes_=0;
+    size_t active_=size_t(-1),active_count_=0,nodes_=0;
     CUgraphNode scratch_tail_=nullptr;
     bool uses_scratch_=false;
     void append(CUgraphNode node){
@@ -23,6 +23,7 @@ class cuda_graph_builder {
             native_cuda_check(cuGraphAddEmptyNode(&n,graph_,edges_.data(),edges_.size()),"tensor graph empty pass");
             append(n);
         }
+        for(size_t j=1;j<active_count_;++j)done_[active_+j]=done_[active_];
         if(uses_scratch_)scratch_tail_=done_[active_];
     }
 public:
@@ -31,11 +32,18 @@ public:
     }
     ~cuda_graph_builder(){if(graph_)(void)cuGraphDestroy(graph_);}
     cuda_graph_builder(const cuda_graph_builder&)=delete;
-    void begin(size_t pass,bool scratch){
-        finish();active_=pass;uses_scratch_=scratch;edges_.clear();
-        for(auto pred:plan_.nodes.at(pass).predecessors){
-            if(!done_.at(pred))throw std::logic_error("unfinished graph dependency");
-            edges_.push_back(done_[pred]);
+    void begin(size_t pass,bool scratch,size_t count=1){
+        finish();
+        if(!count||pass>=done_.size()||count>done_.size()-pass)throw std::logic_error("invalid fused graph pass range");
+        active_=pass;active_count_=count;uses_scratch_=scratch;edges_.clear();
+        // All passes in a fused group are contiguous. Union incoming
+        // dependencies, omit internal edges, deduplicate predecessors.
+        // finish() maps every original member to the final fused node.
+        for(size_t j=pass;j<pass+count;++j)for(auto pred:plan_.nodes.at(j).predecessors){
+            if(pred>=pass&&pred<pass+count)continue;
+            if(pred>=pass||!done_.at(pred))throw std::logic_error("unfinished graph dependency");
+            auto node=done_[pred];
+            if(std::find(edges_.begin(),edges_.end(),node)==edges_.end())edges_.push_back(node);
         }
         // Independent reductions share the same persistent device scratch.
         if(scratch&&scratch_tail_&&std::find(edges_.begin(),edges_.end(),scratch_tail_)==edges_.end())

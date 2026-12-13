@@ -209,3 +209,37 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   add_executable(roots-gguf-ffn-check gguf-ffn-check.cpp)
   target_link_libraries(roots-gguf-ffn-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
 endif()
+
+if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+  add_executable(roots-tensor-emit-ptx tensor-emit-ptx.cpp)
+  target_link_libraries(roots-tensor-emit-ptx PRIVATE roots-memory-fabric CUDA::cuda_driver)
+  set(ROOTS_TENSOR_AOT_ARCH "sm_120" CACHE STRING "Exact CUDA architecture for offline tensor compilation")
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  find_program(ROOTS_TENSOR_PTXAS NAMES ptxas HINTS "${CUDAToolkit_BIN_DIR}")
+  if(Python3_Interpreter_FOUND AND ROOTS_TENSOR_PTXAS)
+    add_custom_target(roots-tensor-aot
+      COMMAND $<TARGET_FILE:roots-tensor-emit-ptx> "${CMAKE_CURRENT_BINARY_DIR}/tensor-aot"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compile-tensor-aot.py"
+        --directory "${CMAKE_CURRENT_BINARY_DIR}/tensor-aot" --ptxas "${ROOTS_TENSOR_PTXAS}" --arch "${ROOTS_TENSOR_AOT_ARCH}"
+      DEPENDS roots-tensor-emit-ptx VERBATIM)
+  endif()
+endif()
+
+add_executable(roots-tensor-profile-check tensor-profile-check.cpp)
+target_link_libraries(roots-tensor-profile-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tensor-profile COMMAND roots-tensor-profile-check "${CMAKE_CURRENT_BINARY_DIR}/tensor-profile-test")
+if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+  # Invalidate persisted measurements when relevant implementation changes.
+  set(tensor_profile_material "")
+  foreach(source tensor-assembly.h tensor-matrix-plan.h tensor-cuda-executor.h
+      tensor-cuda-graph.h tensor-subgraph.h tensor-optimized-ptx.h tensor-transformer-ptx.h
+      tensor-cuda-ptx.h tensor-tuning-profile.h tensor-aot-loader.h quantized-cuda-gemv.h
+      gguf-ffn-check.cpp ../linux-fabric-pager/runtime-matrix-ptx.h)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(SHA256 "${path}" digest)
+    string(APPEND tensor_profile_material "${digest}")
+  endforeach()
+  string(SHA256 tensor_profile_revision "${tensor_profile_material}")
+  target_compile_definitions(roots-gguf-ffn-check PRIVATE ROOTS_TENSOR_PROFILE_REVISION="${tensor_profile_revision}")
+endif()

@@ -10,6 +10,8 @@ struct execution_options {
     uint64_t launch_mac_budget=max_work;
     bool parallel_rows=true;
     bool graph=false;
+    bool fuse_graph=false;
+    bool wide_auto=true;
     bool fuse_projection_activation=true;
     bool grouped_warp_reduction=false;
     bool grouped_compact_decode=false;
@@ -22,7 +24,7 @@ struct projection_plan {
     uint32_t token_tile,output_tile,threads;
     std::vector<projection_chunk> chunks;
 };
-inline projection_plan plan_projection(q4_geometry s,dtype type,execution_options opts={},bool tensor_capable=false){
+inline projection_plan plan_projection(q4_geometry s,dtype type,execution_options opts={},bool tensor_capable=false,bool wide_capable=false){
     (void)format_of(type);
     if(!s.m||!s.n||!s.k||s.k%format_of(type).values||
         uint64_t(s.m)*s.n>max_work||uint64_t(s.m)*s.k>max_work||
@@ -41,7 +43,14 @@ inline projection_plan plan_projection(q4_geometry s,dtype type,execution_option
     }else if(opts.projection==projection_policy::tiled8||opts.projection==projection_policy::tiled16){
         p={projection_route::tiled,opts.projection==projection_policy::tiled8?8u:16u,1,128,{}};
     }else if(opts.projection==projection_policy::tiled||(opts.projection==projection_policy::automatic&&s.m>=4&&uint64_t(s.k)*4<=opts.launch_mac_budget)){
-        p={projection_route::tiled,4,1,128,{}};
+        uint32_t tile=4;
+        if(opts.projection==projection_policy::automatic&&opts.wide_auto&&wide_capable){
+            // Conservative initial policy from the measured RTX 5080 runs.
+            // Explicit policies and validated tuning profiles can override it.
+            if(s.m>=16&&s.m<=32&&uint64_t(s.k)*16<=opts.launch_mac_budget)tile=16;
+            else if(s.m>=8&&uint64_t(s.k)*8<=opts.launch_mac_budget)tile=8;
+        }
+        p={projection_route::tiled,tile,1,128,{}};
     }else if(opts.projection!=projection_policy::automatic&&opts.projection!=projection_policy::generic)
         throw std::invalid_argument("unknown projection policy");
     uint64_t cost=uint64_t(p.token_tile)*p.output_tile*s.k;

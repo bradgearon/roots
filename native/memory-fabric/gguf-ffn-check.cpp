@@ -1,5 +1,9 @@
 #include "tensor-cuda-executor.h"
 #include "tensor-ggml-lowering.h"
+#include "tensor-tuning-profile.h"
+#ifndef ROOTS_TENSOR_PROFILE_REVISION
+#define ROOTS_TENSOR_PROFILE_REVISION "unversioned"
+#endif
 #include <fstream>
 #include <filesystem>
 #include <iostream>
@@ -22,7 +26,11 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        if(argc!=2)throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn");
+        if(argc!=2&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR]");
+        const bool persistent=argc==4,retune=persistent&&std::string(argv[2])=="--tune";
+        if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
+            throw std::runtime_error("persistent tuning requires versioned CMake build");
         reader r(std::filesystem::u8path(argv[1]));char magic[8];r.read(magic,8);
         if(std::memcmp(magic,"RFFN001",8))throw std::invalid_argument("fixture magic");
         uint64_t m=r.u32(),h=r.u32(),f=r.u32();
@@ -70,9 +78,29 @@ int main(int argc,char** argv){
         t::cuda_executor exec(ctx);
         const char* names[]={"norm","gate_product","up","down","residual"};
         auto scheduled=t::schedule_subgraph(p);
-        for(bool graph:{false,true}){
-            t::execution_options opts;opts.graph=graph;
+        int major=0,minor=0,driver=0;CUdevice device;CUuuid uuid{};
+        {
+            native_cuda_context::scope scope(*ctx);
+            native_cuda_check(cuCtxGetDevice(&device),"profile device");
+            native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"profile major");
+            native_cuda_check(cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,device),"profile minor");
+            native_cuda_check(cuDeviceGetUuid(&uuid,device),"profile UUID");
+            native_cuda_check(cuDriverGetVersion(&driver),"profile driver");
+        }
+        std::ostringstream hardware;
+        hardware<<driver<<":"<<CUDA_VERSION<<":"<<major<<":"<<minor<<":"<<(std::getenv("ROOTS_TENSOR_AOT_DIR")?1:0)<<":";
+        for(unsigned char c:uuid.bytes)hardware<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(c);
+        const auto key=t::tuning_key(scheduled,hardware.str(),ROOTS_TENSOR_PROFILE_REVISION);
+        auto measure=[&](t::profile_choice choice){
+            auto opts=t::profile_options(choice);bool graph=opts.graph;
+            std::vector<double> warm;
             for(unsigned trial=0;trial<4;++trial){
+                // Prevent stale outputs from making a missing write look
+                // correct. Explicit host setup is outside execution timing.
+                for(size_t j=5;j<items.size();++j){
+                    std::vector<float> poison(oracle[j-5].size(),std::numeric_limits<float>::quiet_NaN());
+                    mem.upload(items[j].a,poison.data(),host_size(items[j].bytes));
+                }
                 auto stats=exec.execute(mem,scheduled,bindings,t::cuda_route::compiled,true,opts);
                 if(stats.payload_h2d||stats.payload_d2h||(graph&&trial&&stats.graph_hits!=1))
                     throw std::runtime_error("fixture residency or replay failure");
@@ -86,12 +114,59 @@ int main(int argc,char** argv){
                         if(!std::isfinite(actual[k])||std::abs(diff)>0.003*(1+std::abs(ref[k])))++bad;
                     }
                     std::cout<<"stage="<<names[j-5]<<" graph="<<graph<<" trial="<<trial<<" values="<<ref.size()
+                        <<" strategy="<<t::profile_graph_name(choice.graph)<<" projection="<<t::profile_projection_name(choice.projection)
                         <<" max_abs="<<max_abs<<" relative_l2="<<std::sqrt(sse/std::max(denom,1e-30))<<" mismatches="<<bad<<std::endl;
                     if(bad)throw std::runtime_error("GGUF FFN reference mismatch");
                 }
                 std::cout<<"gguf_ffn graph="<<graph<<" trial="<<trial<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
-                    <<" launches="<<stats.launches<<" graph_hits="<<stats.graph_hits
+                    <<" strategy="<<t::profile_graph_name(choice.graph)<<" projection="<<t::profile_projection_name(choice.projection)
+                    <<" launches="<<stats.launches<<" graph_hits="<<stats.graph_hits<<" fused_groups="<<stats.graph_fused_groups
+                    <<" tile4="<<stats.tile4<<" tile8="<<stats.tile8<<" tile16="<<stats.tile16
+                    <<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<" aot_misses="<<stats.aot_misses
                     <<" payload_h2d=0 payload_d2h=0 validated=yes"<<std::endl;
+                if(trial)warm.push_back(stats.wall_ms);
+            }
+            std::sort(warm.begin(),warm.end());choice.median_wall_ms=warm.at(1);
+            std::cout<<"candidate="<<t::profile_projection_name(choice.projection)<<" strategy="<<t::profile_graph_name(choice.graph)
+                <<" median_wall_ms="<<choice.median_wall_ms<<" qualified=yes"<<std::endl;
+            return choice;
+        };
+        if(!persistent){
+            for(auto strategy:{t::graph_policy::ordinary,t::graph_policy::concurrent,t::graph_policy::fused})
+                (void)measure({t::projection_policy::automatic,strategy,1});
+        }else{
+            t::tuning_profiles profiles(std::filesystem::u8path(argv[3]));
+            auto cached=retune?std::optional<t::profile_choice>{}:profiles.load(key);
+            if(cached){
+                auto result=measure(*cached); // revalidate every intermediate on this fixture
+                std::cout<<"profile_hit=yes projection="<<t::profile_projection_name(result.projection)
+                    <<" strategy="<<t::profile_graph_name(result.graph)<<" median_wall_ms="<<result.median_wall_ms<<std::endl;
+            }else{
+                // The FFN fixture owns disjoint writable scratch and immutable
+                // inputs, so repeating candidates is safe. No generic
+                // stateful graph autotuning or KV-cache mutation.
+                std::vector<t::profile_choice> candidates;
+                for(auto strategy:{t::graph_policy::ordinary,t::graph_policy::concurrent,t::graph_policy::fused})
+                    candidates.push_back({t::projection_policy::automatic,strategy,1});
+                std::vector<t::projection_policy> policies;
+                if(m==1){
+                    policies.push_back(t::projection_policy::generic);
+                    auto specialized=[](t::dtype x){return x==t::dtype::q4_k||x==t::dtype::q6_k;};
+                    if(specialized(gt)&&specialized(ut)&&specialized(dt))policies.push_back(t::projection_policy::specialized_gemv);
+                }else{
+                    policies.push_back(t::projection_policy::tiled);
+                    if(major>=7){policies.push_back(t::projection_policy::tiled8);policies.push_back(t::projection_policy::tiled16);}
+                }
+                for(auto policy:policies)for(auto strategy:{t::graph_policy::ordinary,t::graph_policy::concurrent})
+                    candidates.push_back({policy,strategy,1});
+                std::optional<t::profile_choice> best;
+                for(auto candidate:candidates){
+                    auto measured=measure(candidate);
+                    if(!best||measured.median_wall_ms<best->median_wall_ms)best=measured;
+                }
+                profiles.save(key,*best);
+                std::cout<<"profile_saved=yes projection="<<t::profile_projection_name(best->projection)
+                    <<" strategy="<<t::profile_graph_name(best->graph)<<" median_wall_ms="<<best->median_wall_ms<<std::endl;
             }
         }
         for(auto& i:items)mem.release(i.a);return 0;

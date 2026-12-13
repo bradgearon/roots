@@ -141,7 +141,8 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
     }
     t::cuda_executor exec(ctx);
     const bool ff=std::string(label)=="feed_forward";
-    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(unsigned mode=0;mode<(ff?3u:2u);++mode){
+    const bool fused_ff=std::string(label)=="feed_forward_fused_graph";
+    for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled})for(unsigned mode=0;mode<((ff||fused_ff)?3u:2u);++mode){
         const bool fuse=mode!=0,epilogue=mode==2;
         std::vector<double> warm_kernel,warm_wall;
         for(unsigned trial=0;trial<(ff?9u:1u);++trial){
@@ -164,6 +165,12 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
             check(stats.fused_projection_activation==(epilogue?1u:0u),"grouped projection activation epilogue");
             check(stats.launches==(epilogue?3u:fuse?4u:7u),"feed-forward launch reduction");
         }
+        if(fused_ff&&fuse){
+            check(stats.graph_fused_groups>=2&&stats.grouped_projections==1&&stats.fused_residual==1,"fused graph nodes");
+            check(stats.launches==(epilogue?3u:4u),"fused graph launch reduction");
+        }
+        if(std::string(label)=="fused_graph_external_edge"&&fuse)
+            check(stats.graph_fused_groups==1&&stats.fused_residual==1,"fused graph external dependency");
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
             std::vector<unsigned char> actual(ref[r].data.size());mem.download(addresses[r],actual.data(),actual.size());
@@ -469,6 +476,12 @@ int main(int argc,char** argv){
         uint64_t blocks=0;
         for(auto c:large_plan.chunks){check(c.first==blocks&&uint64_t(c.blocks)*4*large.k<=t::max_work,"partition coverage");blocks+=c.blocks;}
         check(blocks==uint64_t(large.m/4)*large.n,"partition total");
+        auto auto8=t::plan_projection(large,t::dtype::q4_k,{},false,true);
+        check(auto8.token_tile==8,"automatic large prefill tile");
+        auto auto16=t::plan_projection({32,4096,4096},t::dtype::q6_k,{},false,true);
+        check(auto16.token_tile==16,"automatic medium prefill tile");
+        t::execution_options limited;limited.launch_mac_budget=32768;
+        check(t::plan_projection({32,4096,4096},t::dtype::q6_k,limited,false,true).token_tile==8,"wide budget fallback");
         t::program wide;
         wide.registers={{{1,0,uint64_t(large.m)*large.k*4},t::dtype::f32,2,{large.m,large.k,0,0}},
             {{2,0,t::storage_bytes(t::dtype::q4_k,uint64_t(large.n)*large.k)},t::dtype::q4_k,2,{large.n,large.k,0,0}},
@@ -479,6 +492,19 @@ int main(int argc,char** argv){
         check(t::schedule_subgraph(wide).work_budget==wide.work_budget,"scheduled work budget");
         t::execution_options graph_opts;graph_opts.graph=true;graph_opts.launch_mac_budget=32768;
         (void)run(f,"feed_forward_graph",graph_opts);
+        auto fused_graph=graph_opts;fused_graph.fuse_graph=true;fused_graph.launch_mac_budget=t::max_work;
+        (void)run(f,"feed_forward_fused_graph",fused_graph);
+        // Only the residual epilogue reads the independent filled tensor.
+        // Its incoming edge must survive collapsing both projection passes.
+        fixture external;
+        auto ex=external.add(t::dtype::f32,1,256,false),ew=external.add(t::dtype::q4_k,3,256,false);
+        auto er=external.add(t::dtype::f32,1,3,true),ep=external.add(t::dtype::f32,1,3,true);
+        auto ey=external.add(t::dtype::f32,1,3,true),ec=external.add(t::dtype::f32,1,3,true);
+        for(unsigned k=0;k<3;++k)external.packed_block(ew,k,k+1);
+        for(unsigned k=0;k<256;++k)external.f32(ex,k,float(int(k%11)-5)/64);
+        external.p.code={{op::fill,er,t::none,t::none,2},{op::matmul_quantized,ep,ex,ew},
+            {op::add,ey,er,ep},{op::copy,ec,ey}};
+        (void)run(external,"fused_graph_external_edge",fused_graph);
         // Two independent reductions reuse persistent scratch safely.
         fixture shared;
         auto sa=shared.add(t::dtype::f32,1,257,false),sb=shared.add(t::dtype::f32,1,257,false);
