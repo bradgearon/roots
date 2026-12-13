@@ -106,3 +106,5 @@ jobs:
           if failed=$(submit /programs/persistent-read.rfa); then echo "expected missing publication"; exit 1; fi
           grep -q '^ERR .*allocated_bytes=0 retained_bytes=0' <<<"$failed"
           echo "persistent publication, read-only acquisition, budget, failed reader cleanup and destruction validated"
+
+          bash native/docker-fabric/qualify-versions.sh roots-fabric:ci "$sock"
