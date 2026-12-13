@@ -1,5 +1,5 @@
-#include "rcp-rvq-assembly.h"
 #include <cuda_runtime.h>
+#include "rcp-rvq-assembly.h"
 #include <string>
 namespace roots::rct::assembly {
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
@@ -46,9 +46,15 @@ __global__ void run(PageView c,PageView e,PageView sc,bool wide,const int* lut,
         int p=lut[g*entries+c.bits(at,lane,B)]+lut[(g+32)*entries+c.bits(at,lane+32,B)];
         if(corrections){
             const unsigned at=b*extra_bytes;
-            if constexpr(Dense)p+=rlut[g*16+e.bits(at,lane,4)]+rlut[(g+32)*16+e.bits(at,lane+32,4)];
-            else for(unsigned j=lane;j<corrections;j+=32){
-                auto v=e.bits(at,j,10);p+=rlut[(t*64+(v>>4))*16+(v&15)];
+            // Dense is a template constant; use explicit compound statements
+            // to avoid nvcc's discarded-statement parsing issue.
+            if (Dense) {
+                p += rlut[g*16+e.bits(at,lane,4)] + rlut[(g+32)*16+e.bits(at,lane+32,4)];
+            } else {
+                for(unsigned j=lane;j<corrections;j+=32) {
+                    const unsigned v=e.bits(at,j,10);
+                    p += rlut[(t*64+(v>>4))*16+(v&15)];
+                }
             }
         }
         for(unsigned step=16;step;step>>=1)p+=__shfl_down_sync(0xffffffff,p,step);
@@ -58,7 +64,9 @@ __global__ void run(PageView c,PageView e,PageView sc,bool wide,const int* lut,
     if(!lane)partial[warp]=sum;__syncthreads();
     if(!threadIdx.x){
         float v=(partial[0]+partial[1])+(partial[2]+partial[3]);
-        if constexpr(Relu)v=fmaxf(v,0.0f);
+        if (Relu) {
+            v=fmaxf(v,0.0f);
+        }
         y[row]=v;
     }
 }
