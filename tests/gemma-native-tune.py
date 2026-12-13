@@ -36,7 +36,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales", "packed", "pair"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid", "decode", "scales", "packed", "pair", "register-pair"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -57,10 +57,10 @@ def main():
         if not file.is_file(): p.error("missing file: "+str(file))
     if a.stage in ("storage","host") and a.policy.startswith("ordinary"):
         p.error("storage stage requires a striped policy")
-    if a.stage in ("scales","packed","pair") and a.policy != "hybrid":
+    if a.stage in ("scales","packed","pair","register-pair") and a.policy != "hybrid":
         p.error("scales stage requires --policy hybrid")
-    if a.vk_op_profile and a.stage not in ("scales","packed","pair"):
-        p.error("--vk-op-profile is only supported by scales, packed and pair stages")
+    if a.vk_op_profile and a.stage not in ("scales","packed","pair","register-pair"):
+        p.error("--vk-op-profile is only supported by scales, packed, pair and register-pair stages")
     if a.stage == "host" and "shared" in a.policy:
         p.error("host sweep requires separate CPU and GPU staging rings")
     # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
@@ -75,8 +75,8 @@ def main():
     elif a.stage == "hybrid":
         configs = [(name,name,a.batch,a.ubatch,12,65536)
                    for name in ("local","mapped","hybrid","hybrid-shared")]
-    elif a.stage in ("scales","packed","pair"):
-        modes = ("direct","paired") if a.stage == "pair" else (("original","direct","packed") if a.stage == "packed" else ("original","direct"))
+    elif a.stage in ("scales","packed","pair","register-pair"):
+        modes = ("direct","paired","register-paired") if a.stage == "register-pair" else (("direct","paired") if a.stage == "pair" else (("original","direct","packed") if a.stage == "packed" else ("original","direct")))
         configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in modes]
     elif a.stage == "decode":
         decode_configs = {"auto":("auto",0), "mmvq-force":("force",0),
@@ -118,12 +118,13 @@ def main():
             mmvq,nodes = decode_configs.get(name,("auto",0))
             if a.stage == "decode":
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes)]
-            if a.stage in ("scales","packed","pair"):
+            if a.stage in ("scales","packed","pair","register-pair"):
                 mmvq,nodes = "disable",256
                 cmd += ["--vk-mmvq",mmvq,"--vk-submit-nodes",str(nodes),
                         "--vk-q6-rows","1","--vk-q6-wg","auto"]
-                if name in ("direct","paired"): cmd += ["--vk-q6-direct-scales"]
+                if name in ("direct","paired","register-paired"): cmd += ["--vk-q6-direct-scales"]
                 if name == "paired": cmd += ["--vk-q6-pair"]
+                if name == "register-paired": cmd += ["--vk-q6-register-pair"]
                 if name == "packed": cmd += ["--vk-q6-packed-scales"]
                 if a.vk_op_profile: cmd += ["--vk-op-profile"]
             hd,hc = host_configs.get(name,(4,16384))
@@ -162,10 +163,13 @@ def main():
                 if r.get(key): reasons.append(r[key])
             response_hash = hashlib.sha256(r.get("text","").encode()).hexdigest() if inference_ok else None
             matches_reference = None
-            if a.stage in ("scales","packed","pair"):
-                if a.stage == "pair" and bool(r.get("vk_q6_pair_observed")) != (name == "paired"):
+            if a.stage in ("scales","packed","pair","register-pair"):
+                if a.stage in ("pair","register-pair") and bool(r.get("vk_q6_pair_observed")) != (name in ("paired","register-paired")):
                     complete = False
                     reasons.append("paired dispatch not observed as requested")
+                if a.stage == "register-pair" and bool(r.get("vk_q6_register_pair_observed")) != (name == "register-paired"):
+                    complete = False
+                    reasons.append("dual-accumulator mode not observed as requested")
                 if bool(r.get("vk_q6_packed_scales_configured")) != (name == "packed"):
                     complete = False
                     reasons.append("unexpected packed-scale configuration")
@@ -175,7 +179,7 @@ def main():
                 if a.vk_op_profile and not r.get("vk_op_profile_top"):
                     complete = False
                     reasons.append("no Vulkan operation timings")
-                baseline = "direct" if a.stage == "pair" else "original"
+                baseline = "direct" if a.stage in ("pair","register-pair") else "original"
                 if name == baseline and complete and reference_hash is None:
                     reference_hash = response_hash
                 if reference_hash is not None:
@@ -213,6 +217,7 @@ def main():
                        direct_scales_configured=r.get("vk_q6_direct_scales_configured"),
                        packed_scales_configured=r.get("vk_q6_packed_scales_configured"),
                        q6_pair_observed=r.get("vk_q6_pair_observed"),
+                       q6_register_pair_observed=r.get("vk_q6_register_pair_observed"),
                        vk_op_profile_blocks=r.get("vk_op_profile_blocks"),
                        vk_op_profile_top=r.get("vk_op_profile_top"),
                        error=r.get("error") or (None if complete else "; ".join(reasons)),
