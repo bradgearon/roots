@@ -299,9 +299,14 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         throw std::runtime_error("early fused GPU QKV eligibility");
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
-    if(spec.qwen2_biases&&(destination||fused_qkv||resident||first_logits||trace||
-       enabled("WDS_NVME_EARLY_GPU_LAYER")||enabled("WDS_NVME_EARLY_GPU_CHAIN_REUSE")))
-        throw std::runtime_error("Qwen2 early layer is CPU only");
+    // Qwen2 GPU comparison only: separate QKV and layer graphs, no
+    // resident/fused path or GPU KV substitution until qualified.
+    if(spec.qwen2_biases&&(fused_qkv||resident||first_logits||trace||
+       enabled("WDS_NVME_EARLY_GPU_CHAIN_REUSE")||
+       (destination&&(!enabled("WDS_NVME_EARLY_GPU_LAYER")||
+                      !enabled("WDS_NVME_EARLY_LAYER_COMPARE")||
+                      enabled("WDS_NVME_EARLY_PREFIX_REUSE")))))
+        throw std::runtime_error("Qwen2 early GPU layer is comparison only");
     if((spec.qwen2_biases?w.size()!=8:(w.size()!=5&&w.size()!=6))||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
        d>1024||h>256||!w[1]||!std::isfinite(spec.eps)||spec.eps<=0)
         throw std::runtime_error("early layer eligibility");
