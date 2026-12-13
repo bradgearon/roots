@@ -102,7 +102,7 @@ def main():
             print(f"grasshoppah_qwen_stack_validated=yes stack={stack}",flush=True)
         dac_fixture=pathlib.Path(temp)/"dac.bin"
         run([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,
-             "--rows","1","--output",dac_fixture])
+             "--rows","1","--upsample","--output",dac_fixture])
         run([exe,"--dac-fixture",dac_fixture,"3"])
         print("grasshoppah_qwen_dac_validated=yes",flush=True)
 
