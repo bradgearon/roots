@@ -214,3 +214,18 @@ Next: integrate register operands into heterogeneous descriptors,
 batch independent reductions into distinct slots, and use event-gated
 dependency scheduling. Authenticated Axon routing and asynchronous
 multi-job execution remain separate milestones.
+
+## Completion-gated register graphs (v0.10)
+
+Implemented opt-in graph scopes with heterogeneous register-aware stages,
+up to 1024 descriptors per stage and 8192 per graph. One pinned
+descriptor upload, stream-ordered slot initialization and kernels, and
+one terminal CUDA event establish the completion boundary while the
+Fabric lock retains all backing. No intermediate scalar readback.
+RAM and serial CUDA paths remain reference routes. All assertions and
+lifetime operations are outside graph scopes, so commit and rollback
+remain ordered after completion. Qualify with qualify-graphs.sh and
+prior regressions. Next: cache reusable CUDA Graph API instances with
+safe binding updates, improve descriptor scheduling and event-gated
+multi-stream concurrency, then connect authenticated execution leases.
+No live distributed execution or CUDA Graph API object reuse yet.
