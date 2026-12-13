@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-  add_compile_options(/EHsc /bigobj /utf-8)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/EHsc> $<$<COMPILE_LANGUAGE:CXX>:/bigobj> $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 find_package(Threads REQUIRED)
@@ -46,13 +46,37 @@ set(generated "${CMAKE_CURRENT_BINARY_DIR}/rfc-embedded-plan.h")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt"
   CONTENT "${program_path}\n${ROOTS_BUDGET_MIB}\n${ROOTS_BACKEND}\n${ROOTS_OPT}\n${rfc_kind}\n")
 set(specializations "${CMAKE_CURRENT_BINARY_DIR}/rfc-specializations.txt")
-add_custom_command(OUTPUT "${generated}" "${specializations}"
-  COMMAND $<TARGET_FILE:rfc-plan> "${program_path}" "${generated}.tmp" "${ROOTS_BUDGET_MIB}" "${ROOTS_BACKEND}" "${ROOTS_OPT}" "${specializations}.tmp" "${rfc_kind}"
+option(ROOTS_NATIVE_CPU "Emit direct x64 machine code for compiled RAM affine commands" ON)
+set(cpu_outputs)
+set(cpu_args)
+set(cpu_publish)
+if(ROOTS_NATIVE_CPU AND ROOTS_BACKEND STREQUAL "ram" AND ROOTS_OPT GREATER_EQUAL 2 AND
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" OR CMAKE_GENERATOR_PLATFORM STREQUAL "x64") AND
+   NOT CMAKE_GENERATOR_PLATFORM MATCHES "ARM")
+  if(MSVC)
+    enable_language(ASM_MASM)
+    set(cpu_asm "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu.asm")
+  elseif(NOT WIN32 AND NOT APPLE)
+    enable_language(ASM)
+    set(cpu_asm "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu.S")
+  endif()
+  if(cpu_asm)
+    set(cpu_outputs "${cpu_asm}")
+    set(cpu_args "${cpu_asm}.tmp")
+    set(cpu_publish COMMAND ${CMAKE_COMMAND} -E rename "${cpu_asm}.tmp" "${cpu_asm}")
+    set_source_files_properties("${cpu_asm}" PROPERTIES GENERATED TRUE)
+  endif()
+endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu-options.txt"
+  CONTENT "${cpu_args}\n")
+add_custom_command(OUTPUT "${generated}" "${specializations}" ${cpu_outputs}
+  COMMAND $<TARGET_FILE:rfc-plan> "${program_path}" "${generated}.tmp" "${ROOTS_BUDGET_MIB}" "${ROOTS_BACKEND}" "${ROOTS_OPT}" "${specializations}.tmp" "${rfc_kind}" ${cpu_args}
+  ${cpu_publish}
   COMMAND ${CMAKE_COMMAND} -E rename "${specializations}.tmp" "${specializations}"
   COMMAND ${CMAKE_COMMAND} -E rename "${generated}.tmp" "${generated}"
-  DEPENDS rfc-plan "${program_path}" "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt"
+  DEPENDS rfc-plan "${program_path}" "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt" "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu-options.txt"
   VERBATIM)
-add_custom_target(rfc-plan-generated DEPENDS "${generated}" "${specializations}")
+add_custom_target(rfc-plan-generated DEPENDS "${generated}" "${specializations}" ${cpu_outputs})
 set(rfc_targets rfc-library)
 set(ROOTS_LIBRARY_NAME "rfc-library" CACHE STRING "Native library basename")
 add_library(rfc-library SHARED fabric-run.cpp)
@@ -65,6 +89,9 @@ if(NOT ROOTS_LIBRARY_ONLY)
 endif()
 foreach(target IN LISTS rfc_targets)
   add_dependencies(${target} rfc-plan-generated)
+  if(cpu_outputs)
+    target_sources(${target} PRIVATE ${cpu_outputs})
+  endif()
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(${target} PRIVATE ROOTS_EMBEDDED_PLAN=1)
   roots_link_runtime(${target})
