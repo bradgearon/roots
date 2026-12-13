@@ -22,7 +22,7 @@ struct fixture{
         p.registers.push_back({{object,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
-    void run(unsigned repeat=1,bool transformer=false){
+    void run(unsigned repeat=1,bool transformer=false,bool graph=false){
         std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
         std::vector<bool> exact(data.size(),false);
@@ -50,6 +50,8 @@ struct fixture{
         }
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
+        opts.graph=graph&&route==t::cuda_route::compiled;
+        t::cuda_executor::prepared_graph prepared;
         for(size_t i=0;i<data.size();++i)if(writable[i])mem.upload(addresses[i],data[i].data(),data[i].size()*4);
         std::vector<double> timings;
         auto validate_device=[&](){
@@ -64,12 +66,15 @@ struct fixture{
         };
         for(unsigned i=0;i<repeat;++i){
             const auto gpu_start=std::chrono::steady_clock::now();
-            auto gpu=exec.execute(mem,scheduled,bindings,route,true,opts);
+            t::cuda_stats gpu{};
+            bool replayed=opts.graph&&i>0&&prepared.ready()&&exec.replay(mem,prepared,gpu);
+            if(!replayed)gpu=exec.execute(mem,scheduled,bindings,route,true,opts,nullptr,opts.graph?&prepared:nullptr);
             const auto gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count();
             check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
             timings.push_back(gpu_ms);
             std::cout<<"cuda_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
-                     <<" iteration="<<i+1<<" execute_ms="<<gpu_ms<<"\n";
+                     <<" iteration="<<i+1<<" execute_ms="<<gpu_ms<<" kernel_ms="<<gpu.kernel_ms
+                     <<" graph="<<opts.graph<<" prepared_hit="<<gpu.prepared_hits<<"\n";
             if(i==0||i+1==repeat)validate_device();
         }
         if(repeat>1){
@@ -103,7 +108,7 @@ struct fixture{
     }
 };
 
-static void real_fixture(const char* path,unsigned repeat){
+static void real_fixture(const char* path,unsigned repeat,bool graph=false){
     std::ifstream file(path,std::ios::binary);
     check(bool(file),"cannot open real audio fixture");
     char magic[8]{};uint32_t frames=0,mels=0,samples=0;
@@ -111,7 +116,8 @@ static void real_fixture(const char* path,unsigned repeat){
     file.read(reinterpret_cast<char*>(&frames),4);
     file.read(reinterpret_cast<char*>(&mels),4);
     file.read(reinterpret_cast<char*>(&samples),4);
-    const bool decoder=std::memcmp(magic,"RFAUD5\0\0",8)==0;
+    const bool prefill=std::memcmp(magic,"RFAUD6\0\0",8)==0;
+    const bool decoder=prefill||std::memcmp(magic,"RFAUD5\0\0",8)==0;
     const bool chain=decoder||std::memcmp(magic,"RFAUD4\0\0",8)==0;
     const bool transformer=chain||std::memcmp(magic,"RFAUD3\0\0",8)==0;
     const bool encoder=transformer||std::memcmp(magic,"RFAUD2\0\0",8)==0;
@@ -133,6 +139,15 @@ static void real_fixture(const char* path,unsigned repeat){
         check(bool(file)&&final_norm&&decoder_layers>=1&&decoder_layers<=32&&
               decoder_heads>=1&&decoder_heads<=32&&width%decoder_heads==0&&
               vocab>=1&&vocab<=65536&&token<vocab,"invalid decoder geometry");
+    }
+    uint32_t prompt_rows=1;
+    if(prefill){
+        file.read(reinterpret_cast<char*>(&prompt_rows),4);
+        check(bool(file)&&prompt_rows>=1&&prompt_rows<=32,"invalid decoder prompt length");
+        for(uint32_t i=0;i<prompt_rows;++i){
+            uint32_t id=0;file.read(reinterpret_cast<char*>(&id),4);
+            check(bool(file)&&id<vocab&&(i!=0||id==token),"invalid decoder prompt token");
+        }
     }
     auto read=[&](size_t n){
         std::vector<float> out(n);
@@ -244,14 +259,14 @@ static void real_fixture(const char* path,unsigned repeat){
     uint16_t decoder_norm=t::none,logits=t::none,selected_token=t::none;
     std::vector<float> decoder_norm_expected,logits_expected;
     if(decoder){
-        const uint64_t d=width, hidden=4*d;
-        auto tok=f.add(1,d,read(d)),pos=f.add(1,d,read(d)),x=f.add(1,d);
+        const uint64_t d=width, hidden=4*d, nr=prompt_rows;
+        auto tok=f.add(nr,d,read(nr*d)),pos=f.add(nr,d,read(nr*d)),x=f.add(nr,d);
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,x,tok,pos);});
-        auto ones=f.add(1,1,{1}),channels=f.add(1,d,std::vector<float>(d,1));
+        auto ones=f.add(nr,1,std::vector<float>(nr,1)),channels=f.add(1,d,std::vector<float>(d,1));
         auto norm=[&](uint16_t input){
             auto gamma=f.add(1,d,read(d)),beta=f.add(1,d,read(d));
-            auto out=f.add(1,d),sq=f.add(1,d),expanded=f.add(1,d);
-            auto mean=f.add(1,1),tmp=f.add(1,1);
+            auto out=f.add(nr,d),sq=f.add(nr,d),expanded=f.add(nr,d);
+            auto mean=f.add(nr,1),tmp=f.add(nr,1);
             a::layer_norm(f.p,{input,out,sq,expanded,mean,tmp,channels,ones,gamma,beta});
             return out;
         };
@@ -262,7 +277,7 @@ static void real_fixture(const char* path,unsigned repeat){
             uint16_t bias=t::none,tmp=t::none,ones_rows=t::none;
             if(has_bias){
                 bias=f.add(1,out_channels,read(out_channels));tmp=f.add(rows,out_channels);
-                ones_rows=rows==1?ones:f.add(rows,1,std::vector<float>(rows,1));
+                ones_rows=rows==nr?ones:f.add(rows,1,std::vector<float>(rows,1));
             }
             a::append(f.p,[&](t::program& c){
                 a::emit(c,t::op::matmul_f32_t,out,input,weights);
@@ -284,15 +299,37 @@ static void real_fixture(const char* path,unsigned repeat){
             });
             return out;
         };
+        auto causal_attention=[&](uint16_t q,uint16_t k,uint16_t v){
+            // Restrict each query to its exact prefix using resident range views.
+            // A future batched causal kernel can replace this bounded prefill lowering.
+            auto out=f.add(nr,d);
+            for(uint64_t row=0;row<nr;++row){
+                auto packed=f.add(1+2*(row+1),d);
+                a::append(f.p,[&](t::program& c){
+                    auto qrow=a::slice(c,q,row*d,d,1,d);
+                    auto kp=a::slice(c,k,0,(row+1)*d,row+1,d);
+                    auto vp=a::slice(c,v,0,(row+1)*d,row+1,d);
+                    auto dstq=a::slice(c,packed,0,d,1,d);
+                    auto dstk=a::slice(c,packed,d,(row+1)*d,row+1,d);
+                    auto dstv=a::slice(c,packed,(row+2)*d,(row+1)*d,row+1,d);
+                    auto dst=a::slice(c,out,row*d,d,1,d);
+                    a::emit(c,t::op::copy,dstq,qrow);
+                    a::emit(c,t::op::copy,dstk,kp);
+                    a::emit(c,t::op::copy,dstv,vp);
+                    a::emit(c,t::op::attention_window,dst,packed,t::none,float(decoder_heads));
+                });
+            }
+            return out;
+        };
         auto residual=[&](uint16_t input,uint16_t projection){
-            auto out=f.add(1,d);
+            auto out=f.add(nr,d);
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::add,out,input,projection);});
             return out;
         };
         for(uint32_t block=0;block<decoder_layers;++block){
             auto z=norm(x);
             auto q=linear(z,d),k=linear(z,d,false),v=linear(z,d);
-            x=residual(x,linear(attention(q,k,v),d));
+            x=residual(x,linear(nr==1?attention(q,k,v):causal_attention(q,k,v),d));
             z=norm(x);
             q=linear(z,d);k=linear(normalized,d,false);v=linear(normalized,d);
             x=residual(x,linear(attention(q,k,v),d));
@@ -300,19 +337,20 @@ static void real_fixture(const char* path,unsigned repeat){
             auto ff=linear(z,hidden);
             a::append(f.p,[&](t::program& c){a::emit(c,t::op::gelu,ff,ff);});
             x=residual(x,linear(ff,d));
-            decoder_results.push_back(x);decoder_expected.push_back(read(d));
+            decoder_results.push_back(x);decoder_expected.push_back(read(nr*d));
         }
-        decoder_norm=norm(x);decoder_norm_expected=read(d);
+        decoder_norm=norm(x);decoder_norm_expected=read(nr*d);
         auto table=f.add(vocab,d,read(uint64_t(vocab)*d));
         logits=f.add(1,vocab);selected_token=f.add(1,1);
         a::append(f.p,[&](t::program& c){
-            a::emit(c,t::op::matmul_f32_t,logits,decoder_norm,table);
+            auto last=a::slice(c,decoder_norm,(nr-1)*d,d,1,d);
+            a::emit(c,t::op::matmul_f32_t,logits,last,table);
             a::emit(c,t::op::argmax_token,selected_token,logits);
         });
         logits_expected=read(vocab);
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
-    f.run(repeat,transformer);
+    f.run(repeat,transformer,graph);
     if(transformer){
         for(size_t i=0;i<block_results.size();++i){
             f.expect(block_results[i],block_expected[i],.025f,.002f);
@@ -336,6 +374,7 @@ static void real_fixture(const char* path,unsigned repeat){
         check(actual==expected,"decoder raw logit argmax mismatch");
         f.expect(selected_token,{float(expected)},0);
         std::cout<<"whisper_resident_argmax_validated=yes token="<<actual<<"\n";
+        if(prefill)std::cout<<"whisper_causal_prefill_validated=yes prompt_rows="<<prompt_rows<<"\n";
         std::cout<<"whisper_decoder_raw_logits_validated=yes layers="<<decoder_layers
                  <<" vocab="<<vocab<<" input_token="<<token<<" raw_argmax="<<actual<<"\n";
     }
@@ -355,18 +394,20 @@ int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
-        if((argc==3||argc==5)&&std::string(argv[1])=="--fixture"){
-            unsigned repeat=1;
-            if(argc==5){
-                check(std::string(argv[3])=="--repeat","expected --repeat");
-                std::string value=argv[4];size_t consumed=0;
+        if(argc>=3&&std::string(argv[1])=="--fixture"){
+            unsigned repeat=1;bool graph=false;
+            for(int arg=3;arg<argc;++arg){
+                const std::string flag=argv[arg];
+                if(flag=="--graph"){graph=true;continue;}
+                check(flag=="--repeat"&&arg+1<argc,"expected --repeat N or --graph");
+                std::string value=argv[++arg];size_t consumed=0;
                 auto count=std::stoul(value,&consumed);
                 check(consumed==value.size()&&count>=1&&count<=100,"repeat must be 1..100");
                 repeat=static_cast<unsigned>(count);
             }
-            real_fixture(argv[2],repeat);return 0;
+            real_fixture(argv[2],repeat,graph);return 0;
         }
-        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N]]");
+        check(argc==1,"usage: roots-tensor-audio-check [--fixture file [--repeat N] [--graph]]");
         fixture f;
         auto pcm=f.add(1,6,{1,2,3,4,5,6}),fr=f.add(2,4);
         auto w=a::hann_dft(4);
