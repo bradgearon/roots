@@ -21,6 +21,8 @@ struct execution_options {
     bool grouped_compact_decode=false;
     bool grouped_pair_values=false;
     bool tune_gemv=false;
+    bool audio_f32_tiles=false;
+
     size_t graph_cache_limit=16;
 };
 struct projection_chunk {uint32_t first,blocks;};
