@@ -3,6 +3,9 @@
 No audio is sent outside loopback. Voice latents register once before warmup.
 """
 import argparse
+import array
+import math
+import sys
 import base64
 import hashlib
 import io
@@ -96,7 +99,45 @@ def word_error(expected, actual):
     return prev[-1]/len(a) if a else None
 
 
+# whisper.cpp normally requires 16 kHz mono PCM WAV. Qwen stays 24 kHz.
+# 2:3 band-limited resampling, deterministic polyphase windowed sinc.
+# This is benchmark host preparation, not a native Roots resampling claim.
+def asr_wav(wav_bytes):
+    with wave.open(io.BytesIO(wav_bytes), "rb") as f:
+        require(f.getnchannels()==1 and f.getsampwidth()==2,"ASR expects mono PCM16")
+        if f.getframerate()==16000:
+            return wav_bytes
+        require(f.getframerate()==24000,"ASR fixture rate must be 16 or 24 kHz")
+        pcm = array.array("h", f.readframes(f.getnframes()))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    radius=24
+    kernels=[]
+    for phase in (0.0, 0.5):
+        taps=[]
+        for k in range(-radius+1,radius+1):
+            x=k-phase
+            sinc=2/3 if x==0 else math.sin(2*math.pi*x/3)/(math.pi*x)
+            window=0.5+0.5*math.cos(math.pi*x/radius) if abs(x)<radius else 0
+            taps.append(sinc*window)
+        total=sum(taps)
+        kernels.append([v/total for v in taps])
+    out=array.array("h")
+    for i in range((len(pcm)*2)//3):
+        base=(3*i)//2
+        taps=kernels[i%2]
+        value=sum(pcm[min(max(base+k-radius+1,0),len(pcm)-1)]*w for k,w in enumerate(taps))
+        out.append(max(-32768,min(32767,round(value))))
+    if sys.byteorder != "little":
+        out.byteswap()
+    target=io.BytesIO()
+    with wave.open(target,"wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000); f.writeframes(out.tobytes())
+    return target.getvalue()
+
+
 def asr(url, wav_bytes, expected, timeout, language):
+    wav_bytes = asr_wav(wav_bytes)
     boundary = uuid.uuid4().hex
     fields = {"language": language, "response_format": "json", "temperature": "0"}
     body = bytearray()
