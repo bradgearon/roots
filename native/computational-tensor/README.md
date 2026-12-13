@@ -432,3 +432,52 @@ projection row per role against the independent CPU reference; subsequent
 Per-decode coverage, exact transfer counters, the existing quality
 regression thresholds, and stock/live decode throughput are reported.
 No claim of speedup or allocation savings is made before measurement.
+
+## Full Spark matrix catalog and original weight omission
+
+The default worker now attempts the complete local Spark model, not just
+layer zero. RWC1 catalogs every eligible aligned rank-two GGUF matrix
+(Q8_0/F16/F32/BF16), verifies dimensions and exact source offsets, and
+captures the supported real MUL_MAT/GET_ROWS consumers. Unobserved,
+unsupported, and non-matrix tensors are left in stock form. Token
+embeddings and the output head are eligible, including a tied table used
+by both operations. Actual coverage is reported rather than inferred
+from parameter count. Each selected matrix gets a bounded RWM1 archive
+of canonical packed RCP/RVQ tiles, checksummed and independently validated.
+The already-qualified first FFN is imported from its local, model-hash-
+bound RFF1 archive. Other matrices use the 5-bit/two-correction encoder,
+Hessian calibration on observed inputs, and ridge-2 row feedback with
+reserved-row acceptance. Lookup-only tables use the uncalibrated encoder.
+This initial full-model experiment does not repeat the expensive
+closed-loop upstream compensation at every layer, or use a mixed-rate
+sweep; such choices would need additional quality qualification.
+
+Six bounded independent encoder processes can run concurrently, with
+one source tile resident per encode. Completed matrix images are cached
+locally by model and encoder hashes, plus per-image SHA-256, allowing a
+later run to reuse completed work. Raw FP32 activation captures are
+temporary, no source model or archive is uploaded. The worker tests one
+configuration only. It reports the exact model file size, parameter and
+byte coverage, original source bytes omitted, archive bytes, remaining
+stock logical weights, actual VRAM deltas, decode throughput and quality.
+
+The opt-in pinned model loader marks only the selected, shape/type-checked
+matrices and creates virtual CUDA address reservations without physical
+backing. The file loader skips the original source bytes. A scheduler
+guard refuses omitted-weight split copies, unsupported consumers and
+stock fallback; a decode without the hook must fail before compute.
+The original GGUF is still needed for architecture/tokenizer and
+remaining weights. This is not a completely standalone model file.
+
+The new ResidentMatrix executor captures per-matrix CUDA graphs and
+dispatches them on GGML's own ordered CUDA stream, with D2D input/output
+copies to stable graph addresses. Packed embedding row lookup computes
+only the requested rows directly from the page directory; no full
+weight expansion. One CPU/GPU audit for each selected operation occurs
+during warmup; no native host activation staging during the timed
+decoder evaluation. It compares the same 96 held-out teacher-forced
+tokens and one free-running smoke prompt. Execution success and quality
+qualification are separate: a 1.4 bpw whole-model encoding may generate
+unusable text even if every compressed operation is numerically correct.
+The quality threshold remains the prior loose first-FFN diagnostic
+guard, not a claim of production-quality inference.
