@@ -114,6 +114,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-prefix-compact",action="store_true",help="Reuse the CPU/GPU prefix with only the last activation boundary uploaded")
     p.add_argument("--early-gpu-chain-reuse",action="store_true",help="Consume the contiguous retired CPU/GPU prefix and install its ordinary KV cache rows")
     p.add_argument("--early-gpu-chain",action="store_true",help="Probe the contiguous GPU suffix during storage ingress; compare against normal graph")
     p.add_argument("--early-gpu-layer",action="store_true",help="Probe first contiguous GPU layer during ingress; compare against normal live graph, no GPU reuse")
@@ -184,6 +185,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_prefix_compact: a.early_gpu_chain_reuse=True
     if a.early_gpu_chain_reuse:
         a.early_gpu_chain=True
         a.early_layer_chain_reuse=True
@@ -356,6 +358,8 @@ def main():
     if a.early_gpu_chain: env["WDS_NVME_EARLY_GPU_CHAIN"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
     if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
+    env.pop("WDS_NVME_EARLY_PREFIX_COMPACT",None)
+    if a.early_prefix_compact: env["WDS_NVME_EARLY_PREFIX_COMPACT"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
     if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
@@ -895,6 +899,22 @@ def main():
         for row in prefix)
     report["early_gpu_prefix_reuse_observed"]=bool(report["early_prefix_reuse_observed"] and
         report["early_gpu_prefix_reused_layers"]>0)
+    report["early_prefix_compact_requested"]=a.early_prefix_compact
+    report["early_prefix_compact_rows"]=[
+        dict(layer=int(l),activation_bytes=int(a),kv_bytes=int(k),boundary=bool(int(b)))
+        for l,a,k,b in re.findall(r"roots early prefix compact: layer=(\d+) activation_bytes=(\d+) kv_bytes=(\d+) boundary=([01])",text)]
+    compact=report["early_prefix_compact_rows"]
+    report["early_prefix_activation_upload_bytes"]=sum(row["activation_bytes"] for row in compact) if compact else None
+    report["early_prefix_kv_upload_bytes"]=sum(row["kv_bytes"] for row in compact) if compact else None
+    report["early_prefix_compact_observed"]=bool(report["early_gpu_prefix_reuse_observed"] and compact and
+        [r["layer"] for r in compact]==[r["layer"] for r in prefix] and
+        all(r["kv_bytes"]==p["kv_elements"]*4 and
+            r["boundary"]==(i==len(compact)-1) and
+            r["activation_bytes"]==(p["elements"]*4 if r["boundary"] else 0)
+            for i,(r,p) in enumerate(zip(compact,prefix))))
+    if a.early_prefix_compact and not report["early_prefix_compact_observed"]:
+        report["fast_observed"]=False
+        report["early_prefix_compact_warning"]="Single final boundary and complete KV uploads were not observed."
     if a.early_gpu_chain_reuse and not report["early_gpu_prefix_reuse_observed"]:
         report["fast_observed"]=False
         report["early_gpu_prefix_warning"]="No retired GPU layer was consumed by the request graph."

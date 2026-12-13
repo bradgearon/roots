@@ -332,3 +332,22 @@ qualification. The mode still transfers small activations and KV rows
 through host memory and runs inside the ingress callback; it is not a
 zero-copy activation path or independent GPU scheduling. A partial prefix
 is safe to consume if later layers fail or are not ready.
+
+## Compact request-side prefix
+
+The first combined reuse run installed all 39 layers and 29 GPU layers,
+with 95.385 ms request prefill and 107.761 ms request TTFT, matching the
+reference completion. Ingress finished at 2561.629 ms on the ingress-local
+clock; readiness was 4315.553 ms on the process-launch clock (the difference
+includes pre-ingress setup as well as post-ingress orchestration).
+`--early-prefix-compact` implies combined CPU/GPU reuse. Do not materialize
+unused per-layer activation inputs: when another layer passes the complete
+identity/context admission, release the preceding input's copied activation
+rows. Retain all K/V writes, and allocate the last accepted activation only
+at the first ordinary layer, including partial-prefix fallback. Log actual
+input upload bytes and qualify one final boundary plus all KV rows. With
+39 layers and 27 tokens this reduces activation input payload from
+21,565,440 bytes to 552,960 bytes, while retaining 8,626,176 bytes of F32
+K/V payload. This is not GPU-resident chaining: loading still uses host
+activation readbacks, and the ordinary graph still uploads K/V. Keep the
+previous mode for comparison, and check generated tokens against reference.

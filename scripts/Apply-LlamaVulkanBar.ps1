@@ -3387,3 +3387,101 @@ Edit-Source 'src/llama-context.cpp' 'roots_early_prefix_dispatch_v3' {
             gf = model.build_graph(gparams);
 '@
 }
+
+# Compact the reused prefix: only the last boundary is consumed by the
+# ordinary graph. Keep every K/V input and every ordinary cache write.
+# Opt-in for A/B measurement; preserve the original path as a control.
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_compact_v4' {
+    param($s)
+    $s=Replace-One $s @'
+    int layer=0;
+    void set_input(const llama_ubatch* b) override {
+'@ @'
+    int layer=0;
+    size_t activation_elements=0;
+    bool compact=false;
+    void set_input(const llama_ubatch* b) override {
+'@
+    $s=Replace-One $s @'
+           rows.size()*sizeof(float)!=ggml_nbytes(out)||kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))
+'@ @'
+           (out?(rows.size()!=activation_elements||rows.size()*sizeof(float)!=ggml_nbytes(out)):
+                (!compact||!rows.empty()))||
+           kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))
+'@
+    $s=Replace-One $s @'
+        ggml_backend_tensor_set(out,rows.data(),0,ggml_nbytes(out));
+        std::fprintf(stderr,"roots early prefix reused: layer=%d tokens=%u elements=%zu kv_elements=%zu\n",
+            layer,b->n_tokens,rows.size(),kv.size());
+'@ @'
+        if(out)ggml_backend_tensor_set(out,rows.data(),0,ggml_nbytes(out));
+        std::fprintf(stderr,"roots early prefix reused: layer=%d tokens=%u elements=%zu kv_elements=%zu\n",
+            layer,b->n_tokens,activation_elements,kv.size());
+        if(compact)
+            std::fprintf(stderr,"roots early prefix compact: layer=%d activation_bytes=%zu kv_bytes=%zu boundary=%d\n",
+                layer,out?ggml_nbytes(out):size_t(0),kv.size()*sizeof(float),int(out!=nullptr));
+'@
+    $s=Replace-One $s @'
+    bool roots_prefix_active=std::strcmp(prefix_reason,"accepted")==0;
+'@ @'
+    bool roots_prefix_active=std::strcmp(prefix_reason,"accepted")==0;
+    // roots_early_prefix_compact_v4: keep only the last accepted boundary.
+    const bool roots_prefix_compact=std::getenv("WDS_NVME_EARLY_PREFIX_COMPACT")!=nullptr;
+    roots_early_prefix_reuse_v1* roots_prefix_boundary=nullptr;
+'@
+    $s=Replace-One $s @'
+                input->out=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,n_tokens);
+                for(auto* t:{input->k,input->v,input->out})ggml_set_input(t);
+                if(il==0)ggml_build_forward_expand(gf,res->t_inp_embd);
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_k(ctx0,input->k,inp_attn->get_k_idxs(),il));
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_v(ctx0,input->v,inp_attn->get_v_idxs(),il));
+                // Each supplied input must be allocated, even if the next layer
+                // also uses a precomputed boundary.
+                ggml_build_forward_expand(gf,input->out);
+                inpL=input->out;
+                cb(inpL,"l_out",il);
+'@ @'
+                input->activation_elements=input->rows.size();
+                input->compact=roots_prefix_compact;
+                ggml_set_input(input->k);
+                ggml_set_input(input->v);
+                if(il==0)ggml_build_forward_expand(gf,res->t_inp_embd);
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_k(ctx0,input->k,inp_attn->get_k_idxs(),il));
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_v(ctx0,input->v,inp_attn->get_v_idxs(),il));
+                if(roots_prefix_compact){
+                    // The prior boundary is no longer needed because the next
+                    // layer was independently admitted. Its K/V input stays.
+                    if(roots_prefix_boundary)
+                        std::vector<float>().swap(roots_prefix_boundary->rows);
+                    roots_prefix_boundary=input.get();
+                }else{
+                    input->out=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,n_tokens);
+                    ggml_set_input(input->out);
+                    ggml_build_forward_expand(gf,input->out);
+                    inpL=input->out;
+                    cb(inpL,"l_out",il);
+                }
+'@
+    Replace-One $s @'
+            roots_prefix_active=false; // no gaps in the prefix
+        }
+#endif
+        ggml_tensor * inpSA = inpL;
+'@ @'
+            roots_prefix_active=false; // no gaps in the prefix
+        }
+        // First ordinary layer, including the last layer when every earlier
+        // boundary was accepted. Allocate the only activation actually used.
+        if(roots_prefix_boundary){
+            auto* boundary=roots_prefix_boundary;
+            boundary->out=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,n_tokens);
+            ggml_set_input(boundary->out);
+            ggml_build_forward_expand(gf,boundary->out);
+            inpL=boundary->out;
+            cb(inpL,"l_out",boundary->layer);
+            roots_prefix_boundary=nullptr;
+        }
+#endif
+        ggml_tensor * inpSA = inpL;
+'@
+}
