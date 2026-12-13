@@ -194,8 +194,12 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
     }catch(...){return 0;}
     std::unique_lock<std::recursive_mutex> lock(dev->mutex);
     auto& transfer=*dev->transfer_queue;auto& compute=*dev->compute_queue;
-    auto submit=[handle=transfer.handle,dev](VkCommandBuffer cmd,VkFence fence){
-        std::lock_guard<std::recursive_mutex> submit_lock(dev->mutex);
+    // The ingress cache is device-owned. Do not create a strong cycle
+    // from the cached submit closure back to the device.
+    auto submit=[handle=transfer.handle,device=vk_device_ref(dev)](VkCommandBuffer cmd,VkFence fence){
+        auto owner=device.lock();
+        if(!owner)throw std::runtime_error("ingress device expired");
+        std::lock_guard<std::recursive_mutex> submit_lock(owner->mutex);
         vk::CommandBuffer command(cmd);vk::SubmitInfo info{};
         info.commandBufferCount=1;info.pCommandBuffers=&command;
         handle->submit(info,vk::Fence(fence));
@@ -224,6 +228,15 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
     }catch(const std::exception& e){
         std::fprintf(stderr,"WDS Vulkan GPU ingress unsupported: %s\n",e.what());return 0;
     }catch(...){return 0;}
+    bool independent_active=false;
+    const auto drain_independent=[&](){
+        if(independent_active&&visible){
+            lock.unlock();
+            visible(visible_context,SIZE_MAX);
+            lock.lock();
+            independent_active=false;
+        }
+    };
     vk::Semaphore semaphore{};vk::Fence fence{};
     auto cleanup=[&](){if(fence)dev->device.destroyFence(fence);if(semaphore)dev->device.destroySemaphore(semaphore);};
     try{
@@ -309,6 +322,7 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                     // and acquire fences still use the device lock. Release
                     // the outer lock only while the rolling ring owns IO.
                     if(parallel){
+                        independent_active=true;
                         std::fprintf(stderr,"roots early GPU worker ingress: independent=1\n");
                         lock.unlock();
                     }
@@ -393,9 +407,10 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
             result.gpu_copy_max_ms,result.gpu_first_copy_ms,result.gpu_submit_to_retire_sum_ms,result.gpu_submit_to_retire_max_ms);
         std::fflush(stderr);cleanup();return 1;
     }catch(const std::exception& e){
+        drain_independent();
         (void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();
         std::fprintf(stderr,"WDS Vulkan GPU ingress fatal: %s\n",e.what());return -1;
-    }catch(...){(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();return -1;}
+    }catch(...){drain_independent();(void)vkDeviceWaitIdle(static_cast<VkDevice>(dev->device));cleanup();dev->wds_gpu_ingress_cache.reset();return -1;}
 }
 static int wds_vk_gpu_publish(void * file,size_t alignment,const wds_vk_gpu_range * ranges,size_t count,
                               size_t chunk,size_t depth,size_t budget,wds_vk_gpu_stats * stats) {

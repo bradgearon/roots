@@ -569,9 +569,14 @@ def main():
                 parts=[];tokens=[];final=None;ttft=None
                 if not delivery: print("Devstral: ",end="",flush=True)
                 replay_remaining=delivery.get("piece","")
-                with request("/completion",{"prompt":a.prompt,"n_predict":a.tokens,
-                             "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
-                             "return_tokens":True},a.timeout) as response:
+                completion={"prompt":a.prompt,"n_predict":a.tokens,
+                            "temperature":0,"seed":42,"stream":True,"cache_prompt":False,
+                            "return_tokens":True}
+                if a.early_token_delivery:
+                    # Exactly the greedy policy represented by the startup event.
+                    completion.update(repeat_penalty=1.0,frequency_penalty=0.0,
+                                      presence_penalty=0.0,ignore_eos=False,samplers=["temperature"])
+                with request("/completion",completion,a.timeout) as response:
                     for raw in response:
                         if not raw.startswith(b"data:"): continue
                         data=raw[5:].strip()
@@ -603,6 +608,7 @@ def main():
                 report["launch_to_first_token_ms"]=report["request_start_from_launch_ms"]+ttft
                 if a.early_token_delivery:
                     report["early_token_delivery"]=delivery
+                    report["early_token_launch_ms"]=delivery.get("launch_ms")
                     report["early_token_delivery_observed"]=bool(delivery and tokens and tokens[0]==delivery["token"] and
                         not replay_remaining and delivery["launch_ms"]<report["ready_ms"])
                     if not report["early_token_delivery_observed"]:

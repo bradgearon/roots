@@ -623,7 +623,9 @@ struct raw_tensor_observer {
         return true;
     }
     void queue_gpu(const std::shared_future<early_embedding_result>& previous){
-        if(!previous.valid()||gpu_chain.empty())return;
+        // The last CPU stage must have been admitted, not just an earlier
+        // ready stage under adaptive out-of-order storage publication.
+        if(!previous.valid()||gpu_chain.empty()||(!chain.empty()&&!chain.back().task.valid()))return;
         std::lock_guard<std::mutex> lock(gpu_mutex);
         const auto pending=dependencies.ranges_pending();
         while(gpu_queued<gpu_chain.size()&&gpu_chain[gpu_queued].pending.empty()&&pending){
@@ -633,6 +635,7 @@ struct raw_tensor_observer {
         }
         if(gpu_queued&&!gpu_worker.valid()){
             gpu_worker=std::async(std::launch::async,[this,previous]{
+                previous.wait(); // never block the storage publication callback
                 for(size_t i=0;;++i){
                     {
                         std::unique_lock<std::mutex> lock(gpu_mutex);
@@ -660,6 +663,9 @@ struct raw_tensor_observer {
     static bool publish(void* opaque,size_t id) noexcept {
         try {
             auto& self=*static_cast<raw_tensor_observer*>(opaque);
+            // Reserved failure-drain notification from the backend. The
+            // outer device lock must be released before this call.
+            if(id==SIZE_MAX){self.finish_gpu_worker();return true;}
             const auto before=self.dependencies.ready();
             self.dependencies.publish(id);
             if(self.dependencies.ready()!=before){
@@ -730,6 +736,7 @@ struct raw_tensor_observer {
             // CPU work, and never jump a failed or unready stage.
             if(enabled("WDS_NVME_EARLY_GPU_WORKER"))self.queue_gpu(previous);
             else if(!self.gpu_chain.empty()&&previous.valid()&&
+               (self.chain.empty()||self.chain.back().task.valid())&&
                previous.wait_for(std::chrono::seconds(0))==std::future_status::ready&&
                self.dependencies.ranges_pending()>0){
                 for(size_t i=0;i<self.gpu_chain.size();++i){
