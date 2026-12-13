@@ -5,12 +5,17 @@ set(old [=[    ~ggml_backend_cuda_buffer_context() {
         CUDA_CHECK(cudaFree(dev_ptr));
     }]=])
 set(new [=[    size_t roots_reserved=0;
+    roots_weight_pool* roots_pool=nullptr;
+    CUmemGenericAllocationHandle roots_handle{};
     bool roots_mapped=false;
 
     ~ggml_backend_cuda_buffer_context() {
         if(roots_reserved){
             ggml_cuda_set_device(device);
-            if(roots_mapped)CU_CHECK(cuMemUnmap(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
+            if(roots_mapped){
+                CU_CHECK(cuMemUnmap(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
+                if(roots_pool)roots_weight_pool_discard(roots_pool,roots_handle,roots_reserved);
+            }
             CU_CHECK(cuMemAddressFree(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
         }else{
             CUDA_CHECK(cudaFree(dev_ptr));
@@ -21,6 +26,13 @@ if(found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA buffer destructor changed")
 endif()
 string(REPLACE "${old}" "${new}" source "${source}")
+# Forward declarations must follow CUDA headers, before buffer context.
+set(marker "struct ggml_backend_cuda_buffer_context {")
+string(FIND "${source}" "${marker}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA buffer context changed")
+endif()
+string(REPLACE "${marker}" "struct roots_weight_pool;\nstatic void roots_weight_pool_discard(roots_weight_pool*, CUmemGenericAllocationHandle, size_t);\n${marker}" source "${source}")
 string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")
