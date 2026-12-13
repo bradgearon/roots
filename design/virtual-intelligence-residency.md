@@ -102,3 +102,21 @@ through HTTP, independently evicting active layer weights, and predictive
 inference hydration remain separate work. The latest 35.757 ms
 nonstorage residual does not justify introducing unsafe concurrent
 initialization solely for the earlier 290 ms estimate.
+
+## Actual resident-model prefetch (explicit GPU experiment)
+
+The latest synthetic preparation took 1433.223 ms before a 1021.914 ms
+actual model load. Instead, prefetch one real GGUF with the existing
+fast native GPU publication loader, keep its inference context alive,
+and route demand to that same owner. No synthetic fill or byte readback.
+
+    python tests/vulkan-server-residency-check.py --engine <llama-server.exe> --model <GGUF> --device Vulkan0 --fast --gpu-publication-cache --resident-prefetch
+
+This mode starts only its own authenticated loopback server, disables
+idle unload, waits for real model readiness, holds it for a configurable
+interval, then runs three equal deterministic requests. It requires
+complete admitted unbuffered accounting, actual GPU publication, a
+dedicated transfer queue, token parity, and unchanged storage counters
+across demand. Preparation and request timing are separate. The test
+terminates its own process afterward. It is explicit eager prefetch,
+not an automatic predictor or live concurrent paging implementation.

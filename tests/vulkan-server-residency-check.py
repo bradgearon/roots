@@ -70,8 +70,12 @@ def main():
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--prewarm-buffer-bytes",help="CSV exact prior weight buffer capacities, prepare before initial model load; requires --fast --gpu-publication-cache.")
     p.add_argument("--gpu-publication-cache",action="store_true",help="Require actual GPU publication and staging reuse across warm and expired wakes; RAM ring remains device-owned after weight-pool expiry.")
+    p.add_argument("--resident-prefetch",action="store_true",help="Load real weights once before demand; keep the same inference server ready, without idle unload.")
+    p.add_argument("--prefetch-hold-seconds",type=float,default=2.0)
     p.add_argument("--fast",action="store_true",help="No-readback performance run; not full byte qualification")
     opt=p.parse_args()
+    if opt.resident_prefetch and (not opt.fast or not opt.gpu_publication_cache or opt.prewarm_buffer_bytes or not 0<=opt.prefetch_hold_seconds<=120):
+        p.error("--resident-prefetch requires --fast --gpu-publication-cache, no synthetic prewarm, and hold 0..120 s")
     if opt.prewarm_buffer_bytes and (not opt.fast or not opt.gpu_publication_cache or not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*){0,255}",opt.prewarm_buffer_bytes)):
         p.error("--prewarm-buffer-bytes requires --fast --gpu-publication-cache and positive decimal byte capacities")
     if (not re.fullmatch(r"Vulkan\d+",opt.device) or not 1<=opt.pool_mib<=65536
@@ -108,14 +112,17 @@ def main():
         env["WDS_NVME_INFLIGHT_MIB"]=str(budget_mib)
         env.setdefault("WDS_NVME_CHUNK_KIB","65536")
         env.setdefault("WDS_NVME_QUEUE_DEPTH","4")
+    if opt.resident_prefetch:
+        env["WDS_NVME_SERVER_POOL_MIB"]="0"
+        env.pop("WDS_NVME_SERVER_WARM_SECONDS",None)
     args=[str(exe),"-m",str(model),"--host","127.0.0.1","--port",str(opt.port),
           "--api-key",secret,"--load-mode","mmap","-ngl","all","--device",opt.device,
           "--split-mode","none","--main-gpu","0","--fit","off","--no-warmup",
           "--ctx-size","2048","--parallel","1","--cache-ram","0","--spec-type","none",
-          "--sleep-idle-seconds",str(opt.idle_seconds),"--no-webui"]
+          "--sleep-idle-seconds",str(-1 if opt.resident_prefetch else opt.idle_seconds),"--no-webui"]
     report={"engine":str(exe),"model":str(model),"pool_mib":opt.pool_mib,
             "idle_seconds":opt.idle_seconds,"warm_seconds":opt.warm_seconds,"fast":opt.fast,
-            "inflight_budget_mib":budget_mib,"gpu_publication_cache_requested":opt.gpu_publication_cache,
+            "inflight_budget_mib":budget_mib,"gpu_publication_cache_requested":opt.gpu_publication_cache,"resident_prefetch":opt.resident_prefetch,
             "qualified":False,"fast_observed":False,"native_p2p_qualified":False,"log":str(log)}
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(route,payload=None,timeout=2):
@@ -159,64 +166,87 @@ def main():
             report["initial_ready_ms"]=1000*(time.monotonic()-start)
             if request("props").get("is_sleeping"):
                 raise RuntimeError("Server entered sleep before initial decode; increase --idle-seconds")
-            report["initial"]=complete()
-            print("Waiting for first idle park",flush=True)
-            park1=wait_event("parked",1)
-            wait_for(lambda:request("props").get("is_sleeping") is True,10,"first sleeping state")
-            report["first_park"]=park1
-            if not 0<park1["retained_bytes"]<=opt.pool_mib*2**20:
-                raise RuntimeError("First park did not retain bounded GPU capacity")
-            report["warm_wake"]=complete()
-            wake1=wait_event("woke",1)
-            report["first_wake"]=wake1
-            if wake1["hits"]<=park1["hits"] or wake1["reused_bytes"]<=park1["reused_bytes"]:
-                raise RuntimeError("Warm wake did not reuse GPU allocations")
-            print("Waiting for second park and retention expiry",flush=True)
-            park2=wait_event("parked",2)
-            expired=wait_event("idle_expired",1)
-            report["second_park"]=park2;report["expiry"]=expired
-            if expired["hits"]!=park2["hits"] or expired["retained_bytes"]!=0 or expired["evicted_bytes"]<park2["retained_bytes"]:
-                raise RuntimeError("Idle expiry did not trim retained capacity")
-            wait_for(lambda:request("props").get("is_sleeping") is True,10,"expired sleeping state")
-            report["expired_wake"]=complete()
-            wake2=wait_event("woke",2)
-            report["second_wake"]=wake2
-            if wake2["hits"]!=expired["hits"] or wake2["fresh_bytes"]<=expired["fresh_bytes"]:
-                raise RuntimeError("Expired wake unexpectedly reused released allocations")
-            raw=read_log()
-            # The first park terminates the initial load. Each woke
-            # marker terminates one subsequent model load.
-            markers=list(re.finditer(r"WDS Vulkan server residency: event=(parked|woke|idle_expired)\b[^\r\n]*",raw))
-            boundaries=[m.end() for m in markers if m[1] in ("parked","woke")]
-            first=next(m for m in markers if m[1]=="parked")
-            wakes=[m for m in markers if m[1]=="woke"]
-            if len(wakes)!=2: raise RuntimeError("Unexpected additional wake")
-            reports=[storage(raw[:first.start()]),
-                     storage(raw[first.end():wakes[0].start()]),
-                     storage(raw[wakes[0].end():wakes[1].start()])]
-            report["loads"]=reports
-            n=reports[0]["candidate_bytes"]
-            clean=all(good_storage(r,not opt.fast,n,budget_mib*2**20) for r in reports)
-            hits=(len(reports[0]["metadata_cache"])==1
-                  and reports[0]["metadata_cache"][0].get("metadata_hit")==0
-                  and all(len(r["metadata_cache"])==1 and r["metadata_cache"][0].get("metadata_hit")==1
-                          and r["metadata_cache"][0].get("vocab_hit")==1 for r in reports[1:]))
-            parity=report["initial"]["tokens"]==report["warm_wake"]["tokens"]==report["expired_wake"]["tokens"]
-            report["identical_tokens"]=parity;report["full_weight_coverage"]=clean
-            report["metadata_hits"]=hits
-            cache_ok=True
-            if opt.gpu_publication_cache:
-                details=[row for r in reports for row in r["gpu_publication_details"]]
-                prewarm_rows=fields(raw,"WDS Vulkan pool prewarm: ")
-                report["prewarm"]=prewarm_rows
-                prewarm_ok=(not opt.prewarm_buffer_bytes or (len(prewarm_rows)==1 and int(prewarm_rows[0].get("bytes",0))==sum(map(int,opt.prewarm_buffer_bytes.split(","))) and park1["hits"]==len(opt.prewarm_buffer_bytes.split(",")) and park1["misses"]==0))
-                cache_ok=(prewarm_ok and all(r["gpu_publication_bytes"]>0 and r["gpu_publication_details"] for r in reports)
-                          and bool(details) and all(row.get("cache_enabled")=="1" and row.get("dedicated_transfer")=="1" for row in details)
-                          and details[0].get("cache_hit")==("1" if opt.prewarm_buffer_bytes else "0") and all(row.get("cache_hit")=="1" for row in details[1:]))
-                report["gpu_ingress_cache_observed"]=cache_ok
-            success=clean and hits and parity and cache_ok
-            report["qualified"]=success and not opt.fast
-            report["fast_observed"]=success and opt.fast
+            if opt.resident_prefetch:
+                # The server owns the actual loaded model and context.
+                # No synthetic bytes or second load are needed at demand.
+                before=storage(read_log())
+                report["prefetch_ms"]=report["initial_ready_ms"]
+                report["prefetch_storage"]=before
+                time.sleep(opt.prefetch_hold_seconds)
+                if proc.poll() is not None or request("health").get("status")!="ok" or request("props").get("is_sleeping"):
+                    raise RuntimeError("Prefetched server did not remain ready")
+                report["requests"]=[complete(),complete(),complete()]
+                after=storage(read_log())
+                report["after_requests_storage"]=after
+                unchanged=before==after
+                parity=all(r["tokens"]==report["requests"][0]["tokens"] for r in report["requests"])
+                clean=(good_storage(before,False,budget=budget_mib*2**20)
+                       and before["gpu_publication_bytes"]>0
+                       and bool(before["gpu_publication_details"])
+                       and all(row.get("dedicated_transfer")=="1" for row in before["gpu_publication_details"]))
+                report["no_weight_reload"]=unchanged
+                report["identical_tokens"]=parity
+                report["full_weight_coverage"]=clean
+                report["fast_observed"]=clean and unchanged and parity
+            else:
+                report["initial"]=complete()
+                print("Waiting for first idle park",flush=True)
+                park1=wait_event("parked",1)
+                wait_for(lambda:request("props").get("is_sleeping") is True,10,"first sleeping state")
+                report["first_park"]=park1
+                if not 0<park1["retained_bytes"]<=opt.pool_mib*2**20:
+                    raise RuntimeError("First park did not retain bounded GPU capacity")
+                report["warm_wake"]=complete()
+                wake1=wait_event("woke",1)
+                report["first_wake"]=wake1
+                if wake1["hits"]<=park1["hits"] or wake1["reused_bytes"]<=park1["reused_bytes"]:
+                    raise RuntimeError("Warm wake did not reuse GPU allocations")
+                print("Waiting for second park and retention expiry",flush=True)
+                park2=wait_event("parked",2)
+                expired=wait_event("idle_expired",1)
+                report["second_park"]=park2;report["expiry"]=expired
+                if expired["hits"]!=park2["hits"] or expired["retained_bytes"]!=0 or expired["evicted_bytes"]<park2["retained_bytes"]:
+                    raise RuntimeError("Idle expiry did not trim retained capacity")
+                wait_for(lambda:request("props").get("is_sleeping") is True,10,"expired sleeping state")
+                report["expired_wake"]=complete()
+                wake2=wait_event("woke",2)
+                report["second_wake"]=wake2
+                if wake2["hits"]!=expired["hits"] or wake2["fresh_bytes"]<=expired["fresh_bytes"]:
+                    raise RuntimeError("Expired wake unexpectedly reused released allocations")
+                raw=read_log()
+                # The first park terminates the initial load. Each woke
+                # marker terminates one subsequent model load.
+                markers=list(re.finditer(r"WDS Vulkan server residency: event=(parked|woke|idle_expired)\b[^\r\n]*",raw))
+                boundaries=[m.end() for m in markers if m[1] in ("parked","woke")]
+                first=next(m for m in markers if m[1]=="parked")
+                wakes=[m for m in markers if m[1]=="woke"]
+                if len(wakes)!=2: raise RuntimeError("Unexpected additional wake")
+                reports=[storage(raw[:first.start()]),
+                         storage(raw[first.end():wakes[0].start()]),
+                         storage(raw[wakes[0].end():wakes[1].start()])]
+                report["loads"]=reports
+                n=reports[0]["candidate_bytes"]
+                clean=all(good_storage(r,not opt.fast,n,budget_mib*2**20) for r in reports)
+                hits=(len(reports[0]["metadata_cache"])==1
+                      and reports[0]["metadata_cache"][0].get("metadata_hit")==0
+                      and all(len(r["metadata_cache"])==1 and r["metadata_cache"][0].get("metadata_hit")==1
+                              and r["metadata_cache"][0].get("vocab_hit")==1 for r in reports[1:]))
+                parity=report["initial"]["tokens"]==report["warm_wake"]["tokens"]==report["expired_wake"]["tokens"]
+                report["identical_tokens"]=parity;report["full_weight_coverage"]=clean
+                report["metadata_hits"]=hits
+                cache_ok=True
+                if opt.gpu_publication_cache:
+                    details=[row for r in reports for row in r["gpu_publication_details"]]
+                    prewarm_rows=fields(raw,"WDS Vulkan pool prewarm: ")
+                    report["prewarm"]=prewarm_rows
+                    prewarm_ok=(not opt.prewarm_buffer_bytes or (len(prewarm_rows)==1 and int(prewarm_rows[0].get("bytes",0))==sum(map(int,opt.prewarm_buffer_bytes.split(","))) and park1["hits"]==len(opt.prewarm_buffer_bytes.split(",")) and park1["misses"]==0))
+                    cache_ok=(prewarm_ok and all(r["gpu_publication_bytes"]>0 and r["gpu_publication_details"] for r in reports)
+                              and bool(details) and all(row.get("cache_enabled")=="1" and row.get("dedicated_transfer")=="1" for row in details)
+                              and details[0].get("cache_hit")==("1" if opt.prewarm_buffer_bytes else "0") and all(row.get("cache_hit")=="1" for row in details[1:]))
+                    report["gpu_ingress_cache_observed"]=cache_ok
+                success=clean and hits and parity and cache_ok
+                report["qualified"]=success and not opt.fast
+                report["fast_observed"]=success and opt.fast
         except (RuntimeError,OSError,ValueError,KeyError,StopIteration) as e:
             report["error"]=str(e).replace(secret,"[redacted]")
             report["failure_tail"]=[x.replace(secret,"[redacted]") for x in read_log().splitlines()[-100:]]
@@ -227,6 +257,8 @@ def main():
                 except subprocess.TimeoutExpired: proc.kill();proc.wait()
             report["owned_process_exited"]=proc.poll() is not None
     report["note"]="Pool trim reports released GGML allocations, not independently measured free VRAM. Existing Astro pressure unload still requires process termination. Slot/KV state is not retained by sleep."
+    if opt.resident_prefetch:
+        report["note"]="Explicit real-model prefetch, same owned process, no byte readback or synthetic data. No speculative model selection or physical peer DMA claim."
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))
     print("Report:",folder/"report.json")
