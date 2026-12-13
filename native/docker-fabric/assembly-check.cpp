@@ -81,5 +81,22 @@ int main(){
     rejects([]{compile("batch.submit",mib);});
     rejects([]{compile("alloc x 1\nbatch.begin\nfill x 1",mib);});
     rejects([]{compile("batch.begin\nbatch.begin",mib);});
-    std::cout<<"container assembly, graph, publication, version, segment and batch contract passed\n";
+    auto regs=compile("alloc x 1\nfill x 7\nreduce.range x 0 8 r0\nreg.add r1 r0 r0\nexec.reg.range x 4 8 add r1\nreduce x r2\nfree x\nreturn r2",2*mib);
+    require(regs.peak_bytes==mib+register_bytes&&regs.commands[2].rd==0&&regs.commands[3].rd==1&&regs.commands[4].ra==1);
+    auto rg=graph(regs);
+    require(rg.wave[3]>rg.wave[2]&&rg.wave[4]>rg.wave[3]&&rg.wave[5]>rg.wave[4]&&rg.wave[7]>rg.wave[5]);
+    rejects([]{compile("alloc x 1\nfill x 7\nreduce x r0\nfree x",mib);});
+    rejects([]{compile("return r0",mib);});
+    rejects([]{compile("reg.add r0 r1 r2",mib);});
+    rejects([]{compile("alloc x 1\nfill x 7\nreduce x r0\nreduce x r0\nfree x",2*mib);});
+    rejects([]{compile("alloc x 1\nreduce x r0\nfree x",2*mib);});
+    rejects([]{compile("alloc x 1\nfill x 7\nbatch.begin\nreduce x r0\nbatch.submit\nfree x",2*mib);});
+    rejects([&]{compile("acquire x data\nreduce x r0\nexec.reg x add r0\nrelease x",2*mib,&shared);});
+    rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\nreduce x r0\nexec.reg.range x 0 4 mul r0\ncommit x",65*mib,&chunks);});
+    rejects([]{
+        std::string s="alloc x 1\nfill x 1\nreduce x r0\n";
+        for(size_t i=1;i<=register_count;++i)s+="reg.add r"+std::to_string(i)+" r0 r0\n";
+        compile(s+"free x",2*mib);
+    });
+    std::cout<<"container assembly, graph, publication, version, segment, batch and register contract passed\n";
 }
