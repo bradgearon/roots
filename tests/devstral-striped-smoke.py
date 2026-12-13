@@ -101,6 +101,7 @@ def main():
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
+    p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup; does not dispatch early inference")
     p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
     p.add_argument("--inference-timestamps",action="store_true",help="Bounded GPU compute and DMA timestamps")
     p.add_argument("--auto-retained",action="store_true",help="Cap execution pool and retained weights using actual free VRAM")
@@ -140,6 +141,8 @@ def main():
                      (a.host_visible_vram=="default" and not a.mapped_gpu and not a.normal_engine))
     if a.shared_storage and (not native or a.normal_engine or not a.striped_cpu or a.original_host or a.mapped_gpu or a.gpu_layers=="0"):
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
+    if a.early_range_acquire and not a.shared_storage:
+        p.error("--early-range-acquire requires --shared-storage")
     if a.shared_storage: a.parallel_host=True
     if a.threads_batch is None: a.threads_batch=a.threads
     if not 0<=a.threads_batch<=1024 or not 0<=a.threads<=1024:
@@ -256,6 +259,7 @@ def main():
                WDS_NVME_AUTO_ROLLING_MIB=str(a.auto_rolling_mib))
     env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
     env["WDS_NVME_SHARED_STORAGE"]="1" if a.shared_storage else "0"
+    env["WDS_NVME_EARLY_RANGE_ACQUIRE"]="1" if a.early_range_acquire else "0"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -534,6 +538,22 @@ def main():
     report["host_storage_rows"]=re.findall(r"roots host storage: ([^\r\n]+)",text)
     report["load_order_rows"]=re.findall(r"roots startup order: ([^\r\n]+)",text)
     report["shared_storage_requested"]=a.shared_storage
+    report["early_range_acquire_requested"]=a.early_range_acquire
+    report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
+        re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]
+    report["early_range_acquire_rows"]=[
+        dict(acquired=int(n),pending_at_first=int(pending),first_compute_ms=float(first),
+             last_compute_ms=float(last),handoff_ms=float(handoff),early_graph=int(graph))
+        for n,pending,first,last,handoff,graph in re.findall(
+            r"roots early range acquire: acquired=(\d+) pending_at_first=(\d+) first_compute_ms=([\d.]+) last_compute_ms=([\d.]+) handoff_ms=([\d.]+) early_graph=([01])",text)]
+    report["range_dependencies_observed"]=bool(report["range_dependency_rows"]) and all(
+        r["host_visible"]+r["gpu_retired"]==r["compute_visible"] for r in report["range_dependency_rows"])
+    report["early_range_acquire_observed"]=bool(report["early_range_acquire_rows"]) and report["range_dependencies_observed"] and all(
+        r["acquired"]>0 for r in report["early_range_acquire_rows"])
+    report["early_range_pending_observed"]=any(r["pending_at_first"]>0 for r in report["early_range_acquire_rows"])
+    if a.early_range_acquire and not report["early_range_acquire_observed"]:
+        report["fast_observed"]=False
+        report["early_range_acquire_warning"]="Requested range-level compute acquisition was not qualified."
     report["shared_storage_rows"]=re.findall(r"roots shared storage: ([^\r\n]+)",text)
     report["shared_readiness_timing_rows"]=re.findall(r"roots shared readiness timing: ([^\r\n]+)",text)
     report["shared_storage_fallback_rows"]=re.findall(r"roots shared storage fallback: ([^\r\n]+)",text)

@@ -237,8 +237,39 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         std::vector<bool> host_domains;
         if(host_count)for(const auto& range:plan)host_domains.push_back(range.host_dest!=nullptr);
         publication_gate dependencies(std::move(host_domains));
+        // Opt-in qualification of range-level compute visibility. Keep the
+        // default single final handoff for throughput; this probe deliberately
+        // waits for individual acquire fences. No graph runs under this lock.
+        const char* early_env=std::getenv("WDS_NVME_EARLY_RANGE_ACQUIRE");
+        const bool early_acquire=host_count&&early_env&&std::strcmp(early_env,"1")==0;
+        auto handoff=[&](){
+            const VkFence native_fence=static_cast<VkFence>(fence);
+            if(vkResetFences(static_cast<VkDevice>(dev->device),1,&native_fence)!=VK_SUCCESS)
+                throw std::runtime_error("compute queue handoff reset failed");
+            vk::SubmitInfo signal{};signal.signalSemaphoreCount=1;signal.pSignalSemaphores=&semaphore;
+            transfer.handle->submit(signal,{});
+            vk::PipelineStageFlags stage=vk::PipelineStageFlagBits::eAllCommands;
+            vk::SubmitInfo acquire{};acquire.waitSemaphoreCount=1;acquire.pWaitSemaphores=&semaphore;acquire.pWaitDstStageMask=&stage;
+            compute.handle->submit(acquire,fence);
+            if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
+                throw std::runtime_error("compute queue handoff failed");
+        };
+        size_t early_count=0,pending_at_first=0;
+        double first_compute_ms=0,last_compute_ms=0,early_handoff_ms=0;
         range_retired_callback on_retired;
-        if(host_count)on_retired=[&](size_t id,bool host){dependencies.retire(id,host);};
+        if(host_count)on_retired=[&](size_t id,bool host){
+            dependencies.retire(id,host);
+            if(!host&&early_acquire){
+                const auto begin=std::chrono::steady_clock::now();
+                handoff();
+                dependencies.acquire(id);
+                const auto now=std::chrono::steady_clock::now();
+                last_compute_ms=std::chrono::duration<double,std::milli>(now-start).count();
+                early_handoff_ms+=std::chrono::duration<double,std::milli>(now-begin).count();
+                if(!early_count){first_compute_ms=last_compute_ms;pending_at_first=dependencies.snapshot().pending;}
+                ++early_count;
+            }
+        };
         gpu_ingress_result result(address{});
         if(prewarm)result=context->ring->prewarm_native_ranges(plan,device_fill);
         else{
@@ -274,24 +305,21 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
         // Concurrent sharing handles ownership; this semaphore handles
         // memory availability/visibility between queues.
         const auto handoff_start=std::chrono::steady_clock::now();
-        vk::SubmitInfo signal{};signal.signalSemaphoreCount=1;signal.pSignalSemaphores=&semaphore;
-        transfer.handle->submit(signal,{});
-        vk::PipelineStageFlags stage=vk::PipelineStageFlagBits::eAllCommands;
-        vk::SubmitInfo acquire{};acquire.waitSemaphoreCount=1;acquire.pWaitSemaphores=&semaphore;acquire.pWaitDstStageMask=&stage;
-        compute.handle->submit(acquire,fence);
-        const VkFence native_fence=static_cast<VkFence>(fence);
-        if(vkWaitForFences(static_cast<VkDevice>(dev->device),1,&native_fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)
-            throw std::runtime_error("compute queue handoff failed");
+        handoff();
         if(host_count){
             const auto before=dependencies.snapshot();
-            if(before.pending || before.visible!=host_count || before.retired!=count)
+            if(before.pending || before.visible!=host_count+early_count ||
+                early_count>count || before.retired!=count-early_count ||
+                (early_acquire&&early_count!=count))
                 throw std::runtime_error("mixed publication dependency retirement mismatch");
-            for(size_t i=0;i<plan.size();++i)if(!plan[i].host_dest)dependencies.acquire(i);
+            if(!early_acquire)for(size_t i=0;i<plan.size();++i)if(!plan[i].host_dest)dependencies.acquire(i);
             const auto after=dependencies.snapshot();
             if(after.visible!=plan.size() || after.pending || after.retired)
                 throw std::runtime_error("mixed publication dependency acquire mismatch");
             std::fprintf(stderr,"roots range dependencies: host_visible=%zu gpu_retired=%zu compute_visible=%zu early_graph=0\n",
-                before.visible,before.retired,after.visible);
+                host_count,count,after.visible);
+            if(early_acquire)std::fprintf(stderr,"roots early range acquire: acquired=%zu pending_at_first=%zu first_compute_ms=%.3f last_compute_ms=%.3f handoff_ms=%.3f early_graph=0\n",
+                early_count,pending_at_first,first_compute_ms,last_compute_ms,early_handoff_ms);
             uint64_t expected=0;for(size_t j=0;j<host_count;++j)expected+=hosts[j].bytes;
             if(result.host_bytes!=expected||result.published_ranges!=plan.size())
                 throw std::runtime_error("shared RootsMap publication incomplete");

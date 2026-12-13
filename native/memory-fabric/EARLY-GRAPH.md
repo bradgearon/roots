@@ -10,8 +10,13 @@ initial loading finishes.
   dependency set without waiting for unrelated ranges. Its CPU contract
   exercises execution of a first segment while a later range is pending.
 * The existing mixed Vulkan route uses this gate to validate actual range
-  retirements and final compute acquire. The device mutex and final handoff
-  still surround the synchronous loader. No early llama graph is dispatched.
+  retirements and final compute acquire. An opt-in qualification mode
+  (`--early-range-acquire` on the Devstral smoke test) performs a real
+  transfer-to-compute semaphore handoff on each retired GPU range. It
+  records the number of pending ranges at the first acquire and handoff
+  timings; it deliberately waits on each acquire fence, so compare the
+  performance with the default single handoff. The device mutex still
+  surrounds the synchronous loader. No early llama graph is dispatched.
 * The optional CUDA destination contract supports ordered pieces into an
   existing CUDA allocation and a stream event dependency. It is not yet
   connected to the Windows striped reader or ggml CUDA backend. No GPUDirect
