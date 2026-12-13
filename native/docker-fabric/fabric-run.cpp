@@ -119,7 +119,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
                 metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
                        <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
-                if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8";
+                if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:8*dispatched);
                 break;
             }
             case ca::op::gemm:{
