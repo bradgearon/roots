@@ -12,7 +12,26 @@ if(MSVC)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 find_package(Threads REQUIRED)
-add_executable(rfc-plan rfc-plan.cpp)
+# Make generator implementation inputs explicit: MSBuild's incremental
+# header tracking can be stale across checkouts/shared drives.
+set(rfc_compiler_headers
+  "${CMAKE_CURRENT_SOURCE_DIR}/aot-cpu-x64.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/aot-graph-fusion.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/execution-graph.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/container-assembly.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../memory-fabric/fabric-assembly.h")
+# A content fingerprint changes the compiler's command line even if a
+# checkout preserves timestamps, and independently invalidates the output.
+set(rfc_compiler_inputs "${CMAKE_CURRENT_SOURCE_DIR}/rfc-plan.cpp" ${rfc_compiler_headers})
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${rfc_compiler_inputs})
+set(rfc_compiler_digest "")
+foreach(input IN LISTS rfc_compiler_inputs)
+  file(SHA256 "${input}" input_hash)
+  string(APPEND rfc_compiler_digest "${input_hash}")
+endforeach()
+string(SHA256 rfc_compiler_digest "${rfc_compiler_digest}")
+add_executable(rfc-plan rfc-plan.cpp ${rfc_compiler_headers})
+target_compile_definitions(rfc-plan PRIVATE ROOTS_RFC_COMPILER_FINGERPRINT="${rfc_compiler_digest}")
 add_executable(fabric-run fabric-run.cpp)
 function(roots_link_runtime target)
   target_link_libraries(${target} PRIVATE Threads::Threads)
@@ -56,7 +75,7 @@ if(NOT EXISTS "${program_path}")
 endif()
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/rfc-embedded-plan.h")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt"
-  CONTENT "${program_path}\n${ROOTS_BUDGET_MIB}\n${ROOTS_BACKEND}\n${ROOTS_OPT}\n${rfc_kind}\n")
+  CONTENT "${program_path}\n${ROOTS_BUDGET_MIB}\n${ROOTS_BACKEND}\n${ROOTS_OPT}\n${rfc_kind}\n${rfc_compiler_digest}\n")
 set(specializations "${CMAKE_CURRENT_BINARY_DIR}/rfc-specializations.txt")
 option(ROOTS_NATIVE_CPU "Emit direct x64 machine code for compiled RAM affine commands" ON)
 set(cpu_outputs)
@@ -86,7 +105,7 @@ add_custom_command(OUTPUT "${generated}" "${specializations}" ${cpu_outputs}
   ${cpu_publish}
   COMMAND ${CMAKE_COMMAND} -E rename "${specializations}.tmp" "${specializations}"
   COMMAND ${CMAKE_COMMAND} -E rename "${generated}.tmp" "${generated}"
-  DEPENDS rfc-plan "${program_path}" "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt" "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu-options.txt"
+  DEPENDS rfc-plan ${rfc_compiler_inputs} "${program_path}" "${CMAKE_CURRENT_BINARY_DIR}/rfc-options.txt" "${CMAKE_CURRENT_BINARY_DIR}/rfc-cpu-options.txt"
   VERBATIM)
 add_custom_target(rfc-plan-generated DEPENDS "${generated}" "${specializations}" ${cpu_outputs})
 set(rfc_targets rfc-library)
