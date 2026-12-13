@@ -14,6 +14,7 @@ import pathlib
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import numpy as np
@@ -279,8 +280,13 @@ class TTS:
                 ([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",codec,"--stack","codec","--codes","--rows",frames,"--output",cp],"codec-plan"),
                 ([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,"--upsample","--rows",frames,"--output",dp],"dac-plan")
             ]:
+                print("qwen_tts_plan_started="+name,flush=True)
                 with (work/(name+".log")).open("wb") as log:
-                    subprocess.run([str(x) for x in command],check=True,stdout=log,stderr=subprocess.STDOUT)
+                    result=subprocess.run([str(x) for x in command],stdout=log,stderr=subprocess.STDOUT)
+                if result.returncode:
+                    print(f"qwen_tts_plan_failed={name} exit={result.returncode}",flush=True)
+                    result.check_returncode()
+                print("qwen_tts_plan_ready="+name,flush=True)
             print("qwen_tts_startup_stage=codec_graph",flush=True)
             self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log"))
             print("qwen_tts_startup_stage=dac_graph",flush=True)
