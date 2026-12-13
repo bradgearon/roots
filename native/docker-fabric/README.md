@@ -594,3 +594,48 @@ v0.9 RTX 5080 baseline: nine jobs passed, a 64 MiB/1024-region reduction
 into a register reported 0.072041 ms, all intermediate register readbacks
 were zero, and a sparse transaction committed while preserving untouched
 segments. v0.10 hardware results remain pending.
+
+## Native executables (RFA-AOT1)
+
+The first host-native compiler validates RFA and computes its dependency plan
+at build time, emits a typed C++ plan initializer, and links the existing
+standalone execution runtime into an ordinary Windows x64 PE executable or
+Linux ELF executable. No external RFA file, Docker, Python, or separately
+installed Roots runner is required on the execution machine. Python and CMake
+are build tools only. Windows MSVC builds use the static CRT; Linux builds use
+the system C++ runtime. CUDA programs dynamically load the installed NVIDIA
+driver (System32 nvcuda.dll on Windows) and retain existing PTX JIT, register,
+batch and stream-graph execution. No silent RAM fallback.
+
+From the repo root with Visual Studio 2022 C++ tools, CMake and Python:
+
+    python native/docker-fabric/rfc.py native/docker-fabric/graph-smoke.rfa --gpu cuda --budget-mib 4 -o build/roots-graph.exe
+    .\build\roots-graph.exe --info
+    .\build\roots-graph.exe
+
+For GPU-free qualification, use --gpu ram and a different output filename.
+On Linux use the same command with an extensionless output, then execute it.
+--info never initializes CUDA. --force explicitly allows replacing an existing
+executable after a successful build. The CLI's no-clobber mode requires a
+destination filesystem supporting hard links.
+
+Direct CMake build and qualification (GPU-free default):
+
+    cmake -S native/docker-fabric -B build/rfc -DROOTS_BACKEND=ram -DCMAKE_BUILD_TYPE=Release
+    cmake --build build/rfc --config Release
+    ctest --test-dir build/rfc -C Release --output-on-failure
+
+Windows Visual Studio output: build/rfc/Release/rfc-program.exe.
+Linux single-config output: build/rfc/rfc-program.
+Set ROOTS_PROGRAM to an absolute source filename and ROOTS_BUDGET_MIB
+to the required payload budget, and ROOTS_BACKEND to cuda for GPU execution.
+The executable qualification checks source/compiled register result parity,
+success/reclamation, rejection of invalid input, and argument rejection.
+
+This is ahead-of-time assembly-plan compilation and native host packaging,
+not native CPU instruction lowering or ahead-of-time GPU machine-code
+generation. The bounded runtime still dispatches typed commands and fuses
+affine instructions. It does not support shared-owner publication or
+remote execution in packaged programs; Linux shared-owner behavior remains
+in fabric-run. Vulkan packaging, binary CUBIN generation, and Windows CUDA
+hardware acceptance remain separate milestones.
