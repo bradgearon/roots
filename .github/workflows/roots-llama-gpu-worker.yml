@@ -7,6 +7,12 @@ on:
       - 'tests/roots-llama-gpu-worker.py'
       - 'native/roots-llama/**'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Qualification set
+        type: choice
+        options: [quick, full]
+        default: quick
 permissions:
   contents: read
 concurrency:
@@ -32,6 +38,7 @@ jobs:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
           ROOTS_LLAMA_GEMMA: ${{ vars.ROOTS_LLAMA_GEMMA }}
+          ROOTS_LLAMA_SUITE: ${{ inputs.suite || 'quick' }}
           PYTHONUNBUFFERED: '1'
         run: |
           if exist "C:\Python312\python.exe" (

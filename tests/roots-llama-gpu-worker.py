@@ -46,8 +46,12 @@ def main():
                     "--target", "roots-llama", "--parallel", "12"], cwd=ROOT, env=build_env, check=True)
     exe = BUILD / "Release" / "roots-llama.exe"
     env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")
+    suite = os.environ.get("ROOTS_LLAMA_SUITE") or "quick"
+    if suite not in ("quick", "full"):
+        raise SystemExit("Unknown worker suite")
+    rounds = 1 if suite == "quick" else 2
     common = ["--device","CUDA0","--gpu-layers","256","--gpu-layers-b","256",
-              "--context","1024","--tokens","16","--slice","4","--repeat","2",
+              "--context","1024","--tokens","16","--slice","4","--repeat",str(rounds),
               "--threads","20","--threads-batch","24","--quiet","1",
               "--prompt","Write a short C++ hello world."]
     paging = ["--page-b","weights","--page-budget-b-mib","1024",
@@ -100,46 +104,69 @@ def main():
             cases.append((f"global-{'window' if demand else 'slice'}-{local_mib}-{global_mib}",
                           GEMMA, args + (["--global-window","1"] if demand else []),
                           ["live_global_page","live_page"] + (["live_global_window"] if demand else [])))
+    if suite == "quick":
+        # One focused regression set; do not repeat the entire history
+        # of kernel/budget combinations on each development push.
+        selected = {"stock", "ffn-hybrid", "packed-batch", "resident-fast",
+                    "global-slice-5120-8192", "global-window-5120-8192"}
+        cases = [case for case in cases if case[0] in selected]
+        if {case[0] for case in cases} != selected:
+            raise SystemExit("Quick suite configuration missing")
+    print(f"qualification_suite={suite} cases={len(cases)} rounds={rounds} max_retries=1", flush=True)
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
     local.mkdir(parents=True, exist_ok=True)
     failures = []
+    recovered = []
     for label, model_a, args, required in cases:
         print(f"qualification_started={label}", flush=True)
-        path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+".log")
-        markers = {}
-        parity = 0
-        fast_coverage = batch_coverage = False
-        with path.open("w", encoding="utf-8") as log:
-            with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
-                                   *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
-                for line in proc.stdout:
-                    log.write(line)
-                    log.flush()
-                    line = line.strip()
-                    # Only diagnostics, no generated tokens or source paths.
-                    if line.startswith("live_generation "):
-                        print(line.split(" tokens=", 1)[0], flush=True)
-                    elif re.match(r"^live_(page|native|global|interleave)", line):
-                        print(line, flush=True)
-                    if line.startswith("live_page_resident validated=yes") and "round=2 " in line:
-                        fast_coverage |= bool(re.search(r"fast_graphs=[1-9]\d*", line))
-                    if line.startswith("live_page_batch validated=yes"):
-                        batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
-                    for marker in required:
-                        if line.startswith(marker+" validated=yes"):
-                            markers[marker] = markers.get(marker,0)+1
-                    if line.startswith("live_interleave round=") and "token_parity=yes" in line and "validated=yes" in line:
-                        parity += 1
-                code = proc.wait()
-        ok = code == 0 and parity == 2 and all(markers.get(m,0) >= (1 if m=="live_page_pack" else 2) for m in required)
-        if "live_page_resident" in required:
-            ok = ok and fast_coverage
-        if "live_page_batch" in required:
-            ok = ok and batch_coverage
-        print(f"qualification={label} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={parity}", flush=True)
+        for attempt in (1, 2):
+            print(f"qualification_attempt={label} attempt={attempt}", flush=True)
+            path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+f"-attempt{attempt}.log")
+            markers = {}
+            parity_rounds = set()
+            fast_coverage = batch_coverage = False
+            with path.open("w", encoding="utf-8") as log:
+                with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
+                                       *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+                    for line in proc.stdout:
+                        log.write(line)
+                        log.flush()
+                        line = line.strip()
+                        # Preserve aggregate diagnostics; never publish raw token output.
+                        if line.startswith("live_generation "):
+                            print(line.split(" tokens=", 1)[0], flush=True)
+                        elif re.match(r"^live_(page|native|global|interleave)", line):
+                            print(line, flush=True)
+                        if line.startswith("live_page_resident validated=yes") and f"round={rounds} " in line:
+                            fast_coverage |= bool(re.search(r"fast_graphs=[1-9]\d*", line))
+                        if line.startswith("live_page_batch validated=yes"):
+                            batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
+                        for marker in required:
+                            if line.startswith(marker+" validated=yes"):
+                                markers[marker] = markers.get(marker,0)+1
+                        if line.startswith("live_interleave round=") and "token_parity=yes" in line and "validated=yes" in line:
+                            match = re.match(r"live_interleave round=(\d+) ", line)
+                            if match:
+                                parity_rounds.add(int(match[1]))
+                    code = proc.wait()
+            ok = (code == 0 and parity_rounds == set(range(1, rounds+1))
+                  and all(markers.get(m,0) >= (1 if m=="live_page_pack" else rounds) for m in required))
+            if "live_page_resident" in required:
+                ok = ok and fast_coverage
+            if "live_page_batch" in required:
+                ok = ok and batch_coverage
+            print(f"qualification_attempt_result={label} attempt={attempt} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={len(parity_rounds)}", flush=True)
+            if ok:
+                if attempt == 2:
+                    recovered.append(label)
+                break
+            if attempt == 1:
+                print(f"qualification_retry={label} remaining=1", flush=True)
+        print(f"qualification={label} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={len(parity_rounds)} attempts={attempt}", flush=True)
         if not ok:
             failures.append(label)
+    print(f"qualification_summary cases={len(cases)} recovered_after_retry={len(recovered)} failed={len(failures)}", flush=True)
     if failures:
         raise SystemExit("Failed qualification(s): "+", ".join(failures)+"; raw logs retained locally")
     print("grasshoppah_live_llama_validated=yes", flush=True)

@@ -560,3 +560,17 @@ This is demand-driven cross-model reclamation, not globally optimal
 victim selection or simultaneous multi-model execution. Reports count
 window requests, pressure windows, actual reclaimed bytes and final
 per-catalog backing. The existing slice-admission mode is unchanged.
+
+### GRASSHOPPAH development qualification
+
+Pushes now run one focused six-configuration set, one interleaved
+inference round per configuration, with at most one retry of a failed
+configuration. Successful cases are not rerun. Each attempt retains a
+separate local raw log, and the summary reports recovered failures.
+Stock, hybrid FFN, packed DMA, resident fast path, and matched global
+slice/window admission are included. A manually dispatched workflow with
+suite=full retains the 24-configuration, two-round benchmark matrix for
+warm performance comparison. Build/configuration failures are not retried.
+Single-round timings are not directly comparable to prior warm-round
+results, even though the resident fast path can be exercised within the
+first round. No changes to the engine or parity requirements.
