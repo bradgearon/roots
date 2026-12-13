@@ -50,7 +50,7 @@ class live_host_ffn {
     uint64_t budget_=0,used_=0;
     std::array<uint64_t,3> host_bytes_{},device_bytes_{},fills_{},hits_{},bypasses_{};
     bool cache_failed_=false;
-    bool direct_=false,parking_=false,parked_=false;
+    bool direct_=false,parking_=false,parked_=false,adaptive_=false,round_start_parked_=false;
     uint64_t restores_=0,parks_=0,restore_bytes_=0;
     double restore_ms_=0,park_ms_=0;
     uint64_t direct_upload_=0,direct_calls_=0;
@@ -173,8 +173,8 @@ class live_host_ffn {
         return true;
     }
 public:
-    explicit live_host_ffn(int layer,uint64_t budget=0,bool direct=false,bool parking=false)
-        :layer_(layer),budget_(budget),direct_(direct),parking_(parking){}
+    explicit live_host_ffn(int layer,uint64_t budget=0,bool direct=false,bool parking=false,bool adaptive=false)
+        :layer_(layer),budget_(budget),direct_(direct),parking_(parking),adaptive_(adaptive){}
     // Must be destroyed after all graph consumers, before the model.
     // Also restores bindings during exception unwinding of construction.
     class binding_guard {
@@ -187,6 +187,13 @@ public:
     };
     // Called only at retired token-slice boundaries. Retain immutable
     // original host storage; no device-to-host writeback is required.
+    uint64_t charge()const noexcept{return used_;}
+    uint64_t backed()const{
+#ifdef ROOTS_LLAMA_WEIGHT_VMM
+        if(parking_){uint64_t total=0;for(const auto& e:cache_)total+=roots_cuda_weight_vmm_backed(e.buffer);return total;}
+#endif
+        return used_;
+    }
     void park(){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
         if(!parking_||parked_)return;
@@ -286,7 +293,7 @@ public:
         if(!sched)throw std::runtime_error("live scheduler unavailable");
         ggml_backend_sched_set_copy_callback(sched,copy,this);
     }
-    void reset_counts()noexcept{copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;restores_=parks_=restore_bytes_=0;restore_ms_=park_ms_=0;}
+    void reset_counts()noexcept{round_start_parked_=parked_;copies_={};bytes_={};host_bytes_={};device_bytes_={};fills_={};hits_={};bypasses_={};rejected_=false;direct_calls_=0;restores_=parks_=restore_bytes_=0;restore_ms_=park_ms_=0;}
     void report(const std::string& label,int round)const{
         if(!enabled())return;
         if(direct_){
@@ -295,13 +302,13 @@ public:
                 throw std::runtime_error("direct weight copy-free contract failed");
             if(parking_){
 #ifdef ROOTS_LLAMA_WEIGHT_VMM
-                if(!parked_||!parks_||!restores_||restore_bytes_!=restores_*direct_upload_||
-                   parks_!=restores_+(round==1?1:0))
+                if(restore_bytes_!=restores_*direct_upload_||
+                   parks_+uint64_t(round_start_parked_)!=restores_+uint64_t(parked_)||
+                   (!adaptive_&&(!parked_||!parks_||!restores_)))
                     throw std::runtime_error("VMM residency cycle accounting");
-                for(const auto& e:cache_)if(roots_cuda_weight_vmm_backed(e.buffer))
-                    throw std::runtime_error("VMM physical backing retained");
+                if(backed()!=(parked_?0:used_))throw std::runtime_error("VMM backing contract");
                 std::cout<<"live_vmm validated=yes model="<<label<<" round="<<round
-                    <<" reserved_bytes="<<used_<<" backed_bytes=0 parks="<<parks_
+                    <<" reserved_bytes="<<used_<<" backed_bytes="<<backed()<<" parks="<<parks_
                     <<" restores="<<restores_<<" restore_h2d_bytes="<<restore_bytes_
                     <<" restore_ms="<<restore_ms_<<" park_ms="<<park_ms_
                     <<" stable_addresses=yes"<<std::endl;

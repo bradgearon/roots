@@ -19,7 +19,8 @@ struct options {
     std::string command,map,model,device="CUDA0",prompt,map_b,model_b,trace;
     bool quiet=false;
     int layers_b=0,slice=4,stream_layer=-1,stream_layer_b=-1;
-    int stream_cache_mib=0,stream_cache_b_mib=0;
+    int stream_cache_mib=0,stream_cache_b_mib=0,shared_vmm_mib=0,stream_layer_a=-1;
+    bool adaptive_vmm=false;
     bool stream_direct=false,stream_direct_b=false,stream_park=false,stream_park_b=false;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -32,7 +33,7 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
@@ -44,6 +45,8 @@ options parse(int argc,char** argv){
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
         else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
+        else if(k=="--shared-vmm-mib")o.shared_vmm_mib=number(v,1,16384);
+        else if(k=="--stream-layer-a")o.stream_layer_a=number(v,0,255);
         else if(k=="--stream-park-b")o.stream_park_b=number(v,0,1)!=0;
         else if(k=="--stream-direct-b")o.stream_direct_b=number(v,0,1)!=0;
         else if(k=="--stream-cache-b-mib")o.stream_cache_b_mib=number(v,0,16384);
@@ -69,6 +72,15 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.shared_vmm_mib){
+#ifndef ROOTS_LLAMA_WEIGHT_VMM
+        throw std::invalid_argument("shared residency requires ROOTS_LLAMA_VMM=ON");
+#endif
+        if(o.command!="interleave"||o.device=="CPU"||!o.map.empty()||!o.map_b.empty()||
+           o.layers<=0||o.layers_b<=0||o.stream_layer_a<0||o.stream_layer_b<0||
+           o.stream_park_b||o.stream_direct_b||o.stream_cache_b_mib)
+            throw std::invalid_argument("shared VMM requires two stock dense Gemma models, explicit CUDA layers and both stream layers; omit individual cache/direct/park options");
+    }else if(o.stream_layer_a>=0)throw std::invalid_argument("stream-layer-a requires shared VMM");
     if(o.stream_park_b&&!o.stream_direct_b)throw std::invalid_argument("parking requires direct bindings");
 #ifndef ROOTS_LLAMA_WEIGHT_VMM
     if(o.stream_park_b)throw std::invalid_argument("parking requires ROOTS_LLAMA_VMM=ON build");
@@ -192,7 +204,7 @@ class live_session {
     bool done_=true;
     double prefill_ms_=0,decode_ms_=0,first_ms_=0;
 public:
-    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_),stream_(opt.stream_layer,uint64_t(opt.stream_cache_mib)*1048576,opt.stream_direct,opt.stream_park){
+    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_),stream_(opt.stream_layer,uint64_t(opt.stream_cache_mib)*1048576,opt.stream_direct,opt.stream_park,opt.adaptive_vmm){
         ggml_backend_dev_t devices[2]={nullptr,nullptr};
         auto mp=llama_model_default_params();
         mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.devices=devices;
@@ -242,9 +254,14 @@ public:
             throw std::runtime_error("session decode failed: "+std::string(phase));
         if(trace_.enabled()){llama_synchronize(ctx_.get());trace_.end();}
     }
+    uint64_t selected_charge()const{return stream_.charge();}
+    uint64_t selected_backed()const{return stream_.backed();}
+    void park_selected(){llama_synchronize(ctx_.get());stream_.park();}
+    void resume_selected(){stream_.resume();}
+    void begin_residency_round(){stream_.reset_counts();}
     void reset(){
         ++trace_round_;trace_decode_=0;
-        stream_.reset_counts();
+        if(!opt_.adaptive_vmm)stream_.reset_counts();
         llama_synchronize(ctx_.get());llama_memory_clear(llama_get_memory(ctx_.get()),false);
         sampler_.reset(llama_sampler_init_greedy());
         if(!sampler_)throw std::runtime_error("session sampler failed");
@@ -256,7 +273,7 @@ public:
             traced_decode(prompt_.data()+at,static_cast<int32_t>(n),"prefill");
             at+=n;
         }
-        llama_synchronize(ctx_.get());stream_.park();prefill_ms_=ms(begin);check_source();
+        llama_synchronize(ctx_.get());if(!opt_.adaptive_vmm)stream_.park();prefill_ms_=ms(begin);check_source();
     }
     // Retire every sampled nonfinal token into this session's own KV.
     // Switching never clears KV or recreates the model/context/sampler.
@@ -272,7 +289,7 @@ public:
             done_=llama_vocab_is_eog(vocab_,token)||tokens_.size()==static_cast<size_t>(opt_.tokens);
             if(!done_)traced_decode(&token,1,"decode");
         }
-        llama_synchronize(ctx_.get());stream_.park();decode_ms_+=ms(begin);check_source();
+        llama_synchronize(ctx_.get());if(!opt_.adaptive_vmm)stream_.park();decode_ms_+=ms(begin);check_source();
     }
     bool done()const{return done_;}
     const sequence& tokens()const{return tokens_;}
@@ -315,17 +332,67 @@ void interleave(const options& o){
     b.stream_cache_mib=o.stream_cache_b_mib;
     b.stream_direct=o.stream_direct_b;
     b.stream_park=o.stream_park_b;
-    live_session a("a",o,o.trace.empty()?nullptr:&trace_file),other("b",b,o.trace.empty()?nullptr:&trace_file);
+    auto aopt=o;
+    const uint64_t shared_budget=uint64_t(o.shared_vmm_mib)*1048576;
+    if(shared_budget){
+        aopt.stream_layer=o.stream_layer_a;
+        aopt.stream_cache_mib=b.stream_cache_mib=o.shared_vmm_mib;
+        aopt.stream_direct=b.stream_direct=true;
+        aopt.stream_park=b.stream_park=true;
+        aopt.adaptive_vmm=b.adaptive_vmm=true;
+    }
+    live_session a("a",aopt,o.trace.empty()?nullptr:&trace_file);
+    // Keep the cap even during initialization, when B's aligned charge
+    // is not yet known. One conservative setup park, outside timed rounds.
+    if(shared_budget)a.park_selected();
+    live_session other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
+    if(shared_budget){
+        if(!a.selected_charge()||!other.selected_charge()||
+           a.selected_charge()>shared_budget||other.selected_charge()>shared_budget||
+           a.selected_backed()||other.selected_backed()!=other.selected_charge())
+            throw std::runtime_error("shared VMM initial admission");
+        std::cout<<"live_shared_setup budget_bytes="<<shared_budget
+            <<" a_charge="<<a.selected_charge()<<" b_charge="<<other.selected_charge()
+            <<" backed_bytes="<<other.selected_backed()<<" setup_parks=1"<<std::endl;
+    }
     for(int round=1;round<=o.repeat;++round){
         auto start=clock_type::now();
-        for(auto* session:sessions)session->reset();
+        size_t requests=0,hits=0,evictions=0,restores=0;
+        uint64_t peak=0;
+        double admission_ms=0;
+        auto admit=[&](live_session* session){
+            if(!shared_budget)return;
+            const auto begin=clock_type::now();
+            ++requests;
+            auto* victim=session==&a?&other:&a;
+            auto current=session->selected_backed();
+            auto occupied=victim->selected_backed();
+            const auto wanted=session->selected_charge();
+            if(current!=0&&current!=wanted)throw std::runtime_error("partial selected backing");
+            if(current==wanted)++hits;
+            else{
+                if(occupied>shared_budget-wanted){
+                    victim->park_selected();++evictions;
+                    occupied=victim->selected_backed();
+                    if(occupied)throw std::runtime_error("victim retained physical backing");
+                }
+                session->resume_selected();++restores;
+            }
+            const auto total=session->selected_backed()+victim->selected_backed();
+            if(session->selected_backed()!=wanted||total>shared_budget)
+                throw std::runtime_error("shared VMM capacity violated");
+            peak=std::max(peak,total);
+            admission_ms+=ms(begin);
+        };
+        if(shared_budget)for(auto* session:sessions)session->begin_residency_round();
+        for(auto* session:sessions){admit(session);session->reset();}
         size_t slices=0,switches=0;live_session* previous=nullptr;
         for(;;){
             bool pending=false;
             for(auto* session:sessions)if(!session->done()){
                 pending=true;if(previous&&previous!=session)++switches;
-                previous=session;++slices;session->advance(static_cast<size_t>(o.slice));
+                previous=session;++slices;admit(session);session->advance(static_cast<size_t>(o.slice));
             }
             if(!pending)break;
         }
@@ -333,6 +400,18 @@ void interleave(const options& o){
         for(size_t i=0;i<sessions.size();++i){
             if(sessions[i]->tokens()!=reference[i])throw std::runtime_error("interleaved/isolated greedy token parity failed");
             sessions[i]->report("interleaved",round);
+        }
+        if(shared_budget){
+            const bool both_fit=a.selected_charge()<=shared_budget-other.selected_charge();
+            if(requests!=hits+restores||requests!=slices+2||peak>shared_budget||
+               (both_fit&&(evictions||a.selected_backed()!=a.selected_charge()||
+                other.selected_backed()!=other.selected_charge()||(round>1&&restores)))||
+               (!both_fit&&(!evictions||!restores)))
+                throw std::runtime_error("shared VMM scheduling contract");
+            std::cout<<"live_shared_vmm validated=yes round="<<round<<" budget_bytes="<<shared_budget
+                <<" peak_backed_bytes="<<peak<<" final_backed_bytes="<<a.selected_backed()+other.selected_backed()
+                <<" requests="<<requests<<" hits="<<hits<<" evictions="<<evictions<<" restores="<<restores
+                <<" admission_ms="<<admission_ms<<" both_fit="<<(both_fit?"yes":"no")<<std::endl;
         }
         std::cout<<"live_interleave round="<<round<<" wall_ms="<<elapsed<<" slices="<<slices<<" switches="<<switches
             <<" generated="<<a.tokens().size()+other.tokens().size()

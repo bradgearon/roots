@@ -216,3 +216,27 @@ not include those transfers. This is forced single-model parking, not a
 shared cross-model eviction policy. Driver memory accounting can differ
 from the mapped physical backing size. The original CUDA build remains
 the default and the pinned checkout is unchanged.
+
+### Shared selected-weight residency budget
+
+With the VMM-enabled build, run two stock dense Gemma sessions (the same
+GGUF may be used twice, with independent model allocations and KV caches).
+Use `--stream-layer-a 0 --stream-layer-b 1 --shared-vmm-mib 96`.
+Omit individual stream cache, direct and park flags; shared mode selects
+stable VMM bindings for both sessions. The cap applies ONLY to their six
+selected FFN weight tensors, not other model weights, KV or scratch.
+Each session must fit individually. A conservative initial park of A
+precedes construction of B so their selected physical allocations never
+exceed the cap during setup. That park is outside the timed rounds.
+Before every prefill/token slice, retain an already resident working set,
+or evict the other retired working set only if the new mapping would exceed
+the cap. No forced parking at slice completion. Counters are reset for
+both sessions before admission, not during their individual prefills.
+Test 96 MiB (pressure) and 160 MiB (both fit, assuming two 66 MiB charges).
+The latter should need only one restoration in the first round, then zero
+restorations/evictions in warm rounds. Both controls require greedy token
+parity and actual mapped backing accounting. Admission time is reported
+separately and included in round wall time, not active generation time.
+The scheduler is synchronous, two-session and FFN-granular, not whole-model
+or global GPU capacity management. No upstream rebuild is needed beyond
+the already enabled VMM backend.
