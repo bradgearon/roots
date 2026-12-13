@@ -359,7 +359,8 @@ def main():
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"execution_slots_mib":a.execution_slots_mib,"independent_dma_requested":a.independent_dma,"cross_split_group_requested":a.cross_split_group,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
-            "fast_observed":False,"host_stream_observed":False}
+            "fast_observed":False,"host_stream_observed":False,
+            "request_completed":False,"stream_completed":False}
     report.update(placement=a.placement,normal_engine=a.normal_engine,device=a.device,
                   gpu_layers_requested=gpu_layers,fit_requested=fit,
                   striped_cpu_requested=a.striped_cpu,
@@ -386,6 +387,7 @@ def main():
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
                   chat_seed=chat_body.get("seed") if chat_body is not None else None)
     print("Native model log:",log,flush=True)
+    stage="startup"
     with log.open("wb") as output:
         started=time.perf_counter()
         proc=subprocess.Popen(cmd,cwd=a.engine.parent,env=env,stdout=output,stderr=subprocess.STDOUT)
@@ -399,6 +401,7 @@ def main():
                 except (OSError,ValueError): pass
                 time.sleep(.05)
             report["ready_ms"]=(time.perf_counter()-started)*1000
+            stage="request"
             before=log.read_bytes()
             offset=len(before)
             start=time.perf_counter()
@@ -455,6 +458,9 @@ def main():
                 report["request_completed"]=True
         except Exception as e:
             report["error"]=str(e).replace(secret,"[redacted]")
+            report["error_stage"]=stage
+            report["error_type"]=type(e).__name__
+            print(f'Native smoke failure ({stage}): {report["error"]}',flush=True)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -522,6 +528,8 @@ def main():
                    (a.mapped_gpu or report["device_local_observed"]))))
     # Keep diagnostic output bounded; the original log retains all rows.
     text=raw.decode("utf-8",errors="replace")
+    if report.get("error"):
+        report["server_log_tail"]=[line.replace(secret,"[redacted]") for line in text.splitlines()[-80:]]
     lane_rows=re.findall(r"striped scheduler=adaptive lane=(\d+) planned_bytes=(\d+) completed_bytes=(\d+) peak_pending=(\d+) peak_pending_bytes=(\d+)",text)
     report["adaptive_lane_rows"]=[dict(zip(("lane","planned_bytes","completed_bytes","peak_pending","peak_pending_bytes"),map(int,row))) for row in lane_rows]
     report["adaptive_schedule_observed"]=bool(lane_rows)
@@ -645,7 +653,7 @@ def main():
         re.findall(r"roots early prompt prepared: tokens=(\d+) elements=(\d+)",text)]
     report["early_prompt_reused_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
         re.findall(r"roots early prompt reused: tokens=(\d+) elements=(\d+)",text)]
-    report["early_prompt_reuse_observed"]=bool(report["request_completed"] and report["early_embedding_observed"] and
+    report["early_prompt_reuse_observed"]=bool(report.get("request_completed",False) and report["early_embedding_observed"] and
         any(row in report["early_prompt_prepared_rows"] for row in report["early_prompt_reused_rows"]))
     if a.early_prompt_reuse and not report["early_prompt_reuse_observed"]:
         report["fast_observed"]=False
@@ -675,7 +683,7 @@ def main():
     report["early_qkv_reuse_requested"]=a.early_qkv_reuse
     report["early_qkv_reused_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
         re.findall(r"roots early QKV reused: tokens=(\d+) elements=(\d+)",text)]
-    report["early_qkv_reuse_observed"]=bool(report["request_completed"] and report["early_prompt_reuse_observed"] and
+    report["early_qkv_reuse_observed"]=bool(report.get("request_completed",False) and report["early_prompt_reuse_observed"] and
         any(r["retired_before_end"] and r["match"] and r["elements"]>0 and
             dict(tokens=r["tokens"],elements=r["elements"]) in report["early_qkv_reused_rows"]
             for r in report["early_qkv_rows"]))
