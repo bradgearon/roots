@@ -228,11 +228,13 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
     auto n=uint64_t(frames)*mels;
     auto ma=f.add(1,(n+1)/2),mb=f.add(1,(n+1)/2),sc=f.add(1,1),ones=f.add(1,n,std::vector<float>(n,1));
     f.p.register_budget=t::max_batch_registers;
+    // Authorize the bounded real-fixture workload before the first macro validates it.
+    // Full-context DFT alone exceeds the normal small-program budget.
+    f.p.work_budget=t::max_program_work;
     a::frames(f.p,input,fr,160);a::power_spectrum(f.p,{fr,wr,wi,real,imag,power});
     a::logmel(f.p,{power,mel,output,temp,ma,mb,sc,ones});
     uint16_t enc1=t::none,enc2=t::none;
     if(encoder){
-        f.p.work_budget=t::max_program_work;
         auto layer=[&](uint16_t in,uint64_t rows,uint64_t cin,uint64_t stride,std::vector<float> w,std::vector<float> b){
             auto nout=(rows+stride-1)/stride;
             auto pad=f.add(rows+2,cin),weights=f.add(3*cin,width,std::move(w));
@@ -626,6 +628,24 @@ int main(int argc,char** argv){
         f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
         std::vector<float> snake;for(float v:{0.f,.5f,1.f,1.5f})snake.push_back(v+std::sin(v)*std::sin(v));
         f.expect(sy,snake);
+        // Reproduce the full-context budget boundary without executing a large DFT.
+        // The normal small-program ceiling must still reject this plan.
+        fixture long_audio;
+        auto pcm30=long_audio.add(1,400+2999*160),frames30=long_audio.add(3000,400);
+        auto wr30=long_audio.add(400,201),wi30=long_audio.add(400,201);
+        auto real30=long_audio.add(3000,201),imag30=long_audio.add(3000,201),power30=long_audio.add(3000,201);
+        long_audio.p.register_budget=t::max_batch_registers;
+        a::frames(long_audio.p,pcm30,frames30,160);
+        bool budget_rejected=false;
+        try{a::power_spectrum(long_audio.p,{frames30,wr30,wi30,real30,imag30,power30});}
+        catch(const std::length_error&){budget_rejected=true;}
+        check(budget_rejected,"full-context default budget must reject DFT");
+        check(long_audio.p.code.size()==1,"rejected DFT mutated program");
+        long_audio.p.work_budget=t::max_program_work;
+        a::power_spectrum(long_audio.p,{frames30,wr30,wi30,real30,imag30,power30});
+        auto work30=t::validate(long_audio.p);
+        check(work30>t::max_work&&work30<=t::max_program_work,"full-context explicit budget");
+        std::cout<<"audio_full_context_budget_validated=yes work="<<work30<<"\n";
         std::cout<<"audio_macro_assembly_validated=yes\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }
