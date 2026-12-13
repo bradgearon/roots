@@ -1,4 +1,5 @@
-#include "container-assembly.h"
+#include "execution-graph.h"
+#include "local-job-wire.h"
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
 #include <iomanip>
@@ -13,9 +14,32 @@ static std::string source(const char* path){
     if(!f.read(s.data(),static_cast<std::streamsize>(s.size())))throw std::runtime_error("source read failed");
     return s;
 }
-static void execute(const ca::plan& p,uint64_t budget){
-    fabric memory;memory.add_device("cuda0",std::make_shared<cuda_provider>(),budget);
+namespace job=roots::memory::local_job;
+static void add_backend(fabric& memory,bool ram,uint64_t budget){
+    if(ram)memory.add_device("ram",std::make_shared<ram_provider>(),budget);
+    else memory.add_device("cuda0",std::make_shared<cuda_provider>(),budget);
+}
+static void admit(const ca::plan& p,bool ram,bool shared){
+    uint64_t work=0,macs=0;
+    for(const auto& c:p.commands){
+        if(c.code==ca::op::gemm){
+            if(ram)throw std::invalid_argument("RAM reference does not implement GEMM");
+            macs+=c.shape.macs();
+        }else if(c.code!=ca::op::alloc&&c.code!=ca::op::free)work+=c.size;
+    }
+    if(shared&&(work>8ull*1024*1024*1024||macs>(1ull<<34)||(ram&&work>512*ca::mib)))
+        throw std::length_error("shared job work limit");
+}
+static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log){
+    const std::string hw=ram?"ram":"cuda0";
+    admit(p,ram,false);
     std::unordered_map<std::string,address> objects;
+    // A job owns every address it creates; no names survive a failed job.
+    struct cleanup {
+        fabric& mem;std::unordered_map<std::string,address>& owned;
+        ~cleanup(){for(const auto& entry:owned)try{mem.release_and_trim(entry.second);}
+            catch(const std::exception& e){std::cerr<<"cleanup: "<<e.what()<<'\n';}}
+    } guard{memory,objects};
     auto get=[&](const std::string& name){return objects.at(name);};
     using router=linux_execution_router;
     for(const auto& c:p.commands){
@@ -23,11 +47,17 @@ static void execute(const ca::plan& p,uint64_t budget){
             auto start=clock_type::now();std::ostringstream metrics;
             switch(c.code){
             case ca::op::alloc: {
-                auto h=memory.allocate("cuda0",c.size);objects.emplace(c.x,h);break;
+                auto h=memory.allocate(hw,c.size);
+                try{if(!objects.emplace(c.x,h).second)throw std::logic_error("duplicate runtime object");}
+                catch(...){memory.release(h);throw;}
+                break;
             }
             case ca::op::fill:
                 memory.with_allocation(get(c.x),c.size,[&](allocation& a,bytes off,bytes n){
-                    dynamic_cast<cuda_allocation&>(a).fill_u32(off,n,static_cast<uint32_t>(c.value));
+                    if(ram){
+                        std::vector<uint32_t> chunk(16*1024,static_cast<uint32_t>(c.value));
+                        for(bytes at=0;at<n;){auto k=std::min<bytes>(chunk.size()*4,n-at);a.write(off+at,chunk.data(),host_size(k));at+=k;}
+                    }else dynamic_cast<cuda_allocation&>(a).fill_u32(off,n,static_cast<uint32_t>(c.value));
                 });break;
             case ca::op::exec:case ca::op::sum:{
                 router::request req;
@@ -37,10 +67,24 @@ static void execute(const ca::plan& p,uint64_t budget){
                 }else req.op=router::operation::sum_u32;
                 router::native_result r;
                 memory.with_allocations({{fabric::offset(get(c.x),c.offset),c.size,c.code==ca::op::exec}},[&](const std::vector<fabric::native_span>& spans){
-                    const auto& s=spans.front();r=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
+                    const auto& s=spans.front();
+                    if(ram){
+                        auto begin=clock_type::now();std::vector<uint32_t> chunk(16*1024);
+                        for(bytes at=0;at<s.length;){
+                            auto n=std::min<bytes>(chunk.size()*4,s.length-at);
+                            s.data->read(s.offset+at,chunk.data(),host_size(n));
+                            if(c.code==ca::op::sum){for(size_t i=0;i<n/4;++i)r.scalar+=chunk[i];}
+                            else{
+                                for(size_t i=0;i<n/4;++i)chunk[i]=chunk[i]*req.multiplier+req.addend;
+                                s.data->write(s.offset+at,chunk.data(),host_size(n));
+                            }
+                            at+=n;
+                        }
+                        r.execution_ms=std::chrono::duration<double,std::milli>(clock_type::now()-begin).count();
+                    }else r=dynamic_cast<cuda_allocation&>(*s.data).fused(s.offset,s.length,req);
                 });
                 if(c.code==ca::op::sum&&r.scalar!=c.value)throw std::runtime_error("sum mismatch");
-                metrics<<" route=native instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
+                metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<c.instructions.size()<<" kernel_launches="<<r.launches
                        <<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
                 if(c.code==ca::op::sum)metrics<<" result="<<r.scalar<<" result_bytes=8";
                 break;
@@ -74,23 +118,82 @@ static void execute(const ca::plan& p,uint64_t budget){
                 metrics<<" logical_released="<<r.logical_released<<" cached_capacity_trimmed="<<r.cached_capacity_trimmed;break;
             }
             }
-            std::cout<<"line="<<c.line<<" object="<<c.x<<metrics.str()
+            log<<"line="<<c.line<<" object="<<c.x<<metrics.str()
                      <<" offset_bytes="<<c.offset<<" range_bytes="<<c.size<<" elapsed_ms="<<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
-                     <<" allocated_bytes="<<memory.stats("cuda0").allocated<<'\n';
+                     <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
         }catch(const std::exception& e){throw std::runtime_error("line "+std::to_string(c.line)+": "+e.what());}
     }
-    if(!objects.empty()||memory.stats("cuda0").allocated)throw std::runtime_error("allocation leak");
-    std::cout<<"validated=yes allocated_bytes=0\n";
+    if(!objects.empty()||memory.stats(hw).allocated)throw std::runtime_error("allocation leak");
+    log<<"validated=yes allocated_bytes=0\n";
+}
+static int serve(const std::string& path,uint64_t budget,bool ram){
+    job::endpoint ep(path);job::private_directory(path);
+    fabric memory;add_backend(memory,ram,budget);
+    const std::string hw=ram?"ram":"cuda0";
+    job::fd listener(socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0));
+    // Never unlink an existing socket; use a new owner-only directory.
+    mode_t old=umask(0077);
+    auto bound=bind(listener.value,reinterpret_cast<const sockaddr*>(&ep.addr),ep.length);
+    int bind_error=errno;umask(old);errno=bind_error;
+    job::check(bound==0,"bind owner socket");
+    struct remove_socket {const std::string& path;~remove_socket(){unlink(path.c_str());}} cleanup{path};
+    job::check(listen(listener.value,8)==0,"listen");
+    uint64_t job_id=0;
+    std::cout<<"ready=yes backend="<<hw<<" pid="<<getpid()<<std::endl;
+    for(;;){
+        int client=accept4(listener.value,nullptr,nullptr,SOCK_CLOEXEC);
+        if(client<0&&errno==EINTR)continue;
+        job::fd peer(client);
+        if(!job::same_user(peer.value))continue;
+        try{
+            job::timeout(peer.value,5);
+            auto packet=job::receive(peer.value);
+            if(!packet.starts_with(job::magic))throw std::invalid_argument("invalid RFJ1 header");
+            std::string reply;auto id=++job_id;
+            try{
+                auto p=ca::compile(std::string_view(packet).substr(job::magic.size()),budget);
+                admit(p,ram,true);
+                auto g=ca::graph(p);std::ostringstream log;
+                execute(memory,p,ram,log);
+                reply="OK job="+std::to_string(id)+" backend="+hw+" owner_pid="+std::to_string(getpid())+
+                      " waves="+std::to_string(g.waves)+" max_width="+std::to_string(g.max_width)+" allocated_bytes=0 validated=yes\n";
+                auto detail=log.str();
+                if(detail.size()<=job::packet_limit-reply.size())reply+=detail;
+                else reply+="detail_omitted=yes\n";
+            }catch(const std::exception& e){
+                reply="ERR job="+std::to_string(id)+" "+std::string(e.what()).substr(0,1024)+
+                      " allocated_bytes="+std::to_string(memory.stats(hw).allocated);
+            }
+            // Fail closed instead of serving a new job with leaked backing.
+            if(memory.stats(hw).allocated)throw std::runtime_error("owner allocation leak");
+            job::send(peer.value,reply);
+        }catch(const std::exception& e){
+            std::cerr<<"job connection: "<<e.what()<<'\n';
+            if(memory.stats(hw).allocated)throw;
+        }
+    }
 }
 int main(int argc,char** argv){
     try{
-        bool validate=argc>1&&std::string_view(argv[1])=="--validate";int at=validate?2:1;
-        if(argc<at+1||argc>at+2)throw std::invalid_argument("usage: fabric-run [--validate] FILE [BUDGET_MIB]");
+        if(argc>1&&std::string_view(argv[1])=="--serve"){
+            if(argc<4||argc>5||(argc==5&&std::string_view(argv[4])!="--ram"))throw std::invalid_argument("usage: fabric-run --serve SOCKET BUDGET_MIB [--ram]");
+            auto cap=ca::number(argv[3],4096);if(!cap)throw std::invalid_argument("zero budget");
+            return serve(argv[2],cap*ca::mib,argc==5);
+        }
+        const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
+        bool validate=mode=="--validate"||mode=="--graph",ram=mode=="--ram";
+        int at=validate||ram?2:1;
+        if(argc<at+1||argc>at+2)throw std::invalid_argument("usage: fabric-run [--validate|--graph|--ram] FILE [BUDGET_MIB]");
         auto budget=argc==at+2?ca::number(argv[at+1],4096):1024;
         auto p=ca::compile(source(argv[at]),budget*ca::mib);
         std::cout<<"commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<'\n';
-        if(!validate)execute(p,budget*ca::mib);
-        else std::cout<<"validated=source-only\n";
+        auto g=ca::graph(p);
+        std::cout<<"dependency_waves="<<g.waves<<" max_width="<<g.max_width<<'\n';
+        if(!validate){admit(p,ram,false);fabric memory;add_backend(memory,ram,budget*ca::mib);execute(memory,p,ram,std::cout);}
+        else{
+            if(mode=="--graph")for(size_t i=0;i<g.wave.size();++i)std::cout<<"line="<<p.commands[i].line<<" wave="<<g.wave[i]<<'\n';
+            std::cout<<"validated=source-only\n";
+        }
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
