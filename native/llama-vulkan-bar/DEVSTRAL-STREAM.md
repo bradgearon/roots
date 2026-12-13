@@ -320,3 +320,7 @@ A completed ordinary generation is not a qualified slot result: check
 actual slot admissions, DMA copies, consumer waits, native tuning telemetry,
 zero model verification bytes, and matched output tokens. No prewarming
 or model readback. The runner is not a GPU utilization profiler.
+
+### Slot wait and failed-startup diagnostics
+
+The scheduler reports host wall time inside slot-retirement event waits and the conservative lookahead synchronization calls, separately. These are not GPU utilization measurements and omit other engine synchronization paths. The smoke report preserves pool allocation records even if readiness fails, and includes the final 60 native log lines and process exit code. A failed startup is not equivalent to zero slot admission. No new fences, content checks or warmup are added.

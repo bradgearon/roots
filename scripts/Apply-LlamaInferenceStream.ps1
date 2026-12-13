@@ -1645,3 +1645,58 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-alloc-diagnostics-v1' @'
         }
         pool.slots.push_back
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-wait-time-field-v1' @'
+    size_t waits=0;
+};
+static size_t roots_execution_budget()
+'@ @'
+    size_t waits=0;
+    int64_t retirement_wait_us=0; // roots-slot-wait-time-field-v1
+};
+static size_t roots_execution_budget()
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-wait-time-v1' @'
+        ggml_backend_event_synchronize(slot->retired);
+        slot->busy=false;
+'@ @'
+        // roots-slot-wait-time-v1: measure host blocking, not GPU utilization.
+        const int64_t start=ggml_time_us();
+        ggml_backend_event_synchronize(slot->retired);
+        sched->roots_slots->retirement_wait_us+=ggml_time_us()-start;
+        slot->busy=false;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-wait-baseline-v1' @'
+    const size_t roots_wait_start=sched->roots_slots?sched->roots_slots->waits:0;
+'@ @'
+    const size_t roots_wait_start=sched->roots_slots?sched->roots_slots->waits:0;
+    // roots-slot-wait-baseline-v1
+    const int64_t roots_wait_us_start=sched->roots_slots?sched->roots_slots->retirement_wait_us:0;
+    int64_t roots_broad_wait_us=0;
+    size_t roots_broad_waits=0;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-broad-wait-time-v1' @'
+            if (!slot_only) ggml_backend_sched_synchronize(sched);
+            else roots_independent_splits++;
+'@ @'
+            if (!slot_only) {
+                // roots-slot-broad-wait-time-v1
+                const int64_t start=ggml_time_us();
+                ggml_backend_sched_synchronize(sched);
+                roots_broad_wait_us+=ggml_time_us()-start;
+                roots_broad_waits++;
+            } else roots_independent_splits++;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-wait-time-report-v1' @'
+        fprintf(stderr,"roots inference slot DMA: batches=%zu copies=%zu consumer_waits=%zu\n",roots_ticket_batches,roots_ticket_copies,roots_ticket_waits);
+'@ @'
+        fprintf(stderr,"roots inference slot DMA: batches=%zu copies=%zu consumer_waits=%zu\n",roots_ticket_batches,roots_ticket_copies,roots_ticket_waits);
+        // roots-slot-wait-time-report-v1
+        fprintf(stderr,"roots inference scheduler waits: retirement_us=%lld broad_us=%lld broad_calls=%zu\n",
+            (long long)(sched->roots_slots?sched->roots_slots->retirement_wait_us-roots_wait_us_start:0),
+            (long long)roots_broad_wait_us,roots_broad_waits);
+'@

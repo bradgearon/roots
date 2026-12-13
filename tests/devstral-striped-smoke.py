@@ -196,6 +196,9 @@ def main():
                 try: proc.wait(timeout=10)
                 except subprocess.TimeoutExpired: proc.kill();proc.wait()
             report["owned_process_exited"]=proc.poll() is not None
+            report["engine_exit_code"]=proc.returncode
+            if proc.returncode is not None:
+                report["engine_exit_hex"]=f"0x{proc.returncode & 0xffffffff:08X}"
     raw=log.read_bytes()
     if "ready_ms" in report:
         # Reuse the existing parser; this mixed-placement test deliberately
@@ -260,14 +263,29 @@ def main():
     report["lookahead_effective_splits_max"]=max((int(row[3]) for row in tuning),default=0)
     report["graph_splits_max"]=max((int(row[4]) for row in tuning),default=0)
     report["native_tuning_observed"]=bool(tuning)
+    # These startup records are useful even when /health never succeeds.
+    pools=re.findall(r"roots inference execution pool: slots=(\d+) bytes=(\d+)",text)
+    report["execution_pool_slots"]=max((int(n) for n,_ in pools),default=0)
+    report["execution_pool_bytes"]=max((int(n) for _,n in pools),default=0)
+    report["execution_pool_observed"]=bool(pools)
+    request_text=raw[offset:].decode("utf-8",errors="replace") if "ready_ms" in report else ""
+    waits=re.findall(r"roots inference scheduler waits: retirement_us=(\d+) broad_us=(\d+) broad_calls=(\d+)",request_text)
+    report["scheduler_wait_timing_observed"]=bool(waits)
+    report["slot_retirement_wait_ms"]=sum(int(row[0]) for row in waits)/1000 if waits else None
+    report["broad_prefetch_wait_ms"]=sum(int(row[1]) for row in waits)/1000 if waits else None
+    report["broad_prefetch_wait_calls"]=sum(int(row[2]) for row in waits) if waits else None
+    if report.get("error"):
+        report["native_log_tail"]=text.splitlines()[-60:]
     report["slot_gate_rows"]=list(dict.fromkeys(re.findall(r"roots inference slot gate: ([^\r\n]+)",text)))[:20]
     report["slot_admission_rows"]=list(dict.fromkeys(re.findall(r"roots inference slot admission: ([^\r\n]+)",text)))[:20]
     report["slot_allocation_rejections"]=list(dict.fromkeys(re.findall(r"roots inference slot allocation rejected: ([^\r\n]+)",text)))[:20]
     report["dense_slot_callback_omitted"]="roots inference dense slot mode: expert callback omitted" in text
     if a.lookahead_mib and not tuning:
         report["native_tuning_warning"]="No configurable native scheduler tuning record. Rebuild engine and confirm engine path."
-    if a.execution_slots_mib and not report.get("execution_pool_slots"):
+    if a.execution_slots_mib and not report.get("execution_pool_slots") and "ready_ms" in report:
         report["execution_slots_warning"]="Requested execution pool was not admitted. Inspect slot gate/admission rows; fast_observed describes storage and ordinary inference, not slot DMA."
+    if a.execution_slots_mib and "ready_ms" not in report:
+        report["execution_slots_warning"]="Engine did not reach readiness; startup slot telemetry is not a completed execution result."
     report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
