@@ -149,6 +149,10 @@ def main():
                 shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
             ready=complete=False;requests=0
             for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
+                if re.fullmatch(r"qwen_tts_startup_stage=(acoustic|tokenizer|conditioning_weights|codec_plans|codec_graph|dac_graph|warm_utterance)",line):
+                    print(line,flush=True)
+                if re.fullmatch(r"qwen_tts_error_type=(ValueError|KeyError|IndexError|RuntimeError|MemoryError|CalledProcessError|OSError|FileNotFoundError|TypeError|OverflowError|BrokenPipeError)",line):
+                    print(line,flush=True)
                 if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms=[\d.]+",line):
                     ready=True;print(line,flush=True)
                 if re.fullmatch(r"qwen_native_tts_request=yes index=\d+ frames=\d+ samples=\d+ rate=24000 elapsed_ms=[\d.]+ first_code_ms=[\d.]+ codec_ms=[\d.]+ rtf=[\d.]+ stop=(eos|limit)",line):
