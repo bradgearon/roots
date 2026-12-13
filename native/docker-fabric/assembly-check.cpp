@@ -17,5 +17,10 @@ int main(){
     rejects([]{compile("alloc x 1\nfill x 0",mib);});
     rejects([]{compile("alloc x 1\nfill x 4294967296\nfree x",mib);});
     rejects([]{compile("alloc x 1\nalloc x 1\nfree x",2*mib);});
+    const auto sliced=compile("alloc x 1\nfill x 0\nexec.range x 4 8 add:1\nsum.range x 4 8 2\ncheck.range x 0 4 0\nfree x",mib);
+    require(sliced.commands[2].offset==4&&sliced.commands[2].size==8&&sliced.commands[3].value==2);
+    rejects([]{compile("alloc x 1\nfill x 0\nexec.range x 3 4 add:1\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfill x 0\nsum.range x 1048576 4 0\nfree x",mib);});
+    rejects([]{compile("alloc x 1\nfill x 0\ncheck.range x 0 0 0\nfree x",mib);});
     std::cout<<"container assembly contract passed\n";
 }
