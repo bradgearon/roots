@@ -238,7 +238,7 @@ static void real_fixture(const char* path,unsigned repeat){
     }
     std::vector<uint16_t> decoder_results;
     std::vector<std::vector<float>> decoder_expected;
-    uint16_t decoder_norm=t::none,logits=t::none;
+    uint16_t decoder_norm=t::none,logits=t::none,selected_token=t::none;
     std::vector<float> decoder_norm_expected,logits_expected;
     if(decoder){
         const uint64_t d=width, hidden=4*d;
@@ -301,8 +301,11 @@ static void real_fixture(const char* path,unsigned repeat){
         }
         decoder_norm=norm(x);decoder_norm_expected=read(d);
         auto table=f.add(vocab,d,read(uint64_t(vocab)*d));
-        logits=f.add(1,vocab);
-        a::append(f.p,[&](t::program& c){a::emit(c,t::op::matmul_f32_t,logits,decoder_norm,table);});
+        logits=f.add(1,vocab);selected_token=f.add(1,1);
+        a::append(f.p,[&](t::program& c){
+            a::emit(c,t::op::matmul_f32_t,logits,decoder_norm,table);
+            a::emit(c,t::op::argmax_token,selected_token,logits);
+        });
         logits_expected=read(vocab);
     }
     check(file.peek()==std::char_traits<char>::eof(),"trailing real audio fixture bytes");
@@ -328,6 +331,8 @@ static void real_fixture(const char* path,unsigned repeat){
         auto actual=std::distance(values.begin(),std::max_element(values.begin(),values.end()));
         auto expected=std::distance(logits_expected.begin(),std::max_element(logits_expected.begin(),logits_expected.end()));
         check(actual==expected,"decoder raw logit argmax mismatch");
+        f.expect(selected_token,{float(expected)},0);
+        std::cout<<"whisper_resident_argmax_validated=yes token="<<actual<<"\n";
         std::cout<<"whisper_decoder_raw_logits_validated=yes layers="<<decoder_layers
                  <<" vocab="<<vocab<<" input_token="<<token<<" raw_argmax="<<actual<<"\n";
     }
@@ -388,6 +393,8 @@ int main(int argc,char** argv){
         // Unequal query/KV lengths exercise the same kernel used by the decoder.
         auto cross=f.add(5,2,{0,0, 0,0,0,0, 2,4,6,8}),crossout=f.add(1,2);
         a::append(f.p,[&](t::program& c){a::emit(c,t::op::attention_window,crossout,cross,t::none,2);});
+        auto tied=f.add(1,5,{-2,9,0,9,-1}),winner=f.add(1,1);
+        a::append(f.p,[&](t::program& c){a::emit(c,t::op::argmax_token,winner,tied);});
         auto nx=f.add(2,2,{1,3,2,4}),ny=f.add(2,2),sq=f.add(2,2),expanded=f.add(2,2);
         auto rows=f.add(2,1),rowtemp=f.add(2,1),onesc=f.add(1,2,{1,1}),onest=f.add(2,1,{1,1});
         auto gamma=f.add(1,2,{2,3}),beta=f.add(1,2,{1,-1});
@@ -404,7 +411,7 @@ int main(int argc,char** argv){
             expected.push_back((std::max(std::log10(std::max(x,1e-10f)),-6.f)+4)/4);
         f.expect(out,expected,.0001f);
         f.expect(y,{9,14,19});f.expect(dy,{7,10});f.expect(ty,{1,4,7,10,8});
-        f.expect(window,{4,6,4,6});f.expect(crossout,{4,6});
+        f.expect(window,{4,6,4,6});f.expect(crossout,{4,6});f.expect(winner,{1},0);
         f.expect(codes,{3,4,5,6});auto e=std::exp(1/std::sqrt(2.f));f.expect(att,{(2*e+4)/(e+1)});
         auto inv=1.f/std::sqrt(1.f+1e-5f);
         f.expect(ny,{1-2*inv,3*inv-1,1-2*inv,3*inv-1});
