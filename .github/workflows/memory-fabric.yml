@@ -116,3 +116,5 @@ jobs:
           bash native/docker-fabric/qualify-mixed.sh roots-fabric:ci "$sock"
 
           bash native/docker-fabric/qualify-registers.sh roots-fabric:ci "$sock"
+
+          bash native/docker-fabric/qualify-graphs.sh roots-fabric:ci "$sock"
