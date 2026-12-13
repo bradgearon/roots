@@ -29,5 +29,21 @@ int main(){
     require(conflicts({"x",0,8,true},{"x",4,4,false}));
     require(!conflicts({"x",0,8,false},{"x",4,4,false}));
     require(!conflicts({"x",0,8,true},{"y",0,8,true}));
-    std::cout<<"container assembly and dependency graph contract passed\n";
+    catalog empty;
+    auto publish=compile("alloc x 1\nfill x 7\npublish x data",mib,&empty);
+    require(publish.commands.back().code==op::publish&&publish.peak_bytes==mib);
+    catalog shared{{"data",mib}};
+    auto borrow=compile("acquire r data\nsum.range r 0 8 14\nrelease r",mib,&shared);
+    require(borrow.peak_bytes==0&&borrow.commands[0].size==mib);
+    require(compile("destroy data",mib,&shared).commands.size()==1);
+    rejects([&]{compile("alloc x 1\nfree x",mib,&shared);});
+    rejects([&]{compile("alloc x 1\nfill x 7\npublish x data",2*mib,&shared);});
+    rejects([&]{compile("acquire r data\nexec r add:1\nrelease r",mib,&shared);});
+    rejects([&]{compile("acquire r data\nfree r",mib,&shared);});
+    rejects([&]{compile("acquire r data\nfill r 0\nrelease r",mib,&shared);});
+    rejects([&]{compile("acquire r data\nrelease r\ndestroy data",mib,&shared);});
+    rejects([&]{compile("alloc x 1\nfill x 7\npublish x data\nalloc y 1\nfree y",mib,&empty);});
+    rejects([&]{compile("alloc x 1\npublish x data",mib,&empty);});
+    rejects([&]{compile("acquire r missing\nrelease r",mib,&shared);});
+    std::cout<<"container assembly, dependency graph and publication contract passed\n";
 }
