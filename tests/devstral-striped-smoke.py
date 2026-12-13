@@ -660,6 +660,15 @@ def main():
     if a.early_qkv and not report["early_qkv_observed"]:
         report["fast_observed"]=False
         report["early_qkv_warning"]="First-layer QKV execution before ingress completion not qualified."
+    report["early_qkv_prepared_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
+        re.findall(r"roots early QKV prepared: tokens=(\d+) elements=(\d+)",text)]
+    report["early_qkv_published_rows"]=[dict(tokens=int(n),weights=int(w),elements=int(e)) for n,w,e in
+        re.findall(r"roots early QKV published: tokens=(\d+) weights=(\d+) elements=(\d+)",text)]
+    report["early_qkv_graph_admission_rows"]=[
+        dict(tokens=int(n),selected=bool(int(sel)),reason=reason,q=int(q),k=int(k),v=int(v),
+             expected_q=int(eq),expected_kv=int(ekv))
+        for n,sel,reason,q,k,v,eq,ekv in re.findall(
+            r"roots early QKV graph admission: tokens=(\d+) selected=([01]) reason=(\S+) q=(\d+) k=(\d+) v=(\d+) expected_q=(\d+) expected_kv=(\d+)",text)]
     report["early_qkv_reuse_requested"]=a.early_qkv_reuse
     report["early_qkv_reused_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
         re.findall(r"roots early QKV reused: tokens=(\d+) elements=(\d+)",text)]

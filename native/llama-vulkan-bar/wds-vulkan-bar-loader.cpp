@@ -1204,8 +1204,11 @@ struct wds_vulkan_bar_loader::impl {
                                     observer.embedding_tokens.size(),early.values.size(),observer.qkv_pending_at_submit,
                                     early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
                                 if(!match)throw std::runtime_error("early QKV output mismatch");
-                                if(retired&&enabled("WDS_NVME_EARLY_QKV_REUSE"))
+                                if(retired&&enabled("WDS_NVME_EARLY_QKV_REUSE")){
                                     scope->early_qkv_rows=early.values;
+                                    std::fprintf(stderr,"roots early QKV prepared: tokens=%zu elements=%zu\n",
+                                        observer.embedding_tokens.size(),early.values.size());
+                                }
                             }
                         }
                         if(status==1){
@@ -1721,6 +1724,9 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(!weight||weight!=early_prompt_weight||early_prompt_tokens.empty()||
        early_prompt_rows.size()!=early_prompt_tokens.size()*static_cast<size_t>(weight->ne[0]))return;
     auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    if(enabled("WDS_NVME_EARLY_QKV_REUSE"))
+        std::fprintf(stderr,"roots early QKV published: tokens=%zu weights=%zu elements=%zu\n",
+            early_prompt_tokens.size(),early_qkv_weights.size(),early_qkv_rows.size());
     r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows)};
 }
 bool wds_early_prompt_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,std::vector<float>* rows){

@@ -1722,3 +1722,62 @@ public:
             }();
 '@
 }
+
+# Upgrade the layer-zero QKV admission gate on already patched trees.
+# Reject transforms/precision only for the tensors actually substituted.
+Edit-Source 'src/models/mistral3.cpp' 'roots_qkv_admission_v2' {
+    param($s)
+    Replace-One $s @'
+        const bool roots_qkv_cached=il==0 && ubatch.token && !ubatch.embd && !ubatch.is_mixed() &&
+            hparams.n_embd_inp()==n_embd && hparams.f_embedding_scale==0.0f &&
+            hparams.f_clamp_kqv==0.0f && loras && loras->empty() && !hdmd &&
+            model.hdmd.rot.empty() && model.hdmd.inv.empty() &&
+            (!prec_policy || (prec_policy->prec_src1.empty() && prec_policy->prec_acc.empty())) &&
+            l.wq && l.wk && l.wv && !l.wqkv && !l.wq_b && !l.wk_b && !l.wv_b &&
+            !l.wq_s && !l.wk_s && !l.wv_s &&
+            l.wq->type!=GGML_TYPE_NVFP4 && l.wk->type!=GGML_TYPE_NVFP4 && l.wv->type!=GGML_TYPE_NVFP4 &&
+            l.wq->ne[1]==n_embd_head*n_head &&
+            l.wk->ne[1]==n_embd_head*n_head_kv && l.wv->ne[1]==n_embd_head*n_head_kv &&
+            wds_early_qkv_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,
+                l.attn_norm,l.wq,l.wk,l.wv,nullptr);
+'@ @'
+        bool roots_qkv_cached=false;
+        if (il==0 && std::getenv("WDS_NVME_EARLY_QKV_REUSE")) {
+            const char* reason="accepted"; // roots_qkv_admission_v2
+            auto precision_override=[&](const ggml_tensor* w) {
+                return prec_policy && (prec_policy->prec_src1.count(w) || prec_policy->prec_acc.count(w));
+            };
+            auto transformed=[&](const ggml_tensor* w) {
+                return model.hdmd.rot.count(w) || (hdmd && hdmd->rot.count(w));
+            };
+            if (!ubatch.token || ubatch.embd || ubatch.is_mixed()) reason="batch_type";
+            else if (hparams.n_embd_inp()!=n_embd || hparams.f_embedding_scale!=0.0f) reason="embedding_shape_or_scale";
+            else if (hparams.f_clamp_kqv!=0.0f) reason="clamp";
+            else if (!loras || !loras->empty()) reason="lora";
+            else if (!l.attn_norm || !l.wq || !l.wk || !l.wv || l.wqkv) reason="weight_layout";
+            else if (l.wq_b || l.wk_b || l.wv_b || l.wq_s || l.wk_s || l.wv_s) reason="bias_or_scale";
+            else if (model.hdmd.inv.count(model.tok_embd) || (hdmd && hdmd->inv.count(model.tok_embd)) ||
+                     transformed(l.wq) || transformed(l.wk) || transformed(l.wv)) reason="hadamard";
+            else if (precision_override(l.wq) || precision_override(l.wk) || precision_override(l.wv) ||
+                     l.wq->type==GGML_TYPE_NVFP4 || l.wk->type==GGML_TYPE_NVFP4 || l.wv->type==GGML_TYPE_NVFP4) reason="precision";
+            else if (l.wq->ne[1]!=n_embd_head*n_head ||
+                     l.wk->ne[1]!=n_embd_head*n_head_kv || l.wv->ne[1]!=n_embd_head*n_head_kv) reason="projection_shape";
+            else if (!wds_early_qkv_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,
+                         l.attn_norm,l.wq,l.wk,l.wv,nullptr)) reason="cache_miss";
+            else roots_qkv_cached=true;
+            if (ubatch.n_tokens>1)
+                std::fprintf(stderr,"roots early QKV graph admission: tokens=%u selected=%d reason=%s q=%lld k=%lld v=%lld expected_q=%lld expected_kv=%lld\n",
+                    ubatch.n_tokens,int(roots_qkv_cached),reason,
+                    (long long)(l.wq?l.wq->ne[1]:0),(long long)(l.wk?l.wk->ne[1]:0),(long long)(l.wv?l.wv->ne[1]:0),
+                    (long long)(n_embd_head*n_head),(long long)(n_embd_head*n_head_kv));
+        }
+'@
+}
+
+Edit-Source 'src/models/mistral3.cpp' '// roots_qkv_stdlib_v2' {
+    param($s)
+    Replace-One $s '#include <cstdio>' @'
+#include <cstdio>
+#include <cstdlib> // roots_qkv_stdlib_v2
+'@
+}

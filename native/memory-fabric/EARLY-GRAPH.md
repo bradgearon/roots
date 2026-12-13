@@ -132,3 +132,9 @@ shapes. Cached graphs cannot be reused; nonmatching inputs follow the
 ordinary graph. Verify generated token IDs against a normal control;
 CPU kernel selection and numeric precision can vary. This is not a full
 attention or layer overlap implementation.
+
+The v2 QKV gate checks precision and transforms on the substituted
+weights, not unrelated layers, while still rejecting transformed token
+embeddings. Preparation, publication and graph admission are logged
+separately, with actual versus expected projection dimensions. A cache
+miss or any semantic rejection retains the normal graph.
