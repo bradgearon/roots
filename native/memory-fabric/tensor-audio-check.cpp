@@ -9,13 +9,17 @@ static void check(bool x,const char* why){if(!x)throw std::runtime_error(why);}
 struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
     uint16_t add(uint64_t rows,uint64_t cols,std::vector<float> values={}){
-        auto id=static_cast<uint16_t>(data.size());auto n=rows*cols;
+        // Macro lowering appends slice registers without allocating new objects.
+        // Register indices and backing object IDs are independent namespaces.
+        check(p.registers.size()<p.register_budget&&p.registers.size()<t::none,"fixture register budget");
+        auto id=static_cast<uint16_t>(p.registers.size());auto object=uint64_t(data.size())+1;auto n=rows*cols;
         bool write=values.empty();if(write)values.resize(n);
         check(values.size()==n,"fixture extent");
-        p.registers.push_back({{uint64_t(id)+1,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
+        p.registers.push_back({{object,0,n*4},t::dtype::f32,2,{rows,cols,0,0}});
         data.push_back(std::move(values));writable.push_back(write);return id;
     }
     void run(){
+        std::cout<<"registers="<<p.registers.size()<<" objects="<<data.size()<<"\n";
         auto scheduled=t::schedule_subgraph(p);
         auto ref=data;std::vector<t::host_binding> b;
         for(size_t i=0;i<ref.size();++i)b.push_back({uint64_t(i)+1,reinterpret_cast<unsigned char*>(ref[i].data()),ref[i].size()*4,writable[i]});
@@ -37,7 +41,11 @@ struct fixture{
         check(gpu.payload_h2d==0&&gpu.payload_d2h==0,"audio intermediate transfers");
         for(size_t i=0;i<data.size();++i){
             std::vector<float> v(data[i].size());mem.download(addresses[i],v.data(),v.size()*4);
-            for(size_t j=0;j<v.size();++j)check(std::isfinite(v[j])&&std::abs(v[j]-ref[i][j])<.002f,"audio CUDA parity");
+            for(size_t j=0;j<v.size();++j)if(!std::isfinite(v[j])||std::abs(v[j]-ref[i][j])>=.002f){
+                std::cerr<<"cuda route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+                         <<" object="<<i+1<<" index="<<j<<" expected="<<ref[i][j]<<" actual="<<v[j]<<"\n";
+                throw std::runtime_error("audio CUDA parity");
+            }
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
         }
@@ -45,9 +53,18 @@ struct fixture{
         data=std::move(ref);
     }
     void expect(uint16_t r,const std::vector<float>& expected,float eps=1e-5f){
-        check(data[r].size()==expected.size(),"expected size");
-        for(size_t i=0;i<expected.size();++i)
-            check(std::isfinite(data[r][i])&&std::abs(data[r][i]-expected[i])<=eps,"audio numeric mismatch");
+        const auto& view=t::reg(p,r);
+        const auto& values=data.at(size_t(view.address.object-1));
+        check(view.address.offset%4==0&&view.address.bytes==expected.size()*4,"expected size");
+        auto offset=size_t(view.address.offset/4);
+        check(offset<=values.size()&&expected.size()<=values.size()-offset,"expected range");
+        for(size_t i=0;i<expected.size();++i){
+            auto actual=values[offset+i];
+            if(!std::isfinite(actual)||std::abs(actual-expected[i])>eps){
+                std::cerr<<"register="<<r<<" object="<<view.address.object<<" index="<<i<<" expected="<<expected[i]<<" actual="<<actual<<"\n";
+                throw std::runtime_error("audio numeric mismatch");
+            }
+        }
     }
 };
 int main(){
@@ -63,7 +80,10 @@ int main(){
         auto ma=f.add(1,3),mb=f.add(1,3),sc=f.add(1,1),ones=f.add(1,6,{1,1,1,1,1,1});
         a::frames(f.p,pcm,fr,2);a::power_spectrum(f.p,{fr,wr,wi,real,imag,pow});
         a::logmel(f.p,{pow,mel,out,tmp,ma,mb,sc,ones});
+        const auto next_register=f.p.registers.size(),next_object=f.data.size()+1;
+        check(next_register>=next_object,"slice register regression setup");
         auto x=f.add(4,1,{1,2,3,4}),weight=f.add(2,1,{2,3}),patch=f.add(3,2),y=f.add(3,1);
+        check(x==next_register&&t::reg(f.p,x).address.object==next_object,"register/object allocation after slice lowering");
         auto bias=f.add(1,1,{1}),one=f.add(3,1,{1,1,1}),bt=f.add(3,1);
         a::conv1d(f.p,{x,weight,patch,y,bias,one,bt},2);
         auto dw=f.add(2,1,{1,2}),dp=f.add(2,2),dy=f.add(2,1);
