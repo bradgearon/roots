@@ -524,3 +524,25 @@ launch count is one per fused region, not one per complete FFN.
 reports aggregate elapsed GPU stream time after inference retirement.
 Stock down time is excluded. Event instrumentation can perturb timing,
 so compare uninstrumented runs for throughput. Defaults unchanged.
+
+### Packed host DMA and resident graph fast path
+
+`--page-batch-b 1` requires packed pages and DMA. It builds immutable,
+zero-filled host images for multi-member pages, capped at 512 MiB of
+additional pinned RAM per catalog; allocation failure or cap exhaustion
+retains the ordinary per-member copy path. Restoring a staged page uses
+one contiguous DMA submission. Logical weight bytes and actual async wire
+bytes (including alignment padding) are reported separately. It does not
+merge unrelated pages or large weights into one transfer.
+
+`--page-resident-fast-b 1` requires next-use weights paging without
+prefetch, global sharing, pinning or custom window limits. At graph entry,
+all preflight dependencies across all splits must already be mapped and
+no DMA may be in flight. In this case the existing ordered scheduler
+skips its window synchronization barriers; stock-only splits are submitted
+as a whole. Native execution, if enabled, must use the ordered backend
+stream. Prepare checks that no required mapping is missing before compute.
+A graph with any missing dependency keeps the original synchronized paging
+path. No physical mapping changes are allowed in an ordered resident graph.
+The worker compares matched controls and requires actual warm fast-path
+coverage. Both features are opt-in.

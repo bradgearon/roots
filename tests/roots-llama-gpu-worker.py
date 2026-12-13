@@ -7,7 +7,7 @@ import sys
 import re
 
 ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
-BUILD = ROOT / "build" / "roots-llama-worker"
+BUILD = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-build"
 UPSTREAM = pathlib.Path(os.environ.get("ROOTS_LLAMA_SOURCE") or r"U:\llama-roots-stock")
 SPARK = pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
 GEMMA = pathlib.Path(os.environ.get("ROOTS_LLAMA_GEMMA") or r"R:\models\llm\gemma-4-E4B-it-Q6_K.gguf")
@@ -74,6 +74,20 @@ def main():
             cases.append((f"{'packed' if packed else 'unpacked'}-{budget}", SPARK,
                           args + (["--page-pack-b","1"] if packed else []),
                           ["live_page","live_page_dma"] + (["live_page_pack"] if packed else [])))
+    cases.extend([
+        ("packed-batch", SPARK, paging + ["--page-pack-b","1","--page-batch-b","1"],
+         ["live_page_pack","live_page_dma","live_page_batch"]),
+        ("packed-batch-4096", SPARK, ["--page-b","weights","--page-budget-b-mib","4096",
+         "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1","--page-pack-b","1","--page-batch-b","1"],
+         ["live_page_pack","live_page_dma","live_page_batch"]),
+        ("resident-fast", SPARK, ["--page-b","weights","--page-budget-b-mib","5120",
+         "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1","--page-pack-b","1","--page-resident-fast-b","1"],
+         ["live_page_pack","live_page","live_page_resident"]),
+        ("resident-fast-hybrid", SPARK, ["--page-b","weights","--page-budget-b-mib","5120",
+         "--page-policy-b","next-use","--page-pool-b","1","--page-dma-b","1","--page-pack-b","1","--page-resident-fast-b","1",
+         "--native-ffn-b","1","--native-ffn-down-b","stock"],
+         ["live_page_pack","live_page","live_page_resident","live_native_ffn"]),
+    ])
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
     local.mkdir(parents=True, exist_ok=True)
     failures = []
@@ -82,6 +96,7 @@ def main():
         path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+".log")
         markers = {}
         parity = 0
+        fast_coverage = batch_coverage = False
         with path.open("w", encoding="utf-8") as log:
             with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
                                    *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -95,6 +110,10 @@ def main():
                         print(line.split(" tokens=", 1)[0], flush=True)
                     elif re.match(r"^live_(page|native|global|interleave)", line):
                         print(line, flush=True)
+                    if line.startswith("live_page_resident validated=yes") and "round=2 " in line:
+                        fast_coverage |= bool(re.search(r"fast_graphs=[1-9]\d*", line))
+                    if line.startswith("live_page_batch validated=yes"):
+                        batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
                     for marker in required:
                         if line.startswith(marker+" validated=yes"):
                             markers[marker] = markers.get(marker,0)+1
@@ -102,6 +121,10 @@ def main():
                         parity += 1
                 code = proc.wait()
         ok = code == 0 and parity == 2 and all(markers.get(m,0) >= (1 if m=="live_page_pack" else 2) for m in required)
+        if "live_page_resident" in required:
+            ok = ok and fast_coverage
+        if "live_page_batch" in required:
+            ok = ok and batch_coverage
         print(f"qualification={label} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={parity}", flush=True)
         if not ok:
             failures.append(label)
