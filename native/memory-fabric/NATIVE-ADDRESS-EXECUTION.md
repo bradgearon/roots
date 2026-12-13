@@ -88,3 +88,28 @@ This does not yet connect batch slots to the cross-request residency
 controller or a real model. It provides a bounded policy for a later
 event-backed lease scheduler. For arbitrary workloads without future
 knowledge use a different eviction policy.
+
+## Timing-aware residency policy qualification
+
+The 64 MiB retained batch won, but short 256 and 512 MiB retained
+batches lost despite fewer transfers. Avoided bytes are not equivalent
+to avoided critical-path time. The optional timing-aware planner
+models copy and compute streams, slot consumer retirement and hits.
+A bounded beam searches alternative slot choices, compares both
+established policies, and minimizes modeled completion time. It is
+not a guarantee of fastest hardware execution.
+
+The adaptive benchmark calibrates on the same uncached workload,
+rotates three modes (uncached, retained, timed), validates exact sums
+and transfer counts, and selects by measured median paired wall plus
+plan time with majority wins and at least 1% reduction. Results
+exclude common setup, event creation and scalar readback as before.
+The selection is benchmark-local, not an installed global policy.
+A third-slot variant tests the VRAM capacity/latency tradeoff; all
+three modes use the same slot budget in each invocation.
+
+    .\build\memory-fabric-native\Release\roots-native-cuda-pipeline-check.exe 256 16 8 3 adaptive 2
+    .\build\memory-fabric-native\Release\roots-native-cuda-pipeline-check.exe 256 16 8 3 adaptive 3
+
+Three slots can hold all three synthetic regions; this is still scoped
+batch residency, not a claim of persistent model caching across calls.

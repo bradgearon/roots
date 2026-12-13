@@ -229,7 +229,7 @@ public:
     struct pipeline_result {
         std::vector<uint64_t> sums;
         bytes promoted=0,kernels=0,cache_hits=0;
-        double wall_ms=0,copy_ms=0,compute_ms=0,overlap_ms=0,readback_ms=0;
+        double wall_ms=0,copy_ms=0,compute_ms=0,overlap_ms=0,readback_ms=0,plan_ms=0,predicted_ms=0;
     };
     // Batch owns every source and reusable GPU slot until both streams retire.
     // No fabric address or native pointer escapes. Control and pipeline use
@@ -237,7 +237,8 @@ public:
     // changes. CUDA event intervals describe the GPU timeline, not counters
     // of physical copy-engine occupancy.
     pipeline_result pipeline_sum_u32(fabric& f,const std::vector<address>& sources,
-            const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap,bool retain=false){
+            const std::vector<address>& slots,bytes n,unsigned rounds,bool overlap,bool retain=false,
+            std::optional<resident_batch_cost> cost=std::nullopt){
         if(sources.empty()||sources.size()>128||slots.empty()||slots.size()>8||
            !n||n%4||n/4>UINT32_MAX-262144ull||!rounds||rounds>64)
             throw std::invalid_argument("native pipeline geometry");
@@ -253,8 +254,13 @@ public:
                 throw std::invalid_argument("pipeline requires distinct slot allocations");
             bindings.push_back({a,n,true});
         }
-        const auto plan=plan_resident_batch(sources,slots.size(),retain);
-        pipeline_result out;out.sums.resize(sources.size());
+        if(cost&&!overlap)throw std::invalid_argument("timed scheduling requires overlap");
+        const auto plan_start=clock::now();
+        const auto plan=cost?plan_resident_batch_timed(sources,slots.size(),*cost):
+            plan_resident_batch(sources,slots.size(),retain);
+        pipeline_result out;out.plan_ms=ms(plan_start);
+        if(cost)out.predicted_ms=estimate_resident_batch(sources,slots.size(),plan,*cost).wall_ms;
+        out.sums.resize(sources.size());
         f.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
             std::vector<const void*> hosts;
             std::vector<CUdeviceptr> gpus;

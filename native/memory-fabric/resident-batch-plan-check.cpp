@@ -24,6 +24,24 @@ int main(){
             CHECK(serial[i].copy&&serial[i].slot==i%2);
             CHECK(serial[i].previous_consumer==(i>=2?i-2:resident_batch_none));
         }
+        for(auto cost:std::vector<resident_batch_cost>{{1.9,0.7},{7.35,6.25},{1,10}}){
+            for(size_t slots=1;slots<=3;++slots){
+                auto timed=plan_resident_batch_timed(sequence,slots,cost);
+                const auto score=estimate_resident_batch(sequence,slots,timed,cost);
+                const auto rr=estimate_resident_batch(sequence,slots,plan_resident_batch(sequence,slots,false),cost);
+                const auto cache=estimate_resident_batch(sequence,slots,plan_resident_batch(sequence,slots,true),cost);
+                CHECK(score.wall_ms<=rr.wall_ms&&score.wall_ms<=cache.wall_ms);
+            }
+        }
+        auto fully_resident=plan_resident_batch_timed(sequence,3,{2,1});
+        CHECK(estimate_resident_batch(sequence,3,fully_resident,{2,1}).copies==3);
+        bool invalid_cost=false;try{(void)plan_resident_batch_timed(sequence,2,{0,1});}
+        catch(const std::invalid_argument&){invalid_cost=true;}
+        CHECK(invalid_cost);
+        bool invalid_plan=false;try{auto bad=plan;bad[2].previous_consumer=1;
+            (void)estimate_resident_batch(sequence,2,bad,{2,1});}
+        catch(const std::invalid_argument&){invalid_plan=true;}
+        CHECK(invalid_plan);
         bool rejected=false;try{(void)plan_resident_batch(sequence,0,true);}catch(const std::invalid_argument&){rejected=true;}
         CHECK(rejected);
         std::cout<<"resident batch plan contract passed\n";return 0;

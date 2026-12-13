@@ -122,6 +122,8 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   set_tests_properties(memory-fabric-native-cuda-pipeline PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME memory-fabric-native-cuda-cache COMMAND roots-native-cuda-pipeline-check 16 4 8 1 cache)
   set_tests_properties(memory-fabric-native-cuda-cache PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME memory-fabric-native-cuda-adaptive COMMAND roots-native-cuda-pipeline-check 16 4 8 1 adaptive)
+  set_tests_properties(memory-fabric-native-cuda-adaptive PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 add_executable(roots-execution-rpc-check execution-rpc-check.cpp)
