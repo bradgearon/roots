@@ -2505,3 +2505,102 @@ Edit-Source 'src/llama-context.cpp' 'roots_early_chain_compare_v1' {
             }
 '@
 }
+
+# Trace the first divergent ordinary layer, without substituting its output.
+# Name the raw matmuls before the architecture reuses Qcur/Kcur names for RoPE.
+Edit-Source 'src/llama-graph.cpp' 'roots_early_chain_trace_v1' {
+    param($s)
+    Replace-One $s @'
+        if (reshape) {
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_k, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_v, n_tokens);
+        }
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if (arch==LLM_ARCH_MISTRAL3 && il==1 && std::getenv("WDS_NVME_EARLY_CHAIN_TRACE")) {
+            // roots_early_chain_trace_v1: raw contiguous F32 projection matrices.
+            cb(Qcur,"roots_chain_raw_q",il);
+            cb(Kcur,"roots_chain_raw_k",il);
+            cb(Vcur,"roots_chain_raw_v",il);
+        }
+#endif
+        if (reshape) {
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_k, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_v, n_tokens);
+        }
+'@
+}
+Edit-Source 'src/llama-context.cpp' 'roots_early_chain_trace_v1' {
+    param($s)
+    $s=Replace-One $s @'
+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if(il==1 && std::getenv("WDS_NVME_EARLY_CHAIN_TRACE") &&
+           roots_early_layer_compare_v1(model,ubatch,nullptr) &&
+           wds_early_chain_trace_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,nullptr,nullptr) &&
+           (std::strcmp(name,"roots_chain_raw_q")==0||std::strcmp(name,"roots_chain_raw_k")==0||
+            std::strcmp(name,"roots_chain_raw_v")==0||std::strcmp(name,"kqv_out")==0))
+            ggml_set_output(cur);
+#endif
+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+'@
+    Replace-One $s @'
+            // roots_early_chain_compare_v1: synchronization above covers all
+'@ @'
+            // roots_early_chain_trace_v1: identify the first divergent operation.
+            if(std::getenv("WDS_NVME_EARLY_CHAIN_TRACE")){
+                std::vector<float> qkv,attention;
+                if(wds_early_chain_trace_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,&qkv,&attention)){
+                    const size_t n=ubatch.n_tokens;
+                    auto compare=[&](const char* name,const float* expected,size_t elements){
+                        auto* t=ggml_graph_get_tensor(res->get_gf(),name);
+                        if(!elements||elements%n||!t||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||
+                           !(t->flags&GGML_TENSOR_FLAG_OUTPUT)||!t->buffer||
+                           ggml_nbytes(t)!=elements*sizeof(float)){
+                            std::fprintf(stderr,"roots early chain trace unavailable: tensor=%s\n",name);
+                            return;
+                        }
+                        std::vector<float> got(elements);
+                        ggml_backend_tensor_get(t,got.data(),0,ggml_nbytes(t));
+                        size_t exact=0,bad=0,exact_rows=0,first_bad=n;
+                        double e2=0,r2=0,maxerr=0;
+                        const size_t width=elements/n;
+                        for(size_t row=0;row<n;++row){
+                            bool equal=true;
+                            for(size_t col=0;col<width;++col){
+                                const size_t i=row*width+col;
+                                if(!std::isfinite(got[i])||!std::isfinite(expected[i])){
+                                    ++bad;equal=false;continue;
+                                }
+                                const double d=double(got[i])-expected[i];
+                                exact+=got[i]==expected[i];
+                                equal=equal&&got[i]==expected[i];
+                                e2+=d*d;r2+=double(got[i])*got[i];
+                                maxerr=std::max(maxerr,std::abs(d));
+                            }
+                            exact_rows+=equal;
+                            if(!equal&&first_bad==n)first_bad=row;
+                        }
+                        std::fprintf(stderr,"roots early chain trace: tensor=%s elements=%zu exact=%zu nonfinite=%zu exact_rows=%zu first_bad=%zu max_abs=%.9g rel_l2=%.9g\n",
+                            name,elements,exact,bad,exact_rows,first_bad,maxerr,std::sqrt(e2/std::max(r2,1e-30)));
+                    };
+                    const size_t qn=size_t(model.hparams.n_embd_head_k(1))*model.hparams.n_head(1)*n;
+                    const size_t kn=size_t(model.hparams.n_embd_head_k(1))*model.hparams.n_head_kv(1)*n;
+                    const size_t vn=size_t(model.hparams.n_embd_head_v(1))*model.hparams.n_head_kv(1)*n;
+                    if(qkv.size()==qn+kn+vn){
+                        compare("roots_chain_raw_q-1",qkv.data(),qn);
+                        compare("roots_chain_raw_k-1",qkv.data()+qn,kn);
+                        compare("roots_chain_raw_v-1",qkv.data()+qn+kn,vn);
+                    }
+                    compare("kqv_out-1",attention.data(),attention.size());
+                    std::vector<float> expected;
+                    if(wds_early_chain_lookup(model.tok_embd,ubatch.token,n,1,&expected))
+                        compare("l_out-1",expected.data(),expected.size());
+                }
+            }
+            // roots_early_chain_compare_v1: synchronization above covers all
+'@
+}

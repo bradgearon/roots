@@ -112,6 +112,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-layer-chain-trace",action="store_true",help="Trace raw QKV and attention at the first additional host layer")
     p.add_argument("--early-layer-chain",action="store_true",help="Execute the contiguous host layer prefix during ingress and compare every retired layer to live outputs")
     p.add_argument("--early-layer-reuse",action="store_true",help="Reuse validated layer boundary while retaining normal attention and KV writes")
     p.add_argument("--early-layer-compare",action="store_true",help="Compare early dense layer output with ordinary request output; diagnostic synchronization")
@@ -173,6 +174,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_layer_chain_trace: a.early_layer_chain=True
     if a.early_layer_chain: a.early_layer_compare=True
     if a.early_layer_reuse and a.early_layer_compare: p.error("layer reuse and live comparison are separate experiments")
     if a.early_layer_reuse or a.early_layer_compare: a.early_layer=True
@@ -324,6 +326,8 @@ def main():
     if a.early_layer_reuse: env["WDS_NVME_EARLY_LAYER_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN",None)
     if a.early_layer_chain: env["WDS_NVME_EARLY_CHAIN"]="1"
+    env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
+    if a.early_layer_chain_trace: env["WDS_NVME_EARLY_CHAIN_TRACE"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -755,6 +759,11 @@ def main():
     if a.early_layer_reuse and not report["early_layer_reuse_observed"]:
         report["fast_observed"]=False
         report["early_layer_reuse_warning"]="Validated layer boundary was not consumed by the live graph."
+    report["early_chain_trace_requested"]=a.early_layer_chain_trace
+    report["early_chain_trace_rows"]=[
+        dict(tensor=t,elements=int(e),exact=int(x),nonfinite=int(f),exact_rows=int(r),first_bad=int(b),max_abs=float(m),rel_l2=float(l))
+        for t,e,x,f,r,b,m,l in re.findall(r"roots early chain trace: tensor=(\S+) elements=(\d+) exact=(\d+) nonfinite=(\d+) exact_rows=(\d+) first_bad=(\d+) max_abs=([\d.eE+-]+) rel_l2=([\d.eE+-]+)",text)]
+    report["early_chain_trace_unavailable"]=re.findall(r"roots early chain trace unavailable: ([^\r\n]+)",text)
     report["early_chain_requested"]=a.early_layer_chain
     report["early_chain_admitted"]=[dict(layers=int(l),tokens=int(n)) for l,n in
         re.findall(r"roots early chain admission: layers=(\d+) tokens=(\d+)",text)]

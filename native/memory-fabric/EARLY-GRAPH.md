@@ -208,3 +208,11 @@ report the contiguous bitwise-equal-value prefix, with finite values and
 zero absolute error required. No later-layer substitution or KV changes.
 The probe may add startup overhead when work finishes after ingress and
 comparison synchronizes normal inference; it is not a speed benchmark.
+
+The first ten-layer run completed the host prefix but only layer zero
+matched the live graph. Every later layer matched 5120 of 138240 elements.
+`--early-layer-chain-trace` retains raw Q/K/V and attention output of layer
+one and pins the corresponding live tensors. It reports exact per-token
+row counts and first divergent row, plus numerical errors. Pinning may
+change graph optimizations, so compare the normal chain result with this
+diagnostic. No later-layer substitution is enabled.

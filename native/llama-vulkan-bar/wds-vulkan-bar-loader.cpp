@@ -145,6 +145,8 @@ using gpu_publish_mixed_v2=int (*)(void *,size_t,const wds_vk_gpu_range *,size_t
 struct early_embedding_result {
     double start_ms=0,end_ms=0;
     std::vector<float> values;
+    // Only populated by the opt-in first-divergent-layer trace.
+    std::vector<float> trace_qkv,trace_attention;
 };
 early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::vector<int32_t>& tokens,
         std::chrono::steady_clock::time_point epoch) {
@@ -242,7 +244,7 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
 // attention, no mutation of the live request's KV cache.
 early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         const std::vector<float>& embedding,const std::vector<float>& qkv,size_t n,
-        std::chrono::steady_clock::time_point epoch){
+        std::chrono::steady_clock::time_point epoch,bool trace=false){
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
     if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
@@ -340,6 +342,11 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     result.end_ms=now();
     result.values.resize(size_t(width)*n);
     ggml_backend_tensor_get(out,result.values.data(),0,ggml_nbytes(out));
+    if(trace){
+        result.trace_qkv=qkv;
+        result.trace_attention.resize(size_t(ggml_nelements(attn)));
+        ggml_backend_tensor_get(attn,result.trace_attention.data(),0,ggml_nbytes(attn));
+    }
     for(float value:result.values)if(!std::isfinite(value))throw std::runtime_error("early layer nonfinite");
     return result;
 }
@@ -429,10 +436,11 @@ struct raw_tensor_observer {
                     const auto spec=stage.spec;
                     const auto n=self.embedding_tokens.size();
                     const auto epoch=self.started;
-                    stage.task=std::async(std::launch::async,[previous,spec,n,epoch]{
+                    const bool trace=(&stage==&self.chain.front())&&enabled("WDS_NVME_EARLY_CHAIN_TRACE");
+                    stage.task=std::async(std::launch::async,[previous,spec,n,epoch,trace]{
                         const auto& x=previous.get().values;
                         const auto qkv=roots_compute_qkv(spec.qkv,spec.layer.eps,x,n,epoch);
-                        auto out=roots_compute_layer(spec.layer,x,qkv.values,n,epoch);
+                        auto out=roots_compute_layer(spec.layer,x,qkv.values,n,epoch,trace);
                         out.start_ms=qkv.start_ms;
                         return out;
                     }).share();
@@ -1439,7 +1447,13 @@ struct wds_vulkan_bar_loader::impl {
                                         i+1,observer.embedding_tokens.size(),early.values.size(),stage.pending_at_submit,
                                         early.start_ms,early.end_ms,ingress_end,int(retired));
                                     prefix_ok=prefix_ok&&retired&&!early.values.empty();
-                                    if(prefix_ok)scope->early_chain_rows.push_back(early.values);
+                                    if(prefix_ok){
+                                        scope->early_chain_rows.push_back(early.values);
+                                        if(i==0){
+                                            scope->early_chain_trace_qkv=early.trace_qkv;
+                                            scope->early_chain_trace_attention=early.trace_attention;
+                                        }
+                                    }
                                 }catch(const std::exception& e){
                                     prefix_ok=false;
                                     std::fprintf(stderr,"roots early chain failure: layer=%zu reason=%s\n",i+1,e.what());
@@ -1950,7 +1964,7 @@ wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     roots_host_scope=previous;
 }
 namespace {
-struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; };
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; std::vector<float> layer_rows; wds_early_layer_spec layer_spec; std::vector<std::vector<float>> chain_rows; std::vector<float> trace_qkv,trace_attention; };
 struct roots_prompt_registry {
     std::mutex mutex;
     std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
@@ -1964,7 +1978,7 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(enabled("WDS_NVME_EARLY_QKV_REUSE"))
         std::fprintf(stderr,"roots early QKV published: tokens=%zu weights=%zu elements=%zu\n",
             early_prompt_tokens.size(),early_qkv_weights.size(),early_qkv_rows.size());
-    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows)};
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows),std::move(early_layer_rows),std::move(early_layer),std::move(early_chain_rows),std::move(early_chain_trace_qkv),std::move(early_chain_trace_attention)};
 }
 const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
         const ggml_tensor* down,const ggml_tensor* wo,const wds_early_layer_spec& actual){
@@ -1985,6 +1999,18 @@ const ggml_tensor* wds_early_layer_find_weight(const int32_t* tokens,size_t n,
         return item.first;
     }
     return nullptr;
+}
+bool wds_early_chain_trace_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,
+        std::vector<float>* qkv,std::vector<float>* attention){
+    if(!weight||!tokens||!n||n>128)return false;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    const auto it=r.entries.find(weight);
+    if(it==r.entries.end()||it->second.tokens.size()!=n||it->second.chain_rows.empty()||
+       it->second.trace_qkv.empty()||it->second.trace_attention.empty()||
+       !std::equal(it->second.tokens.begin(),it->second.tokens.end(),tokens))return false;
+    if(qkv)*qkv=it->second.trace_qkv;
+    if(attention)*attention=it->second.trace_attention;
+    return true;
 }
 bool wds_early_chain_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,size_t layer,std::vector<float>* rows){
     if(!weight||!tokens||!n||n>128||!layer)return false;
