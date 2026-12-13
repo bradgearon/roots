@@ -522,6 +522,162 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 '@
     $s
 }
+# Dual-accumulator variant: one workgroup reads the input vector fragment
+# once for both weight rows. The two reductions and outputs stay separate.
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl' 'ROOTS_Q6_REGISTER_PAIR_V1' {
+    param($s)
+    $s=Replace-One $s 'bool roots_pair_second() { return roots_pair_active() && gl_WorkGroupID.y == 1; }' @'
+// ROOTS_Q6_REGISTER_PAIR_V1
+bool roots_pair_lane = false;
+bool roots_pair_registers() { return ROOTS_Q6_PAIR_ENABLED == 2 && roots_pair_active(); }
+bool roots_pair_second() {
+    return roots_pair_active() && (roots_pair_registers() ? roots_pair_lane : gl_WorkGroupID.y == 1);
+}
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp' 'ROOTS_Q6_REGISTER_PAIR_V1' {
+    param($s)
+    $s=Replace-One $s 'FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];' @'
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+#ifdef ROOTS_Q6_PAIR_SHADER
+// ROOTS_Q6_REGISTER_PAIR_V1
+FLOAT_TYPE roots_pair_temp[NUM_COLS][NUM_ROWS];
+vec4 roots_pair_by0, roots_pair_by32, roots_pair_by64, roots_pair_by96;
+#endif
+'@
+    $s=Replace-One $s 'const uint num_rows, const bool all_threads) {' 'const uint num_rows, const bool all_threads, inout FLOAT_TYPE acc[NUM_COLS][NUM_ROWS]) {'
+    # All accumulation expressions in calc_superblock use the passed array.
+    $start=$s.IndexOf('void calc_superblock(')
+    $end=$s.IndexOf('void compute_outputs(',$start)
+    if($start -lt 0 -or $end -le $start){throw 'Q6 register pair block anchors'}
+    $body=$s.Substring($start,$end-$start)
+    $body=$body.Replace('temp[j][n]','acc[j][n]')
+    $s=$s.Substring(0,$start)+$body+$s.Substring($end)
+    $s=Replace-One $s @'
+            vec4 by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+            vec4 by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+            vec4 by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+            vec4 by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+'@ @'
+            vec4 by0, by32, by64, by96;
+#ifdef ROOTS_Q6_PAIR_SHADER
+            if (roots_pair_registers()) {
+                by0 = roots_pair_by0; by32 = roots_pair_by32;
+                by64 = roots_pair_by64; by96 = roots_pair_by96;
+            } else
+#endif
+            {
+                by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+                by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+                by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+                by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+            }
+'@
+    $s=Replace-One $s 'void compute_outputs(const uint first_row, const uint num_rows) {' @'
+void roots_calc_block(const uint a_offset, const uint b_offset, const uint itid, const uint ix,
+        const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset,
+        const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows,
+        const bool all_threads) {
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_registers()) {
+        // Mode 2 admits only single-column, single-row, direct-scale
+        // dispatches. No scale-cache barriers are reached in this branch.
+        if (i >= num_blocks_per_row) return;
+        const uint y = (b_offset + i * QUANT_K + y_offset) / 4;
+        roots_pair_by0 = vec4(data_b_v4[y]);
+        roots_pair_by32 = vec4(data_b_v4[y + 8]);
+        roots_pair_by64 = vec4(data_b_v4[y + 16]);
+        roots_pair_by96 = vec4(data_b_v4[y + 24]);
+        roots_pair_lane = false;
+        calc_superblock(a_offset,b_offset,itid,ix,ql_offset,qh_offset,s_offset,y_offset,i,num_blocks_per_row,first_row,num_rows,all_threads,temp);
+        roots_pair_lane = true;
+        calc_superblock(a_offset,b_offset,itid,ix,ql_offset,qh_offset,s_offset,y_offset,i,num_blocks_per_row,first_row,num_rows,all_threads,roots_pair_temp);
+        roots_pair_lane = false;
+        return;
+    }
+#endif
+    calc_superblock(a_offset,b_offset,itid,ix,ql_offset,qh_offset,s_offset,y_offset,i,num_blocks_per_row,first_row,num_rows,all_threads,temp);
+}
+void compute_outputs(const uint first_row, const uint num_rows) {
+'@
+    $s=Replace-One $s '            temp[j][i] = FLOAT_TYPE(0);' @'
+            temp[j][i] = FLOAT_TYPE(0);
+#ifdef ROOTS_Q6_PAIR_SHADER
+            if (roots_pair_registers()) roots_pair_temp[j][i] = FLOAT_TYPE(0);
+#endif
+'@
+    $s=Replace-One $s '        calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, true);' '        roots_calc_block(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, true);'
+    $s=Replace-One $s '    calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, false);' '    roots_calc_block(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, false);'
+    $s=Replace-One $s '    reduce_result(temp, d_offset, first_row, num_rows, tid);' @'
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+#ifdef ROOTS_Q6_PAIR_SHADER
+    if (roots_pair_registers()) {
+#ifndef USE_SUBGROUP_ADD_NO_SHMEM
+        // The first reduction must finish reading tmpsh before reuse.
+        barrier();
+#endif
+        roots_pair_lane = true;
+        reduce_result(roots_pair_temp, d_offset, first_row, num_rows, tid);
+        roots_pair_lane = false;
+    }
+#endif
+'@
+    $s
+}
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// ROOTS_Q6_REGISTER_PAIR_V1' {
+    param($s)
+    $s=Replace-One $s @'
+    const uint32_t roots_q6_pair = device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        roots_pair_env && std::strcmp(roots_pair_env, "1") == 0 ? 1u : 0u;
+'@ @'
+    // ROOTS_Q6_REGISTER_PAIR_V1
+    const uint32_t roots_q6_pair = device->vendor_id != VK_VENDOR_ID_NVIDIA || !roots_pair_env ? 0u :
+        std::strcmp(roots_pair_env, "1") == 0 ? 1u :
+        std::strcmp(roots_pair_env, "2") == 0 && roots_q6_rows == 1 &&
+            roots_q6_direct_scales == 1 ? 2u : 0u;
+'@
+    # Scale configuration is assigned after the existing pair declaration.
+    # Check mode 2 using the already available scale env instead.
+    $s=Replace-One $s '            roots_q6_direct_scales == 1 ? 2u : 0u;' '            roots_q6_scale_env && std::strcmp(roots_q6_scale_env, "1") == 0 ? 2u : 0u;'
+    $s=Replace-One $s @'
+static bool roots_vk_q6_pair_enabled() {
+    static const bool enabled = []() {
+        const char * value = getenv("WDS_NVME_Q6_PAIR");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+'@ @'
+static int roots_vk_q6_pair_mode() {
+    static const int mode = []() {
+        const char * value = getenv("WDS_NVME_Q6_PAIR");
+        if (value && std::strcmp(value, "1") == 0) return 1;
+        if (value && std::strcmp(value, "2") == 0) {
+            const char * rows = getenv("WDS_NVME_Q6_ROWS");
+            const char * scales = getenv("WDS_NVME_Q6_DIRECT_SCALES");
+            const char * wg = getenv("WDS_NVME_Q6_WG");
+            if (rows && std::strcmp(rows,"1") == 0 && scales && std::strcmp(scales,"1") == 0 &&
+                (!wg || std::strcmp(wg,"auto") == 0)) return 2;
+        }
+        return 0;
+    }();
+    return mode;
+}
+'@
+    $s=Replace-One $s '!roots_vk_q6_pair_enabled()' '!roots_vk_q6_pair_mode()'
+    # The dispatch site precedes the graph admission helper.
+    $s=Replace-One $s 'bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,' @'
+static int roots_vk_q6_pair_mode();
+bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,
+'@
+    $s=Replace-One $s '            }, pc, {10240, 2, 1});' '            }, pc, {10240, roots_vk_q6_pair_mode() == 2 ? 1u : 2u, 1});'
+    $s=Replace-One $s '                GGML_LOG_INFO("roots q6 pair dispatch: observed=1\n");' @'
+                GGML_LOG_INFO("roots q6 pair dispatch: observed=1\n");
+                GGML_LOG_INFO("roots q6 pair mode: mode=%d\n", roots_vk_q6_pair_mode());
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
