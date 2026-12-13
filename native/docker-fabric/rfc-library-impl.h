@@ -25,6 +25,8 @@ struct rfc_context {
     std::mutex mutex;
     fabric memory;
     parameter_map parameters;
+    std::optional<address> persistent_bank;
+    bool replay=true;
     uint64_t retained_bytes=0,invocations=0;
     bool poisoned=false;
     std::string last_log;
@@ -32,6 +34,8 @@ struct rfc_context {
         const auto& p=library_plan();
         admit(p,roots_embedded_ram,false);
         add_backend(memory,roots_embedded_ram,roots_embedded_budget);
+        const auto* disable=std::getenv("ROOTS_RFC_DISABLE_REPLAY");
+        replay=!(disable&&std::string_view(disable)=="1");
         for(const auto& c:p.commands)if(c.code==ca::op::alloc&&c.parameter){
             auto [i,inserted]=parameters.try_emplace(c.x);
             if(!inserted)throw std::logic_error("duplicate parameter");
@@ -46,6 +50,13 @@ struct rfc_context {
             });
             retained_bytes+=c.size;
         }
+        const bool registers=std::any_of(p.commands.begin(),p.commands.end(),[](const auto& c){return c.code==ca::op::reduce_reg;});
+        const bool only_parameters=std::none_of(p.commands.begin(),p.commands.end(),[](const auto& c){return c.code==ca::op::alloc&&!c.parameter;});
+        // The original budget may have been tight before the first register use.
+        const auto* legacy=std::getenv("ROOTS_RFC_DISABLE_PERSISTENT_BANK");
+        if(registers&&!(legacy&&std::string_view(legacy)=="1")&&
+           (only_parameters||roots_embedded_budget-p.peak_bytes>=ca::register_bytes))
+            persistent_bank.emplace(memory.allocate(library_hw(),ca::register_bytes));
     }
 };
 extern "C" {
@@ -87,8 +98,9 @@ int32_t RFC_CALL rfc_context_run(rfc_context* ctx,uint64_t* results,uint32_t cap
         std::ostringstream log;publications registry;
         const auto start=clock_type::now();
         try{
-            execute(ctx->memory,p,roots_embedded_ram,log,registry,&ctx->parameters,&values);
-            if(!registry.empty()||values.size()!=count||ctx->memory.stats(library_hw()).allocated!=ctx->retained_bytes)
+            execute(ctx->memory,p,roots_embedded_ram,log,registry,&ctx->parameters,&values,
+                    ctx->persistent_bank?&*ctx->persistent_bank:nullptr,ctx->replay);
+            if(!registry.empty()||values.size()!=count||ctx->memory.stats(library_hw()).allocated!=ctx->retained_bytes+(ctx->persistent_bank?ca::register_bytes:0))
                 throw std::logic_error("library result or resource accounting mismatch");
             ctx->last_log=log.str();
             if(count)std::copy(values.begin(),values.end(),results);
