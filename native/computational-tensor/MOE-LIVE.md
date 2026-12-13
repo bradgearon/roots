@@ -38,3 +38,40 @@ The next integration can use these costs to choose placements, then
 substitute previously qualified RIX1 or RVQ records for suitable
 projections and overlap execution. No live compressed RIX1, mesh
 transport, all-layer dispatch or allocation elimination is claimed.
+
+## Guarded second-stage qualification
+
+The first live run executed 352 actual expert projections but failed
+the unchanged final decoder-quality gate. The new probe first computes
+the exact stock MUL_MAT_ID node on its existing backend (one-node graph,
+already retired dependencies), then computes independent alternatives.
+It compares every router slot and publishes only bit-identical results;
+all differing slots fall back to the original reference. This is a
+diagnostic guard, NOT a stock-compute-elimination speedup. Full decoder
+quality metrics are printed before enforcing the existing final gate.
+
+1. RIX1 live candidate: prepare one full Q8_0 down expert selected by
+   the actual router. Decode bounded row tiles once, pad input columns
+   to 256, encode with a 2.5% per-tile weight NRMSE gate, and retain
+   independent compressed row records. Execute real activations with
+   1% additional activation NRMSE budget using packed RAC1 CPU kernels.
+   Archive/inner size must both save >=5% before a result is eligible
+   for publication, and the bit-identical output gate still applies.
+   Preparation is timed separately; this path may reject, in which
+   case native/stock is retained. No RVQ or live RIX GPU substitution
+   yet. Original weights are still allocated.
+2. Overlap: queue first-demand/selected RIX experts to one CPU task
+   and perform hot native CUDA experts on the scheduler thread. Each
+   task writes disjoint router slots; join before publication. Cache
+   entries are used immediately and retired before eviction. Report
+   observed overlap of host work intervals, not proof of concurrent
+   kernel activity. No asynchronous multi-token execution.
+3. REX1: bounded little-endian expert request/result framing, session
+   and generation, layer/expert/projection/shape, increasing sequence,
+   finite FP32 payload and accidental-corruption checksum. Loopback
+   service uses real RIX activation/result vectors. Self-tests reject
+   replay, stale generation, wrong sequence, trailing bytes and
+   corrupted frames. This is the interface for an authenticated mesh
+   transport; no network listener, remote execution, peer identity
+   validation or cryptographic authentication is implemented. Local
+   test session/generation are fixed, not production model identities.

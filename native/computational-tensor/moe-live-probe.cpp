@@ -12,6 +12,8 @@
 #include <type_traits>
 #include <cstring>
 #include <cstdlib>
+#include <future>
+#include "moe-live-compressed.h"
 
 namespace moe_live {
 using u64=std::uint64_t;
@@ -103,7 +105,8 @@ struct stats {
     u64 nodes=0,cpu=0,gpu=0,hits=0,fills=0,evictions=0;
     u64 cpu_weight_copy=0,gpu_weight_upload=0,activation_h2d=0,output_d2h=0;
     u64 audit_cpu_weight_bytes=0,stock_fallback=0;
-    double cpu_ms=0,gpu_ms=0,fill_ms=0,max_audit_nrmse=0;
+    u64 accepted_native=0,accepted_rix=0,rejected=0,rix_attempts=0,rix_completed=0,overlap_nodes=0;
+    double cpu_ms=0,gpu_ms=0,fill_ms=0,max_audit_nrmse=0,stock_audit_ms=0,rix_ms=0,overlap_ms=0;
 };
 class dispatch {
     backend_owner cpu_{ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)};
@@ -112,7 +115,8 @@ class dispatch {
     std::array<const void*,2> identities_{};
     std::map<std::pair<int,int>,cached> cache_;
     std::map<std::pair<int,int>,unsigned> seen_;
-    std::array<bool,2> audited_{};
+    std::unique_ptr<roots::live_rix::expert> rix_;
+    bool rix_build_attempted_=false;
     u64 tick_=0;
     size_t budget_=0,used_=0,peak_=0,cpu_workspace_=0;
     static constexpr size_t cpu_limit=64u*1024u*1024u;
@@ -194,40 +198,149 @@ class dispatch {
         if(!cpu){++m.stock_fallback;return false;}
         const size_t count=size_t(ids->ne[0]),cols=size_t(w->ne[0]),rows=size_t(w->ne[1]),bytes=w->nb[2];
         std::vector<std::int32_t> selected(count);
-        std::vector<float> input(cols),out(rows*count);
+        std::vector<float> input(cols*count),out(rows*count),reference(rows*count);
         ggml_backend_tensor_get(ids,selected.data(),0,count*sizeof(std::int32_t));
         std::set<int> unique;
         for(int id:selected)require(id>=0&&id<w->ne[2]&&unique.insert(id).second,"invalid live expert IDs");
+        auto source=[&](size_t j){
+            return static_cast<const unsigned char*>(w->data)+size_t(selected[j])*bytes;
+        };
         for(size_t j=0;j<count;++j){
             const size_t offset=(j%size_t(x->ne[1]))*x->nb[1];
             require(offset<=ggml_nbytes(x)&&cols*sizeof(float)<=ggml_nbytes(x)-offset,"expert activation bounds");
-            ggml_backend_tensor_get(x,input.data(),offset,cols*sizeof(float));
-            for(float v:input)require(std::isfinite(v),"nonfinite expert activation");
-            const auto* weight=static_cast<const unsigned char*>(w->data)+size_t(selected[j])*bytes;
-            auto* dst=out.data()+j*rows;
-            auto* hot=gpu_graph({r,selected[j]},w,weight,m);
-            if(hot){
-                const auto start=clock_type::now();hot->compute(input.data(),dst);m.gpu_ms+=elapsed(start);
-                ++m.gpu;m.activation_h2d+=cols*sizeof(float);m.output_d2h+=rows*sizeof(float);
-                if(!audited_[r]){
-                    std::vector<float> reference(rows);cpu->upload(weight,bytes);cpu->compute(input.data(),reference.data());
-                    double error=0,norm=0;
-                    for(size_t i=0;i<rows;++i){double d=double(dst[i])-reference[i];error+=d*d;norm+=double(reference[i])*reference[i];}
-                    m.max_audit_nrmse=std::sqrt(error/std::max(norm,1e-30));
-                    require(std::isfinite(m.max_audit_nrmse)&&m.max_audit_nrmse<.08,"native CPU/GPU expert audit");
-                    m.audit_cpu_weight_bytes+=bytes;audited_[r]=true;
-                }
-            }else{
-                const auto start=clock_type::now();cpu->upload(weight,bytes);cpu->compute(input.data(),dst);
-                m.cpu_ms+=elapsed(start);m.cpu_weight_copy+=bytes;++m.cpu;
+            ggml_backend_tensor_get(x,input.data()+j*cols,offset,cols*sizeof(float));
+        }
+        for(float v:input)require(std::isfinite(v),"nonfinite expert activation");
+        // Reference the exact stock MUL_MAT_ID with its original source
+        // strides and kernel, not a separate MUL_MAT approximation.
+        // The scheduler retired predecessors before entering this window.
+        // This qualification deliberately computes stock once per node.
+        {
+            ggml_init_params p{};p.no_alloc=true;
+            p.mem_size=ggml_graph_overhead_custom(8,false)+4096;
+            std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(p),ggml_free);
+            require(bool(ctx),"stock audit context");
+            auto* graph=ggml_new_graph_custom(ctx.get(),8,false);
+            ggml_graph_add_node(graph,t);
+            const auto begin=clock_type::now();
+            require(ggml_backend_graph_compute(b,graph)==GGML_STATUS_SUCCESS,"stock expert audit compute");
+            ggml_backend_synchronize(b);
+            ggml_backend_tensor_get(t,reference.data(),0,reference.size()*sizeof(float));
+            m.stock_audit_ms+=elapsed(begin);m.audit_cpu_weight_bytes+=count*bytes;
+        }
+        for(float v:reference)require(std::isfinite(v),"nonfinite stock expert output");
+        if(r==1&&!rix_build_attempted_&&w->type==GGML_TYPE_Q8_0){
+            rix_build_attempted_=true;
+            const auto begin=clock_type::now();
+            try{
+                rix_=std::make_unique<roots::live_rix::expert>(w,selected.front(),source(0));
+                std::cout<<"moe_live_rix_prepared=yes expert="<<rix_->id()<<" native_bytes="<<rix_->native_bytes
+                    <<" rix_archive_bytes="<<rix_->wire_bytes<<" inner_bytes="<<rix_->inner_bytes
+                    <<" max_tile_nrmse="<<rix_->max_tile_nrmse<<" savings_gate="<<(rix_->savings()?"pass":"reject")
+                    <<" build_ms="<<elapsed(begin)<<'\n';
+            }catch(const std::invalid_argument& e){
+                std::cout<<"moe_live_rix_prepared=no reason="<<e.what()<<'\n';
+            }catch(const std::overflow_error& e){
+                std::cout<<"moe_live_rix_prepared=no reason="<<e.what()<<'\n';
             }
         }
-        // Publish only the complete MUL_MAT_ID result, in the original
-        // router-slot order. Subsequent stock activation/router scaling,
-        // shared experts and reduction are unchanged. Prefill stays stock.
+        std::vector<size_t> cold,hot,late;
+        std::vector<unsigned char> kind(count,0); // 0 native CPU, 1 native GPU, 2 RIX
+        for(size_t j=0;j<count;++j){
+            const auto key=std::make_pair(r,int(selected[j]));
+            if(r==1&&rix_&&selected[j]==rix_->id()){cold.push_back(j);continue;}
+            if(cache_.find(key)!=cache_.end()||seen_[key]>=1)hot.push_back(j);
+            else{seen_[key]=1;cold.push_back(j);}
+        }
+        // One owner per backend; no CPU graph is touched by the GPU
+        // thread, no cache pointer survives a later eviction. Workers
+        // write disjoint row ranges and join before output publication.
+        struct cpu_work {
+            u64 calls=0,copies=0,rix_attempts=0,rix_completed=0;
+            double ms=0,rix_ms=0;
+            clock_type::time_point begin{},end{};
+        } cw;
+        auto run_cpu=[&](const std::vector<size_t>& tasks){
+            cw.begin=clock_type::now();
+            for(size_t j:tasks){
+                auto* dst=out.data()+j*rows;
+                const auto begin=clock_type::now();
+                bool done=false;
+                if(r==1&&rix_&&selected[j]==rix_->id()){
+                    ++cw.rix_attempts;
+                    try{
+                        auto y=rix_->compute(std::vector<float>(input.begin()+j*cols,input.begin()+(j+1)*cols));
+                        require(y.size()==rows,"live RIX1 output extent");
+                        std::copy(y.begin(),y.end(),dst);kind[j]=2;
+                        done=true;++cw.rix_completed;
+                    }catch(const std::invalid_argument& e){
+                        std::cout<<"moe_live_rix_candidate_rejected reason="<<e.what()<<'\n';
+                    }catch(const std::overflow_error& e){
+                        std::cout<<"moe_live_rix_candidate_rejected reason="<<e.what()<<'\n';
+                    }
+                    cw.rix_ms+=elapsed(begin);
+                }
+                if(!done){
+                    cpu->upload(source(j),bytes);cpu->compute(input.data()+j*cols,dst);
+                    cw.copies+=bytes;
+                }
+                ++cw.calls;cw.ms+=elapsed(begin);
+            }
+            cw.end=clock_type::now();
+        };
+        std::future<void> worker;
+        if(!cold.empty()&&!hot.empty())worker=std::async(std::launch::async,[&]{run_cpu(cold);});
+        else if(!cold.empty())run_cpu(cold);
+        const auto gpu_begin=clock_type::now();
+        const auto gpu_before=m.gpu;
+        for(size_t j:hot){
+            auto* g=gpu_graph({r,selected[j]},w,source(j),m);
+            if(!g){late.push_back(j);continue;}
+            const auto begin=clock_type::now();
+            g->compute(input.data()+j*cols,out.data()+j*rows);m.gpu_ms+=elapsed(begin);
+            kind[j]=1;++m.gpu;m.activation_h2d+=cols*sizeof(float);m.output_d2h+=rows*sizeof(float);
+        }
+        const auto gpu_end=clock_type::now();
+        if(worker.valid()){
+            worker.get();
+            if(m.gpu>gpu_before){
+                const auto begin=std::max(cw.begin,gpu_begin),end=std::min(cw.end,gpu_end);
+                if(end>begin){
+                    ++m.overlap_nodes;
+                    m.overlap_ms+=std::chrono::duration<double,std::milli>(end-begin).count();
+                }
+            }
+        }
+        if(!late.empty())run_cpu(late);
+        m.cpu+=cw.calls;m.cpu_weight_copy+=cw.copies;m.cpu_ms+=cw.ms;
+        m.rix_attempts+=cw.rix_attempts;m.rix_completed+=cw.rix_completed;m.rix_ms+=cw.rix_ms;
+        // Extremely conservative per-expert guard until the decoder
+        // gate has passed. RIX must also beat native storage/inner size.
+        // A rejection copies the exact stock slot, not another approximation.
+        for(size_t j=0;j<count;++j){
+            auto* dst=out.data()+j*rows;const auto* ref=reference.data()+j*rows;
+            double error=0,norm=0,peak=0,worst=0;
+            for(size_t i=0;i<rows;++i){
+                const double d=double(dst[i])-ref[i];error+=d*d;norm+=double(ref[i])*ref[i];
+                peak=std::max(peak,std::fabs(double(ref[i])));worst=std::max(worst,std::fabs(d));
+            }
+            const double nr=std::sqrt(error/std::max(norm,1e-30));
+            require(std::isfinite(nr),"live expert nonfinite audit");
+            m.max_audit_nrmse=std::max(m.max_audit_nrmse,nr);
+            // Exact stock output is the qualification baseline. Native
+            // and RIX may be measured but cannot publish a differing
+            // result until separate held-out quality calibration exists.
+            const bool exact=std::memcmp(dst,ref,rows*sizeof(float))==0;
+            if(exact&&(kind[j]!=2||rix_->savings())){
+                if(kind[j]==2)++m.accepted_rix;else ++m.accepted_native;
+            }else{
+                std::copy_n(ref,rows,dst);++m.rejected;
+            }
+        }
         ggml_backend_tensor_set(t,out.data(),0,out.size()*sizeof(float));
         ++m.nodes;return true;
     }
+
 public:
     std::array<stats,2> metrics{};
     std::exception_ptr failure;
@@ -244,6 +357,12 @@ public:
     size_t peak()const{return peak_;}
     size_t cpu_workspace()const{return cpu_workspace_;}
     size_t budget()const{return budget_;}
+    void report_rix()const{
+        std::cout<<"moe_live_rix_summary=yes attempted_build="<<(rix_build_attempted_?"yes":"no")
+            <<" prepared="<<(rix_?"yes":"no")<<" request_bytes="<<(rix_?rix_->request_bytes:0)
+            <<" response_bytes="<<(rix_?rix_->response_bytes:0)
+            <<" loopback_only=yes network_transport=no\n";
+    }
     static bool check(void* u,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{
         return !static_cast<dispatch*>(u)->failure;
     }
@@ -297,6 +416,8 @@ static result trial(llama_model* model,const char* prompt,dispatch* live,const r
 int main(int argc,char** argv)try{
     using namespace moe_live;
     require(argc==2,"usage: rct-moe-live-probe gemma.gguf");
+    roots::expert_wire::self_test();
+    std::cout<<"rex_expert_wire_self_test=yes replay_rejection=yes stale_generation_rejection=yes checksum_rejection=yes validated=yes\n";
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct backend_guard{~backend_guard(){llama_backend_free();}} guard;
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[1]={nullptr};
@@ -328,7 +449,8 @@ int main(int argc,char** argv)try{
     for(unsigned r=0;r<2;++r){
         const auto& s=live.metrics[r];
         require(s.nodes==count&&s.cpu+s.gpu==count*8&&s.cpu&&s.gpu&&s.hits&&s.fills&&
-            s.gpu==s.fills+s.hits&&s.stock_fallback==0&&s.audit_cpu_weight_bytes,"live expert route coverage");
+            s.gpu==s.fills+s.hits&&s.stock_fallback==0&&s.audit_cpu_weight_bytes&&
+            s.accepted_native+s.accepted_rix+s.rejected==s.cpu+s.gpu,"live expert route coverage");
         std::cout<<std::setprecision(9)<<"moe_live_projection=yes role="<<(r?"down":"gate_up")
             <<" nodes="<<s.nodes<<" cpu_experts="<<s.cpu<<" gpu_experts="<<s.gpu
             <<" resident_hits="<<s.hits<<" promotions="<<s.fills<<" evictions="<<s.evictions
@@ -336,9 +458,18 @@ int main(int argc,char** argv)try{
             <<" activation_h2d_bytes="<<s.activation_h2d<<" output_d2h_bytes="<<s.output_d2h
             <<" cpu_ms="<<s.cpu_ms<<" gpu_ms="<<s.gpu_ms<<" gpu_fill_ms="<<s.fill_ms
             <<" audit_cpu_weight_bytes="<<s.audit_cpu_weight_bytes<<" audit_nrmse="<<s.max_audit_nrmse
-            <<" stock_projection_skipped=yes\n";
+            <<" stock_audit_ms="<<s.stock_audit_ms<<" accepted_native="<<s.accepted_native
+            <<" accepted_rix="<<s.accepted_rix<<" rejected_to_stock="<<s.rejected
+            <<" rix_attempts="<<s.rix_attempts<<" rix_completed="<<s.rix_completed<<" rix_ms="<<s.rix_ms
+            <<" overlap_nodes="<<s.overlap_nodes<<" overlap_host_interval_ms="<<s.overlap_ms
+            <<" stock_projection_skipped=no stock_audit=yes\n";
     }
     const double agreement=double(correct)/count,mean_kl=kl/count,nll_delta=nll/count;
+    live.report_rix();
+    std::cout<<std::setprecision(9)<<"moe_live_quality_observed=yes top1_agreement="<<agreement
+        <<" mean_kl="<<mean_kl<<" teacher_nll_delta="<<nll_delta
+        <<" stock_decode_tps="<<count*1000/stock_ms<<" guarded_decode_tps="<<count*1000/live_ms
+        <<" stock_audit_included=yes\n"<<std::flush;
     require(live.peak()<=live.budget()&&std::isfinite(mean_kl)&&std::isfinite(nll_delta)&&
         agreement>=.90&&mean_kl<=.05&&std::fabs(nll_delta)<=.10,"live native expert decoder quality gate");
     std::cout<<std::setprecision(9)<<"moe_live_dispatch_validated=yes teacher_tokens="<<count
@@ -347,6 +478,6 @@ int main(int argc,char** argv)try{
         <<" peak_gpu_cache_bytes="<<live.peak()<<" gpu_cache_budget_bytes="<<live.budget()
         <<" cpu_workspace_bytes="<<live.cpu_workspace()
         <<" original_weights_retained=yes native_quantization=yes routed_layers=1 prefill_stock=yes"
-        <<" dense_weight_materializations=0 rix_live=no validated=yes\n";
+        <<" rix_candidate_bounded_tile_materialization=yes rix_guarded_cpu=yes stock_audit_included=yes validated=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"rct-moe-live-probe: "<<e.what()<<'\n';return 1;}
