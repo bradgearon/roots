@@ -1,0 +1,4 @@
+# Producer: successful publication transfers ownership to the server.
+alloc x 64
+fill x 7
+publish x shared_data
