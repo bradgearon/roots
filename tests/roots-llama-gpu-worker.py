@@ -12,6 +12,8 @@ UPSTREAM = pathlib.Path(os.environ.get("ROOTS_LLAMA_SOURCE") or r"U:\llama-roots
 SPARK = pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
 GEMMA = pathlib.Path(os.environ.get("ROOTS_LLAMA_GEMMA") or r"R:\models\llm\gemma-4-E4B-it-Q6_K.gguf")
 
+DEEPSEEK = pathlib.Path(os.environ.get("ROOTS_LLAMA_DEEPSEEK") or r"R:\models\llm\DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf")
+
 def main():
     if sys.platform != "win32" or os.environ.get("RUNNER_NAME", "").upper() != "GRASSHOPPAH":
         raise SystemExit("Only the authorized GRASSHOPPAH Windows worker may run")
@@ -109,14 +111,21 @@ def main():
         ("gate-auto", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","stock","--native-ffn-gate-b","auto"], ["live_native_ffn","live_native_gate"]),
         ("packed-evict-batch", SPARK, paging + ["--page-pack-b","1","--page-evict-batch-b","1"], ["live_page_pack","live_page","live_page_evict_batch"]),
     ])
+    auto = ["--page-b","weights","--page-auto-b","1"]
+    cases.extend([
+        ("auto-pressure", SPARK, auto + ["--page-budget-b-mib","1024"], ["live_page_auto","live_page","live_page_evict_batch"]),
+        ("auto-resident", SPARK, auto + ["--page-budget-b-mib","5120"], ["live_page_auto","live_page","live_page_resident"]),
+        ("deepseek32-auto", SPARK, auto + ["--page-budget-b-mib","4096","--page-qwen2-b","1"], ["live_page_auto","live_page","live_page_evict_batch"]),
+    ])
     if suite == "quick":
         # One focused regression set; do not repeat the entire history
         # of kernel/budget combinations on each development push.
-        selected = {"stock", "ffn-hybrid", "gate-warp4", "gate-auto",
-                    "packed", "packed-evict-batch", "resident-fast"}
+        selected = {"stock", "gate-auto", "packed", "auto-pressure", "auto-resident", "deepseek32-auto"}
         cases = [case for case in cases if case[0] in selected]
         if {case[0] for case in cases} != selected:
             raise SystemExit("Quick suite configuration missing")
+    if any(case[0] == "deepseek32-auto" for case in cases) and not DEEPSEEK.is_file():
+        raise SystemExit("DeepSeek 32B GGUF not visible; set ROOTS_LLAMA_DEEPSEEK repository variable")
     print(f"qualification_suite={suite} cases={len(cases)} rounds={rounds} max_retries=1", flush=True)
     local = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-logs"
     local.mkdir(parents=True, exist_ok=True)
@@ -124,15 +133,21 @@ def main():
     recovered = []
     for label, model_a, args, required in cases:
         print(f"qualification_started={label}", flush=True)
+        model_b = DEEPSEEK if label == "deepseek32-auto" else GEMMA
+        case_common = list(common)
+        if label == "deepseek32-auto":
+            # The 32B model exceeds VRAM. Keep identical partial GPU
+            # placement in the isolated reference and paged session.
+            case_common[case_common.index("--gpu-layers-b")+1] = "24"
         for attempt in (1, 2):
             print(f"qualification_attempt={label} attempt={attempt}", flush=True)
             path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+f"-attempt{attempt}.log")
             markers = {}
             parity_rounds = set()
-            fast_coverage = batch_coverage = eviction_coverage = False
+            fast_coverage = batch_coverage = eviction_coverage = auto_coverage = False
             with path.open("w", encoding="utf-8") as log:
-                with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
-                                       *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(model_b),
+                                       *case_common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
                     for line in proc.stdout:
                         log.write(line)
@@ -149,6 +164,10 @@ def main():
                             batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
                         if line.startswith("live_page_evict_batch validated=yes"):
                             eviction_coverage |= bool(re.search(r"victims=[1-9]\d*", line))
+                        if line.startswith("live_page_auto validated=yes"):
+                            expected = "resident-fit" if label == "auto-resident" else "bounded-paging"
+                            arch = "qwen2" if label == "deepseek32-auto" else "gemma4"
+                            auto_coverage |= f"strategy={expected} " in line and f"architecture={arch} " in line
                         for marker in required:
                             if line.startswith(marker+" validated=yes"):
                                 markers[marker] = markers.get(marker,0)+1
@@ -165,6 +184,8 @@ def main():
                 ok = ok and batch_coverage
             if "live_page_evict_batch" in required:
                 ok = ok and eviction_coverage
+            if "live_page_auto" in required:
+                ok = ok and auto_coverage
             print(f"qualification_attempt_result={label} attempt={attempt} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={len(parity_rounds)}", flush=True)
             if ok:
                 if attempt == 2:

@@ -593,3 +593,25 @@ window instead of rescanning the catalog after every eviction. The same
 distance, charge, recency and index ordering applies; mapping retirement
 and physical budget checks remain unchanged. The quick worker suite
 selects seven focused controls/new paths, one round and one failure retry.
+
+### Automatic local residency and dense Qwen2 qualification
+
+`--page-b weights --page-auto-b 1 --page-budget-b-mib N` selects
+packed allocation, handle pooling, asynchronous DMA, next-use batched
+victim ranking and the checked resident graph fast path. It reports
+resident-fit if the entire aligned catalog fits, otherwise bounded-paging;
+actual graph dependencies still determine whether fast execution is safe.
+This is a conservative heuristic bundle based on measured prior results,
+not a timed comparison of alternative residency policies or an automatic
+VRAM budget selector. It does not enable native kernels, prefetch, pins,
+additional host staging or global sharing.
+
+`--page-qwen2-b 1` explicitly allows dense Qwen2 in local stock weight
+catalog mode. All existing read-only consumer, buffer layout, alias,
+capacity and cross-backend checks remain active. The worker tests
+DeepSeek-R1-Distill-Qwen-32B-Q4_K_M with 24 GPU layers and a 4 GiB
+managed weight budget, interleaved with Spark, against stock at the same
+GPU layer count. CPU weights, KV, activations and Spark are outside that
+budget. No claim of full GPU offload or compressed model execution.
+Set ROOTS_LLAMA_DEEPSEEK to override the worker's local GGUF path.
+The quick suite keeps six configurations, one round and one retry.

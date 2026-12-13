@@ -38,6 +38,7 @@ jobs:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
           ROOTS_LLAMA_GEMMA: ${{ vars.ROOTS_LLAMA_GEMMA }}
+          ROOTS_LLAMA_DEEPSEEK: ${{ vars.ROOTS_LLAMA_DEEPSEEK }}
           ROOTS_LLAMA_SUITE: ${{ inputs.suite || 'quick' }}
           PYTHONUNBUFFERED: '1'
         run: |

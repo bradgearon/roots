@@ -67,6 +67,8 @@ class live_paged_weights {
     bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
     bool pack_enabled_=false,native_ffn_enabled_=false,native_plan_started_=false;
     bool batch_enabled_=false,resident_fast_enabled_=false,fast_active_=false,evict_batch_enabled_=false;
+    bool auto_policy_=false,allow_qwen2_=false;
+    std::string architecture_,auto_strategy_;
     uint64_t eviction_batches_=0,eviction_batch_victims_=0;
     double eviction_rank_ms_=0;
     static constexpr uint64_t host_stage_limit_=512ull*1048576;
@@ -599,13 +601,14 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic",bool ffn_profile=false,bool batch=false,bool resident_fast=false,std::string gate_route="block",bool evict_batch=false)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic",bool ffn_profile=false,bool batch=false,bool resident_fast=false,std::string gate_route="block",bool evict_batch=false,bool auto_policy=false,bool allow_qwen2=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
          pack_enabled_(pack),native_ffn_enabled_(ffn),batch_enabled_(batch),resident_fast_enabled_(resident_fast),window_limit_(window),pin_limit_(pin),global_(std::move(global)),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         native_pair_.set_down_route(std::move(down_route));
         native_pair_.set_profile(ffn_profile);
         native_pair_.set_gate_route(std::move(gate_route));evict_batch_enabled_=evict_batch;
+        auto_policy_=auto_policy;allow_qwen2_=allow_qwen2;
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -653,9 +656,12 @@ public:
     }
     void bind(llama_model* model,int gpu_layers){
         char arch[64]={},experts[64]={};
-        require(llama_model_meta_val_str(model,"general.architecture",arch,sizeof(arch))>0&&
-                std::strcmp(arch,"gemma4")==0,"paged mode supports dense Gemma4 only");
-        int n=llama_model_meta_val_str(model,"gemma4.expert_count",experts,sizeof(experts));
+        require(llama_model_meta_val_str(model,"general.architecture",arch,sizeof(arch))>0,"paged model architecture unavailable");
+        architecture_=arch;
+        require(architecture_=="gemma4"||(allow_qwen2_&&architecture_=="qwen2"&&mode_=="weights"&&!global_&&!native_pair_enabled_),
+            "paged mode supports dense Gemma4 or explicitly enabled dense Qwen2 weights");
+        const auto expert_key=architecture_+".expert_count";
+        int n=llama_model_meta_val_str(model,expert_key.c_str(),experts,sizeof(experts));
         require(n<0||std::strcmp(experts,"0")==0,"paged expert model unsupported");
         require(mode_=="weights"?gpu_layers>0:gpu_layers>llama_model_n_layer(model),
             "projection paging requires full offload; catalog paging requires GPU layers");
@@ -787,6 +793,16 @@ public:
             auto& e=*p;for(auto& m:e.pieces){m->source->buffer=e.buffer;m->source->data=m->gpu->data;m->bound=true;}
         }
         speculative_.assign(entries_.size(),false);
+        if(auto_policy_){
+            require(pack_enabled_&&pool_enabled_&&dma_enabled_&&evict_batch_enabled_&&policy_=="next-use"&&!global_,"automatic residency configuration");
+            auto_strategy_=reserved_<=budget_?"resident-fit":"bounded-paging";
+            // Always test actual graph dependencies for fast-path safety.
+            // Even a catalog that exceeds its cap can contain unused pages.
+            // The strategy is an advisory classification, not a promise
+            // that a graph will fit or that another policy is slower.
+            std::cout<<"live_page_auto_setup validated=yes architecture="<<architecture_<<" strategy="<<auto_strategy_
+                <<" catalog_bytes="<<reserved_<<" budget_bytes="<<budget_<<" packed=yes next_use=yes dma=yes"<<std::endl;
+        }
         if(batch_enabled_)std::cout<<"live_page_batch_setup pages="<<staged_pages_<<" pinned_host_bytes="<<staged_host_bytes_<<" host_limit_bytes="<<host_stage_limit_<<" allocation_failures="<<stage_failures_<<std::endl;
         verify();
         if(pack_enabled_){require(reserved_<=individual_reserved_,"packing increased reservation");
@@ -898,6 +914,12 @@ public:
                 <<" copy_submissions_saved="<<copy_submissions_saved_<<" async_wire_bytes="<<dma_wire_bytes_<<" async_logical_bytes="<<dma_bytes_<<std::endl;
         }
         if(resident_fast_enabled_)std::cout<<"live_page_resident validated=yes model="<<label<<" round="<<round<<" fast_graphs="<<fast_graphs_<<" fast_windows="<<fast_windows_<<" planned_graphs="<<planned_graphs_<<std::endl;
+        if(auto_policy_){
+            require(!auto_strategy_.empty()&&((auto_strategy_=="resident-fit")== (reserved_<=budget_)),"automatic residency classification");
+            std::cout<<"live_page_auto validated=yes model="<<label<<" round="<<round<<" architecture="<<architecture_<<" strategy="<<auto_strategy_
+                <<" fast_graphs="<<fast_graphs_<<" planned_graphs="<<planned_graphs_<<" restores="<<restores_<<" evictions="<<evictions_
+                <<" restore_bytes="<<restore_bytes_<<" peak_bytes="<<peak_<<" budget_bytes="<<budget_<<std::endl;
+        }
         if(native_pair_enabled_)native_pair_.report(label,round,native_ffn_enabled_);
         if(mode_=="native")return;
         require(windows_&&!observed_.empty()&&start_logical_+restore_bytes_==logical_+evicted_bytes_,
