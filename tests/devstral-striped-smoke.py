@@ -90,6 +90,7 @@ def main():
     p.add_argument("--draft-max",type=int,default=8)
     p.add_argument("--mapped-gpu",action="store_true",help="Legacy mapped GPU publication control")
     p.add_argument("--vk-op-profile",action="store_true",help="Diagnostic Vulkan per-operation timestamps; not a throughput benchmark")
+    p.add_argument("--vk-q6-rows",type=int,choices=(0,1,2,4),default=0,help="Experimental NVIDIA Q6_K single-column rows per workgroup; 0 uses upstream default")
     p.add_argument("--vk-mmvq",choices=("auto","force","disable"),default="auto",help="Vulkan quantized matrix-vector dispatch")
     p.add_argument("--vk-submit-nodes",type=int,default=0,help="Vulkan graph submission node limit; 0 uses engine default")
     p.add_argument("--weight-local-only",action="store_true",help="Strict device-local sector weights; leave ordinary Vulkan allocations host-visible eligible")
@@ -149,6 +150,8 @@ def main():
         p.error("require 1 <= ubatch <= batch <= context")
     if a.host_visible_vram!="default" and not a.device.startswith("Vulkan"):
         p.error("host-visible VRAM policy requires Vulkan")
+    if a.vk_q6_rows and (a.normal_engine or not a.device.startswith("Vulkan") or a.vk_mmvq=="force"):
+        p.error("--vk-q6-rows requires patched Vulkan and non-forced MMVQ")
     if a.weight_local_only and (not native or a.normal_engine or a.mapped_gpu or
                                 not a.device.startswith("Vulkan") or a.gpu_layers in ("0","auto") or
                                 a.host_visible_vram=="disable"):
@@ -306,6 +309,7 @@ def main():
         env["GGML_VK_FORCE_MMVQ" if a.vk_mmvq=="force" else "GGML_VK_DISABLE_MMVQ"]="1"
     if a.vk_submit_nodes:
         env["GGML_VK_MAX_NODES_PER_SUBMIT"]=str(a.vk_submit_nodes)
+    if a.vk_q6_rows: env["WDS_NVME_Q6_ROWS"]=str(a.vk_q6_rows)
     if a.vk_op_profile:
         env["GGML_VK_PERF_LOGGER"]="1"
         env["GGML_VK_PERF_LOGGER_FREQUENCY"]="1"
@@ -366,7 +370,7 @@ def main():
                   host_visible_vram_disabled=disable_visible,
                   weight_local_only_requested=a.weight_local_only,
                   vk_mmvq_requested=a.vk_mmvq,vk_submit_nodes_requested=a.vk_submit_nodes,
-                  vk_op_profile_requested=a.vk_op_profile)
+                  vk_op_profile_requested=a.vk_op_profile,vk_q6_rows_requested=a.vk_q6_rows)
     report.update(request_kind="chat_replay" if chat_body is not None else "completion_smoke",
                   request_index=a.request_index if a.request_log else None,
                   chat_max_tokens=chat_body.get("max_tokens") if chat_body is not None else None,
@@ -708,6 +712,11 @@ def main():
         report["vk_op_profile_note"]="Diagnostic only; summed dispatch timings may overlap, tail blocks are not per-token wall times. Raw server.log retains all blocks."
         if not tail or not sums:
             report["vk_op_profile_warning"]="No complete Vulkan operation timings parsed; inspect server.log."
+    report["vk_q6_rows_observed"]=[dict(rows=int(n),default=int(d)) for n,d in
+        re.findall(r"roots q6 vector rows: rows=(\d+) default=(\d+)",text)]
+    if a.vk_q6_rows and not any(x["rows"]==a.vk_q6_rows for x in report["vk_q6_rows_observed"]):
+        report["fast_observed"]=False
+        report["vk_q6_rows_warning"]="Requested Q6_K specialization not observed; rebuild patched NVIDIA Vulkan engine."
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line or
            "model buffer" in line.lower() or "offloaded" in line.lower() or
