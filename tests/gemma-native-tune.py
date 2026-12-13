@@ -16,6 +16,8 @@ import time
 
 POLICIES = {
     "local": [],
+    "hybrid": ["--weight-local-only", "--host-visible-vram", "allow"],
+    "hybrid-shared": ["--weight-local-only", "--host-visible-vram", "allow", "--shared-storage"],
     "local-visible": ["--host-visible-vram", "allow"],
     "mapped": ["--mapped-gpu"],
     "mapped-hidden": ["--mapped-gpu", "--host-visible-vram", "disable"],
@@ -34,7 +36,7 @@ def main():
     for name in ("engine", "model", "map", "request-json"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--out", type=Path, default=Path("benchmarks/gemma-tune"))
-    p.add_argument("--stage", choices=("allocation", "batch", "storage"), default="allocation")
+    p.add_argument("--stage", choices=("allocation", "batch", "storage", "host", "hybrid"), default="allocation")
     p.add_argument("--policy", choices=tuple(POLICIES), default="mapped")
     p.add_argument("--repeat", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -52,15 +54,25 @@ def main():
         p.error("invalid batch")
     for file in (a.engine, a.model, a.map, a.request_json):
         if not file.is_file(): p.error("missing file: "+str(file))
-    if a.stage == "storage" and a.policy.startswith("ordinary"):
+    if a.stage in ("storage","host") and a.policy.startswith("ordinary"):
         p.error("storage stage requires a striped policy")
-    # Tuples: label, allocation/publication, logical batch, physical batch, depth, chunk KiB.
+    if a.stage == "host" and "shared" in a.policy:
+        p.error("host sweep requires separate CPU and GPU staging rings")
+    # Tuples: label, allocation/publication, logical batch, physical batch, GPU depth, GPU chunk KiB.
+    host_configs = {}
     if a.stage == "allocation":
         configs = [(name, name, a.batch, a.ubatch, 8, 65536) for name in POLICIES]
     elif a.stage == "batch":
         configs = [(f"b{b}-u{u}", a.policy, b, u, 8, 65536)
                    for b,u in ((256,128),(512,256),(1024,512),(2048,512),(2048,1024))
                    if b <= a.context]
+    elif a.stage == "hybrid":
+        configs = [(name,name,a.batch,a.ubatch,12,65536)
+                   for name in ("local","mapped","hybrid","hybrid-shared")]
+    elif a.stage == "host":
+        host_configs = {f"h{d}-c{c//1024}": (d,c)
+                        for d,c in ((4,16384),(8,16384),(4,32768),(8,32768),(4,65536))}
+        configs = [(name,a.policy,a.batch,a.ubatch,12,65536) for name in host_configs]
     else:
         configs = [(f"d{d}-c{c//1024}", a.policy, a.batch, a.ubatch, d, c)
                    for d,c in ((8,65536),(16,32768),(12,65536),(16,65536))]
@@ -88,6 +100,10 @@ def main():
                         "--storage-depth",str(depth),"--storage-chunk-kib",str(chunk),
                         "--storage-inflight-mib",str(max(64,depth*chunk//1024)),
                         "--striped-schedule","adaptive"]
+            hd,hc = host_configs.get(name,(4,16384))
+            if a.stage == "host":
+                cmd += ["--host-storage-depth",str(hd),"--host-storage-chunk-kib",str(hc),
+                        "--host-storage-inflight-mib",str(max(64,hd*hc//1024))]
             print(f"Run {rep+1}/{a.repeat}: {name}", flush=True)
             with (folder/"console.log").open("wb") as log:
                 code = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -111,13 +127,20 @@ def main():
                 if not r.get("no_weight_reload"): reasons.append("no-reload check not satisfied")
                 if not policy.startswith("mapped") and not r.get("device_local_observed"):
                     reasons.append("device-local publication not observed")
-                if policy.startswith("shared") and not r.get("shared_storage_observed"):
+                if policy.startswith("hybrid") and not r.get("weight_local_only_observed"):
+                    reasons.append("scoped weight allocation not qualified")
+                if "shared" in policy and not r.get("shared_storage_observed"):
                     reasons.append("shared storage not qualified")
             if not r.get("native_no_stream_observed"): reasons.append("native no-stream check not satisfied")
-            for key in ("native_loader_warning","shared_storage_warning","adaptive_schedule_warning"):
+            for key in ("native_loader_warning","shared_storage_warning","adaptive_schedule_warning","weight_local_only_warning"):
                 if r.get(key): reasons.append(r[key])
             if not complete and not reasons: reasons.append("smoke qualification or process exit failed")
+            host_ms = r.get("striped_host_ms")
+            host_bytes = r.get("striped_host_bytes")
+            host_gbps = host_bytes / host_ms / 1e6 if host_bytes and host_ms and host_ms > 0 else None
             row = dict(config=name, policy=policy, repeat=rep+1, batch=b, ubatch=u,
+                       host_depth=hd, host_chunk_kib=hc, host_read_ms=host_ms, host_ingress_gbps=host_gbps,
+                       weight_local_only=r.get("weight_local_only_observed"),
                        depth=depth, chunk_kib=chunk, ok=complete, exit_code=code,
                        inference_ok=inference_ok, qualification_notes=reasons,
                        storage_read_ms=read_ms, gpu_ingress_gbps=ingress,
@@ -136,19 +159,20 @@ def main():
                        folder=str(folder))
             rows.append(row)
             (root/"runs.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
-            print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","error")}),flush=True)
+            print(json.dumps({k: row[k] for k in ("ok","inference_ok","startup_ms","prompt_tps","generation_tps","output_tokens","gpu_ingress_gbps","rootsmap","device_local","shared_storage","weight_local_only","host_read_ms","error")}),flush=True)
             time.sleep(a.pause)
     summary = []
     for name, *_ in configs:
         group = [r for r in rows if r["config"] == name and r["ok"]]
         observed = [r for r in rows if r["config"] == name and r["inference_ok"]]
         item = dict(config=name, passed=len(group), attempted=a.repeat, inference_completed=len(observed))
-        for key in ("startup_ms","prompt_tps","generation_tps","total_ms","gpu_ingress_gbps"):
+        for key in ("startup_ms","prompt_tps","generation_tps","total_ms","gpu_ingress_gbps","host_read_ms","host_ingress_gbps"):
             item[key] = median(group,key)
         item["unqualified_generation_tps"] = median([r for r in observed if not r["ok"]],"generation_tps")
         item["prompt_counts"] = ",".join(map(str,sorted({r["prompt_tokens"] for r in group})))
         item["output_counts"] = ",".join(map(str,sorted({r["output_tokens"] for r in group})))
         item["unique_responses"] = len({r["response_hash"] for r in group})
+        item["response_hashes"] = ",".join(sorted({r["response_hash"] for r in group if r["response_hash"]}))
         summary.append(item)
     with (root/"summary.csv").open("w",encoding="utf-8",newline="") as out:
         writer = csv.DictWriter(out,fieldnames=list(summary[0]))
