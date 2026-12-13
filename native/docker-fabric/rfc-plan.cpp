@@ -7,7 +7,8 @@ namespace ca=roots::memory::container_assembly;
 namespace a=roots::memory::assembly;
 int main(int argc,char** argv){
     try{
-        if(argc!=5)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram");
+        if(argc!=5&&argc!=6)throw std::invalid_argument("usage: rfc-plan INPUT OUTPUT BUDGET_MIB cuda|ram [0..3]");
+        const auto opt=argc==6?ca::number(argv[5],3):3;
         auto budget=ca::number(argv[3],4096)*ca::mib;
         const std::string_view backend=argv[4];
         if(backend!="cuda"&&backend!="ram")throw std::invalid_argument("backend must be cuda or ram");
@@ -20,11 +21,19 @@ int main(int argc,char** argv){
         auto g=ca::graph(p);
         if(backend=="ram")for(const auto& c:p.commands)if(c.code==ca::op::gemm)
             throw std::invalid_argument("RAM reference does not implement GEMM");
+        size_t fused_commands=0,stored_instructions=0;
+        for(const auto& c:p.commands)if(!c.instructions.empty()){
+            if(opt)++fused_commands;else stored_instructions+=c.instructions.size();
+        }
         std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
         if(!out)throw std::runtime_error("cannot create generated plan");
         out<<"// Generated RFA-AOT1; do not edit.\n#pragma once\n"
            <<"inline constexpr uint64_t roots_embedded_budget="<<budget<<"ULL;\n"
            <<"inline constexpr bool roots_embedded_ram="<<(backend=="ram"?"true":"false")<<";\n"
+           <<"inline constexpr unsigned roots_embedded_opt="<<opt<<"u;\n"
+           <<"inline constexpr size_t roots_embedded_fused="<<fused_commands<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_stored="<<stored_instructions<<"ULL;\n"
+           <<"inline constexpr size_t roots_embedded_waves="<<g.waves<<"ULL;\n"
            <<"inline ca::plan roots_embedded_plan(){\nca::plan p;\n"
            <<"p.peak_bytes="<<p.peak_bytes<<"ULL; p.expanded="<<p.expanded<<"ULL;\n"
            <<"p.commands.reserve("<<p.commands.size()<<");\n";
@@ -39,7 +48,10 @@ int main(int argc,char** argv){
 #undef FIELD
             out<<"c.shape={"<<c.shape.m<<"u,"<<c.shape.n<<"u,"<<c.shape.k<<"u};\n"
                <<"c.route=static_cast<roots::memory::assembly::matrix_route>("<<static_cast<unsigned>(c.route)<<");\n";
-            if(!c.instructions.empty()){
+            if(opt&&!c.instructions.empty()){
+                auto f=a::compile(c.instructions);
+                out<<"c.aot_instruction_count="<<c.instructions.size()<<"ULL; c.aot_affine={"<<f.mul<<"u,"<<f.add<<"u};\n";
+            }else if(!c.instructions.empty()){
                 out<<"c.instructions.reserve("<<c.instructions.size()<<");\n";
                 for(size_t i=0;i<c.instructions.size();){
                     const auto& x=c.instructions[i];size_t j=i+1;
@@ -53,7 +65,8 @@ int main(int argc,char** argv){
         out<<"return p;\n}\n";out.close();
         if(!out)throw std::runtime_error("generated plan write failed");
         std::cout<<"compiled=yes format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded
-                 <<" peak_bytes="<<p.peak_bytes<<" dependency_waves="<<g.waves<<" backend="<<backend<<'\n';
+                 <<" peak_bytes="<<p.peak_bytes<<" dependency_waves="<<g.waves<<" backend="<<backend
+                 <<" optimization="<<opt<<" fused_commands="<<fused_commands<<" stored_instructions="<<stored_instructions<<'\n';
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
