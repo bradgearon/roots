@@ -407,3 +407,42 @@ next decode's graph. Aligned charge breaks equal-distance ties, then
 LRU. Reports check complete consumption of the preflight plan and
 next-use eviction counts. Compare the same prompt, token count and
 budget with LRU. No CUDA or generated scheduler source changes.
+
+### Live paging performance controls
+
+Reconfigure/build the existing VMM/live graph adapter once. The CUDA
+extension now supports a catalog-owned exact-size physical handle pool
+and a borrowed GGML compute-stream accessor. These require rebuilding
+the generated CUDA translation unit and generated scheduler, not changes
+to the individual quantization kernels.
+
+* `--page-pool-b 1`: keep unmapped physical handles in a bounded
+  catalog-local pool. Reuse only matching aligned sizes in the same CUDA
+  context. Both idle and mapped bytes count against the page budget;
+  release idle handles when another size needs capacity. No cross-model
+  or cross-context sharing and no reduction in allocation granularity.
+* `--page-dma-b 1`: publish immutable registered/pinned host weight data
+  using a dedicated nonblocking driver copy stream. Batch submissions
+  and join before the current graph window consumes the weights. If a
+  host address cannot be proven pinned, use the original synchronous
+  copy and report the fallback bytes. Zero only allocation padding on
+  the DMA path; full logical payload is replaced.
+* `--page-prefetch-b 1`: requires next-use and DMA. Reduce window target
+  to half the physical budget by default (override with
+  `--page-window-b-mib N`, larger individual operations still fit the
+  full cap). After publishing the current window, enqueue missing
+  upcoming graph dependencies only in free capacity, no active eviction.
+  The next prepare joins the DMA stream before reuse or eviction.
+  No cross-graph prediction, no speculative unpinned transfers.
+  Counters measure actual submitted bytes and consumption, not GPU-event
+  overlap or guaranteed speedup.
+* `--native-pair-b 1 --native-stream-b 1`: launch native grouped
+  projections directly on the live GGML CUDA stream. In native-only mode
+  the generated scheduler omits its per-window host synchronization;
+  GGML's original cross-split dependencies and final session retirement
+  remain. With paging, retain existing retirement barriers for safe
+  unmapping. Reject stream capture or an unavailable stream. Native wall
+  timing in ordered mode is submission time, not kernel completion time.
+
+Controls default off. Use the qualified stock/LRU/independent-stream
+paths for comparison. The pool's cap is not a whole-process GPU limit.

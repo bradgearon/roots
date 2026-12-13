@@ -9,6 +9,7 @@
 #include <string>
 #include <cstdlib>
 
+extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t);
 namespace roots::llama_adapter {
 namespace nt=roots::memory::compute::tensor;
 // The graph scheduler has retired earlier work, and the paging owner
@@ -22,7 +23,7 @@ class live_native_pair {
     CUcontext context_=nullptr;
     CUdevice device_{};
     CUstream stream_=nullptr;
-    uint64_t pairs_=0,launches_=0,macs_=0;
+    uint64_t pairs_=0,launches_=0,macs_=0,ordered_launches_=0;
     double kernel_wall_ms_=0;
     using roots_check_tag=int;
     static void check(CUresult status,const char* action){roots::memory::native_cuda_check(status,action);}
@@ -132,11 +133,13 @@ public:
         }catch(const std::invalid_argument&){return false;}
          catch(const std::length_error&){return false;}
     }
-    void run(ggml_tensor* const* nodes){
+    void run(ggml_backend_t backend,ggml_tensor* const* nodes,bool ordered){
         using clock=std::chrono::steady_clock;
         const auto start=clock::now();
         auto* a=nodes[0];auto* b=nodes[1];
         auto* w=a->src[0];auto* v=b->src[0];auto* x=a->src[1];
+        CUstream borrowed=ordered?roots_cuda_backend_compute_stream(backend):nullptr;
+        if(ordered&&!borrowed)throw std::runtime_error("GGML compute stream unavailable");
         init();
         auto fn=function(nt::ggml_dtype(w->type),nt::ggml_dtype(v->type));
         CUdeviceptr da=reinterpret_cast<CUdeviceptr>(a->data),db=reinterpret_cast<CUdeviceptr>(b->data),
@@ -144,21 +147,27 @@ public:
             input=reinterpret_cast<CUdeviceptr>(x->data);
         uint32_t n=uint32_t(w->ne[1]),k=uint32_t(w->ne[0]);
         void* args[]={&da,&input,&wx,&db,&wy,&n,&k};
-        const auto launch=cuLaunchKernel(fn,n,1,1,128,1,1,0,stream_,args,nullptr);
+        auto target=ordered?borrowed:stream_;
+        CUstreamCaptureStatus capture=CU_STREAM_CAPTURE_STATUS_NONE;
+        check(cuStreamIsCapturing(target,&capture),"native stream capture state");
+        if(capture!=CU_STREAM_CAPTURE_STATUS_NONE)throw std::runtime_error("native launch during CUDA capture");
+        const auto launch=cuLaunchKernel(fn,n,1,1,128,1,1,0,target,args,nullptr);
         // No fallback after a possible output write. Establish retirement
         // even on an error; otherwise abort instead of releasing live pages.
-        if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
+        if((!ordered||launch!=CUDA_SUCCESS)&&cuStreamSynchronize(target)!=CUDA_SUCCESS)std::abort();
         check(launch,"native grouped projection launch");
+        if(ordered)++ordered_launches_;
         ++pairs_;++launches_;macs_+=2ull*n*k;
         kernel_wall_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();
     }
-    void reset()noexcept{pairs_=launches_=macs_=0;kernel_wall_ms_=0;}
+    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=0;kernel_wall_ms_=0;}
     void report(const std::string& label,int round)const{
         if(!pairs_||pairs_!=launches_)throw std::runtime_error("native FFN pair dispatch coverage missing");
         std::cout<<"live_native_pair validated=yes model="<<label<<" round="<<round
             <<" fused_pairs="<<pairs_<<" replaced_nodes="<<pairs_*2
             <<" launches="<<launches_<<" macs="<<macs_
-            <<" native_wall_ms="<<kernel_wall_ms_<<" aot_loads="<<loader_.aot_loads
+            <<" ordered_launches="<<ordered_launches_<<" native_wall_ms="<<kernel_wall_ms_
+            <<" timing="<<(ordered_launches_?"submission":"dispatch_and_retire")<<" aot_loads="<<loader_.aot_loads
             <<" ptx_loads="<<loader_.ptx_loads<<" payload_transfers=0"<<std::endl;
     }
 };

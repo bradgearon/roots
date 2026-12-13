@@ -11,6 +11,13 @@
 #include <set>
 #include <vector>
 #include <limits>
+#include <chrono>
+#include <cuda.h>
+struct roots_weight_pool;
+extern "C" roots_weight_pool* roots_cuda_weight_pool_create(ggml_backend_buffer_type_t,size_t);
+extern "C" void roots_cuda_weight_pool_destroy(roots_weight_pool*);
+extern "C" bool roots_cuda_weight_pool_attach(ggml_backend_buffer_t,roots_weight_pool*);
+extern "C" bool roots_cuda_weight_pool_stats(roots_weight_pool*,uint64_t*);
 
 namespace roots::llama_adapter {
 // A deliberately restricted model-wide catalog of dense block projections.
@@ -38,7 +45,20 @@ class live_paged_weights {
     size_t planned_nodes_=0,consumed_nodes_=0;
     bool executing_plan_=false;
     uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
-    bool native_pair_enabled_=false;
+    bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
+    uint64_t window_limit_=0,max_node_charge_=0;
+    // The pool must outlive all catalog buffers. DMA is drained in the
+    // owner destructor before entry destruction (also on exceptions).
+    struct pool_deleter{void operator()(roots_weight_pool* p)const{roots_cuda_weight_pool_destroy(p);}};
+    std::unique_ptr<roots_weight_pool,pool_deleter> pool_;
+    CUstream dma_=nullptr;
+    CUcontext dma_context_=nullptr;
+    CUdevice dma_device_{};
+    bool dma_pending_=false;
+    uint64_t dma_bytes_=0,dma_batches_=0,dma_fallback_bytes_=0,prefetch_bytes_=0,prefetch_hits_=0,prefetch_wasted_=0;
+    double dma_wait_ms_=0;
+    std::vector<bool> speculative_;
+    std::array<uint64_t,5> pool_start_{};
     live_native_pair native_pair_;
     std::regex selector_;
     std::set<std::string> catalog_;
@@ -53,7 +73,7 @@ class live_paged_weights {
     uint64_t windows_=0,restores_=0,evictions_=0,hits_=0,restore_bytes_=0,evicted_bytes_=0;
     uint64_t start_logical_=0,peak_=0;
     std::set<size_t> observed_;
-    roots_live_graph_hook hook_{this,check_cb,window_cb,prepare_cb,dispatch_cb};
+    roots_live_graph_hook hook_{this,check_cb,window_cb,prepare_cb,dispatch_cb,false};
 
     static bool overlap(uintptr_t a,uint64_t n,uintptr_t b,uint64_t m){
         if(n>UINTPTR_MAX-a||m>UINTPTR_MAX-b)throw std::overflow_error("tensor address extent");
@@ -131,14 +151,19 @@ class live_paged_weights {
                 }
             }
             if(policy_=="next-use"){
-                for(auto id:dependencies(nodes+i,1))use_positions_[id].push_back(planned_nodes_+size_t(i));
+                uint64_t charge=0;
+                for(auto id:dependencies(nodes+i,1)){
+                    use_positions_[id].push_back(planned_nodes_+size_t(i));
+                    require(entries_[id]->charge<=UINT64_MAX-charge,"node charge overflow");charge+=entries_[id]->charge;
+                }
+                max_node_charge_=std::max(max_node_charge_,charge);
             }
         }
         if(policy_=="next-use")planned_nodes_+=size_t(n);
     }
     void begin_plan(){
         use_positions_.assign(entries_.size(),{});
-        planned_nodes_=consumed_nodes_=0;executing_plan_=false;
+        planned_nodes_=consumed_nodes_=0;executing_plan_=false;max_node_charge_=0;
     }
     size_t next_distance(size_t id)const{
         const auto& positions=use_positions_[id];
@@ -159,21 +184,31 @@ class live_paged_weights {
         }
         return ids;
     }
+    uint64_t window_cap()const noexcept{
+        auto cap=window_limit_?window_limit_:(prefetch_enabled_?budget_/2:budget_);
+        return std::min(budget_,std::max(cap,max_node_charge_));
+    }
     int window(ggml_backend_t backend,ggml_tensor* const* nodes,int n){
         require(n>0,"empty paged graph window");
         std::set<size_t> required;
         uint64_t bytes=0;
+        const auto cap=window_cap();
         int at=0;
         for(;at<n;++at){
             if(native_pair_enabled_&&native_pair_.eligible(backend,device_,device_buffer_,nodes+at,n-at)){
                 auto pair_ids=dependencies(nodes+at,2);
                 uint64_t pair_charge=0;for(auto id:pair_ids)pair_charge+=entries_[id]->charge;
-                if(pair_charge<=budget_){if(at)return at;return 2;}
+                if(pair_charge<=cap){if(at)return at;return 2;}
             }
             auto ids=dependencies(nodes+at,1);
             uint64_t add=0;
             for(auto id:ids)if(!required.count(id))add+=entries_[id]->charge;
-            if(add>budget_-bytes)break;
+            if(add>cap-bytes){
+                // A single operation may exceed an explicitly reduced
+                // window limit. It still must fit the full physical cap.
+                if(at==0&&add<=budget_)return 1;
+                break;
+            }
             required.insert(ids.begin(),ids.end());
             bytes+=add;
         }
@@ -191,25 +226,71 @@ class live_paged_weights {
             physical+=n;if(n)logical+=e.logical;
         }
         require(physical==backed_&&logical==logical_&&physical<=budget_,"paged capacity invariant");
+        if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data())&&stats[1]==backed_&&stats[0]<=budget_,"pooled physical capacity invariant");}
     }
     void evict(entry& e){
+        require(!dma_pending_,"cannot evict while DMA in flight");
+        const auto id=index_.at(e.buffer);
+        if(speculative_[id]){prefetch_wasted_+=e.logical;speculative_[id]=false;}
         require(roots_cuda_weight_vmm_backed(e.buffer)==e.charge,"evict of absent page");
         require(roots_cuda_weight_vmm_resident(e.buffer,false)&&
                 !roots_cuda_weight_vmm_backed(e.buffer),"paged unmap failed");
         backed_-=e.charge;logical_-=e.logical;++evictions_;evicted_bytes_+=e.logical;
     }
-    void restore(entry& e){
+    static void cuda_check(CUresult code,const char* message){roots::memory::native_cuda_check(code,message);}
+    void init_dma(){
+        if(dma_)return;
+        CUcontext current=nullptr;
+        cuda_check(cuCtxGetCurrent(&current),"paging DMA current context");
+        require(current!=nullptr,"paging DMA context unavailable");
+        cuda_check(cuCtxGetDevice(&dma_device_),"paging DMA device");
+        cuda_check(cuDevicePrimaryCtxRetain(&dma_context_,dma_device_),"paging DMA retain context");
+        if(dma_context_!=current){
+            (void)cuDevicePrimaryCtxRelease(dma_device_);dma_context_=nullptr;
+            throw std::runtime_error("paging DMA requires primary context");
+        }
+        cuda_check(cuStreamCreate(&dma_,CU_STREAM_NON_BLOCKING),"paging DMA stream");
+    }
+    bool pinned_source(const entry& e)const{
+        unsigned type=0;
+        return cuPointerGetAttribute(&type,CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                   reinterpret_cast<CUdeviceptr>(e.original_data))==CUDA_SUCCESS&&type==CU_MEMORYTYPE_HOST;
+    }
+    void wait_dma(){
+        if(!dma_pending_)return;
+        const auto start=std::chrono::steady_clock::now();
+        cuda_check(cuStreamSynchronize(dma_),"paging DMA publication");
+        dma_pending_=false;++dma_batches_;
+        dma_wait_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    }
+    void restore(entry& e,bool async=false){
         require(e.charge<=budget_-backed_&&!roots_cuda_weight_vmm_backed(e.buffer),"paged admission capacity");
         require(roots_cuda_weight_vmm_resident(e.buffer,true)&&
                 roots_cuda_weight_vmm_backed(e.buffer)==e.charge,"paged map failed");
         // Source remains immutable. Synchronous publication of payload and
         // zero padding precedes execution on the independent GGML stream.
-        ggml_backend_buffer_clear(e.buffer,0);
-        ggml_backend_tensor_set(e.gpu,e.original_data,0,e.logical);
+        if(async){
+            init_dma();
+            const auto addr=reinterpret_cast<CUdeviceptr>(e.gpu->data);
+            const auto extent=ggml_backend_buffer_get_size(e.buffer);
+            require(extent>=e.logical,"paging DMA tensor extent");
+            // Mark in flight before any submission, so exceptional unwind
+            // cannot free mapped pages before the copy stream retires.
+            dma_pending_=true;
+            if(extent>e.logical)cuda_check(cuMemsetD8Async(addr+e.logical,0,extent-e.logical,dma_),"paging DMA padding");
+            cuda_check(cuMemcpyHtoDAsync(addr,e.original_data,e.logical,dma_),"paging DMA payload");
+            dma_bytes_+=e.logical;
+        }else{
+            wait_dma();
+            ggml_backend_buffer_clear(e.buffer,0);
+            ggml_backend_tensor_set(e.gpu,e.original_data,0,e.logical);
+            if(dma_enabled_)dma_fallback_bytes_+=e.logical;
+        }
         backed_+=e.charge;logical_+=e.logical;restore_bytes_+=e.logical;++restores_;
         peak_=std::max(peak_,backed_);
     }
     void prepare(ggml_backend_t,ggml_tensor* const* nodes,int n){
+        wait_dma();
         auto required=dependencies(nodes,n);
         if(policy_=="next-use"){
             require(n>0&&size_t(n)<=planned_nodes_-consumed_nodes_,"paging plan cursor mismatch");
@@ -254,10 +335,33 @@ class live_paged_weights {
         }
         for(auto id:required){
             auto& e=*entries_[id];
-            if(!roots_cuda_weight_vmm_backed(e.buffer))restore(e);else ++hits_;
+            if(!roots_cuda_weight_vmm_backed(e.buffer))restore(e,dma_enabled_&&pinned_source(e));else ++hits_;
+            if(speculative_[id]){++prefetch_hits_;speculative_[id]=false;}
             e.last=++clock_;observed_.insert(id);
         }
+        wait_dma(); // all current window inputs must be published
         ++windows_;verify();
+        if(prefetch_enabled_)prefetch_next(required);
+    }
+    void prefetch_next(const std::set<size_t>& required){
+        // Exact upcoming uses inside this graph only. Reserve at most
+        // the actual free capacity; never evict a live/current page.
+        if(consumed_nodes_>=planned_nodes_||backed_==budget_)return;
+        std::vector<std::pair<size_t,size_t>> candidates;
+        for(size_t id=0;id<entries_.size();++id){
+            if(required.count(id)||roots_cuda_weight_vmm_backed(entries_[id]->buffer))continue;
+            const auto& uses=use_positions_[id];
+            auto it=std::lower_bound(uses.begin(),uses.end(),consumed_nodes_);
+            if(it!=uses.end())candidates.emplace_back(*it,id);
+        }
+        std::sort(candidates.begin(),candidates.end());
+        for(auto item:candidates){
+            auto id=item.second;auto& e=*entries_[id];
+            if(e.charge>budget_-backed_||!pinned_source(e))continue;
+            restore(e,true);speculative_[id]=true;prefetch_bytes_+=e.logical;
+        }
+        // No wait here: current window can compute while the independent
+        // copy stream works. Next prepare joins before reading or eviction.
     }
     static bool check_cb(void* p,ggml_backend_t b,ggml_tensor* const* n,int c,
                          ggml_tensor* const* i,int ni)noexcept{
@@ -276,14 +380,28 @@ class live_paged_weights {
         auto& self=*static_cast<live_paged_weights*>(p);
         try{
             if(!self.native_pair_enabled_||c!=2||!self.native_pair_.eligible(b,self.device_,self.device_buffer_,n,c))return 0;
-            self.native_pair_.run(n);return 1;
+            self.native_pair_.run(b,n,self.native_ordered_);return 1;
         }catch(...){self.failure_=std::current_exception();return -1;}
     }
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
-                       const std::vector<std::string>& catalog={},std::string policy="lru")
+                       const std::vector<std::string>& catalog={},std::string policy="lru",
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
-         catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){}
+         pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
+         window_limit_(window),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
+        hook_.ordered_only=mode_=="native"&&native_ordered_;
+    }
+    ~live_paged_weights(){
+        if(dma_context_){
+            if(cuCtxPushCurrent(dma_context_)!=CUDA_SUCCESS)std::abort();
+            if(dma_&&cuStreamSynchronize(dma_)!=CUDA_SUCCESS)std::abort();
+            if(dma_)(void)cuStreamDestroy(dma_);
+            CUcontext popped=nullptr;
+            if(cuCtxPopCurrent(&popped)!=CUDA_SUCCESS)std::abort();
+            (void)cuDevicePrimaryCtxRelease(dma_device_);
+        }
+    }
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         require(device&&budget_,"paged device or budget missing");
         device_=device;
@@ -326,6 +444,7 @@ public:
         require(mode_=="weights"?gpu_layers>0:gpu_layers>llama_model_n_layer(model),
             "projection paging requires full offload; catalog paging requires GPU layers");
         if(mode_=="native")return;
+        if(pool_enabled_){pool_.reset(roots_cuda_weight_pool_create(device_buffer_,budget_));require(bool(pool_),"weight pool creation failed");}
         if(mode_=="ffn")require(first_+count_<=llama_model_n_layer(model),"paged layer range");
         // Reserve each VA one at a time. The initialization mapping is
         // immediately retired, so even total reservations larger than the
@@ -372,6 +491,7 @@ public:
             for(int j=0;j<GGML_MAX_DIMS;++j)
                 require(e->gpu->ne[j]==src->ne[j]&&e->gpu->nb[j]==src->nb[j],"paged stride mismatch");
             require(roots_cuda_weight_vmm_resident(e->buffer,false),"initial page retirement failed");
+            if(pool_)require(roots_cuda_weight_pool_attach(e->buffer,pool_.get()),"weight pool attach failed");
             require(e->charge<=UINT64_MAX-reserved_,"paged virtual size overflow");
             reserved_+=e->charge;
             index_.emplace(e->buffer,entries_.size());
@@ -390,6 +510,7 @@ public:
         for(auto& p:entries_){
             auto& e=*p;e.source->buffer=e.buffer;e.source->data=e.gpu->data;e.bound=true;
         }
+        speculative_.assign(entries_.size(),false);
         verify();
         std::cout<<"live_page_setup mode="<<mode_<<" tensors="<<entries_.size()
             <<" reserved_bytes="<<reserved_<<" physical_budget_bytes="<<budget_
@@ -417,9 +538,11 @@ public:
         scope(const scope&)=delete;scope& operator=(const scope&)=delete;
     };
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
-    void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");}
+    void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");require(!dma_pending_,"DMA publication incomplete at graph end");}
     void reset_counts(){
-        verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
+        wait_dma();verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
+        dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
+        if(pool_)require(roots_cuda_weight_pool_stats(pool_.get(),pool_start_.data()),"weight pool initial stats");
         planned_graphs_=next_use_evictions_=unobserved_evictions_=0;
         observed_.clear();peak_=backed_;start_logical_=logical_;native_pair_.reset();
     }
@@ -431,6 +554,16 @@ public:
                 <<" policy=next-use planned_graphs="<<planned_graphs_
                 <<" next_use_evictions="<<next_use_evictions_
                 <<" unobserved_evictions="<<unobserved_evictions_<<std::endl;
+        }
+        if(pool_){std::array<uint64_t,5> stats{};require(roots_cuda_weight_pool_stats(pool_.get(),stats.data()),"weight pool final stats");
+            require(stats[2]-pool_start_[2]+stats[3]-pool_start_[3]==restores_,"weight pool reuse accounting");
+            std::cout<<"live_page_pool validated=yes model="<<label<<" round="<<round<<" physical_bytes="<<stats[0]<<" mapped_bytes="<<stats[1]
+                <<" idle_bytes="<<stats[0]-stats[1]<<" creates="<<stats[2]-pool_start_[2]<<" reuses="<<stats[3]-pool_start_[3]<<" releases="<<stats[4]-pool_start_[4]<<std::endl;
+        }
+        if(dma_enabled_){require(dma_bytes_+dma_fallback_bytes_==restore_bytes_,"DMA upload accounting");
+            std::cout<<"live_page_dma validated=yes model="<<label<<" round="<<round<<" async_h2d_bytes="<<dma_bytes_
+                <<" fallback_h2d_bytes="<<dma_fallback_bytes_<<" batches="<<dma_batches_<<" wait_ms="<<dma_wait_ms_
+                <<" prefetch_h2d_bytes="<<prefetch_bytes_<<" prefetch_hits="<<prefetch_hits_<<" prefetch_wasted_bytes="<<prefetch_wasted_<<std::endl;
         }
         if(native_pair_enabled_)native_pair_.report(label,round);
         if(mode_=="native")return;

@@ -28,7 +28,7 @@ set(new [=[        if (roots_hook) {
                 if (n <= 0 || n > split->graph.n_nodes-j) return GGML_STATUS_FAILED;
                 // Retire input copies and previous consumers before mapping
                 // changes or dispatch on an independent native CUDA stream.
-                ggml_backend_synchronize(split_backend);
+                if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
                 if (!roots_hook->prepare(roots_hook->user, split_backend, nodes, n))
                     return GGML_STATUS_FAILED;
                 int native = roots_hook->dispatch(roots_hook->user, split_backend, nodes, n);
@@ -39,7 +39,7 @@ set(new [=[        if (roots_hook) {
                     if (ec != GGML_STATUS_SUCCESS) return ec;
                 }
                 // The next window may unmap weights used by this one.
-                ggml_backend_synchronize(split_backend);
+                if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
                 j += n;
             }
         } else if (!sched->callback_eval) {
