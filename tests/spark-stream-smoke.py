@@ -16,6 +16,17 @@ import tempfile
 import time
 import urllib.request
 
+def good_local_storage(mod, storage, budget=256*2**20):
+    # Preserve raw counters; allow only bounded, accounted sector tails.
+    n=storage["candidate_bytes"]
+    edge=storage["edge_bytes"]
+    if not (n>0 and 0<=edge<1024*1024 and edge<=n//1000
+            and storage["unbuffered_bytes"]+edge==n
+            and storage["gpu_publication_bytes"]>=storage["unbuffered_bytes"]):
+        return False
+    normalized=dict(storage,unbuffered_bytes=n,edge_bytes=0)
+    return mod.good_storage(normalized,False,budget=budget)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--engine",type=Path,required=True)
@@ -181,7 +192,7 @@ def main():
         report["host_stream_observed"]=bool(report["request_host_copy_bytes"]["async"])
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and
-             mod.good_storage(initial,False,budget=256*2**20) and initial["gpu_publication_bytes"]>0 and
+             (good_local_storage(mod,initial) if a.native_device_local else mod.good_storage(initial,False,budget=256*2**20)) and initial["gpu_publication_bytes"]>0 and
              report["no_weight_reload"] and (not a.host_layers or report["host_stream_observed"])
              and (not a.lookahead_mib or report["lookahead_observed"]))
     # Keep diagnostic output bounded; the original log retains all rows.
@@ -194,7 +205,8 @@ def main():
     local_rows=re.findall(r"WDS Vulkan device-local publication: status=(\d+) tensors=(\d+) gpu_bytes=(\d+)",text)
     report["device_local_gpu_bytes"]=sum(int(n) for status,tensors,n in local_rows if status=="1")
     if a.native_device_local:
-        report["fast_observed"]=report["fast_observed"] and report["device_local_gpu_bytes"]>0
+        report["fast_observed"]=bool(report["fast_observed"] and local_rows and all(status=="1" for status,_,_ in local_rows)
+            and report["device_local_gpu_bytes"]>0 and report["device_local_gpu_bytes"]==report.get("startup_storage",{}).get("gpu_publication_bytes"))
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:
