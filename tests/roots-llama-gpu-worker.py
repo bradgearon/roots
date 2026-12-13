@@ -19,6 +19,8 @@ def main():
     if sys.platform != "win32" or os.environ.get("RUNNER_NAME", "").upper() != "GRASSHOPPAH":
         raise SystemExit("Only the authorized GRASSHOPPAH Windows worker may run")
     print("worker_identity_validated=yes", flush=True)
+    # Fail fast on Python syntax or route configuration before compiling CUDA.
+    subprocess.run([sys.executable,str(ROOT/"scripts/roots-optimize.py"),"self-test"],check=True)
     for label, path in (("pinned source", UPSTREAM / "include" / "llama.h"),
                         ("Spark GGUF", SPARK), ("Gemma GGUF", GEMMA)):
         if not path.is_file():
@@ -50,7 +52,6 @@ def main():
     exe = BUILD / "Release" / "roots-llama.exe"
     with tempfile.TemporaryDirectory(prefix="roots-map-check-") as tmp:
         subprocess.run([str(BUILD / "Release" / "roots-llama-map-check.exe"),str(pathlib.Path(tmp)/"fixture")],check=True)
-    subprocess.run([sys.executable,str(ROOT/"scripts/roots-optimize.py"),"self-test"],check=True)
     env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")
     suite = os.environ.get("ROOTS_LLAMA_SUITE") or "quick"
     if suite not in ("quick", "full"):

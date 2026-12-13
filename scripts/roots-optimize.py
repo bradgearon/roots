@@ -15,7 +15,17 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Write a short C++ hello world."
-ROUTES = ("stock", "resident", "striped-serial", "striped-128", "striped-256", "striped-pipe-64", "striped-pipe-128", "striped-pipe-workers-64")
+# Single source of truth for CLI candidates and their native switches.
+# Values are (chunk MiB, parallel, pipeline, persistent workers).
+STRIPED_ROUTES = {
+    "striped-serial": (8, False, False, False),
+    "striped-128": (128, True, False, False),
+    "striped-256": (256, True, False, False),
+    "striped-pipe-64": (64, True, True, False),
+    "striped-pipe-128": (128, True, True, False),
+    "striped-pipe-workers-64": (64, True, True, True),
+}
+ROUTES = ("stock", "resident", *STRIPED_ROUTES)
 
 def identity(path, digest=False):
     p = Path(path).resolve(strict=True)
@@ -96,11 +106,12 @@ def command(c,route):
     if route.startswith("striped-"):
         if not c["map_b"]:
             raise ValueError("Striped route needs a matching map")
-        args+=["--map-b",c["map_b"]["path"],"--map-parallel","0" if route=="striped-serial" else "1",
-               "--map-read-mib",{"striped-serial":"8","striped-128":"128","striped-256":"256","striped-pipe-64":"64",striped-pipe-128":"128","striped-pipe-workers-64":"64"}[route]]
-        if route.startswith("striped-pipe-"):
+        chunk, parallel, pipeline, workers = STRIPED_ROUTES[route]
+        args+=["--map-b",c["map_b"]["path"],"--map-parallel",str(int(parallel)),
+               "--map-read-mib",str(chunk)]
+        if pipeline:
             args+=["--map-pipeline","1"]
-        if route=="striped-pipe-workers-64":
+        if workers:
             args+=["--map-workers","1"]
     return args
 
@@ -256,7 +267,44 @@ def self_test():
         raise AssertionError("Missing residency should fail")
     assert choose([row,dict(row,route="resident",total_ms=74)],"total",5)["route"]=="stock"
     assert choose([row,dict(row,route="resident",total_ms=70)],"total",5)["route"]=="resident"
-    print("optimizer_self_test validated=yes")
+    config_fixture = dict(engine={"path":"engine.exe"},model_a={"path":"A.gguf"},
+        model_b={"path":"B.gguf"},map_b={"path":"B.rootsmap"},device="CUDA0",
+        architecture="qwen2",layers_a=256,layers_b=26,budget_mib=8192,
+        context=1024,tokens=16,threads=20,threads_batch=24,prompt=PROMPT)
+    for route in ROUTES:
+        args=command(config_fixture,route)
+        assert args[:2]==["engine.exe","interleave"]
+        options=dict(zip(args[2::2],args[3::2]))
+        assert options["--repeat"]=="1"
+        assert options["--gpu-layers-b"]=="26"
+        assert ("--page-resident-only-b" in options)==(route!="stock")
+        if route in STRIPED_ROUTES:
+            chunk,parallel,pipeline,workers=STRIPED_ROUTES[route]
+            assert options["--map-b"]=="B.rootsmap"
+            assert options["--map-read-mib"]==str(chunk)
+            assert options["--map-parallel"]==str(int(parallel))
+            assert ("--map-pipeline" in options)==pipeline
+            assert ("--map-workers" in options)==workers
+            assert not pipeline or parallel and chunk*2<=256
+            assert not workers or parallel
+        else:
+            assert "--map-b" not in options
+    mapped = [
+        "live_session model=b source=rootsmap load_ms=50 context_ms=10 weight_read_bytes=100 parallel_reads=2 read_ahead_bytes=50 staging_peak_bytes=128 disk_workers=2 disk_worker_jobs=4 pipeline_worker_jobs=1",
+        sample[1]+" rootsmap_reload_bytes=0",
+        sample[2],
+        "live_page_resident_profile model=b validated=yes resident_only=yes evictions=0 lean_windows=10",
+    ]
+    for route in STRIPED_ROUTES:
+        assert evaluate(mapped,route,0)["route"]==route
+    try:
+        evaluate([line.replace("pipeline_worker_jobs=1","pipeline_worker_jobs=0") for line in mapped],
+                 "striped-pipe-workers-64",0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Missing persistent-worker coverage should fail")
+    print(f"optimizer_self_test validated=yes routes={len(ROUTES)}")
     return 0
 
 def main():
