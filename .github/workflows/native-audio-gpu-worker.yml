@@ -41,8 +41,11 @@ jobs:
           PYTHONUNBUFFERED: '1'
         run: |
           if exist "C:\Python312\python.exe" (
-            "C:\Python312\python.exe" -u tests/native-audio-gpu-worker.py
+            set "ROOTS_PYTHON=C:\Python312\python.exe"
           ) else (
-            python -u tests/native-audio-gpu-worker.py
+            set "ROOTS_PYTHON=python"
           )
+          "%ROOTS_PYTHON%" -m venv "%RUNNER_TEMP%\roots-audio-venv" || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/native-audio-gpu-worker.py
           exit /b %errorlevel%
