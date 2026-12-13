@@ -300,8 +300,8 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
     if(spec.qwen2_biases&&(destination||fused_qkv||resident||first_logits||trace||
-       enabled("WDS_NVME_EARLY_PREFIX_REUSE")))
-        throw std::runtime_error("Qwen2 early layer is CPU comparison only");
+       enabled("WDS_NVME_EARLY_GPU_LAYER")||enabled("WDS_NVME_EARLY_GPU_CHAIN_REUSE")))
+        throw std::runtime_error("Qwen2 early layer is CPU only");
     if((spec.qwen2_biases?w.size()!=8:(w.size()!=5&&w.size()!=6))||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
        d>1024||h>256||!w[1]||!std::isfinite(spec.eps)||spec.eps<=0)
         throw std::runtime_error("early layer eligibility");
@@ -546,7 +546,7 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         if(!result.resident_kv){
             result.prefix_kv.resize(2*count);
             ggml_backend_tensor_get(k_rot,result.prefix_kv.data(),0,count*sizeof(float));
-            ggml_backend_tensor_get(v0,result.prefix_kv.data()+count,0,count*sizeof(float));
+            ggml_backend_tensor_get(v_live,result.prefix_kv.data()+count,0,count*sizeof(float));
             for(float value:result.prefix_kv)if(!std::isfinite(value))
                 throw std::runtime_error("early prefix nonfinite KV");
         }
@@ -2546,6 +2546,7 @@ bool wds_early_prefix_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     const wds_early_kv_ptr device=ri==e.resident_kv.end()?nullptr:ri->second;
     if(q!=actual.qkv)return reject("qkv_identity");
     if(a.weights!=b.weights)return reject("layer_weight_identity");
+    if(a.qwen2_biases!=b.qwen2_biases)return reject("qkv_bias_mode");
     if(a.head_dim!=b.head_dim){
         std::fprintf(stderr,"roots early prefix parameter: layer=%zu field=head_dim cached=%.9g live=%.9g\n",il,double(a.head_dim),double(b.head_dim));
         return reject("head_dim");
