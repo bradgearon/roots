@@ -113,13 +113,17 @@ class Recurrent:
     def reset(self): self.command(b"R")
     def mark_prefix(self): self.command(b"M")
     def restore_prefix(self): self.command(b"B")
-    def step(self,x,head=0):
+    def _step(self,x,head,command):
         x=np.asarray(x,dtype="<f4").reshape(self.d)
-        self.proc.stdin.write(b"S"+struct.pack("<I",head)+x.tobytes());self.proc.stdin.flush()
+        self.proc.stdin.write(command+struct.pack("<I",head)+x.tobytes());self.proc.stdin.flush()
         if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native step")
-        h=np.frombuffer(read_exact(self.proc.stdout,self.d*4),dtype="<f4").copy()
+        if command==b"P": return None
+        h=np.frombuffer(read_exact(self.proc.stdout,self.d*4),dtype="<f4").copy() if command==b"S" else None
         scores=np.frombuffer(read_exact(self.proc.stdout,self.vocab*4),dtype="<f4").copy()
         return h,scores
+    def step(self,x,head=0): return self._step(x,head,b"S")
+    def prefill(self,x): self._step(x,0,b"P")
+    def logits(self,x,head=0): return self._step(x,head,b"L")[1]
     def close(self):
         try:
             if self.proc.poll() is None:
@@ -219,11 +223,12 @@ class Acoustic:
         first=None;stop="limit"
         if self.prefix_language!=language:
             self.talker.reset()
-            for x in prefix: self.talker.step(x)
+            for x in prefix: self.talker.prefill(x)
             self.talker.mark_prefix();self.prefix_language=language;self.prefix_count=len(prefix)
         else: self.talker.restore_prefix()
         rng=np.random.default_rng(seed);frames=[];seen=[]
-        for x in prompt: h,scores=self.talker.step(x)
+        for x in prompt[:-1]: self.talker.prefill(x)
+        h,scores=self.talker.step(prompt[-1])
         for i in range(max_frames):
             eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score if i>=min_frames else -np.inf
             c0=self.sample(scores,rng,repeat=seen)
@@ -232,11 +237,11 @@ class Acoustic:
             if not 0<=c0<2048: raise RuntimeError("reserved acoustic code selected")
             seen.append(c0);codes=[c0]
             self.pred.reset()
-            self.pred.step(self.bridge(h),0)
-            _,p=self.pred.step(self.bridge(self.tables[0][c0]),0)
+            self.pred.prefill(self.bridge(h))
+            p=self.pred.logits(self.bridge(self.tables[0][c0]),0)
             for g in range(15):
                 code=self.sample(p,rng);codes.append(code)
-                if g<14: _,p=self.pred.step(self.bridge(self.tables[g+1][code]),g+1)
+                if g<14: p=self.pred.logits(self.bridge(self.tables[g+1][code]),g+1)
             frames.append(codes)
             if first is None: first=(time.perf_counter()-start)*1000
             next_x=self.special["pad"].copy()
