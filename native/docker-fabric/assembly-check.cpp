@@ -58,5 +58,17 @@ int main(){
     rejects([&]{compile("acquire x data "+gen+"\ncommit x",2*mib,&shared);});
     rejects([&]{compile("destroy data 00000000000000000000000000000000",mib,&shared);});
     require(compile("acquire.write x data "+gen+"\nfree x",2*mib,&shared).commands.back().code==op::free);
-    std::cout<<"container assembly, graph, publication and version contract passed\n";
+    const auto segmented=compile("alloc.segmented x 64 256\nfill x 7\npublish x data",64*mib,&empty);
+    require(segmented.commands[0].segment==256*1024&&segmented.commands.back().segment==256*1024);
+    catalog chunks{{"data",{64*mib,gen,256*1024}}};
+    auto small=compile("acquire.write.range x data "+gen+" 4 8\nexec.range x 4 8 add:5\nsum x 117440522\ncommit x",65*mib,&chunks);
+    require(small.peak_bytes==256*1024&&small.commands[0].copy_bytes==256*1024&&small.commands.back().copy_bytes==256*1024);
+    auto cross=compile("acquire.write.range x data "+gen+" 262140 8\nexec.range x 262140 8 add:5\nfree x",65*mib,&chunks);
+    require(cross.peak_bytes==512*1024);
+    rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\nexec.range x 0 4 add:1\ncommit x",65*mib,&chunks);});
+    rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\nfill x 0\ncommit x",65*mib,&chunks);});
+    rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ncommit x",64*mib,&chunks);});
+    rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ncommit x",2*mib,&shared);});
+    rejects([&]{compile("alloc.segmented x 128 64\nfree x",128*mib);});
+    std::cout<<"container assembly, graph, publication, version and segment contract passed\n";
 }
