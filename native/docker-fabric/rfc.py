@@ -80,9 +80,12 @@ def main():
             args.emit_plan.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(build / "rfc-embedded-plan.h", args.emit_plan)
         if args.emit_ptx:
-            subprocess.run([sys.executable, str(here / "embed-cubin.py"),
-                            "--provider-dir", str(here.parent / "linux-fabric-pager"),
-                            "--emit-ptx", str(args.emit_ptx.resolve())], check=True)
+            extract = [sys.executable, str(here / "embed-cubin.py"),
+                       "--provider-dir", str(here.parent / "linux-fabric-pager"),
+                       "--emit-ptx", str(args.emit_ptx.resolve()), "--opt", str(args.O)]
+            if args.embed_cubin:
+                extract += ["--manifest", str(build / "rfc-specializations.txt")]
+            subprocess.run(extract, check=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         # Stage on the destination filesystem; never replace output with a
         # failed or partially copied build.
