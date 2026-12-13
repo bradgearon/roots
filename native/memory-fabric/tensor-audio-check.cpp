@@ -17,6 +17,7 @@ struct fixture{
     t::program p;std::vector<std::vector<float>> data;std::vector<bool> writable;
     std::vector<size_t> phase_ends;
     unsigned repeat_decode=0,generate_limit=0,generate_eot=0,generate_vocab=0;
+    bool voice_mode=false;
     uint16_t generated_current=t::none;
     std::unique_ptr<a::whisper_checkpoint_ranges> checkpoint;
     std::map<size_t,a::checkpoint_tensor> source_ranges;
@@ -62,7 +63,8 @@ struct fixture{
         check(!repeat_decode||scheduled.size()==2,"dynamic decode phase geometry");
         if(repeat_decode)for(unsigned i=1;i<repeat_decode;++i)scheduled.push_back(scheduled[1]);
         std::cout<<"resident_execution_phases="<<scheduled.size()<<"\n";
-        if(repeat_decode)std::cout<<"dynamic_decode_programs=1 replay_steps="<<repeat_decode<<"\n";
+        if(repeat_decode&&!voice_mode)std::cout<<"dynamic_decode_programs=1 replay_steps="<<repeat_decode<<"\n";
+        if(voice_mode)std::cout<<"resident_voice_programs=1 prompt_replays="<<repeat_decode<<"\n";
         std::vector<bool> exact(data.size(),false);
         for(const auto& instruction:p.code)if(instruction.code==t::op::argmax_token)
             exact.at(size_t(t::reg(p,instruction.dst).address.object-1))=true;
@@ -178,7 +180,8 @@ struct fixture{
         if(!decode_timings.empty()){
             std::sort(decode_timings.begin(),decode_timings.end());
             auto m=decode_timings.size()/2;double median=decode_timings.size()%2?decode_timings[m]:(decode_timings[m-1]+decode_timings[m])/2;
-            std::cout<<"resident_decode_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
+            if(voice_mode)std::cout<<"resident_voice_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")<<" warm_ms_per_prompt="<<median<<" prompt_replays="<<scheduled.size()-1<<"\n";
+            else std::cout<<"resident_decode_route="<<(route==t::cuda_route::compiled?"compiled":"interpreter")
                 <<" warm_ms_per_token="<<median<<" raw_tokens_per_second="<<1000.0/median<<" decode_steps="<<scheduled.size()-1<<"\n";
         }
         std::cout<<"cuda_validated=yes payload_h2d=0 payload_d2h=0\n";
@@ -791,11 +794,147 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph){
     if(upsample)std::cout<<"qwen_upsample_dac_validated=yes upsample_blocks=2 samples="<<t::reg(f.p,x).elements()<<" rate=24000\n";
 }
 
+
+static void speaker_fixture(const char* path,unsigned repeat){
+    std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0,samples=0,emb=0;
+    file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);file.read(reinterpret_cast<char*>(&samples),4);file.read(reinterpret_cast<char*>(&emb),4);
+    check(bool(file)&&!std::memcmp(magic,"RFSPEAK1",8)&&rows>=16&&rows<=4096&&samples==1024+(rows-1)*256&&emb>=1&&emb<=4096,"speaker fixture geometry");
+    auto read=[&](uint64_t n){
+        check(n<=t::max_work,"speaker fixture extent");
+        std::vector<float> v(size_t(n),0.f);file.read(reinterpret_cast<char*>(v.data()),std::streamsize(n*4));
+        check(bool(file),"truncated speaker fixture");for(float x:v)check(std::isfinite(x),"nonfinite speaker fixture");return v;
+    };
+    fixture f;f.p.register_budget=t::max_batch_registers;f.p.work_budget=t::max_program_work;
+    std::vector<uint16_t> taps;std::vector<std::vector<float>> expected;
+    auto capture=[&](uint16_t r){taps.push_back(r);expected.push_back(read(t::reg(f.p,r).elements()));};
+    auto shape=[&](uint16_t r){return t::reg(f.p,r).shape;};
+    auto out=[&](uint64_t n,uint64_t c){return f.add(n,c);};
+    auto fill=[&](uint64_t n,uint64_t c,float value){return f.add(n,c,std::vector<float>(n*c,value));};
+    auto unary=[&](t::op op,uint16_t src,float imm=0.f){
+        auto sh=shape(src);auto d=out(sh[0],sh[1]);a::emit(f.p,op,d,src,t::none,imm);return d;
+    };
+    auto binary=[&](t::op op,uint16_t lhs,uint16_t rhs){
+        auto sh=shape(lhs);auto d=out(sh[0],sh[1]);a::emit(f.p,op,d,lhs,rhs);return d;
+    };
+    auto plus_scalar=[&](uint16_t src,float value){
+        auto sh=shape(src);auto c=fill(sh[0],sh[1],value);return binary(t::op::add,src,c);
+    };
+    auto sqrt_eps=[&](uint16_t src,float eps){
+        auto x=plus_scalar(src,eps);return binary(t::op::mul,x,unary(t::op::rsqrt,x));
+    };
+    auto broadcast=[&](uint16_t src,uint64_t n){
+        auto sh=shape(src);check(sh[0]==1,"speaker broadcast");
+        if(n==1)return src;
+        auto d=out(n,sh[1]);a::emit(f.p,t::op::matmul_f32,d,fill(n,1,1),src);return d;
+    };
+    auto reduce=[&](uint16_t src,bool mean){
+        auto sh=shape(src);auto d=out(1,sh[1]);
+        a::emit(f.p,t::op::matmul_f32,d,fill(1,sh[0],mean?1.f/float(sh[0]):1.f),src);return d;
+    };
+    auto channels=[&](uint16_t src,uint64_t first,uint64_t count){
+        auto sh=shape(src);check(first+count<=sh[1],"speaker channel range");
+        auto view=a::slice(f.p,src,first,(sh[0]-1)*sh[1]+count);
+        auto d=out(sh[0],count);a::emit(f.p,t::op::window_pack,d,view,t::none,float(sh[1]));return d;
+    };
+    auto concat=[&](const std::vector<uint16_t>& parts){
+        uint64_t nr=shape(parts.at(0))[0],nc=0;
+        for(auto p:parts){auto sh=shape(p);check(sh[0]==nr,"speaker concat rows");nc+=sh[1];}
+        auto dest=out(nr,nc);a::emit(f.p,t::op::fill,dest);uint64_t offset=0;
+        for(auto p:parts){a::emit(f.p,t::op::channel_store,dest,p,t::none,float(offset));offset+=shape(p)[1];}
+        return dest;
+    };
+    auto transpose=[&](uint16_t src){
+        auto sh=shape(src);auto d=out(sh[1],sh[0]);a::emit(f.p,t::op::transpose_f32,d,src);return d;
+    };
+    auto conv=[&](uint16_t input,uint64_t oc,uint64_t k=1,uint64_t dilation=1,bool relu=false){
+        auto sh=shape(input);auto nr=sh[0],ic=sh[1],pad=(k-1)*dilation/2;
+        check(pad<nr,"speaker reflection pad");
+        auto padded=input;
+        if(pad){
+            padded=out(nr+2*pad,ic);
+            auto center=a::slice(f.p,padded,pad*ic,nr*ic,nr,ic);a::emit(f.p,t::op::copy,center,input);
+            for(uint64_t i=0;i<pad;++i){
+                auto left=a::slice(f.p,input,(pad-i)*ic,ic);
+                auto right=a::slice(f.p,input,(nr-2-i)*ic,ic);
+                auto dl=a::slice(f.p,padded,i*ic,ic),dr=a::slice(f.p,padded,(pad+nr+i)*ic,ic);
+                a::emit(f.p,t::op::copy,dl,left);a::emit(f.p,t::op::copy,dr,right);
+            }
+        }
+        auto dest=out(nr,oc),tmp=out(nr,oc);a::emit(f.p,t::op::fill,dest);
+        for(uint64_t j=0;j<k;++j){
+            auto weight=f.add(oc,ic,read(oc*ic)),src=a::slice(f.p,padded,j*dilation*ic,nr*ic,nr,ic);
+            a::emit(f.p,t::op::matmul_f32_t,tmp,src,weight);a::emit(f.p,t::op::add,dest,dest,tmp);
+        }
+        auto bias=f.add(1,oc,read(oc));a::emit(f.p,t::op::add,dest,dest,broadcast(bias,nr));
+        if(relu)a::emit(f.p,t::op::relu,dest,dest);
+        return dest;
+    };
+    // Qwen's 24 kHz, 1024 FFT, 256 hop, magnitude Slaney log-mel.
+    auto pcm=f.add(1,samples,read(samples)),bank=f.add(513,128,read(513*128));
+    auto fr=out(rows,1024);auto w=a::hann_dft(1024);
+    auto wr=f.add(1024,513,std::move(w.real)),wi=f.add(1024,513,std::move(w.imag));
+    auto real=out(rows,513),imag=out(rows,513),power=out(rows,513);
+    a::frames(f.p,pcm,fr,256);a::power_spectrum(f.p,{fr,wr,wi,real,imag,power});
+    auto magnitude=sqrt_eps(power,1e-9f),mel=out(rows,128);
+    a::emit(f.p,t::op::matmul_f32,mel,magnitude,bank);
+    mel=unary(t::op::log,plus_scalar(unary(t::op::relu,plus_scalar(mel,-1e-5f)),1e-5f));capture(mel);
+    auto x=conv(mel,512,5,1,true);capture(x);
+    std::vector<uint16_t> blocks;
+    for(uint64_t dilation:{2ull,3ull,4ull}){
+        auto res=x,h=conv(x,512,1,1,true);
+        std::vector<uint16_t> parts{channels(h,0,64)};
+        for(uint64_t j=1;j<8;++j){
+            auto chunk=channels(h,j*64,64);
+            if(j>=2)chunk=binary(t::op::add,chunk,parts.back());
+            parts.push_back(conv(chunk,64,3,dilation,true));
+        }
+        h=conv(concat(parts),512,1,1,true);
+        auto se=conv(reduce(h,true),128,1,1,true);se=conv(se,512);
+        auto sigmoid_den=plus_scalar(unary(t::op::exp,unary(t::op::scale,se,-1.f)),1.f);
+        auto gated=binary(t::op::div,h,broadcast(sigmoid_den,rows));
+        x=binary(t::op::add,res,gated);blocks.push_back(x);capture(x);
+    }
+    x=conv(concat(blocks),1536,1,1,true);capture(x);
+    auto mean=reduce(x,true),center=binary(t::op::sub,x,broadcast(mean,rows));
+    auto std=sqrt_eps(reduce(binary(t::op::mul,center,center),true),1e-12f);
+    auto att=concat({x,broadcast(mean,rows),broadcast(std,rows)});
+    att=unary(t::op::tanh,conv(att,128,1,1,true));att=conv(att,1536);
+    auto prob=transpose(unary(t::op::softmax,transpose(att)));
+    mean=reduce(binary(t::op::mul,prob,x),false);
+    center=binary(t::op::sub,x,broadcast(mean,rows));
+    std=sqrt_eps(reduce(binary(t::op::mul,prob,binary(t::op::mul,center,center)),false),1e-12f);
+    auto stats=concat({mean,std});capture(stats);
+    auto embedding=conv(stats,emb);capture(embedding);
+    check(file.peek()==std::char_traits<char>::eof(),"trailing speaker fixture bytes");
+    // Three distinct prompt consumers reuse the embedding and one prepared
+    // graph. Extraction is performed once at the beginning of each trial.
+    constexpr uint64_t requests=3;
+    auto counter=out(1,1),history=out(requests,emb),one=fill(1,1,1);
+    a::emit(f.p,t::op::fill,counter);a::emit(f.p,t::op::fill,history);f.seal_phase();
+    std::vector<float> prompt(requests*emb),oracle(requests*emb);
+    for(size_t j=0;j<prompt.size();++j){prompt[j]=float(.01*std::sin(double(j)*.17));oracle[j]=prompt[j]+expected.back()[j%emb];}
+    auto table=f.add(requests,emb,std::move(prompt)),current=out(1,emb),conditioned=out(1,emb);
+    a::emit(f.p,t::op::token_gather,current,table,counter);a::emit(f.p,t::op::add,conditioned,current,embedding);
+    a::emit(f.p,t::op::kv_store,history,conditioned,counter);a::emit(f.p,t::op::add,counter,counter,one);
+    f.seal_phase();f.repeat_decode=requests;f.voice_mode=true;
+    taps.push_back(history);expected.push_back(std::move(oracle));
+    std::vector<fixture::output_check> checks;
+    for(size_t i=0;i<taps.size();++i)checks.push_back({taps[i],&expected[i],i==0?.012f:.025f,.01f});
+    f.run(repeat,true,true,true,checks);
+    for(size_t i=0;i<taps.size();++i)f.expect(taps[i],expected[i],i==0?.012f:.025f,.01f);
+    std::cout<<"qwen_speaker_conditioning_validated=yes frames="<<rows<<" embedding_width="<<emb
+        <<" extraction_runs_per_trial=1 resident_prompt_replays="<<requests<<"\n";
+}
+
 int main(int argc,char** argv){
 #ifdef ROOTS_AUDIO_CUDA
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
+        if(argc==4&&std::string(argv[1])=="--speaker-fixture"){
+            auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"speaker repeat must be 1..20");
+            speaker_fixture(argv[2],unsigned(repeat));return 0;
+        }
         if(argc==4&&std::string(argv[1])=="--dac-fixture"){
             auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"DAC repeat must be 1..20");
             dac_fixture(argv[2],unsigned(repeat),true);return 0;
