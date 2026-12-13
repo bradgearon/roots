@@ -259,4 +259,36 @@ ret;
 }
 )PTX";
 
+inline constexpr const char* window_pack_ptx=R"PTX(
+.version 7.0
+.target sm_53
+.address_size 64
+.visible .entry window_pack(.param .u64 dst,.param .u64 src,.param .u32 count,.param .u32 width,.param .u32 stride){
+.reg .pred %p<2>;
+.reg .b32 %r<10>;
+.reg .b64 %d<8>;
+ld.param.u64 %d0,[dst];
+ld.param.u64 %d1,[src];
+ld.param.u32 %r0,[count];
+ld.param.u32 %r1,[width];
+ld.param.u32 %r2,[stride];
+mov.u32 %r3,%ctaid.x;
+mov.u32 %r4,%tid.x;
+mad.lo.u32 %r5,%r3,256,%r4;
+setp.ge.u32 %p0,%r5,%r0;
+@%p0 bra DONE;
+div.u32 %r6,%r5,%r1;
+rem.u32 %r7,%r5,%r1;
+mad.lo.u32 %r8,%r6,%r2,%r7;
+mul.wide.u32 %d2,%r8,4;
+add.u64 %d2,%d1,%d2;
+ld.global.b32 %r9,[%d2];
+mul.wide.u32 %d3,%r5,4;
+add.u64 %d3,%d0,%d3;
+st.global.b32 [%d3],%r9;
+DONE:
+ret;
+}
+)PTX";
+
 }
