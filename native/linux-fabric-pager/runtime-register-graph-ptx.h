@@ -64,8 +64,9 @@ NEXT:
     add.u32 %r9,%r9,%r10;
     bra ITEM;
 ITEMS_DONE:
-    and.pred %p1,%p1,!%p12;
+    @%p12 bra REDUCE_BEGIN;
     @%p1 bra FINISH;
+REDUCE_BEGIN:
     mov.u64 %d9,scratch;
     mul.wide.u32 %d10,%r7,8;
     add.u64 %d11,%d9,%d10;
