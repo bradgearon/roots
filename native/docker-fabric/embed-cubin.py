@@ -71,6 +71,7 @@ def main():
     lines += ["inline constexpr image catalog[]={", ",\n".join(entries), "};",
               'inline constexpr const char* architectures="' + ",".join(arches) + '";',
               "inline constexpr std::size_t count=sizeof(catalog)/sizeof(catalog[0]);",
+              "inline constexpr std::size_t total_bytes(){ std::size_t n=0; for(const auto& i:catalog)n+=i.size; return n; }",
               "inline const image* find(std::string_view module,int sm){",
               "  for(const auto& i:catalog)if(module==i.module&&sm==i.sm)return &i;",
               "  return nullptr;", "}", "}"]
