@@ -500,6 +500,15 @@ int main(int argc,char** argv){
             t::program merged;t::append_batch(merged,a);t::append_batch(merged,b);
             auto dag=t::plan_subgraph(merged);
             check(dag.nodes.size()==2&&dag.nodes[1].predecessors==std::vector<size_t>{0},"batch cross-stage dependency");
+            fixture fb;
+            fb.add(t::dtype::f32,1,4,false);fb.add(t::dtype::f32,1,4,true);fb.add(t::dtype::f32,1,4,true);
+            for(unsigned j=0;j<4;++j)fb.f32(0,j,float(j+1));
+            fb.p=merged;t::execution_options bg;bg.graph=true;bg.fuse_graph=true;
+            auto result=run(fb,"batch_graph",bg);
+            check(t::read_f32(result[2].data.data(),3)==24.f,"batch graph value");
+            t::program large_batch;
+            for(unsigned j=0;j<130;++j)t::append_batch(large_batch,a);
+            check(large_batch.registers.size()==260&&t::validate(large_batch)==520,"explicit expanded register budget");
         }
         {
             fixture gf;
