@@ -76,18 +76,18 @@ public:
         for(auto i=leases_.begin();i!=leases_.end();)if(i->second.peer==peer)i=leases_.erase(i);else ++i;
     }
     packet handle(const std::string& authenticated_peer,const packet& p){
-        if(p.size()!=rpc::request_size||!header(p)||p[3]!=1||authenticated_peer.empty())return response(status::invalid);
+        if(p.size()!=rpc::request_size||!header(p)||p[3]!=1||authenticated_peer.empty())return execution_rpc::response(status::invalid);
         const auto id=rpc::get64(p,8),offset=rpc::get64(p,16),n=rpc::get64(p,24);
-        if(!id||offset%4||!n||n%4||n>max_range)return response(status::invalid);
+        if(!id||offset%4||!n||n%4||n>max_range)return execution_rpc::response(status::invalid);
         std::lock_guard<std::mutex> l(mutex_);auto i=leases_.find(id);
-        if(i==leases_.end()||i->second.peer!=authenticated_peer)return response(status::denied);
-        if(i->second.expires<=clock::now()){leases_.erase(i);return response(status::denied);}
+        if(i==leases_.end()||i->second.peer!=authenticated_peer)return execution_rpc::response(status::denied);
+        if(i->second.expires<=clock::now()){leases_.erase(i);return execution_rpc::response(status::denied);}
         auto& g=i->second;
-        if(offset>g.length||n>g.length-offset)return response(status::denied);
+        if(offset>g.length||n>g.length-offset)return execution_rpc::response(status::denied);
         auto src=fabric::offset(g.base,offset);
         if(!--g.remaining)leases_.erase(i);
-        try{return response(status::ok,backend_(f_,src,n));}
-        catch(const std::exception&){return response(status::unavailable);}
+        try{return execution_rpc::response(status::ok,backend_(f_,src,n));}
+        catch(const std::exception&){return execution_rpc::response(status::unavailable);}
     }
 };
 }
