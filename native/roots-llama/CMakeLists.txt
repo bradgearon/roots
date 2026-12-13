@@ -80,3 +80,11 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   target_compile_definitions(rct-live-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(rct-live-probe PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
 endif()
+
+# Generic read-only quantization adapter, using the pinned GGML ABI.
+add_executable(roots-quant-tile ../computational-tensor/quant-tile.cpp)
+target_compile_features(roots-quant-tile PRIVATE cxx_std_17)
+target_link_libraries(roots-quant-tile PRIVATE ggml)
+if(WIN32)
+  target_compile_definitions(roots-quant-tile PRIVATE NOMINMAX)
+endif()

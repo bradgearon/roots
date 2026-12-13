@@ -1,0 +1,46 @@
+name: Roots GGUF quantization variant qualification
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - 'native/computational-tensor/quant-tile.cpp'
+      - 'native/computational-tensor/quant-variant-worker.py'
+      - 'native/compressed-interleave/interleave-quant-check.cu'
+      - '.github/workflows/roots-quant-variants.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Verify intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build native format adapter and interleaved benchmark
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+        run: |
+          set "Q_CMAKE=cmake"
+          set "Q_PYTHON=python"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "Q_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          if exist "C:\Python312\python.exe" set "Q_PYTHON=C:\Python312\python.exe"
+          if not defined ROOTS_LLAMA_SOURCE set "ROOTS_LLAMA_SOURCE=U:\llama-roots-stock"
+          set "GIT_CONFIG_COUNT=1"
+          set "GIT_CONFIG_KEY_0=safe.directory"
+          set "GIT_CONFIG_VALUE_0=%ROOTS_LLAMA_SOURCE:\=/%"
+          set "Q_LLAMA=%RUNNER_WORKSPACE%\roots-llama-worker-build"
+          set "Q_BUILD=%RUNNER_TEMP%\roots-quant-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "CUDA_VISIBLE_DEVICES="
+          "%Q_CMAKE%" -S native/roots-llama -B "%Q_LLAMA%" -G "Visual Studio 17 2022" -A x64 "-DROOTS_LLAMA_SOURCE=%ROOTS_LLAMA_SOURCE%" -DROOTS_LLAMA_CUDA=ON -DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON -DROOTS_LLAMA_RCT_PROBE=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%Q_CMAKE%" --build "%Q_LLAMA%" --config Release --target roots-quant-tile --parallel 4 || exit /b 1
+          "%Q_CMAKE%" -S native/compressed-interleave -B "%Q_BUILD%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%Q_CMAKE%" --build "%Q_BUILD%" --config Release --target roots-rix-quant-check --parallel 4 || exit /b 1
+          "%Q_PYTHON%" -u native/computational-tensor/quant-variant-worker.py "%Q_LLAMA%\Release\roots-quant-tile.exe" "%Q_BUILD%\Release\roots-rix-quant-check.exe" || exit /b 1
