@@ -215,7 +215,7 @@ inline constexpr const char* window_attention_ptx=R"PTX(
 .target sm_70
 .address_size 64
 .visible .entry window_attention(
-.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 width,.param .u32 heads){
+.param .u64 dst,.param .u64 src,.param .u32 rows,.param .u32 width,.param .u32 heads,.param .u32 kvrows){
 .reg .pred %p<8>;
 .reg .b32 %r<24>;
 .reg .b64 %d<24>;
@@ -223,7 +223,8 @@ inline constexpr const char* window_attention_ptx=R"PTX(
 .shared .align 4 .b8 scores[8192];
 ld.param.u64 %d0,[dst];
 ld.param.u64 %d1,[src];
-ld.param.u32 %r0,[rows];
+ld.param.u32 %r18,[rows];
+ld.param.u32 %r0,[kvrows];
 ld.param.u32 %r1,[width];
 ld.param.u32 %r2,[heads];
 mov.u32 %r3,%ctaid.x;
@@ -234,9 +235,11 @@ mul.lo.u32 %r7,%r5,%r6;
 mov.u32 %r8,%tid.x;
 and.b32 %r9,%r8,31;
 shr.u32 %r10,%r8,5;
-mul.lo.u32 %r11,%r0,%r1;
+mul.lo.u32 %r11,%r18,%r1;
 mul.wide.u32 %d2,%r11,4;
 add.u64 %d3,%d1,%d2;
+mul.lo.u32 %r11,%r0,%r1;
+mul.wide.u32 %d2,%r11,4;
 add.u64 %d4,%d3,%d2;
 mad.lo.u32 %r12,%r4,%r1,%r7;
 mul.wide.u32 %d5,%r12,4;
